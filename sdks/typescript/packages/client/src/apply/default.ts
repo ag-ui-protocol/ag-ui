@@ -164,11 +164,14 @@ function snapshotToolCallReplacements(
 ): Map<string, Message> {
   const replacements = new Map<string, Message>();
   const previousIds = new Set(previous.map((m) => m.id));
-  if (!snapshot.some((m) => m.role === "assistant" && !previousIds.has(m.id))) {
+  if (
+    !snapshot.some((m) => !previousIds.has(m.id) && issuedCallIds(m).length) ||
+    !previous.some((m) => !snapshotMap.has(m.id) && issuedCallIds(m).length)
+  ) {
     return replacements;
   }
 
-  const batchesByResultId = (history: Message[], otherIds: { has(id: string): boolean }) => {
+  const issuersByResultId = (history: Message[]) => {
     const ids = new Set<string>();
     const duplicates = new Set<string>();
     for (const { id } of history) {
@@ -176,15 +179,10 @@ function snapshotToolCallReplacements(
       ids.add(id);
     }
 
-    const batches = new Map<
-      string,
-      { issuer: AssistantMessage; callIds: string[]; results: ToolMessage[] }
-    >();
+    const issuers = new Map<string, { issuerId: string; callId: string }>();
     for (let i = 0; i < history.length; i++) {
       const issuer = history[i];
-      if (issuer.role !== "assistant" || otherIds.has(issuer.id) || duplicates.has(issuer.id)) {
-        continue;
-      }
+      if (issuer.role !== "assistant" || duplicates.has(issuer.id)) continue;
       const callIds = issuedCallIds(issuer);
       if (!callIds.length) continue;
       const open = new Set(callIds);
@@ -201,28 +199,37 @@ function snapshotToolCallReplacements(
         }
         results.push(result);
       }
-      if (results.length) batches.set(results[0].id, { issuer, callIds, results });
+      for (const result of results) {
+        issuers.set(result.id, { issuerId: issuer.id, callId: result.toolCallId });
+      }
     }
-    return batches;
+    return issuers;
   };
 
-  // Call IDs can repeat across turns. Only the same adjacent, uniquely identified
-  // result batch in both histories establishes a replacement's position.
-  const previousBatches = batchesByResultId(previous, snapshotMap);
-  if (!previousBatches.size) return replacements;
-  for (const [anchorId, next] of batchesByResultId(snapshot, previousIds)) {
-    const old = previousBatches.get(anchorId);
+  // Stable result IDs can identify a caller even when a parallel call is
+  // added or removed. A split or merged batch doesn't identify a replacement.
+  const previousIssuers = issuersByResultId(previous);
+  if (!previousIssuers.size) return replacements;
+  const nextByPrevious = new Map<string, string | null>();
+  const previousByNext = new Map<string, string | null>();
+  const record = (matches: Map<string, string | null>, from: string, to: string) => {
+    const existing = matches.get(from);
+    if (existing !== to) matches.set(from, existing === undefined ? to : null);
+  };
+  for (const [resultId, next] of issuersByResultId(snapshot)) {
+    const old = previousIssuers.get(resultId);
+    if (!old || old.callId !== next.callId) continue;
+    record(nextByPrevious, old.issuerId, next.issuerId);
+    record(previousByNext, next.issuerId, old.issuerId);
+  }
+  for (const [previousId, nextId] of nextByPrevious) {
     if (
-      old &&
-      old.callIds.length === next.callIds.length &&
-      old.callIds.every((id, i) => id === next.callIds[i]) &&
-      old.results.length === next.results.length &&
-      old.results.every(
-        (result, i) =>
-          result.id === next.results[i].id && result.toolCallId === next.results[i].toolCallId,
-      )
+      nextId !== null &&
+      previousByNext.get(nextId) === previousId &&
+      !snapshotMap.has(previousId) &&
+      !previousIds.has(nextId)
     ) {
-      replacements.set(old.issuer.id, next.issuer);
+      replacements.set(previousId, snapshotMap.get(nextId)!);
     }
   }
   return replacements;

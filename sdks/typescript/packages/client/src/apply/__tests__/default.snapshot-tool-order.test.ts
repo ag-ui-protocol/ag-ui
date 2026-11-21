@@ -551,6 +551,80 @@ describe("MESSAGES_SNAPSHOT keeps tool results next to their calls", () => {
     expect(snapshot).toEqual(savedSnapshot);
   });
 
+  it.each(["adds", "drops"] as const)(
+    "keeps a re-keyed caller in place when the snapshot %s a parallel call",
+    async (change) => {
+      const earlier = [call("a1", "c"), result("t1", "c"), text("u2", "user")];
+      const retained = result("t2", "c");
+      const extra = result("extra-result", "extra");
+      const answer = text("answer");
+      const initialBatch =
+        change === "adds"
+          ? [call("a2", "c"), retained]
+          : [call("a2", "c", "extra"), retained, extra];
+      const snapshotBatch =
+        change === "adds"
+          ? [call("a2-snapshot", "c", "extra"), retained, extra]
+          : [call("a2-snapshot", "c"), retained];
+      const initial = [...earlier, ...initialBatch, answer];
+      const snapshot = [...earlier, ...snapshotBatch, answer];
+
+      expect(await afterSnapshot(snapshot, initial)).toEqual(snapshot);
+    },
+  );
+
+  it("does not infer a re-key when a second snapshot caller shares the old caller's results", async () => {
+    const initial = [
+      call("a1", "c"),
+      result("t1", "c"),
+      text("u2", "user"),
+      call("a2", "c", "extra"),
+      result("t2", "c"),
+      result("extra-result", "extra"),
+      text("answer"),
+    ];
+    const snapshot = [
+      ...initial.slice(0, 3),
+      call("a2-snapshot", "c"),
+      initial[4],
+      call("split", "extra"),
+      initial[5],
+      initial[6],
+    ];
+
+    expect(ids(await afterSnapshot(snapshot, initial))).toEqual([
+      "a1",
+      "t1",
+      "u2",
+      "t2",
+      "answer",
+      "a2-snapshot",
+      "split",
+      "extra-result",
+    ]);
+  });
+
+  it("does not infer a replacement for an assistant that repeats a call id within the same message", async () => {
+    const initial = [
+      call("a1", "c"),
+      result("t1", "c"),
+      text("u2", "user"),
+      call("a2", "c", "c"),
+      result("t2", "c"),
+      text("answer"),
+    ];
+    const snapshot = initial.map((m) => (m.id === "a2" ? { ...m, id: "a2-snapshot" } : m));
+
+    expect(ids(await afterSnapshot(snapshot, initial))).toEqual([
+      "a1",
+      "t1",
+      "u2",
+      "t2",
+      "answer",
+      "a2-snapshot",
+    ]);
+  });
+
   it("does not use a stale result to re-key a pending call that reuses its id", async () => {
     const earlier = [text("u1", "user"), call("a1", "c"), result("t1", "c"), text("x")];
     const u2 = text("u2", "user");
