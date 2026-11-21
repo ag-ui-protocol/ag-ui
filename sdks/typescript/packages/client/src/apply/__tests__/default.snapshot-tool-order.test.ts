@@ -1,5 +1,5 @@
 import { firstValueFrom, from, toArray } from "rxjs";
-import { BaseEvent, EventType, Message, RunAgentInput } from "@ag-ui/core";
+import { BaseEvent, EventType, Message, RunAgentInput, ToolMessage } from "@ag-ui/core";
 import { defaultApplyEvents, keepToolResultsWithCalls } from "../default";
 import { AbstractAgent } from "@/agent";
 
@@ -42,7 +42,7 @@ const call = (id: string, ...callIds: string[]): Message => ({
     function: { name: "lookup", arguments: "{}" },
   })),
 });
-const result = (id: string, toolCallId: string): Message => ({
+const result = (id: string, toolCallId: string): ToolMessage => ({
   id,
   role: "tool",
   toolCallId,
@@ -510,6 +510,82 @@ describe("MESSAGES_SNAPSHOT keeps tool results next to their calls", () => {
     );
 
     expect(ids(messages)).toEqual(["u", "a1-snapshot", "t", "txt-snapshot"]);
+  });
+
+  it("keeps a re-keyed assistant in its turn when an earlier call used the same id", async () => {
+    const initial = [
+      text("u1", "user"),
+      call("a1", "c"),
+      result("t1", "c"),
+      text("x"),
+      text("u2", "user"),
+      call("a2", "c"),
+      result("t2", "c"),
+      text("y"),
+    ];
+    const snapshot = initial.map((m) => (m.id === "a2" ? { ...m, id: "a2-snapshot" } : m));
+
+    expect(await afterSnapshot(snapshot, initial)).toEqual(snapshot);
+  });
+
+  it("keeps local annotations and snapshot payloads when replacing a parallel caller", async () => {
+    const u = text("u", "user");
+    const thought = reasoning("thought");
+    const progress = activity("progress");
+    const a = call("a", "c1", "c2");
+    const t1 = result("t1", "c1");
+    const t2 = result("t2", "c2");
+    const answer = text("answer");
+    const initial = [u, thought, a, progress, t1, t2, answer];
+    const replacement = { ...a, id: "a-snapshot", subagentRunId: "caller" };
+    const latestResult = { ...t1, content: "updated", subagentRunId: "executor" };
+    const snapshot: Message[] = [u, replacement, latestResult, t2, answer];
+    const savedInitial = structuredClone(initial);
+    const savedSnapshot = structuredClone(snapshot);
+
+    const merged = await afterSnapshot(snapshot, initial);
+
+    expect(merged).toEqual([u, thought, replacement, progress, latestResult, t2, answer]);
+    expect(await afterSnapshot(snapshot, merged)).toEqual(merged);
+    expect(initial).toEqual(savedInitial);
+    expect(snapshot).toEqual(savedSnapshot);
+  });
+
+  it("does not use a stale result to re-key a pending call that reuses its id", async () => {
+    const earlier = [text("u1", "user"), call("a1", "c"), result("t1", "c"), text("x")];
+    const u2 = text("u2", "user");
+    const stale = result("stale", "c");
+    const initial = [...earlier, u2, stale, call("a2", "c")];
+    const snapshot = [...earlier, u2, stale, call("a2-snapshot", "c")];
+
+    expect(await afterSnapshot(snapshot, initial)).toEqual(snapshot);
+  });
+
+  it("does not infer a replacement from a result id repeated in the snapshot", async () => {
+    const initial = [
+      call("a1", "c"),
+      result("t1", "c"),
+      text("u", "user"),
+      call("a2", "c"),
+      result("t2", "c"),
+      text("answer"),
+    ];
+    const snapshot = [
+      ...initial.slice(0, 3),
+      call("a2-snapshot", "c"),
+      initial[4],
+      initial[5],
+      initial[4],
+    ];
+
+    expect(ids(await afterSnapshot(snapshot, initial))).toEqual([
+      "a1",
+      "t1",
+      "u",
+      "t2",
+      "answer",
+      "a2-snapshot",
+    ]);
   });
 
   it("keeps reasoning before its call when a result moves forward past both", async () => {

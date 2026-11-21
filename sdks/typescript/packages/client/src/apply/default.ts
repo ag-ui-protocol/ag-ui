@@ -157,6 +157,77 @@ function issuedCallIds(message: unknown): string[] {
   return ids;
 }
 
+function snapshotToolCallReplacements(
+  previous: Message[],
+  snapshot: Message[],
+  snapshotMap: ReadonlyMap<string, Message>,
+): Map<string, Message> {
+  const replacements = new Map<string, Message>();
+  const previousIds = new Set(previous.map((m) => m.id));
+  if (!snapshot.some((m) => m.role === "assistant" && !previousIds.has(m.id))) {
+    return replacements;
+  }
+
+  const batchesByResultId = (history: Message[], otherIds: { has(id: string): boolean }) => {
+    const ids = new Set<string>();
+    const duplicates = new Set<string>();
+    for (const { id } of history) {
+      if (ids.has(id)) duplicates.add(id);
+      ids.add(id);
+    }
+
+    const batches = new Map<
+      string,
+      { issuer: AssistantMessage; callIds: string[]; results: ToolMessage[] }
+    >();
+    for (let i = 0; i < history.length; i++) {
+      const issuer = history[i];
+      if (issuer.role !== "assistant" || otherIds.has(issuer.id) || duplicates.has(issuer.id)) {
+        continue;
+      }
+      const callIds = issuedCallIds(issuer);
+      if (!callIds.length) continue;
+      const open = new Set(callIds);
+      if (open.size !== callIds.length) continue;
+
+      const results: ToolMessage[] = [];
+      for (let j = i + 1; j < history.length; j++) {
+        const result = history[j];
+        if (result.role === "activity" || result.role === "reasoning") continue;
+        if (result.role !== "tool") break;
+        if (duplicates.has(result.id) || !open.delete(result.toolCallId)) {
+          results.length = 0;
+          break;
+        }
+        results.push(result);
+      }
+      if (results.length) batches.set(results[0].id, { issuer, callIds, results });
+    }
+    return batches;
+  };
+
+  // Call IDs can repeat across turns. Only the same adjacent, uniquely identified
+  // result batch in both histories establishes a replacement's position.
+  const previousBatches = batchesByResultId(previous, snapshotMap);
+  if (!previousBatches.size) return replacements;
+  for (const [anchorId, next] of batchesByResultId(snapshot, previousIds)) {
+    const old = previousBatches.get(anchorId);
+    if (
+      old &&
+      old.callIds.length === next.callIds.length &&
+      old.callIds.every((id, i) => id === next.callIds[i]) &&
+      old.results.length === next.results.length &&
+      old.results.every(
+        (result, i) =>
+          result.id === next.results[i].id && result.toolCallId === next.results[i].toolCallId,
+      )
+    ) {
+      replacements.set(old.issuer.id, next.issuer);
+    }
+  }
+  return replacements;
+}
+
 /**
  * Move each tool result that has drifted away from its call to sit right
  * after the assistant message that issued it — usually back to an earlier
@@ -1364,11 +1435,15 @@ const applyEvents = (
                   : ownedActivityTypes !== null && !snapshotHasActivity)) ||
               (m.role === "reasoning" && !snapshotHasReasoning);
 
+            const replacements = snapshotToolCallReplacements(messages, newMessages, snapshotMap);
+
             // A matching ID updates even when this snapshot cannot delete that
             // activity type. Authority applies only to messages omitted from it.
             messages = messages
-              .filter((m) => snapshotMap.has(m.id) || isPreservedClientOnly(m))
-              .map((m) => snapshotMap.get(m.id) ?? m);
+              .filter(
+                (m) => snapshotMap.has(m.id) || replacements.has(m.id) || isPreservedClientOnly(m),
+              )
+              .map((m) => snapshotMap.get(m.id) ?? replacements.get(m.id) ?? m);
 
             const existingIds = new Set(messages.map((m) => m.id));
             for (const snapshotMsg of newMessages) {
