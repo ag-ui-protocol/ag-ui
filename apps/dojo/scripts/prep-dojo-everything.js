@@ -186,6 +186,12 @@ const ALL_TARGETS = {
     name: "Cloudflare Agents",
     cwd: path.join(integrationsRoot, "community/cloudflare-agents/typescript/examples"),
   },
+  "cli-agent-orchestrator": {
+    // The stub server has no dependencies; this only checks that it parses.
+    command: "node --check scripts/ci-stub-server.mjs",
+    name: "CLI Agent Orchestrator (stub)",
+    cwd: path.join(integrationsRoot, "cli-agent-orchestrator"),
+  },
   "microsoft-agent-framework-python": {
     command: "uv sync",
     name: "Microsoft Agent Framework (Python)",
