@@ -196,6 +196,11 @@ const LANES = {
     // `npm: ["@ag-ui/cloudflare-agents"]` with the examples dir as npmRoots.
     note: "the withAGUI release of @ag-ui/cloudflare-agents is not on npm yet; the Worker links it from this checkout",
   },
+  "cli-agent-orchestrator": {
+    // The Dojo runs the stub server (integrations/cli-agent-orchestrator/scripts/ci-stub-server.mjs),
+    // which has no dependencies, and the client is a source-only workspace package.
+    note: "no release to switch to: the lane runs a dependency-free stub of cao-server and the in-repo client",
+  },
   "claude-managed-agents-python": {
     python: {
       dir: "integrations/claude-managed-agents/python/examples",
