@@ -13,7 +13,7 @@ set -u
 
 # The scenarios name their ports; a CAO_PORT in the caller's environment must
 # not change them. Each command below sets the one it needs (9898 or 9899).
-unset CAO_PORT
+unset CAO_PORT PORT
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 RUN_LOCAL="$SCRIPT_DIR/run-local.sh"
@@ -161,6 +161,18 @@ check "the first run's directory and server are gone" test ! -e "$A_DIR" -a ! -e
 check "the other run's server and directory are untouched" test -d "$C_DIR" -a -e "$TMPDIR/port.9899"
 check "tmux was only asked about the first run's session, exactly" test "$(grep -c . "$TMPDIR/tmux.calls")" -ge 1 -a -z "$(grep -v -- "-t =$A_SESSION\$" "$TMPDIR/tmux.calls")"
 "$RUN_LOCAL" --down "$C_DIR" >/dev/null 2>&1
+
+echo "== PORT is honoured when CAO_PORT is not set, and CAO_PORT wins when both are"
+PORT=9899 "$RUN_LOCAL" >"$ROOT/p.out" 2>&1; rp=$?
+P_DIR="$(field RUN_DIR "$ROOT/p.out")"
+check "a run with only PORT succeeded" test "$rp" -eq 0
+check "it used PORT" test "$(field CAO_URL "$ROOT/p.out")" = "http://127.0.0.1:9899" -a -e "$TMPDIR/port.9899"
+"$RUN_LOCAL" --down "$P_DIR" >/dev/null 2>&1
+PORT=9899 CAO_PORT=9898 "$RUN_LOCAL" >"$ROOT/q.out" 2>&1; rq=$?
+Q_DIR="$(field RUN_DIR "$ROOT/q.out")"
+check "a run with both succeeded" test "$rq" -eq 0
+check "CAO_PORT won" test "$(field CAO_URL "$ROOT/q.out")" = "http://127.0.0.1:9898"
+"$RUN_LOCAL" --down "$Q_DIR" >/dev/null 2>&1
 
 echo "== the workdir is inside the run dir, so --down under another TMPDIR removes it"
 world
