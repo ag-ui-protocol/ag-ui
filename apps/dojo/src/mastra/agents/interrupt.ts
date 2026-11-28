@@ -4,8 +4,8 @@ import { scheduleMeetingTool } from "../tools";
 import { getStorage } from "../storage";
 
 // Demonstrates Mastra's native suspend/resume HITL bridged onto AG-UI's
-// `on_interrupt` flow. The agent calls `schedule_meeting`, which suspends; the
-// @ag-ui/mastra adapter emits a CUSTOM `on_interrupt` event; CopilotKit's v2
+// interrupt flow. The agent calls `schedule_meeting`, which suspends; the
+// @ag-ui/mastra adapter ends the run with an interrupt outcome; CopilotKit's v2
 // `useInterrupt` hook renders a time picker and resumes the tool. Resume works
 // for both LOCAL and REMOTE Mastra agents (the remote path round-trips the
 // resume over @mastra/client-js' resumeStream, OSS-380), so this is wired for
@@ -20,7 +20,9 @@ The \`schedule_meeting\` tool pauses execution and shows the user a time picker.
   // Cast: a tool with concrete suspend/resume schemas is not structurally
   // assignable to Mastra's `ToolAction<..., unknown, unknown, ...>` tools map
   // (generic variance). Runtime behavior is unaffected.
-  tools: { schedule_meeting: scheduleMeetingTool as any },
+  tools: {
+    schedule_meeting: scheduleMeetingTool,
+  } as unknown as ConstructorParameters<typeof Agent>[0]["tools"],
   memory: new Memory({
     storage: getStorage(),
   }),

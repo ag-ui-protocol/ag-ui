@@ -9,7 +9,8 @@
     "rawRepresentation": {
       "type": "RUN_STARTED",
       "threadId": "thread_Id_1",
-      "runId": "run_Id_1"
+      "runId": "run_Id_1",
+      "protocolVersion": "1.0"
     }
   },
   {
@@ -26,6 +27,7 @@
       }
     ],
     "responseId": "run_Id_1",
+    "messageId": "call_Id_1",
     "rawRepresentation": {
       "type": "TOOL_CALL_END",
       "toolCallId": "call_Id_1",
@@ -80,6 +82,7 @@
       }
     ],
     "responseId": "run_Id_1",
+    "messageId": "call_Id_2",
     "rawRepresentation": {
       "type": "TOOL_CALL_END",
       "toolCallId": "call_Id_2",
@@ -130,6 +133,7 @@
       }
     ],
     "responseId": "run_Id_1",
+    "messageId": "call_Id_1",
     "rawRepresentation": {
       "type": "TOOL_CALL_RESULT",
       "messageId": "call_Id_1",
@@ -181,6 +185,7 @@
       }
     ],
     "responseId": "run_Id_1",
+    "messageId": "call_Id_2",
     "rawRepresentation": {
       "type": "TOOL_CALL_RESULT",
       "messageId": "call_Id_2",
@@ -1493,7 +1498,48 @@
       "runId": "run_Id_1",
       "outcome": {
         "type": "success"
+      },
+      "usage": [
+        {
+          "inputTokens": 495,
+          "outputTokens": 488,
+          "totalTokens": 983,
+          "reasoningTokens": 384,
+          "cachedInputTokens": 0
+        }
+      ]
+    }
+  },
+  {
+    "role": "assistant",
+    "contents": [
+      {
+        "$type": "usage",
+        "details": {
+          "inputTokenCount": 495,
+          "outputTokenCount": 488,
+          "cachedInputTokenCount": 0,
+          "reasoningTokenCount": 384
+        }
       }
+    ],
+    "responseId": "run_Id_1",
+    "rawRepresentation": {
+      "type": "RUN_FINISHED",
+      "threadId": "thread_Id_1",
+      "runId": "run_Id_1",
+      "outcome": {
+        "type": "success"
+      },
+      "usage": [
+        {
+          "inputTokens": 495,
+          "outputTokens": 488,
+          "totalTokens": 983,
+          "reasoningTokens": 384,
+          "cachedInputTokens": 0
+        }
+      ]
     }
   }
 ]

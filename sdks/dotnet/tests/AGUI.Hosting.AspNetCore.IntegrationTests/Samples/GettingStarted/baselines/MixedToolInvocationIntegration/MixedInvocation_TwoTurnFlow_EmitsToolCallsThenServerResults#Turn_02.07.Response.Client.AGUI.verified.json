@@ -2,7 +2,8 @@
   {
     "type": "RUN_STARTED",
     "threadId": "thread_Id_1",
-    "runId": "run_Id_2"
+    "runId": "run_Id_2",
+    "protocolVersion": "1.0"
   },
   {
     "type": "TOOL_CALL_RESULT",
@@ -880,6 +881,15 @@
     "runId": "run_Id_2",
     "outcome": {
       "type": "success"
-    }
+    },
+    "usage": [
+      {
+        "inputTokens": 243,
+        "outputTokens": 172,
+        "totalTokens": 415,
+        "reasoningTokens": 128,
+        "cachedInputTokens": 0
+      }
+    ]
   }
 ]
