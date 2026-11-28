@@ -55,7 +55,7 @@ what is being asked.
    ```
 
    Each run gets its own temp directory and its own `cao-server` on `127.0.0.1:9898`
-   (`CAO_PORT` changes it; the script refuses a port that is taken), with `CAO_AGUI_ENABLED=1` and
+   (`CAO_PORT` changes it, and `PORT` does when `CAO_PORT` is unset; the script refuses a port that is taken), with `CAO_AGUI_ENABLED=1` and
    CAO state (database, profiles) kept inside that directory. Only the agent this run launches can
    raise an approval. On a shared tmux server, the Dojo's fleet snapshot can still list the names
    and ids of other `cao-` sessions, but never their prompts or output. The script installs the [`agui-approver`](agui-approver.md)
@@ -117,6 +117,12 @@ what is being asked.
    nothing is left in your own CAO profile store.
 
 ## Check it yourself
+
+Two checks cover this integration. The CI spec,
+`apps/dojo/e2e/tests/cliAgentOrchestratorTests/toolApprovalPage.spec.ts`, runs against
+`scripts/ci-stub-server.mjs`, a stub that plays CAO's interrupt and resume shapes. It tests the Dojo
+page against CAO's contract and needs no CAO, tmux or coding CLI. `scripts/e2e-local.sh`, below,
+tests a real Claude Code CLI behind a real cao-server.
 
 `scripts/e2e-local.sh` runs steps 2 to 7 unattended in a headless browser: approve, reject, a
 message with nothing pending, and two approvals whose first answer is dropped, once before it

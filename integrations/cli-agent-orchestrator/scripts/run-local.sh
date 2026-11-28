@@ -13,11 +13,14 @@
 #
 # Environment:
 #   CAO_PORT   default 9898. Loopback only: cao-server has no authentication.
+#   PORT       used when CAO_PORT is not set, as the Dojo scripts do.
 #
 # Written for bash 3.2, which is what macOS ships.
 set -euo pipefail
 
-PORT="${CAO_PORT:-9898}"
+# CAO has no authentication, so its trust model is localhost only: the server
+# below always binds 127.0.0.1, and only the port is configurable.
+PORT="${CAO_PORT:-${PORT:-9898}}"
 PROFILE="agui-approver"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROFILE_FILE="$SCRIPT_DIR/../agui-approver.md"
