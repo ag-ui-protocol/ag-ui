@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from ag_ui.core import EventType, RunAgentInput, UserMessage
 
-from ag_ui_strands.agent import StrandsAgent
+from ag_ui_strands.agent import StrandsAgent, _bounded_debug_preview
 from ag_ui_strands.config import StrandsAgentConfig
 
 
@@ -163,3 +163,31 @@ async def test_debug_enabled_avoids_custom_repr_and_full_bytes_formatting(
     assert len(received_logs[0]) < 500
     assert "<_ReprSpy>" in received_logs[1]
     assert "<_ReprSpy>" in received_logs[2]
+
+
+async def test_debug_enabled_handles_live_and_released_memoryview(
+    caplog: pytest.LogCaptureFixture,
+):
+    """Released memoryview instances must not raise ValueError during DEBUG preview."""
+    live_view = memoryview(b"test")
+    released_view = memoryview(b"test")
+    released_view.release()
+
+    assert _bounded_debug_preview(live_view) == "<memoryview nbytes=4>"
+    assert _bounded_debug_preview({"result": released_view}) == "{'result': <released memoryview>}"
+
+    events_to_stream: list[dict[str, Any]] = [
+        {"data": "ok", "live": live_view},
+        {"result": {"view": released_view}},
+    ]
+    agent = _make_agent(events_to_stream)
+    with caplog.at_level(logging.DEBUG, logger="ag_ui_strands.agent"):
+        emitted = [e async for e in agent.run(_make_input())]
+
+    assert any(e.type == EventType.RUN_FINISHED for e in emitted)
+    received_logs = [
+        r.getMessage() for r in caplog.records if r.getMessage().startswith("Received event:")
+    ]
+    assert len(received_logs) == 2
+    assert "<memoryview nbytes=4>" in received_logs[0]
+    assert "<released memoryview>" in received_logs[1]

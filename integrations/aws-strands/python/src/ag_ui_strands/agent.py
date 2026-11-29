@@ -100,7 +100,11 @@ def _bounded_debug_preview(
             return f"<{type_name} len={raw_len} {bytes(value)!r}>"
         return f"<{type_name} len={raw_len} {bytes(value[:12])!r}...>"
     if isinstance(value, memoryview):
-        return f"<memoryview nbytes={value.nbytes}>"
+        try:
+            nbytes = value.nbytes
+        except ValueError:
+            return "<released memoryview>"
+        return f"<memoryview nbytes={nbytes}>"
 
     if value_type in (dict, list, tuple, set, frozenset):
         obj_id = id(value)
