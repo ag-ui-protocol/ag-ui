@@ -88,7 +88,7 @@ describe("peer dependency floors (#2418)", () => {
     });
   });
 
-  it("imports @mastra/client-js for types only, so local agents load without it", () => {
+  it("imports @mastra/client-js for types only, except on demand in mastra.ts, so local agents load without it", () => {
     const srcDir = join(__dirname, "..");
     const sourceFiles = (dir: string): string[] =>
       readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -97,13 +97,21 @@ describe("peer dependency floors (#2418)", () => {
           return entry.name === "__tests__" ? [] : sourceFiles(path);
         return entry.name.endsWith(".ts") ? [path] : [];
       });
-    // Value imports and re-exports, bare side-effect imports, require() and import().
+    // Value imports and re-exports, bare side-effect imports and require().
     const valueImport =
-      /(?:import|export)\s+(?!type\s)[^;]*?from\s+["']@mastra\/client-js["']|import\s*["']@mastra\/client-js["']|(?:require|import)\(\s*["']@mastra\/client-js["']\s*\)/;
+      /(?:import|export)\s+(?!type\s)[^;]*?from\s+["']@mastra\/client-js["']|import\s*["']@mastra\/client-js["']|require\(\s*["']@mastra\/client-js["']\s*\)/;
+    // The remote capability probe in mastra.ts loads MastraClient on demand. It
+    // only runs for remote agents, which already need @mastra/client-js.
+    const dynamicImport = /import\(\s*["']@mastra\/client-js["']\s*\)/;
+    const probeFile = join(srcDir, "mastra.ts");
 
-    const offenders = sourceFiles(srcDir).filter((file) =>
-      valueImport.test(readFileSync(file, "utf8")),
-    );
+    const offenders = sourceFiles(srcDir).filter((file) => {
+      const source = readFileSync(file, "utf8");
+      return (
+        valueImport.test(source) ||
+        (file !== probeFile && dynamicImport.test(source))
+      );
+    });
 
     expect(offenders).toEqual([]);
   });

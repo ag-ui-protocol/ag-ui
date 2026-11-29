@@ -1860,6 +1860,8 @@ export class MastraAgent extends AbstractAgent {
       const endpoint = `${options.baseUrl.replace(/\/$/, "")}${path}`;
       const dial = options.fetch ?? fetch;
       const timeout = AbortSignal.timeout(2_000);
+      // Loaded on demand, so apps with only local agents don't need @mastra/client-js.
+      const { MastraClient } = await import("@mastra/client-js");
       const client = new MastraClient({
         ...options,
         // Mastra reserves its built-in API prefix, so this is a custom route
