@@ -629,12 +629,22 @@ describe("parseProtoStream", () => {
     );
     const bytes = concatBytes(frames);
     const { chunk$, received, errors } = openProtoStream();
+    const setSpy = vi.spyOn(Uint8Array.prototype, "set");
+    const copyWithinSpy = vi.spyOn(Uint8Array.prototype, "copyWithin");
     const sliceSpy = vi.spyOn(Uint8Array.prototype, "slice");
 
     try {
       chunk$.next({ type: HttpEventType.DATA, data: bytes });
       chunk$.complete();
 
+      const setBytes = setSpy.mock.calls.reduce((total, [source]) => total + source.length, 0);
+      const movedBytes = copyWithinSpy.mock.calls.reduce(
+        (total, [_target, start = 0, end], index) => {
+          const buffer = copyWithinSpy.mock.contexts[index] as Uint8Array;
+          return total + Math.max(0, (end ?? buffer.length) - start);
+        },
+        0,
+      );
       const slicedBytes = sliceSpy.mock.results.reduce(
         (total, result) => total + (result.value?.length ?? 0),
         0,
@@ -642,8 +652,12 @@ describe("parseProtoStream", () => {
       expect(errors).toHaveLength(0);
       expect(received).toHaveLength(frames.length);
       expect((received[99] as TextMessageContentEvent).delta).toContain("99:");
-      expect(slicedBytes).toBeLessThan(bytes.length * 8);
+      const copiedBytes = setBytes + movedBytes + slicedBytes;
+      expect(copiedBytes).toBeGreaterThanOrEqual(bytes.length);
+      expect(copiedBytes).toBeLessThan(bytes.length * 8);
     } finally {
+      setSpy.mockRestore();
+      copyWithinSpy.mockRestore();
       sliceSpy.mockRestore();
     }
   });
