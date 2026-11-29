@@ -1,0 +1,195 @@
+---
+title: AG2 quickstart
+description: Serve an AG2 agent over AG-UI 1.0 and connect it from an AG-UI frontend.
+---
+
+[AG2](https://ag2.ai/) (formerly AutoGen) speaks AG-UI 1.0 natively since
+1.1.2 through `ag2.ag_ui.AGUIStream`. No server-side adapter package is needed:
+an AG2 `Agent` becomes an AG-UI event stream directly. On the frontend, use
+`@ag-ui/ag2`'s `Ag2Agent`, or the generic `HttpAgent`, pointed at that endpoint.
+
+## Prerequisites
+
+- Python 3.11 or newer and an OpenAI API key (or the credentials for another
+  AG2-supported model provider)
+- AG2 1.1.2 or newer with the `ag-ui` extra
+- Node.js 20 or newer for the frontend, with `@ag-ui/client` 1.x
+
+## Install the backend
+
+```bash
+pip install "ag2[ag-ui,openai]>=1.1.2,<2" fastapi uvicorn
+```
+
+`ag2[ag-ui]` installs the `ag-ui-protocol` 1.x Python SDK, so the server and a
+frontend on `@ag-ui/*` 1.0 speak the same protocol version.
+
+## Minimal server
+
+Create `run_ag_ui.py`:
+
+```python
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+
+from ag2 import Agent
+from ag2.ag_ui import AGUIStream, read_run_input
+from ag2.config import OpenAICompletionsConfig
+
+agent = Agent(
+    name="support_bot",
+    prompt="You help users with billing questions.",
+    config=OpenAICompletionsConfig(model="gpt-4o-mini"),
+)
+
+stream = AGUIStream(agent)
+app = FastAPI()
+
+
+@app.get("/chat")
+@app.get("/chat/capabilities")
+async def capabilities() -> JSONResponse:
+    return JSONResponse(stream.capabilities().model_dump(by_alias=True, exclude_none=True))
+
+
+@app.post("/chat")
+async def run_agent(request: Request) -> Response:
+    try:
+        message = read_run_input(await request.body())
+    except ValueError:
+        return JSONResponse({"error": "invalid AG-UI RunAgentInput body"}, status_code=400)
+    return StreamingResponse(
+        stream.dispatch(message, accept=request.headers.get("accept")),
+        media_type="text/event-stream",
+    )
+```
+
+Read the POST body with `read_run_input` rather than declaring a `RunAgentInput`
+parameter. A newer client can send a role or content part this server does not
+recognise; FastAPI would reject the whole request with `422`, while
+`read_run_input` strips it and still serves the run. Responses are always SSE
+(`text/event-stream`), whatever the client's `Accept` header says.
+
+Start it:
+
+```bash
+export OPENAI_API_KEY="your-api-key"
+uvicorn run_ag_ui:app --reload --port 8000
+```
+
+If you do not need custom auth, logging, or middleware around the endpoint,
+`AGUIStream.build_asgi()` builds it for you. Add it as a **route**, not a mount:
+mounting at `/chat` serves `/chat/` and answers a `POST` to `/chat` with a
+`307` redirect that many clients will not follow.
+
+```python
+from ag2 import Agent
+from ag2.ag_ui import AGUIStream
+from ag2.config import OpenAICompletionsConfig
+from fastapi import FastAPI
+from starlette.routing import Route
+
+agent = Agent(
+    name="support_bot",
+    prompt="You help users with billing questions.",
+    config=OpenAICompletionsConfig(model="gpt-4o-mini"),
+)
+stream = AGUIStream(agent)
+endpoint = stream.build_asgi()
+app = FastAPI()
+app.routes.append(Route("/chat", endpoint))
+app.routes.append(Route("/chat/capabilities", endpoint))
+```
+
+## Check the endpoint
+
+Capabilities first, then a run:
+
+```bash
+curl http://127.0.0.1:8000/chat/capabilities
+
+curl -N -X POST http://127.0.0.1:8000/chat \
+  -H "Content-Type: application/json" \
+  -H "Accept: text/event-stream" \
+  -d '{
+    "threadId": "thread-1",
+    "runId": "run-1",
+    "protocolVersion": "1.0",
+    "messages": [{"id": "m1", "role": "user", "content": "Hello"}],
+    "state": {},
+    "context": [],
+    "tools": []
+  }'
+```
+
+The response is a stream of events ending in exactly one `RUN_STARTED` and one
+`RUN_FINISHED` or `RUN_ERROR`:
+
+```text
+data: {"type":"RUN_STARTED","threadId":"thread-1","runId":"run-1",...}
+data: {"type":"TEXT_MESSAGE_CHUNK","delta":"Hello! How can I help?",...}
+data: {"type":"RUN_FINISHED","threadId":"thread-1","runId":"run-1",...}
+```
+
+A failure inside a run is reported as `RUN_ERROR` on the already-open response
+and logged on the `ag2.ag_ui` logger; `dispatch` does not re-raise it. Watch
+that logger rather than your endpoint's exception handler.
+
+## Connect from TypeScript
+
+`@ag-ui/ag2` provides `Ag2Agent`, a thin `HttpAgent` subclass that points at an
+AG2 endpoint:
+
+```bash
+npm install @ag-ui/ag2 @ag-ui/client
+```
+
+```typescript
+import { Ag2Agent } from "@ag-ui/ag2";
+
+const agent = new Ag2Agent({ url: "http://localhost:8000/chat" });
+
+const result = await agent.runAgent({
+  messages: [{ role: "user", content: "Hello!" }],
+});
+```
+
+Any generic AG-UI `HttpAgent` can target the same URL:
+
+```typescript
+import { HttpAgent } from "@ag-ui/client";
+
+const agent = new HttpAgent({ url: "http://localhost:8000/chat" });
+await agent.runAgent({ messages: [{ role: "user", content: "Hello!" }] });
+```
+
+Use the URL your server actually serves - the [AG2 sample](https://github.com/ag2ai/ag2-samples)
+uses `/weather/`, while the server above uses `/chat`. Keep the agent on the
+server side; never import AG2 modules into a browser bundle.
+
+## Supported AG-UI features
+
+AG2 1.0 support includes:
+
+- Streaming text events (`TEXT_MESSAGE_START`, `TEXT_MESSAGE_CONTENT`,
+  `TEXT_MESSAGE_END`, `TEXT_MESSAGE_CHUNK`)
+- Backend tool-call lifecycle events and frontend-tool dispatch from
+  `RunAgentInput.tools`
+- Shared-state snapshots (`STATE_SNAPSHOT`) and application context
+  (`RunAgentInput.context`)
+- Human input checkpoints and run interrupts: a run ends with an `interrupt`
+  outcome and resumes on a later run of the same thread
+- Tool-call approval through the same interrupt lifecycle
+- Tool results with text, image, audio, video, document, and provider file
+  content parts
+- Delegations as AG-UI subagent events (`SUBAGENT_STARTED`,
+  `SUBAGENT_FINISHED`, `SUBAGENT_ERROR`)
+- Capability discovery on `GET`, protocol version on `RUN_STARTED`, token usage
+  on the terminating event, and stripping of unknown fields from newer clients
+
+## More examples
+
+- [AG2 in the AG-UI Dojo](https://dojo.ag-ui.com/ag2/feature/agentic_chat?openCopilot=true)
+- [AG2 AG-UI documentation](https://docs.ag2.ai/latest/docs/user-guide/ag-ui/)
+- [ag2ai/ag2-samples](https://github.com/ag2ai/ag2-samples) - full server and UI,
+  including sub-agents, shared state, and human approval
