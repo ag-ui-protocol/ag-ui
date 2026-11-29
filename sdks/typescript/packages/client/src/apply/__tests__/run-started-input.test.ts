@@ -413,4 +413,67 @@ describe("RunStartedEvent with input.messages", () => {
     expect(result2.newMessages[0].id).toBe("msg-2");
     expect(result2.newMessages[1].id).toBe("msg-3");
   });
+
+  it("does not mutate the caller's RUN_STARTED input messages when deltas arrive", async () => {
+    const agent = new TestAgent({
+      threadId: "test-thread",
+      initialMessages: [],
+    });
+
+    const inputMessage = {
+      id: "msg-echo",
+      role: "assistant",
+      content: "partial",
+    } as Message;
+
+    let echo: Message | undefined;
+    const subscriber: AgentSubscriber = {
+      onRunStartedEvent: ({ event }) => {
+        echo = event.input.messages[0];
+      },
+    };
+
+    agent.setEvents([
+      {
+        type: EventType.RUN_STARTED,
+        threadId: "test-thread",
+        runId: "run-1",
+        input: {
+          threadId: "test-thread",
+          runId: "run-1",
+          messages: [inputMessage],
+          tools: [],
+          context: [],
+          state: {},
+          forwardedProps: {},
+        },
+      } as RunStartedEvent,
+      {
+        type: EventType.TEXT_MESSAGE_START,
+        messageId: "msg-echo",
+        role: "assistant",
+      } as TextMessageStartEvent,
+      {
+        type: EventType.TEXT_MESSAGE_CONTENT,
+        messageId: "msg-echo",
+        delta: "more",
+      } as TextMessageContentEvent,
+      {
+        type: EventType.TEXT_MESSAGE_END,
+        messageId: "msg-echo",
+      } as TextMessageEndEvent,
+      {
+        type: EventType.RUN_FINISHED,
+        threadId: "test-thread",
+        runId: "run-1",
+      } as RunFinishedEvent,
+    ]);
+
+    await agent.runAgent({ runId: "run-1" }, subscriber);
+
+    expect(echo).toBeDefined();
+    expect(echo).not.toBe(inputMessage);
+    expect(echo!.content).toBe("partial");
+    expect(agent.messages[0].content).toBe("partialmore");
+  });
 });

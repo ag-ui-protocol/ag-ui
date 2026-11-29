@@ -1614,19 +1614,23 @@ const applyEvents = (
             if (runStartedEvent.input?.messages) {
               // Add messages that aren't already present (checked by ID)
               for (const rawMessage of runStartedEvent.input.messages) {
+                if (lookup.find(messages, rawMessage.id)) continue;
+
+                // Copied on intake, like the MESSAGES_SNAPSHOT merge above:
+                // later deltas edit the working message in place and must not
+                // mutate the caller's RUN_STARTED echo. Clone only messages we
+                // insert, so the cost stays proportional to the echo rather
+                // than to every event in the run.
+                let message = structuredClone_(rawMessage);
                 // Same null-as-absent rule as the snapshot merge above.
-                let message = rawMessage;
-                if ((rawMessage as { subagentRunId?: string | null }).subagentRunId === null) {
-                  const copy = { ...rawMessage } as typeof rawMessage & {
+                if ((message as { subagentRunId?: string | null }).subagentRunId === null) {
+                  const copy = { ...message } as typeof message & {
                     subagentRunId?: string | null;
                   };
                   delete copy.subagentRunId;
-                  message = copy as typeof rawMessage;
+                  message = copy as typeof message;
                 }
-                const existingMessage = lookup.find(messages, message.id);
-                if (!existingMessage) {
-                  messages.push(message);
-                }
+                messages.push(message);
               }
 
               // Apply mutation to emit the updated messages
