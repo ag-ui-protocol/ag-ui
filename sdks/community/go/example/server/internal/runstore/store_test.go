@@ -190,3 +190,49 @@ func TestConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestPausedWireMetadataHasIndependentSaveAndLoadOwnership(t *testing.T) {
+	s := New()
+	saved := testSaved("hi")
+	newMetadata := func() aguitypes.Metadata {
+		return aguitypes.Metadata{"items": []any{map[string]any{"nested": aguitypes.Metadata{"value": "original", "null": nil}}}}
+	}
+	saved.WireMessages[0].Metadata = newMetadata()
+	saved.WireMessages = append(saved.WireMessages, aguitypes.Message{
+		ID: "owner", Role: aguitypes.RoleAssistant,
+		ToolCalls: []aguitypes.ToolCall{{ID: "c1", Metadata: newMetadata()}},
+	})
+	nested := func(m aguitypes.Metadata) aguitypes.Metadata {
+		return m["items"].([]any)[0].(map[string]any)["nested"].(aguitypes.Metadata)
+	}
+	mutate := func(wire []aguitypes.Message) {
+		for _, m := range []aguitypes.Metadata{wire[0].Metadata, wire[1].ToolCalls[0].Metadata} {
+			m["extra"] = true
+			nested(m)["value"] = "changed"
+			delete(nested(m), "null")
+		}
+	}
+	check := func(wire []aguitypes.Message, step string) {
+		t.Helper()
+		for i, m := range []aguitypes.Metadata{wire[0].Metadata, wire[1].ToolCalls[0].Metadata} {
+			value := nested(m)
+			null, hasNull := value["null"]
+			if len(m) != 1 || value["value"] != "original" || !hasNull || null != nil {
+				t.Errorf("%s metadata %d leaked a mutation: %#v", step, i, m)
+			}
+		}
+	}
+	s.Save("k", saved)
+	mutate(saved.WireMessages)
+	first, ok := s.Load("k")
+	if !ok {
+		t.Fatal("missing paused run")
+	}
+	check(first.WireMessages, "save")
+	mutate(first.WireMessages)
+	second, ok := s.Load("k")
+	if !ok {
+		t.Fatal("missing paused run")
+	}
+	check(second.WireMessages, "load")
+}

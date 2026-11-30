@@ -23,7 +23,7 @@ func supportsVision(provider string) bool {
 func toEinoMessages(in []aguitypes.Message, provider string) []*schema.Message {
 	vision := supportsVision(provider)
 	out := make([]*schema.Message, 0, len(in))
-	for _, m := range in {
+	for _, m := range providerHistory(in) {
 		switch m.Role {
 		case aguitypes.RoleUser:
 			if vision {
@@ -50,6 +50,85 @@ func toEinoMessages(in []aguitypes.Message, provider string) []*schema.Message {
 		}
 	}
 	return out
+}
+
+// providerHistory keeps a completed tool exchange contiguous for model providers.
+// The wire snapshot instead orders message spans by their streaming appearance:
+// late assistant text can sit between the tool owner and the results. Only the
+// provider sees this reordered view, and only for complete, unambiguous groups.
+func providerHistory(in []aguitypes.Message) []aguitypes.Message {
+	var out []aguitypes.Message
+	copied := 0
+	for i := 0; i < len(in); i++ {
+		if in[i].Role != aguitypes.RoleAssistant || len(in[i].ToolCalls) == 0 {
+			continue
+		}
+		start := i + 1
+		end := interleavedToolResultsEnd(in[i].ToolCalls, in[start:])
+		if end == 0 {
+			continue
+		}
+		end += start
+		if out == nil {
+			out = make([]aguitypes.Message, 0, len(in))
+		}
+		out = append(out, in[copied:start]...)
+		for _, m := range in[start:end] {
+			if m.Role == aguitypes.RoleTool {
+				out = append(out, m)
+			}
+		}
+		for _, m := range in[start:end] {
+			if m.Role != aguitypes.RoleTool {
+				out = append(out, m)
+			}
+		}
+		copied = end
+		i = end - 1
+	}
+	if out == nil {
+		return in
+	}
+	return append(out, in[copied:]...)
+}
+
+// interleavedToolResultsEnd returns the exclusive end of a matching result block
+// with interleaved assistant text, or zero if no repair is needed. Never search
+// past another tool owner, a new turn, or an unrelated/duplicate result.
+func interleavedToolResultsEnd(calls []aguitypes.ToolCall, rest []aguitypes.Message) int {
+	pending := make(map[string]bool, len(calls))
+	for _, call := range calls {
+		if call.ID == "" || pending[call.ID] {
+			return 0
+		}
+		pending[call.ID] = true
+	}
+	sawText := false
+	for i, m := range rest {
+		switch m.Role {
+		case aguitypes.RoleAssistant:
+			if len(m.ToolCalls) != 0 {
+				return 0
+			}
+			sawText = true
+		case aguitypes.RoleReasoning, aguitypes.RoleActivity:
+			// Neither role is sent to the model.
+		case aguitypes.RoleTool:
+			if !pending[m.ToolCallID] {
+				return 0
+			}
+			delete(pending, m.ToolCallID)
+			if len(pending) == 0 {
+				if sawText {
+					return i + 1
+				}
+				return 0
+			}
+		default:
+			return 0
+		}
+	}
+	return 0
 }
 
 // messageText returns the message's text. ContentString applies to plain string

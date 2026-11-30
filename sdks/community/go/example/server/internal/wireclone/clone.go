@@ -6,7 +6,7 @@ import (
 )
 
 // Messages returns an application-owned wire transcript. It preserves typed
-// multimodal content while recursively copying its JSON-shaped mutable values.
+// multimodal content while recursively copying JSON-shaped content and metadata.
 // Missing message IDs are assigned once at the ownership boundary.
 func Messages(in []aguitypes.Message) []aguitypes.Message {
 	out := make([]aguitypes.Message, len(in))
@@ -15,7 +15,11 @@ func Messages(in []aguitypes.Message) []aguitypes.Message {
 		if out[i].ID == "" {
 			out[i].ID = aguievents.GenerateMessageID()
 		}
+		out[i].Metadata = jsonMap(in[i].Metadata)
 		out[i].ToolCalls = append([]aguitypes.ToolCall(nil), in[i].ToolCalls...)
+		for j := range out[i].ToolCalls {
+			out[i].ToolCalls[j].Metadata = jsonMap(in[i].ToolCalls[j].Metadata)
+		}
 		if parts, ok := in[i].Content.([]aguitypes.InputContent); ok {
 			out[i].Content = inputContents(parts)
 		} else {
@@ -41,11 +45,9 @@ func inputContents(in []aguitypes.InputContent) []aguitypes.InputContent {
 func jsonValue(value any) any {
 	switch value := value.(type) {
 	case map[string]any:
-		out := make(map[string]any, len(value))
-		for key, item := range value {
-			out[key] = jsonValue(item)
-		}
-		return out
+		return jsonMap(value)
+	case aguitypes.Metadata:
+		return jsonMap(value)
 	case []any:
 		out := make([]any, len(value))
 		for i := range value {
@@ -55,4 +57,15 @@ func jsonValue(value any) any {
 	default:
 		return value
 	}
+}
+
+func jsonMap[M ~map[string]any](in M) M {
+	if in == nil {
+		return nil
+	}
+	out := make(M, len(in))
+	for key, item := range in {
+		out[key] = jsonValue(item)
+	}
+	return out
 }
