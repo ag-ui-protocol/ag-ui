@@ -60,7 +60,11 @@ Key packages: `@ag-ui/core`, `@ag-ui/client`, optionally `@ag-ui/encoder` /
 
 1. Decide producer language and whether you need Dojo registration (if yes,
    also follow `ag-ui-add-integration`).
-2. Copy `server-starter` rather than inventing event ordering.
+2. Copy `server-starter` rather than inventing event ordering. In this repo
+   it lives at `integrations/server-starter/`. Downstream (skills-only
+   install), clone or browse
+   https://github.com/ag-ui-protocol/ag-ui/tree/main/integrations/server-starter
+   — or scaffold with `npx create-ag-ui-app@latest`.
 3. Declare `protocolVersion` on every `RUN_STARTED`.
 4. Verify with a client: stream shows lifecycle + message events, then
    `RUN_FINISHED`.

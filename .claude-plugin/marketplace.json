@@ -14,7 +14,7 @@
   "plugins": [
     {
       "name": "ag-ui",
-      "source": "./",
+      "source": "./plugins/ag-ui",
       "description": "Skills for building with the AG-UI protocol: events, SDKs, agents, integrations, and A2UI.",
       "version": "0.1.0",
       "category": "development",

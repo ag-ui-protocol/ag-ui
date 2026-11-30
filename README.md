@@ -239,10 +239,14 @@ AG-UI 1.0 defines 31 event types in eight families. See the [spec](https://docs.
 
 This repo ships an agent-skills plugin marketplace so coding agents can load
 project-accurate guidance (protocol events, building agents, adding
-integrations, A2UI). Skills live under [`skills/`](skills); the agent-agnostic
-catalog is [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json).
-Codex and Claude Code manifests are [`.codex-plugin/plugin.json`](.codex-plugin/plugin.json)
-and [`.claude-plugin/plugin.json`](.claude-plugin/plugin.json).
+integrations, A2UI). The `ag-ui` plugin package is under
+[`plugins/ag-ui/`](plugins/ag-ui) (skills, manifests, and assets — kept separate
+from the monorepo-root [`.mcp.json`](.mcp.json) used for local Nx/Playwright
+development). The agent-agnostic catalog is
+[`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json).
+Codex and Claude Code manifests are
+[`plugins/ag-ui/.codex-plugin/plugin.json`](plugins/ag-ui/.codex-plugin/plugin.json)
+and [`plugins/ag-ui/.claude-plugin/plugin.json`](plugins/ag-ui/.claude-plugin/plugin.json).
 
 ```bash
 npx skills add ag-ui-protocol/ag-ui

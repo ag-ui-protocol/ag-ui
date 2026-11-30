@@ -9,7 +9,7 @@
       "description": "Skills for building with the AG-UI protocol: events, SDKs, agents, integrations, and A2UI.",
       "source": {
         "source": "local",
-        "path": "./"
+        "path": "./plugins/ag-ui"
       },
       "policy": {
         "installation": "AVAILABLE",

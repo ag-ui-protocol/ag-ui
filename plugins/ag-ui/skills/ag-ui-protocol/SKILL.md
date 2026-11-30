@@ -103,7 +103,8 @@ Client coverage: `sdks/typescript/packages/client/src/verify/__tests__/verify.mu
    **integration**. Schema changes belong under `spec/` with regeneration.
 2. Locate the matching event family in `docs/spec/1.0/events/` before coding.
 3. Implement against generated types; run the package tests under the SDK you
-   touched (`pnpm test` via nx in that project).
+   touched. For TypeScript packages, run `pnpm test` via nx in that project. For
+   Python SDK changes, run `python -m unittest discover tests` from `sdks/python`.
 4. If clients mis-render, check sequential-run ordering, missing
    `protocolVersion`, and null optional fields first.
 
