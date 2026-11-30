@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Streamed `STATE_SNAPSHOT` events apply the graph's channel reducers to node output (#2628). A fan-out into an `Annotated[list, operator.add]` channel now streams the accumulated list instead of the last worker's write. Each write is counted once: nested runnables and the inner nodes of a compiled subgraph are not reduced again at the parent. `messages` keeps the node's new messages as before. A reducer that raises logs a warning and the node output overwrites the value.
+- A streamed `STATE_SNAPSHOT` is a copy, so later node writes no longer change a snapshot that was already emitted.
+
 ## 0.1.0 — 2026-11-27
 
 - The packaged and Dojo FastAPI chat factories enable per-run guidance by default. Existing `LangGraphAgent` endpoints retain their current prompt handling. To enable run guidance on an existing LangChain chat graph, rebuild it with `RunGuidanceMiddleware` and serve it through an adapter with `RunGuidanceAgentMixin`. See [Run guidance for existing graphs](https://github.com/ag-ui-protocol/ag-ui/blob/82fd365149f9a8b696587bc0a597dba67f354e9b/integrations/langgraph/python/README.md#run-guidance-for-existing-graphs).

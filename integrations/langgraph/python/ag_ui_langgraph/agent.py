@@ -759,7 +759,10 @@ def is_graph_node_chain_end(event: dict, node_name: Optional[str]) -> bool:
 
     Compiled subgraphs also tag inner workers with graph:step. Those events
     live under the parent node's checkpoint_ns, so reducing them and then
-    the parent subgraph node would count the same write twice.
+    the parent subgraph node would count the same write twice. An inner
+    worker's ns has one ``|``-separated segment per graph level
+    (``child:id|child_worker:id``), so any nested ns is skipped, even when
+    the worker has the same name as the parent node.
     """
     if not node_name:
         return False
@@ -767,6 +770,8 @@ def is_graph_node_chain_end(event: dict, node_name: Optional[str]) -> bool:
     if tags and not any(isinstance(t, str) and t.startswith("graph:step:") for t in tags):
         return False
     ns = (event.get("metadata") or {}).get("langgraph_checkpoint_ns") or ""
+    if "|" in ns:
+        return False
     root_node = _checkpoint_ns_root_node(ns)
     if root_node and root_node != node_name:
         return False

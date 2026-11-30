@@ -334,15 +334,15 @@ class TestRealGraphReducerSnapshots(unittest.IsolatedAsyncioTestCase):
             for ev in emitted
             if ev is not None and getattr(ev, "type", None) == EventType.STATE_SNAPSHOT
         ]
+        # Exclude the final checkpoint snapshot, which is correct either way.
         statuses = [
             snap.get("status")
-            for snap in snapshots
+            for snap in snapshots[:-1]
             if isinstance(snap, dict) and snap.get("status")
         ]
-        self.assertIn("new", statuses)
         self.assertIn(
             "new",
-            statuses[:-1] if len(statuses) > 1 else statuses,
+            statuses,
             f"status=new must stream at node exit, not only at the final checkpoint, got {statuses!r}",
         )
 
@@ -405,9 +405,10 @@ class TestRealGraphReducerSnapshots(unittest.IsolatedAsyncioTestCase):
             for ev in emitted
             if ev is not None and getattr(ev, "type", None) == EventType.STATE_SNAPSHOT
         ]
+        # Exclude the final snapshot so only the node-exit stream counts.
         statuses = [
             snap.get("status")
-            for snap in snapshots
+            for snap in snapshots[:-1]
             if isinstance(snap, dict) and "status" in snap
         ]
         self.assertIn(
@@ -505,6 +506,20 @@ class TestRealGraphReducerSnapshots(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_compiled_subgraph_does_not_double_count_reducer_write(self):
+        # The worker shares the parent node's name in the second case, so
+        # name checks alone cannot tell the levels apart. A non-empty start
+        # pins the mirror to LangGraph's own result: the parent reduces the
+        # child's full state, so the checkpoint holds [5, 5, 1].
+        for worker_name, start in (
+            ("child_worker", []),
+            ("child", []),
+            ("child_worker", [5]),
+            ("child", [5]),
+        ):
+            with self.subTest(worker_name=worker_name, start=start):
+                await self._check_compiled_subgraph(worker_name, start)
+
+    async def _check_compiled_subgraph(self, worker_name, start):
         try:
             from typing import Annotated, TypedDict
 
@@ -527,9 +542,9 @@ class TestRealGraphReducerSnapshots(unittest.IsolatedAsyncioTestCase):
             return {"status": "done"}
 
         child = StateGraph(State)
-        child.add_node("child_worker", child_worker)
-        child.add_edge(START, "child_worker")
-        child.add_edge("child_worker", END)
+        child.add_node(worker_name, child_worker)
+        child.add_edge(START, worker_name)
+        child.add_edge(worker_name, END)
 
         parent = StateGraph(State)
         parent.add_node("child", child.compile())
@@ -539,12 +554,13 @@ class TestRealGraphReducerSnapshots(unittest.IsolatedAsyncioTestCase):
         parent.add_edge("set_status", END)
         graph = parent.compile(checkpointer=InMemorySaver())
 
+        thread_id = f"thread-subgraph-{worker_name}-{len(start)}"
         agent = LangGraphAgent(name="subgraph", graph=graph, emit_raw_events=False)
         input_data = RunAgentInput(
-            thread_id="thread-subgraph",
+            thread_id=thread_id,
             run_id="run-subgraph",
             messages=[UserMessage(id="m1", role="user", content="go")],
-            state={"plan_results": [], "status": "old"},
+            state={"plan_results": list(start), "status": "old"},
             tools=[],
             context=[],
             forwarded_props={},
@@ -555,23 +571,26 @@ class TestRealGraphReducerSnapshots(unittest.IsolatedAsyncioTestCase):
             for ev in emitted
             if ev is not None and getattr(ev, "type", None) == EventType.STATE_SNAPSHOT
         ]
-        seqs = [
-            snap.get("plan_results")
-            for snap in snapshots
-            if isinstance(snap, dict) and snap.get("plan_results")
+        saved = (
+            await graph.aget_state({"configurable": {"thread_id": thread_id}})
+        ).values["plan_results"]
+        self.assertEqual(saved, start + start + [1] if start else [1])
+
+        # Exclude the final checkpoint snapshot, which is correct either way.
+        intermediate = [
+            (snap.get("plan_results"), snap.get("status"))
+            for snap in snapshots[:-1]
+            if isinstance(snap, dict)
         ]
-        self.assertTrue(seqs, f"expected subgraph snapshots, got {snapshots!r}")
-        self.assertNotIn(
-            [1, 1],
-            seqs,
-            f"compiled subgraph must not double-count the worker write, got {seqs!r}",
-        )
-        self.assertEqual(seqs[-1], [1])
-        mid = seqs[:-1]
+        seqs = [seq for seq, _status in intermediate]
         self.assertTrue(
-            any(seq == [1] for seq in mid) or seqs == [[1]],
-            f"intermediate snapshots must include [1] without duplicating it, got {seqs!r}",
+            all(seq in (start, saved) for seq in seqs),
+            f"every streamed value must be the start or the saved state {saved!r}, got {seqs!r}",
         )
+        # The parent subgraph exit and the later status-only node both
+        # stream the saved value before the run completes.
+        self.assertIn((saved, "old"), intermediate)
+        self.assertIn((saved, "done"), intermediate)
 
 
 async def _stream_state_snapshots(agent, stream_events, initial_state):
