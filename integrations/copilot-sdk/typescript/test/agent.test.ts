@@ -409,7 +409,7 @@ describe("CopilotAgent", () => {
     ));
     const events = await run(agent, makeInput({
       runId: "r2", state: { fresh: true },
-      messages: [{ id: "u1", role: "user", content: "Say hello." }, { id: "u1", role: "user", content: "Say hello." }],
+      messages: [{ id: "u1", role: "user", content: "Say hello." }, { id: "u2", role: "user", content: "Again." }],
     }));
     expect(events.map((event) => event.type)).toEqual(["RUN_STARTED", "RUN_FINISHED"]);
     expect((agent as unknown as { threads: Map<string, { state: unknown }> }).threads.get("t1")!.state)
