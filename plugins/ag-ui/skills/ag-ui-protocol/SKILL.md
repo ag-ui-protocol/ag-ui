@@ -19,13 +19,17 @@ and the Dojo, load `ag-ui-add-integration`. For A2UI generative UI, load
 
 ## Source of truth
 
-| Artifact                 | Path                                                                    |
-| ------------------------ | ----------------------------------------------------------------------- |
-| Frozen 1.0 JSON Schema   | `spec/1.0/schema.json`                                                  |
-| Draft / next schema work | `spec/draft/`                                                           |
-| Published prose          | `docs/spec/1.0/` and `docs/spec/draft/`                                 |
-| TS generated types       | `sdks/typescript/packages/core/src/generated/types.ts`                  |
-| Python generated models  | `sdks/python/ag_ui/_generated/models.py` (re-exported via `ag_ui.core`) |
+Paths are relative to the [ag-ui](https://github.com/ag-ui-protocol/ag-ui)
+repo root. If this skill was installed alone, clone that repository (or open
+the GitHub links) to follow schema and SDK references.
+
+| Artifact                 | Path                                                   | Public |
+| ------------------------ | ------------------------------------------------------ | ------ |
+| Frozen 1.0 JSON Schema   | `spec/1.0/schema.json`                                 | [GitHub](https://github.com/ag-ui-protocol/ag-ui/blob/main/spec/1.0/schema.json) |
+| Draft / next schema work | `spec/draft/`                                          | [GitHub](https://github.com/ag-ui-protocol/ag-ui/tree/main/spec/draft) |
+| Published prose          | `docs/spec/1.0/` and `docs/spec/draft/`                | [1.0](https://github.com/ag-ui-protocol/ag-ui/tree/main/docs/spec/1.0) · [draft](https://github.com/ag-ui-protocol/ag-ui/tree/main/docs/spec/draft) |
+| TS generated types       | `sdks/typescript/packages/core/src/generated/types.ts` | [GitHub](https://github.com/ag-ui-protocol/ag-ui/blob/main/sdks/typescript/packages/core/src/generated/types.ts) |
+| Python generated models  | `sdks/python/ag_ui/_generated/models.py` (via `ag_ui.core`) | [GitHub](https://github.com/ag-ui-protocol/ag-ui/blob/main/sdks/python/ag_ui/_generated/models.py) |
 
 Regenerate SDK types from the schema with `pnpm --filter @ag-ui/spec generate`.
 Do not hand-edit generated files.
@@ -101,7 +105,9 @@ Client coverage: `sdks/typescript/packages/client/src/verify/__tests__/verify.mu
 
 1. Confirm whether you are changing the **schema**, an **SDK**, or an
    **integration**. Schema changes belong under `spec/` with regeneration.
-2. Locate the matching event family in `docs/spec/1.0/events/` before coding.
+2. Locate the matching event family in `docs/spec/1.0/events/` before coding
+   ([GitHub](https://github.com/ag-ui-protocol/ag-ui/tree/main/docs/spec/1.0/events);
+   clone https://github.com/ag-ui-protocol/ag-ui if working outside the monorepo).
 3. Implement against generated types; run the package tests under the SDK you
    touched. For TypeScript packages, run `pnpm test` via nx in that project. For
    Python SDK changes, run `python -m unittest discover tests` from `sdks/python`.
