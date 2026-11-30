@@ -1200,6 +1200,144 @@ async def test_translate_lro_emits_backend_call_alongside_client_hitl():
     assert client_id in translator.long_running_tool_ids
 
 
+
+def _mixed_lro_event(calls, lro_ids, partial):
+    event = MagicMock()
+    event.author = "coordinator"
+    event.partial = partial
+    event.content = MagicMock()
+    parts = []
+    for call in calls:
+        part = MagicMock()
+        part.function_call = call
+        parts.append(part)
+    event.content.parts = parts
+    event.long_running_tool_ids = list(lro_ids)
+    return event
+
+
+def _call(call_id, name, args, will_continue=None):
+    call = MagicMock()
+    call.id = call_id
+    call.name = name
+    call.args = args
+    call.will_continue = will_continue
+    call.partial_args = None
+    return call
+
+
+async def test_backend_node_tool_preview_waits_for_persisted_call():
+    """A partial preview of a backend NodeTool call emits nothing (#2674).
+
+    The persisted event can carry a different id (B2 for preview B1), or the
+    preview can lack args. Only the persisted call gets one
+    START/ARGS/END, so its RESULT has a matching START.
+    """
+    translator = EventTranslator()
+    translator.backend_tool_ids.update({"B1", "B2"})
+
+    events = []
+    for preview_args in ({"description": "widget"}, None):
+        preview = _mixed_lro_event(
+            [_call("B1", "classify", preview_args), _call("C1", "check_status", {})],
+            ["C1"],
+            partial=True,
+        )
+        async for e in translator.translate_lro_function_calls(preview):
+            events.append(e)
+    assert not [
+        e for e in events if getattr(e, "tool_call_id", None) == "B1"
+    ], "partial backend preview must not be emitted"
+
+    persisted = _mixed_lro_event(
+        [_call("B2", "classify", {"description": "widget"}), _call("C1", "check_status", {})],
+        ["C1"],
+        partial=False,
+    )
+    async for e in translator.translate_lro_function_calls(persisted):
+        events.append(e)
+    # A second delivery of the persisted event must not repeat the trio.
+    async for e in translator.translate_lro_function_calls(persisted):
+        events.append(e)
+
+    backend = [
+        str(e.type).split(".")[-1]
+        for e in events
+        if getattr(e, "tool_call_id", None) == "B2"
+    ]
+    assert backend == ["TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END"]
+    assert "B2" not in translator.long_running_tool_ids
+
+
+async def test_mixed_lro_route_closes_streamed_backend_call():
+    """A backend call streamed by translate() is closed and remapped on the LRO route.
+
+    With streaming function-call arguments, the backend call's chunks open a
+    tool call under a generated id. The persisted event also carries a client
+    call, so it is translated by translate_lro_function_calls. The streamed
+    call must be closed, not re-emitted under the confirmed id, and its
+    RESULT must use the streamed id.
+    """
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    translator.backend_tool_ids.add("B2")
+
+    def _chunk_event(call):
+        event = MagicMock()
+        event.author = "coordinator"
+        event.partial = True
+        event.content = MagicMock()
+        event.content.parts = []
+        event.get_function_calls = MagicMock(return_value=[call])
+        event.get_function_responses = MagicMock(return_value=[])
+        event.long_running_tool_ids = []
+        event.actions = None
+        event.custom_data = None
+        return event
+
+    events = []
+    first_chunk = _call("chunk-1", "classify", None, will_continue=True)
+    async for e in translator.translate(_chunk_event(first_chunk), "thread", "run"):
+        events.append(e)
+    streamed_id = events[-1].tool_call_id
+    assert str(events[-1].type).split(".")[-1] == "TOOL_CALL_START"
+
+    persisted = _mixed_lro_event(
+        [_call("B2", "classify", {"description": "widget"}), _call("C1", "check_status", {})],
+        ["C1"],
+        partial=False,
+    )
+    async for e in translator.translate_lro_function_calls(persisted):
+        events.append(e)
+
+    fr = MagicMock()
+    fr.id = "B2"
+    fr.response = {"category": "goods"}
+    resp_event = MagicMock()
+    resp_event.author = "coordinator"
+    resp_event.partial = False
+    resp_event.content = MagicMock()
+    resp_event.content.parts = []
+    resp_event.get_function_calls = lambda: []
+    resp_event.get_function_responses = lambda: [fr]
+    resp_event.long_running_tool_ids = []
+    resp_event.is_final_response = lambda: False
+    resp_event.actions = None
+    resp_event.custom_data = None
+    async for e in translator.translate(resp_event, "thread", "run"):
+        events.append(e)
+
+    seq = [
+        (str(e.type).split(".")[-1], getattr(e, "tool_call_id", None))
+        for e in events
+        if "TOOL_CALL" in str(e.type)
+    ]
+    assert ("TOOL_CALL_START", "B2") not in seq
+    assert seq.index(("TOOL_CALL_START", streamed_id)) < seq.index(
+        ("TOOL_CALL_END", streamed_id)
+    ) < seq.index(("TOOL_CALL_RESULT", streamed_id))
+    assert ("TOOL_CALL_START", "C1") in seq
+
+
 if __name__ == "__main__":
     asyncio.run(test_translate_skips_lro_function_calls())
     asyncio.run(test_translate_lro_function_calls_only_emits_lro())
@@ -1226,5 +1364,7 @@ if __name__ == "__main__":
     asyncio.run(test_resumable_agent_no_duplicate_emission())
     asyncio.run(test_backend_node_tool_ids_emit_call_before_result())
     asyncio.run(test_translate_lro_emits_backend_call_alongside_client_hitl())
+    asyncio.run(test_backend_node_tool_preview_waits_for_persisted_call())
+    asyncio.run(test_mixed_lro_route_closes_streamed_backend_call())
     print("\n✅ LRO and partial filtering tests ran to completion")
 

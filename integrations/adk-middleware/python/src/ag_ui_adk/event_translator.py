@@ -990,6 +990,33 @@ class EventTranslator:
             # partial chunk, then repeats all of them in the final under the
             # same ids, and skipping them uncounted would make the next new
             # call look like a replay of the first (#2856).
+            is_partial = getattr(adk_event, 'partial', False) is True
+            streamed_backend_name = None
+            if not is_partial:
+                # A backend call on this event may already have been streamed
+                # by translate() from an earlier partial chunk under a
+                # generated id. Close it and map the confirmed id, as
+                # translate() does, so its RESULT finds the streamed START.
+                event_calls = [p.function_call for p in adk_event.content.parts if p.function_call]
+                if self._active_streaming_fc_id is not None and any(
+                    getattr(fc, 'name', None) == self._active_streaming_fc_name
+                    for fc in event_calls
+                ):
+                    async for event in self._translate_streaming_function_call(types.FunctionCall()):
+                        yield event
+                streamed_backend_name = self._last_completed_streaming_fc_name
+                if streamed_backend_name:
+                    for fc in event_calls:
+                        fc_id = getattr(fc, 'id', None)
+                        if (
+                            fc_id
+                            and fc_id not in lro_ids
+                            and getattr(fc, 'name', None) == streamed_backend_name
+                            and self._last_completed_streaming_fc_id
+                        ):
+                            self._confirmed_to_streaming_id[fc_id] = self._last_completed_streaming_fc_id
+                    self._last_completed_streaming_fc_name = None
+                    self._last_completed_streaming_fc_id = None
             seen_in_event: Dict[str, int] = {}
             for i, part in enumerate(adk_event.content.parts):
                 if part.function_call:
@@ -998,14 +1025,19 @@ class EventTranslator:
                     # Backend NodeTool calls share this LRO-only route when a
                     # client/HITL call is on the same event. Emit their
                     # START/ARGS/END here so RESULT is not orphaned, but do
-                    # not add them to pending HITL ids (#2674).
-                    if (
-                        fc_id
-                        and fc_id in self.backend_tool_ids
-                        and fc_id not in self.emitted_tool_call_ids
-                    ):
-                        async for event in self._translate_function_calls([fc]):
-                            yield event
+                    # not add them to pending HITL ids (#2674). Like other
+                    # backend calls in translate(), they are emitted only from
+                    # the complete (non-partial) event: a partial preview may
+                    # lack args or carry an id ADK replaces in the persisted
+                    # event, which would leave an orphan START with no RESULT.
+                    if fc_id and fc_id in self.backend_tool_ids:
+                        if (
+                            not is_partial
+                            and fc_id not in self.emitted_tool_call_ids
+                            and fc_id not in self._confirmed_to_streaming_id
+                        ):
+                            async for event in self._translate_function_calls([fc]):
+                                yield event
                         continue
                     if getattr(fc, 'id', None) in lro_ids:
                         position = seen_in_event.get(fc.name, 0) + 1

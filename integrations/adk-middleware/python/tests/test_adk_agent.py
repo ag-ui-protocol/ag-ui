@@ -1927,6 +1927,133 @@ class TestThreadIdSessionIdMapping:
         assert backend_id not in pending
 
     @pytest.mark.asyncio
+    async def test_lro_drain_registers_remapped_node_tool_id_as_backend(self, sample_input):
+        """The LRO drain filters NodeTool ids on the persisted event too.
+
+        Non-resumable flow with SSE: the partial event carries classify(B1)
+        and check_status(C1), and the persisted event repeats them as B2 and
+        C2. B2 must be emitted once as a backend call and stay out of
+        pending_tool_calls.
+        """
+        root = Agent(name="coordinator", instruction="coordinate")
+        adk_agent = ADKAgent(
+            adk_agent=root,
+            app_name="test_app",
+            user_id="test_user",
+            use_in_memory_services=True,
+        )
+
+        def _fc(call_id, name):
+            fc = MagicMock()
+            fc.id = call_id
+            fc.name = name
+            fc.args = {"description": "widget"}
+            fc.will_continue = None
+            return fc
+
+        def _event(event_id, fcs, lro_ids, partial):
+            event = MagicMock()
+            event.id = event_id
+            event.author = "assistant"
+            event.partial = partial
+            event.turn_complete = False
+            event.finish_reason = None
+            event.usage_metadata = None
+            event.is_final_response = MagicMock(return_value=False)
+            event.content = MagicMock()
+            event.content.parts = [MagicMock(function_call=fc, text=None) for fc in fcs]
+            event.actions = None
+            event.get_function_calls = MagicMock(return_value=fcs)
+            event.get_function_responses = MagicMock(return_value=[])
+            event.custom_data = None
+            event.long_running_tool_ids = list(lro_ids)
+            event.invocation_id = "inv-1"
+            return event
+
+        preview = _event(
+            "preview",
+            [_fc("B1", "classify"), _fc("C1", "check_status")],
+            ["B1", "C1"],
+            partial=True,
+        )
+        persisted = _event(
+            "persisted",
+            [_fc("B2", "classify"), _fc("C2", "check_status")],
+            ["B2", "C2"],
+            partial=False,
+        )
+
+        class DummyRunner:
+            async def run_async(self, *args, **kwargs):
+                yield preview
+                yield persisted
+
+            async def close(self):
+                return
+
+        with patch.object(
+            ADKAgent, "_collect_node_tool_names", return_value={"classify"}
+        ), patch.object(adk_agent, "_create_runner", return_value=DummyRunner()):
+            events = [event async for event in adk_agent.run(sample_input)]
+
+        backend = [
+            str(ev.type).split(".")[-1]
+            for ev in events
+            if getattr(ev, "tool_call_id", None) in ("B1", "B2")
+        ]
+        assert backend == ["TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END"]
+
+        session, _ = await adk_agent._ensure_session_exists(
+            "test_app", "test_user", "test_thread", {}
+        )
+        pending = (session.state or {}).get("pending_tool_calls") or []
+        assert "B1" not in pending and "B2" not in pending
+        assert pending, "client call must stay pending"
+
+    @pytest.mark.asyncio
+    async def test_node_tool_ids_resolved_against_calling_agent(self):
+        """A NodeTool on a child does not hide a same-named client tool on the coordinator."""
+        pytest.importorskip("google.adk.tools._node_tool", reason="Requires ADK >= 2.8")
+        from google.adk.tools import LongRunningFunctionTool
+        from google.adk.tools._node_tool import NodeTool
+        from google.adk.workflow import Workflow
+
+        def check_status() -> dict:
+            """Ask the user for status."""
+            return {}
+
+        child = Agent(
+            name="child",
+            instruction="child",
+            tools=[NodeTool(Workflow(name="status_wf", input_schema=str), name="check_status")],
+        )
+        root = Agent(
+            name="coordinator",
+            instruction="coordinate",
+            tools=[LongRunningFunctionTool(check_status)],
+            sub_agents=[child],
+        )
+        names = ADKAgent._collect_node_tool_names(root)
+        by_agent = ADKAgent._collect_node_tool_names_by_agent(root)
+        assert by_agent["coordinator"] == set()
+        assert by_agent["child"] == {"check_status"}
+
+        def _event(author):
+            fc = MagicMock()
+            fc.id = f"{author}-1"
+            fc.name = "check_status"
+            event = MagicMock()
+            event.author = author
+            event.content = MagicMock()
+            event.content.parts = [MagicMock(function_call=fc)]
+            return event
+
+        assert ADKAgent._backend_node_tool_call_ids(_event("coordinator"), names, by_agent) == set()
+        assert ADKAgent._backend_node_tool_call_ids(_event("child"), names, by_agent) == {"child-1"}
+        # Unknown author: fall back to every NodeTool name in the tree.
+        assert ADKAgent._backend_node_tool_call_ids(_event("other"), names, by_agent) == {"other-1"}
+
+    @pytest.mark.asyncio
     async def test_two_hitl_resumes_keep_backend_call_before_result(self, sample_input):
         """Two successive HITL answers still pair every backend RESULT with a prior START."""
         try:
@@ -2038,9 +2165,12 @@ class TestThreadIdSessionIdMapping:
         done.long_running_tool_ids = []
         done.invocation_id = "inv-1"
 
+        # This agent is not resumable, so run 1 stops at the first LRO event.
+        # ADK finishes the backend call while the first answer is processed,
+        # so its RESULT arrives in run 2.
         batches = [
-            [first, backend_result],
-            [second],
+            [first],
+            [backend_result, second],
             [done],
         ]
 
@@ -2108,27 +2238,40 @@ class TestThreadIdSessionIdMapping:
         assert backend_id in starts
         assert hitl_1 in starts
         assert hitl_2 in starts
-        if backend_id in results:
-            assert starts.index(backend_id) < [
-                i for i, (kind, tid) in enumerate(type_and_id)
-                if kind == "TOOL_CALL_RESULT" and tid == backend_id
-            ][0]
+        assert results.count(backend_id) == 1
+        assert type_and_id.index(("TOOL_CALL_START", backend_id)) < type_and_id.index(
+            ("TOOL_CALL_RESULT", backend_id)
+        )
 
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("scenario", ["mixed", "nested"])
+    @pytest.mark.parametrize("scenario", ["mixed", "nested", "nested_subclass"])
     async def test_node_tool_lifecycle_with_real_runner(self, sample_input, scenario):
         """Exercise real NodeTool execution, pending state, and nested resumes."""
         import json
 
         pytest.importorskip("google.adk.tools._node_tool", reason="Requires ADK >= 2.8")
-        if scenario == "nested":
+        # nested_subclass runs the nested flow through a NodeTool subclass,
+        # which must not leave the outer call pending.
+        nested = scenario.startswith("nested")
+        if nested:
             # Tagged 2.8.0 lacks the upstream nested-resume fix used in #2674.
-            # That fix introduced this module; b0180620f includes it.
-            pytest.importorskip(
+            # That fix added llm_flows/_resume_utils.py (2.9.0). ADK 2.10
+            # moved it to llm_flows/core/_resume.py, so accept either.
+            import importlib.util
+
+            resume_modules = (
                 "google.adk.flows.llm_flows._resume_utils",
-                reason="Requires google/adk-python@6d1451806; see #2674",
+                "google.adk.flows.llm_flows.core._resume",
             )
+            def _has_module(name):
+                try:
+                    return importlib.util.find_spec(name) is not None
+                except ModuleNotFoundError:
+                    return False
+
+            if not any(_has_module(m) for m in resume_modules):
+                pytest.skip("Requires google/adk-python@6d1451806; see #2674")
 
         from google.adk import Context as NodeContext, Event as NodeEvent
         from google.adk.apps import App, ResumabilityConfig
@@ -2171,7 +2314,7 @@ class TestThreadIdSessionIdMapping:
             yield NodeEvent(state={"second": answer})
 
         def finish(ctx: NodeContext):
-            if scenario == "nested":
+            if nested:
                 yield NodeEvent(
                     output={
                         "first": ctx.state["first"],
@@ -2220,10 +2363,15 @@ class TestThreadIdSessionIdMapping:
             edges=edges,
         )
         model = ScriptedModel()
+
+        class InstrumentedNodeTool(NodeTool):
+            pass
+
+        node_tool_type = InstrumentedNodeTool if scenario == "nested_subclass" else NodeTool
         root = Agent(
             name="coordinator",
             model=model,
-            tools=[NodeTool(workflow, name="classify"), AGUIToolset()],
+            tools=[node_tool_type(workflow, name="classify"), AGUIToolset()],
         )
         middleware = ADKAgent.from_app(
             App(
@@ -2339,7 +2487,7 @@ class TestThreadIdSessionIdMapping:
             EventType.TOOL_CALL_RESULT,
         ]
         expected_result = {"category": "goods"}
-        if scenario == "nested":
+        if nested:
             # ADK may replay completed nodes; every visit must get the right answer.
             assert {name for name, _ in received_answers} == {"q_one", "q_two"}
             assert all(answer == answers[name] for name, answer in received_answers)

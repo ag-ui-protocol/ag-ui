@@ -252,6 +252,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A Workflow exposed as a `NodeTool` on the root agent's `tools` (ADK 2.8+) is
+  handled as a server-side call (#2674). Its call never joins
+  `pending_tool_calls`, so the next HITL answer is not skipped, and its
+  `TOOL_CALL_START`/`ARGS`/`END` are emitted before its `TOOL_CALL_RESULT`,
+  also when it shares an event with a client tool call. NodeTool subclasses
+  count, only the exposed tool name is matched, and the name is resolved
+  against the calling agent's own tools. Output-schema text from an
+  `LlmAgent` inside such a Workflow is suppressed like other output-schema
+  agents.
 - A client tool result now resumes the agent on ADK 2.12 when the client's
   history does not include the assistant message with the tool call (#3103).
   The `FunctionResponse` was named `"unknown"`, and ADK 2.12 re-dispatches a

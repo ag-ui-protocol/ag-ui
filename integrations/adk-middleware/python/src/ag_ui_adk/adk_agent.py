@@ -840,6 +840,80 @@ class ADKAgent:
             names |= cls._collect_node_tool_names(node, seen)
         return names
 
+    @classmethod
+    def _collect_node_tool_names_by_agent(
+        cls, agent: Any, result: Optional[Dict[str, set]] = None, seen: Optional[set] = None
+    ) -> Dict[str, set]:
+        """Map each agent name in the tree to the NodeTool names on its own ``tools``.
+
+        ADK resolves a function call against the tools of the agent that made
+        it, so a NodeTool on one agent must not turn a same-named
+        client-answerable tool on another agent into a backend call.
+        Every visited agent gets an entry, even with no NodeTools.
+        """
+        if result is None:
+            result = {}
+        if seen is None:
+            seen = set()
+        if agent is None or id(agent) in seen:
+            return result
+        seen.add(id(agent))
+        own: set = set()
+        nested_agents = []
+        for tool in cls._seq(getattr(agent, "tools", None)):
+            if cls._is_node_tool(tool):
+                tool_name = getattr(tool, "name", None)
+                if tool_name:
+                    own.add(tool_name)
+            nested = cls._unwrap_tool_agent(tool)
+            if nested is not None:
+                nested_agents.append(nested)
+        agent_name = getattr(agent, "name", None)
+        if isinstance(agent_name, str) and agent_name:
+            result.setdefault(agent_name, set()).update(own)
+        for nested in nested_agents:
+            cls._collect_node_tool_names_by_agent(nested, result, seen)
+        for sub in cls._seq(getattr(agent, "sub_agents", None)):
+            cls._collect_node_tool_names_by_agent(sub, result, seen)
+        graph = getattr(agent, "graph", None)
+        for node in cls._seq(getattr(graph, "nodes", None)):
+            cls._collect_node_tool_names_by_agent(node, result, seen)
+        return result
+
+    @staticmethod
+    def _backend_node_tool_call_ids(
+        adk_event: Any,
+        node_tool_names: set,
+        node_tool_names_by_agent: Dict[str, set],
+    ) -> set:
+        """IDs of NodeTool calls on *adk_event* that ADK runs server-side.
+
+        Names are matched against the calling agent's own NodeTools (the
+        event author). If the author is not an agent we know about, fall
+        back to every NodeTool name in the tree.
+        """
+        if not node_tool_names:
+            return set()
+        content = getattr(adk_event, "content", None)
+        parts = getattr(content, "parts", None) if content is not None else None
+        if not parts:
+            return set()
+        author = getattr(adk_event, "author", None)
+        if isinstance(author, str) and author in node_tool_names_by_agent:
+            names = node_tool_names_by_agent[author]
+        else:
+            names = node_tool_names
+        if not names:
+            return set()
+        ids = set()
+        for part in parts:
+            func = getattr(part, "function_call", None)
+            func_name = getattr(func, "name", None) if func else None
+            func_id = getattr(func, "id", None) if func else None
+            if func_id and func_name in names:
+                ids.add(func_id)
+        return ids
+
     def _root_agent_needs_invocation_id(self) -> bool:
         """Check if the agent topology requires invocation_id for HITL resumption.
 
@@ -3969,6 +4043,32 @@ class ADKAgent:
         # writer that PR #1735's consumer-side fix can't reach).
         pending_lro_id_remap: Dict[str, str] = {}
         node_tool_names = ADKAgent._collect_node_tool_names(adk_agent)
+        node_tool_names_by_agent = ADKAgent._collect_node_tool_names_by_agent(adk_agent)
+
+        def _hitl_lro_ids(adk_event: Any) -> set:
+            """LRO ids on *adk_event* minus server-side NodeTool calls (#2674).
+
+            NodeTool invocations are executed by ADK. The client never
+            answers them, so they must not join pending_tool_calls or the
+            HITL deferral set. They are registered as backend ids so the
+            translator emits their START/ARGS/END before RESULT. Runs for
+            every event that can carry LRO ids, including the persisted
+            event in the LRO drain, whose call IDs may differ from the
+            partial event's.
+            """
+            lro_ids = set(getattr(adk_event, 'long_running_tool_ids', []) or [])
+            if not lro_ids:
+                return lro_ids
+            # Not intersected with lro_ids: ADK 2.15 no longer tags NodeTool
+            # calls as long-running, but a call sharing an event with a
+            # client call still takes the LRO-only route and must be
+            # registered to be emitted there.
+            backend_ids = ADKAgent._backend_node_tool_call_ids(
+                adk_event, node_tool_names, node_tool_names_by_agent
+            )
+            if backend_ids:
+                event_translator.backend_tool_ids.update(backend_ids)
+            return lro_ids - backend_ids
         logger.debug(f"[BG_EXEC] _run_adk_in_background called for thread={input.thread_id}")
         logger.debug(f"[BG_EXEC]   tool_results={len(tool_results) if tool_results else 0}, message_batch={len(message_batch) if message_batch else 0}")
         try:
@@ -4501,9 +4601,7 @@ class ADKAgent:
                         # suppresses calls already emitted from complete previews.
                         # Final calls may have new IDs. Register them before END
                         # reaches the queue so pending HITL state is persisted.
-                        long_running_tool_ids.update(
-                            getattr(adk_event, 'long_running_tool_ids', []) or []
-                        )
+                        long_running_tool_ids.update(_hitl_lro_ids(adk_event))
                         async for ag_ui_event in event_translator.translate_lro_function_calls(
                             adk_event
                         ):
@@ -4550,21 +4648,7 @@ class ADKAgent:
                 # Prefer LRO routing when a long-running tool call is present
                 has_lro_function_call = False
                 try:
-                    lro_ids = set(getattr(adk_event, 'long_running_tool_ids', []) or [])
-                    # NodeTool invocations are executed server-side by ADK.
-                    # The client never answers them, so they must not join
-                    # pending_tool_calls / the HITL deferral set (#2674).
-                    skip_ids = set()
-                    if lro_ids and node_tool_names and adk_event.content and getattr(adk_event.content, 'parts', None):
-                        for part in adk_event.content.parts:
-                            func = getattr(part, 'function_call', None)
-                            func_name = getattr(func, 'name', None) if func else None
-                            func_id = getattr(func, 'id', None) if func else None
-                            if func_id and func_name in node_tool_names:
-                                skip_ids.add(func_id)
-                        lro_ids -= skip_ids
-                    if skip_ids:
-                        event_translator.backend_tool_ids.update(skip_ids)
+                    lro_ids = _hitl_lro_ids(adk_event)
                     # Mark every LRO id from the ADK event as HITL on the
                     # shared execution set. Synchronous mutation before any
                     # downstream `await event_queue.put(...)` of this event's
