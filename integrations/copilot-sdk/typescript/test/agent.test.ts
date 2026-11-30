@@ -378,6 +378,16 @@ describe("CopilotAgent", () => {
     expect(events.at(-1)!.type).toBe("RUN_FINISHED");
   });
 
+  it("keeps the session when a no-op replay is cancelled", async () => {
+    const client = new FakeClient([{ id: "idle", type: "session.idle", data: {} }]);
+    const agent = new CopilotAgent({ client, runTimeoutMs: 1_000 });
+    await run(agent, makeInput());
+    agent.run(makeInput({ runId: "r2" })).subscribe().unsubscribe();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(client.session!.aborted).toBe(false);
+    await agent.close();
+  });
+
   it("ignores a retained handler context once its run has ended", async () => {
     let kept: ToolContext | undefined;
     const client = new FakeClient([{ id: "idle", type: "session.idle", data: {} }]);

@@ -379,7 +379,8 @@ export class CopilotAgent extends AbstractAgent {
       }
 
       // Before any native dispatch, so a cancelled run never marks its prompt delivered.
-      if (signal.aborted) throw new Error("Run cancelled");
+      // A no-op replay dispatches nothing, so it must not dispose a paused session.
+      if (signal.aborted && (results.length || newUser)) throw new Error("Run cancelled");
 
       if (results.length) {
         await this.withDeadline(
