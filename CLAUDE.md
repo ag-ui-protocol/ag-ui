@@ -4,6 +4,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 For requests to add A2UI rendering to AG-UI applications or to scaffold an
 AG-UI + A2UI quickstart, use `skills/ag-ui-a2ui-integration/SKILL.md`.
+For protocol events and SDK types, use `skills/ag-ui-protocol/SKILL.md`.
+For scaffolding agent servers/clients, use `skills/ag-ui-build-agent/SKILL.md`.
+For new framework integrations and Dojo wiring, use
+`skills/ag-ui-add-integration/SKILL.md`.
 
 ## Common Development Commands
 

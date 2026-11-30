@@ -235,6 +235,19 @@ AG-UI 1.0 defines 31 event types in eight families. See the [spec](https://docs.
 | [Subagents](https://docs.ag-ui.com/spec/1.0/events/subagents) | `SUBAGENT_STARTED` `SUBAGENT_FINISHED` `SUBAGENT_ERROR` |
 | [Passthrough](https://docs.ag-ui.com/spec/1.0/events/passthrough) | `RAW` `CUSTOM` |
 
+## Agent skills
+
+This repo ships an agent-skills plugin marketplace so coding agents can load
+project-accurate guidance (protocol events, building agents, adding
+integrations, A2UI). Skills live under [`skills/`](skills); the agent-agnostic
+catalog is [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json).
+Codex and Claude Code manifests are [`.codex-plugin/plugin.json`](.codex-plugin/plugin.json)
+and [`.claude-plugin/plugin.json`](.claude-plugin/plugin.json).
+
+```bash
+npx skills add ag-ui-protocol/ag-ui
+```
+
 ## Community
 
 - **Questions and ideas:** [Discord](https://discord.gg/Jd3FzfdJa8) and [GitHub Discussions](https://github.com/ag-ui-protocol/ag-ui/discussions)
