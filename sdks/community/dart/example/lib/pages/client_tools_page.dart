@@ -142,11 +142,16 @@ class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
   final AgUiService _service;
   final String _threadId = 'thread_${DateTime.now().millisecondsSinceEpoch}';
 
-  /// Conversation history sent on every run (grows across the round-trip).
+  /// Conversation history sent on every run, replaced by full snapshots.
   final List<Message> _history = [];
+  Set<String> _priorRunMessageIds = const {};
+  final Set<String> _snapshotCoveredMessageIds = {};
 
   List<ToolCall> _pendingCalls = const [];
   AssistantMessage? _pendingAssistant;
+  List<ToolMessage> _pendingResults = const [];
+  // A continuation snapshot is staged until that run emits RUN_FINISHED.
+  bool _runCompleted = false;
 
   /// Reasoning message ids already rendered, so a cumulative MESSAGES_SNAPSHOT
   /// (the full history each round) doesn't re-append earlier reasoning blocks.
@@ -191,18 +196,21 @@ class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
     // Called by the mixin on RUN_ERROR. Mark aborted and clear pending work, but do NOT
     // touch _busy/_resolving while a resolve loop owns them — its finally tears down.
     _aborted = true;
+    _runCompleted = false;
     _pendingCalls = const [];
     _pendingAssistant = null;
+    _pendingResults = const [];
     if (!_resolving) _busy = false;
   }
 
   void sendMessage(String text) async {
-    if (text.trim().isEmpty || _busy) return;
+    if (disposed || text.trim().isEmpty || _busy) return;
 
     // A new turn: drop any pending calls left stale by a prior stream that closed
     // without RUN_FINISHED (network drop), so they can't replay against this turn.
     _pendingCalls = const [];
     _pendingAssistant = null;
+    _pendingResults = const [];
     _aborted = false;
 
     final id = uid('user');
@@ -233,32 +241,68 @@ class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
     }
   }
 
-  Stream<BaseEvent> _run() => _service.run(
-        endpoint.path,
-        threadId: _threadId,
-        messages: _history,
-        tools: endpoint.tools,
-        extraQuery: isApproval && !_approvalGate ? {'approval': 'off'} : const {},
-      );
+  Stream<BaseEvent> _run() {
+    _runCompleted = false;
+    _priorRunMessageIds = messages.map((message) => message.id).toSet();
+    _snapshotCoveredMessageIds.clear();
+    // Reset the display-only stream between requests, including an interrupted
+    // stream. Otherwise the next chunk-only reply could append to its fragment.
+    final streaming = messages
+        .where((m) => m.type == ChatMessageType.assistant && m.isStreaming)
+        .lastOrNull;
+    if (streaming != null) {
+      handleCommonEvent(TextMessageEndEvent(messageId: streaming.id));
+    }
+    return _service.run(
+      endpoint.path,
+      threadId: _threadId,
+      messages: _history,
+      tools: endpoint.tools,
+      extraQuery: isApproval && !_approvalGate ? {'approval': 'off'} : const {},
+    );
+  }
 
   void _handleEvent(BaseEvent event) {
     if (handleCommonEvent(event)) {
+      if (event is TextMessageEndEvent) {
+        _rememberCompletedReplies(messageId: event.messageId);
+      }
       _notify();
       return;
     }
 
     if (event is MessagesSnapshotEvent) {
-      // LOAD-BEARING SERVER CONTRACT: the round-trip fires only because the dojo server
-      // emits MESSAGES_SNAPSHOT (carrying the assistant's toolCalls) before RUN_FINISHED
-      // (loop.go:229-249). We read the authoritative tool-call list from the snapshot,
-      // NOT from the streamed TOOL_CALL_* events. .messages is non-nullable.
+      // MESSAGES_SNAPSHOT is the entire authoritative conversation, not a
+      // batch of additions. The Go backend regenerates every message ID, so
+      // merging by ID duplicates replies and creates unanswered tool proposals.
+      _snapshotCoveredMessageIds.addAll(messages.map((message) => message.id));
+      final resolvedCalls = event.messages
+          .whereType<ToolMessage>()
+          .map((message) => message.toolCallId)
+          .toSet();
       final assistant = event.messages.whereType<AssistantMessage>().lastOrNull;
-      final calls = assistant?.toolCalls ?? const [];
-      if (calls.isNotEmpty) {
-        // Overwrite (not append) — a cumulative snapshot carries the latest call list.
-        _pendingAssistant = assistant;
-        _pendingCalls = calls;
-      }
+      _pendingCalls = (assistant?.toolCalls ?? const <ToolCall>[])
+          .where((call) => !resolvedCalls.contains(call.id))
+          .toList();
+      _pendingAssistant = _pendingCalls.isEmpty ? null : assistant;
+      final stagedCallIds = _pendingAssistant?.toolCalls
+              ?.map((call) => call.id)
+              .toSet() ??
+          const <String>{};
+      _pendingResults = event.messages
+          .whereType<ToolMessage>()
+          .where((message) => stagedCallIds.contains(message.toolCallId))
+          .toList();
+      // Stage a pending proposal together with any results the server already
+      // supplied. An interrupted run must not leave an unanswered call (or an
+      // orphaned result) in the next user turn. The resolve loop appends this
+      // exchange in order only after RUN_FINISHED.
+      _history
+        ..clear()
+        ..addAll(event.messages.where((message) =>
+            !identical(message, _pendingAssistant) &&
+            !(message is ToolMessage &&
+                stagedCallIds.contains(message.toolCallId))));
       // Reasoning messages: a snapshot is the FULL history, so dedup by id or each
       // round would re-render earlier reasoning blocks.
       for (final m in event.messages.whereType<ReasoningMessage>()) {
@@ -266,8 +310,12 @@ class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
         if (rid != null && !_seenReasoningIds.add(rid)) continue;
         addReasoningMessage(m.content ?? '');
       }
-    } else if (event is RunFinishedEvent && !_resolving) {
-      if (_pendingCalls.isNotEmpty) {
+    } else if (event is RunFinishedEvent) {
+      _runCompleted = true;
+      // Chunk-only peers may omit TEXT_MESSAGE_END. A successful run completes
+      // only this run's replies, never fragments from an earlier interrupted run.
+      _rememberCompletedReplies();
+      if (!_resolving && _pendingCalls.isNotEmpty) {
         // Launch the round-trip ONCE; the while-loop inside drives subsequent rounds.
         _resolveToolCalls();
       } else {
@@ -284,17 +332,34 @@ class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
     _notify();
   }
 
+  void _rememberCompletedReplies({String? messageId}) {
+    for (final reply in messages) {
+      if (reply.type != ChatMessageType.assistant ||
+          _priorRunMessageIds.contains(reply.id) ||
+          _snapshotCoveredMessageIds.contains(reply.id) ||
+          (messageId != null && reply.id != messageId)) {
+        continue;
+      }
+      // A snapshot is authoritative, and a reply already completed by END must
+      // not be appended again at RUN_FINISHED or lose its tool-call metadata.
+      if (_history.any((message) => message.id == reply.id)) continue;
+      _history.add(AssistantMessage(id: reply.id, content: reply.content));
+    }
+  }
+
   Future<void> _resolveToolCalls() async {
     _resolving = true;
     try {
-      while (!_aborted && !disposed && _pendingCalls.isNotEmpty) {
+      while (!_aborted && !disposed && _runCompleted && _pendingCalls.isNotEmpty) {
         // The assistant message that requested the calls must precede the tool
         // results in history (the model provider enforces this ordering, not the
         // Go server).
         _history.add(_pendingAssistant!);
+        _history.addAll(_pendingResults);
         final calls = _pendingCalls;
         _pendingCalls = const [];
         _pendingAssistant = null;
+        _pendingResults = const [];
 
         for (final call in calls) {
           final result = await _execute(call); // may await a user decision (approval)
