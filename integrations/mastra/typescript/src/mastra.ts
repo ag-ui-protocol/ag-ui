@@ -26,12 +26,20 @@ import type {
   ToolCallStartEvent,
 } from "@ag-ui/client";
 import { AbstractAgent, EventType, PROTOCOL_VERSION } from "@ag-ui/client";
-import { TokenUsage, tokenUsageFromAiSdkUsage } from "@ag-ui/core";
+import {
+  TokenUsage,
+  aggregateTokenUsage,
+  tokenUsageFromAiSdkUsage,
+} from "@ag-ui/core";
 import type { Agent as LocalMastraAgent } from "@mastra/core/agent";
 import { RequestContext } from "@mastra/core/request-context";
 import { randomUUID } from "@ag-ui/client";
 import jsonpatch from "fast-json-patch";
-import { parsePartialJson } from "@ai-sdk/ui-utils";
+// Vendored synchronous copy of @ai-sdk/ui-utils' parsePartialJson, as Mastra did in
+// https://github.com/mastra-ai/mastra/pull/27297. Fixes
+// https://github.com/ag-ui-protocol/ag-ui/issues/3096 and
+// https://github.com/ag-ui-protocol/ag-ui/issues/2874.
+import { parsePartialJson } from "./utils/ai-sdk-v4";
 import { Observable, type Subscriber } from "rxjs";
 import { MastraClient } from "@mastra/client-js";
 import {
@@ -60,6 +68,42 @@ import {
   toolErrorMessage,
   toolResultContent,
 } from "./tool-results";
+import {
+  type DelegatedUsage,
+  type DelegationScope,
+  type EventSink,
+  type LaneProcessor,
+  type MastraSubagentToolResults,
+  type MastraSubagentVisibility,
+  type SubagentDirectory,
+  type SubagentLane,
+  type SubagentRunEnding,
+  SubagentTracker,
+  delegatedUsage,
+  isDelegationTool,
+  loadSubagentDirectory,
+  modelIdentityOf,
+  subagentAt,
+  withoutSubagentMessages,
+} from "./subagents";
+
+export type {
+  MastraSubagentToolResults,
+  MastraSubagentVisibility,
+} from "./subagents";
+import {
+  bridgeRunGuidanceContext,
+  createMastraRunGuidanceProcessor,
+  isMastraRunGuidanceProcessor,
+  isMastraRunGuidanceEntry,
+  mastraConfiguredInputProcessors,
+  mastraRunGuidanceCapabilitiesPath,
+  mastraRunGuidanceDeclaration,
+  readsMastraRunGuidanceDeclaration,
+  supportsMastraRunGuidance,
+  type MastraRunGuidanceOptions,
+} from "./run-guidance";
+import { version as ADAPTER_VERSION } from "../package.json";
 
 const { compare } = jsonpatch;
 
@@ -116,6 +160,7 @@ const SILENT_CHUNK_TYPES = new Set([
   "text-start",
   "text-end",
   "tool-output",
+  "tool-call-resumed",
   "abort",
 ]);
 
@@ -345,13 +390,21 @@ class ResumeRequestError extends Error {
  * that an ending can close it first (a RUN_FINISHED with anything still open
  * is rejected by consumers), and which tool calls went unanswered.
  */
-class RunLifecycle {
+class RunLifecycle implements EventSink {
   private readonly openReasoningMessages = new Set<string>();
   private readonly openReasoningSpans = new Set<string>();
   private readonly openToolCalls = new Set<string>();
-  /** Every tool call the run started, by id, in the order it started them. */
+  /**
+   * Every tool call the agent itself started, by id, in the order it started
+   * them. A sub-agent's calls (attributed events) are its own: they are
+   * answered when its invocation ends and are never pending for the client.
+   */
   private readonly startedToolCalls = new Map<string, string>();
   private readonly answeredToolCalls = new Set<string>();
+  /** The message each started call belongs to, as the client sees it. */
+  private readonly toolCallParents = new Map<string, string>();
+  /** The run's sub-agent invocations (`subagentVisibility: "attributed"`). */
+  private subagents?: SubagentTracker;
   /** Whether the run has emitted its RUN_FINISHED or RUN_ERROR. */
   ended = false;
   /**
@@ -364,6 +417,15 @@ class RunLifecycle {
 
   setReasoningCloser(close: () => void): void {
     this.closeReasoning = close;
+  }
+
+  attachSubagents(tracker: SubagentTracker | undefined): void {
+    this.subagents = tracker;
+  }
+
+  /** The message this run put `toolCallId` under, if it started it. */
+  parentMessageOf(toolCallId: string): string | undefined {
+    return this.toolCallParents.get(toolCallId);
   }
 
   readonly next = (event: BaseEvent): void => {
@@ -385,9 +447,16 @@ class RunLifecycle {
         );
         break;
       case EventType.TOOL_CALL_START: {
-        const { toolCallId, toolCallName } = event as ToolCallStartEvent;
+        const { toolCallId, toolCallName, parentMessageId, subagentRunId } =
+          event as ToolCallStartEvent;
         this.openToolCalls.add(toolCallId);
-        if (!this.startedToolCalls.has(toolCallId)) {
+        if (parentMessageId !== undefined) {
+          this.toolCallParents.set(toolCallId, parentMessageId);
+        }
+        if (
+          subagentRunId === undefined &&
+          !this.startedToolCalls.has(toolCallId)
+        ) {
           this.startedToolCalls.set(toolCallId, toolCallName);
         }
         break;
@@ -395,9 +464,11 @@ class RunLifecycle {
       case EventType.TOOL_CALL_END:
         this.openToolCalls.delete((event as ToolCallEndEvent).toolCallId);
         break;
-      case EventType.TOOL_CALL_RESULT:
-        this.answeredToolCalls.add((event as ToolCallResultEvent).toolCallId);
+      case EventType.TOOL_CALL_RESULT: {
+        const { toolCallId, subagentRunId } = event as ToolCallResultEvent;
+        if (subagentRunId === undefined) this.answeredToolCalls.add(toolCallId);
         break;
+      }
       case EventType.RUN_FINISHED:
       case EventType.RUN_ERROR:
         this.ended = true;
@@ -406,8 +477,13 @@ class RunLifecycle {
     this.subscriber.next(event);
   };
 
-  /** Closes every reasoning message, reasoning span and tool call still open. */
-  closeOpen(): void {
+  /**
+   * Closes every reasoning message, reasoning span and tool call still open.
+   * Sub-agent invocations still open go first, deepest first, each closing
+   * what it opened and then ending as `ending` says the run ended.
+   */
+  closeOpen(ending: SubagentRunEnding): void {
+    this.subagents?.closeAll(ending);
     // First, so open reasoning keeps its REASONING_ENCRYPTED_VALUE; the loops
     // below then find it closed.
     this.closeReasoning?.();
@@ -452,6 +528,14 @@ class RunLifecycle {
         role: "tool",
       } as ToolCallResultEvent);
     }
+  }
+
+  /**
+   * Ends the sub-agent invocations still open of a run that is failing, so a
+   * client never waits on one after the RUN_ERROR that follows.
+   */
+  failSubagents(message: string): void {
+    this.subagents?.closeAll({ type: "failed", message });
   }
 
   /** The ids of the calls this run started and did not answer, in order. */
@@ -584,6 +668,11 @@ export interface MastraAgentConfig extends AgentConfig {
   resourceId?: string;
   requestContext?: RequestContext;
   /**
+   * Run guidance is enabled by default. Pass false to disable the local
+   * receiver or remote capability discovery.
+   */
+  runGuidance?: false | MastraRunGuidanceOptions;
+  /**
    * Forward Mastra tracing options into the run's `agent.stream(...)` (and the
    * resume path). Chiefly lets a caller inject a self-chosen `traceId` so the
    * Mastra execution trace is anchored to an id the client already knows,
@@ -707,12 +796,49 @@ export interface MastraAgentConfig extends AgentConfig {
    * Memory. It only controls whether the bridge surfaces OM's activity.
    */
   observationalMemory?: boolean;
+  /**
+   * How a supervisor's delegated sub-agents (Mastra `agents` exposed to the
+   * model as `agent-<key>` tools) reach the AG-UI stream.
+   *
+   * - `"hidden"` (default): today's behavior. The client sees the delegating
+   *   tool call and its result; the sub-agent's own stream is dropped.
+   * - `"attributed"`: each delegation becomes an AG-UI subagent invocation.
+   *   `SUBAGENT_STARTED` (name, `parentToolCallId`, `parentMessageId`, and
+   *   `parentSubagentRunId` when nested) precedes everything the sub-agent
+   *   streams: its text, reasoning and tool calls (live, with their results),
+   *   all tagged with its `subagentRunId`. `SUBAGENT_FINISHED` (or
+   *   `SUBAGENT_ERROR`, with a `MASTRA_*` or `CANCELLED` code and never a stack
+   *   trace) ends it before the delegating call's own result. Concurrent
+   *   delegations stream side by side.
+   *
+   * `subagentRunId` is the delegating call's id, prefixed by its ancestors'
+   * when nested (`D1/d9`), and the sub-agent's message and tool-call ids are
+   * namespaced under it (`D1/<id>`). Messages attributed to a sub-agent are
+   * never sent back to Mastra on a later turn. A sub-agent's text follows
+   * `useProcessedFinalText` like the agent's own.
+   *
+   * `"attributed"` needs an AG-UI 1.0 client (`@ag-ui/client` >= 1.0,
+   * CopilotKit >= 1.76). A sub-agent's `data-*` chunks, workflows used as
+   * tools, and `agent.network()` are not attributed. In either visibility the
+   * run's token usage includes its sub-agents' model calls.
+   */
+  subagentVisibility?: MastraSubagentVisibility;
+  /**
+   * With `subagentVisibility: "attributed"`, what a sub-agent's own tool
+   * results carry: `"full"` (default) or `"omit"`, which sends each result
+   * empty (a failed call keeps its error) to keep large results, such as rows
+   * a sub-agent queried, off the wire. The delegation's own result, which the
+   * supervisor's model reads, is never omitted.
+   */
+  subagentToolResults?: MastraSubagentToolResults;
 }
 
 /** What a drained stream reports once consumed, for its RUN_FINISHED. */
 interface DrainedRunResult {
   traceId?: string;
   usage?: TokenUsage[];
+  /** Mastra's finish reason for the run, when it reported one. */
+  finishReason?: string;
 }
 
 interface MastraAgentStreamOptions {
@@ -777,11 +903,11 @@ interface MastraAgentStreamOptions {
   onAbort?: () => void;
   /**
    * Terminate the drained run with RUN_FINISHED. `readResult` reads the Mastra
-   * execution traceId (Mastra observability v-next) and token usage off the
-   * consumed stream, so the bridge can surface them on RUN_FINISHED (see
-   * makeRunFinishedEvent). It is read after the run's outcome is settled, so
-   * a stop during the read keeps that outcome. traceId is undefined on
-   * cores/streams that don't expose one.
+   * execution traceId (Mastra observability v-next), token usage and finish
+   * reason off the consumed stream, so the bridge can surface them on
+   * RUN_FINISHED (see makeRunFinishedEvent). It is read after the run's
+   * outcome is settled, so a stop during the read keeps that outcome. traceId
+   * is undefined on cores/streams that don't expose one.
    */
   onRunFinished?: (
     readResult?: () => Promise<DrainedRunResult>,
@@ -836,6 +962,18 @@ interface MastraAgentStreamOptions {
    * STATE_SNAPSHOT still follows).
    */
   onStateDelta?: (delta: Array<Record<string, any>>) => void;
+  /**
+   * The delegations this stream can make, when sub-agents are attributed
+   * (see MastraAgentConfig.subagentVisibility). Absent, delegated output is
+   * dropped.
+   */
+  delegations?: DelegationScope;
+  /**
+   * A delegated sub-agent run's usage, from the `finish` Mastra forwards in
+   * the delegating call's output, in either visibility (the run's usage
+   * includes its sub-agents'). Called by the run's own stream only.
+   */
+  onDelegatedUsage?: (usage: DelegatedUsage) => void;
 }
 
 export class MastraAgent extends AbstractAgent {
@@ -845,6 +983,7 @@ export class MastraAgent extends AbstractAgent {
    * Unset (or empty) means remote paths fall back to the public `agentId`.
    */
   private readonly nativeAgentId?: string;
+  private readonly runGuidance?: false | MastraRunGuidanceOptions;
   agent: LocalMastraAgent | RemoteMastraAgent;
   resourceId?: string;
   requestContext?: RequestContext;
@@ -860,6 +999,10 @@ export class MastraAgent extends AbstractAgent {
   remoteClient?: MastraClient;
   /** See MastraAgentConfig.useProcessedFinalText. Default false. */
   useProcessedFinalText: boolean;
+  /** See MastraAgentConfig.subagentVisibility. Default "hidden". */
+  subagentVisibility: MastraSubagentVisibility;
+  /** See MastraAgentConfig.subagentToolResults. Default "full". */
+  subagentToolResults: MastraSubagentToolResults;
 
   /**
    * Abort controllers for the currently in-flight runs — one per active
@@ -926,6 +1069,7 @@ export class MastraAgent extends AbstractAgent {
       agent,
       resourceId,
       requestContext,
+      runGuidance,
       untilIdle,
       tracingOptions,
       streamServerToolCalls,
@@ -933,14 +1077,19 @@ export class MastraAgent extends AbstractAgent {
       remoteClient,
       useProcessedFinalText,
       observationalMemory,
+      subagentVisibility,
+      subagentToolResults,
       ...rest
     } = config;
     super(rest);
+    this.subagentVisibility = subagentVisibility ?? "hidden";
+    this.subagentToolResults = subagentToolResults ?? "full";
     this.nativeAgentId = config.agentId || undefined;
     this.streamServerToolCalls = streamServerToolCalls ?? false;
     this.agent = agent;
     this.resourceId = resourceId;
     this.requestContext = requestContext ?? new RequestContext();
+    this.runGuidance = runGuidance;
     this.untilIdle = untilIdle;
     this.a2ui = a2ui;
     this.remoteClient = remoteClient;
@@ -959,19 +1108,41 @@ export class MastraAgent extends AbstractAgent {
     if (this.headers) {
       cloned.headers = { ...this.headers };
     }
+    // A freshly constructed agent has none of the middlewares registered with
+    // use(), which super.clone() would have carried. CopilotKit serves every
+    // request from a clone, so without this a middleware attached to the
+    // registered agent never runs at all.
+    cloned.middlewares = [...this.middlewares];
     return cloned;
   }
 
-  /**
-   * Forwards `input.context` onto the Mastra RequestContext under "ag-ui", so a
-   * tool reads it via `requestContext.get("ag-ui").context`. Called on every
-   * entry path (initial stream + both resume paths) so a resumed run forwards
-   * its own context instead of reusing the prior turn's.
-   */
-  private applyInputContext(context: RunAgentInput["context"]): RequestContext {
-    this.requestContext ??= new RequestContext();
-    this.requestContext.set("ag-ui", { context });
-    return this.requestContext;
+  private async runGuidanceInputProcessors(
+    agent: LocalMastraAgent,
+    requestContext: RequestContext,
+    inputContext: RunAgentInput["context"],
+  ): Promise<
+    Awaited<ReturnType<typeof mastraConfiguredInputProcessors>> | undefined
+  > {
+    if (
+      this.runGuidance === false ||
+      !inputContext.some(isMastraRunGuidanceEntry) ||
+      !supportsMastraRunGuidance(agent)
+    )
+      return;
+    const processors = await mastraConfiguredInputProcessors(
+      agent,
+      requestContext,
+    );
+    const trusted = this.runGuidance?.trusted === true;
+    return [
+      createMastraRunGuidanceProcessor(() => ({
+        context: inputContext,
+        trusted,
+      })),
+      ...processors.filter(
+        (processor) => !isMastraRunGuidanceProcessor(processor),
+      ),
+    ];
   }
 
   run(input: RunAgentInput): Observable<BaseEvent> {
@@ -989,6 +1160,32 @@ export class MastraAgent extends AbstractAgent {
     const pendingInterrupts: Interrupt[] = [];
 
     return new Observable<BaseEvent>((subscriber) => {
+      const inputContext = input.context ?? [];
+      const localAgent = this.isLocalMastraAgent(this.agent)
+        ? this.agent
+        : undefined;
+      const usesPackagedGuidance =
+        this.runGuidance !== false &&
+        localAgent !== undefined &&
+        inputContext.some(isMastraRunGuidanceEntry) &&
+        supportsMastraRunGuidance(localAgent);
+      // A run and its continuation carry their own snapshot. Preserve
+      // server-provided context keys in a copy for each subscription.
+      const requestContext = new RequestContext(this.requestContext?.entries());
+      const aguiContext = {
+        context: usesPackagedGuidance
+          ? inputContext.filter((entry) => !isMastraRunGuidanceEntry(entry))
+          : inputContext,
+      };
+      if (localAgent) {
+        // An installed native processor must not inherit an enclosing native
+        // request's authority or snapshot on an in-process bridge run.
+        Object.defineProperty(aguiContext, bridgeRunGuidanceContext, {
+          value: true,
+        });
+      }
+      requestContext.set("ag-ui", aguiContext);
+
       // Cancellation channel for THIS subscription. The teardown below fires it
       // so unsubscribing (or abortRun()) propagates into the Mastra stream.
       const abortController = new AbortController();
@@ -997,6 +1194,30 @@ export class MastraAgent extends AbstractAgent {
       // Every event goes out through the lifecycle, which tracks what the run
       // has opened so that any ending can close it first.
       const lifecycle = new RunLifecycle(subscriber);
+
+      // The run's sub-agent invocations, when they are attributed. The
+      // lifecycle closes them before anything else when the run ends.
+      const subagents =
+        this.subagentVisibility === "attributed"
+          ? new SubagentTracker({
+              emit: lifecycle.next,
+              // A resumed run continues a call the client already holds.
+              parentMessageIdOf: (toolCallId) =>
+                lifecycle.parentMessageOf(toolCallId) ??
+                (input.messages ?? []).find(
+                  (m) =>
+                    m.role === "assistant" &&
+                    m.toolCalls?.some((tc) => tc.id === toolCallId),
+                )?.id,
+              createProcessor: (lane) =>
+                this.createLaneProcessor(lane, input.runId),
+              toolResults: this.subagentToolResults,
+            })
+          : undefined;
+      lifecycle.attachSubagents(subagents);
+      const suspensionOrigin = subagents
+        ? (toolCallId: string) => subagents.suspensionOrigin(toolCallId)
+        : undefined;
 
       // The frontend tools this run offered Mastra, which is what a run that
       // stops on one of them names in `pendingToolCallIds`. Starts as the
@@ -1016,6 +1237,10 @@ export class MastraAgent extends AbstractAgent {
       // lands after that cannot cancel the run, so the abort listener ends it
       // this way too.
       let endDrainedRun: (() => void) | undefined;
+      // How that drained run ends its open sub-agent invocations.
+      let drainedEnding: SubagentRunEnding | undefined;
+      // Sub-agent runs' usage, reported with the run's own on RUN_FINISHED.
+      const delegatedUsages: DelegatedUsage[] = [];
 
       // A run stopped on purpose (abortRun(), or the remote handle's own
       // signal) closes what it opened and ends with RUN_FINISHED carrying the
@@ -1031,7 +1256,7 @@ export class MastraAgent extends AbstractAgent {
         "abort",
         () => {
           if (subscriber.closed || lifecycle.ended) return;
-          lifecycle.closeOpen();
+          lifecycle.closeOpen(drainedEnding ?? { type: "cancelled" });
           if (endDrainedRun) {
             endDrainedRun();
           } else {
@@ -1094,20 +1319,22 @@ export class MastraAgent extends AbstractAgent {
         ) {
           return;
         }
+        const message = error instanceof Error ? error.message : String(error);
+        lifecycle.failSubagents(message);
         lifecycle.next({
           type: EventType.RUN_ERROR,
-          message: error instanceof Error ? error.message : String(error),
+          message,
           ...(code ? { code } : {}),
         } as RunErrorEvent);
         subscriber.error(error);
       };
 
       // The single non-failure exit once the run has produced its stream:
-      // the stream's traceId and usage, a best-effort working-memory snapshot
-      // (no-op for remote agents, which have no local memory), then
-      // RUN_FINISHED. Shared by the stream, resume and decline paths, so every
-      // run ends the same way. The outcome is settled before either read, so
-      // a stop during them keeps it.
+      // the stream's traceId, usage and finish reason, a best-effort
+      // working-memory snapshot (no-op for remote agents, which have no local
+      // memory), then RUN_FINISHED. Shared by the stream, resume and decline
+      // paths, so every run ends the same way. The outcome is settled before
+      // either read, so a stop during them keeps it.
       const finishRun = async (
         readResult?: () => Promise<DrainedRunResult>,
       ) => {
@@ -1118,6 +1345,14 @@ export class MastraAgent extends AbstractAgent {
         const succeeded = !cancelled && pendingInterrupts.length === 0;
         let traceId: string | undefined;
         let usage: TokenUsage[] | undefined;
+        let finishReason: string | undefined;
+        // Invocations still open end as the run does: one that a suspend left
+        // open is suspended, not finished.
+        drainedEnding = cancelled
+          ? { type: "cancelled" }
+          : pendingInterrupts.length > 0
+            ? { type: "suspended", interrupts: pendingInterrupts }
+            : { type: "finished" };
         endDrainedRun = () => {
           if (succeeded) lifecycle.answerOwnCalls(offeredClientTools);
           lifecycle.next(
@@ -1125,17 +1360,29 @@ export class MastraAgent extends AbstractAgent {
               cancelled,
               traceId,
               usage,
+              finishReason,
               pendingToolCallIds: succeeded
                 ? lifecycle.unansweredCalls()
                 : undefined,
             }),
           );
         };
-        if (readResult) ({ traceId, usage } = await readResult());
+        if (readResult) {
+          ({ traceId, usage, finishReason } = await readResult());
+          usage = await this.withDelegatedUsage(
+            usage,
+            delegatedUsages,
+            requestContext,
+          );
+        }
         if (subscriber.closed || lifecycle.ended) return;
-        await this.emitWorkingMemorySnapshot(lifecycle, input.threadId);
+        await this.emitWorkingMemorySnapshot(
+          lifecycle,
+          input.threadId,
+          requestContext,
+        );
         if (subscriber.closed || lifecycle.ended) return;
-        lifecycle.closeOpen();
+        lifecycle.closeOpen(drainedEnding);
         endDrainedRun();
         subscriber.complete();
       };
@@ -1163,6 +1410,14 @@ export class MastraAgent extends AbstractAgent {
           return;
         }
 
+        // The descriptions SUBAGENT_STARTED carries, read from a local
+        // supervisor's own agents (best-effort).
+        if (subagents && this.isLocalMastraAgent(this.agent)) {
+          subagents.setDirectory(
+            await this.readSubagentDirectory(requestContext),
+          );
+        }
+
         if (directive) {
           // Checked before any Mastra call so a malformed answer leaves the
           // approval pending in Mastra, still answerable.
@@ -1181,9 +1436,6 @@ export class MastraAgent extends AbstractAgent {
             failRun(error, error.code);
             return;
           }
-
-          // Re-set this run's context so resume forwards it, not the prior turn's.
-          const resumeRequestContext = this.applyInputContext(input.context);
 
           // Resume options are shared verbatim by the local and remote paths.
           // Mastra keys the suspended snapshot by the runId surfaced on the
@@ -1207,7 +1459,7 @@ export class MastraAgent extends AbstractAgent {
           const a2uiToolsets = await this.planA2UIToolsets(
             input,
             clientTools,
-            resumeRequestContext,
+            requestContext,
           );
           setOfferedClientTools(clientTools);
 
@@ -1218,7 +1470,7 @@ export class MastraAgent extends AbstractAgent {
               thread: input.threadId,
               resource: this.resourceId ?? input.threadId,
             },
-            requestContext: resumeRequestContext,
+            requestContext,
             clientTools,
             ...(a2uiToolsets ? { toolsets: a2uiToolsets } : {}),
           };
@@ -1269,6 +1521,7 @@ export class MastraAgent extends AbstractAgent {
             input.runId,
             pendingInterrupts,
             input.messages,
+            suspensionOrigin,
           );
           const streamCallbacks: MastraAgentStreamOptions = {
             ...callbacks,
@@ -1278,10 +1531,19 @@ export class MastraAgent extends AbstractAgent {
             onError: (error) => {
               failRun(error);
             },
+            onDelegatedUsage: (usage) => delegatedUsages.push(usage),
+            ...(subagents ? { delegations: subagents.root } : {}),
           };
 
           try {
             if (this.isLocalMastraAgent(this.agent)) {
+              const inputProcessors = await this.runGuidanceInputProcessors(
+                this.agent,
+                requestContext,
+                inputContext,
+              );
+              if (inputProcessors)
+                resumeOptions.inputProcessors = inputProcessors;
               type ApprovalOptions = Parameters<
                 LocalMastraAgent["approveToolCall"]
               >[0];
@@ -1328,6 +1590,7 @@ export class MastraAgent extends AbstractAgent {
                 await finishRun(async () => ({
                   traceId: await this.resolveTraceId(response),
                   usage: await this.resolveUsage(response),
+                  finishReason: await this.resolveFinishReason(response),
                 }));
               }
             } else {
@@ -1371,13 +1634,18 @@ export class MastraAgent extends AbstractAgent {
               }
 
               let stopped = false;
-              const { handleChunk, flush, getUsage, releaseDeferredReplay } =
-                this.createChunkProcessor(
-                  streamCallbacks,
-                  new Set(),
-                  {},
-                  resumeReplay,
-                );
+              const {
+                handleChunk,
+                flush,
+                getUsage,
+                getFinishReason,
+                releaseDeferredReplay,
+              } = this.createChunkProcessor(
+                streamCallbacks,
+                new Set(),
+                {},
+                resumeReplay,
+              );
 
               try {
                 await response.processDataStream({
@@ -1403,6 +1671,10 @@ export class MastraAgent extends AbstractAgent {
                 await finishRun(async () => ({
                   traceId: await this.resolveTraceId(response),
                   usage: await this.resolveUsage(response, getUsage()),
+                  finishReason: await this.resolveFinishReason(
+                    response,
+                    getFinishReason(),
+                  ),
                 }));
               }
             }
@@ -1421,7 +1693,7 @@ export class MastraAgent extends AbstractAgent {
         // reads on the next run. Works for both local and remote agents (see
         // syncInputStateToWorkingMemory).
         try {
-          await this.syncInputStateToWorkingMemory(input);
+          await this.syncInputStateToWorkingMemory(input, requestContext);
         } catch (error) {
           failRun(error);
           return;
@@ -1436,10 +1708,13 @@ export class MastraAgent extends AbstractAgent {
             },
             input.runId,
             pendingInterrupts,
+            [],
+            suspensionOrigin,
           );
 
           await this.streamMastraAgent(
             input,
+            requestContext,
             {
               ...streamCallbacks,
               onAbort: () => {
@@ -1449,6 +1724,8 @@ export class MastraAgent extends AbstractAgent {
                 failRun(error);
               },
               onRunFinished: finishRun,
+              onDelegatedUsage: (usage) => delegatedUsages.push(usage),
+              ...(subagents ? { delegations: subagents.root } : {}),
             },
             abortController.signal,
             setOfferedClientTools,
@@ -1458,7 +1735,7 @@ export class MastraAgent extends AbstractAgent {
         }
       };
 
-      run().catch((err) => failRun(err));
+      run().catch((error) => failRun(error));
 
       // Teardown runs on unsubscribe AND on normal completion (RxJS closes the
       // subscription either way), so it is the single place this run's
@@ -1515,14 +1792,40 @@ export class MastraAgent extends AbstractAgent {
       this.isLocalMastraAgent(this.agent) ||
       typeof (this.agent as Partial<RemoteResumableAgent>).resumeStream ===
         "function";
+    // Sub-agents are declared only when they are attributed, and only for a
+    // local agent: a remote agent's sub-agents cannot be seen from here.
+    let multiAgent: AgentCapabilities["multiAgent"];
+    if (
+      this.subagentVisibility === "attributed" &&
+      this.isLocalMastraAgent(this.agent)
+    ) {
+      const directory = await this.readSubagentDirectory(
+        this.requestContext,
+        1,
+      );
+      if (directory.size > 0) {
+        multiAgent = {
+          supported: true,
+          delegation: true,
+          subagents: [...directory].map(([name, { description }]) => ({
+            name,
+            ...(description ? { description } : {}),
+          })),
+        };
+      }
+    }
+    const custom = await this.runGuidanceCapabilities();
     return {
       identity: {
         type: "mastra",
         ...(this.agentId ? { name: this.agentId } : {}),
         ...(this.description ? { description: this.description } : {}),
+        metadata: { adapterVersion: ADAPTER_VERSION },
       },
       tools: { supported: true, clientProvided: true },
       ...(state ? { state } : {}),
+      ...(multiAgent ? { multiAgent } : {}),
+      ...(custom ? { custom } : {}),
       // Reasoning the model produces is streamed as it arrives.
       reasoning: { streaming: true },
       humanInTheLoop: {
@@ -1531,6 +1834,120 @@ export class MastraAgent extends AbstractAgent {
         approvals: canResume,
       },
     };
+  }
+
+  private async runGuidanceCapabilities(): Promise<
+    AgentCapabilities["custom"]
+  > {
+    if (this.runGuidance === false) return undefined;
+    if (this.isLocalMastraAgent(this.agent)) {
+      return supportsMastraRunGuidance(this.agent)
+        ? mastraRunGuidanceDeclaration()
+        : undefined;
+    }
+
+    try {
+      const { options } = this.agent;
+      // Use the handle's own ID, which can differ from the AG-UI public alias.
+      // The native declaration does not describe a separately pinned version.
+      const { agentId, version } = this.agent as unknown as {
+        agentId?: unknown;
+        version?: unknown;
+      };
+      if (!options?.baseUrl || typeof agentId !== "string" || version)
+        return undefined;
+      const path = mastraRunGuidanceCapabilitiesPath(agentId);
+      const endpoint = `${options.baseUrl.replace(/\/$/, "")}${path}`;
+      const dial = options.fetch ?? fetch;
+      const timeout = AbortSignal.timeout(2_000);
+      const client = new MastraClient({
+        ...options,
+        // Mastra reserves its built-in API prefix, so this is a custom route
+        // relative to the same base URL and under the same client's transport.
+        apiPrefix: "",
+        retries: 0,
+        abortSignal: options.abortSignal
+          ? AbortSignal.any([options.abortSignal, timeout])
+          : timeout,
+        fetch: (url, init) => {
+          if (String(url) !== endpoint) {
+            // Older clients may ignore apiPrefix. Decline without dialing a
+            // different route or exposing credentials to a redirect.
+            throw new Error(
+              "Mastra client cannot request the capability route",
+            );
+          }
+          return dial(url, { ...init, redirect: "error" });
+        },
+      });
+      const declaration = await client.request<unknown>(path, {
+        method: "GET",
+      });
+      if (await readsMastraRunGuidanceDeclaration(declaration)) {
+        return mastraRunGuidanceDeclaration();
+      }
+    } catch {
+      // Older servers, malformed declarations and unavailable receivers fall
+      // back to normal Mastra adapter behavior.
+    }
+    return undefined;
+  }
+
+  /**
+   * A local agent's sub-agents and their descriptions, `maxDepth` levels deep.
+   * Best-effort: a failure is logged and yields none, and delegations then
+   * stream without descriptions.
+   */
+  private async readSubagentDirectory(
+    requestContext: RequestContext | undefined,
+    maxDepth?: number,
+  ): Promise<SubagentDirectory> {
+    try {
+      return await loadSubagentDirectory(this.agent, requestContext, maxDepth);
+    } catch (error) {
+      console.warn(
+        `[MastraAgent] Failed to list the sub-agents of agent ${this.agentId || "(unnamed)"}:`,
+        error,
+      );
+      return new Map();
+    }
+  }
+
+  /**
+   * The processor of one sub-agent invocation: the agent's own chunk mapping,
+   * writing to the invocation's lane, which tags and namespaces what it
+   * emits. A sub-agent's failure, abort or pause is recorded on the
+   * invocation and never ends the run; its working memory is not the run's
+   * shared state, so it emits no STATE events.
+   */
+  private createLaneProcessor(
+    lane: SubagentLane,
+    runId: string,
+  ): LaneProcessor {
+    const callbacks = this.makeStreamCallbacks(
+      lane.sink,
+      () => lane.messageId,
+      (id) => {
+        lane.messageId = id;
+      },
+      runId,
+      [],
+    );
+    return this.createChunkProcessor(
+      {
+        ...callbacks,
+        onStateSnapshot: undefined,
+        onStateDelta: undefined,
+        onToolSuspended: () => lane.markSuspended(),
+        onError: (error) => lane.recordError(error.message),
+        onAbort: () => lane.markAborted(),
+        delegations: lane.scope,
+      },
+      new Set(),
+      {},
+      null,
+      { warnedChunkTypes: lane.warnedChunkTypes },
+    );
   }
 
   /**
@@ -1648,7 +2065,8 @@ export class MastraAgent extends AbstractAgent {
    * resume round-trip needs that has no first-class Interrupt field
    * (`toolName`, `suspendPayload`, `args`, the snapshot-keying `runId`) is
    * preserved under `metadata.mastra`, the Mastra-specific payload renderers
-   * read.
+   * read. A pause inside a delegated sub-agent is attributed to the
+   * invocation it came from (`subagentRunId`), when sub-agents are attributed.
    */
   private suspendToInterrupt(
     payload: {
@@ -1659,9 +2077,13 @@ export class MastraAgent extends AbstractAgent {
       resumeSchema: string;
       runId?: string;
       kind?: "approval";
+      subagentRunId?: string;
     },
     runId: string,
   ): Interrupt {
+    const attribution = payload.subagentRunId
+      ? { subagentRunId: payload.subagentRunId }
+      : {};
     let responseSchema: Record<string, any> | undefined;
     const rawSchema = payload.resumeSchema as unknown;
     if (typeof rawSchema === "string" && rawSchema.trim().length > 0) {
@@ -1692,6 +2114,7 @@ export class MastraAgent extends AbstractAgent {
         id: `${TOOL_APPROVAL_ID_PREFIX}${snapshotRunId}::${payload.toolCallId}`,
         reason: "mastra:tool_approval",
         toolCallId: payload.toolCallId,
+        ...attribution,
         ...(responseSchema ? { responseSchema } : {}),
         metadata: {
           mastra: {
@@ -1711,6 +2134,7 @@ export class MastraAgent extends AbstractAgent {
         ? { message: payload.suspendPayload.message }
         : {}),
       toolCallId: payload.toolCallId,
+      ...attribution,
       ...(responseSchema ? { responseSchema } : {}),
       metadata: {
         mastra: {
@@ -1742,6 +2166,15 @@ export class MastraAgent extends AbstractAgent {
    * client/runtime can correlate the produced assistant message with its trace
    * (e.g. to anchor trace-centric feedback/scores). `result` is left unset
    * otherwise, preserving the prior event shape.
+   *
+   * When Mastra reported why the run ended (its finish reason: `stop`,
+   * `length`, `tool-calls`, ...), it is surfaced unchanged on
+   * `RUN_FINISHED.metadata.mastra.finishReason`, so a client can tell a turn
+   * cut off by the step limit or the length limit from a finished answer. It
+   * rides in metadata, under the `mastra` key interrupts already use, because
+   * AG-UI's `outcome` names only success, interrupt and cancelled, and
+   * `result` is the run's return value. Like the traceId, it is left off a
+   * cancelled run.
    */
   private makeRunFinishedEvent(
     input: Pick<RunAgentInput, "threadId" | "runId">,
@@ -1750,10 +2183,12 @@ export class MastraAgent extends AbstractAgent {
       cancelled?: boolean;
       traceId?: string;
       usage?: TokenUsage[];
+      finishReason?: string;
       pendingToolCallIds?: string[];
     } = {},
   ): RunFinishedEvent {
-    const { cancelled, traceId, usage, pendingToolCallIds } = ending;
+    const { cancelled, traceId, usage, finishReason, pendingToolCallIds } =
+      ending;
     const outcome: RunFinishedOutcome | undefined = cancelled
       ? { type: "cancelled" }
       : interrupts.length > 0
@@ -1768,6 +2203,9 @@ export class MastraAgent extends AbstractAgent {
       ...(traceId && !cancelled ? { result: { traceId } } : {}),
       ...(outcome ? { outcome } : {}),
       ...(usage && usage.length > 0 ? { usage } : {}),
+      ...(finishReason && !cancelled
+        ? { metadata: { mastra: { finishReason } } }
+        : {}),
     } as RunFinishedEvent;
   }
 
@@ -1793,15 +2231,63 @@ export class MastraAgent extends AbstractAgent {
     }
   }
 
+  /**
+   * Resolve Mastra's finish reason for the run. A local stream result exposes
+   * it as a `finishReason` promise; a remote stream reports it on the terminal
+   * `finish` chunk (`streamedReason`). Best-effort, like usage: anything
+   * missing, rejected or not a non-empty string yields undefined, and the run
+   * still finishes without one.
+   */
+  private async resolveFinishReason(
+    response: any,
+    streamedReason?: unknown,
+  ): Promise<string | undefined> {
+    try {
+      const reason = streamedReason ?? (await response?.finishReason);
+      return typeof reason === "string" && reason.length > 0
+        ? reason
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   /** Best-effort provider/model of the configured local agent (undefined for
    * remote agents or when the model doesn't expose these). */
   private getModelIdentity(): { provider?: string; model?: string } {
-    const model = (this.agent as any)?.model;
-    const provider =
-      typeof model?.provider === "string" ? model.provider : undefined;
-    const modelId =
-      typeof model?.modelId === "string" ? model.modelId : undefined;
-    return { provider, model: modelId };
+    const { provider, model } = modelIdentityOf(this.agent);
+    return { provider, model };
+  }
+
+  /**
+   * The run's usage with its sub-agents' added (AG-UI counts a subagent's
+   * model calls as the run's), one entry per provider and model. A local
+   * agent's sub-agents are labelled with their own models; a remote agent's
+   * sub-agents cannot be seen from here and stay unlabelled, as its own usage
+   * does.
+   */
+  private async withDelegatedUsage(
+    usage: TokenUsage[] | undefined,
+    delegated: readonly DelegatedUsage[],
+    requestContext: RequestContext,
+  ): Promise<TokenUsage[] | undefined> {
+    if (delegated.length === 0) return usage;
+    const directory = this.isLocalMastraAgent(this.agent)
+      ? await this.readSubagentDirectory(
+          requestContext,
+          Math.max(...delegated.map(({ path }) => path.length)),
+        )
+      : new Map();
+    const entries = delegated.flatMap(({ path, usage: raw }) => {
+      const subagent = subagentAt(directory, path);
+      const entry = tokenUsageFromAiSdkUsage(raw, {
+        provider: subagent?.provider,
+        model: subagent?.model,
+      });
+      return entry ? [entry] : [];
+    });
+    if (entries.length === 0) return usage;
+    return aggregateTokenUsage([...(usage ?? []), ...entries]);
   }
 
   /**
@@ -1814,11 +2300,12 @@ export class MastraAgent extends AbstractAgent {
   private async emitWorkingMemorySnapshot(
     subscriber: { next: (event: BaseEvent) => void },
     threadId: string,
+    requestContext: RequestContext,
   ): Promise<boolean> {
     if (!this.isLocalMastraAgent(this.agent)) return true;
     try {
       const memory = await this.agent.getMemory({
-        requestContext: this.requestContext,
+        requestContext,
       });
       if (memory) {
         const workingMemory = await memory.getWorkingMemory({
@@ -1866,14 +2353,19 @@ export class MastraAgent extends AbstractAgent {
    * messageId is accessed/mutated via getter/setter closures so that when
    * onFinishMessagePart replaces the ID with a new UUID, subsequent callbacks
    * in the same run() invocation see the updated value.
+   *
+   * `subscriber` is the run's lifecycle, or a sub-agent lane (which tags and
+   * namespaces what it receives). `suspensionOrigin` names the sub-agent
+   * invocation a paused call comes from, when sub-agents are attributed.
    */
   private makeStreamCallbacks(
-    subscriber: RunLifecycle,
+    subscriber: EventSink,
     getMessageId: () => string,
     setMessageId: (id: string) => void,
     runId: string,
     pendingInterrupts: Interrupt[],
     historyMessages: Message[] = [],
+    suspensionOrigin?: (toolCallId: string) => string | undefined,
   ): Omit<MastraAgentStreamOptions, "onError" | "onRunFinished" | "onAbort"> {
     let reasoningMessageId: string | null = null;
     let isReasoning = false;
@@ -2189,7 +2681,13 @@ export class MastraAgent extends AbstractAgent {
           );
           return;
         }
-        pendingInterrupts.push(this.suspendToInterrupt(payload, runId));
+        const subagentRunId = suspensionOrigin?.(payload.toolCallId);
+        pendingInterrupts.push(
+          this.suspendToInterrupt(
+            subagentRunId ? { ...payload, subagentRunId } : payload,
+            runId,
+          ),
+        );
       },
       onFinishMessagePart: () => {
         closeReasoning();
@@ -2246,20 +2744,23 @@ export class MastraAgent extends AbstractAgent {
    * is held from its final `tool-call` chunk and emitted as a single START +
    * full-args ARGS + END when it flushes. This buffered path preserves the
    * suspend protocol: if a buffered tool-call is followed by
-   * tool-call-suspended, the TOOL_CALL_* events are suppressed (the tool
-   * hasn't executed yet — emitting them confuses CopilotKit's orchestration
-   * which expects a TOOL_CALL_RESULT to follow). Suspendable tools are
+   * tool-call-suspended for the same call, the TOOL_CALL_* events are
+   * suppressed (the tool hasn't executed yet, and CopilotKit expects a
+   * TOOL_CALL_RESULT to follow). Suspendable tools are
    * server-side and travel the buffered path; client/generative tools (which
    * never suspend) are the ones whose args stream incrementally.
    *
    * Used by both the local agent path (async iterable) and the remote agent
    * path (processDataStream callback) — single source of truth for chunk
-   * handling and buffering logic.
+   * handling and buffering logic. With sub-agents attributed, each delegation
+   * gets a processor of its own too (`lane`, see createLaneProcessor), which
+   * streams every tool call live and surfaces no Observational Memory.
    *
-   * @returns An object with three methods:
+   * @returns An object with these methods:
    *   - `handleChunk`: processes a single chunk; returns `true` if processing should stop (error or malformed chunk).
    *   - `flush`: emits any buffered tool-call and unresolved retry reason (call at end of stream).
    *   - `getUsage`: returns usage reported by the terminal `finish` chunk.
+   *   - `getFinishReason`: returns the finish reason reported by the terminal `finish` chunk.
    */
   private createChunkProcessor(
     callbacks: MastraAgentStreamOptions,
@@ -2270,12 +2771,19 @@ export class MastraAgent extends AbstractAgent {
       // The assistant message in `input.messages` that already holds the call.
       historyMessageId?: string;
     } | null,
+    lane?: {
+      // Shared by the run's lanes, so a chunk type warns once per run.
+      warnedChunkTypes: Set<string>;
+    },
   ) {
     // Remote processDataStream responses report token usage on the terminal
     // `finish` chunk rather than on the response object. Keep only that
     // boundary's value: `step-finish` can repeat usage for each model step and
     // would double-count the run if included.
     let usage: unknown;
+    // Mastra's finish reason for the run, from the same terminal `finish`
+    // chunk (`payload.stepResult.reason`). Remote responses report it only there.
+    let finishReason: unknown;
 
     // Running client-side working-memory state, mapped to AG-UI shared state.
     // Seeded from the run's input.state (the base the client already holds), so
@@ -2333,7 +2841,8 @@ export class MastraAgent extends AbstractAgent {
 
     // Whether to surface Observational Memory background work as activity
     // events. OFF by default — see MastraAgentConfig.observationalMemory.
-    const surfaceOM = !!this.observationalMemory;
+    // A sub-agent's memory work is not the run's.
+    const surfaceOM = !lane && !!this.observationalMemory;
 
     // Only CLIENT (frontend) tools stream their args live — they are the
     // generative-UI tools that benefit from progressive rendering, and they
@@ -2351,8 +2860,12 @@ export class MastraAgent extends AbstractAgent {
     // appearing only once it has finished. The suspend / background arms below
     // close such a call rather than suppressing it — an emitted START cannot be
     // retracted.
+    // A sub-agent's calls always stream live: they are what an attributed
+    // invocation shows while it runs, and a pause inside it is reported on
+    // the delegating call, so they never need suppressing.
     const streamsLive = (toolName?: string) =>
-      isClientTool(toolName) || (this.streamServerToolCalls && !!toolName);
+      isClientTool(toolName) ||
+      ((this.streamServerToolCalls || !!lane) && !!toolName);
 
     // Buffered path: a final `tool-call` with no preceding live delta
     // stream is buffered here so a following tool-call-suspended /
@@ -2376,7 +2889,7 @@ export class MastraAgent extends AbstractAgent {
     // the same payload-less type at high frequency; a per-chunk warn would
     // flood the log (#1635). Dedupe by type so integrators still see the
     // message without the spam.
-    const warnedChunkTypes = new Set<string>();
+    const warnedChunkTypes = lane?.warnedChunkTypes ?? new Set<string>();
     const warnOnce = (type: string | undefined, message: string) => {
       const key = type ?? "undefined";
       if (warnedChunkTypes.has(key)) return;
@@ -2944,7 +3457,41 @@ export class MastraAgent extends AbstractAgent {
         // there is no AG-UI mapping for interim output, so ignore it. (Task
         // output under a backgrounded tool is consumed inside
         // `background-task-output`, not here.) Recognized to avoid the warn.
-        case "tool-output":
+        //
+        // The exception is a delegated sub-agent's stream, which Mastra
+        // forwards chunk by chunk as the delegating call's output. With
+        // sub-agents attributed it is mapped as that sub-agent's invocation;
+        // otherwise it is dropped like any other output.
+        case "tool-output": {
+          // A sub-agent's usage counts toward the run's however its stream is
+          // shown. Read once, where every level of delegation arrives wrapped:
+          // a lane sees only its own level.
+          if (!lane) {
+            for (const usage of delegatedUsage(chunk.payload)) {
+              callbacks.onDelegatedUsage?.(usage);
+            }
+          }
+          const delegation = callbacks.delegations?.match(chunk.payload);
+          if (!delegation) break;
+          // The delegating call goes out, and is closed, before the first
+          // event of the invocation it started, so SUBAGENT_STARTED names a
+          // call the client holds. A step's delegating calls all precede its
+          // delegations, so one still held goes out with them. Another tool's
+          // held call stays held: a following suspend can still suppress it.
+          if (
+            pendingToolCall &&
+            (pendingToolCall.toolCallId === delegation.toolCallId ||
+              isDelegationTool(pendingToolCall.toolName))
+          ) {
+            flush();
+          }
+          endStreamedToolCall(delegation.toolCallId);
+          callbacks.delegations?.deliver(delegation);
+          break;
+        }
+        // Mastra (>= 1.73) announces a resumed call before streaming on; the
+        // call's result follows as usual.
+        case "tool-call-resumed":
           break;
         case "text-delta": {
           if (chunk.payload.text) pendingRetryReason = undefined;
@@ -3095,6 +3642,9 @@ export class MastraAgent extends AbstractAgent {
             break;
           }
           flush();
+          // A delegation's sub-agent invocation ends before the delegating
+          // call's own result.
+          callbacks.delegations?.complete(chunk.payload.toolCallId);
           // Resume of a tool that suspended on the previous run: that run
           // discarded TOOL_CALL_START/ARGS/END (by design), so CopilotKit
           // never registered the id. Emit the triple now from the interrupt
@@ -3166,6 +3716,8 @@ export class MastraAgent extends AbstractAgent {
             ]);
             break;
           }
+          // A failed delegation ends its sub-agent invocation as failed.
+          callbacks.delegations?.complete(chunk.payload.toolCallId, message);
           // Mastra continues the loop after a failed tool and sends no `error`
           // chunk, so the failure is the call's answer. It takes the
           // `tool-result` path (flush, resume replay, working-memory
@@ -3239,11 +3791,16 @@ export class MastraAgent extends AbstractAgent {
         case "tool-call-approval":
         case "tool-call-suspended": {
           streamedToolCallArgs.delete(chunk.payload.toolCallId);
-          // Always discard the pending tool-call: if it matches, the tool
-          // was suspended before execution; if it doesn't match, the pending
-          // call is orphaned (never executed) so emitting TOOL_CALL_START/
-          // ARGS/END without a TOOL_CALL_RESULT would violate the protocol.
-          pendingToolCall = null;
+          // Suppress only the suspending call. A buffered sibling can still
+          // execute after resume, so announce it before its result arrives.
+          if (
+            pendingToolCall &&
+            pendingToolCall.toolCallId !== chunk.payload.toolCallId
+          ) {
+            flush();
+          } else {
+            pendingToolCall = null;
+          }
           // Under streamServerToolCalls the call may already be OPEN rather
           // than buffered, and an emitted TOOL_CALL_START cannot be retracted —
           // close it so the suspend does not leave a start without a terminal.
@@ -3301,6 +3858,7 @@ export class MastraAgent extends AbstractAgent {
           flush();
           releaseBufferedText(chunk.payload, true);
           usage = chunk.payload?.output?.usage ?? chunk.payload?.usage;
+          finishReason = chunk.payload?.stepResult?.reason;
           callbacks.onFinishMessagePart?.();
           break;
         }
@@ -3503,6 +4061,7 @@ export class MastraAgent extends AbstractAgent {
         }
       },
       getUsage: () => usage,
+      getFinishReason: () => finishReason,
     };
   }
 
@@ -3570,11 +4129,12 @@ export class MastraAgent extends AbstractAgent {
     threadId: string,
     resourceId: string,
     messages: Message[],
+    requestContext: RequestContext,
   ): Promise<Message[]> {
     if (!this.isLocalMastraAgent(this.agent)) return messages;
     try {
       const memory = await this.agent.getMemory({
-        requestContext: this.requestContext,
+        requestContext,
       });
       if (!memory) return messages;
       const { messages: stored } = await memory.recall({
@@ -3662,7 +4222,8 @@ export class MastraAgent extends AbstractAgent {
       // first turn, not a failure: nothing is stored, so the full list is the
       // right thing to send. Only warn when the thread exists (or the lookup
       // itself fails).
-      if (await this.threadIsMissing(threadId, resourceId)) return messages;
+      if (await this.threadIsMissing(threadId, resourceId, requestContext))
+        return messages;
       console.warn(
         `[MastraAgent] Failed to compute new-message diff for thread ${threadId}; sending full history:`,
         error,
@@ -3674,11 +4235,12 @@ export class MastraAgent extends AbstractAgent {
   private async threadIsMissing(
     threadId: string,
     resourceId: string,
+    requestContext: RequestContext,
   ): Promise<boolean> {
     if (!this.isLocalMastraAgent(this.agent)) return false;
     try {
       const memory = await this.agent.getMemory({
-        requestContext: this.requestContext,
+        requestContext,
       });
       if (!memory) return false;
       // Concrete Memory implementations check thread ownership and want the
@@ -3758,6 +4320,7 @@ export class MastraAgent extends AbstractAgent {
    */
   private async syncInputStateToWorkingMemory(
     input: RunAgentInput,
+    requestContext: RequestContext,
   ): Promise<void> {
     const rest = this.workingMemoryStateSlice(input.state);
     if (Object.keys(rest).length === 0) return;
@@ -3767,7 +4330,7 @@ export class MastraAgent extends AbstractAgent {
 
     if (this.isLocalMastraAgent(this.agent)) {
       const memory = await this.agent.getMemory({
-        requestContext: this.requestContext,
+        requestContext,
       });
       if (!memory) return;
 
@@ -3973,10 +4536,11 @@ export class MastraAgent extends AbstractAgent {
       runId,
       messages,
       tools,
-      context: inputContext,
+      context: inputContext = [],
       forwardedProps,
       state,
     }: RunAgentInput,
+    requestContext: RequestContext,
     callbacks: MastraAgentStreamOptions,
     abortSignal: AbortSignal,
     onClientTools?: (clientTools: Record<string, unknown>) => void,
@@ -4004,20 +4568,24 @@ export class MastraAgent extends AbstractAgent {
     // assistant messages under Mastra's stored id (see onMessageId), so re-sent
     // history matches and is filtered out. Mastra still loads full history from
     // memory on read, so the model sees the complete conversation.
+    //
+    // What attributed sub-agents produced is the client's view only: it never
+    // goes back to Mastra as this agent's own history (whatever the
+    // visibility, as a client can hold it from an earlier configuration).
+    const ownMessages = withoutSubagentMessages(messages);
     const messagesToSend = await this.selectNewMessages(
       threadId,
       resourceId,
-      messages,
+      ownMessages,
+      requestContext,
     );
     // Convert only the new turn, but resolve tool-message names against the
     // full incoming history (the assistant tool-call may have been filtered
     // out of messagesToSend).
     const convertedMessages = convertAGUIMessagesToMastra(
       messagesToSend,
-      messages,
+      ownMessages,
     );
-    const requestContext = this.applyInputContext(inputContext);
-
     if (this.isLocalMastraAgent(this.agent)) {
       try {
         const a2uiToolsets = await this.planA2UIToolsets(
@@ -4034,6 +4602,11 @@ export class MastraAgent extends AbstractAgent {
         );
         onClientTools?.(clientTools);
 
+        const inputProcessors = await this.runGuidanceInputProcessors(
+          this.agent,
+          requestContext,
+          inputContext,
+        );
         const streamOptions: Record<string, unknown> = {
           memory: {
             thread: threadId,
@@ -4043,6 +4616,7 @@ export class MastraAgent extends AbstractAgent {
           clientTools,
           requestContext,
           ...(a2uiToolsets ? { toolsets: a2uiToolsets } : {}),
+          ...(inputProcessors ? { inputProcessors } : {}),
           // Cancellation from the run() Observable teardown (#2288). Honoured
           // by @mastra/core, which stops generation and emits an `abort` chunk.
           abortSignal,
@@ -4085,6 +4659,7 @@ export class MastraAgent extends AbstractAgent {
             await onRunFinished?.(async () => ({
               traceId: await this.resolveTraceId(response),
               usage: await this.resolveUsage(response),
+              finishReason: await this.resolveFinishReason(response),
             }));
           }
         } else {
@@ -4133,11 +4708,12 @@ export class MastraAgent extends AbstractAgent {
         // Remote agents use processDataStream (callback-based) — share
         // chunk handling logic via createChunkProcessor.
         if (response && typeof response.processDataStream === "function") {
-          const { handleChunk, flush, getUsage } = this.createChunkProcessor(
-            { ...chunkCallbacks, onError },
-            clientToolNames,
-            initialState,
-          );
+          const { handleChunk, flush, getUsage, getFinishReason } =
+            this.createChunkProcessor(
+              { ...chunkCallbacks, onError },
+              clientToolNames,
+              initialState,
+            );
 
           await response.processDataStream({
             onChunk: async (chunk: any) => {
@@ -4157,6 +4733,10 @@ export class MastraAgent extends AbstractAgent {
             await onRunFinished?.(async () => ({
               traceId: await this.resolveTraceId(response),
               usage: await this.resolveUsage(response, getUsage()),
+              finishReason: await this.resolveFinishReason(
+                response,
+                getFinishReason(),
+              ),
             }));
           }
         } else {
