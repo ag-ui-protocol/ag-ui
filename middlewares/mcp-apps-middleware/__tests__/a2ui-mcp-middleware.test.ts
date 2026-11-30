@@ -90,6 +90,7 @@ describe("A2uiMcpMiddleware", () => {
   function a2uiContent(snapshot: ActivitySnapshotEvent) {
     return snapshot.content as {
       a2ui_operations: Record<string, Record<string, unknown>>[];
+      status?: string;
       error?: string;
       mcp?: A2uiMcpOrigin;
     };
@@ -303,7 +304,7 @@ describe("A2uiMcpMiddleware", () => {
     const snapshots = activitySnapshots(events);
     expect(snapshots).toHaveLength(1);
     expect(a2uiContent(snapshots[0])).toEqual({
-      a2ui_operations: [],
+      status: "failed",
       error: "A2UI payload is not valid JSON.",
     });
     expect(toolCallResults(events)).toHaveLength(1);
@@ -315,8 +316,24 @@ describe("A2uiMcpMiddleware", () => {
     });
 
     expect(a2uiContent(activitySnapshots(events)[0])).toEqual({
-      a2ui_operations: [],
+      status: "failed",
       error: "A2UI payload exceeds the limit of 10 bytes.",
+    });
+  });
+
+  it("counts structuredContent against the size limit", async () => {
+    const small = await runOnce([{ name: "getCustomer", args: { id: "z" } }], {
+      maxPayloadBytes: 1024,
+    });
+    const large = await runOnce(
+      [{ name: "getLargeCustomer", args: { id: "z" } }],
+      { maxPayloadBytes: 1024 },
+    );
+
+    expect(a2uiContent(activitySnapshots(small)[0]).status).toBeUndefined();
+    expect(a2uiContent(activitySnapshots(large)[0])).toEqual({
+      status: "failed",
+      error: "A2UI payload exceeds the limit of 1024 bytes.",
     });
   });
 
@@ -327,7 +344,7 @@ describe("A2uiMcpMiddleware", () => {
     );
 
     const content = a2uiContent(activitySnapshots(events)[0]);
-    expect(content.a2ui_operations).toEqual([]);
+    expect(content.status).toBe("failed");
     expect(content.error).toContain("Unknown component type 'Bogus'");
   });
 
@@ -364,7 +381,7 @@ describe("A2uiMcpMiddleware", () => {
     const events = await runOnce([{ name: "getFailing", args: { id: "e" } }]);
 
     expect(a2uiContent(activitySnapshots(events)[0])).toEqual({
-      a2ui_operations: [],
+      status: "failed",
       error: "The MCP tool reported an error.",
     });
   });
@@ -476,7 +493,7 @@ describe("A2uiMcpMiddleware", () => {
     expect(run.agentInputs).toHaveLength(1);
   });
 
-  it("reports action results above the size limit without passing the action on", async () => {
+  it("fails the action run for results above the size limit", async () => {
     const a2uiMcp = new A2uiMcpMiddleware({
       actions: "mcp",
       maxPayloadBytes: 2048,
@@ -487,24 +504,17 @@ describe("A2uiMcpMiddleware", () => {
 
     expect(actionCalls).toHaveLength(1);
     expect(run.agentInputs).toHaveLength(0);
-    expect(run.events.map((event) => event.type)).toEqual([
-      "RUN_STARTED",
-      "ACTIVITY_DELTA",
-      "RUN_FINISHED",
+    expect(run.events).toEqual([
+      expect.objectContaining({ type: "RUN_STARTED" }),
+      {
+        type: "RUN_ERROR",
+        message: "A2UI payload exceeds the limit of 2048 bytes.",
+        code: "a2ui_action_failed",
+      },
     ]);
-    expect(run.events[1]).toMatchObject({
-      messageId: `a2ui-surface-${origin.presentationId}`,
-      patch: [
-        {
-          op: "add",
-          path: "/error",
-          value: "A2UI payload exceeds the limit of 2048 bytes.",
-        },
-      ],
-    });
   });
 
-  it("reports invalid action results without passing the action on", async () => {
+  it("fails the action run for invalid results", async () => {
     const a2uiMcp = new A2uiMcpMiddleware({
       actions: "mcp",
       catalogs: [basicCatalog],
@@ -513,14 +523,12 @@ describe("A2uiMcpMiddleware", () => {
 
     const run = await runAction(a2uiMcp, customerAction("addBogus", origin));
 
-    const patch = (
-      run.events[1] as { patch: { path: string; value: string }[] }
-    ).patch;
+    const failed = run.events[1] as { type: string; message: string };
     expect(actionCalls).toHaveLength(1);
     expect(run.agentInputs).toHaveLength(0);
-    expect(patch).toHaveLength(1);
-    expect(patch[0].path).toBe("/error");
-    expect(patch[0].value).toContain("Unknown component type 'Bogus'");
+    expect(run.events).toHaveLength(2);
+    expect(failed.type).toBe("RUN_ERROR");
+    expect(failed.message).toContain("Unknown component type 'Bogus'");
   });
 
   it("accepts action results that reference components of earlier actions", async () => {

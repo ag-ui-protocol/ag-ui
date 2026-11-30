@@ -95,14 +95,20 @@ export async function runScripted(
   const agent = new ScriptedAgent(toolCalls);
   agent.use(...middlewares);
   const events: BaseEvent[] = [];
-  await agent.runAgent(
-    { forwardedProps },
-    {
-      onEvent: (params) => {
-        events.push(params.event);
+  try {
+    await agent.runAgent(
+      { forwardedProps },
+      {
+        onEvent: (params) => {
+          events.push(params.event);
+        },
       },
-    },
-  );
+    );
+  } catch (error) {
+    if (!events.some((event) => event.type === EventType.RUN_ERROR)) {
+      throw error;
+    }
+  }
   return { events, agentInputs: agent.inputs };
 }
 

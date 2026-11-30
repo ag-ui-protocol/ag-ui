@@ -10,5 +10,7 @@ export {
   A2UI_MIME_TYPE,
   type A2uiAction,
   type A2uiActivityContent,
+  type A2uiFailedContent,
   type A2uiMcpOrigin,
+  type A2uiSurfaceContent,
 } from "./protocol";

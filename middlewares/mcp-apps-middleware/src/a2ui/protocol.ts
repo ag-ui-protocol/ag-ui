@@ -5,7 +5,7 @@ import type {
 
 export const A2UI_MIME_TYPE = "application/a2ui+json";
 
-export const A2UI_ACTIVITY_TYPE = "a2ui-surface-v1";
+export const A2UI_ACTIVITY_TYPE = "a2ui-surface";
 
 export interface A2uiMcpOrigin {
   serverHash: string;
@@ -14,11 +14,17 @@ export interface A2uiMcpOrigin {
   presentationId: string;
 }
 
-export interface A2uiActivityContent {
+export interface A2uiSurfaceContent {
   a2ui_operations: AgentToRendererMessage[];
-  error?: string;
   mcp?: A2uiMcpOrigin;
 }
+
+export interface A2uiFailedContent {
+  status: "failed";
+  error: string;
+}
+
+export type A2uiActivityContent = A2uiSurfaceContent | A2uiFailedContent;
 
 export interface A2uiAction {
   userAction: ActionPayload;

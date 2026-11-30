@@ -185,15 +185,22 @@ const agent = new YourAgent().use(
 );
 ```
 
-| Option               | Default | Purpose                                                             |
-| -------------------- | ------- | ------------------------------------------------------------------- |
-| `catalogs`           | none    | Enables validation against these catalogs                           |
-| `templateCacheTtlMs` | 5 min   | Lifetime of cached templates                                        |
-| `maxPayloadBytes`    | 256 KB  | Limit per template and for all embedded A2UI payloads of one result |
-| `actions`            | `agent` | `mcp` sends actions to the server's `a2ui_action` tool, see below   |
+| Option                    | Default | Purpose                                                                     |
+| ------------------------- | ------- | --------------------------------------------------------------------------- |
+| `catalogs`                | none    | Enables validation against these catalogs                                   |
+| `templateCacheTtlMs`      | 5 min   | Lifetime of cached templates                                                |
+| `templateCacheMaxEntries` | 100     | Maximum number of cached templates; the oldest entry is evicted first       |
+| `maxPayloadBytes`         | 256 KB  | Limit per template and per tool result (embedded A2UI or structuredContent) |
+| `actions`                 | `agent` | `mcp` sends actions to the server's `a2ui_action` tool, see below           |
 
-The client renders the activity type `a2ui-surface-v1` (`A2UI_ACTIVITY_TYPE`) with an
-A2UI 1.0 renderer, for example `@a2ui/angular` ≥ 0.14.
+The middleware emits the activity type `a2ui-surface` (`A2UI_ACTIVITY_TYPE`), like
+`A2UIMiddleware`. Its operations carry `version: "1.0"`, so the client needs a renderer
+that supports A2UI 1.0.
+
+Surfaces only render where the host implements the catalog of the template. Catalog
+negotiation (`supportedCatalogIds`) is not supported yet. With `catalogs` set to the
+catalogs of the host, an unknown catalog fails on the server, and the model still gets
+the text result of the tool.
 
 ### Opting in as an MCP server
 
@@ -247,10 +254,10 @@ A `_meta.ui.resourceUri` on the result overrides the one on the tool.
    `@a2ui/web_core` in strict mode. Without it, only the message structure and the size
    limit are checked.
 5. It replaces the snapshot with
-   `{ activityType: "a2ui-surface-v1", messageId: "a2ui-surface-<toolCallId>", content: { a2ui_operations } }`.
-   On errors, including tool results with `isError`, the content is
-   `{ a2ui_operations: [], error }`. Other fields of the source event, such as
-   `timestamp`, are kept.
+   `{ activityType: "a2ui-surface", messageId: "a2ui-surface-<toolCallId>", content: { a2ui_operations } }`.
+   On errors, including tool results with `isError`, the content follows the
+   `a2ui-surface` lifecycle: `{ status: "failed", error }`. Other fields of the source
+   event, such as `timestamp`, are kept.
 6. It adds `mcp: { serverHash, serverId, resourceUri, presentationId }` to the content.
    The client sends it back unchanged with each action.
 
@@ -271,13 +278,20 @@ The client sends a run with `forwardedProps.a2uiAction = { userAction, mcp }`
   `ACTIVITY_DELTA` (`/a2ui_operations/-`). If the server has no `a2ui_action`, the call
   fails or the result has `isError`, the run passes on to the agent as with `"agent"`.
   Once `a2ui_action` has succeeded, the action is never passed on, so its effect cannot
-  run twice: if its operations exceed the size limit or are invalid, the middleware
-  sets `error` on the activity instead (`/error`).
+  run twice: if its operations exceed the size limit or are invalid, the action's run
+  ends with `RUN_ERROR` (`code: "a2ui_action_failed"`) and the surface stays unchanged.
   With `catalogs`, action results are validated without requiring that referenced
   components exist, because they can come from earlier actions.
 
 On the server, hide `a2ui_action` from the model with `_meta: { ui: { visibility: ["app"] } }`
 and return `isError: true` for actions it does not handle.
+
+With `actions: "mcp"`:
+
+- The client must send `content.mcp` of the activity back as `a2uiAction.mcp`. Without
+  it, the action passes on to the agent.
+- Handled actions reach neither the model nor the message history. The model does not
+  learn about the change, and a persisted thread does not replay it.
 
 ### Design: a decorator for `MCPAppsMiddleware`
 
@@ -303,8 +317,8 @@ result:
   `messageId`. The operation list grows with every handled action. Cancelling a run
   before `a2ui_action` is called skips the call.
 - The template cache is invalidated by TTL only; expired entries are removed on the
-  next load. It belongs to one middleware instance, so use one instance per
-  `MCPAppsMiddleware`.
+  next load, and at most `templateCacheMaxEntries` templates are kept. It belongs to
+  one middleware instance, so use one instance per `MCPAppsMiddleware`.
 
 ## License
 

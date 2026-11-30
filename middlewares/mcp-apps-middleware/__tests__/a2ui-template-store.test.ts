@@ -15,7 +15,11 @@ async function read(uri: string): Promise<ReadResourceResult> {
 
 describe("TemplateStore", () => {
   it("removes expired entries", async () => {
-    const store = new TemplateStore({ ttlMs: 0, maxPayloadBytes: 64 * 1024 });
+    const store = new TemplateStore({
+      ttlMs: 0,
+      maxEntries: 100,
+      maxPayloadBytes: 64 * 1024,
+    });
 
     await store.load("server", "a2ui://first", read);
     await store.load("server", "a2ui://second", read);
@@ -27,6 +31,7 @@ describe("TemplateStore", () => {
   it("keeps entries that have not expired", async () => {
     const store = new TemplateStore({
       ttlMs: 60_000,
+      maxEntries: 100,
       maxPayloadBytes: 64 * 1024,
     });
 
@@ -34,5 +39,32 @@ describe("TemplateStore", () => {
     await store.load("server", "a2ui://second", read);
 
     expect(store.size).toBe(2);
+  });
+
+  it("evicts the oldest entry once the cap is reached", async () => {
+    const reads: string[] = [];
+    const counting = (uri: string) => {
+      reads.push(uri);
+      return read(uri);
+    };
+    const store = new TemplateStore({
+      ttlMs: 60_000,
+      maxEntries: 2,
+      maxPayloadBytes: 64 * 1024,
+    });
+
+    await store.load("server", "a2ui://first", counting);
+    await store.load("server", "a2ui://second", counting);
+    await store.load("server", "a2ui://third", counting);
+    await store.load("server", "a2ui://third", counting);
+    await store.load("server", "a2ui://first", counting);
+
+    expect(store.size).toBe(2);
+    expect(reads).toEqual([
+      "a2ui://first",
+      "a2ui://second",
+      "a2ui://third",
+      "a2ui://first",
+    ]);
   });
 });

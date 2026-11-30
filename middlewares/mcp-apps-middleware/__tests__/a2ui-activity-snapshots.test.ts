@@ -20,7 +20,7 @@ describe("A2UI activity snapshots", () => {
     expect(snapshot).toEqual({
       type: EventType.ACTIVITY_SNAPSHOT,
       messageId: "a2ui-surface-call-1",
-      activityType: "a2ui-surface-v1",
+      activityType: "a2ui-surface",
       content: { a2ui_operations: [] },
       replace: true,
       timestamp: 1763900000000,
@@ -41,7 +41,7 @@ describe("A2UI activity snapshots", () => {
       timestamp: 1763900000000,
       rawEvent: { correlationId: "c-1" },
       content: {
-        a2ui_operations: [],
+        status: "failed",
         error:
           "The A2UI resource a2ui://customer-details could not be rendered.",
       },

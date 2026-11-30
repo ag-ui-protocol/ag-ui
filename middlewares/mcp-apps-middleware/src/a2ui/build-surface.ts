@@ -54,7 +54,7 @@ export function buildSurfaceMessages(
   const componentUpdates = foldComponentUpdates(messages, surfaces);
   const resultOperations = readResultOperations(result, surfaces, options);
   if (resultOperations.length === 0) {
-    applyStructuredContent(result, surfaces);
+    applyStructuredContent(result, surfaces, options);
   }
 
   const creates = toCreateSurfaceMessages(surfaces);
@@ -209,11 +209,14 @@ function readEmbeddedA2uiTexts(result: CallToolResult): string[] {
 function applyStructuredContent(
   result: CallToolResult,
   surfaces: Map<string, SurfaceDraft>,
+  options: BuildSurfaceOptions,
 ): void {
   const data = result.structuredContent;
   if (!isRecord(data)) {
     return;
   }
+
+  assertPayloadSize([JSON.stringify(data)], options.maxPayloadBytes);
 
   for (const surface of surfaces.values()) {
     surface.payload.dataModel = { ...surface.payload.dataModel, ...data };

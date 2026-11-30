@@ -41,27 +41,6 @@ export function a2uiDelta(
   };
 }
 
-export function errorDelta(
-  presentationId: string,
-  error: unknown,
-): ActivityDeltaEvent {
-  return {
-    type: EventType.ACTIVITY_DELTA,
-    messageId: `${MESSAGE_ID_PREFIX}${presentationId}`,
-    activityType: A2UI_ACTIVITY_TYPE,
-    patch: [
-      {
-        op: "add",
-        path: "/error",
-        value: errorMessage(
-          error,
-          "The A2UI action result could not be applied.",
-        ),
-      },
-    ],
-  };
-}
-
 export function errorSnapshot(
   presentationId: string,
   resourceUri: string,
@@ -74,11 +53,11 @@ export function errorSnapshot(
   );
   return a2uiSnapshot(
     presentationId,
-    { a2ui_operations: [], error: message },
+    { status: "failed", error: message },
     source,
   );
 }
 
-function errorMessage(error: unknown, fallback: string): string {
+export function errorMessage(error: unknown, fallback: string): string {
   return error instanceof A2uiMcpError ? error.message : fallback;
 }

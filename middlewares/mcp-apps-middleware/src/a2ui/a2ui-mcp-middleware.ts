@@ -5,6 +5,7 @@ import {
   Middleware,
   randomUUID,
   type RunAgentInput,
+  type RunErrorEvent,
   type RunFinishedEvent,
   type RunStartedEvent,
 } from "@ag-ui/client";
@@ -20,7 +21,7 @@ import {
 import {
   a2uiDelta,
   a2uiSnapshot,
-  errorDelta,
+  errorMessage,
   errorSnapshot,
 } from "./activity-snapshots";
 import {
@@ -47,11 +48,13 @@ import { type A2uiTemplate, TemplateStore } from "./template-store";
 export interface A2uiMcpMiddlewareConfig {
   catalogs?: A2uiCatalogs;
   templateCacheTtlMs?: number;
+  templateCacheMaxEntries?: number;
   maxPayloadBytes?: number;
   actions?: A2uiActionMode;
 }
 
 const DEFAULT_TEMPLATE_CACHE_TTL_MS = 5 * 60 * 1000;
+const DEFAULT_TEMPLATE_CACHE_MAX_ENTRIES = 100;
 const DEFAULT_MAX_PAYLOAD_BYTES = 256 * 1024;
 
 export class A2uiMcpMiddleware extends Middleware {
@@ -68,6 +71,8 @@ export class A2uiMcpMiddleware extends Middleware {
     this.templates = new TemplateStore({
       maxPayloadBytes: this.maxPayloadBytes,
       ttlMs: config.templateCacheTtlMs ?? DEFAULT_TEMPLATE_CACHE_TTL_MS,
+      maxEntries:
+        config.templateCacheMaxEntries ?? DEFAULT_TEMPLATE_CACHE_MAX_ENTRIES,
     });
   }
 
@@ -204,29 +209,35 @@ export class A2uiMcpMiddleware extends Middleware {
       const options = this.buildOptions(origin.presentationId);
       const operations = buildActionMessages(template, result, options);
       const delta = a2uiDelta(origin.presentationId, operations);
-      return this.actionRun(input, delta);
+      const finished: RunFinishedEvent = {
+        type: EventType.RUN_FINISHED,
+        threadId: input.threadId,
+        runId: input.runId,
+      };
+      return [this.runStarted(input), delta, finished];
     } catch (error) {
       console.error(
         `The result of A2UI action ${action.userAction.name} could not be applied.`,
         error,
       );
-      const delta = errorDelta(origin.presentationId, error);
-      return this.actionRun(input, delta);
+      const failed: RunErrorEvent = {
+        type: EventType.RUN_ERROR,
+        message: errorMessage(
+          error,
+          "The A2UI action result could not be applied.",
+        ),
+        code: "a2ui_action_failed",
+      };
+      return [this.runStarted(input), failed];
     }
   }
 
-  private actionRun(input: RunAgentInput, delta: BaseEvent): BaseEvent[] {
-    const started: RunStartedEvent = {
+  private runStarted(input: RunAgentInput): RunStartedEvent {
+    return {
       type: EventType.RUN_STARTED,
       threadId: input.threadId,
       runId: input.runId,
     };
-    const finished: RunFinishedEvent = {
-      type: EventType.RUN_FINISHED,
-      threadId: input.threadId,
-      runId: input.runId,
-    };
-    return [started, delta, finished];
   }
 
   private loadTemplate(

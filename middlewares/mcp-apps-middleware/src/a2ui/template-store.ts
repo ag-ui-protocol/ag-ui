@@ -15,6 +15,7 @@ export type ResourceReader = (uri: string) => Promise<ReadResourceResult>;
 
 export interface TemplateStoreOptions {
   ttlMs: number;
+  maxEntries: number;
   maxPayloadBytes: number;
 }
 
@@ -43,6 +44,7 @@ export class TemplateStore {
     }
 
     this.evictExpired(now);
+    this.evictOldest();
     const template = this.fetch(uri, read);
     const entry: TemplateCacheEntry = {
       expiresAt: now + this.options.ttlMs,
@@ -61,6 +63,16 @@ export class TemplateStore {
 
   get size(): number {
     return this.entries.size;
+  }
+
+  private evictOldest(): void {
+    while (this.entries.size >= this.options.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) {
+        return;
+      }
+      this.entries.delete(oldest);
+    }
   }
 
   private evictExpired(now: number): void {

@@ -155,6 +155,12 @@ const tools: ToolFixture[] = [
     content: [{ type: "text", text: "Plain." }],
     structuredContent: {},
   })),
+  a2uiTool("getLargeCustomer", "a2ui://customer-details", (id) => ({
+    content: [{ type: "text", text: `Customer ${id} loaded.` }],
+    structuredContent: {
+      customer: { ...customer(id), notes: "x".repeat(2048) },
+    },
+  })),
   a2uiTool("getFailing", "a2ui://customer-details", () => ({
     isError: true,
     content: [{ type: "text", text: "Failed." }],
