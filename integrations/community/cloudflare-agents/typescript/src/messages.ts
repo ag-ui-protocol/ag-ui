@@ -29,6 +29,22 @@ export const APPROVAL_RESPONSE_SCHEMA = {
   required: ["approved"],
 } as const;
 
+/**
+ * The schema of an approval's answer. For a tool whose approval carries a
+ * value, the answer approves with that value beside it:
+ * `{ approved: true, value }`.
+ */
+export function approvalResponseSchema(valueSchema?: Record<string, unknown>): Record<string, unknown> {
+  if (!valueSchema) return { ...APPROVAL_RESPONSE_SCHEMA };
+  return {
+    type: "object",
+    properties: { approved: { type: "boolean" }, value: valueSchema },
+    required: ["approved"],
+    if: { properties: { approved: { const: true } } },
+    then: { required: ["value"] },
+  };
+}
+
 /** A tool call the server paused for approval, as the server recorded it. */
 export interface PendingApproval {
   toolCallId: string;
@@ -85,11 +101,18 @@ export interface ConvertedMessages {
    */
   denials: Map<string, string>;
   /**
-   * What the client answered each approved call with (its resume entry's
-   * `payload`), by tool call id: the time slot a picker resolved with, say.
-   * The tool reads it through `run.resumePayload(toolCallId)`.
+   * The approved calls, by tool call id: each one's tool, and the value its
+   * answer carried beside the approval (`{ approved: true, value }`), if any.
+   * The run checks the value against the tool's schema before anything runs.
    */
-  answers: Map<string, unknown>;
+  answers: Map<string, ApprovalAnswer>;
+}
+
+/** An approved call: its tool, and the value the approval carried, if any. */
+export interface ApprovalAnswer {
+  toolName: string;
+  /** Present only when the answer had a `value`. */
+  value?: unknown;
 }
 
 type AssistantModelMessage = Extract<ModelMessage, { role: "assistant" }>;
@@ -106,13 +129,18 @@ type UserPart = Exclude<Extract<ModelMessage, { role: "user" }>["content"], stri
  * write the response into the history as the tool's result. Here the server
  * runs the tool and the response is only the decision.
  */
-export function approvalInterrupt(toolCallId: string, toolName: string, input: unknown): Interrupt {
+export function approvalInterrupt(
+  toolCallId: string,
+  toolName: string,
+  input: unknown,
+  valueSchema?: Record<string, unknown>,
+): Interrupt {
   return {
     id: toolCallId,
     reason: "tool_approval",
     message: `Approve call to ${toolName}?`,
     toolCallId,
-    responseSchema: { ...APPROVAL_RESPONSE_SCHEMA },
+    responseSchema: approvalResponseSchema(valueSchema),
     metadata: {
       tool_name: toolName,
       tool_input: input,
@@ -289,7 +317,7 @@ interface Settlement {
   resumed: string[];
   abandoned: string[];
   denials: Map<string, string>;
-  answers: Map<string, unknown>;
+  answers: Map<string, ApprovalAnswer>;
 }
 
 /** Closes or resumes the calls without a result, and says why the request cannot run, if it cannot. */
@@ -303,7 +331,7 @@ function settleOpenCalls(
   const warnings: string[] = [];
   const resumed: string[] = [];
   const denials = new Map<string, string>();
-  const answers = new Map<string, unknown>();
+  const answers = new Map<string, ApprovalAnswer>();
   const clientTools = new Set(options.clientToolNames ?? []);
   const recorded = options.pendingApprovals
     ? new Map(options.pendingApprovals.map((approval) => [approval.toolCallId, approval]))
@@ -391,14 +419,16 @@ function settleOpenCalls(
       toolCallId: call.id,
       ...(approval.signature && { signature: approval.signature }),
     } as ModelPart);
-    if (!decision.approved && decision.reason) denials.set(call.id, decision.reason);
-    if (decision.approved) answers.set(call.id, entry.payload);
+    if (!decision.approved) denials.set(call.id, decision.reason);
+    if (decision.approved) {
+      answers.set(call.id, { toolName: call.function.name, ...("value" in decision && { value: decision.value }) });
+    }
     resumed.push(call.id);
     approvals.push({
       type: "tool-approval-response",
       approvalId: approval.approvalId,
       approved: decision.approved,
-      ...(decision.reason && { reason: decision.reason }),
+      ...(!decision.approved && { reason: decision.reason }),
     } as ToolPart);
   }
 
@@ -451,28 +481,27 @@ function quoted(ids: string[]): string {
   return ids.map((id) => `"${id}"`).join(", ");
 }
 
-type Decision = { approved: boolean; reason?: string } | { error: string };
+type Decision = { approved: true; value?: unknown } | { approved: false; reason: string } | { error: string };
 
 /**
- * Reads an approval's answer. Only a no denies the call: a cancelled entry,
- * `false`, or `{ approved: false }`. Any other answer approves it, so a page
- * can resolve the interrupt with a value (a picked time slot) and the tool
- * reads that value.
+ * Reads an approval's answer. It has to decide: a cancelled entry, `true` /
+ * `false`, or `{ approved: boolean }`. Anything else is refused, so an
+ * answer that does not say yes never runs the tool. An approval can carry a
+ * value beside it, `{ approved: true, value }`, such as the time slot a
+ * picker resolved with; a denial's value is dropped.
  */
 function readDecision(entry: ResumeEntry): Decision {
   if (entry.status === "cancelled") return { approved: false, reason: CANCELLED };
   const payload: unknown = entry.payload;
-  if (payload === false) return { approved: false, reason: REJECTED };
-  if (isRecord(payload) && "approved" in payload) {
-    if (typeof payload.approved !== "boolean") {
-      return { error: `Resume for interrupt "${entry.interruptId}" has an "approved" that is not a boolean.` };
-    }
-    if (!payload.approved) {
-      const reason = typeof payload.reason === "string" && payload.reason ? payload.reason : REJECTED;
-      return { approved: false, reason };
-    }
+  if (typeof payload === "boolean") {
+    return payload ? { approved: true } : { approved: false, reason: REJECTED };
   }
-  return { approved: true };
+  if (isRecord(payload) && typeof payload.approved === "boolean") {
+    if (payload.approved) return "value" in payload ? { approved: true, value: payload.value } : { approved: true };
+    const reason = typeof payload.reason === "string" && payload.reason ? payload.reason : REJECTED;
+    return { approved: false, reason };
+  }
+  return { error: `Resume for interrupt "${entry.interruptId}" needs a payload of { approved: boolean }.` };
 }
 
 function appendToolParts(result: ModelMessage[], parts: ToolPart[]) {

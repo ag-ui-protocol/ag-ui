@@ -38,7 +38,7 @@ Each AG-UI thread is one instance of the agent (one Durable Object), at `/agents
 - **Context.** `run.instructions(base)` (included by `run.streamTextOptions()`) adds the application's context (`useAgentContext`), the conversation's system messages and the shared state to your instructions. AI SDK v7 does not accept system messages inside `messages`, so they belong here.
 - **Shared state, kept in the Durable Object.** The agent's `state` is the thread's AG-UI state. The client's edits are saved into it, every `this.setState()` during a run reaches the client as a STATE_SNAPSHOT, and a client that comes back to the thread gets it. What the server changes between runs (a schedule, another client) is kept: the client's copy only wins when the client changed it.
 - **Reasoning that survives the round trip.** Reasoning streams as `REASONING_*` events and stays in the history. Provider data that has to come back on the next request (Anthropic's thinking signatures, Gemini's thought signatures on tool calls, OpenAI's reasoning and message items) travels in AG-UI's `encryptedValue` and is restored as `providerOptions`, so extended thinking with tools works across client tool round trips.
-- **Tool approvals as AG-UI interrupts.** A tool that needs approval (AI SDK v7 `toolApproval`, v6 `needsApproval`) ends the run with an interrupt; the client's answer resumes it, and the AI SDK runs (or skips) the tool. The answer can carry a value, such as the time slot the user picked, which the tool reads with `run.resumePayload()`. The paused run is not kept anywhere: the conversation and the answer are all a resume needs. A Durable Object agent records which calls it paused, so a client cannot get a call approved that the model never made.
+- **Tool approvals as AG-UI interrupts.** A tool that needs approval (AI SDK v7 `toolApproval`, v6 `needsApproval`) ends the run with an interrupt; the client's answer resumes it, and the AI SDK runs (or skips) the tool. A tool can take a value with its approval, such as the time slot the user picked: the agent declares its schema, and the tool reads the checked value with `run.approvalValue()`. The paused run is not kept anywhere: the conversation and the answer are all a resume needs. A Durable Object agent records which calls it paused, so a client cannot get a call approved that the model never made.
 - **Everything else in the stream.** Multi-step runs (`stopWhen`) with messages in order, streaming tool arguments, tool results and errors, token usage on `RUN_FINISHED`, cancellation (`RUN_FINISHED` with a `cancelled` outcome), sources and files as `CUSTOM` events named `ai-sdk:source`, `ai-sdk:file` and `ai-sdk:reasoning-file`.
 
 Supports AI SDK v6 and v7, and AG-UI 1.0. Every input is checked the way AG-UI 1.0 asks: members the protocol does not define are removed (with a warning), and a malformed one is refused before the run starts (a `400` over HTTP, a `RUN_ERROR` with code `INVALID_INPUT` on the WebSocket).
@@ -104,7 +104,7 @@ const agent = new CloudflareAgentsClient({
 | `run.context` | `RunAgentInput.context`. |
 | `run.state` / `run.setState(state)` | The shared state. In a `withAGUI` agent these are `this.state` and `this.setState()`. |
 | `run.emit(event)` | Streams an extra AG-UI event, such as a `CUSTOM` event. |
-| `run.resumePayload(toolCallId)` | What the user answered a paused tool call's approval with (see [Answering with a value](#answering-with-a-value)). |
+| `run.approvalValue(toolCallId)` | The value a paused tool call was approved with (see [Approving with a value](#approving-with-a-value)). |
 | `run.abortSignal` | Fires when the client cancels or disconnects. Pass it to `streamText`. |
 | `run.input` | The `RunAgentInput` as sent. |
 | `run.request` | The HTTP request the run came in on, for its headers (undefined over a WebSocket). |
@@ -172,22 +172,49 @@ The run ends with `RUN_FINISHED { outcome: { type: "interrupt" } }`, one interru
 
 The next run's `resume` answers it: `{ "interruptId": "<id>", "status": "resolved", "payload": { "approved": true } }`. An approved call runs its tool; a rejected or cancelled one tells the model it did not run (`payload.reason` becomes the reason). In CopilotKit, `useInterrupt` renders the decision and sends the resume.
 
-#### Answering with a value
+An answer has to decide: `true` / `false`, `{ "approved": boolean }` or a cancelled entry. Anything else is refused, so an answer that does not say yes never runs the tool.
 
-Only a no denies the call: a cancelled entry, `false`, or `{ "approved": false }`. Any other answer approves it, so the page can resolve the interrupt with what the user chose (a time slot, an edited draft), and the tool reads it with `run.resumePayload(toolCallId)`:
+#### Approving with a value
+
+A tool can take a value with its approval, such as the time slot the user picked or an edited draft. Declare the value's schema (zod, Standard Schema or `jsonSchema()`, as for a tool's `inputSchema`) under the tool's name in `approvalValues`, and read the value in `execute` with `run.approvalValue(toolCallId)`:
 
 ```ts
-schedule_meeting: tool({
-  inputSchema: z.object({ topic: z.string() }),
-  execute: async ({ topic }, { toolCallId }) => {
-    const slot = run.resumePayload<{ chosen_label?: string; cancelled?: boolean }>(toolCallId);
-    if (slot?.cancelled) return `Not booked: ${topic}`;
-    return `Booked ${topic} for ${slot?.chosen_label}`;
-  },
-}),
+export class Scheduler extends withAGUI(Agent<Env, State>) {
+  approvalValues = { schedule_meeting: z.object({ chosen_label: z.string() }) };
+
+  onAGUIRun(run: AGUIRun<State>) {
+    return streamText({
+      model,
+      ...run.streamTextOptions({
+        tools: {
+          schedule_meeting: tool({
+            inputSchema: z.object({ topic: z.string() }),
+            execute: async ({ topic }, { toolCallId }) => {
+              const slot = run.approvalValue<{ chosen_label: string }>(toolCallId);
+              return `Booked ${topic} for ${slot?.chosen_label}`;
+            },
+          }),
+        },
+      }),
+      toolApproval: { schedule_meeting: "user-approval" }, // AI SDK v6: `needsApproval: true` on the tool
+    });
+  }
+}
 ```
 
-With CopilotKit, `useInterrupt`'s `resolve({ chosen_label: "Mon 10:00" })` sends that payload. The interrupt's `responseSchema` still describes the yes/no answer; an `approved` that is not a boolean is refused.
+The interrupt's `responseSchema` then asks for the value beside the approval:
+
+```json
+{
+  "type": "object",
+  "properties": { "approved": { "type": "boolean" }, "value": { "type": "object", "properties": { "chosen_label": { "type": "string" } }, "required": ["chosen_label"] } },
+  "required": ["approved"],
+  "if": { "properties": { "approved": { "const": true } } },
+  "then": { "required": ["value"] }
+}
+```
+
+The resume approves with the value, `{ "approved": true, "value": { "chosen_label": "Mon 10:00" } }`, or denies as usual. In CopilotKit, `useInterrupt`'s `resolve({ approved: true, value })` sends it. Before anything runs, the value is checked against the schema, and the tool gets it as the schema returns it. An approval without the value, a value the schema refuses, or a value for a tool that takes none is refused with `INVALID_RESUME`, and the approval stays waiting for a valid answer. `runAGUI` and `handleAGUIRequest` take the same `approvalValues` option.
 
 The reason is `tool_approval` rather than AG-UI's `tool_call` because clients treat `tool_call` answers as the tool's result; here the server runs the tool.
 
@@ -218,7 +245,7 @@ export default {
 
 For your own wiring (an `AIChatAgent` that keeps its own clients, another runtime):
 
-- `runAGUI(input, handler, { signal, state, approvals })`: the AG-UI events of one run, from `RUN_STARTED` to `RUN_FINISHED`/`RUN_ERROR`. `StateStore` and `ApprovalStore` say where state and paused approvals live.
+- `runAGUI(input, handler, { signal, state, approvals, approvalValues })`: the AG-UI events of one run, from `RUN_STARTED` to `RUN_FINISHED`/`RUN_ERROR`. `StateStore` and `ApprovalStore` say where state and paused approvals live.
 - `convertMessages(messages, { resume, clientToolNames, pendingApprovals })` / `toModelMessages(messages)`: AG-UI messages to AI SDK messages, with resume handling.
 - `toClientTools(tools)`, `buildInstructions(...)`, `formatContext(context)`.
 - `translateStream(fullStream, options)`, `streamToAGUI(input, result, { signal })`: an AI SDK stream as AG-UI events. Pass the `signal` you gave `streamText`, so a cancel ends the run as cancelled.

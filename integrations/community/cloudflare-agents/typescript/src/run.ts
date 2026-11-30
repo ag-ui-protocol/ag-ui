@@ -9,11 +9,17 @@ import {
   type RunFinishedEvent,
   type RunStartedEvent,
 } from "@ag-ui/client";
-import type { ModelMessage, ToolSet } from "ai";
+import { asSchema, type FlexibleSchema, type ModelMessage, type Schema, type ToolSet } from "ai";
 import { EventChannel } from "./event-channel";
 import { readRunAgentInput, warn, warnAboutProtocolVersion } from "./input";
 import { buildInstructions } from "./instructions";
-import { INTERRUPTED, convertMessages, type ConvertedMessages, type PendingApproval } from "./messages";
+import {
+  INTERRUPTED,
+  convertMessages,
+  type ApprovalAnswer,
+  type ConvertedMessages,
+  type PendingApproval,
+} from "./messages";
 import { jsonEqual } from "./provider-metadata";
 import { toClientTools } from "./tools";
 import { translateStream, type StreamTextLike, type TranslateOptions } from "./translate";
@@ -120,20 +126,31 @@ export interface AGUIRun<State = AGUIState> {
   /** Streams an extra event to the client (a CUSTOM event, for instance). */
   emit(event: BaseEvent): void;
   /**
-   * What the user answered the approval of a paused tool call with: its
-   * resume entry's `payload`, such as the time slot a picker resolved with.
-   * Read it in the tool's `execute`, which the AI SDK hands the call's
-   * `toolCallId`. Undefined when this run does not approve that call.
+   * The value the user approved a paused tool call with
+   * (`{ approved: true, value }`), as the tool's schema in `approvalValues`
+   * returned it: the time slot a picker resolved with, say. Read it in the
+   * tool's `execute`, which the AI SDK hands the call's `toolCallId`.
+   * Undefined when this run does not approve that call, or the tool takes
+   * no value.
    *
    * ```ts
    * execute: async ({ topic }, { toolCallId }) => {
-   *   const slot = run.resumePayload<{ chosen_label: string }>(toolCallId);
+   *   const slot = run.approvalValue<{ chosen_label: string }>(toolCallId);
    *   return `Booked ${topic} for ${slot?.chosen_label}`;
    * }
    * ```
    */
-  resumePayload<T = unknown>(toolCallId: string): T | undefined;
+  approvalValue<T = unknown>(toolCallId: string): T | undefined;
 }
+
+/**
+ * The tools whose approval carries a value, by tool name, with the value's
+ * schema (zod, Standard Schema or `jsonSchema()`, as for a tool's
+ * `inputSchema`). The approval interrupt advertises the schema, and a resume
+ * has to approve with a value it accepts, `{ approved: true, value }`, before
+ * the tool runs. A tool left out takes `{ approved: boolean }` only.
+ */
+export type ApprovalValues = Record<string, FlexibleSchema<any>>;
 
 export interface StreamTextOptionsInput {
   /** The agent's own instructions, put before the run's. */
@@ -172,6 +189,8 @@ export interface RunAGUIOptions<State = AGUIState> {
   approvals?: ApprovalStore;
   /** The HTTP request the run came in on, handed to the handler as `run.request`. */
   request?: Request;
+  /** The tools whose approval carries a value, and its schema. */
+  approvalValues?: ApprovalValues;
 }
 
 /**
@@ -202,15 +221,30 @@ export async function* runAGUI<State = AGUIState>(
   const clientToolNames = input.tools.map((tool) => tool.name);
   let converted: ConvertedMessages;
   let recorded: PendingApproval[] | undefined;
+  const valueSchemas = new Map<string, Schema<unknown>>();
+  const valueJsonSchemas = new Map<string, Record<string, unknown>>();
+  let values: Map<string, unknown>;
   try {
+    for (const [toolName, schema] of Object.entries(options.approvalValues ?? {})) {
+      const resolved = asSchema(schema);
+      valueSchemas.set(toolName, resolved);
+      const { $schema: _, ...jsonSchema } = (await resolved.jsonSchema) as Record<string, unknown>;
+      valueJsonSchemas.set(toolName, jsonSchema);
+    }
     recorded = options.approvals ? await options.approvals.load() : undefined;
     converted = convertMessages(input.messages, { resume: input.resume, clientToolNames, pendingApprovals: recorded });
+    if (converted.resumeErrors.length > 0) {
+      yield runError(converted.resumeErrors.join(" "), "INVALID_RESUME");
+      return;
+    }
+    const checked = await checkApprovalValues(converted.answers, valueSchemas);
+    if (checked.errors.length > 0) {
+      yield runError(checked.errors.join(" "), "INVALID_RESUME");
+      return;
+    }
+    values = checked.values;
   } catch (error) {
     yield runError(error, "INTERNAL_ERROR");
-    return;
-  }
-  if (converted.resumeErrors.length > 0) {
-    yield runError(converted.resumeErrors.join(" "), "INVALID_RESUME");
     return;
   }
   for (const warning of converted.resumeWarnings) warn(warning);
@@ -319,7 +353,7 @@ export async function* runAGUI<State = AGUIState>(
       },
       setState: (state) => store.set(state),
       emit: (event) => channel.push(event),
-      resumePayload: <T>(toolCallId: string) => converted.answers.get(toolCallId) as T | undefined,
+      approvalValue: <T>(toolCallId: string) => values.get(toolCallId) as T | undefined,
     };
 
     let result: StreamTextLike;
@@ -356,6 +390,7 @@ export async function* runAGUI<State = AGUIState>(
       denials: converted.denials,
       abortSignal,
       resumedToolCallIds: converted.resumed,
+      approvalValueSchemas: valueJsonSchemas,
     });
     unsubscribe();
     // The previous run's approvals are answered now; record this run's. After
@@ -403,6 +438,44 @@ export async function* streamToAGUI(
     abortSignal: options.signal,
   });
   yield terminal;
+}
+
+/**
+ * Checks the value each approval carries against its tool's schema, before
+ * the run claims the approvals: a tool in `approvalValues` needs a value it
+ * accepts, and a tool left out takes none. Returns the values as the schemas
+ * return them, by tool call id.
+ */
+async function checkApprovalValues(
+  answers: ReadonlyMap<string, ApprovalAnswer>,
+  schemas: ReadonlyMap<string, Schema<unknown>>,
+): Promise<{ errors: string[]; values: Map<string, unknown> }> {
+  const errors: string[] = [];
+  const values = new Map<string, unknown>();
+  for (const [toolCallId, answer] of answers) {
+    const schema = schemas.get(answer.toolName);
+    if (!schema) {
+      if ("value" in answer) {
+        errors.push(`Resume for interrupt "${toolCallId}" carries a value, and "${answer.toolName}" takes no value.`);
+      }
+      continue;
+    }
+    if (!("value" in answer)) {
+      errors.push(
+        `Resume for interrupt "${toolCallId}" approves "${answer.toolName}", which needs a value: { approved: true, value }.`,
+      );
+      continue;
+    }
+    // A `jsonSchema()` without `validate` checks nothing, as for tool inputs.
+    const result = schema.validate ? await schema.validate(answer.value) : { success: true as const, value: answer.value };
+    if (result.success) values.set(toolCallId, result.value);
+    else {
+      errors.push(
+        `Resume for interrupt "${toolCallId}" has a value "${answer.toolName}" does not accept: ${result.error.message}`,
+      );
+    }
+  }
+  return { errors, values };
 }
 
 /**

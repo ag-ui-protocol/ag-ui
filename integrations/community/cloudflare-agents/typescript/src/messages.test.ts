@@ -388,40 +388,47 @@ describe("convertMessages: open tool calls", () => {
     ]);
   });
 
-  it("approves a call answered with a value, and keeps the value for the tool", () => {
-    const slot = { chosen_time: "2026-12-01T10:00:00Z", chosen_label: "Mon 10:00" };
+  it.each([
+    ["a bare value", { chosen_label: "Mon 10:00" }],
+    ["a value without a decision", { value: { chosen_label: "Mon 10:00" } }],
+    ["a string", "yes"],
+    ["null", null],
+    ["an approved that is not a boolean", { approved: "false" }],
+    ["a misspelled decision", { aproved: false }],
+  ])("refuses %s as an answer", (_name, payload) => {
+    const result = convertMessages(paused, { resume: [{ interruptId: "tc1", status: "resolved", payload }] });
+    expect(result.resumeErrors).toEqual(['Resume for interrupt "tc1" needs a payload of { approved: boolean }.']);
+    expect(result.resumed).toEqual([]);
+  });
+
+  it("refuses a resolved answer without a payload", () => {
+    const result = convertMessages(paused, { resume: [{ interruptId: "tc1", status: "resolved" }] });
+    expect(result.resumeErrors).toEqual(['Resume for interrupt "tc1" needs a payload of { approved: boolean }.']);
+    expect(result.resumed).toEqual([]);
+  });
+
+  it("keeps the value sent beside an approval, with the call's tool", () => {
+    const value = { chosen_label: "Mon 10:00" };
     const result = convertMessages(paused, {
-      resume: [{ interruptId: "tc1", status: "resolved", payload: slot }],
+      resume: [{ interruptId: "tc1", status: "resolved", payload: { approved: true, value } }],
     });
     expect(result.resumeErrors).toEqual([]);
     expect(result.resumed).toEqual(["tc1"]);
-    expect(result.messages.at(-1)).toEqual({
-      role: "tool",
-      content: [{ type: "tool-approval-response", approvalId: "ap-tc1", approved: true }],
-    });
-    expect(result.answers).toEqual(new Map([["tc1", slot]]));
+    expect(result.answers).toEqual(new Map([["tc1", { toolName: "issue_refund", value }]]));
   });
 
-  it("keeps a value sent beside an approval", () => {
-    const payload = { approved: true, chosen_label: "Mon 10:00" };
-    const result = convertMessages(paused, { resume: [{ interruptId: "tc1", status: "resolved", payload }] });
-    expect(result.answers).toEqual(new Map([["tc1", payload]]));
+  it("records an approval that carries no value", () => {
+    const result = convertMessages(paused, { resume: [approve] });
+    expect(result.answers).toEqual(new Map([["tc1", { toolName: "issue_refund" }]]));
+    expect("value" in result.answers.get("tc1")!).toBe(false);
   });
 
   it("keeps no value for a denied call", () => {
     const result = convertMessages(paused, {
-      resume: [{ interruptId: "tc1", status: "resolved", payload: { approved: false, note: "no" } }],
+      resume: [{ interruptId: "tc1", status: "resolved", payload: { approved: false, value: { chosen_label: "x" } } }],
     });
     expect(result.resumed).toEqual(["tc1"]);
     expect(result.answers).toEqual(new Map());
-  });
-
-  it("refuses an answer whose approved is not a boolean", () => {
-    const result = convertMessages(paused, {
-      resume: [{ interruptId: "tc1", status: "resolved", payload: { approved: "false" } }],
-    });
-    expect(result.resumeErrors).toEqual([
-      'Resume for interrupt "tc1" has an "approved" that is not a boolean.',
-    ]);
+    expect(result.denials).toEqual(new Map([["tc1", REJECTED]]));
   });
 });

@@ -7,7 +7,7 @@ import {
   type RunAgentInput,
 } from "@ag-ui/client";
 import { runAGUI, streamToAGUI, type AGUIRunHandler, type RunAGUIOptions } from "./run";
-import { INTERRUPTED, REJECTED, type PendingApproval } from "./messages";
+import { APPROVAL_RESPONSE_SCHEMA, INTERRUPTED, REJECTED, type PendingApproval } from "./messages";
 import { encodeEnvelope, encodeProviderMetadata } from "./provider-metadata";
 import { LocalAgent, SDKS, chunks, collect, partsHandler, turn, type MockModel, type Sdk } from "./test-utils";
 
@@ -648,17 +648,31 @@ describe.each(SDKS)("runAGUI with $name", (sdk: Sdk) => {
       expect(agent.messages.find((m) => m.role === "tool")).toMatchObject({ content: "Over the limit." });
     });
 
-    describe("an answer with a value", () => {
-      type Slot = { chosen_label?: string; cancelled?: boolean };
+    describe("an approval with a value", () => {
+      type Slot = { chosen_label: string };
+      const slotJsonSchema = {
+        type: "object",
+        properties: { chosen_label: { type: "string" } },
+        required: ["chosen_label"],
+        additionalProperties: false,
+      } as const;
+      // Trims the label, to show the tool gets the value as the schema returns it.
+      const slotSchema = () =>
+        ai.jsonSchema<Slot>(slotJsonSchema as any, {
+          validate: (value: unknown) =>
+            typeof (value as Slot | undefined)?.chosen_label === "string"
+              ? { success: true, value: { chosen_label: (value as Slot).chosen_label.trim() } }
+              : { success: false, error: new Error("chosen_label must be a string") },
+        });
 
-      /** schedule_meeting pauses for the user, then books the slot they answered with. */
-      function schedulingAgent() {
+      /** schedule_meeting pauses for approval, then books the slot the approval carried. */
+      function schedulingAgent(options: RunAGUIOptions<any> = {}) {
         const seen: unknown[] = [];
         const model = sdk.model([
           turn(chunks.toolCall("tc1", "schedule_meeting", { topic: "Intro call" })),
           turn(chunks.text("t2", "Done.")),
         ]);
-        const client = clientFor((run) =>
+        const handler: AGUIRunHandler<any> = (run) =>
           ai.streamText({
             model: model as any,
             messages: run.messages,
@@ -668,28 +682,81 @@ describe.each(SDKS)("runAGUI with $name", (sdk: Sdk) => {
                 inputSchema: ai.jsonSchema({ type: "object", properties: { topic: { type: "string" } } }),
                 needsApproval: true,
                 execute: async ({ topic }: any, { toolCallId }: any) => {
-                  const answer = run.resumePayload<Slot>(toolCallId);
-                  seen.push(answer);
-                  if (answer?.cancelled) return `Not booked: ${topic}`;
-                  return `Booked ${topic} for ${answer?.chosen_label}`;
+                  const slot = run.approvalValue<Slot>(toolCallId);
+                  seen.push(slot);
+                  return `Booked ${topic} for ${slot?.chosen_label}`;
                 },
               }),
             },
-          }),
-        );
+          });
+        const client = clientFor(handler, options);
         client.agent.messages = [userMessage("Book an intro call")];
-        return { ...client, seen };
+        /** Resumes the paused call outside the client, which keeps its messages as they are. */
+        const resume = (payload: unknown) =>
+          collect(
+            runAGUI(
+              {
+                threadId: "t",
+                runId: `r-${Math.random()}`,
+                messages: client.agent.messages,
+                tools: [],
+                context: [],
+                resume: [{ interruptId: "tc1", status: "resolved", payload }],
+              },
+              handler,
+              options,
+            ),
+          );
+        return { ...client, seen, resume };
       }
 
+      function recordedApprovals() {
+        const store = {
+          recorded: [] as PendingApproval[],
+          load: () => store.recorded,
+          save: (next: PendingApproval[]) => void (store.recorded = next),
+        };
+        return store;
+      }
+
+      const interruptsOf = (events: BaseEvent[]) => (events.at(-1) as any).outcome.interrupts;
       const resultOf = (events: BaseEvent[]) =>
         (events.filter((e) => e.type === EventType.TOOL_CALL_RESULT).at(-1) as any)?.content;
 
-      it("runs the tool, which reads what the user answered", async () => {
-        const { agent, events, seen } = schedulingAgent();
+      it("advertises the value's schema in the approval interrupt", async () => {
+        const { agent, events } = schedulingAgent({ approvalValues: { schedule_meeting: slotSchema() } });
+        await agent.runAgent();
+
+        expect(interruptsOf(events)).toEqual([
+          expect.objectContaining({
+            id: "tc1",
+            reason: "tool_approval",
+            responseSchema: {
+              type: "object",
+              properties: { approved: { type: "boolean" }, value: slotJsonSchema },
+              required: ["approved"],
+              if: { properties: { approved: { const: true } } },
+              then: { required: ["value"] },
+            },
+          }),
+        ]);
+      });
+
+      it("keeps the yes/no schema for a tool that takes no value", async () => {
+        const { agent, events } = schedulingAgent();
+        await agent.runAgent();
+
+        expect(interruptsOf(events)[0].responseSchema).toEqual(APPROVAL_RESPONSE_SCHEMA);
+      });
+
+      it("runs the tool with the value, as the schema returns it", async () => {
+        const { agent, events, seen } = schedulingAgent({ approvalValues: { schedule_meeting: slotSchema() } });
         await agent.runAgent();
 
         await agent.runAgent({
-          resume: [{ interruptId: "tc1", status: "resolved", payload: { chosen_label: "Mon 10:00" } }],
+          resume: [
+            { interruptId: "tc1", status: "resolved", payload: { approved: true, value: { chosen_label: " Mon 10:00 " } } },
+          ],
         });
 
         expect(seen).toEqual([{ chosen_label: "Mon 10:00" }]);
@@ -697,24 +764,75 @@ describe.each(SDKS)("runAGUI with $name", (sdk: Sdk) => {
         expect((events.at(-1) as any).outcome).toEqual({ type: "success" });
       });
 
-      it("hands the tool an answer sent beside approved: true", async () => {
+      it.each([
+        ["an approval without the value", { approved: true }, 'approves "schedule_meeting", which needs a value'],
+        [
+          "a value the schema refuses",
+          { approved: true, value: { chosen_label: 5 } },
+          "chosen_label must be a string",
+        ],
+        ["a bare value", { chosen_label: "Mon 10:00" }, "needs a payload of { approved: boolean }"],
+      ])("refuses %s before claiming the approval", async (_name, payload, message) => {
+        const approvals = recordedApprovals();
+        const { agent, seen, resume } = schedulingAgent({
+          approvalValues: { schedule_meeting: slotSchema() },
+          approvals,
+        });
+        await agent.runAgent();
+        expect(approvals.recorded).toHaveLength(1);
+
+        const refused = await resume(payload);
+
+        expect(refused).toEqual([
+          expect.objectContaining({ type: EventType.RUN_ERROR, code: "INVALID_RESUME", message: expect.stringContaining(message) }),
+        ]);
+        expect(seen).toEqual([]);
+        // Still waiting: a valid answer runs the tool.
+        expect(approvals.recorded).toHaveLength(1);
+        const accepted = await resume({ approved: true, value: { chosen_label: "Tue 9:00" } });
+        expect(accepted.at(-1)).toMatchObject({ type: EventType.RUN_FINISHED, outcome: { type: "success" } });
+        expect(seen).toEqual([{ chosen_label: "Tue 9:00" }]);
+        expect(approvals.recorded).toEqual([]);
+      });
+
+      it("refuses a value for a tool that takes none", async () => {
+        const { agent, seen, resume } = schedulingAgent();
+        await agent.runAgent();
+
+        const refused = await resume({ approved: true, value: { chosen_label: "Mon 10:00" } });
+
+        expect(refused).toEqual([
+          expect.objectContaining({
+            type: EventType.RUN_ERROR,
+            code: "INVALID_RESUME",
+            message: expect.stringContaining('"schedule_meeting" takes no value'),
+          }),
+        ]);
+        expect(seen).toEqual([]);
+      });
+
+      it("hands no value to a tool approved without one", async () => {
         const { agent, seen } = schedulingAgent();
         await agent.runAgent();
 
-        await agent.runAgent({
-          resume: [{ interruptId: "tc1", status: "resolved", payload: { approved: true, chosen_label: "Tue 9:00" } }],
-        });
+        await agent.runAgent({ resume: [{ interruptId: "tc1", status: "resolved", payload: { approved: true } }] });
 
-        expect(seen).toEqual([{ approved: true, chosen_label: "Tue 9:00" }]);
+        expect(seen).toEqual([undefined]);
       });
 
-      it("leaves it to the tool to act on an answer that declines", async () => {
-        const { agent, events } = schedulingAgent();
+      it("denies a call answered no, whatever value comes with it", async () => {
+        const { agent, events, seen } = schedulingAgent({ approvalValues: { schedule_meeting: slotSchema() } });
         await agent.runAgent();
 
-        await agent.runAgent({ resume: [{ interruptId: "tc1", status: "resolved", payload: { cancelled: true } }] });
+        await agent.runAgent({
+          resume: [
+            { interruptId: "tc1", status: "resolved", payload: { approved: false, value: { chosen_label: "Mon 10:00" } } },
+          ],
+        });
 
-        expect(resultOf(events)).toBe("Not booked: Intro call");
+        expect(seen).toEqual([]);
+        expect((events.at(-1) as any).outcome).toEqual({ type: "success" });
+        expect(agent.messages.find((m) => m.role === "tool")).toMatchObject({ content: REJECTED });
       });
     });
 

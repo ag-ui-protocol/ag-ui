@@ -32,6 +32,51 @@ describe("handleAGUIRequest", () => {
     expect(client.messages.at(-1)).toMatchObject({ role: "assistant", content: "Hi from a Worker." });
   });
 
+  it("advertises and checks the value an approval carries", async () => {
+    const { ai } = sdk;
+    const model = sdk.model([
+      turn(chunks.toolCall("tc1", "schedule_meeting", { topic: "Intro" })),
+      turn(chunks.text("t2", "Booked.")),
+    ]);
+    const booked: unknown[] = [];
+    const worker = (request: Request) =>
+      handleAGUIRequest(
+        request,
+        (run) =>
+          ai.streamText({
+            model: model as any,
+            messages: run.messages,
+            stopWhen: ai.stepCountIs(3),
+            tools: {
+              schedule_meeting: ai.tool({
+                inputSchema: ai.jsonSchema({ type: "object", properties: { topic: { type: "string" } } }),
+                needsApproval: true,
+                execute: async (_input: unknown, { toolCallId }: { toolCallId: string }) => {
+                  booked.push(run.approvalValue(toolCallId));
+                  return "booked";
+                },
+              }),
+            },
+          }),
+        { approvalValues: { schedule_meeting: ai.jsonSchema({ type: "string" }) } },
+      );
+    const client = new HttpAgent({
+      url: "https://worker.example/agui",
+      fetch: async (url, init) => worker(new Request(url, init)),
+    });
+    const finished: any[] = [];
+    client.subscribe({ onRunFinishedEvent: ({ event }) => void finished.push(event) });
+    client.messages = [{ id: "u1", role: "user", content: "Book an intro" }];
+
+    await client.runAgent();
+    expect(finished.at(-1).outcome.interrupts[0].responseSchema.properties.value).toEqual({ type: "string" });
+
+    await client.runAgent({
+      resume: [{ interruptId: "tc1", status: "resolved", payload: { approved: true, value: "Mon 10:00" } }],
+    });
+    expect(booked).toEqual(["Mon 10:00"]);
+  });
+
   it("writes Server-Sent Events", async () => {
     const response = await handleAGUIRequest(
       post({ threadId: "t", runId: "r", messages: [] }),

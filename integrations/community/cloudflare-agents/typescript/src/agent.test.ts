@@ -242,6 +242,76 @@ describe("withAGUI over HTTP", () => {
     expect(agent.stored.get("ag-ui:pending-approvals")).toEqual([]);
     expect(client.messages.at(-1)).toMatchObject({ role: "assistant", content: "Refunded." });
   });
+
+  it("checks an approval's value against the schema the agent declares", async () => {
+    type Refund = { amount: number };
+    class RefundAgent extends withAGUI(FakeAgent<{}>) {
+      approvalValues = {
+        issue_refund: ai.jsonSchema<Refund>({ type: "object", properties: { amount: { type: "number" } } }, {
+          validate: (value: unknown) =>
+            typeof (value as Refund | undefined)?.amount === "number"
+              ? { success: true, value: value as Refund }
+              : { success: false, error: new Error("amount must be a number") },
+        }),
+      };
+      model = sdk.model([
+        turn(chunks.toolCall("tc1", "issue_refund", { order: "A1" })),
+        turn(chunks.text("t2", "Refunded.")),
+      ]);
+      refunded: unknown[] = [];
+      onAGUIRun(run: AGUIRun<{}>) {
+        return ai.streamText({
+          model: this.model as any,
+          messages: run.messages,
+          stopWhen: ai.stepCountIs(3),
+          tools: {
+            issue_refund: ai.tool({
+              inputSchema: ai.jsonSchema({ type: "object", properties: { order: { type: "string" } } }),
+              needsApproval: true,
+              execute: async (_input: unknown, { toolCallId }: { toolCallId: string }) => {
+                this.refunded.push(run.approvalValue<Refund>(toolCallId));
+                return "refunded";
+              },
+            }),
+          },
+          abortSignal: run.abortSignal,
+        });
+      }
+    }
+    const agent = new RefundAgent({});
+    const client = new CloudflareAgentsHttpAgent({
+      url: "https://worker.example/agents/refund-agent",
+      fetch: async (url, init) => agent.onRequest(new Request(url, init)),
+    });
+    const errors: BaseEvent[] = [];
+    const finished: any[] = [];
+    client.subscribe({
+      onRunErrorEvent: ({ event }) => void errors.push(event),
+      onRunFinishedEvent: ({ event }) => void finished.push(event),
+    });
+    client.messages = [user("Refund A1")];
+
+    await client.runAgent();
+    expect(finished.at(-1).outcome.interrupts[0].responseSchema.properties.value).toEqual({
+      type: "object",
+      properties: { amount: { type: "number" } },
+    });
+
+    await client
+      .runAgent({ resume: [{ interruptId: "tc1", status: "resolved", payload: { approved: true, value: { amount: "lots" } } }] })
+      .catch(() => {});
+    expect(errors).toEqual([
+      expect.objectContaining({ code: "INVALID_RESUME", message: expect.stringContaining("amount must be a number") }),
+    ]);
+    expect(agent.refunded).toEqual([]);
+    expect(agent.stored.get("ag-ui:pending-approvals")).toEqual([expect.objectContaining({ toolCallId: "tc1" })]);
+
+    await client.runAgent({
+      resume: [{ interruptId: "tc1", status: "resolved", payload: { approved: true, value: { amount: 20 } } }],
+    });
+    expect(agent.refunded).toEqual([{ amount: 20 }]);
+    expect(agent.stored.get("ag-ui:pending-approvals")).toEqual([]);
+  });
 });
 
 /** A WebSocket wired to the agent's onMessage/onClose, as the Agents SDK would. */
