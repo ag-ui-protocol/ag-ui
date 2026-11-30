@@ -16,8 +16,9 @@ import json
 from typing import AsyncGenerator
 
 import pytest
-from a2ui.core.state import SurfaceComponentsModel
+from a2ui.core.basic_catalog import BasicCatalog
 from a2ui.inference_formats.direct_json import DirectJsonPromptGenerator
+from a2ui.utils import validate_payload
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_response import LlmResponse
 from google.genai import types
@@ -522,15 +523,11 @@ class _ExpressLlm(BaseLlm):
         )
 
 
-_requires_partial_components = pytest.mark.skipif(
-    not hasattr(SurfaceComponentsModel, "get_partial_components"),
-    reason="Requires the unreleased upstream a2ui-core get_partial_components API",
-)
-
-
-@_requires_partial_components
+@pytest.mark.parametrize("version,binding_key", [("v0.9", "path"), ("1.0", "@path")])
 @pytest.mark.asyncio
-async def test_express_top_down_surface_paints_while_children_and_data_are_pending():
+async def test_express_top_down_surface_paints_while_children_and_data_are_pending(
+    version, binding_key
+):
     model = _ExpressLlm(
         model="express",
         scripts=[
@@ -544,14 +541,19 @@ async def test_express_top_down_surface_paints_while_children_and_data_are_pendi
             ]
         ],
     )
-    tool = get_a2ui_tool({"model": model, "inference_format": "express"})
+    catalog = BasicCatalog(version)
+    tool = get_a2ui_tool(
+        {"model": model, "catalog": catalog.to_json(), "inference_format": "express"}
+    )
     tool.event_queue = asyncio.Queue()
     model.queues.append(tool.event_queue)
     result = await tool.run_async(args={}, tool_context=_Ctx())
-    assert "a2ui_operations" in result
+    assert "a2ui_operations" in result, result
     painted = [e for e in tool.event_queue._queue if "a2ui_operations" in e.content]
     # A heading must paint before either the binding data or final child arrives.
     assert model.snapshot_counts[1] > 0
+    for event in painted:
+        validate_payload([catalog], event.content["a2ui_operations"])
     views = [
         next(
             op["updateComponents"]["components"]
@@ -560,20 +562,20 @@ async def test_express_top_down_surface_paints_while_children_and_data_are_pendi
         )
         for e in painted
     ]
-    assert any(
-        any(c.get("text") == "Ready" for c in view)
-        and all(c["id"] != "field" for c in view)
-        for view in views
-    )
-    assert any(
-        any(c["id"] == "field" for c in view) and all(c["id"] != "later" for c in view)
-        for view in views
-    )
+    early_view = {c["id"]: c for c in views[model.snapshot_counts[1] - 1]}
+    assert set(early_view) == {"root", "heading"}
+    assert early_view["root"]["children"] == ["heading"]
+    assert early_view["heading"]["text"] == "Ready"
+    assert model.snapshot_counts[2] == model.snapshot_counts[1]
+    field_view = views[model.snapshot_counts[3] - 1]
+    assert next(c for c in field_view if c["id"] == "field")["value"] == {
+        binding_key: "/form/name"
+    }
+    assert all(c["id"] != "later" for c in field_view)
     assert model.snapshot_counts[3] > model.snapshot_counts[1]
     assert {c["id"] for c in views[-1]} == {"root", "heading", "field", "later"}
 
 
-@_requires_partial_components
 @pytest.mark.asyncio
 async def test_express_partial_view_cannot_hide_invalid_final_output():
     model = _ExpressLlm(
@@ -593,12 +595,12 @@ async def test_express_partial_view_cannot_hide_invalid_final_output():
     model.queues.append(tool.event_queue)
     result = await tool.run_async(args={}, tool_context=_Ctx())
     assert result["code"] == "a2ui_recovery_exhausted"
+    assert "missing" in json.dumps(result["attempts"])
     assert model.snapshot_counts[1] > 0
     assert any(e.content.get("status") == "failed" for e in tool.event_queue._queue)
     assert len(model.requests) == 1
 
 
-@_requires_partial_components
 @pytest.mark.asyncio
 async def test_express_partial_update_keeps_prior_children_and_omits_create():
     from ag_ui_adk.a2ui_google_sdk import create_express_processor
@@ -607,7 +609,8 @@ async def test_express_partial_update_keeps_prior_children_and_omits_create():
         model="express",
         scripts=[
             [
-                '<a2ui>\nsurface("existing", update=true)\nroot = Column([old, added])\n',
+                '<a2ui>\nsurface("existing", update=true)\n'
+                "root = Column([old, added])\n",
                 'added = Text("New content")\n',
                 "</a2ui>",
             ]
@@ -654,45 +657,90 @@ async def test_express_partial_update_keeps_prior_children_and_omits_create():
     assert roots[-1]["children"] == ["old", "added"]
 
 
-@pytest.mark.parametrize("complete", [True, False])
 @pytest.mark.asyncio
-async def test_express_old_core_keeps_holdback_and_final_integrity(
-    monkeypatch, complete
-):
-    monkeypatch.delattr(SurfaceComponentsModel, "get_partial_components", raising=False)
-    script = [
-        "<a2ui>\nroot = Column([heading, later])\n",
-        'heading = Text("Ready")\n',
+async def test_express_repeating_template_waits_for_final_snapshot():
+    model = _ExpressLlm(
+        model="express",
+        scripts=[
+            [
+                '<a2ui>\n$/items = [{name:"Ada"}]\n'
+                "root = Column([heading, repeated])\n",
+                'heading = Text("Ready")\n',
+                'repeated = List({componentId:"item",path:"/items"})\n',
+                "item = Text($name)\n",
+                "</a2ui>",
+            ]
+        ],
+    )
+    tool = get_a2ui_tool({"model": model, "inference_format": "express"})
+    tool.event_queue = asyncio.Queue()
+    model.queues.append(tool.event_queue)
+    result = await tool.run_async(args={}, tool_context=_Ctx())
+    assert "a2ui_operations" in result, result
+    views = [
+        next(
+            op["updateComponents"]["components"]
+            for op in event.content["a2ui_operations"]
+            if "updateComponents" in op
+        )
+        for event in tool.event_queue._queue
+        if "a2ui_operations" in event.content
     ]
-    if complete:
-        script.append('later = Text("Finished")\n')
-    script.append("</a2ui>")
-    model = _ExpressLlm(model="express", scripts=[script])
+    assert model.snapshot_counts[1] > 0
+    for view in views[: model.snapshot_counts[-1]]:
+        assert {c["id"] for c in view} <= {"root", "heading"}
+    assert {c["id"] for c in views[-1]} == {"root", "heading", "repeated", "item"}
+
+
+@pytest.mark.asyncio
+async def test_express_partial_prunes_nested_rows_and_defers_required_children():
+    model = _ExpressLlm(
+        model="express",
+        scripts=[
+            [
+                "<a2ui>\nroot = Column([heading, card, tabs])\n",
+                'heading = Text("Ready")\n',
+                "card = Card(card_body)\n",
+                'tabs = Tabs([{title:"First",child:first},'
+                '{title:"Second",child:second}])\n',
+                'first = Text("First tab")\n',
+                'card_body = Text("Card body")\n',
+                'second = Text("Second tab")\n',
+                "</a2ui>",
+            ]
+        ],
+    )
+    catalog = BasicCatalog("v0.9")
     tool = get_a2ui_tool(
-        {"model": model, "inference_format": "express", "recovery": {"maxAttempts": 1}}
+        {"model": model, "catalog": catalog.to_json(), "inference_format": "express"}
     )
     tool.event_queue = asyncio.Queue()
     model.queues.append(tool.event_queue)
     result = await tool.run_async(args={}, tool_context=_Ctx())
-    assert model.snapshot_counts[:2] == [0, 0]
-    painted = [e for e in tool.event_queue._queue if "a2ui_operations" in e.content]
-    if complete:
-        assert "a2ui_operations" in result
-        assert len(painted) == 1
-        components = next(
-            op["updateComponents"]["components"]
-            for op in painted[0].content["a2ui_operations"]
-            if "updateComponents" in op
+    assert "a2ui_operations" in result, result
+    views = []
+    for event in tool.event_queue._queue:
+        if "a2ui_operations" not in event.content:
+            continue
+        operations = event.content["a2ui_operations"]
+        validate_payload([catalog], operations)
+        views.append(
+            {c["id"]: c for c in operations[1]["updateComponents"]["components"]}
         )
-        assert {c["id"] for c in components} == {"root", "heading", "later"}
-        assert next(c for c in components if c["id"] == "root")["children"] == [
-            "heading",
-            "later",
-        ]
-    else:
-        assert result["code"] == "a2ui_recovery_exhausted"
-        assert "express_compilation_error" in json.dumps(result)
-        assert not painted
+    assert model.snapshot_counts[3] > 0
+    assert set(views[model.snapshot_counts[3] - 1]) == {"root", "heading"}
+    first_tab = views[model.snapshot_counts[4] - 1]
+    assert set(first_tab) == {"root", "heading", "tabs", "first"}
+    assert first_tab["tabs"]["tabs"] == [{"title": "First", "child": "first"}]
+    assert set(views[-1]) == {
+        "root",
+        "heading",
+        "card",
+        "card_body",
+        "tabs",
+        "first",
+        "second",
+    }
 
 
 @pytest.mark.asyncio
@@ -1018,16 +1066,16 @@ async def test_express_replaces_partial_attempt_with_retry_then_same_final_activ
         model="express",
         scripts=[
             [
-                '<a2ui>\nroot = Text("Valid partial")\n',
-                'bad = UnknownComponent("Bad")\n</a2ui>',
+                "<a2ui>\nroot = Column([ready, missing])\n",
+                'ready = Text("Valid partial")\n',
+                "</a2ui>",
             ],
             ['<a2ui>\nroot = Text("Recovered")\n</a2ui>'],
         ],
     )
-    tool = get_a2ui_tool(
-        {"model": model, "catalog": EXPRESS_CATALOG, "inference_format": "express"}
-    )
+    tool = get_a2ui_tool({"model": model, "inference_format": "express"})
     tool.event_queue = asyncio.Queue()
+    model.queues.append(tool.event_queue)
     result = await tool.run_async(
         args={}, tool_context=SimpleNamespace(state={}, function_call_id="one-bubble")
     )
@@ -1040,6 +1088,9 @@ async def test_express_replaces_partial_attempt_with_retry_then_same_final_activ
         if event.content.get("status") == "retrying"
     )
     assert "a2ui_operations" in activities[retry_index - 1].content
+    assert "Valid partial" in json.dumps(activities[retry_index - 1].content)
+    assert model.snapshot_counts[1] > 0
+    assert "missing" in model.requests[1].config.system_instruction
     assert activities[-1].content["a2ui_operations"] == result["a2ui_operations"]
     assert "Recovered" in json.dumps(result)
 

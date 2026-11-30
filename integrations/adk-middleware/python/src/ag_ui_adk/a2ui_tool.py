@@ -60,8 +60,10 @@ from .a2ui_google_sdk import (
     normalize_catalog_dict,
     render_catalog_instructions,
 )
+from .a2ui_partial_snapshot import prune_partial_components
 from .a2ui_protocol import (
     run_v1_generation_with_recovery,
+    v1_binding_errors,
     v1_guidelines,
     validate_v1_components,
 )
@@ -514,7 +516,7 @@ class A2UISubAgentTool(BaseTool):
         Already-published valid snapshots cannot be rolled back; a rejected
         attempt is replaced by the normal retry/failure lifecycle activity.
         """
-        from a2ui.core import A2uiError, A2uiIntegrityError
+        from a2ui.core import A2uiError
         from a2ui.parser import A2uiPart
         from a2ui.parser.messages import to_message_dicts
         from a2ui.utils import validate_payload
@@ -522,6 +524,22 @@ class A2UISubAgentTool(BaseTool):
         state = processor.create_state()
         catalog_id = processor.active_catalogs[0].catalog_id
         version = catalog_protocol_version(processor.active_catalogs[0].to_json()).value
+        validate_components = (
+            partial(validate_v1_components, validate_schema=False)
+            if version == "1.0"
+            else validate_a2ui_components
+        )
+
+        def bindings_ready(component: dict, data: dict) -> bool:
+            if version == "1.0":
+                return not v1_binding_errors(component, data, location="components[0]")
+            # The shared toolkit owns 0.9 binding readiness. Topology diagnostics
+            # for this individual component do not determine its readiness.
+            result = validate_a2ui_components(components=[component], data=data)
+            return all(
+                error["code"] != "unresolved_binding" for error in result["errors"]
+            )
+
         if prep.get("prior"):
             prior = prep["prior"]
             seed_ops = json.loads(
@@ -580,12 +598,6 @@ class A2UISubAgentTool(BaseTool):
                     return
                 raise _ExpressOutputError("Express must produce exactly one UI surface")
             surface = state.get_surface(surface_id)
-            components = copy.deepcopy(
-                [
-                    component.component_tree
-                    for component in surface.components_model.values
-                ]
-            )
             data = copy.deepcopy(surface.data_model.get("/"))
             if data is None:
                 data = {}
@@ -593,42 +605,20 @@ class A2UISubAgentTool(BaseTool):
                 raise _ExpressOutputError(
                     "The Express surface data model root must be an object"
                 )
-            if not final:
-                # Feature-detect the upstream core API during its release rollout;
-                # released cores without it keep the whole-snapshot paint gate.
-                partial_view = getattr(
-                    surface.components_model, "get_partial_components", None
+            if final:
+                components = copy.deepcopy(
+                    [
+                        component.component_tree
+                        for component in surface.components_model.values
+                    ]
                 )
-                if partial_view is not None:
-                    # Binding readiness belongs to the shared recovery validator.
-                    # Exclude only those components, then let the SDK prune their
-                    # incoming references from a detached, schema-valid tree.
-                    validation = validate_a2ui_components(
-                        components=components, data=data, catalog=validation_catalog
-                    )
-                    unresolved = {
-                        error["path"]
-                        for error in validation["errors"]
-                        if error["code"] == "unresolved_binding"
-                    }
-                    components = partial_view(
-                        exclude_ids={
-                            component["id"]
-                            for index, component in enumerate(components)
-                            if f"components[{index}]" in unresolved
-                        }
-                    )
-                    if not components:
-                        return
-            generated = {
-                "surfaceId": surface_id,
-                "components": components,
-                "data": data,
-            }
-            # Validate the derived view before painting. Final validation always
-            # sees the full canonical graph, including unresolved references and
-            # bindings: projection cannot turn malformed output into success.
-            # Older SDKs retain the safe whole-snapshot holdback behavior.
+            else:
+                components = prune_partial_components(
+                    surface, bindings_ready=partial(bindings_ready, data=data)
+                )
+                if not components:
+                    return
+
             create_body = {"surfaceId": surface_id, "catalogId": catalog_id}
             if surface.send_data_model:
                 create_body["sendDataModel"] = True
@@ -656,23 +646,18 @@ class A2UISubAgentTool(BaseTool):
             ]
             try:
                 validate_payload(processor.active_catalogs, full_ops)
-            except A2uiIntegrityError:
-                if not final:
-                    return
-                raise
-            operations = full_ops[1:] if prep["is_update"] else full_ops
-            generated["_operations"] = operations
-            last_generated = generated
-            # Keep the paint decision aligned with the existing recovery
-            # contract as well as SDK validation. For example a path binding
-            # may be schema-valid before the model initializes its data. Defer
-            # that snapshot; the unchanged recovery loop diagnoses it if the
-            # completed attempt still fails the toolkit's validator.
-            validate_components = (
-                partial(validate_v1_components, validate_schema=False)
-                if version == "1.0"
-                else validate_a2ui_components
-            )
+            except A2uiError:
+                if final:
+                    raise
+                return
+            if final:
+                # Only the full graph can reach the recovery loop as a result.
+                last_generated = {
+                    "surfaceId": surface_id,
+                    "components": components,
+                    "data": data,
+                    "_operations": full_ops[1:] if prep["is_update"] else full_ops,
+                }
             if not validate_components(
                 components=components, data=data, catalog=validation_catalog
             )["valid"]:

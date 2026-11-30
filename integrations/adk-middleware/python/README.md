@@ -50,6 +50,11 @@ the existing A2UI activity contract replaces one chat entry. The generation tool
 supports one surface per call, create/update operations, and object data models;
 unsupported delete, multi-surface and standalone-function output is rejected.
 
+With `a2ui-core` 0.5.0, ADK can paint ready content while referenced children
+or binding data are still arriving. It validates each pruned snapshot before
+emitting it. Repeating templates wait for the final snapshot, and final
+validation and recovery use the complete accumulated surface.
+
 Activities emitted by the actual SDK Express path carry
 `content.inferenceFormat: "express"` for diagnostics. Attempt callbacks receive
 the actual per-run `inference_format` for both modes; legacy Direct JSON does
