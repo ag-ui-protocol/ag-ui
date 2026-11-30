@@ -190,7 +190,11 @@ describe("withAGUI over HTTP", () => {
       fetch: async (url, init) => agent.onRequest(new Request(url, init)),
     });
     const errors: BaseEvent[] = [];
-    client.subscribe({ onRunErrorEvent: ({ event }) => void errors.push(event) });
+    const finished: BaseEvent[] = [];
+    client.subscribe({
+      onRunErrorEvent: ({ event }) => void errors.push(event),
+      onRunFinishedEvent: ({ event }) => void finished.push(event),
+    });
 
     client.messages = [user("Hi")];
     await client.runAgent();
@@ -198,7 +202,36 @@ describe("withAGUI over HTTP", () => {
     await client.runAgent();
 
     expect(errors).toEqual([]);
+    expect(finished).toHaveLength(2);
     expect(client.messages.at(-1)).toMatchObject({ role: "assistant", content: "Hi again." });
+    // The client holds `{}`, so that is what each run records; the agent's
+    // own state stays unset.
+    expect(agent.stored.get("ag-ui:synced-state")).toEqual({});
+    expect(agent.state).toBeUndefined();
+  });
+
+  it("records a null state as null", async () => {
+    // An agent can set its state to null; the client then holds null.
+    class NullAgent extends withAGUI(FakeAgent<Record<string, unknown> | null>) {
+      model = sdk.model([turn(chunks.text("t1", "Hello!"))]);
+      onAGUIRun(run: AGUIRun<Record<string, unknown> | null>) {
+        return ai.streamText({ model: this.model as any, ...run.streamTextOptions({ instructions: "Be brief." }) });
+      }
+    }
+    const agent = new NullAgent(null);
+    const client = new CloudflareAgentsHttpAgent({
+      url: "https://worker.example/agents/null-agent",
+      fetch: async (url, init) => agent.onRequest(new Request(url, init)),
+    });
+    const errors: BaseEvent[] = [];
+    client.subscribe({ onRunErrorEvent: ({ event }) => void errors.push(event) });
+
+    client.messages = [user("Hi")];
+    await client.runAgent();
+
+    expect(errors).toEqual([]);
+    expect(agent.stored.has("ag-ui:synced-state")).toBe(true);
+    expect(agent.stored.get("ag-ui:synced-state")).toBeNull();
   });
 
   it("keeps what the server changed between runs over the client's stale copy", async () => {
