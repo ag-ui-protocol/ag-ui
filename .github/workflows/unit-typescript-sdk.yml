@@ -105,7 +105,7 @@ jobs:
         run: pnpm run build --parallel=1
 
       # A verification build must not rewrite tracked files (PNI-303): the proto
-      # generator is pinned via config.protocVersion and tsdown's exports
+      # generator uses the pinned protoc dev dependency and tsdown's exports
       # rewriting is committed in canonical order, so any drift here is a bug.
       - name: Verify build leaves the worktree clean
         run: git diff --exit-code
