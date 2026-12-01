@@ -4,6 +4,7 @@ import asyncio
 import json
 import runpy
 import sys
+from contextlib import aclosing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -491,3 +492,69 @@ async def test_guidance_stays_out_of_persisted_state_and_history(tmp_path, trust
     stored = "\n".join(path.read_text() for path in tmp_path.rglob("*.json"))
     assert QUESTION["content"] in stored
     assert "role-persist" not in stored and "guidance-persist" not in stored
+
+
+@pytest.mark.parametrize("trusted", [True, False])
+@pytest.mark.parametrize(
+    "in_flight", [True, False], ids=["cancel-pull", "close-stream"]
+)
+async def test_interrupted_model_does_not_persist_guidance(
+    tmp_path, trusted, in_flight
+):
+    snapshot_session = pytest.importorskip("strands.session.snapshot_session_manager")
+    from strands.storage import LocalFileStorage
+
+    waiting = asyncio.Event()
+
+    class BlockingModel(RecordingModel):
+        async def stream(self, *args, **kwargs):
+            async with aclosing(super().stream(*args, **kwargs)) as events:
+                async for event in events:
+                    yield event
+                    if "contentBlockDelta" in event:
+                        waiting.set()
+                        await asyncio.Future()
+
+    model = BlockingModel()
+    adapter = StrandsAgent(
+        Agent(model=model, system_prompt=BASE),
+        name="guidance",
+        config=StrandsAgentConfig(
+            run_guidance=True,
+            session_manager_provider=lambda data: (
+                snapshot_session.SnapshotSessionManager(
+                    session_id=data.thread_id,
+                    storage=LocalFileStorage(str(tmp_path)),
+                )
+            ),
+        ),
+    )
+    input_data = RunAgentInput.model_validate(
+        valid_run_input(messages=[QUESTION], context=entries("interrupted"))
+    )
+
+    async def drain():
+        events = adapter.run(input_data, trusted_guidance=trusted)
+        async with aclosing(events):
+            async for event in events:
+                if not in_flight and event.type == "TEXT_MESSAGE_CONTENT":
+                    return
+
+    if in_flight:
+        task = asyncio.create_task(drain())
+        try:
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    else:
+        await asyncio.wait_for(drain(), timeout=5)
+
+    assert_guidance(model.calls[0], "interrupted", trusted=trusted)
+    (snapshot,) = tmp_path.rglob("snapshot_latest.json")
+    stored = snapshot.read_text()
+    assert BASE in stored
+    assert QUESTION["content"] in stored
+    assert "role-interrupted" not in stored
+    assert "guidance-interrupted" not in stored

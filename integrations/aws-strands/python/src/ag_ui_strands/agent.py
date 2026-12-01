@@ -35,7 +35,12 @@ from typing import (
 
 from strands import Agent as StrandsAgentCore
 from strands.agent.conversation_manager import ConversationManager
-from strands.hooks import AfterModelCallEvent, BeforeModelCallEvent
+from strands.hooks import (
+    AfterInvocationEvent,
+    AfterModelCallEvent,
+    BeforeModelCallEvent,
+    HookOrder,
+)
 from strands.session import SessionManager
 from strands.types.content import SystemContentBlock
 from strands.types.interrupt import InterruptResponseContent
@@ -3663,7 +3668,12 @@ class _TransientModelContextHook:
 
     def register_hooks(self, registry: Any, **kwargs: Any) -> None:
         registry.add_callback(BeforeModelCallEvent, self._before_model_call)
-        registry.add_callback(AfterModelCallEvent, self._after_model_call)
+        registry.add_callback(AfterModelCallEvent, self._restore_model_context)
+        # Closing a model stream can skip AfterModelCallEvent. Restore before
+        # the invocation hooks capture the agent's session snapshot.
+        registry.add_callback(
+            AfterInvocationEvent, self._restore_model_context, order=HookOrder.SDK_FIRST
+        )
 
     def _before_model_call(self, event: Any) -> None:
         context_block, guidance = _MODEL_CONTEXT.get()
@@ -3697,7 +3707,7 @@ class _TransientModelContextHook:
                     text for text in (original, guidance.instructions) if text
                 )
 
-    def _after_model_call(self, event: Any) -> None:
+    def _restore_model_context(self, event: Any) -> None:
         _restore_transient_model_context(event.agent)
 
 
