@@ -38,11 +38,36 @@ export function approvalResponseSchema(valueSchema?: Record<string, unknown>): R
   if (!valueSchema) return { ...APPROVAL_RESPONSE_SCHEMA };
   return {
     type: "object",
-    properties: { approved: { type: "boolean" }, value: valueSchema },
+    // The value schema moves to /properties/value; its local references move with it.
+    properties: { approved: { type: "boolean" }, value: rebaseRefs(valueSchema, "#/properties/value") },
     required: ["approved"],
     if: { properties: { approved: { const: true } } },
     then: { required: ["value"] },
   };
+}
+
+/** Keywords whose values are data, not schemas: a `$ref` in them refers to nothing. */
+const DATA_KEYWORDS = new Set(["const", "enum", "default", "examples"]);
+/** Keywords that map names to schemas: their keys are names, not keywords. */
+const SCHEMA_MAPS = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]);
+
+/** Copies a schema, moving its local references (`#`, `#/...`) under `base`. */
+function rebaseRefs(schema: unknown, base: string): unknown {
+  if (Array.isArray(schema)) return schema.map((item) => rebaseRefs(item, base));
+  if (!isRecord(schema)) return schema;
+  const copy: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(schema)) {
+    if (key === "$ref" && typeof value === "string" && (value === "#" || value.startsWith("#/"))) {
+      copy[key] = base + value.slice(1);
+    } else if (DATA_KEYWORDS.has(key)) {
+      copy[key] = value;
+    } else if (SCHEMA_MAPS.has(key) && isRecord(value)) {
+      copy[key] = Object.fromEntries(Object.entries(value).map(([name, sub]) => [name, rebaseRefs(sub, base)]));
+    } else {
+      copy[key] = rebaseRefs(value, base);
+    }
+  }
+  return copy;
 }
 
 /** A tool call the server paused for approval, as the server recorded it. */

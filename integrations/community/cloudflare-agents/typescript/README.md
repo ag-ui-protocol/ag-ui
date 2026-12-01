@@ -176,7 +176,7 @@ An answer has to decide: `true` / `false`, `{ "approved": boolean }` or a cancel
 
 #### Approving with a value
 
-A tool can take a value with its approval, such as the time slot the user picked or an edited draft. Declare the value's schema (zod, Standard Schema or `jsonSchema()`, as for a tool's `inputSchema`) under the tool's name in `approvalValues`, and read the value in `execute` with `run.approvalValue(toolCallId)`:
+A tool can take a value with its approval, such as the time slot the user picked or an edited draft. Declare the value's schema (zod, Standard Schema, or `jsonSchema()` with a `validate` function) under the tool's name in `approvalValues`, and read the value in `execute` with `run.approvalValue(toolCallId)`:
 
 ```ts
 export class Scheduler extends withAGUI(Agent<Env, State>) {
@@ -214,7 +214,7 @@ The interrupt's `responseSchema` then asks for the value beside the approval:
 }
 ```
 
-The resume approves with the value, `{ "approved": true, "value": { "chosen_label": "Mon 10:00" } }`, or denies as usual. In CopilotKit, `useInterrupt`'s `resolve({ approved: true, value })` sends it. Before anything runs, the value is checked against the schema, and the tool gets it as the schema returns it. An approval without the value, a value the schema refuses, or a value for a tool that takes none is refused with `INVALID_RESUME`, and the approval stays waiting for a valid answer. `runAGUI` and `handleAGUIRequest` take the same `approvalValues` option.
+The resume approves with the value, `{ "approved": true, "value": { "chosen_label": "Mon 10:00" } }`, or denies as usual. In CopilotKit, `useInterrupt`'s `resolve({ approved: true, value })` sends it. Before anything runs, the value is checked against the schema, and the tool gets it as the schema returns it. An approval without the value, a value the schema refuses, or a value for a tool that takes none is refused with `INVALID_RESUME`, and the approval stays waiting for a valid answer. A schema that cannot check a value (a `jsonSchema()` without `validate`) fails every run with `INTERNAL_ERROR`. `runAGUI` and `handleAGUIRequest` take the same `approvalValues` option.
 
 The reason is `tool_approval` rather than AG-UI's `tool_call` because clients treat `tool_call` answers as the tool's result; here the server runs the tool.
 

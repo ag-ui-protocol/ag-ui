@@ -5,6 +5,7 @@ import {
   CANCELLED,
   INTERRUPTED,
   REJECTED,
+  approvalResponseSchema,
   convertMessages,
   toModelMessages,
 } from "./messages";
@@ -430,5 +431,38 @@ describe("convertMessages: open tool calls", () => {
     expect(result.resumed).toEqual(["tc1"]);
     expect(result.answers).toEqual(new Map());
     expect(result.denials).toEqual(new Map([["tc1", REJECTED]]));
+  });
+});
+
+describe("approvalResponseSchema", () => {
+  /** Follows a local `$ref` (a JSON Pointer) from the schema's root. */
+  const resolve = (root: unknown, ref: string) =>
+    ref
+      .replace(/^#/, "")
+      .split("/")
+      .slice(1)
+      .map((token) => token.replace(/~1/g, "/").replace(/~0/g, "~"))
+      .reduce((node: any, token) => node?.[token], root);
+
+  it("keeps a value schema's references pointing at its own definitions", () => {
+    const schema: any = approvalResponseSchema({
+      $ref: "#/definitions/Slot",
+      definitions: { Slot: { type: "string" } },
+    });
+
+    expect(resolve(schema, schema.properties.value.$ref)).toEqual({ type: "string" });
+  });
+
+  it("points a value schema's reference to itself at the value", () => {
+    const value = {
+      type: "object",
+      properties: { next: { $ref: "#" }, tag: { const: { $ref: "#" } } },
+    };
+    const schema: any = approvalResponseSchema(value);
+
+    expect(resolve(schema, schema.properties.value.properties.next.$ref)).toBe(schema.properties.value);
+    // A value in `const` is data, not a schema: it stays as it was.
+    expect(schema.properties.value.properties.tag).toEqual({ const: { $ref: "#" } });
+    expect(value.properties.next.$ref).toBe("#");
   });
 });

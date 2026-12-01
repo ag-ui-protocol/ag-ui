@@ -227,22 +227,42 @@ export async function* runAGUI<State = AGUIState>(
   try {
     for (const [toolName, schema] of Object.entries(options.approvalValues ?? {})) {
       const resolved = asSchema(schema);
+      // A `jsonSchema()` without `validate` would advertise a value nobody checks.
+      if (!resolved.validate) {
+        throw new Error(
+          `approvalValues: "${toolName}" cannot check a value. Use a zod schema, or jsonSchema() with a validate function.`,
+        );
+      }
       valueSchemas.set(toolName, resolved);
       const { $schema: _, ...jsonSchema } = (await resolved.jsonSchema) as Record<string, unknown>;
       valueJsonSchemas.set(toolName, jsonSchema);
     }
+    // A value check can wait on anything, so it runs before the record is
+    // read: nothing may be awaited between reading the record and claiming
+    // from it (below). Read without the record, the request yields every
+    // answer the record can accept, with the same tool and value.
+    const unrecorded = convertMessages(input.messages, { resume: input.resume, clientToolNames });
+    const checked = await checkApprovalValues(unrecorded.answers, valueSchemas);
     recorded = options.approvals ? await options.approvals.load() : undefined;
-    converted = convertMessages(input.messages, { resume: input.resume, clientToolNames, pendingApprovals: recorded });
+    converted = recorded
+      ? convertMessages(input.messages, { resume: input.resume, clientToolNames, pendingApprovals: recorded })
+      : unrecorded;
     if (converted.resumeErrors.length > 0) {
       yield runError(converted.resumeErrors.join(" "), "INVALID_RESUME");
       return;
     }
-    const checked = await checkApprovalValues(converted.answers, valueSchemas);
-    if (checked.errors.length > 0) {
-      yield runError(checked.errors.join(" "), "INVALID_RESUME");
+    const valueErrors: string[] = [];
+    values = new Map();
+    for (const toolCallId of converted.answers.keys()) {
+      const outcome = checked.get(toolCallId);
+      if (!outcome) throw new Error(`The answer to "${toolCallId}" was not checked.`);
+      if (outcome.error !== undefined) valueErrors.push(outcome.error);
+      else if ("value" in outcome) values.set(toolCallId, outcome.value);
+    }
+    if (valueErrors.length > 0) {
+      yield runError(valueErrors.join(" "), "INVALID_RESUME");
       return;
     }
-    values = checked.values;
   } catch (error) {
     yield runError(error, "INTERNAL_ERROR");
     return;
@@ -440,42 +460,51 @@ export async function* streamToAGUI(
   yield terminal;
 }
 
+/** An answer's check: why it is refused, or its value as the schema returns it (none for a tool that takes none). */
+interface ValueCheck {
+  error?: string;
+  value?: unknown;
+}
+
 /**
- * Checks the value each approval carries against its tool's schema, before
- * the run claims the approvals: a tool in `approvalValues` needs a value it
- * accepts, and a tool left out takes none. Returns the values as the schemas
- * return them, by tool call id.
+ * Checks the value each approval carries against its tool's schema: a tool
+ * in `approvalValues` needs a value it accepts, and a tool left out takes
+ * none. Returns one check per answer, by tool call id.
  */
 async function checkApprovalValues(
   answers: ReadonlyMap<string, ApprovalAnswer>,
   schemas: ReadonlyMap<string, Schema<unknown>>,
-): Promise<{ errors: string[]; values: Map<string, unknown> }> {
-  const errors: string[] = [];
-  const values = new Map<string, unknown>();
+): Promise<Map<string, ValueCheck>> {
+  const checked = new Map<string, ValueCheck>();
   for (const [toolCallId, answer] of answers) {
     const schema = schemas.get(answer.toolName);
     if (!schema) {
-      if ("value" in answer) {
-        errors.push(`Resume for interrupt "${toolCallId}" carries a value, and "${answer.toolName}" takes no value.`);
-      }
+      checked.set(
+        toolCallId,
+        "value" in answer
+          ? { error: `Resume for interrupt "${toolCallId}" carries a value, and "${answer.toolName}" takes no value.` }
+          : {},
+      );
       continue;
     }
     if (!("value" in answer)) {
-      errors.push(
-        `Resume for interrupt "${toolCallId}" approves "${answer.toolName}", which needs a value: { approved: true, value }.`,
-      );
+      checked.set(toolCallId, {
+        error: `Resume for interrupt "${toolCallId}" approves "${answer.toolName}", which needs a value: { approved: true, value }.`,
+      });
       continue;
     }
-    // A `jsonSchema()` without `validate` checks nothing, as for tool inputs.
-    const result = schema.validate ? await schema.validate(answer.value) : { success: true as const, value: answer.value };
-    if (result.success) values.set(toolCallId, result.value);
-    else {
-      errors.push(
-        `Resume for interrupt "${toolCallId}" has a value "${answer.toolName}" does not accept: ${result.error.message}`,
-      );
-    }
+    // runAGUI refuses a schema without `validate`.
+    const result = await schema.validate!(answer.value);
+    checked.set(
+      toolCallId,
+      result.success
+        ? { value: result.value }
+        : {
+            error: `Resume for interrupt "${toolCallId}" has a value "${answer.toolName}" does not accept: ${result.error.message}`,
+          },
+    );
   }
-  return { errors, values };
+  return checked;
 }
 
 /**

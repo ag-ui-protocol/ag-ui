@@ -58,7 +58,16 @@ describe("handleAGUIRequest", () => {
               }),
             },
           }),
-        { approvalValues: { schedule_meeting: ai.jsonSchema({ type: "string" }) } },
+        {
+          approvalValues: {
+            schedule_meeting: ai.jsonSchema<string>({ type: "string" }, {
+              validate: (value: unknown) =>
+                typeof value === "string"
+                  ? { success: true, value }
+                  : { success: false, error: new Error("The slot must be a string.") },
+            }),
+          },
+        },
       );
     const client = new HttpAgent({
       url: "https://worker.example/agui",

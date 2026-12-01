@@ -795,6 +795,54 @@ describe.each(SDKS)("runAGUI with $name", (sdk: Sdk) => {
         expect(approvals.recorded).toEqual([]);
       });
 
+      it("runs the tool once when a second request answers it while the first checks the value", async () => {
+        const approvals = recordedApprovals();
+        const checks: Array<() => void> = [];
+        // A check that waits on something outside, so another request can come in meanwhile.
+        const waitingSchema = ai.jsonSchema<Slot>(slotJsonSchema as any, {
+          validate: (value: unknown) =>
+            new Promise((resolve) => checks.push(() => resolve({ success: true, value: value as Slot }))),
+        });
+        const { agent, seen, resume } = schedulingAgent({
+          approvalValues: { schedule_meeting: waitingSchema },
+          approvals,
+        });
+        await agent.runAgent();
+        const answer = { approved: true, value: { chosen_label: "Mon 10:00" } };
+
+        const first = resume(answer);
+        await vi.waitFor(() => expect(checks).toHaveLength(1));
+        const second = resume(answer);
+        await vi.waitFor(() => expect(checks).toHaveLength(2));
+        checks[0]!();
+        await first;
+        checks[1]!();
+        await second;
+
+        expect(seen).toEqual([{ chosen_label: "Mon 10:00" }]);
+        expect(approvals.recorded).toEqual([]);
+      });
+
+      it("refuses a value schema that cannot check a value", async () => {
+        const handler = vi.fn();
+        const events = await collect(
+          runAGUI(
+            { threadId: "t", runId: "r1", messages: [userMessage("Book an intro call")], tools: [], context: [] },
+            handler,
+            { approvalValues: { schedule_meeting: ai.jsonSchema(slotJsonSchema as any) } },
+          ),
+        );
+
+        expect(events).toEqual([
+          expect.objectContaining({
+            type: EventType.RUN_ERROR,
+            code: "INTERNAL_ERROR",
+            message: expect.stringContaining('"schedule_meeting" cannot check a value'),
+          }),
+        ]);
+        expect(handler).not.toHaveBeenCalled();
+      });
+
       it("refuses a value for a tool that takes none", async () => {
         const { agent, seen, resume } = schedulingAgent();
         await agent.runAgent();
