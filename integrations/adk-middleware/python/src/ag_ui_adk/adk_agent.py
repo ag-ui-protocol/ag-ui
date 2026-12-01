@@ -11,6 +11,14 @@ from typing import Optional, Dict, Callable, Any, AsyncGenerator, Awaitable, Lis
 
 from anyio import CancelScope
 
+from .run_guidance import (
+    CAPABILITY as RUN_GUIDANCE_CAPABILITY,
+    attach_run_guidance,
+    current_guidance,
+    prepare_run_guidance,
+    without_reserved_context,
+)
+
 if TYPE_CHECKING:
     from google.adk.apps import App
 import time
@@ -399,6 +407,8 @@ class ADKAgent:
 
         # First-run history
         seed_first_run_history: bool = True,
+        *,
+        enable_run_guidance: bool = False,
     ):
         """Initialize the ADKAgent.
 
@@ -475,6 +485,8 @@ class ADKAgent:
                 clients to discover agent features before initiating a run. Use the
                 "custom" key for application-specific feature flags (e.g.,
                 {"custom": {"predictiveChips": True, "suggestedQuestions": True}}).
+            enable_run_guidance: Deliver OpenBot guidance at the model boundary
+                and declare the capability for a standalone LlmAgent. Defaults to False.
             a2ui: A2UI auto-injection config — everything A2UI-related in one place
                 (mirrors ``StrandsAgentConfig.a2ui``). When the CopilotKit runtime
                 forwards ``injectA2UITool`` (or ``a2ui["inject_a2ui_tool"]`` opts in
@@ -546,7 +558,13 @@ class ADKAgent:
             except (TypeError, ValueError) as e:
                 raise ValueError(f"capabilities must be JSON-serializable: {e}") from e
 
+        if enable_run_guidance and (
+            not isinstance(adk_agent, LlmAgent) or adk_agent.sub_agents
+        ):
+            raise ValueError("Run guidance requires a standalone LlmAgent")
+
         self._adk_agent = adk_agent
+        self._enable_run_guidance = enable_run_guidance
         self._static_app_name = app_name
         self._app_name_extractor = app_name_extractor
         self._static_user_id = user_id
@@ -858,6 +876,8 @@ class ADKAgent:
         emit_interrupt_outcome: bool = False,
         # First-run history
         seed_first_run_history: bool = True,
+        *,
+        enable_run_guidance: bool = False,
     ) -> "ADKAgent":
         """Create ADKAgent from an ADK App instance.
 
@@ -905,6 +925,8 @@ class ADKAgent:
                 as the ADK session_id. See ADKAgent.__init__ for details.
             capabilities: Optional dictionary of agent capabilities conforming to
                 the AG-UI AgentCapabilities schema. See ADKAgent.__init__ for details.
+            enable_run_guidance: Deliver OpenBot guidance at the model boundary
+                for a standalone LlmAgent. The App must have context caching disabled.
             emit_interrupt_outcome: Report human-decision pauses as a
                 ``RUN_FINISHED`` interrupt outcome. Defaults to False; see
                 ADKAgent.__init__ for why and when to turn it on.
@@ -931,6 +953,8 @@ class ADKAgent:
 
         if not isinstance(app, AppClass):
             raise TypeError(f"Expected App instance, got {type(app).__name__}")
+        if enable_run_guidance and app.context_cache_config is not None:
+            raise ValueError("Run guidance requires an App without context caching")
 
         instance = cls(
             adk_agent=app.root_agent,
@@ -959,6 +983,7 @@ class ADKAgent:
             use_thread_id_as_session_id=use_thread_id_as_session_id,
             allow_scoped_state_keys=allow_scoped_state_keys,
             capabilities=capabilities,
+            enable_run_guidance=enable_run_guidance,
             emit_interrupt_outcome=emit_interrupt_outcome,
             seed_first_run_history=seed_first_run_history,
         )
@@ -973,9 +998,12 @@ class ADKAgent:
         These capabilities conform to the AG-UI AgentCapabilities schema and are
         served by the GET /capabilities endpoint when using add_adk_fastapi_endpoint().
         """
-        if self._capabilities is None:
-            return None
-        return copy.deepcopy(self._capabilities)
+        capabilities = copy.deepcopy(self._capabilities)
+        if self._enable_run_guidance:
+            capabilities = capabilities or {}
+            custom = capabilities.get("custom") or {}
+            capabilities["custom"] = {**custom, RUN_GUIDANCE_CAPABILITY: {"version": 1}}
+        return capabilities
 
     def _get_session_metadata(self, thread_id: str, user_id: str, *, app_name: str) -> Optional[Tuple[str, str, str]]:
         """Get session metadata within an explicit app/user scope.
@@ -1515,19 +1543,38 @@ class ADKAgent:
                 **service_kwargs,
             )
     
-    async def run(self, input: RunAgentInput) -> AsyncGenerator[BaseEvent, None]:
+    async def run(
+        self, input: RunAgentInput, *, trusted_guidance: bool = False
+    ) -> AsyncGenerator[BaseEvent, None]:
         """Expose one run lifecycle across all dispatched message batches.
 
         Cold/imported history can dispatch more than one batch. Their internal
         starts and finishes are not separate client runs: all carry the same
         requested run id. Hold the finish until every batch has completed, and
         stop dispatching immediately when a batch fails.
+
+        ``trusted_guidance`` is set by the host after authorizing the caller.
         """
+        guidance = None
+        if self._enable_run_guidance:
+            input, guidance = prepare_run_guidance(
+                input, trusted=trusted_guidance is True
+            )
         started = False
         finished = None
         events = self._run_message_batches(input)
         try:
-            async for event in events:
+            while True:
+                # All batches of this request, including tool hand-backs and
+                # native resume, use the same snapshot. Keep the stream
+                # consumer outside its scope while it processes yielded events.
+                token = current_guidance.set(guidance)
+                try:
+                    event = await anext(events)
+                except StopAsyncIteration:
+                    break
+                finally:
+                    current_guidance.reset(token)
                 if event.type == EventType.RUN_STARTED:
                     if started:
                         continue
@@ -3560,6 +3607,9 @@ class ADKAgent:
         # shared by reference (not deep-copied) to avoid errors with
         # non-picklable tools such as ADK McpToolset.
         adk_agent = self._shallow_copy_agent_tree(self._adk_agent)
+        guidance = current_guidance.get()
+        if guidance is not None and isinstance(adk_agent, LlmAgent):
+            attach_run_guidance(adk_agent, guidance)
 
         # Handle SystemMessage if it's the first message - append to agent instructions
         if input.messages and isinstance(input.messages[0], SystemMessage):
@@ -3870,8 +3920,11 @@ class ADKAgent:
                 app_name=app_name
             )
 
-            # Create RunConfig
             run_config = self._run_config_factory(input)
+            if self._enable_run_guidance and getattr(run_config, "support_cfc", False):
+                # ADK's CFC live path builds its own model request and bypasses
+                # the before-model callbacks on that request.
+                raise ValueError("Run guidance requires support_cfc=False")
 
             # Only a mapping (a JSON object) maps onto session state.
             # ``RunAgentInput.state`` is typed ``Any``, and ``dict()`` would
@@ -3946,6 +3999,11 @@ class ADKAgent:
             session, backend_session_id = await self._ensure_session_exists(
                 app_name, user_id, input.thread_id, persistent_state
             )
+            if self._enable_run_guidance and CONTEXT_STATE_KEY not in persistent_state:
+                stored_context = session.state.get(CONTEXT_STATE_KEY)
+                ordinary_context = without_reserved_context(stored_context)
+                if ordinary_context != stored_context:
+                    persistent_state[CONTEXT_STATE_KEY] = ordinary_context
 
             # Consume the answer only now that the session was read, so a
             # failed lookup leaves it intact for the retry.
