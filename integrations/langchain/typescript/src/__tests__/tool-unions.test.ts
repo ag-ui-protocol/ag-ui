@@ -4,9 +4,11 @@ import { describe, expect, it } from "vitest";
 import type { ZodType } from "zod";
 import { convertAGUIToolToLangChain } from "../tools";
 
-function makeTool(
-  parameters: Parameters<typeof convertAGUIToolToLangChain>[0]["parameters"],
-) {
+type ToolParameters = Parameters<
+  typeof convertAGUIToolToLangChain
+>[0]["parameters"];
+
+function makeTool(parameters: ToolParameters) {
   return convertAGUIToolToLangChain({
     name: "set_preferences",
     description: "Set preferences",
@@ -146,18 +148,65 @@ describe("anyOf tool parameters", () => {
     expect(model.validate({ config: null }).valid).toBe(true);
   });
 
-  it("rejects additionalProperties false alongside anyOf on an object", () => {
-    expect(() =>
-      makeTool({
-        type: "object",
-        properties: {
-          config: {
-            ...closedConfig,
-            anyOf: [{ type: "object" }, { type: "null" }],
-          },
+  it("keeps the legacy object schema when anyOf branches only specify required fields", () => {
+    const base = {
+      type: "object",
+      properties: { a: { type: "string" }, b: { type: "string" } },
+    } as const;
+    const tool = makeTool({
+      ...base,
+      anyOf: [{ required: ["a"] }, { required: ["b"] }],
+    });
+
+    expect(convertToOpenAITool(tool)).toEqual(
+      convertToOpenAITool(makeTool(base)),
+    );
+    const schema = tool.schema as ZodType;
+    expect(schema.safeParse({}).success).toBe(true);
+    expect(schema.safeParse({ a: 1 }).success).toBe(false);
+  });
+
+  it("keeps a legacy string property when anyOf branches only specify formats", () => {
+    const base = {
+      type: "object",
+      properties: { value: { type: "string" } },
+      required: ["value"],
+    } satisfies ToolParameters;
+    const composed = {
+      ...base,
+      properties: {
+        value: {
+          ...base.properties.value,
+          anyOf: [{ format: "date" }, { format: "date-time" }],
         },
-      }),
-    ).toThrow(/anyOf.*additionalProperties: false/);
+      },
+    } as unknown as ToolParameters;
+
+    expect(convertToOpenAITool(makeTool(composed))).toEqual(
+      convertToOpenAITool(makeTool(base)),
+    );
+  });
+
+  it("keeps the legacy closed object schema when anyOf cannot preserve its closure", () => {
+    const base = {
+      type: "object",
+      properties: { id: { type: "string" }, email: { type: "string" } },
+      additionalProperties: false,
+    } as const;
+    const tool = makeTool({
+      ...base,
+      anyOf: [
+        { type: "object", required: ["id"] },
+        { type: "object", required: ["email"] },
+      ],
+    });
+    const legacy = makeTool(base);
+
+    expect(convertToOpenAITool(tool)).toEqual(convertToOpenAITool(legacy));
+    const input = { id: "blue", extra: true };
+    expect((tool.schema as ZodType).parse(input)).toEqual(
+      (legacy.schema as ZodType).parse(input),
+    );
   });
 
   it("rejects a closed object constraint alongside anyOf with an implicit type", () => {
@@ -192,15 +241,32 @@ describe("anyOf tool parameters", () => {
     expect(schema.safeParse({ label: {} }).success).toBe(false);
   });
 
-  it("rejects a closed singleton alternative that would become an intersection member", () => {
+  it("keeps the legacy object schema when a closed singleton would become an intersection member", () => {
+    const base = {
+      type: "object",
+      properties: { config: { type: "object" } },
+    } as const;
+    const tool = makeTool({
+      ...base,
+      properties: {
+        config: {
+          ...base.properties.config,
+          anyOf: [{ anyOf: [closedConfig] }],
+        },
+      },
+    });
+    expect(convertToOpenAITool(tool)).toEqual(
+      convertToOpenAITool(makeTool(base)),
+    );
+  });
+
+  it("rejects an unsupported alternative when there is no typed base", () => {
     expect(() =>
       makeTool({
         type: "object",
-        properties: {
-          config: { type: "object", anyOf: [{ anyOf: [closedConfig] }] },
-        },
+        properties: { config: { anyOf: [{ required: ["mode"] }] } },
       }),
-    ).toThrow(/anyOf.*additionalProperties: false/);
+    ).toThrow("Invalid JSON schema");
   });
 
   it("accepts a single alternative", () => {
@@ -260,8 +326,37 @@ describe("anyOf tool parameters", () => {
     expect(() =>
       makeTool({
         type: "object",
-        properties: { value: { anyOf: [] } },
+        properties: { value: { type: "string", anyOf: [] } },
       }),
     ).toThrow("anyOf must contain at least one schema");
   });
+
+  it.each([
+    { anyOf: [{ required: ["value"] }, { anyOf: [] }] },
+    { anyOf: [{ anyOf: [] }, { required: ["value"] }] },
+  ])("rejects malformed alternatives regardless of order (%j)", ({ anyOf }) => {
+    expect(() =>
+      makeTool({
+        type: "object",
+        properties: { value: { type: "string", anyOf } },
+      }),
+    ).toThrow("anyOf must contain at least one schema");
+  });
+
+  it.each([
+    { unsupported: { required: ["value"] }, invalid: { anyOf: [] } },
+    { invalid: { anyOf: [] }, unsupported: { required: ["value"] } },
+  ])(
+    "rejects malformed alternatives nested in object properties (%j)",
+    (properties) => {
+      expect(() =>
+        makeTool({
+          type: "object",
+          properties: {
+            value: { type: "string", anyOf: [{ type: "object", properties }] },
+          },
+        }),
+      ).toThrow("anyOf must contain at least one schema");
+    },
+  );
 });
