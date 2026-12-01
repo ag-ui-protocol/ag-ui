@@ -10,15 +10,14 @@
 
 ## 1.1.0 — 2026-12-01
 
-- Added support for run guidance v1 in Python.
-- Restored OpenBot fallback when capability discovery fails.
-- Run guidance is now restored before session snapshots.
-- Request authority is applied to leading tagged system rows; reserved context replaces the entire guidance snapshot.
+- Enable OpenBot run guidance v1 by default in the stock Python chat. Set `AG_UI_RUN_GUIDANCE=false` to opt out. Custom adapters can opt in with `StrandsAgentConfig(run_guidance=True)`.
+- Apply guidance from `RunAgentInput.context` on each run and continuation. Authorized callers receive the standing role and tool guidance as model instructions. Anonymous callers receive only the standing role as user text.
+- Accept leading `standing-role:` and `granted-tools:` legacy system messages when reserved context is absent. If either reserved context entry is present, even if blank, context supplies the full guidance snapshot.
+- Restore the original prompt and messages before saving session snapshots, including after an interrupted model stream, to keep run guidance out of session storage.
 
 ### Breaking changes
 
-- Reserved context now replaces the entire guidance snapshot rather than merging; re-verify guidance behavior.
-- Request authority applied to leading tagged system rows may change system prompt handling.
+None.
 
 ## 1.0.4 — 2026-11-11
 
