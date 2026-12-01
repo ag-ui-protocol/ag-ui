@@ -75,36 +75,52 @@ function validateAnyOfList(anyOf: readonly JsonSchema[]): void {
   }
 }
 
-function applyObjectSiblings(
+function convertAlternativeWithObjectSiblings(
   branch: JsonSchema,
   baseSchema: JsonSchema,
-): JsonSchema {
+): z.ZodSchema {
   if (!canMatchObject(branch)) {
-    return branch;
+    return convertJsonSchemaToZod(branch, true, true);
   }
 
   const siblingKeys = Object.keys(baseSchema.properties ?? {});
   const branchProperties = branch.properties ?? {};
+  const hasSiblingCatchall =
+    typeof baseSchema.additionalProperties === "object";
   const canAddProperties =
     branch.additionalProperties !== false &&
     typeof branch.additionalProperties !== "object" &&
     siblingKeys.every((key) => !Object.hasOwn(branchProperties, key));
+  const canPreserveSiblings = hasSiblingCatchall
+    ? branch.additionalProperties !== false
+    : siblingKeys.length === 0 || canAddProperties;
   if (
     branch.type !== "object" ||
     branch.anyOf !== undefined ||
-    typeof baseSchema.additionalProperties === "object" ||
-    (siblingKeys.length > 0 && !canAddProperties)
+    !canPreserveSiblings
   ) {
     throw new UnsupportedToolSchemaError(
       "Unsupported anyOf composition: cannot preserve sibling object constraints",
     );
   }
 
-  return {
-    ...branch,
-    properties: { ...baseSchema.properties, ...branchProperties },
-    required: [...(baseSchema.required ?? []), ...(branch.required ?? [])],
-  };
+  if (hasSiblingCatchall) {
+    // Each catchall is scoped to its own set of declared properties.
+    return z.intersection(
+      convertJsonSchemaToZod({ ...baseSchema, type: "object" }, true, true),
+      convertJsonSchemaToZod(branch, true, true),
+    );
+  }
+
+  return convertJsonSchemaToZod(
+    {
+      ...branch,
+      properties: { ...baseSchema.properties, ...branchProperties },
+      required: [...(baseSchema.required ?? []), ...(branch.required ?? [])],
+    },
+    true,
+    true,
+  );
 }
 
 function convertAnyOf(
@@ -116,13 +132,12 @@ function convertAnyOf(
   const hasObjectSiblings =
     baseSchema.type === undefined &&
     (Object.keys(baseSchema.properties ?? {}).length > 0 ||
-      (baseSchema.required?.length ?? 0) > 0);
+      (baseSchema.required?.length ?? 0) > 0 ||
+      typeof baseSchema.additionalProperties === "object");
   const [first, second, ...rest] = anyOf.map((branch) =>
-    convertJsonSchemaToZod(
-      hasObjectSiblings ? applyObjectSiblings(branch, baseSchema) : branch,
-      true,
-      true,
-    ),
+    hasObjectSiblings
+      ? convertAlternativeWithObjectSiblings(branch, baseSchema)
+      : convertJsonSchemaToZod(branch, true, true),
   );
 
   // LangChain's Zod 3 serializer drops additionalProperties: false from
@@ -194,16 +209,30 @@ function convertJsonSchemaToZod(
     }
 
     for (const [key, value] of Object.entries(jsonSchema.properties ?? {})) {
+      if (inAnyOf && Object.hasOwn(Object.prototype, key)) {
+        throw new UnsupportedToolSchemaError(
+          `Cannot represent declared key ${JSON.stringify(key)} because it collides with the object prototype`,
+        );
+      }
       spec[key] = convertJsonSchemaToZod(
         value,
         jsonSchema.required ? jsonSchema.required.includes(key) : false,
         inAnyOf,
       );
     }
-    const catchall =
+    const catchallSchema =
       inAnyOf && typeof jsonSchema.additionalProperties === "object"
-        ? convertJsonSchemaToZod(jsonSchema.additionalProperties, true, true)
+        ? jsonSchema.additionalProperties
         : undefined;
+    if (catchallSchema === null) {
+      throw new UnsupportedToolSchemaError(
+        "additionalProperties must be a boolean or a JSON schema",
+      );
+    }
+    const catchall =
+      catchallSchema === undefined
+        ? undefined
+        : convertJsonSchemaToZod(catchallSchema, true, true);
     if (inAnyOf) {
       for (const key of jsonSchema.required ?? []) {
         if (Object.hasOwn(spec, key)) {
@@ -219,9 +248,11 @@ function convertJsonSchemaToZod(
             `Cannot represent undeclared required key ${JSON.stringify(key)} because it collides with the object prototype`,
           );
         }
-        // A required key need not have its own schema, but it must be present.
-        spec[key] =
-          catchall ?? z.unknown().refine((value) => value !== undefined);
+        // Convert the catchall separately so the serializer never references a
+        // promoted property using an unescaped JSON Pointer.
+        spec[key] = catchallSchema
+          ? convertJsonSchemaToZod(catchallSchema, true, true)
+          : z.unknown().refine((value) => value !== undefined);
       }
     }
     const objectSchema = z.object(spec);

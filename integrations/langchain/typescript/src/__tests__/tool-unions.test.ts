@@ -173,6 +173,62 @@ describe("anyOf tool parameters", () => {
       invalid: [{}, { mode: null }, { mode: "blue", extra: 1 }],
     },
     {
+      name: "a sibling catchall on an untyped union",
+      config: {
+        additionalProperties: { type: "string" },
+        anyOf: [{ type: "object" }, { type: "null" }],
+      },
+      valid: [null, {}, { extra: "blue" }],
+      invalid: [{ extra: 1 }, false],
+    },
+    {
+      name: "catchalls with independently scoped declared properties",
+      config: {
+        properties: { mode: { type: "string" } },
+        additionalProperties: { type: "integer" },
+        required: ["mode"],
+        anyOf: [
+          {
+            type: "object",
+            properties: {
+              mode: { type: "string" },
+              count: { type: "number" },
+            },
+            additionalProperties: { type: "number" },
+            required: ["count"],
+          },
+          { type: "null" },
+        ],
+      },
+      valid: [null, { mode: "blue", count: 2, extra: 3 }],
+      invalid: [
+        { count: 2 },
+        { mode: "blue" },
+        { mode: "blue", count: 2.5 },
+        { mode: "blue", count: 2, extra: "red" },
+        { mode: "blue", count: 2, extra: 3.5 },
+      ],
+    },
+    {
+      name: "a catchall with required property names containing slash and tilde",
+      config: {
+        anyOf: [
+          {
+            type: "object",
+            required: ["a/b", "a~b"],
+            additionalProperties: { type: "string" },
+          },
+          { type: "null" },
+        ],
+      },
+      valid: [null, { "a/b": "blue", "a~b": "red", extra: "green" }],
+      invalid: [
+        { "a~b": "red" },
+        { "a/b": "blue", "a~b": 1 },
+        { "a/b": "blue", "a~b": "red", extra: 1 },
+      ],
+    },
+    {
       name: "object constraints alongside an untyped union",
       config: {
         properties: { mode: { type: "string" } },
@@ -252,6 +308,69 @@ describe("anyOf tool parameters", () => {
       ).toThrow(/cannot represent undeclared required key/i);
     },
   );
+
+  it.each(["toString", "__proto__", "constructor"])(
+    "rejects an optional declared property called %s in an object alternative",
+    (key) => {
+      expect(() =>
+        makeTool({
+          type: "object",
+          properties: {
+            config: {
+              anyOf: [
+                { type: "object", properties: { [key]: { type: "string" } } },
+                { type: "null" },
+              ],
+            },
+          },
+        }),
+      ).toThrow(/collides with the object prototype/);
+    },
+  );
+
+  it("keeps the legacy typed schema when an alternative declares a prototype key", () => {
+    const config = {
+      type: "object",
+      properties: { mode: { type: "string" } },
+      required: ["mode"],
+    } satisfies ToolParameters;
+    const composed = makeTool({
+      type: "object",
+      properties: {
+        config: {
+          ...config,
+          anyOf: [
+            {
+              type: "object",
+              properties: { toString: { type: "string" as const } },
+            },
+            { type: "null" },
+          ],
+        },
+      },
+    });
+    const legacy = makeTool({ type: "object", properties: { config } });
+
+    expect(convertToOpenAITool(composed)).toEqual(convertToOpenAITool(legacy));
+    expect(
+      (composed.schema as ZodType).safeParse({ config: { mode: "blue" } })
+        .success,
+    ).toBe(true);
+  });
+
+  it("rejects a sibling catchall when the model schema would lose a closed alternative", () => {
+    expect(() =>
+      makeTool({
+        type: "object",
+        properties: {
+          config: {
+            additionalProperties: { type: "string" },
+            anyOf: [closedConfig, { type: "null" }],
+          },
+        },
+      }),
+    ).toThrow(/anyOf.*sibling object constraints/);
+  });
 
   it("rejects object sibling constraints it cannot preserve on an alternative", () => {
     expect(() =>
@@ -456,6 +575,10 @@ describe("anyOf tool parameters", () => {
     { name: "object in place of a list", anyOf: {} },
     { name: "null alternative", anyOf: [null] },
     { name: "nested empty list", anyOf: [{ anyOf: [] }] },
+    {
+      name: "null catchall in an object alternative",
+      anyOf: [{ type: "object", additionalProperties: null }],
+    },
     {
       name: "nested malformed list alongside object constraints",
       anyOf: [
