@@ -1922,9 +1922,6 @@ importers:
       '@bufbuild/protobuf':
         specifier: ^2.2.5
         version: 2.9.0
-      '@protobuf-ts/protoc':
-        specifier: ^2.11.1
-        version: 2.11.1
     devDependencies:
       '@arethetypeswrong/cli':
         specifier: ^0.17.4
@@ -1938,6 +1935,9 @@ importers:
       eslint:
         specifier: ^9.37.0
         version: 9.37.0(jiti@2.6.1)
+      protoc:
+        specifier: 35.1.0
+        version: 35.1.0
       publint:
         specifier: ^0.3.12
         version: 0.3.17
@@ -12569,6 +12569,11 @@ packages:
   protobufjs@7.6.6:
     resolution: {integrity: sha512-dYDWdjSl5RNb7SgPxGQcRU+GtvP7s2fpkrY0r432PcOIaZ0/rBcxEZnQN67iJhFuQiVw754JDoPruPCNdGsbjg==}
     engines: {node: '>=12.0.0'}
+
+  protoc@35.1.0:
+    resolution: {integrity: sha512-hsSSwR/yPA32WTB91+XA03XtspO0uBgBZFIGhTUl+9jkNgW3nomCzXeyGogTrGsWjelwkM+EYkDY5vveK2jCdw==}
+    engines: {node: '>=20.0.0'}
+    hasBin: true
 
   protocol-buffers-schema@3.6.1:
     resolution: {integrity: sha512-VG2K63Igkiv9p76tk1lilczEK1cT+kCjKtkdhw1dQZV3k3IXJbd3o6Ho8b9zJZaHSnT2hKe4I+ObmX9w6m5SmQ==}
@@ -28604,6 +28609,8 @@ snapshots:
       '@protobufjs/utf8': 1.1.2
       '@types/node': 20.19.21
       long: 5.3.2
+
+  protoc@35.1.0: {}
 
   protocol-buffers-schema@3.6.1: {}
 
