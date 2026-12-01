@@ -5,7 +5,9 @@ import { z } from "zod";
  * JSON Schema type definition
  */
 interface JsonSchema {
-  type: "object" | "string" | "number" | "boolean" | "array";
+  type?: "object" | "string" | "number" | "boolean" | "array" | "null";
+  anyOf?: readonly JsonSchema[];
+  additionalProperties?: boolean | JsonSchema;
   description?: string;
   properties?: Record<string, JsonSchema>;
   required?: string[];
@@ -24,21 +26,66 @@ interface AGUITool {
 /**
  * Converts JSON Schema to Zod schema
  */
-function convertJsonSchemaToZod(jsonSchema: JsonSchema, required: boolean): z.ZodSchema {
+function convertJsonSchemaToZod(
+  jsonSchema: JsonSchema,
+  required: boolean,
+  inAnyOf = false,
+): z.ZodSchema {
+  if (jsonSchema.anyOf !== undefined) {
+    const { anyOf, ...baseSchema } = jsonSchema;
+    if (!Array.isArray(anyOf) || anyOf.length === 0) {
+      throw new Error("anyOf must contain at least one schema");
+    }
+
+    const [first, second, ...rest] = anyOf.map((branch) =>
+      convertJsonSchemaToZod(branch, true, true),
+    );
+    let schema = second ? z.union([first, second, ...rest]) : first;
+    if (baseSchema.type !== undefined) {
+      schema = z.intersection(
+        convertJsonSchemaToZod(baseSchema, true, true),
+        schema,
+      );
+    }
+    if (jsonSchema.description !== undefined) {
+      schema = schema.describe(jsonSchema.description);
+    }
+    return required ? schema : schema.optional();
+  }
+
   if (jsonSchema.type === "object") {
     const spec: { [key: string]: z.ZodSchema } = {};
 
-    if (!jsonSchema.properties || !Object.keys(jsonSchema.properties).length) {
+    if (
+      !inAnyOf &&
+      (!jsonSchema.properties || !Object.keys(jsonSchema.properties).length)
+    ) {
       return !required ? z.object(spec).optional() : z.object(spec);
     }
 
-    for (const [key, value] of Object.entries(jsonSchema.properties)) {
+    for (const [key, value] of Object.entries(jsonSchema.properties ?? {})) {
       spec[key] = convertJsonSchemaToZod(
         value,
-        jsonSchema.required ? jsonSchema.required.includes(key) : false
+        jsonSchema.required ? jsonSchema.required.includes(key) : false,
+        inAnyOf,
       );
     }
-    let schema = z.object(spec).describe(jsonSchema.description ?? "");
+    const objectSchema = z.object(spec);
+    let schema: z.ZodSchema = objectSchema;
+    if (inAnyOf) {
+      // Zod returns the first matching alternative. An open object must
+      // preserve fields even when they are only declared in a later one.
+      if (jsonSchema.additionalProperties === false) {
+        schema = objectSchema.strict();
+      } else if (typeof jsonSchema.additionalProperties === "object") {
+        schema = objectSchema.catchall(
+          convertJsonSchemaToZod(jsonSchema.additionalProperties, true, true),
+        );
+      } else {
+        schema = objectSchema.passthrough();
+      }
+    }
+    schema = schema.describe(jsonSchema.description ?? "");
     return required ? schema : schema.optional();
   } else if (jsonSchema.type === "string") {
     let schema = z.string().describe(jsonSchema.description ?? "");
@@ -49,11 +96,16 @@ function convertJsonSchemaToZod(jsonSchema: JsonSchema, required: boolean): z.Zo
   } else if (jsonSchema.type === "boolean") {
     let schema = z.boolean().describe(jsonSchema.description ?? "");
     return required ? schema : schema.optional();
+  } else if (jsonSchema.type === "null") {
+    const schema = z.null().describe(jsonSchema.description ?? "");
+    return required ? schema : schema.optional();
   } else if (jsonSchema.type === "array") {
-    if (!jsonSchema.items) {
+    if (!jsonSchema.items && !inAnyOf) {
       throw new Error("Array type must have items property");
     }
-    let itemSchema = convertJsonSchemaToZod(jsonSchema.items, true);
+    const itemSchema = jsonSchema.items
+      ? convertJsonSchemaToZod(jsonSchema.items, true, inAnyOf)
+      : z.unknown();
     let schema = z.array(itemSchema).describe(jsonSchema.description ?? "");
     return required ? schema : schema.optional();
   }
@@ -67,31 +119,36 @@ export type LangChainToolWithName = {
     name: string;
     description: string;
     parameters: any;
-  },
-}
+  };
+};
 
 /**
  * Converts AG-UI Tool to LangChain DynamicStructuredTool
  */
-export function convertAGUIToolToLangChain(tool: AGUITool): DynamicStructuredTool {
+export function convertAGUIToolToLangChain(
+  tool: AGUITool,
+): DynamicStructuredTool {
   const schema = convertJsonSchemaToZod(tool.parameters, true) as z.ZodTypeAny;
 
   // Use explicit type annotation to avoid TS2589 "Type instantiation is excessively deep"
   // caused by DynamicStructuredTool's complex generic inference
-  const toolInstance: DynamicStructuredTool = new (DynamicStructuredTool as any)({
-    name: tool.name,
-    description: tool.description,
-    schema: schema,
-    func: async () => {
-      return "";
-    },
-  });
+  const toolInstance: DynamicStructuredTool =
+    new (DynamicStructuredTool as any)({
+      name: tool.name,
+      description: tool.description,
+      schema: schema,
+      func: async () => {
+        return "";
+      },
+    });
   return toolInstance;
 }
 
 /**
  * Converts array of AG-UI Tools to LangChain DynamicStructuredTools
  */
-export function convertAGUIToolsToLangChain(tools: AGUITool[]): DynamicStructuredTool[] {
+export function convertAGUIToolsToLangChain(
+  tools: AGUITool[],
+): DynamicStructuredTool[] {
   return tools.map(convertAGUIToolToLangChain);
 }
