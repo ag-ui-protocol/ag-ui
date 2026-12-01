@@ -331,6 +331,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   order. Previously only URL attachments came back, without a filename, and a
   user message that held only attachments was dropped from the history.
 
+## 0.15.0 — 2026-12-01
+
+- Added support for capability-gated run guidance in Python.
+- Refined run guidance discovery and compatibility detection.
+- Guidance cleanup failures are now kept retryable instead of failing permanently.
+
+### Breaking changes
+
+None.
+
 ## 0.14.0 — 2026-11-21
 
 - `add_adk_fastapi_endpoint()` now forwards `dependencies` to `/agents/state` and `/capabilities`, closing an auth bypass (GHSA-jhvp-j8pf-5vh5).
