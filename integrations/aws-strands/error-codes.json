@@ -161,6 +161,12 @@
       "note": "The message names the configuration option that returned the wrong value, and that option is spelled session_manager_provider in Python and sessionManagerProvider in TypeScript. Sharing one spelling would point a developer at an option their SDK does not have."
     },
     {
+      "code": "SHUTTING_DOWN",
+      "sides": ["python"],
+      "messages": ["This agent is shutting down and is not taking new runs."],
+      "note": "Reported for a run that arrives while StrandsHarnessAgent.shutdown() is waiting for the runs in flight and closing each thread's harness. Python only because only Python has that bridge. Letting the run in would build a harness behind the shutdown that nothing then closes. A run sent after shutdown() returns is served, and its thread is built again."
+    },
+    {
       "code": "STRANDS_ERROR",
       "sides": ["python", "typescript"],
       "messages": ["{}"]

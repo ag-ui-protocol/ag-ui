@@ -685,6 +685,18 @@ def _is_tool_approval_interrupt(native_interrupt: Any) -> bool:
     return isinstance(name, str) and name.startswith(_TOOL_APPROVAL_NAME_PREFIX)
 
 
+def _is_waiting_on_an_answer(agent: Any) -> bool:
+    """Whether a thread's agent is parked on an interrupt nobody has answered.
+
+    Read from the native checkpoint, which holds every wait: a published
+    AG-UI interrupt and a frontend tool waiting for its result alike.
+    """
+    state = getattr(agent, "_interrupt_state", None)
+    if state is None or not getattr(state, "activated", False):
+        return False
+    return bool(_open_native_interrupts(getattr(state, "interrupts", None)))
+
+
 async def _shut_down_agent(agent: Any) -> None:
     """Shut one thread's agent down, where it has a way to be.
 
@@ -713,6 +725,30 @@ def _sdk_approval_gate(agent: Any) -> Any:
     return None
 
 
+_warned_that_the_sdk_gate_was_not_found = False
+
+
+def _warn_that_the_sdk_gate_was_not_found() -> None:
+    """Say, once, that an SDK approval arrived from a gate this cannot find.
+
+    The gate is found through SDK internals (``_intervention_registry``). If
+    a release moves them, every such approval falls back to the generic
+    envelope, which that gate reads as a denial whatever the person answered.
+    Nothing else would say so.
+    """
+    global _warned_that_the_sdk_gate_was_not_found
+    if _warned_that_the_sdk_gate_was_not_found:
+        return
+    _warned_that_the_sdk_gate_was_not_found = True
+    logger.warning(
+        "An interrupt named %r arrived, but no HumanInTheLoop gate was found "
+        "on the agent. It is published as a generic interrupt, which the SDK's "
+        "gate reads as a denial. The installed strands-agents may have moved "
+        "the internals ag_ui_strands reads to find the gate.",
+        _SDK_APPROVAL_INTERRUPT_NAME,
+    )
+
+
 def _is_sdk_approval_interrupt(native_interrupt: Any, agent: Any = None) -> bool:
     """True when a native interrupt is a ``HumanInTheLoop`` pause this adapter
     can answer as an approval.
@@ -732,6 +768,8 @@ def _is_sdk_approval_interrupt(native_interrupt: Any, agent: Any = None) -> bool
     if getattr(native_interrupt, "name", None) != _SDK_APPROVAL_INTERRUPT_NAME:
         return False
     gate = _sdk_approval_gate(agent)
+    if gate is None and agent is not None:
+        _warn_that_the_sdk_gate_was_not_found()
     return (
         gate is not None
         and getattr(gate, "_evaluate", None) is _sdk_default_evaluate
@@ -4279,6 +4317,14 @@ class StrandsAgent:
         self._parked_orchestrators_by_thread: Dict[str, Any] = {}
         # When each thread's last run ended, for ``thread_idle_timeout``.
         self._thread_last_run_ended: Dict[str, float] = {}
+        # Agents already forgotten and still closing. Each closes in a task of
+        # its own, so a cancelled request does not leave the rest open.
+        self._closing_agents: set[asyncio.Task] = set()
+        # Set while no run is in flight, for a shutdown that waits for them.
+        self._no_runs_in_flight = asyncio.Event()
+        self._no_runs_in_flight.set()
+        # True while ``_shut_down_threads`` is at work: no run is let in.
+        self._shutting_down = False
 
     def _forget_thread(self, thread_id: str) -> Any:
         """Drop everything kept for a thread. Returns its agent, if it had one."""
@@ -4305,14 +4351,66 @@ class StrandsAgent:
             for thread_id, ended in self._thread_last_run_ended.items()
             if now - ended >= timeout
             and thread_id not in self._active_runs_by_thread
-            # Waiting on an answer: the interrupt lives on this agent, and an
-            # answer sent to a rebuilt one names an interrupt it never raised.
+            # Waiting on an answer, an approval or a frontend tool's result:
+            # the wait lives on this agent, and an answer sent to a rebuilt
+            # one names an interrupt it never raised.
             and not self._pending_interrupts_by_thread.get(thread_id)
+            and not _is_waiting_on_an_answer(self._agents_by_thread.get(thread_id))
             and thread_id not in self._parked_orchestrators_by_thread
         ]
-        agents = [self._forget_thread(thread_id) for thread_id in idle]
-        for agent in agents:
-            await _shut_down_agent(agent)
+        await self._close_forgotten(
+            [self._forget_thread(thread_id) for thread_id in idle]
+        )
+
+    async def _close_forgotten(self, agents: List[Any]) -> None:
+        """Shut down agents that have been forgotten, and wait for them.
+
+        The closing is a task of its own and the wait is shielded: cancelling
+        the caller stops the wait, never the closing, so no agent is left
+        open with nothing holding it.
+        """
+        agents = [agent for agent in agents if agent is not None]
+        if not agents:
+            return
+
+        async def close() -> None:
+            for agent in agents:
+                await _shut_down_agent(agent)
+
+        closing = asyncio.ensure_future(close())
+        self._closing_agents.add(closing)
+        closing.add_done_callback(self._closing_agents.discard)
+        await asyncio.shield(closing)
+
+    async def _shut_down_threads(self, timeout: Optional[float] = None) -> None:
+        """Shut down every thread's agent once nothing is using one.
+
+        No run is let in while this is at work, so no agent is built behind
+        it. It waits for the runs in flight, which covers a thread still being
+        set up, and for agents an idle sweep is still closing. With a
+        ``timeout``, runs still going after that many seconds are no longer
+        waited for.
+        """
+        self._shutting_down = True
+        try:
+            try:
+                await asyncio.wait_for(self._no_runs_in_flight.wait(), timeout)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Shutting down with %d run(s) still in flight after %ss",
+                    len(self._active_runs_by_thread),
+                    timeout,
+                )
+            threads = list(self._agents_by_thread)
+            await self._close_forgotten(
+                [self._forget_thread(thread_id) for thread_id in threads]
+            )
+            if self._closing_agents:
+                await asyncio.shield(
+                    asyncio.gather(*self._closing_agents, return_exceptions=True)
+                )
+        finally:
+            self._shutting_down = False
 
     def _will_emit_tool_snapshot(self, behavior: Any, emit_snapshots: bool) -> bool:
         # ``emit_snapshots`` is the per-run gate (config flag AND not a
@@ -4915,6 +5013,15 @@ class StrandsAgent:
         # starts once the earlier run's generator has been torn down, which is
         # what frees the slot. Torn down, not merely finished.
         thread_id = input_data.thread_id or "default"
+        if self._shutting_down:
+            ev_started, ev_error = _error_events(
+                input_data,
+                "This agent is shutting down and is not taking new runs.",
+                "SHUTTING_DOWN",
+            )
+            yield ev_started
+            yield ev_error
+            return
         if thread_id in self._active_runs_by_thread:
             yield RunStartedEvent(
                 type=EventType.RUN_STARTED,
@@ -4933,6 +5040,7 @@ class StrandsAgent:
             return
 
         self._active_runs_by_thread.add(thread_id)
+        self._no_runs_in_flight.clear()
         # With attributed sub-agents, the sub-agent messages a client sends
         # back never reach Strands, which persists only the parent
         # conversation; the snapshot still echoes the client's full history,
@@ -4963,6 +5071,8 @@ class StrandsAgent:
                 await events.aclose()
             finally:
                 self._active_runs_by_thread.discard(thread_id)
+                if not self._active_runs_by_thread:
+                    self._no_runs_in_flight.set()
                 self._thread_last_run_ended[thread_id] = time.monotonic()
 
     async def _run_raw(
@@ -5670,6 +5780,10 @@ class StrandsAgent:
         # tool among them still has to be handed to the client: see where
         # ``pending_halt`` is seeded.
         _approved_gated_tool_names: set = set()
+        # Native ids of the calls an answer on this resume keeps from running.
+        # The gate answers such a call itself; where it is a client's tool,
+        # that answer is the call's only result and is sent like any other.
+        _denied_gated_tool_use_ids: set = set()
         resume_entries: list[ResumeEntry] = list(resume_entries or [])
 
         if resume_entries:
@@ -5692,14 +5806,14 @@ class StrandsAgent:
                             ),
                         }
                     })
-                    if _sdk_approval_granted(entry) and _is_sdk_approval_interrupt(
-                        native_interrupt, strands_agent
-                    ):
-                        _gated = _find_native_tool_use(
-                            strands_agent, _sdk_approval_tool_use_id(native_interrupt)
-                        )
-                        if _gated and _gated.get("name"):
-                            _approved_gated_tool_names.add(_gated["name"])
+                    if _is_sdk_approval_interrupt(native_interrupt, strands_agent):
+                        _gated_id = _sdk_approval_tool_use_id(native_interrupt)
+                        if _sdk_approval_granted(entry):
+                            _gated = _find_native_tool_use(strands_agent, _gated_id)
+                            if _gated and _gated.get("name"):
+                                _approved_gated_tool_names.add(_gated["name"])
+                        elif _gated_id:
+                            _denied_gated_tool_use_ids.add(_gated_id)
                     # Track tool_call_ids so the tool card is not re-emitted.
                     # A frontend wait carries its tool call on the native
                     # interrupt too, so the card stays suppressed even when the
@@ -7340,7 +7454,15 @@ class StrandsAgent:
 
                             # Skip emitting the placeholder result for forwarded/proxy tools
                             # – the real execution happens on the client side.
-                            if tool_name and tool_name in frontend_tool_names:
+                            # Not for a call the approval gate refused: the
+                            # client never runs that one, so the refusal is its
+                            # result, and a call left without one reads to a
+                            # client as its own to run.
+                            if (
+                                tool_name
+                                and tool_name in frontend_tool_names
+                                and result_tool_id not in _denied_gated_tool_use_ids
+                            ):
                                 continue
 
                             # New results receive a standalone ToolMessage ID;

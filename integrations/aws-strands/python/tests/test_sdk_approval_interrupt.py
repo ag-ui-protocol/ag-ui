@@ -223,6 +223,26 @@ async def test_a_gate_that_reads_its_own_answers_stays_a_generic_interrupt(gate)
     assert events[-1].outcome.type == "success"
 
 
+def test_a_gate_that_cannot_be_found_is_said_once(monkeypatch, caplog):
+    """The gate is found through SDK internals. If a release moves them, an
+    approval becomes a generic interrupt, which the gate reads as a denial:
+    the log is the only place that shows."""
+    from types import SimpleNamespace
+
+    from ag_ui_strands import agent as adapter_module
+
+    monkeypatch.setattr(adapter_module, "_warned_that_the_sdk_gate_was_not_found", False)
+    interrupt = SimpleNamespace(name="strands:human-in-the-loop", id="x")
+    agent_without_a_registry = SimpleNamespace()
+
+    with caplog.at_level("WARNING", logger=adapter_module.logger.name):
+        assert not adapter_module._is_sdk_approval_interrupt(interrupt, agent_without_a_registry)
+        assert not adapter_module._is_sdk_approval_interrupt(interrupt, agent_without_a_registry)
+
+    warnings = [r for r in caplog.records if "no HumanInTheLoop gate was found" in r.getMessage()]
+    assert len(warnings) == 1
+
+
 def test_an_interrupt_whose_agent_is_not_known_stays_generic():
     """A multi-agent orchestrator publishes for its nodes and answers them
     with the envelope, so their gates are not advertised as approvals."""

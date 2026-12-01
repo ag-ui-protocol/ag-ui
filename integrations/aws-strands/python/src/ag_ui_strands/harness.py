@@ -35,7 +35,7 @@ from ag_ui.core import RunAgentInput
 from strands import Agent as StrandsAgentCore
 from strands.session import SessionManager
 
-from .agent import StrandsAgent, _shut_down_agent, _ThreadAgentBuildError
+from .agent import StrandsAgent, _ThreadAgentBuildError
 from .client_proxy_tool import _is_proxy
 from .config import StrandsAgentConfig, maybe_await
 from .template_tools import THREAD_TEMPLATE_TOOLS_ATTR
@@ -320,14 +320,16 @@ class StrandsHarnessAgent(StrandsAgent):
         )
         return agent
 
-    async def shutdown(self) -> None:
+    async def shutdown(self, *, timeout: Optional[float] = None) -> None:
         """Shut down every thread's agent, and forget them.
 
         A harness agent holds work that outlives a run: memory it has not yet
         written, MCP connections, background tasks. Call this where the
-        process stops serving, for example in a FastAPI lifespan. A thread
-        asked for afterwards is built again.
+        process stops serving, for example in a FastAPI lifespan.
+
+        Runs in flight finish first, so no harness is closed under a run, and
+        a run that arrives meanwhile is refused with ``SHUTTING_DOWN``. Pass a
+        ``timeout`` in seconds to stop waiting for runs that do not end. A
+        thread asked for after this returns is built again.
         """
-        threads = list(self._agents_by_thread)
-        for agent in [self._forget_thread(thread_id) for thread_id in threads]:
-            await _shut_down_agent(agent)
+        await self._shut_down_threads(timeout)

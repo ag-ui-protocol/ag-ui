@@ -214,7 +214,8 @@ client sends with the run. The check happens when a run starts, on any thread;
 there is no timer.
 
 A thread is never let go while a run is in progress on it, nor while it waits on
-an answer to an interrupt, because the interrupt lives on that agent. Work the
+an answer to an interrupt or on a frontend tool's result, because the wait lives
+on that agent. Work the
 agent still had in the background when it is let go is stopped. The same setting
 applies to `StrandsHarnessAgent`, where it matters more: a whole harness is kept
 per thread.
@@ -256,15 +257,36 @@ that thread's options (it may be async). `create_harness` passes any `Agent`
 keyword through, so this is also where anything per thread goes.
 
 ```python
+import hashlib
+from contextvars import ContextVar
+
+from fastapi import Request
+
+signed_in_user: ContextVar[str] = ContextVar("signed_in_user")
+
+async def authenticate(request: Request) -> None:
+    # Your own check, which raises HTTPException for a request it refuses.
+    signed_in_user.set(user_of(request))
+
 def options(input_data):
-    user = (input_data.forwarded_props or {}).get("user_id", "anonymous")
+    # Who the server authenticated, never forwarded_props: the client writes
+    # those, and could name somebody else. Hashed, so no identity can name a
+    # path outside the memory directory.
+    key = hashlib.sha256(signed_in_user.get().encode()).hexdigest()
     return {
         "model": "bedrock/global.anthropic.claude-opus-5-5",
-        "memory": {"dir": f"/var/lib/agent/memory/{user}"},
+        "memory": {"dir": f"/var/lib/agent/memory/{key}"},
     }
 
 agent = StrandsHarnessAgent(name="harness", harness=options)
+add_strands_fastapi_endpoint(app, agent, "/", auth=authenticate)
 ```
+
+`authenticate` has to be `async`, so that what it sets is still set where
+`options` runs. The options are asked for once, when a thread starts, and the
+client chooses the `thread_id`: check that a thread belongs to whoever is
+asking before you serve it, or one person's thread, memory included, answers
+another who sends its id.
 
 What the adapter decides for a thread, over those options:
 
@@ -272,7 +294,7 @@ What the adapter decides for a thread, over those options:
 | --- | --- |
 | Sessions | With `StrandsAgentConfig.session_manager_provider`, the thread's agent is built on the manager it returns. Without one, and with no `session` in the options, the harness's file sessions are off: its default is a session under a random id that nothing could resume. The conversation then lives on the thread's cached agent and the client replays it after a restart, as with `StrandsAgent`. To keep the harness's own sessions, return `{"session": {"id": ...}}` for the thread from a `harness` callable. |
 | Hooks and plugins | The ones passed to `StrandsHarnessAgent`, and the adapter's own, go in front of any in the options. The harness hands hooks to its subagents too. |
-| `template_tools_provider` | Chooses among the tools the thread's harness was built with. Leaving out a tool the harness itself depends on (`strands_manage_background_task`, `retrieve_context`) takes that feature away for the request. |
+| `template_tools_provider` | Chooses among the tools the thread's harness was built with. Leaving out a tool the harness itself depends on (the background task tool, `retrieve_context`) takes that feature away for the request. |
 | `thread_agent_kwargs` | Refused at construction. There is no template to add to; return the options from `harness`. |
 
 Fixed options that would give every thread the same conversation are refused at
@@ -294,7 +316,10 @@ server:
 
 Call `await agent.shutdown()` where the process stops serving, for example in a
 FastAPI lifespan. A harness agent holds work that outlives a run (memory it has
-not written yet, MCP connections), and this shuts every thread's agent down.
+not written yet, MCP connections), and this shuts every thread's agent down. It
+waits for the runs in flight first, so no harness is closed under a run, and a
+run that arrives meanwhile ends with `RUN_ERROR` code `SHUTTING_DOWN`. Pass
+`timeout=` in seconds to stop waiting for runs that do not end.
 
 What a client sees of the harness's own features:
 
@@ -915,7 +940,8 @@ them itself. A client sees, in order:
    says the task was dispatched;
 2. whatever the model says while it waits;
 3. a second tool call, named for the SDK's task tool
-   (`strands_manage_background_task` unless `manage_tool_name` renames it), with
+   (`manage_background_task` from strands-agents 1.68, `strands_manage_background_task`
+   before, unless `manage_tool_name` renames it), with
    `{"mode": "get", "task_id": ...}` as its arguments and the task's result as
    its `TOOL_CALL_RESULT`;
 4. the model's answer to that result, as a message of its own.

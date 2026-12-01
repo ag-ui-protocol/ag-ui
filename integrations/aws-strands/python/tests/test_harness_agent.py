@@ -15,6 +15,7 @@ the real ``strands-harness`` and is skipped where that is not installed:
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from typing import Any
 from unittest.mock import patch
@@ -68,6 +69,17 @@ class _StandIn:
         )
         self.built.append(agent)
         return agent
+
+
+def _background_task_tools(agent: Agent) -> list[str]:
+    """The SDK's background task tool on ``agent``, by whatever name the
+    installed release gives it (``strands_manage_background_task`` up to
+    strands-agents 1.67, ``manage_background_task`` from 1.68)."""
+    return [
+        name
+        for name in agent.tool_registry.registry
+        if name.endswith("manage_background_task")
+    ]
 
 
 class _Hook:
@@ -356,6 +368,62 @@ async def test_shutdown_shuts_every_threads_agent_down_and_forgets_it():
     assert adapter._agents_by_thread == {}
 
 
+@pytest.mark.asyncio
+async def test_shutdown_waits_for_a_run_in_flight_and_lets_no_run_in_meanwhile():
+    create = _StandIn()
+    adapter = StrandsHarnessAgent("h", create_harness=create)
+    running = adapter.run(run_input("a"))
+    seen = []
+    async for event in running:
+        seen.append(event)
+        if event.type == EventType.TEXT_MESSAGE_START:
+            break
+    (agent,) = create.built
+    shut: list[Agent] = []
+
+    async def shutdown_async():
+        shut.append(agent)
+
+    agent.shutdown_async = shutdown_async  # type: ignore[attr-defined]
+
+    stopping = asyncio.ensure_future(adapter.shutdown())
+    await asyncio.sleep(0.01)
+    # Not closed under the run that is using it.
+    assert shut == [] and not stopping.done()
+
+    # A thread built now would be one nothing closes.
+    refused = await collect(adapter, run_input("b"))
+    assert_contract_error(refused[-1], "SHUTTING_DOWN")
+    assert len(create.built) == 1
+
+    seen += [event async for event in running]
+    assert seen[-1].type == EventType.RUN_FINISHED
+    await stopping
+    assert shut == [agent]
+    assert adapter._agents_by_thread == {}
+
+    # Afterwards a thread is built again.
+    again = await collect(adapter, run_input("a", "r2"))
+    assert again[-1].type == EventType.RUN_FINISHED
+    assert len(create.built) == 2
+    await adapter.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_with_a_timeout_stops_waiting_for_a_run_that_does_not_end():
+    create = _StandIn()
+    adapter = StrandsHarnessAgent("h", create_harness=create)
+    running = adapter.run(run_input("a"))
+    async for event in running:
+        if event.type == EventType.TEXT_MESSAGE_START:
+            break
+
+    await adapter.shutdown(timeout=0.01)
+
+    assert adapter._agents_by_thread == {}
+    await running.aclose()
+
+
 # --- the real harness -------------------------------------------------------
 
 
@@ -405,13 +473,13 @@ async def test_a_thread_keeps_what_cloning_a_harness_loses(harness):
     await collect(cloned, run_input())
     lost = cloned._agents_by_thread["t1"]
     assert getattr(lost, "context_manager", None) is None
-    assert "strands_manage_background_task" not in lost.tool_registry.registry
+    assert not _background_task_tools(lost)
 
     built = StrandsHarnessAgent("h", options)
     await collect(built, run_input())
     kept = built._agents_by_thread["t1"]
     assert kept.context_manager is not None
-    assert "strands_manage_background_task" in kept.tool_registry.registry
+    assert len(_background_task_tools(kept)) == 1
     await built.shutdown()
 
 
@@ -505,12 +573,12 @@ async def test_a_background_subagents_result_reaches_the_client(harness):
 
     events = await collect(adapter, run_input())
 
-    assert _calls(events) == ["subagent", "strands_manage_background_task"]
+    (manage,) = _background_task_tools(adapter._agents_by_thread["t1"])
+    assert _calls(events) == ["subagent", manage]
     (delivery,) = [
         e
         for e in events
-        if e.type == EventType.TOOL_CALL_START
-        and e.tool_call_name == "strands_manage_background_task"
+        if e.type == EventType.TOOL_CALL_START and e.tool_call_name == manage
     ]
     assert "child says hi" in _result(events, delivery.tool_call_id)
     # The answer before the result and the one after are separate messages.

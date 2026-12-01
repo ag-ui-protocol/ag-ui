@@ -248,6 +248,125 @@ async def test_a_client_tool_behind_the_approval_gate_is_asked_for_then_handed_o
     await adapter.shutdown()
 
 
+class _Client:
+    """A client with a tool of its own, run the way a client runs one.
+
+    It keeps the conversation the agent last sent, and after a run that ended
+    without an interrupt it runs each call to its tool that has no result yet
+    and sends the result as the next run. The adapter is only ever told what a
+    client can tell it.
+    """
+
+    def __init__(self, adapter: StrandsHarnessAgent) -> None:
+        self.adapter = adapter
+        self.ran: list[str] = []
+        self.messages: list = [UserMessage(id="u1", content="go")]
+        self.runs = 0
+
+    async def run(self, **fields: Any) -> list:
+        self.runs += 1
+        events = await collect(
+            self.adapter,
+            run_input(run_id=f"r{self.runs}", tools=[CARD], messages=self.messages, **fields),
+        )
+        snapshots = [e for e in events if e.type == EventType.MESSAGES_SNAPSHOT]
+        if snapshots:
+            self.messages = list(snapshots[-1].messages)
+        return events
+
+    async def run_my_tools(self, events: list) -> list:
+        """Run what the last run left for this client, until nothing is left."""
+        while events[-1].type == EventType.RUN_FINISHED and events[-1].outcome.type != "interrupt":
+            answered = {m.tool_call_id for m in self.messages if m.role == "tool"}
+            mine = [
+                call
+                for message in self.messages
+                for call in (getattr(message, "tool_calls", None) or [])
+                if call.function.name == CARD.name and call.id not in answered
+            ]
+            if not mine:
+                break
+            for call in mine:
+                self.ran.append(call.function.arguments)
+                self.messages.append(
+                    ToolMessage(id=f"tm-{call.id}", tool_call_id=call.id, content="card-shown-7")
+                )
+            events = await self.run()
+        return events
+
+
+def _gated_client(harness) -> _Client:
+    def script(_model, messages):
+        if not has_tool_result(messages):
+            return ("show_card", {"title": "hello"})
+        return "the client said: " + last_tool_result_text(messages)
+
+    adapter, _ = harness(script, builtin_tools=["shell"], interventions="ask")
+    return _Client(adapter)
+
+
+@pytest.mark.asyncio
+async def test_a_gated_client_tool_runs_once_and_only_once_approved(harness):
+    client = _gated_client(harness)
+
+    paused = await client.run_my_tools(await client.run())
+    (interrupt,) = paused[-1].outcome.interrupts
+    # Asked about, and not run while the question is open.
+    assert client.ran == []
+
+    entry = ResumeEntry(interrupt_id=interrupt.id, status="resolved", payload={"approved": True})
+    done = await client.run_my_tools(await client.run(resume=[entry]))
+
+    assert len(client.ran) == 1 and '"hello"' in client.ran[0]
+    assert done[-1].outcome.type == "success"
+    assert "card-shown-7" in _text(done)
+    await client.adapter.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,payload",
+    [("resolved", {"approved": False}), ("cancelled", None)],
+    ids=["rejected", "cancelled"],
+)
+async def test_a_gated_client_tool_never_runs_when_it_is_not_approved(harness, status, payload):
+    client = _gated_client(harness)
+    paused = await client.run_my_tools(await client.run())
+    (interrupt,) = paused[-1].outcome.interrupts
+
+    entry = ResumeEntry(interrupt_id=interrupt.id, status=status, payload=payload)
+    done = await client.run_my_tools(await client.run(resume=[entry]))
+
+    assert client.ran == []
+    assert done[-1].outcome.type == "success"
+    # The model was told, and nothing is left for the client to run.
+    assert "CONFIRMATION_FAILED" in _text(done)
+    assert await client.run_my_tools(done) is done
+    await client.adapter.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [{"ok": True}, {"approved": "true"}, "yes"])
+async def test_a_gated_client_tool_never_runs_on_an_answer_that_is_not_a_decision(harness, payload):
+    client = _gated_client(harness)
+    paused = await client.run_my_tools(await client.run())
+    (interrupt,) = paused[-1].outcome.interrupts
+
+    entry = ResumeEntry(interrupt_id=interrupt.id, status="resolved", payload=payload)
+    refused = await client.run_my_tools(await client.run(resume=[entry]))
+
+    assert refused[-1].type == EventType.RUN_ERROR
+    assert refused[-1].code == "INVALID_PAYLOAD"
+    assert client.ran == []
+
+    # The question is still open, and a decision still answers it.
+    entry = ResumeEntry(interrupt_id=interrupt.id, status="resolved", payload={"approved": True})
+    done = await client.run_my_tools(await client.run(resume=[entry]))
+    assert len(client.ran) == 1
+    assert "card-shown-7" in _text(done)
+    await client.adapter.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_a_client_that_asks_about_its_own_tools_is_not_asked_twice(harness):
     """``gate_client_tools=False``: the gate still asks about the harness's

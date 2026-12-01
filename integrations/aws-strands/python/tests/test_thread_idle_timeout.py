@@ -7,13 +7,22 @@ starts, so a timeout of zero lets every other finished thread go on each run.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
-from ag_ui.core import AssistantMessage, EventType, UserMessage
+from ag_ui.core import AssistantMessage, EventType, Tool, ToolMessage, UserMessage
 from strands import Agent
 
 from ag_ui_strands.agent import StrandsAgent
-from ag_ui_strands.config import StrandsAgentConfig
-from tests.scripted_model import ScriptedModel, collect, run_input
+from ag_ui_strands.config import StrandsAgentConfig, ToolBehavior
+from ag_ui_strands.frontend_tool_interrupt import index_frontend_tool_interrupts
+from tests.scripted_model import (
+    ScriptedModel,
+    collect,
+    has_tool_result,
+    last_tool_result_text,
+    run_input,
+)
 
 
 def _adapter(script, timeout) -> tuple[StrandsAgent, ScriptedModel]:
@@ -114,6 +123,90 @@ async def test_a_thread_that_was_let_go_carries_on_from_the_clients_history():
     )
     text = "".join(e.delta for e in events if e.type == EventType.TEXT_MESSAGE_CONTENT)
     assert text == "the word was otter"
+
+
+@pytest.mark.asyncio
+async def test_a_thread_waiting_on_a_frontend_tools_result_is_kept():
+    """A frontend tool set to wait does so on the agent's own checkpoint, with
+    no AG-UI interrupt published for it. Let go, the result the client sends
+    would reach an agent that never asked."""
+    card = Tool(name="show_card", description="Show a card", parameters={"type": "object"})
+
+    def script(_model, messages):
+        if has_tool_result(messages):
+            return "the client said: " + last_tool_result_text(messages)
+        said = " ".join(
+            block.get("text", "") for message in messages for block in message["content"]
+        )
+        return ("show_card", {"title": "hello"}) if "card" in said else "hello"
+
+    adapter, _ = _adapter(script, 0)
+    adapter.config.tool_behaviors = {
+        "show_card": ToolBehavior(continue_after_frontend_call=False)
+    }
+    asked = [UserMessage(id="u1", content="show a card")]
+    waiting = await collect(adapter, run_input(tools=[card], messages=asked))
+    assert waiting[-1].outcome.type != "interrupt"
+    assert not adapter._pending_interrupts_by_thread.get("t1")
+    agent = adapter._agents_by_thread["t1"]
+    assert index_frontend_tool_interrupts(agent)
+
+    await collect(adapter, run_input(thread_id="other"))
+    assert adapter._agents_by_thread["t1"] is agent
+
+    snapshot = [e for e in waiting if e.type == EventType.MESSAGES_SNAPSHOT][-1].messages
+    (call,) = snapshot[-1].tool_calls
+    answered = await collect(
+        adapter,
+        run_input(
+            run_id="r2",
+            tools=[card],
+            messages=[*snapshot, ToolMessage(id="tm1", tool_call_id=call.id, content="card-shown-7")],
+        ),
+    )
+    text = "".join(e.delta for e in answered if e.type == EventType.TEXT_MESSAGE_CONTENT)
+    assert "card-shown-7" in text
+
+    # Answered, it is let go like any other thread.
+    await collect(adapter, run_input(thread_id="other", run_id="o2"))
+    assert "t1" not in adapter._agents_by_thread
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_run_does_not_leave_idle_agents_open():
+    """The run that lets idle threads go may be cancelled while the first of
+    them is still closing. The rest are closed all the same."""
+    adapter, _ = _adapter(lambda *_: "hello", 3600)
+    await collect(adapter, run_input(thread_id="one"))
+    await collect(adapter, run_input(thread_id="two"))
+    # Both kept so far; from here the next run lets both go.
+    adapter.config.thread_idle_timeout = 0
+    closed: list[str] = []
+    first_is_closing = asyncio.Event()
+    let_it_close = asyncio.Event()
+
+    def closes_as(name):
+        async def shutdown_async():
+            first_is_closing.set()
+            await let_it_close.wait()
+            closed.append(name)
+
+        return shutdown_async
+
+    for name in ("one", "two"):
+        adapter._agents_by_thread[name].shutdown_async = closes_as(name)
+
+    run = asyncio.ensure_future(collect(adapter, run_input(thread_id="three")))
+    await first_is_closing.wait()
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+
+    let_it_close.set()
+    await asyncio.gather(*adapter._closing_agents)
+    assert sorted(closed) == ["one", "two"]
+    # The cancelled run gave its slot back.
+    assert not adapter._active_runs_by_thread
 
 
 def test_a_negative_timeout_is_refused():
