@@ -23,6 +23,24 @@ interface AGUITool {
   parameters: JsonSchema;
 }
 
+function canMatchObject(schema: JsonSchema): boolean {
+  return (
+    (schema.type === undefined || schema.type === "object") &&
+    (schema.anyOf === undefined || schema.anyOf.some(canMatchObject))
+  );
+}
+
+function convertsToClosedObject(schema: JsonSchema): boolean {
+  if (schema.anyOf === undefined) {
+    return schema.type === "object" && schema.additionalProperties === false;
+  }
+  return (
+    schema.type === undefined &&
+    schema.anyOf.length === 1 &&
+    convertsToClosedObject(schema.anyOf[0])
+  );
+}
+
 /**
  * Converts JSON Schema to Zod schema
  */
@@ -40,6 +58,23 @@ function convertJsonSchemaToZod(
     const [first, second, ...rest] = anyOf.map((branch) =>
       convertJsonSchemaToZod(branch, true, true),
     );
+
+    // LangChain's Zod 3 serializer drops additionalProperties: false from
+    // direct intersection members. A singleton anyOf becomes its only branch.
+    const hasClosedSibling =
+      (baseSchema.type === undefined || baseSchema.type === "object") &&
+      baseSchema.additionalProperties === false &&
+      anyOf.some(canMatchObject);
+    const hasClosedSingleton =
+      baseSchema.type === "object" &&
+      anyOf.length === 1 &&
+      convertsToClosedObject(anyOf[0]);
+    if (hasClosedSibling || hasClosedSingleton) {
+      throw new Error(
+        "Unsupported anyOf composition: cannot preserve additionalProperties: false",
+      );
+    }
+
     let schema = second ? z.union([first, second, ...rest]) : first;
     if (baseSchema.type !== undefined) {
       schema = z.intersection(

@@ -1,4 +1,5 @@
 import { convertToOpenAITool } from "@langchain/core/utils/function_calling";
+import { Validator } from "@langchain/core/utils/json_schema";
 import { describe, expect, it } from "vitest";
 import type { ZodType } from "zod";
 import { convertAGUIToolToLangChain } from "../tools";
@@ -12,6 +13,13 @@ function makeTool(
     parameters,
   });
 }
+
+const closedConfig = {
+  type: "object" as const,
+  properties: { mode: { type: "string" as const } },
+  required: ["mode"],
+  additionalProperties: false,
+};
 
 describe("anyOf tool parameters", () => {
   it("preserves mixed alternatives in array items and in the model tool schema", () => {
@@ -112,6 +120,86 @@ describe("anyOf tool parameters", () => {
         },
       },
     });
+  });
+
+  it("rejects extra fields in a closed alternative at runtime and in the model schema", () => {
+    const tool = makeTool({
+      type: "object",
+      required: ["config"],
+      properties: { config: { anyOf: [closedConfig, { type: "null" }] } },
+    });
+    const runtime = tool.schema as ZodType;
+    const modelSchema = convertToOpenAITool(tool).function.parameters;
+    expect(modelSchema).toMatchObject({ type: "object" });
+    const model = new Validator(
+      modelSchema as ConstructorParameters<typeof Validator>[0],
+      "7",
+    );
+
+    const valid = { config: { mode: "blue" } };
+    const extraField = { config: { mode: "blue", extra: true } };
+    expect(runtime.safeParse(valid).success).toBe(true);
+    expect(model.validate(valid).valid).toBe(true);
+    expect(runtime.safeParse(extraField).success).toBe(false);
+    expect(model.validate(extraField).valid).toBe(false);
+    expect(model.validate({ config: null }).valid).toBe(true);
+  });
+
+  it("rejects additionalProperties false alongside anyOf on an object", () => {
+    expect(() =>
+      makeTool({
+        type: "object",
+        properties: {
+          config: {
+            ...closedConfig,
+            anyOf: [{ type: "object" }, { type: "null" }],
+          },
+        },
+      }),
+    ).toThrow(/anyOf.*additionalProperties: false/);
+  });
+
+  it("rejects a closed object constraint alongside anyOf with an implicit type", () => {
+    expect(() =>
+      makeTool({
+        type: "object",
+        properties: {
+          config: {
+            additionalProperties: false,
+            anyOf: [closedConfig, { type: "null" }],
+          },
+        },
+      }),
+    ).toThrow(/anyOf.*additionalProperties: false/);
+  });
+
+  it("allows additionalProperties false when the alternatives cannot match objects", () => {
+    const tool = makeTool({
+      type: "object",
+      required: ["label"],
+      properties: {
+        label: {
+          additionalProperties: false,
+          anyOf: [{ type: "string" }, { anyOf: [{ type: "null" }] }],
+        },
+      },
+    });
+
+    const schema = tool.schema as ZodType;
+    expect(schema.safeParse({ label: "blue" }).success).toBe(true);
+    expect(schema.safeParse({ label: null }).success).toBe(true);
+    expect(schema.safeParse({ label: {} }).success).toBe(false);
+  });
+
+  it("rejects a closed singleton alternative that would become an intersection member", () => {
+    expect(() =>
+      makeTool({
+        type: "object",
+        properties: {
+          config: { type: "object", anyOf: [{ anyOf: [closedConfig] }] },
+        },
+      }),
+    ).toThrow(/anyOf.*additionalProperties: false/);
   });
 
   it("accepts a single alternative", () => {
