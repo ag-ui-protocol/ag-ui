@@ -148,6 +148,125 @@ describe("anyOf tool parameters", () => {
     expect(model.validate({ config: null }).valid).toBe(true);
   });
 
+  it.each([
+    {
+      name: "an open object alternative",
+      config: {
+        anyOf: [{ type: "object", required: ["mode"] }, { type: "null" }],
+      },
+      valid: [null, { mode: null }, { mode: "blue" }],
+      invalid: [{}],
+    },
+    {
+      name: "an alternative with a catchall schema",
+      config: {
+        anyOf: [
+          {
+            type: "object",
+            required: ["mode"],
+            additionalProperties: { type: "string" },
+          },
+          { type: "null" },
+        ],
+      },
+      valid: [null, { mode: "blue" }],
+      invalid: [{}, { mode: null }, { mode: "blue", extra: 1 }],
+    },
+    {
+      name: "object constraints alongside an untyped union",
+      config: {
+        properties: { mode: { type: "string" } },
+        required: ["mode"],
+        anyOf: [{ type: "object" }, { type: "null" }],
+      },
+      valid: [null, { mode: "blue" }],
+      invalid: [{}, { mode: 123 }, { mode: null }],
+    },
+  ] satisfies {
+    name: string;
+    config: ToolParameters;
+    valid: unknown[];
+    invalid: unknown[];
+  }[])(
+    "enforces required keys in $name at runtime and in the model schema",
+    ({ config, valid, invalid }) => {
+      const tool = makeTool({
+        type: "object",
+        properties: { config },
+        required: ["config"],
+      });
+      const runtime = tool.schema as ZodType;
+      const parameters = convertToOpenAITool(tool).function.parameters;
+      expect(parameters).toMatchObject({
+        type: "object",
+        properties: { config: { anyOf: expect.any(Array) } },
+      });
+      const model = new Validator(
+        parameters as ConstructorParameters<typeof Validator>[0],
+        "7",
+      );
+
+      for (const config of valid) {
+        expect(runtime.safeParse({ config }).success).toBe(true);
+        expect(model.validate({ config }).valid).toBe(true);
+      }
+      for (const config of invalid) {
+        expect(runtime.safeParse({ config }).success).toBe(false);
+        expect(model.validate({ config }).valid).toBe(false);
+      }
+    },
+  );
+
+  it("rejects an alternative that requires an undeclared key on a closed object", () => {
+    expect(() =>
+      makeTool({
+        type: "object",
+        properties: {
+          config: {
+            anyOf: [
+              {
+                type: "object",
+                required: ["mode"],
+                additionalProperties: false,
+              },
+              { type: "null" },
+            ],
+          },
+        },
+      }),
+    ).toThrow(/required.*closed object/);
+  });
+
+  it.each(["toString", "__proto__"])(
+    "rejects an undeclared required key called %s that would collide with the object prototype",
+    (key) => {
+      expect(() =>
+        makeTool({
+          type: "object",
+          properties: {
+            config: {
+              anyOf: [{ type: "object", required: [key] }, { type: "null" }],
+            },
+          },
+        }),
+      ).toThrow(/cannot represent undeclared required key/i);
+    },
+  );
+
+  it("rejects object sibling constraints it cannot preserve on an alternative", () => {
+    expect(() =>
+      makeTool({
+        type: "object",
+        properties: {
+          config: {
+            properties: { extra: { type: "string" } },
+            anyOf: [closedConfig, { type: "null" }],
+          },
+        },
+      }),
+    ).toThrow(/anyOf.*sibling object constraints/);
+  });
+
   it("keeps the legacy object schema when anyOf branches only specify required fields", () => {
     const base = {
       type: "object",
