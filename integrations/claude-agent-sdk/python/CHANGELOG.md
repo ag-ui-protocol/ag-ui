@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0 — 2026-12-01
+
+- Added trusted run guidance support in Python.
+- Accept trusted legacy run guidance for backward compatibility.
+- Clarified documentation on preserved thinking after prompt changes.
+
+### Breaking changes
+
+- New run guidance behavior may affect consumers relying on prior defaults; re-verify run guidance handling.
+
 ## 0.2.4 — 2026-11-11
 
 - Stopped sending `threadId`/`runId` on `TEXT_MESSAGE_*` and `TOOL_CALL_*` events, which the AG-UI 1.0 schema rejects; avoids `[ag-ui][enforce]` strip warnings.
