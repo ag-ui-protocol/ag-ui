@@ -100,8 +100,8 @@ def _history(messages: Sequence[Any], *, trusted: bool) -> list[Any]:
     ]
 
 
-def scrub_resumed_state(state: Any) -> None:
-    """Remove reserved guidance stored by a legacy Flow before resuming it."""
+def scrub_restored_state(state: Any, *, namespace_only: bool = False) -> None:
+    """Remove guidance left in state by a legacy Flow."""
     guidance = _current.get()
     if guidance is None:
         return
@@ -112,18 +112,18 @@ def scrub_resumed_state(state: Any) -> None:
         elif isinstance(state, BaseModel):
             setattr(state, name, value)
 
-    messages = _field(state, "messages")
-    if isinstance(messages, list):
-        replace("messages", _history(messages, trusted=guidance.trusted))
-    context = _field(state, "context")
-    if isinstance(context, list):
-        replace("context", [entry for entry in context if not _is_reserved(entry)])
+    if not namespace_only:
+        messages = _field(state, "messages")
+        if isinstance(messages, list):
+            replace("messages", _history(messages, trusted=guidance.trusted))
+        context = _field(state, "context")
+        if isinstance(context, list):
+            replace("context", [entry for entry in context if not _is_reserved(entry)])
     namespace = _field(state, "ag-ui")
     if isinstance(namespace, dict) and isinstance(namespace.get("context"), list):
-        replace("ag-ui", {
-            **namespace,
-            "context": [entry for entry in namespace["context"] if not _is_reserved(entry)],
-        })
+        context = [entry for entry in namespace["context"] if not _is_reserved(entry)]
+        if len(context) != len(namespace["context"]):
+            replace("ag-ui", {**namespace, "context": context})
 
 
 async def bind_run_guidance(
@@ -149,13 +149,19 @@ def run_guidance_messages(system_prompt: str, messages: Sequence[Any]) -> list[A
     if guidance is None:
         return [*prefix, *messages]
 
+    history = _history(messages, trusted=guidance.trusted)
     if guidance.trusted and (guidance.role or guidance.tools):
         prefix[0]["content"] = "\n\n".join(
             part for part in (system_prompt, _APPLICATION_GUIDANCE, guidance.role, guidance.tools)
             if part
         )
     elif guidance.role:
-        # Place user-level guidance ahead of history to keep tool calls and
-        # results adjacent, including on a frontend tool hand-back.
-        prefix.append({"role": "user", "content": f"Application-provided role: {guidance.role}"})
-    return [*prefix, *_history(messages, trusted=guidance.trusted)]
+        # Keep guidance adjacent to the latest user turn without rewriting it
+        # or separating a tool call from its results.
+        last_user = next(
+            (index for index in range(len(history) - 1, -1, -1)
+             if _field(history[index], "role") == "user"),
+            0,
+        )
+        history.insert(last_user, {"role": "user", "content": f"Application-provided role: {guidance.role}"})
+    return [*prefix, *history]

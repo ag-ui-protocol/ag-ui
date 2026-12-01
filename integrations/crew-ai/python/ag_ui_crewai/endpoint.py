@@ -40,7 +40,7 @@ from .run_guidance import (
     CAPABILITY,
     bind_run_guidance,
     prepare_run_guidance,
-    scrub_resumed_state,
+    scrub_restored_state,
 )
 from ._memory import apply_thread_memory_scope
 from .mcp import is_mcp_event
@@ -791,8 +791,13 @@ async def _run_flow_frame_stream(
         )
         return encoder.encode(raw_mirror)
 
+    regular_flow_started = False
+    restoring_checkpoint = getattr(
+        (checkpoint_kwargs or {}).get("from_checkpoint"), "restore_from", None
+    ) is not None
+
     def _sink(source: Any, event: Any) -> None:
-        nonlocal conversational_user_id_applied
+        nonlocal conversational_user_id_applied, regular_flow_started
         if request_torn_down.is_set() or abandonment.abandoned:
             # Resetting our sink token unregisters us from the REQUEST context
             # only. The conversational worker copied the context at thread start,
@@ -803,6 +808,25 @@ async def _run_flow_frame_stream(
             # turn that finished normally keeps running its tail and is never
             # marked abandoned.
             return
+        if (
+            not regular_flow_started
+            and resume_feedback is None
+            and conversational_turn is None
+            and getattr(event, "type", None) == "flow_started"
+            and (
+                source is flow_copy
+                or (
+                    restoring_checkpoint
+                    and type(source) is type(flow_copy)
+                    and (getattr(event, "inputs", None) or {}).get("id") == input_data.thread_id
+                )
+            )
+        ):
+            # CrewAI restores state before emitting flow_started. An explicit
+            # checkpoint starts a replacement instance of the same Flow.
+            # Kickoff inputs already replaced messages and top-level context.
+            regular_flow_started = True
+            scrub_restored_state(getattr(source, "state", None), namespace_only=True)
         # CrewAI's conversational runtime reconstructs the pending user turn as
         # a ConversationMessage, whose schema has no ``id`` field. Preserve the
         # AG-UI request id at the synchronous message-added boundary; otherwise
@@ -922,7 +946,7 @@ async def _run_flow_frame_stream(
             # install (no sink API) degrades rather than crashing.
             sink_token = add_stream_sink(_sink) if callable(add_stream_sink) else None
             if resume_feedback is not None:
-                scrub_resumed_state(getattr(flow_copy, "state", None))
+                scrub_restored_state(getattr(flow_copy, "state", None))
                 # CrewAI has no resume_astream entry point. Its native producer
                 # wraps resume_async with the same scoped frames and cancellation
                 # used by Flow.astream, without an adapter-owned queue or task.
