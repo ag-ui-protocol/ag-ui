@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.0 — 2026-12-01
+
+- Apply AG-UI run guidance to stock CrewAI flows.
+- Scrub restored guidance and refine public prompts.
+- Add generative UI demos for CrewAI Flows and Conversational Flows; endpoint places `RunAgentInput.context` into flow state, appended to the system prompt.
+
+### Breaking changes
+
+None.
+
 ## 1.0.0 — 2026-10-09
 
 - Declares `protocol_version=PROTOCOL_VERSION` on every `RunStartedEvent`, including both StreamFrameTranslator sites and the legacy bus listener.
