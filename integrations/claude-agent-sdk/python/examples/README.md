@@ -60,11 +60,14 @@ in its native session files, including the role and tool guidance active on
 each request. A configured SDK session store also receives those records. The
 adapter omits reserved guidance from its AG-UI message snapshots.
 
-A change to the role, tool guidance, ordinary context, or state can change
-the system prompt on resume. Under strict thinking-prefix checks this can
-invalidate all earlier thinking bound to the old system prompt. If Anthropic
-rejects the request, the CLI can retry without those earlier blocks. The
-prompt change can also prevent cache reuse. [Anthropic's thinking prefix checks](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)
+On resume, changes to the role, tool guidance, ordinary context, or state that
+the adapter renders change the system prompt. Every earlier thinking block
+bound to the old prompt then fails the prefix check on models with preserved
+thinking. The mismatch occurs regardless of how the API handles it. The API may
+return HTTP 400 and the CLI can retry without those blocks, as observed on
+Fable 5.2. The API may also accept the request and pass stale thinking to the
+model. Changing the prompt also prevents reuse of the previous prompt cache
+prefix. [Anthropic's thinking prefix checks](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)
 
 #### Anonymous role gateway experiment
 
