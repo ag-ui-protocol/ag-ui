@@ -314,6 +314,20 @@ describe("delegated call arguments (PNI-549)", () => {
     ],
     ["metadata on a streamed call", ["finance-request"], true],
     [
+      "streamed text metadata on only one of two assistant parents",
+      ["finance-request", "second-request"],
+      true,
+      undefined,
+      { withParentMetadata: true },
+    ],
+    [
+      "streamed text metadata on a seeded assistant with an unfinished call",
+      ["earlier-reply"],
+      false,
+      "",
+      { withParentMetadata: true },
+    ],
+    [
       "an encrypted value streamed before a new call starts",
       ["finance-request"],
       false,
@@ -362,12 +376,14 @@ describe("delegated call arguments (PNI-549)", () => {
         completed,
         occupiedFallback,
         rejected,
+        withParentMetadata,
       }: {
         encryptedBeforeStart?: boolean;
         encryptedAfterEnd?: boolean;
         completed?: boolean;
         occupiedFallback?: "user" | "assistant" | "streamed user";
         rejected?: RegExp;
+        withParentMetadata?: boolean;
       } = {},
     ) => {
       const args = JSON.stringify({
@@ -408,6 +424,32 @@ describe("delegated call arguments (PNI-549)", () => {
       };
       const streamedEncryption = encryptedBeforeStart || encryptedAfterEnd;
       const precedingEvents: BaseEvent[] = [];
+      const parentMetadata = {
+        traceId: "parent-trace",
+        usage: { inputTokens: 5 },
+        phase: "end",
+      };
+      if (withParentMetadata) {
+        const messageId = parentIds[0];
+        precedingEvents.push(
+          {
+            type: EventType.TEXT_MESSAGE_START,
+            messageId,
+            metadata: { traceId: "parent-trace", phase: "start" },
+          } as BaseEvent,
+          {
+            type: EventType.TEXT_MESSAGE_CONTENT,
+            messageId,
+            delta: "I'll ask Finance.",
+            metadata: { usage: { inputTokens: 5 }, phase: "content" },
+          } as BaseEvent,
+          {
+            type: EventType.TEXT_MESSAGE_END,
+            messageId,
+            metadata: { phase: "end" },
+          } as BaseEvent,
+        );
+      }
       if (occupiedFallback === "streamed user") {
         precedingEvents.push(
           {
@@ -482,6 +524,10 @@ describe("delegated call arguments (PNI-549)", () => {
           id: occupiedFallback === "assistant" ? TOOL_CALL_ID : "earlier-reply",
           role: "assistant" as const,
           content: "I'll ask Finance.",
+          ...(withParentMetadata &&
+            seededArguments !== undefined && {
+              metadata: { seeded: true, phase: "earlier" },
+            }),
         };
         const seededCall =
           seededArguments === undefined
@@ -547,6 +593,9 @@ describe("delegated call arguments (PNI-549)", () => {
             userRequest,
             {
               ...earlierReply,
+              ...(withParentMetadata && {
+                metadata: { ...earlierReply.metadata, ...parentMetadata },
+              }),
               toolCalls: [
                 {
                   ...seededCall,
@@ -594,6 +643,10 @@ describe("delegated call arguments (PNI-549)", () => {
             {
               id: parentId,
               role: "assistant",
+              ...(withParentMetadata &&
+                parentId === parentIds[0] && {
+                  metadata: parentMetadata,
+                }),
               toolCalls: callIds.map((id) => ({
                 id,
                 type: "function",

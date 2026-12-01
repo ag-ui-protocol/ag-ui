@@ -18,6 +18,7 @@ import {
   transformChunks,
   RunFinishedEvent,
   RunErrorEvent,
+  TextMessageContentEvent,
   TextMessageStartEvent,
   TextMessageEndEvent,
 } from "@ag-ui/client";
@@ -107,6 +108,7 @@ export class A2AMiddlewareAgent extends AbstractAgent {
       { parentId: string; name: string; args: string; metadata?: Metadata }
     >();
     const encryptedValues = new Map<string, string>();
+    const streamedAssistantMetadata = new Map<string, Metadata | undefined>();
     const assistantsById = new Map<string, AssistantMessage>();
     const usedMessageIds = new Set<string>();
     const nonAssistantIds = new Set<string>();
@@ -143,21 +145,37 @@ export class A2AMiddlewareAgent extends AbstractAgent {
       observer.error(error);
     };
 
-    const markTextMessageAsPending = (event: BaseEvent) => {
-      if (event.type === EventType.TEXT_MESSAGE_START) {
-        const { messageId, role = "assistant" } =
-          event as TextMessageStartEvent;
+    const trackTextMessage = (event: BaseEvent) => {
+      if (
+        event.type !== EventType.TEXT_MESSAGE_START &&
+        event.type !== EventType.TEXT_MESSAGE_CONTENT &&
+        event.type !== EventType.TEXT_MESSAGE_END
+      ) {
+        return;
+      }
+      const textEvent = event as
+        | TextMessageStartEvent
+        | TextMessageContentEvent
+        | TextMessageEndEvent;
+      const { messageId, metadata } = textEvent;
+      if (textEvent.type === EventType.TEXT_MESSAGE_START) {
+        const { role = "assistant" } = textEvent;
         pendingTextMessages.add(messageId);
         if (role !== "assistant" && !usedMessageIds.has(messageId)) {
           nonAssistantIds.add(messageId);
         }
         usedMessageIds.add(messageId);
-        return;
+      } else if (textEvent.type === EventType.TEXT_MESSAGE_END) {
+        pendingTextMessages.delete(messageId);
       }
-      if (event.type === EventType.TEXT_MESSAGE_END) {
-        const textMessageEndEvent = event as TextMessageEndEvent;
-        pendingTextMessages.delete(textMessageEndEvent.messageId);
-        return;
+      if (metadata !== undefined && !nonAssistantIds.has(messageId)) {
+        streamedAssistantMetadata.set(
+          messageId,
+          mergeMetadata(
+            streamedAssistantMetadata.get(messageId),
+            structuredClone_(metadata),
+          ),
+        );
       }
     };
 
@@ -171,7 +189,7 @@ export class A2AMiddlewareAgent extends AbstractAgent {
     return stream
       .pipe(
         transformChunks(this.debugLogger),
-        tap(markTextMessageAsPending),
+        tap(trackTextMessage),
         takeUntil(cancelled),
       )
       .subscribe({
@@ -455,7 +473,15 @@ export class A2AMiddlewareAgent extends AbstractAgent {
                     group.push(result);
                     continuation.set(assistantId, group);
                   }
-                  for (const group of continuation.values()) {
+                  for (const [assistantId, group] of continuation) {
+                    const assistant = assistantsById.get(assistantId);
+                    const metadata = streamedAssistantMetadata.get(assistantId);
+                    if (assistant && metadata !== undefined) {
+                      assistant.metadata = mergeMetadata(
+                        assistant.metadata,
+                        metadata,
+                      );
+                    }
                     input.messages.push(...group);
                   }
 
