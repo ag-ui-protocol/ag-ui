@@ -2,9 +2,10 @@
 
 ## 1.1.0 — 2026-12-01
 
-- Apply AG-UI run guidance to stock CrewAI flows.
-- Scrub restored guidance and refine public prompts.
-- Add generative UI demos for CrewAI Flows and Conversational Flows; endpoint places `RunAgentInput.context` into flow state, appended to the system prompt.
+- Add OpenBot run guidance v1 to the stock `agentic_chat` and `interrupt` CrewAI Flows. Trusted callers can supply standing role and granted-tool guidance through `RunAgentInput.context`, with a fallback to leading tagged system messages from older clients. Public callers can supply a standing role as user-level guidance.
+- Remove stale guidance from restored flow state so that runs and continuations use the current request's guidance.
+- Add generative UI demos for regular and conversational CrewAI Flows. The demo appends the application context from flow state to its system prompt.
+- Preserve the `ag-ui-crewai` 1.0 call signature for `crewai_prepare_inputs` when run guidance is off, including for OpenBot's regular and conversational engines. If you wrap `crewai_prepare_inputs`, update your wrapper to accept and forward `**kwargs` to the adapter helper before enabling run guidance. Guidance-enabled runs pass `strip_leading_system=False`.
 
 ### Breaking changes
 
