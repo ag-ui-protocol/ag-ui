@@ -1,6 +1,6 @@
 # A2A Middleware example
 
-The Dojo's A2A runtime delegates through the Python ADK orchestrator to the Finance, IT, and Buildings Management agents.
+The Dojo's A2A runtime delegates through the Python ADK orchestrator to the Finance, IT, and Buildings Management agents. The Dojo and stock orchestrator support OpenBot per-run guidance v1.
 
 The example pins `ag-ui-adk` 0.15.0, which includes the [ADK receiver](https://github.com/ag-ui-protocol/ag-ui/pull/3510). To enable OpenBot run guidance, configure the following on the servers.
 

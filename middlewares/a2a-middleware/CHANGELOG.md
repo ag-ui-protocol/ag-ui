@@ -2,12 +2,8 @@
 
 ## 0.0.7 — 2026-12-01
 
-- Added support for per-run guidance.
-- Preserve streamed assistant metadata across continuations.
-- Cancel failed orchestrations and avoid parent run collisions.
-- Protect delegated call history from corruption.
-- Refresh re-streamed call arguments.
-- Preserve delegation identity and metadata.
+- Fix delegated tool hand-backs by carrying the original call name, updated arguments, thought signature, and streamed metadata into the continuation with the result.
+- Reject reused IDs for completed calls, avoid assistant message ID collisions, and cancel upstream orchestration when validation fails.
 
 ### Breaking changes
 
