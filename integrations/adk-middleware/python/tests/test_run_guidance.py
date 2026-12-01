@@ -23,7 +23,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import Field
 
 from ag_ui_adk import ADKAgent, AGUIToolset, add_adk_fastapi_endpoint, create_adk_app
-from ag_ui_adk.session_manager import SessionManager
+from ag_ui_adk.session_manager import CONTEXT_STATE_KEY, SessionManager
 from tests.hitl_helpers import (
     RC_TOOL_NAME,
     ConfirmationTool,
@@ -221,6 +221,99 @@ async def test_continuation_uses_its_own_guidance(native_resume, trusted_resume)
         assert len(model.requests) == 2
     else:
         assert json.dumps(model.requests[-1]).count("sample-result") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace_ordinary_context", [False, True])
+async def test_failed_legacy_guidance_cleanup_keeps_approval_retryable(
+    monkeypatch, replace_ordinary_context
+):
+    confirmation = ConfirmationTool()
+    model = RecordingLlm(
+        model="scripted",
+        first_call={"name": "dangerous_action", "args": {"target": "sample"}},
+    )
+    agent = make_agent(model, tools=[confirmation.fn], emit_interrupt_outcome=True)
+    first = await collect(agent, turn("first", user("first")))
+    call_id, _ = tool_call(first, RC_TOOL_NAME)
+    assert call_id
+
+    manager = agent._session_manager
+    session = agent._get_session_metadata("thread", "tester", app_name="guidance_demo")
+    assert session is not None
+    previous = {"description": "ordinary", "value": "previous context"}
+    assert await manager.update_session_state(
+        *session,
+        {CONTEXT_STATE_KEY: [previous, {"description": ROLE, "value": "old role"}]},
+    )
+
+    incoming = [("ordinary", "new context")] if replace_ordinary_context else []
+    answer = turn(
+        "answer",
+        user("first"),
+        context=incoming,
+        resume=[
+            ResumeEntry(
+                interrupt_id=call_id, status="resolved", payload={"confirmed": True}
+            )
+        ],
+    )
+    update = manager.update_session_state
+
+    async def fail_cleanup(session_id, app_name, user_id, state_updates):
+        if CONTEXT_STATE_KEY in state_updates:
+            return False
+        return await update(session_id, app_name, user_id, state_updates)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "update_session_state", fail_cleanup)
+        rejected = [event async for event in agent.run(answer, trusted_guidance=True)]
+
+    assert [event.type for event in rejected] == [
+        EventType.RUN_STARTED,
+        EventType.RUN_ERROR,
+    ]
+    assert rejected[-1].code == "SESSION_STATE_UPDATE_ERROR"
+    assert confirmation.executed == 0
+    assert len(model.requests) == 1
+
+    retry = answer.model_copy(update={"run_id": "retry"})
+    await collect(agent, retry)
+    assert confirmation.executed == 1
+    assert len(model.requests) == 2
+    expected = (
+        {"description": "ordinary", "value": "new context"} if incoming else previous
+    )
+    assert (await manager.get_session_state(*session))[CONTEXT_STATE_KEY] == [expected]
+
+
+@pytest.mark.asyncio
+async def test_streamed_snapshot_filters_reserved_context_from_stale_state(monkeypatch):
+    model = RecordingLlm(model="scripted")
+    agent = make_agent(model)
+    manager = agent._session_manager
+    read_state = manager.get_session_state
+    ordinary = {"description": "ordinary", "value": "keep context"}
+
+    async def stale_read(*args, **kwargs):
+        state = await read_state(*args, **kwargs)
+        if model.requests:
+            return {
+                **state,
+                CONTEXT_STATE_KEY: [
+                    ordinary,
+                    {"description": TOOLS, "value": "old tools"},
+                ],
+            }
+        return state
+
+    monkeypatch.setattr(manager, "get_session_state", stale_read)
+    events = await collect(agent, turn("first", user("first")))
+    snapshots = [
+        event.snapshot for event in events if event.type == EventType.STATE_SNAPSHOT
+    ]
+    assert snapshots
+    assert all(snapshot[CONTEXT_STATE_KEY] == [ordinary] for snapshot in snapshots)
 
 
 @pytest.mark.asyncio

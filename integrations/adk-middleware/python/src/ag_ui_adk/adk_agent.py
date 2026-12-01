@@ -37,6 +37,7 @@ from ag_ui.core import (
     AssistantMessage, ToolMessage, UserMessage, ToolCall, FunctionCall,
     TextInputContent,
 )
+from ag_ui.core import StateSnapshotEvent
 
 from google.adk import Runner
 from google.adk.agents import BaseAgent, LlmAgent, RunConfig as ADKRunConfig
@@ -1582,6 +1583,20 @@ class ADKAgent:
                 elif event.type == EventType.RUN_FINISHED:
                     finished = event
                     continue
+                if self._enable_run_guidance and isinstance(event, StateSnapshotEvent):
+                    snapshot = event.snapshot
+                    if isinstance(snapshot, Mapping) and CONTEXT_STATE_KEY in snapshot:
+                        context = snapshot[CONTEXT_STATE_KEY]
+                        ordinary_context = without_reserved_context(context)
+                        if ordinary_context != context:
+                            event = event.model_copy(
+                                update={
+                                    "snapshot": {
+                                        **snapshot,
+                                        CONTEXT_STATE_KEY: ordinary_context,
+                                    }
+                                }
+                            )
                 yield event
                 if event.type == EventType.RUN_ERROR:
                     return
@@ -3999,14 +4014,35 @@ class ADKAgent:
             session, backend_session_id = await self._ensure_session_exists(
                 app_name, user_id, input.thread_id, persistent_state
             )
-            if self._enable_run_guidance and CONTEXT_STATE_KEY not in persistent_state:
+            if self._enable_run_guidance:
                 stored_context = session.state.get(CONTEXT_STATE_KEY)
                 ordinary_context = without_reserved_context(stored_context)
                 if ordinary_context != stored_context:
-                    persistent_state[CONTEXT_STATE_KEY] = ordinary_context
+                    # Clear legacy guidance before acknowledging a tool result.
+                    # Ordinary context from this request still replaces the old list.
+                    context = persistent_state.pop(CONTEXT_STATE_KEY, ordinary_context)
+                    cleaned = await self._session_manager.update_session_state(
+                        backend_session_id,
+                        app_name,
+                        user_id,
+                        {CONTEXT_STATE_KEY: context},
+                    )
+                    if not cleaned:
+                        await event_queue.put(
+                            RunErrorEvent(
+                                type=EventType.RUN_ERROR,
+                                code="SESSION_STATE_UPDATE_ERROR",
+                                message=(
+                                    "Failed to clear stored run guidance. "
+                                    "Retry the run."
+                                ),
+                            )
+                        )
+                        await event_queue.put(None)
+                        return
 
-            # Consume the answer only now that the session was read, so a
-            # failed lookup leaves it intact for the retry.
+            # A failed session read or guidance cleanup leaves the answer
+            # intact for a retry.
             if on_accepted is not None:
                 await on_accepted()
 
