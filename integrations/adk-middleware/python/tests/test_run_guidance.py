@@ -147,9 +147,30 @@ async def test_replaces_and_clears_guidance_without_persisting_it():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("native_resume", [False, True])
+@pytest.mark.parametrize("preceded_by_system", [False, True])
+async def test_legacy_guidance_requires_leading_tagged_rows(preceded_by_system):
+    model = RecordingLlm(model="scripted")
+    agent = make_agent(model)
+    messages = [
+        SystemMessage(id="standing-role:bot", content="legacy-role"),
+        SystemMessage(id="granted-tools:bot", content="legacy-tools"),
+    ]
+    if preceded_by_system:
+        messages.insert(0, SystemMessage(id="ordinary", content="host-instruction"))
+    await collect(agent, turn("legacy", *messages, user("legacy")))
+
+    assert instructions(model).count("legacy-role") == int(not preceded_by_system)
+    assert instructions(model).count("legacy-tools") == int(not preceded_by_system)
+    assert instructions(model).count("host-instruction") == int(preceded_by_system)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "continuation", ["plain_handback", "app_handback", "native_resume"]
+)
 @pytest.mark.parametrize("trusted_resume", [False, True])
-async def test_continuation_uses_its_own_guidance(native_resume, trusted_resume):
+async def test_continuation_uses_its_own_guidance(continuation, trusted_resume):
+    native_resume = continuation == "native_resume"
     if native_resume:
         confirmation = ConfirmationTool()
         name = RC_TOOL_NAME
@@ -168,7 +189,18 @@ async def test_continuation_uses_its_own_guidance(native_resume, trusted_resume)
             )
         ]
     model = RecordingLlm(model="scripted", first_call=first_call)
-    agent = make_agent(model, tools=agent_tools, emit_interrupt_outcome=native_resume)
+    if continuation == "plain_handback":
+        agent = ADKAgent(
+            LlmAgent(name="demo", model=model, instruction=POLICY, tools=agent_tools),
+            app_name="guidance_demo",
+            user_id="tester",
+            session_service=InMemorySessionService(),
+            enable_run_guidance=True,
+        )
+    else:
+        agent = make_agent(
+            model, tools=agent_tools, emit_interrupt_outcome=native_resume
+        )
     first = await collect(
         agent,
         turn(
@@ -455,12 +487,26 @@ async def test_guidance_rejects_live_model_path_without_calling_model():
         )
     model = RecordingLlm(model="scripted")
     agent = make_agent(model, run_config_factory=lambda _: RunConfig(support_cfc=True))
+    assert agent.get_capabilities() is None
     request = turn("first", user("first"), context=[(ROLE, "current-role")])
     events = [event async for event in agent.run(request, trusted_guidance=True)]
 
     assert events[-1].type == EventType.RUN_ERROR
     assert "Run guidance requires support_cfc=False" in events[-1].message
     assert not model.requests
+
+
+@pytest.mark.parametrize("declared", [False, True])
+def test_custom_run_config_preserves_only_explicit_guidance_declaration(declared):
+    custom = {"other": True}
+    if declared:
+        custom["openbot.runGuidance"] = {"version": 1}
+    agent = make_agent(
+        RecordingLlm(model="scripted"),
+        run_config_factory=lambda _: RunConfig(),
+        capabilities={"custom": custom},
+    )
+    assert agent.get_capabilities() == {"custom": custom}
 
 
 @pytest.mark.asyncio
@@ -477,6 +523,32 @@ async def test_preserves_structured_instructions_from_existing_model_callback():
     text = [part["text"] for part in instructions(model)["parts"]]
     assert text[0] == "Callback instruction"
     assert "\n".join(text).count("current-role") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not STOCK_EXAMPLE.is_file(), reason="The adapter wheel omits examples"
+)
+async def test_stock_chat_bearer_scheme_is_case_insensitive(monkeypatch):
+    monkeypatch.setenv("AG_UI_GUIDANCE_TOKEN", "stock-test-key")
+    stock = runpy.run_path(str(STOCK_EXAMPLE))
+    async with AsyncClient(
+        transport=ASGITransport(app=stock["app"]), base_url="http://test"
+    ) as client:
+        for header in (
+            "Bearer stock-test-key",
+            "bearer stock-test-key",
+            "BEARER  stock-test-key",
+        ):
+            response = await client.get(
+                "/capabilities", headers={"Authorization": header}
+            )
+            assert response.status_code == 200
+        for header in ("Bearer Stock-test-key", "Basic stock-test-key", "Bearer"):
+            response = await client.get(
+                "/capabilities", headers={"Authorization": header}
+            )
+            assert response.status_code == 401
 
 
 @pytest.mark.asyncio

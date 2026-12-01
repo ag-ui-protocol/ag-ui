@@ -56,9 +56,10 @@ guidance_token = os.environ.get("AG_UI_GUIDANCE_TOKEN", "").strip()
 
 
 def authorize_guidance(request: Request) -> bool:
-    offered = request.headers.get("authorization", "").encode()
-    expected = f"Bearer {guidance_token}".encode()
-    if not hmac.compare_digest(offered, expected):
+    scheme, _, credential = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(
+        credential.lstrip(" ").encode(), guidance_token.encode()
+    ):
         raise HTTPException(status_code=401, detail="Invalid agent credential")
     return True
 

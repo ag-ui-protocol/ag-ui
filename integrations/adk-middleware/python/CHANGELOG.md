@@ -53,6 +53,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added OpenBot run guidance v1 for standalone `LlmAgent` wrappers. Use
+  `enable_run_guidance` on `ADKAgent` or `ADKAgent.from_app()` and pass
+  `trusted_guidance` to `run()` after authorizing an in-process caller. The
+  FastAPI helpers accept `authorize_guidance` and `trusted_ingress`.
+  The stock FastAPI chat enables the feature by default, including in the
+  Dojo. Caller system messages require authorization to reach the model as
+  instructions. Anonymous callers receive the role as ordinary user guidance.
+  See [OpenBot run guidance](README.md#openbot-run-guidance) for the opt-out,
+  legacy message ordering, and custom run-config capability declaration.
 - `emit_interrupt_outcome` option on `ADKAgent` and `ADKAgent.from_app()`
   (default `False`). When on, `RUN_FINISHED` carries an interrupt outcome
   (`outcome.type == "interrupt"`) when a run pauses for a human decision: an ADK

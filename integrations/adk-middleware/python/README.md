@@ -482,9 +482,16 @@ The stock FastAPI chat example enables `openbot.runGuidance` v1. It declares
 support at `GET /chat/capabilities`. The adapter reads the reserved `OpenBot
 standing role` and `OpenBot granted tools guidance` entries from each run's
 context, including tool-result hand-backs and native resume. Changes replace the
-previous guidance, and omission clears it. The entries are applied at the model
+previous guidance. The entries are applied at the model
 boundary and kept out of AG-UI state and message snapshots. Tool availability
 still comes from `RunAgentInput.tools` and the agent's own tool configuration.
+
+When a request supplies neither reserved context entry, ADK supports the legacy
+OpenBot format. The `standing-role:` and `granted-tools:` system-message rows
+must form a contiguous block at the beginning of `messages`. ADK ignores tagged
+rows that follow another system message or chat history. Leading legacy rows
+follow the same authorization rules as reserved context. To clear guidance,
+omit the reserved context entries and leading legacy rows on the next request.
 
 Configure the stock endpoint for the callers it serves:
 
@@ -496,15 +503,21 @@ Configure the stock endpoint for the callers it serves:
   deployment restricts to authorized backends. Keep any public proxy pointed at
   a separate listener. A configured connection credential takes precedence.
 - **Public access.** By default the endpoint gives anonymous callers' role text
-  ordinary user-message authority and ignores their tool guidance and system
-  messages. The peer address and forwarded headers have no effect on authority.
+  ordinary user-message authority and omits tool guidance. Caller-supplied system
+  messages, including the first system message, require an authorized connection
+  to reach the model as instructions. This applies to the stock Dojo chat. The
+  peer address and forwarded headers have no effect on authority.
 
 Set `AG_UI_RUN_GUIDANCE=false` to restore the stock example's legacy behavior.
 Existing custom wrappers keep their legacy behavior until constructed with
 `enable_run_guidance=True`. Use this setting with a standalone `LlmAgent`.
 Leave concurrent function calling (`support_cfc`) disabled in custom run
-configs and context caching disabled in `ADKAgent.from_app`. For custom
-FastAPI setups, pass an `authorize_guidance(request)` callback to
+configs and context caching disabled in `ADKAgent.from_app`. ADK advertises
+guidance automatically with its built-in run config. With a custom
+`run_config_factory`, declare `capabilities={"custom": {"openbot.runGuidance": {"version": 1}}}`
+only when every supported request uses a config with CFC disabled.
+
+For custom FastAPI setups, pass an `authorize_guidance(request)` callback to
 `add_adk_fastapi_endpoint`, or pass `trusted_ingress=True` for explicitly
 restricted ingress. In-process hosts can use
 `agent.run(input, trusted_guidance=True)` after authorizing the caller.

@@ -570,6 +570,7 @@ class ADKAgent:
         self._app_name_extractor = app_name_extractor
         self._static_user_id = user_id
         self._user_id_extractor = user_id_extractor
+        self._has_custom_run_config = run_config_factory is not None
         self._run_config_factory = run_config_factory or self._default_run_config
         self._allow_scoped_state_keys = allow_scoped_state_keys
         
@@ -998,9 +999,11 @@ class ADKAgent:
 
         These capabilities conform to the AG-UI AgentCapabilities schema and are
         served by the GET /capabilities endpoint when using add_adk_fastapi_endpoint().
+        A custom run config factory can enable CFC per request, so its host
+        must declare run guidance support explicitly in ``capabilities``.
         """
         capabilities = copy.deepcopy(self._capabilities)
-        if self._enable_run_guidance:
+        if self._enable_run_guidance and not self._has_custom_run_config:
             capabilities = capabilities or {}
             custom = capabilities.get("custom") or {}
             capabilities["custom"] = {**custom, RUN_GUIDANCE_CAPABILITY: {"version": 1}}
