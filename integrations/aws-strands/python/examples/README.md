@@ -126,6 +126,35 @@ would survive, but most `server/api/*.py` modules then assign both variables
 outright and overwrite whatever you set, so turning telemetry back on means
 editing those modules rather than the environment.
 
+### OpenBot run guidance
+
+The Python `agentic_chat` example enables per-run guidance by default and
+advertises `openbot.runGuidance` version 1 at
+`GET /agentic-chat/capabilities`. Send the current `OpenBot standing role`
+and `OpenBot granted tools guidance` in `RunAgentInput.context` on every
+run, including tool hand-backs. Omitted or blank values clear that entry.
+
+- With no authorization configured, the example accepts anonymous requests
+  and supplies the role as ordinary user text.
+- Set `AG_UI_GUIDANCE_TOKEN` to require a bearer credential. Configure the
+  OpenBot connection to send it on runs and capabilities discovery. Calls
+  with the credential receive both entries in the model instruction channel.
+- For keyless deployments, set `AG_UI_TRUSTED_INGRESS=true` only after
+  restricting the listener to authorized backends. Use a separate instance
+  for public traffic. A configured bearer credential takes precedence.
+- Set `AG_UI_RUN_GUIDANCE=false` to use legacy context handling.
+
+Use TLS with authenticated endpoints or an encrypted tunnel for cross-host traffic.
+
+Custom Python endpoints can opt in with
+`StrandsAgentConfig(run_guidance=True)` on a single Strands agent with a
+stateless model. Provider-managed conversations can retain prior guidance.
+Hosts that record model inputs can also capture guidance in their traces.
+The `authorize_guidance` callback on `create_strands_app` or
+`add_strands_fastapi_endpoint` can authorize guidance from a verified
+request identity. Return `False` for anonymous handling or raise an
+`HTTPException` to reject the request.
+
 ## How it works
 
 - Each `server/api/*.py` file constructs a Strands `Agent`, or a `Graph` of them
