@@ -333,9 +333,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## 0.15.1 — 2026-12-01
 
-- Retains established templates during Express updates while streaming.
-- Fixes partial Express snapshot pruning so stale surfaces are cleaned up correctly.
-- Renders valid partial Express surfaces during streaming.
+- Show validated partial A2UI surfaces during Express streaming as referenced children and binding data arrive. Final validation and retries still use the full surface.
+- Keep established repeating lists visible during streamed updates when their data and component subtree are ready. New repeating templates wait for the final snapshot.
 
 ### Breaking changes
 
