@@ -5,7 +5,14 @@ import { z } from "zod";
  * JSON Schema type definition
  */
 interface JsonSchema {
-  type?: "object" | "string" | "number" | "boolean" | "array" | "null";
+  type?:
+    | "object"
+    | "string"
+    | "number"
+    | "integer"
+    | "boolean"
+    | "array"
+    | "null";
   anyOf?: readonly JsonSchema[];
   additionalProperties?: boolean | JsonSchema;
   description?: string;
@@ -127,6 +134,12 @@ function convertJsonSchemaToZod(
     return required ? schema : schema.optional();
   } else if (jsonSchema.type === "number") {
     let schema = z.number().describe(jsonSchema.description ?? "");
+    return required ? schema : schema.optional();
+  } else if (jsonSchema.type === "integer") {
+    let schema = z
+      .number()
+      .int()
+      .describe(jsonSchema.description ?? "");
     return required ? schema : schema.optional();
   } else if (jsonSchema.type === "boolean") {
     let schema = z.boolean().describe(jsonSchema.description ?? "");

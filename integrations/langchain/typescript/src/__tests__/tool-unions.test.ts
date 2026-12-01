@@ -34,7 +34,7 @@ describe("anyOf tool parameters", () => {
             anyOf: [
               { type: "string" },
               { type: "boolean" },
-              { type: "array", items: { type: "number" } },
+              { type: "array", items: { type: "integer" } },
             ],
           },
         },
@@ -45,6 +45,7 @@ describe("anyOf tool parameters", () => {
     expect(schema.safeParse({ values: ["blue", true, [1]] }).success).toBe(
       true,
     );
+    expect(schema.safeParse({ values: [[1.5]] }).success).toBe(false);
     expect(schema.safeParse({ values: [null] }).success).toBe(false);
     expect(convertToOpenAITool(tool).function.parameters).toMatchObject({
       type: "object",
@@ -57,7 +58,7 @@ describe("anyOf tool parameters", () => {
             anyOf: [
               { type: "string" },
               { type: "boolean" },
-              { type: "array", items: { type: "number" } },
+              { type: "array", items: { type: "integer" } },
             ],
           },
         },
