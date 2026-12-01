@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.8 — 2026-12-01
+
+- Maintenance release; no consumer-facing changes identified.
+
+### Breaking changes
+
+None.
+
 ## 0.0.7 — 2026-10-13
 
 - Requires AG-UI 1.0 (`@ag-ui/core` / `@ag-ui/client` `>=1.0.0`). `RUN_STARTED` declares `protocolVersion`.
