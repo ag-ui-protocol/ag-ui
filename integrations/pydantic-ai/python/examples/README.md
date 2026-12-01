@@ -54,6 +54,12 @@ By default, the agents can be reached at:
 the current entries on each request, including tool-result hand-backs and
 native resume. Leave an entry out or send a blank value to clear it. The route
 advertises `openbot.runGuidance` version 1 at `GET /agentic_chat/capabilities`.
+Pydantic AI's server-owned prompt mode strips client system messages,
+including legacy tagged guidance.
+
+For a custom FastAPI server, see [the receiver helper](server/run_guidance.py)
+and [how the example mounts it](server/__init__.py). The helper wraps
+Pydantic AI's `AGUIAdapter` for this example.
 
 - Set `AG_UI_GUIDANCE_TOKEN` to require that bearer token on both routes.
   Authenticated runs receive both entries as additional agent instructions.

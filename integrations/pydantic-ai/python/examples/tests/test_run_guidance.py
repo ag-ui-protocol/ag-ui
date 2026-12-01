@@ -5,18 +5,22 @@ import json
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
-from threading import Barrier
+from threading import Barrier, Thread
 from unittest.mock import patch
 
 from ag_ui.core import RunAgentInput
 from pydantic_ai import Agent, DeferredToolRequests, capture_run_messages
 from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
+from pydantic_ai.models.openai import OpenAIResponsesModel
+from pydantic_ai.providers.openai import OpenAIProvider
 from starlette.testclient import TestClient
 
-# The example initializes its OpenAI agents on import. Every test run uses a
-# FunctionModel, so the credential is needed only during initialization.
+# The example initializes its OpenAI agents on import. Tests override the
+# stock model with either a FunctionModel or a loopback Responses server.
 with patch.dict(os.environ, {'OPENAI_API_KEY': 'sk-test'}):
     from server import agentic_chat, app
 
@@ -46,6 +50,86 @@ def tool_call(name, call_id):
             }
         ],
     }
+
+
+@contextmanager
+def capture_openai_requests():
+    requests = []
+
+    class ResponsesHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if self.path != '/v1/responses':
+                self.send_error(404)
+                return
+            request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            requests.append(request)
+            text = {'type': 'output_text', 'text': 'Done.', 'annotations': []}
+            item = {
+                'type': 'message',
+                'id': 'msg_test',
+                'role': 'assistant',
+                'status': 'completed',
+                'content': [text],
+            }
+            response = {
+                'id': 'resp_test',
+                'created_at': 1780000000,
+                'model': request['model'],
+                'object': 'response',
+                'output': [],
+                'parallel_tool_calls': True,
+                'tool_choice': 'auto',
+                'tools': [],
+                'status': 'in_progress',
+            }
+            events = [
+                ('response.created', {'response': response}),
+                (
+                    'response.output_item.added',
+                    {
+                        'item': dict(item, content=[], status='in_progress'),
+                        'output_index': 0,
+                    },
+                ),
+                (
+                    'response.output_text.delta',
+                    {
+                        'item_id': item['id'],
+                        'output_index': 0,
+                        'content_index': 0,
+                        'delta': text['text'],
+                        'logprobs': [],
+                    },
+                ),
+                ('response.output_item.done', {'item': item, 'output_index': 0}),
+                (
+                    'response.completed',
+                    {
+                        'response': dict(response, status='completed', output=[item]),
+                    },
+                ),
+            ]
+            stream = ''.join(
+                f'event: {kind}\ndata: {json.dumps(dict(data, type=kind, sequence_number=index))}\n\n'
+                for index, (kind, data) in enumerate(events)
+            ).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Content-Length', str(len(stream)))
+            self.end_headers()
+            self.wfile.write(stream)
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), ResponsesHandler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01})
+        thread.start()
+        try:
+            yield f'http://127.0.0.1:{server.server_port}/v1', requests
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 class RunGuidanceTest(unittest.TestCase):
@@ -204,6 +288,61 @@ class RunGuidanceTest(unittest.TestCase):
         )
         self.assertNotIn('role-alpha', repr(history) + response.text)
         self.assertNotIn('guidance-alpha', repr(self.wire) + response.text)
+
+    def test_openai_wire_keeps_guidance_in_the_correct_channel(self):
+        tool = {
+            'name': 'frontend',
+            'description': 'Runs on the client',
+            'parameters': {'type': 'object'},
+        }
+        messages = [
+            USER,
+            tool_call('frontend', 'frontend-id'),
+            {
+                'id': 'result',
+                'role': 'tool',
+                'toolCallId': 'frontend-id',
+                'content': 'Tool done.',
+            },
+        ]
+        with capture_openai_requests() as (base_url, requests):
+            provider = OpenAIProvider(base_url=base_url, api_key='sk-test')
+            model = OpenAIResponsesModel('gpt-4o-mini', provider=provider)
+            with agentic_chat.agent.override(model=model):
+                for trusted in (True, False):
+                    with self.subTest(trusted=trusted):
+                        os.environ['AG_UI_TRUSTED_INGRESS'] = str(trusted).lower()
+                        before = len(requests)
+                        self.assert_finished(
+                            self.run_chat(messages=messages, tools=[tool])
+                        )
+                        self.assertEqual(len(requests), before + 1)
+                        request = requests[-1]
+                        instructions = request.get('instructions') or ''
+                        self.assertEqual(instructions.count('role-alpha'), int(trusted))
+                        self.assertEqual(
+                            instructions.count('guidance-alpha'), int(trusted)
+                        )
+                        user_input = [
+                            item
+                            for item in request['input']
+                            if item.get('role') == 'user'
+                        ]
+                        self.assertEqual(
+                            json.dumps(user_input).count('role-alpha'), int(not trusted)
+                        )
+                        self.assertEqual(json.dumps(request).count('role-alpha'), 1)
+                        self.assertEqual(
+                            json.dumps(request).count('guidance-alpha'), int(trusted)
+                        )
+                        self.assertEqual(
+                            [
+                                item['type']
+                                for item in request['input']
+                                if item.get('call_id') == 'frontend-id'
+                            ],
+                            ['function_call', 'function_call_output'],
+                        )
 
     def test_duplicate_and_blank_values_clear_independently(self):
         os.environ['AG_UI_TRUSTED_INGRESS'] = 'true'
