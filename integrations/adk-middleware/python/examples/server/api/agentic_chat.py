@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from fastapi import FastAPI
+import hmac
+import os
+
+from fastapi import FastAPI, HTTPException, Request
 from ag_ui_adk import ADKAgent, AGUIToolset, add_adk_fastapi_endpoint
 from google.adk.agents import LlmAgent
 from google.adk import tools as adk_tools
+from google.adk.sessions import InMemorySessionService
 
 # Compatibility shim for PreloadMemoryTool (renamed in newer ADK versions)
 try:
@@ -37,12 +41,33 @@ chat_agent = ADKAgent(
     adk_agent=sample_agent,
     app_name="demo_app",
     user_id="demo_user",
+    # Other demo routers use the same app and user names. Keep chat sessions
+    # in their own service so their state follows this endpoint's auth policy.
+    session_service=InMemorySessionService(),
     session_timeout_seconds=3600,
-    use_in_memory_services=True
+    use_in_memory_services=True,
+    enable_run_guidance=os.environ.get("AG_UI_RUN_GUIDANCE", "true") != "false",
 )
 
 # Create FastAPI app
 app = FastAPI(title="ADK Middleware Basic Chat")
 
-# Add the ADK endpoint
-add_adk_fastapi_endpoint(app, chat_agent, path="/")
+guidance_token = os.environ.get("AG_UI_GUIDANCE_TOKEN", "").strip()
+
+
+def authorize_guidance(request: Request) -> bool:
+    scheme, _, credential = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(
+        credential.lstrip(" ").encode(), guidance_token.encode()
+    ):
+        raise HTTPException(status_code=401, detail="Invalid agent credential")
+    return True
+
+
+add_adk_fastapi_endpoint(
+    app,
+    chat_agent,
+    path="/",
+    authorize_guidance=authorize_guidance if guidance_token else None,
+    trusted_ingress=os.environ.get("AG_UI_TRUSTED_INGRESS") == "true",
+)
