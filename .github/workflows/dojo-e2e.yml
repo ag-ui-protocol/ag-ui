@@ -339,7 +339,7 @@ jobs:
           - suite: aws-strands-harness
             test_path: tests/awsStrandsHarnessTests
             services: ["dojo", "aws-strands-harness"]
-            wait_on: http://localhost:9999,tcp:localhost:8032
+            wait_on: http://localhost:9999,tcp:localhost:8033
           - suite: aws-strands-typescript
             test_path: tests/awsStrandsTypescriptTests
             services: ["dojo", "aws-strands-typescript"]

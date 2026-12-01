@@ -243,12 +243,21 @@ async function main() {
 
   // Build procs list, warning on unknown keys
   const procs = [];
+  // Two services can live in one project ("aws-strands" and
+  // "aws-strands-harness"). The same install in the same directory runs once:
+  // twice at the same time, they write one virtualenv.
+  const installs = new Set();
   for (const key of selectedKeys) {
     const target = ALL_TARGETS[key];
     if (!target) {
       console.warn(`Skipping unknown service: ${key}`);
       continue;
     }
+    const install = `${target.cwd}\n${target.command}`;
+    if (installs.has(install)) {
+      continue;
+    }
+    installs.add(install);
     procs.push(target);
   }
 

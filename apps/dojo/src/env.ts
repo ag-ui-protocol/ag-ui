@@ -96,7 +96,7 @@ export default function getEnvVars(): envVars {
     awsStrandsTypescriptUrl:
       process.env.AWS_STRANDS_TYPESCRIPT_URL || "http://localhost:8022",
     awsStrandsHarnessUrl:
-      process.env.AWS_STRANDS_HARNESS_URL || "http://localhost:8032",
+      process.env.AWS_STRANDS_HARNESS_URL || "http://localhost:8033",
     claudeAgentSdkPythonUrl:
       process.env.CLAUDE_AGENT_SDK_PYTHON_URL || "http://localhost:8019",
     claudeAgentSdkTypescriptUrl:

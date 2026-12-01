@@ -100,7 +100,7 @@ before a tool runs. This is what the dojo's "AWS Strands Harness" entry talks
 to:
 
 ```bash
-poetry run dev-harness       # PORT, default 8000; the dojo expects 8032
+poetry run dev-harness       # PORT, default 8000; the dojo expects 8033
 ```
 
 **A harness with its tools on.** `harness_server.py`, beside this README, is one
