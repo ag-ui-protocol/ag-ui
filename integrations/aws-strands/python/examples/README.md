@@ -134,6 +134,11 @@ advertises `openbot.runGuidance` version 1 at
 and `OpenBot granted tools guidance` in `RunAgentInput.context` on every
 run, including tool hand-backs. Omitted or blank values clear that entry.
 
+When a request has no reserved context entries, the adapter accepts
+OpenBot's leading `standing-role:` and `granted-tools:` system rows under
+the same per-request trust rules. If a request includes either reserved
+context entry, it uses context for the entire guidance snapshot.
+
 - With no authorization configured, the example accepts anonymous requests
   and supplies the role as ordinary user text.
 - Set `AG_UI_GUIDANCE_TOKEN` to require a bearer credential. Configure the

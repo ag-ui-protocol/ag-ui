@@ -123,6 +123,13 @@ def entries(label):
     ]
 
 
+def legacy_rows(label):
+    return [
+        {"id": "standing-role:bot", "role": "system", "content": f"role-{label}"},
+        {"id": "granted-tools:bot", "role": "system", "content": f"guidance-{label}"},
+    ]
+
+
 def app_for(model, *, enabled=True, tools=(), prompt=BASE, **options):
     adapter = StrandsAgent(
         Agent(model=model, system_prompt=prompt, tools=list(tools)),
@@ -468,6 +475,62 @@ async def test_only_current_context_is_used_and_legacy_copies_are_removed():
     assert_guidance(model.calls[0], "current", trusted=False)
     assert "legacy-role-marker" not in json.dumps([model.calls, events])
     assert "legacy-tools-marker" not in json.dumps([model.calls, events])
+
+
+@pytest.mark.parametrize("trusted", [True, False])
+async def test_legacy_fallback_uses_current_request_authority(trusted):
+    model = RecordingModel()
+    async with client_for(app_for(model, trusted_ingress=trusted)) as client:
+        events = await run(
+            client,
+            messages=[*legacy_rows("legacy"), QUESTION],
+            context=[{"description": "Selected record", "value": "ordinary-legacy"}],
+        )
+        await run(client, runId="cleared", context=[])
+    assert_guidance(model.calls[0], "legacy", trusted=trusted)
+    assert "role-legacy" not in json.dumps([model.calls[1], events])
+    assert "guidance-legacy" not in json.dumps([model.calls[1], events])
+    assert "standing-role:bot" not in json.dumps(events)
+    assert "granted-tools:bot" not in json.dumps(events)
+
+
+@pytest.mark.parametrize(
+    "first_message",
+    [
+        QUESTION,
+        {"id": "other-system", "role": "system", "content": "Unrelated input."},
+        {**legacy_rows("subagent")[0], "subagentRunId": "subagent"},
+    ],
+    ids=["user", "unrelated-system", "subagent-system"],
+)
+async def test_legacy_fallback_stops_at_end_of_leading_block(first_message):
+    model = RecordingModel()
+    async with client_for(app_for(model, trusted_ingress=True)) as client:
+        await run(
+            client,
+            messages=[first_message, *legacy_rows("late"), {**QUESTION, "id": "turn"}],
+            context=[],
+        )
+    captured = json.dumps(model.calls)
+    assert all(
+        marker not in captured
+        for marker in ("role-late", "guidance-late", "role-subagent")
+    )
+
+
+@pytest.mark.parametrize("value", ["role-context-only", "  "])
+async def test_partial_or_blank_reserved_context_blocks_all_legacy_fallback(value):
+    model = RecordingModel()
+    async with client_for(app_for(model, trusted_ingress=True)) as client:
+        await run(
+            client,
+            messages=[*legacy_rows("legacy"), QUESTION],
+            context=[{"description": ROLE, "value": value}],
+        )
+    captured = json.dumps(model.calls)
+    assert "role-legacy" not in captured
+    assert "guidance-legacy" not in captured
+    assert captured.count("role-context-only") == bool(value.strip())
 
 
 @pytest.mark.parametrize("trusted", [True, False])
