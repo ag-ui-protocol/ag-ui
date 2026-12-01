@@ -52,8 +52,9 @@ unsupported delete, multi-surface and standalone-function output is rejected.
 
 With `a2ui-core` 0.5.0, ADK can paint ready content while referenced children
 or binding data are still arriving. It validates each pruned snapshot before
-emitting it. Repeating templates wait for the final snapshot, and final
-validation and recovery use the complete accumulated surface.
+emitting it. Established repeating templates can stay visible during updates
+when their full subtree and data are ready. New templates wait for the final
+snapshot. Final validation and recovery use the complete accumulated surface.
 
 Activities emitted by the actual SDK Express path carry
 `content.inferenceFormat: "express"` for diagnostics. Attempt callbacks receive

@@ -530,18 +530,19 @@ class A2UISubAgentTool(BaseTool):
             else validate_a2ui_components
         )
 
-        def bindings_ready(component: dict, data: dict) -> bool:
+        def bindings_ready(value: dict, data: dict) -> bool:
             if version == "1.0":
-                return not v1_binding_errors(component, data, location="components[0]")
+                return not v1_binding_errors(value, data, location="components[0]")
             # The shared toolkit owns 0.9 binding readiness. Topology diagnostics
-            # for this individual component do not determine its readiness.
-            result = validate_a2ui_components(components=[component], data=data)
+            # for this isolated wire value do not determine its readiness.
+            result = validate_a2ui_components(components=[value], data=data)
             return all(
                 error["code"] != "unresolved_binding" for error in result["errors"]
             )
 
-        if prep.get("prior"):
-            prior = prep["prior"]
+        prior = prep.get("prior")
+        prior_components = {}
+        if prior:
             seed_ops = json.loads(
                 _versioned_envelope(
                     version,
@@ -560,6 +561,10 @@ class A2UISubAgentTool(BaseTool):
                 copy.deepcopy(prep.get("prior_creation_attributes", {}))
             )
             state.apply(seed_ops)
+            prior_components = {
+                component.id: component.component_tree
+                for component in state.get_surface(surface_id).components_model.values
+            }
         stream = processor.open_stream(state=state)
         last_generated = None
         last_content = None
@@ -614,7 +619,9 @@ class A2UISubAgentTool(BaseTool):
                 )
             else:
                 components = prune_partial_components(
-                    surface, bindings_ready=partial(bindings_ready, data=data)
+                    surface,
+                    bindings_ready=partial(bindings_ready, data=data),
+                    prior_components=prior_components,
                 )
                 if not components:
                     return
@@ -646,9 +653,15 @@ class A2UISubAgentTool(BaseTool):
             ]
             try:
                 validate_payload(processor.active_catalogs, full_ops)
-            except A2uiError:
+            except A2uiError as error:
                 if final:
                     raise
+                logger.debug(
+                    "Skipping invalid Express partial snapshot: %s",
+                    ", ".join(detail.code for detail in error.details)
+                    or error.code
+                    or type(error).__name__,
+                )
                 return
             if final:
                 # Only the full graph can reach the recovery loop as a result.

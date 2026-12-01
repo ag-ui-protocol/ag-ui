@@ -551,6 +551,7 @@ async def test_express_top_down_surface_paints_while_children_and_data_are_pendi
     assert "a2ui_operations" in result, result
     painted = [e for e in tool.event_queue._queue if "a2ui_operations" in e.content]
     # A heading must paint before either the binding data or final child arrives.
+    assert model.snapshot_counts[0] == 0
     assert model.snapshot_counts[1] > 0
     for event in painted:
         validate_payload([catalog], event.content["a2ui_operations"])
@@ -1058,22 +1059,35 @@ async def test_invalid_express_never_paints_an_invalid_snapshot(dsl):
     )
 
 
+@pytest.mark.parametrize("malformed", ["missing", "UnknownComponent"])
 @pytest.mark.asyncio
-async def test_express_replaces_partial_attempt_with_retry_then_same_final_activity():
+async def test_express_replaces_partial_attempt_with_retry_then_same_final_activity(
+    malformed,
+):
     from types import SimpleNamespace
 
+    if malformed == "missing":
+        invalid_attempt = [
+            "<a2ui>\nroot = Column([ready, missing])\n",
+            'ready = Text("Valid partial")\n',
+            "</a2ui>",
+        ]
+        catalog = None
+        paint_chunk = 1
+    else:
+        invalid_attempt = [
+            '<a2ui>\nroot = Text("Valid partial")\n',
+            'bad = UnknownComponent("Bad")\n</a2ui>',
+        ]
+        catalog = EXPRESS_CATALOG
+        paint_chunk = 0
     model = _ExpressLlm(
         model="express",
-        scripts=[
-            [
-                "<a2ui>\nroot = Column([ready, missing])\n",
-                'ready = Text("Valid partial")\n',
-                "</a2ui>",
-            ],
-            ['<a2ui>\nroot = Text("Recovered")\n</a2ui>'],
-        ],
+        scripts=[invalid_attempt, ['<a2ui>\nroot = Text("Recovered")\n</a2ui>']],
     )
-    tool = get_a2ui_tool({"model": model, "inference_format": "express"})
+    tool = get_a2ui_tool(
+        {"model": model, "catalog": catalog, "inference_format": "express"}
+    )
     tool.event_queue = asyncio.Queue()
     model.queues.append(tool.event_queue)
     result = await tool.run_async(
@@ -1089,10 +1103,42 @@ async def test_express_replaces_partial_attempt_with_retry_then_same_final_activ
     )
     assert "a2ui_operations" in activities[retry_index - 1].content
     assert "Valid partial" in json.dumps(activities[retry_index - 1].content)
-    assert model.snapshot_counts[1] > 0
-    assert "missing" in model.requests[1].config.system_instruction
+    assert model.snapshot_counts[paint_chunk] > 0
+    assert malformed in model.requests[1].config.system_instruction
     assert activities[-1].content["a2ui_operations"] == result["a2ui_operations"]
     assert "Recovered" in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_express_logs_sdk_rejected_partial_and_continues(monkeypatch, caplog):
+    from a2ui import utils
+    from a2ui.core import A2uiValidationError
+
+    def reject_provisional_text(catalogs, operations):
+        components = operations[1]["updateComponents"]["components"]
+        if components[0].get("text") == "Provisional":
+            raise A2uiValidationError("Snapshot rejected by SDK")
+        validate_payload(catalogs, operations)
+
+    monkeypatch.setattr(utils, "validate_payload", reject_provisional_text)
+    caplog.set_level("DEBUG", logger="ag_ui_adk")
+    model = _ExpressLlm(
+        model="express",
+        scripts=[
+            ['<a2ui>\nroot = Text("Provisional")\n', 'root = Text("Final")\n</a2ui>']
+        ],
+    )
+    tool = get_a2ui_tool({"model": model, "inference_format": "express"})
+    tool.event_queue = asyncio.Queue()
+    model.queues.append(tool.event_queue)
+    result = await tool.run_async(args={}, tool_context=_Ctx())
+    assert len(model.requests) == 1
+    assert model.snapshot_counts[0] == 0
+    assert "Final" in json.dumps(result["a2ui_operations"])
+    assert any(
+        "Express partial snapshot" in message and "VALIDATION_FAILED" in message
+        for message in caplog.messages
+    )
 
 
 class _AggregatedExpressLlm(BaseLlm):
