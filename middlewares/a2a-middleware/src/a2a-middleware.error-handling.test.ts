@@ -252,9 +252,16 @@ describe("delegated call arguments (PNI-549)", () => {
     ["two calls without parent message IDs", [undefined, undefined]],
     ["a parent ID that belongs to a user message", ["user-request"]],
     ["metadata on a streamed call", ["finance-request"], true],
+    ["a seeded call with empty arguments", ["earlier-reply"], false, ""],
+    [
+      "a seeded call with stale arguments and streamed metadata",
+      ["earlier-reply"],
+      true,
+      '{"agentName":"Finance Agent","task":"Old request"}',
+    ],
   ])(
     "keeps the assistant calls and A2A results together for %s",
-    async (_, parentIds, withMetadata = false) => {
+    async (_, parentIds, withMetadata = false, seededArguments?: string) => {
       const args = JSON.stringify({
         agentName: "Finance Agent",
         task: "Find the reference",
@@ -266,6 +273,15 @@ describe("delegated call arguments (PNI-549)", () => {
         { chunkCount: 2 },
         { phase: "end", finishReason: "stop" },
       ];
+      const expectedMetadata = withMetadata
+        ? {
+            traceId: "finance-1",
+            phase: "end",
+            detail: { latest: true },
+            chunkCount: 2,
+            finishReason: "stop",
+          }
+        : undefined;
       const callEvents = parentIds.flatMap((parentMessageId, index) =>
         events.slice(1, -1).map((event, eventIndex) => ({
           ...event,
@@ -335,12 +351,58 @@ describe("delegated call arguments (PNI-549)", () => {
           role: "assistant" as const,
           content: "I'll ask Finance.",
         };
-        input.messages.push({ ...userRequest }, { ...earlierReply });
+        const seededCall =
+          seededArguments === undefined
+            ? undefined
+            : {
+                id: TOOL_CALL_ID,
+                type: "function" as const,
+                function: {
+                  name: `${TOOL_NAME}_old`,
+                  arguments: seededArguments,
+                },
+                encryptedValue: "seeded-opaque-value",
+                metadata: { seeded: true },
+              };
+        input.messages.push(
+          { ...userRequest },
+          {
+            ...earlierReply,
+            ...(seededCall && { toolCalls: [{ ...seededCall }] }),
+          },
+        );
         const result = await collect(agent, input);
 
         expect(result.completed).toBe(true);
         expect(send).toHaveBeenCalledTimes(parentIds.length);
         expect(continuation).toHaveBeenCalledTimes(1);
+        const continuedMessages =
+          continuation.mock.calls[0][0].messages.slice(1);
+        if (seededCall) {
+          expect(
+            JSON.parse(send.mock.calls[0][0]).params.message.parts,
+          ).toEqual([{ kind: "text", text: "Find the reference" }]);
+          expect(continuedMessages).toEqual([
+            userRequest,
+            {
+              ...earlierReply,
+              toolCalls: [
+                {
+                  ...seededCall,
+                  function: { name: TOOL_NAME, arguments: args },
+                  metadata: { seeded: true, ...expectedMetadata },
+                },
+              ],
+            },
+            {
+              id: expect.any(String),
+              role: "tool",
+              toolCallId: TOOL_CALL_ID,
+              content: "FIN-4242",
+            },
+          ]);
+          return;
+        }
         const assistantIds = parentIds.map((parentId, index) =>
           parentId && parentId !== userRequest.id
             ? parentId
@@ -358,17 +420,7 @@ describe("delegated call arguments (PNI-549)", () => {
                 id,
                 type: "function",
                 function: { name: TOOL_NAME, arguments: args },
-                ...(withMetadata
-                  ? {
-                      metadata: {
-                        traceId: "finance-1",
-                        phase: "end",
-                        detail: { latest: true },
-                        chunkCount: 2,
-                        finishReason: "stop",
-                      },
-                    }
-                  : {}),
+                ...(expectedMetadata && { metadata: expectedMetadata }),
               })),
             },
             ...callIds.map((toolCallId) => ({
@@ -379,7 +431,7 @@ describe("delegated call arguments (PNI-549)", () => {
             })),
           ];
         });
-        expect(continuation.mock.calls[0][0].messages.slice(1)).toEqual([
+        expect(continuedMessages).toEqual([
           userRequest,
           earlierReply,
           ...expected,

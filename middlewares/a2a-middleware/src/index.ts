@@ -373,11 +373,14 @@ export class A2AMiddlewareAgent extends AbstractAgent {
                         call,
                       ];
                       callsById.set(call.id, { assistantId, call });
-                    } else if (call.metadata !== undefined) {
-                      existing.call.metadata = mergeMetadata(
-                        existing.call.metadata,
-                        call.metadata,
-                      );
+                    } else {
+                      existing.call.function = call.function;
+                      if (call.metadata !== undefined) {
+                        existing.call.metadata = mergeMetadata(
+                          existing.call.metadata,
+                          call.metadata,
+                        );
+                      }
                     }
                     group.push(result);
                     continuation.set(assistantId, group);
