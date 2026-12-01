@@ -13,8 +13,12 @@ from ag_ui.core import RunAgentInput
 from pydantic_ai import Agent, DeferredToolRequests, capture_run_messages
 from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
-from server import agentic_chat, app
 from starlette.testclient import TestClient
+
+# The example initializes its OpenAI agents on import. Every test run uses a
+# FunctionModel, so the credential is needed only during initialization.
+with patch.dict(os.environ, {'OPENAI_API_KEY': 'sk-test'}):
+    from server import agentic_chat, app
 
 ROLE = 'OpenBot standing role'
 TOOLS = 'OpenBot granted tools guidance'
