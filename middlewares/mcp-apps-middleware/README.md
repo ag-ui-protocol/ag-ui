@@ -275,16 +275,19 @@ The client sends a run with `forwardedProps.a2uiAction = { userAction, mcp }`
   proxied `tools/call` of `MCPAppsMiddleware`, with the template surface ID. The agent
   is not invoked. The operations of the result go through the same size limit,
   renaming and validation as tool results and are appended to the activity with one
-  `ACTIVITY_DELTA` (`/a2ui_operations/-`). If the server has no `a2ui_action`, the call
-  fails or the result has `isError`, the run passes on to the agent as with `"agent"`.
-  Once `a2ui_action` has succeeded, the action is never passed on, so its effect cannot
-  run twice: if its operations exceed the size limit or are invalid, the action's run
+  `ACTIVITY_DELTA` (`/a2ui_operations/-`). The action passes on to the agent only if it
+  cannot have reached the server: the template cannot be loaded, the surface is not part
+  of it, or the run was cancelled. Once `a2ui_action` has been called, the action is
+  never passed on, so its effect cannot run twice: if the call fails, the result has
+  `isError`, or its operations exceed the size limit or are invalid, the action's run
   ends with `RUN_ERROR` (`code: "a2ui_action_failed"`) and the surface stays unchanged.
   With `catalogs`, action results are validated without requiring that referenced
   components exist, because they can come from earlier actions.
 
-On the server, hide `a2ui_action` from the model with `_meta: { ui: { visibility: ["app"] } }`
-and return `isError: true` for actions it does not handle.
+On the server, hide `a2ui_action` from the model with `_meta: { ui: { visibility: ["app"] } }`.
+With `actions: "mcp"`, every server whose surfaces have actions must provide
+`a2ui_action` and handle all of their actions; use `actions: "agent"` to let the model
+handle them.
 
 With `actions: "mcp"`:
 

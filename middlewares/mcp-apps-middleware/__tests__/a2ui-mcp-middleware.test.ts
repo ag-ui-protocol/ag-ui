@@ -464,7 +464,7 @@ describe("A2uiMcpMiddleware", () => {
     });
   });
 
-  it("falls back to the agent without a2ui_action", async () => {
+  it("fails the action run without a2ui_action", async () => {
     const plainServer = await startTestMcpServer(() => createFixtureServer());
     try {
       const servers: MCPClientConfig[] = [
@@ -476,21 +476,45 @@ describe("A2uiMcpMiddleware", () => {
 
       const run = await runAction(a2uiMcp, action, servers);
 
-      expect(run.agentInputs).toHaveLength(1);
-      expect(run.agentInputs[0].forwardedProps).toEqual({ a2uiAction: action });
+      expect(run.agentInputs).toHaveLength(0);
+      expect(run.events).toEqual([
+        expect.objectContaining({ type: "RUN_STARTED" }),
+        {
+          type: "RUN_ERROR",
+          message: "The MCP tool a2ui_action failed.",
+          code: "a2ui_action_failed",
+        },
+      ]);
     } finally {
       await plainServer.close();
     }
   });
 
-  it("falls back to the agent for actions a2ui_action rejects", async () => {
+  it("does not pass on actions once a2ui_action was called", async () => {
     const a2uiMcp = new A2uiMcpMiddleware({ actions: "mcp" });
     const origin = await renderCustomer(a2uiMcp);
 
     const run = await runAction(a2uiMcp, customerAction("unknown", origin));
 
     expect(actionCalls).toHaveLength(1);
+    expect(run.agentInputs).toHaveLength(0);
+    expect(run.events.map((event) => event.type)).toEqual([
+      "RUN_STARTED",
+      "RUN_ERROR",
+    ]);
+  });
+
+  it("passes on actions for surfaces the template does not create", async () => {
+    const a2uiMcp = new A2uiMcpMiddleware({ actions: "mcp" });
+    const origin = await renderCustomer(a2uiMcp);
+    const action = customerAction("reloadCustomer", origin);
+    action.userAction.surfaceId = "other-surface";
+
+    const run = await runAction(a2uiMcp, action);
+
+    expect(actionCalls).toHaveLength(0);
     expect(run.agentInputs).toHaveLength(1);
+    expect(run.agentInputs[0].forwardedProps).toEqual({ a2uiAction: action });
   });
 
   it("fails the action run for results above the size limit", async () => {

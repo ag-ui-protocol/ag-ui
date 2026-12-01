@@ -9,7 +9,6 @@ import {
   type RunFinishedEvent,
   type RunStartedEvent,
 } from "@ag-ui/client";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { concatMap, defer, finalize, from, type Observable, of } from "rxjs";
 
 import {
@@ -178,7 +177,7 @@ export class A2uiMcpMiddleware extends Middleware {
   ): Promise<BaseEvent[] | null> {
     const origin = action.mcp;
     let template: A2uiTemplate | null;
-    let result: CallToolResult;
+    let surfaceId: string;
     try {
       template = await this.loadTemplate(
         origin,
@@ -190,13 +189,11 @@ export class A2uiMcpMiddleware extends Middleware {
         return null;
       }
 
-      const surfaceId = findTemplateSurfaceId(
+      surfaceId = findTemplateSurfaceId(
         template,
         origin.presentationId,
         action.userAction.surfaceId,
       );
-      const args = { ...action.userAction, surfaceId };
-      result = await callMcpTool(origin, A2UI_ACTION_TOOL, args, input, next);
     } catch (error) {
       console.warn(
         `A2UI action ${action.userAction.name} is passed on to the agent.`,
@@ -206,6 +203,14 @@ export class A2uiMcpMiddleware extends Middleware {
     }
 
     try {
+      const args = { ...action.userAction, surfaceId };
+      const result = await callMcpTool(
+        origin,
+        A2UI_ACTION_TOOL,
+        args,
+        input,
+        next,
+      );
       const options = this.buildOptions(origin.presentationId);
       const operations = buildActionMessages(template, result, options);
       const delta = a2uiDelta(origin.presentationId, operations);
@@ -216,16 +221,10 @@ export class A2uiMcpMiddleware extends Middleware {
       };
       return [this.runStarted(input), delta, finished];
     } catch (error) {
-      console.error(
-        `The result of A2UI action ${action.userAction.name} could not be applied.`,
-        error,
-      );
+      console.error(`A2UI action ${action.userAction.name} failed.`, error);
       const failed: RunErrorEvent = {
         type: EventType.RUN_ERROR,
-        message: errorMessage(
-          error,
-          "The A2UI action result could not be applied.",
-        ),
+        message: errorMessage(error, "The A2UI action failed."),
         code: "a2ui_action_failed",
       };
       return [this.runStarted(input), failed];
