@@ -4382,25 +4382,18 @@ class StrandsAgent:
         closing.add_done_callback(self._closing_agents.discard)
         await asyncio.shield(closing)
 
-    async def _shut_down_threads(self, timeout: Optional[float] = None) -> None:
+    async def _shut_down_threads(self) -> None:
         """Shut down every thread's agent once nothing is using one.
 
         No run is let in while this is at work, so no agent is built behind
         it. It waits for the runs in flight, which covers a thread still being
-        set up, and for agents an idle sweep is still closing. With a
-        ``timeout``, runs still going after that many seconds are no longer
-        waited for.
+        set up, and for agents an idle sweep is still closing. There is no
+        giving up on a run: one let in keeps its agent until it ends, so an
+        agent it is still building cannot appear after the others are closed.
         """
         self._shutting_down = True
         try:
-            try:
-                await asyncio.wait_for(self._no_runs_in_flight.wait(), timeout)
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "Shutting down with %d run(s) still in flight after %ss",
-                    len(self._active_runs_by_thread),
-                    timeout,
-                )
+            await self._no_runs_in_flight.wait()
             threads = list(self._agents_by_thread)
             await self._close_forgotten(
                 [self._forget_thread(thread_id) for thread_id in threads]

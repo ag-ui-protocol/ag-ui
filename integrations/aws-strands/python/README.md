@@ -216,7 +216,9 @@ there is no timer.
 A thread is never let go while a run is in progress on it, nor while it waits on
 an answer to an interrupt or on a frontend tool's result, because the wait lives
 on that agent. Work the
-agent still had in the background when it is let go is stopped. The same setting
+agent still had in the background when it is let go is stopped, on Strands
+releases whose agent can be shut down (`shutdown_async()` or `shutdown()`); on
+older ones the agent is only dropped. The same setting
 applies to `StrandsHarnessAgent`, where it matters more: a whole harness is kept
 per thread.
 
@@ -318,8 +320,9 @@ Call `await agent.shutdown()` where the process stops serving, for example in a
 FastAPI lifespan. A harness agent holds work that outlives a run (memory it has
 not written yet, MCP connections), and this shuts every thread's agent down. It
 waits for the runs in flight first, so no harness is closed under a run, and a
-run that arrives meanwhile ends with `RUN_ERROR` code `SHUTTING_DOWN`. Pass
-`timeout=` in seconds to stop waiting for runs that do not end.
+run that arrives meanwhile ends with `RUN_ERROR` code `SHUTTING_DOWN`. It does
+not give up on a run that is still going, so end the runs first; a server does,
+when it closes their connections before its lifespan ends.
 
 What a client sees of the harness's own features:
 

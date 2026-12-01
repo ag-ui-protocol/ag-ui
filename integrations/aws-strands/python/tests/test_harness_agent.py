@@ -409,21 +409,6 @@ async def test_shutdown_waits_for_a_run_in_flight_and_lets_no_run_in_meanwhile()
     await adapter.shutdown()
 
 
-@pytest.mark.asyncio
-async def test_shutdown_with_a_timeout_stops_waiting_for_a_run_that_does_not_end():
-    create = _StandIn()
-    adapter = StrandsHarnessAgent("h", create_harness=create)
-    running = adapter.run(run_input("a"))
-    async for event in running:
-        if event.type == EventType.TEXT_MESSAGE_START:
-            break
-
-    await adapter.shutdown(timeout=0.01)
-
-    assert adapter._agents_by_thread == {}
-    await running.aclose()
-
-
 # --- the real harness -------------------------------------------------------
 
 

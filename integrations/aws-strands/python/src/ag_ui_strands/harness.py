@@ -320,7 +320,7 @@ class StrandsHarnessAgent(StrandsAgent):
         )
         return agent
 
-    async def shutdown(self, *, timeout: Optional[float] = None) -> None:
+    async def shutdown(self) -> None:
         """Shut down every thread's agent, and forget them.
 
         A harness agent holds work that outlives a run: memory it has not yet
@@ -328,8 +328,9 @@ class StrandsHarnessAgent(StrandsAgent):
         process stops serving, for example in a FastAPI lifespan.
 
         Runs in flight finish first, so no harness is closed under a run, and
-        a run that arrives meanwhile is refused with ``SHUTTING_DOWN``. Pass a
-        ``timeout`` in seconds to stop waiting for runs that do not end. A
-        thread asked for after this returns is built again.
+        a run that arrives meanwhile is refused with ``SHUTTING_DOWN``. It does
+        not give up on a run that is still going: stop the runs first (a
+        server does, when it closes their connections). A thread asked for
+        after this returns is built again.
         """
-        await self._shut_down_threads(timeout)
+        await self._shut_down_threads()
