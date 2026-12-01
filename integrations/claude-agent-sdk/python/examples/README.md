@@ -29,11 +29,43 @@ Open http://localhost:3000 and select "Claude Agent SDK"
 ## Features
 
 ### Agentic Chat
+
 Basic conversation with Claude's built-in tools enabled.
 
 **Try:** "Create a Python hello world script"
 
+For a preview of per-run OpenBot guidance, set `AG_UI_GUIDANCE_TOKEN` on the
+example server and send it as a bearer credential on each request. A deployment
+whose ingress is already restricted to authorized callers can set
+`AG_UI_TRUSTED_INGRESS=true` instead. The token takes precedence when both are set.
+Run public and restricted deployments with separate session storage.
+
+`/agentic_chat` applies the authorized standing role and tool guidance from the
+current AG-UI `context` to Claude's system prompt. Omitting either entry clears
+that entry on the next model request. The preview discards reserved entries on
+anonymous requests and does not advertise `openbot.runGuidance` v1. A refreshed
+prompt can affect prompt caching and preserved thinking on resumed sessions.
+
+Run guidance restarts the Claude worker when it resumes a thread so it can use
+that run's prompt. Keep Claude session persistence enabled. If you set
+`CLAUDE_CONFIG_DIR`, use the same directory for the Python server and the Claude
+worker so the adapter can find the saved session.
+Guided resumes use the original session. They reject fork, rewind, and
+continue-latest options.
+
+#### Anonymous role gateway experiment
+
+An experimental gateway added the anonymous role as user text on each outgoing
+model request. The role stayed out of the SDK's saved conversation. On Claude
+Fable 5.2 with strict thinking-prefix checks enabled, removing a previous role
+invalidated the thinking block signed against it. Anthropic returned HTTP 400.
+The Claude Agent SDK retried without that thinking block, and the run finished.
+On the tool hand-back, the retry carried the original result and AG-UI emitted
+one tool-result event. Role edits and clearing can therefore add a retry and
+discard the affected thinking. [Anthropic's thinking prefix checks](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)
+
 ### Backend Tool Rendering
+
 Claude with custom `get_weather` tool - demonstrates backend tool calling.
 
 **Try:** "What's the weather in San Francisco?"

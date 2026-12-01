@@ -7002,7 +7002,7 @@
     },
     {
       "name": "agentic_chat.py",
-      "content": "\"\"\"\nAgentic chat agent configuration.\n\nThis module provides a factory function for creating an agentic chat adapter.\nThe adapter supports all ClaudeAgentOptions from the Claude Agent SDK.\n\"\"\"\n\nfrom ag_ui_claude_sdk import ClaudeAgentAdapter\nfrom .constants import DEFAULT_DISALLOWED_TOOLS\n\n\ndef create_agentic_chat_adapter() -> ClaudeAgentAdapter:\n    \"\"\"Create adapter for agentic chat.\"\"\"\n    return ClaudeAgentAdapter(\n        name=\"agentic_chat\",\n        description=\"General purpose agentic chat assistant\",\n        options={\n            \"model\": \"claude-haiku-4-5\",\n            \"system_prompt\": \"You are a helpful assistant with access to tools.\",\n            \"disallowed_tools\": list(DEFAULT_DISALLOWED_TOOLS),\n        }\n    )\n",
+      "content": "\"\"\"\nAgentic chat agent configuration.\n\nThis module provides a factory function for creating an agentic chat adapter.\nThe adapter supports all ClaudeAgentOptions from the Claude Agent SDK.\n\"\"\"\n\nfrom ag_ui_claude_sdk import ClaudeAgentAdapter\nfrom .constants import DEFAULT_DISALLOWED_TOOLS\n\n\ndef create_agentic_chat_adapter() -> ClaudeAgentAdapter:\n    \"\"\"Create adapter for agentic chat.\"\"\"\n    return ClaudeAgentAdapter(\n        name=\"agentic_chat\",\n        description=\"General purpose agentic chat assistant\",\n        run_guidance=True,\n        options={\n            \"model\": \"claude-haiku-4-5\",\n            \"system_prompt\": \"You are a helpful assistant with access to tools.\",\n            \"disallowed_tools\": list(DEFAULT_DISALLOWED_TOOLS),\n        }\n    )\n",
       "language": "python",
       "type": "file"
     }
