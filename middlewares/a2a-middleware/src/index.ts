@@ -12,6 +12,7 @@ import {
   ToolCallStartEvent,
   ToolCallArgsEvent,
   ToolCallEndEvent,
+  ReasoningEncryptedValueEvent,
   mergeMetadata,
   structuredClone_,
   transformChunks,
@@ -103,8 +104,40 @@ export class A2AMiddlewareAgent extends AbstractAgent {
     // and raced the RUN_FINISHED below (PNI-549).
     const streamedCalls = new Map<
       string,
-      { start: ToolCallStartEvent; args: string; metadata?: Metadata }
+      { parentId: string; name: string; args: string; metadata?: Metadata }
     >();
+    const encryptedValues = new Map<string, string>();
+    const assistantsById = new Map<string, AssistantMessage>();
+    const nonAssistantIds = new Set<string>();
+    const callsById = new Map<
+      string,
+      { assistantId: string; call: ToolCall }
+    >();
+    const completedCallIds = new Set<string>();
+    for (const message of input.messages) {
+      if (message.role === "assistant") {
+        assistantsById.set(message.id, message);
+        for (const call of message.toolCalls ?? []) {
+          callsById.set(call.id, { assistantId: message.id, call });
+        }
+      } else {
+        nonAssistantIds.add(message.id);
+        if (message.role === "tool") {
+          completedCallIds.add(message.toolCallId);
+        }
+      }
+    }
+
+    // A failed delegation must emit a terminal event and close the stream.
+    const failRun = (error: unknown) => {
+      pendingA2ACalls.clear();
+      this.finishTextMessages(observer, pendingTextMessages);
+      observer.next({
+        type: EventType.RUN_ERROR,
+        message: error instanceof Error ? error.message : String(error),
+      } as RunErrorEvent);
+      observer.error(error);
+    };
 
     const markTextMessageAsPending = (event: BaseEvent) => {
       if (event.type === EventType.TEXT_MESSAGE_START) {
@@ -123,6 +156,8 @@ export class A2AMiddlewareAgent extends AbstractAgent {
       .pipe(transformChunks(this.debugLogger), tap(markTextMessageAsPending))
       .subscribe({
         next: (event: BaseEvent) => {
+          if (observer.closed) return;
+
           // Handle tool call start events for send_message_to_a2a_agent
           if (
             event.type === EventType.TOOL_CALL_START &&
@@ -132,10 +167,36 @@ export class A2AMiddlewareAgent extends AbstractAgent {
               "send_message_to_a2a_agent",
             )
           ) {
-            // Track this as a pending A2A call
-            pendingA2ACalls.add(event.toolCallId as string);
-            streamedCalls.set(event.toolCallId as string, {
-              start: event as ToolCallStartEvent,
+            const { toolCallId, toolCallName, parentMessageId } =
+              event as ToolCallStartEvent;
+            if (completedCallIds.has(toolCallId)) {
+              failRun(
+                new Error(`Tool call "${toolCallId}" is already completed`),
+              );
+              return;
+            }
+            const existingParent =
+              callsById.get(toolCallId)?.assistantId ??
+              streamedCalls.get(toolCallId)?.parentId;
+            // A parentless replay of an unfinished call retains its owner.
+            // New calls use the same fallback as the AG-UI client.
+            const requestedParent = parentMessageId || existingParent;
+            const parentId =
+              requestedParent && !nonAssistantIds.has(requestedParent)
+                ? requestedParent
+                : toolCallId;
+            if (existingParent !== undefined && existingParent !== parentId) {
+              failRun(
+                new Error(
+                  `Tool call "${toolCallId}" already belongs to assistant message "${existingParent}"`,
+                ),
+              );
+              return;
+            }
+            pendingA2ACalls.add(toolCallId);
+            streamedCalls.set(toolCallId, {
+              parentId,
+              name: toolCallName,
               args: "",
               ...(event.metadata !== undefined && {
                 metadata: structuredClone_(event.metadata),
@@ -165,16 +226,21 @@ export class A2AMiddlewareAgent extends AbstractAgent {
             }
           }
 
-          // Handle tool call result events for send_message_to_a2a_agent
+          if (event.type === EventType.REASONING_ENCRYPTED_VALUE) {
+            const { subtype, entityId, encryptedValue } =
+              event as ReasoningEncryptedValueEvent;
+            if (subtype === "tool-call") {
+              encryptedValues.set(entityId, encryptedValue);
+            }
+          }
+
           if (
             event.type === EventType.TOOL_CALL_RESULT &&
-            "toolCallId" in event &&
-            pendingA2ACalls.has(event.toolCallId as string)
+            "toolCallId" in event
           ) {
-            // This is a result for our A2A tool call
-            pendingA2ACalls.delete(event.toolCallId as string);
-            observer.next(event);
-            return;
+            const { toolCallId } = event as ToolCallResultEvent;
+            completedCallIds.add(toolCallId);
+            pendingA2ACalls.delete(toolCallId);
           }
 
           // Handle run completion events
@@ -182,20 +248,6 @@ export class A2AMiddlewareAgent extends AbstractAgent {
             this.finishTextMessages(observer, pendingTextMessages);
 
             if (pendingA2ACalls.size > 0) {
-              // Any failure while resolving the pending A2A calls has to
-              // terminate the stream with an error. Otherwise the run hangs
-              // without ever emitting a terminal event.
-              const failRun = (error: unknown) => {
-                pendingA2ACalls.clear();
-                this.finishTextMessages(observer, pendingTextMessages);
-                observer.next({
-                  type: EventType.RUN_ERROR,
-                  message:
-                    error instanceof Error ? error.message : String(error),
-                } as RunErrorEvent);
-                observer.error(error);
-              };
-
               /*
                * `async` so the whole body is inside the promise boundary.
                *
@@ -208,8 +260,10 @@ export class A2AMiddlewareAgent extends AbstractAgent {
                 // Messages a caller seeded before the run can carry the call
                 // too, when the stream itself sent no arguments.
                 const streamedCall = streamedCalls.get(toolCallId)!;
+                const encryptedValue = encryptedValues.get(toolCallId);
                 const toolArgs =
                   streamedCall.args ||
+                  callsById.get(toolCallId)?.call.function.arguments ||
                   this.messages
                     .filter((message) => message.role === "assistant")
                     .flatMap((message) => message.toolCalls || [])
@@ -294,16 +348,15 @@ export class A2AMiddlewareAgent extends AbstractAgent {
 
                     pendingA2ACalls.delete(toolCallId);
                     return {
-                      // Use the same fallback identity as the AG-UI client.
-                      parentId:
-                        streamedCall.start.parentMessageId || toolCallId,
+                      parentId: streamedCall.parentId,
                       call: {
                         id: toolCallId,
                         type: "function",
                         function: {
-                          name: streamedCall.start.toolCallName,
+                          name: streamedCall.name,
                           arguments: toolArgs,
                         },
+                        ...(encryptedValue !== undefined && { encryptedValue }),
                         ...(streamedCall.metadata !== undefined && {
                           metadata: streamedCall.metadata,
                         }),
@@ -327,35 +380,13 @@ export class A2AMiddlewareAgent extends AbstractAgent {
 
                   // Keep calls with their results for orchestrators that
                   // resolve function names from the input, such as ADK 0.9.0.
-                  const assistantMessages = input.messages.filter(
-                    (message) => message.role === "assistant",
-                  );
-                  const assistantsById = new Map(
-                    assistantMessages.map((message) => [message.id, message]),
-                  );
-                  const nonAssistantIds = new Set(
-                    input.messages
-                      .filter((message) => message.role !== "assistant")
-                      .map((message) => message.id),
-                  );
-                  const callsById = new Map(
-                    assistantMessages.flatMap(
-                      (message) =>
-                        message.toolCalls?.map(
-                          (call) =>
-                            [
-                              call.id,
-                              { assistantId: message.id, call },
-                            ] as const,
-                        ) ?? [],
-                    ),
-                  );
                   const continuation = new Map<string, Message[]>();
-                  for (const { parentId, call, result } of delegations) {
+                  for (const {
+                    parentId: assistantId,
+                    call,
+                    result,
+                  } of delegations) {
                     const existing = callsById.get(call.id);
-                    const assistantId =
-                      existing?.assistantId ??
-                      (nonAssistantIds.has(parentId) ? call.id : parentId);
                     const group = continuation.get(assistantId) ?? [];
                     if (!existing) {
                       let assistant = assistantsById.get(assistantId);
@@ -375,6 +406,9 @@ export class A2AMiddlewareAgent extends AbstractAgent {
                       callsById.set(call.id, { assistantId, call });
                     } else {
                       existing.call.function = call.function;
+                      if (call.encryptedValue !== undefined) {
+                        existing.call.encryptedValue = call.encryptedValue;
+                      }
                       if (call.metadata !== undefined) {
                         existing.call.metadata = mergeMetadata(
                           existing.call.metadata,

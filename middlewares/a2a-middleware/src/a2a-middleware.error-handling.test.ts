@@ -4,6 +4,7 @@ import {
   AbstractAgent,
   BaseEvent,
   EventType,
+  ReasoningEncryptedValueEvent,
   RunAgentInput,
   Message,
 } from "@ag-ui/client";
@@ -252,6 +253,13 @@ describe("delegated call arguments (PNI-549)", () => {
     ["two calls without parent message IDs", [undefined, undefined]],
     ["a parent ID that belongs to a user message", ["user-request"]],
     ["metadata on a streamed call", ["finance-request"], true],
+    [
+      "an encrypted value streamed before a new call starts",
+      ["finance-request"],
+      false,
+      undefined,
+      { encryptedBeforeStart: true },
+    ],
     ["a seeded call with empty arguments", ["earlier-reply"], false, ""],
     [
       "a seeded call with stale arguments and streamed metadata",
@@ -259,9 +267,47 @@ describe("delegated call arguments (PNI-549)", () => {
       true,
       '{"agentName":"Finance Agent","task":"Old request"}',
     ],
+    [
+      "a seeded call with an encrypted value streamed after the call ends",
+      ["earlier-reply"],
+      false,
+      "",
+      { encryptedAfterEnd: true },
+    ],
+    ["a parentless replay of an unfinished call", [undefined], false, ""],
+    [
+      "a reused ID from a completed call",
+      ["finance-request"],
+      false,
+      '{"agentName":"Finance Agent","task":"Old request"}',
+      { completed: true, rejected: /already completed/ },
+    ],
+    [
+      "a reused ID under a different assistant message",
+      ["finance-request"],
+      false,
+      '{"agentName":"Finance Agent","task":"Old request"}',
+      { rejected: /already belongs to assistant message/ },
+    ],
   ])(
     "keeps the assistant calls and A2A results together for %s",
-    async (_, parentIds, withMetadata = false, seededArguments?: string) => {
+    async (
+      _,
+      parentIds,
+      withMetadata = false,
+      seededArguments?: string,
+      {
+        encryptedBeforeStart,
+        encryptedAfterEnd,
+        completed,
+        rejected,
+      }: {
+        encryptedBeforeStart?: boolean;
+        encryptedAfterEnd?: boolean;
+        completed?: boolean;
+        rejected?: RegExp;
+      } = {},
+    ) => {
       const args = JSON.stringify({
         agentName: "Finance Agent",
         task: "Find the reference",
@@ -292,9 +338,18 @@ describe("delegated call arguments (PNI-549)", () => {
             : {}),
         })),
       );
+      const encryptedEvent: ReasoningEncryptedValueEvent = {
+        type: EventType.REASONING_ENCRYPTED_VALUE,
+        subtype: "tool-call",
+        entityId: TOOL_CALL_ID,
+        encryptedValue: "streamed-opaque-value",
+      };
+      const streamedEncryption = encryptedBeforeStart || encryptedAfterEnd;
       const orchestrationAgent = new StubOrchestrationAgent([
         events[0],
+        ...(encryptedBeforeStart ? [encryptedEvent] : []),
         ...callEvents,
+        ...(encryptedAfterEnd ? [encryptedEvent] : []),
         events[events.length - 1],
       ]);
       const finish = new StubOrchestrationAgent([
@@ -371,9 +426,38 @@ describe("delegated call arguments (PNI-549)", () => {
             ...(seededCall && { toolCalls: [{ ...seededCall }] }),
           },
         );
+        if (completed) {
+          input.messages.push({
+            id: "earlier-result",
+            role: "tool",
+            toolCallId: TOOL_CALL_ID,
+            content: "Earlier result",
+          });
+        }
+        const originalMessages = structuredClone(input.messages);
         const result = await collect(agent, input);
 
+        if (rejected) {
+          expect(result.completed).toBe(false);
+          expect(result.error).toBeInstanceOf(Error);
+          expect(result.events).toContainEqual(
+            expect.objectContaining({
+              type: EventType.RUN_ERROR,
+              message: expect.stringMatching(rejected),
+            }),
+          );
+          expect(result.events.map((event) => event.type)).not.toContain(
+            EventType.TOOL_CALL_START,
+          );
+          expect(send).not.toHaveBeenCalled();
+          expect(continuation).not.toHaveBeenCalled();
+          expect(input.messages.slice(1)).toEqual(originalMessages);
+          return;
+        }
         expect(result.completed).toBe(true);
+        if (streamedEncryption) {
+          expect(result.events).toContainEqual(encryptedEvent);
+        }
         expect(send).toHaveBeenCalledTimes(parentIds.length);
         expect(continuation).toHaveBeenCalledTimes(1);
         const continuedMessages =
@@ -390,6 +474,9 @@ describe("delegated call arguments (PNI-549)", () => {
                 {
                   ...seededCall,
                   function: { name: TOOL_NAME, arguments: args },
+                  ...(streamedEncryption && {
+                    encryptedValue: encryptedEvent.encryptedValue,
+                  }),
                   metadata: { seeded: true, ...expectedMetadata },
                 },
               ],
@@ -421,6 +508,10 @@ describe("delegated call arguments (PNI-549)", () => {
                 type: "function",
                 function: { name: TOOL_NAME, arguments: args },
                 ...(expectedMetadata && { metadata: expectedMetadata }),
+                ...(streamedEncryption &&
+                  id === encryptedEvent.entityId && {
+                    encryptedValue: encryptedEvent.encryptedValue,
+                  }),
               })),
             },
             ...callIds.map((toolCallId) => ({
