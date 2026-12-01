@@ -331,6 +331,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   order. Previously only URL attachments came back, without a filename, and a
   user message that held only attachments was dropped from the history.
 
+## 0.15.1 — 2026-12-01
+
+- Retains established templates during Express updates while streaming.
+- Fixes partial Express snapshot pruning so stale surfaces are cleaned up correctly.
+- Renders valid partial Express surfaces during streaming.
+
+### Breaking changes
+
+None.
+
 ## 0.15.0 — 2026-12-01
 
 - Added OpenBot run guidance v1 for standalone Python ADK agents. Authorized callers get the current role and tool guidance on each model request, including tool hand-backs and native resume. Custom wrappers can opt in with `enable_run_guidance=True`. Wrappers with a custom run config factory must declare the capability explicitly when supported.
