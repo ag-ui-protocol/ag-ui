@@ -331,6 +331,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   order. Previously only URL attachments came back, without a filename, and a
   user message that held only attachments was dropped from the history.
 
+## 0.15.0 — 2026-12-01
+
+- Added OpenBot run guidance v1 for standalone Python ADK agents. Authorized callers get the current role and tool guidance on each model request, including tool hand-backs and native resume. Custom wrappers can opt in with `enable_run_guidance=True`. Wrappers with a custom run config factory must declare the capability explicitly when supported.
+- Enabled run guidance by default in the stock FastAPI chat example and Dojo. Anonymous callers receive their OpenBot role as user text. Their raw system messages and tool guidance are omitted. Set `AG_UI_RUN_GUIDANCE=false` to restore the stock example's legacy behavior.
+- If clearing stored legacy guidance fails, the run returns a retryable error and leaves the pending tool result available for retry.
+
+### Breaking changes
+
+None for existing library integrations.
+
 ## 0.14.0 — 2026-11-21
 
 - `add_adk_fastapi_endpoint()` now forwards `dependencies` to `/agents/state` and `/capabilities`, closing an auth bypass (GHSA-jhvp-j8pf-5vh5).
