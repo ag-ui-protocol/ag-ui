@@ -6,6 +6,8 @@ import logging
 import re
 import threading
 import time
+from collections.abc import Awaitable, Callable
+from inspect import isawaitable
 from typing import Any
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import StreamingResponse
@@ -34,6 +36,12 @@ from ._hitl import (
     resume_requested,
 )
 from ._reasoning import is_thinking_event
+from .run_guidance import (
+    CAPABILITY,
+    bind_run_guidance,
+    prepare_run_guidance,
+    scrub_restored_state,
+)
 from ._memory import apply_thread_memory_scope
 from .mcp import is_mcp_event
 from crewai.flow.flow import Flow
@@ -783,8 +791,13 @@ async def _run_flow_frame_stream(
         )
         return encoder.encode(raw_mirror)
 
+    regular_flow_started = False
+    restoring_checkpoint = getattr(
+        (checkpoint_kwargs or {}).get("from_checkpoint"), "restore_from", None
+    ) is not None
+
     def _sink(source: Any, event: Any) -> None:
-        nonlocal conversational_user_id_applied
+        nonlocal conversational_user_id_applied, regular_flow_started
         if request_torn_down.is_set() or abandonment.abandoned:
             # Resetting our sink token unregisters us from the REQUEST context
             # only. The conversational worker copied the context at thread start,
@@ -795,6 +808,25 @@ async def _run_flow_frame_stream(
             # turn that finished normally keeps running its tail and is never
             # marked abandoned.
             return
+        if (
+            not regular_flow_started
+            and resume_feedback is None
+            and conversational_turn is None
+            and getattr(event, "type", None) == "flow_started"
+            and (
+                source is flow_copy
+                or (
+                    restoring_checkpoint
+                    and type(source) is type(flow_copy)
+                    and (getattr(event, "inputs", None) or {}).get("id") == input_data.thread_id
+                )
+            )
+        ):
+            # CrewAI restores state before emitting flow_started. An explicit
+            # checkpoint starts a replacement instance of the same Flow.
+            # Kickoff inputs already replaced messages and top-level context.
+            regular_flow_started = True
+            scrub_restored_state(getattr(source, "state", None), namespace_only=True)
         # CrewAI's conversational runtime reconstructs the pending user turn as
         # a ConversationMessage, whose schema has no ``id`` field. Preserve the
         # AG-UI request id at the synchronous message-added boundary; otherwise
@@ -914,6 +946,7 @@ async def _run_flow_frame_stream(
             # install (no sink API) degrades rather than crashing.
             sink_token = add_stream_sink(_sink) if callable(add_stream_sink) else None
             if resume_feedback is not None:
+                scrub_restored_state(getattr(flow_copy, "state", None))
                 # CrewAI has no resume_astream entry point. Its native producer
                 # wraps resume_async with the same scoped frames and cancellation
                 # used by Flow.astream, without an adapter-owned queue or task.
@@ -1649,6 +1682,9 @@ def add_crewai_flow_fastapi_endpoint(
     emit_raw_events: bool | None = None,
     emission_shape: str | None = None,
     conversational: bool = False,
+    enable_run_guidance: bool | None = None,
+    authorize_guidance: Callable[[Request], bool | Awaitable[bool]] | None = None,
+    trusted_ingress: bool = False,
     **kwargs: Any,
 ):
     """Adds a CrewAI endpoint to the FastAPI app.
@@ -1687,6 +1723,14 @@ def add_crewai_flow_fastapi_endpoint(
     ``emit_interrupt_outcome=True`` (or ``enable_legacy_on_interrupt_event=False``)
     for those clients.
 
+    ``enable_run_guidance`` opts a regular Flow into per-run prompt guidance.
+    By default it follows the Flow's ``ag_ui_run_guidance`` declaration. An enabled
+    Flow must apply ``run_guidance_messages`` on each supported model path.
+    ``authorize_guidance`` checks POSTs and capability discovery. Return True for
+    instruction authority, False for user-level role guidance, or raise an
+    HTTPException to reject the request. Without a callback, ``trusted_ingress``
+    grants authority only when set explicitly for restricted ingress.
+
     ``**kwargs`` are forwarded to ``app.post`` (``name``, ``tags``,
     ``operation_id``, ``dependencies``, ``include_in_schema``, ...).
     """
@@ -1700,6 +1744,33 @@ def add_crewai_flow_fastapi_endpoint(
     resolved_emit_raw_events = resolve_emit_raw_events(emit_raw_events)
     resolved_emission_shape = resolve_emission_shape(emission_shape)
 
+    if enable_run_guidance is None:
+        enable_run_guidance = (
+            not conversational and getattr(flow, "ag_ui_run_guidance", False) is True
+        )
+    if enable_run_guidance and conversational:
+        raise ValueError("Run guidance is supported on regular CrewAI Flows.")
+
+    async def guidance_is_trusted(request: Request) -> bool:
+        if authorize_guidance is None:
+            return trusted_ingress is True
+        authorized = authorize_guidance(request)
+        if isawaitable(authorized):
+            authorized = await authorized
+        return authorized is True
+
+    if enable_run_guidance:
+
+        @app.get(
+            f"{path.rstrip('/')}/capabilities",
+            dependencies=kwargs.get("dependencies"),
+            include_in_schema=kwargs.get("include_in_schema", True),
+        )
+        async def guidance_capabilities(request: Request):
+            if await guidance_is_trusted(request):
+                return {"custom": {CAPABILITY: {"version": 1}}}
+            return {}
+
     @app.post(path, **kwargs)
     async def agentic_chat_endpoint(input_data: RunAgentInput, request: Request):
         """Agentic chat endpoint"""
@@ -1711,6 +1782,19 @@ def add_crewai_flow_fastapi_endpoint(
         encoder = EventEncoder(accept=accept_header)
 
         timeout = _flow_timeout_seconds()
+        trusted = (
+            await guidance_is_trusted(request)
+            if enable_run_guidance or authorize_guidance is not None
+            else False
+        )
+        guidance = None
+        if enable_run_guidance:
+            input_data, guidance = prepare_run_guidance(input_data, trusted=trusted)
+
+        def stream_response(events):
+            if guidance is not None:
+                events = bind_run_guidance(events, guidance)
+            return StreamingResponse(events, media_type=encoder.get_content_type())
 
         if conversational and not flow_supports_conversational_stream(flow):
             return StreamingResponse(
@@ -1727,7 +1811,7 @@ def add_crewai_flow_fastapi_endpoint(
                     _reject_unsupported_resume(input_data, encoder),
                     media_type=encoder.get_content_type(),
                 )
-            return StreamingResponse(
+            return stream_response(
                 _run_flow_resume_stream(
                     flow=flow,
                     encoder=encoder,
@@ -1737,8 +1821,7 @@ def add_crewai_flow_fastapi_endpoint(
                     emit_raw_events=resolved_emit_raw_events,
                     conversational=conversational,
                     emission_shape=resolved_emission_shape,
-                ),
-                media_type=encoder.get_content_type(),
+                )
             )
 
         flow_copy = _copy_flow(flow)
@@ -1751,9 +1834,10 @@ def add_crewai_flow_fastapi_endpoint(
         inputs = crewai_prepare_inputs(
             state=input_data.state,
             messages=input_data.messages,
-            tools=input_data.tools,
+            tools=input_data.tools or [],
             context=input_data.context,
             forwarded_props=input_data.forwarded_props,
+            strip_leading_system=guidance is None,
         )
         # Keep the thread linkage crewai has always used; checkpointing layers
         # on top and is off unless CREWAI_CHECKPOINT is set.
@@ -1766,7 +1850,7 @@ def add_crewai_flow_fastapi_endpoint(
             else None
         )
 
-        return StreamingResponse(
+        return stream_response(
             _run_flow_stream(
                 flow_copy=flow_copy,
                 encoder=encoder,
@@ -1778,8 +1862,7 @@ def add_crewai_flow_fastapi_endpoint(
                 emit_raw_events=resolved_emit_raw_events,
                 emission_shape=resolved_emission_shape,
                 conversational_turn=conversational_turn,
-            ),
-            media_type=encoder.get_content_type(),
+            )
         )
 
 
@@ -1886,6 +1969,7 @@ def crewai_prepare_inputs(  # pylint: disable=unused-argument, too-many-argument
     tools: list[Tool],
     context: list[Context] | None = None,
     forwarded_props: Any = None,
+    strip_leading_system: bool = True,
 ):
     """Default merge state for CrewAI"""
     # ``RunAgentInput.state`` is typed ``Any`` and required, so a client may
@@ -1902,9 +1986,10 @@ def crewai_prepare_inputs(  # pylint: disable=unused-argument, too-many-argument
     # shape so litellm.acompletion does not fail on them.
     messages = [dump_agui_message(message) for message in messages]
 
-    if len(messages) > 0:
-        if "role" in messages[0] and messages[0]["role"] == "system":
-            messages = messages[1:]
+    # Legacy endpoints reserve the first system row. An enabled endpoint has
+    # already extracted reserved rows and preserves other authorized history.
+    if strip_leading_system and messages and messages[0].get("role") == "system":
+        messages = messages[1:]
 
     actions = [{
         "type": "function",
