@@ -277,10 +277,12 @@ The client sends a run with `forwardedProps.a2uiAction = { userAction, mcp }`
   renaming and validation as tool results and are appended to the activity with one
   `ACTIVITY_DELTA` (`/a2ui_operations/-`). The action passes on to the agent only if it
   cannot have reached the server: the template cannot be loaded, the surface is not part
-  of it, or the run was cancelled. Once `a2ui_action` has been called, the action is
-  never passed on, so its effect cannot run twice: if the call fails, the result has
-  `isError`, or its operations exceed the size limit or are invalid, the action's run
-  ends with `RUN_ERROR` (`code: "a2ui_action_failed"`) and the surface stays unchanged.
+  of it, or the run was cancelled. Once `a2ui_action` has been called, the middleware
+  never passes the action on: if the call fails, the result has `isError`, or its
+  operations exceed the size limit or are invalid, the action's run ends with
+  `RUN_ERROR` (`code: "a2ui_action_failed"`) and the surface stays unchanged. The server
+  may still have performed the action, and a retry by the user is not deduplicated, so
+  make state-changing actions idempotent.
   With `catalogs`, action results are validated without requiring that referenced
   components exist, because they can come from earlier actions.
 
