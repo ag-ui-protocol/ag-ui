@@ -2,13 +2,8 @@
 
 ## 0.3.0 — 2026-12-01
 
-- Added trusted run guidance support in Python.
-- Accept trusted legacy run guidance for backward compatibility.
-- Clarified documentation on preserved thinking after prompt changes.
-
-### Breaking changes
-
-- New run guidance behavior may affect consumers relying on prior defaults; re-verify run guidance handling.
+- Added an opt-in preview of trusted OpenBot run guidance. Authorized callers can send a standing role and tool guidance in AG-UI context or through legacy leading system messages. The preview leaves `openbot.runGuidance` v1 unadvertised.
+- Documented how system prompt changes on resume affect preserved thinking and prompt caching.
 
 ## 0.2.4 — 2026-11-11
 
