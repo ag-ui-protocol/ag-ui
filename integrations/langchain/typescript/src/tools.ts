@@ -33,10 +33,14 @@ interface AGUITool {
 class UnsupportedToolSchemaError extends Error {}
 
 function canMatchObject(schema: JsonSchema): boolean {
-  return (
-    (schema.type === undefined || schema.type === "object") &&
-    (schema.anyOf === undefined || schema.anyOf.some(canMatchObject))
-  );
+  if (schema.type !== undefined && schema.type !== "object") {
+    return false;
+  }
+  if (schema.anyOf === undefined) {
+    return true;
+  }
+  validateAnyOfList(schema.anyOf);
+  return schema.anyOf.some(canMatchObject);
 }
 
 function convertsToClosedObject(schema: JsonSchema): boolean {
@@ -52,26 +56,22 @@ function convertsToClosedObject(schema: JsonSchema): boolean {
 
 function validateAnyOfList(anyOf: readonly JsonSchema[]): void {
   if (!Array.isArray(anyOf) || anyOf.length === 0) {
-    throw new Error("anyOf must contain at least one schema");
+    throw new UnsupportedToolSchemaError(
+      "anyOf must contain at least one schema",
+    );
   }
-}
-
-function validateNestedAnyOf({
-  anyOf,
-  properties,
-  items,
-  additionalProperties,
-}: JsonSchema): void {
-  if (anyOf !== undefined) {
-    validateAnyOfList(anyOf);
-    anyOf.forEach(validateNestedAnyOf);
-  }
-  Object.values(properties ?? {}).forEach(validateNestedAnyOf);
-  if (items !== undefined) {
-    validateNestedAnyOf(items);
-  }
-  if (typeof additionalProperties === "object") {
-    validateNestedAnyOf(additionalProperties);
+  if (
+    anyOf.some(
+      (branch) =>
+        typeof branch !== "boolean" &&
+        (branch === null ||
+          typeof branch !== "object" ||
+          Array.isArray(branch)),
+    )
+  ) {
+    throw new UnsupportedToolSchemaError(
+      "anyOf alternatives must be JSON schemas",
+    );
   }
 }
 
@@ -164,9 +164,9 @@ function convertJsonSchemaToZod(
 ): z.ZodSchema {
   if (jsonSchema.anyOf !== undefined) {
     const { anyOf, ...baseSchema } = jsonSchema;
-    validateAnyOfList(anyOf);
 
     try {
+      validateAnyOfList(anyOf);
       return convertAnyOf(baseSchema, anyOf, required);
     } catch (error) {
       if (
@@ -177,9 +177,8 @@ function convertJsonSchemaToZod(
       ) {
         throw error;
       }
-      // The previous converter used the typed base and ignored anyOf. Keep
-      // that behavior when this composition cannot be converted faithfully.
-      anyOf.forEach(validateNestedAnyOf);
+      // The previous converter used the typed base and ignored anyOf, including
+      // malformed alternatives. Keep that behavior for unusable compositions.
       return convertJsonSchemaToZod(baseSchema, required);
     }
   }

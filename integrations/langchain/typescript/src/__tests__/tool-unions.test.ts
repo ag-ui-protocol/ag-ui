@@ -445,37 +445,55 @@ describe("anyOf tool parameters", () => {
     expect(() =>
       makeTool({
         type: "object",
-        properties: { value: { type: "string", anyOf: [] } },
+        properties: { value: { anyOf: [] } },
       }),
     ).toThrow("anyOf must contain at least one schema");
   });
 
   it.each([
-    { anyOf: [{ required: ["value"] }, { anyOf: [] }] },
-    { anyOf: [{ anyOf: [] }, { required: ["value"] }] },
-  ])("rejects malformed alternatives regardless of order (%j)", ({ anyOf }) => {
-    expect(() =>
-      makeTool({
-        type: "object",
-        properties: { value: { type: "string", anyOf } },
-      }),
-    ).toThrow("anyOf must contain at least one schema");
-  });
-
-  it.each([
-    { unsupported: { required: ["value"] }, invalid: { anyOf: [] } },
-    { invalid: { anyOf: [] }, unsupported: { required: ["value"] } },
+    { name: "empty list", anyOf: [] },
+    { name: "null list", anyOf: null },
+    { name: "object in place of a list", anyOf: {} },
+    { name: "null alternative", anyOf: [null] },
+    { name: "nested empty list", anyOf: [{ anyOf: [] }] },
+    {
+      name: "nested malformed list alongside object constraints",
+      anyOf: [
+        {
+          required: ["mode"],
+          anyOf: [{ anyOf: null }, { type: "null" }],
+        },
+      ],
+    },
   ])(
-    "rejects malformed alternatives nested in object properties (%j)",
-    (properties) => {
-      expect(() =>
-        makeTool({
-          type: "object",
-          properties: {
-            value: { type: "string", anyOf: [{ type: "object", properties }] },
-          },
-        }),
-      ).toThrow("anyOf must contain at least one schema");
+    "preserves legacy validation with a typed base and a $name",
+    ({ anyOf }) => {
+      const base = {
+        type: "object",
+        properties: { value: { type: "string" } },
+        required: ["value"],
+      } satisfies ToolParameters;
+      const composed = {
+        ...base,
+        properties: { value: { ...base.properties.value, anyOf } },
+      } as unknown as ToolParameters;
+      const tool = makeTool(composed);
+
+      expect(convertToOpenAITool(tool)).toEqual(
+        convertToOpenAITool(makeTool(base)),
+      );
+      const schema = tool.schema as ZodType;
+      expect(schema.safeParse({ value: "blue" }).success).toBe(true);
+      expect(schema.safeParse({ value: 1 }).success).toBe(false);
+      expect(schema.safeParse({}).success).toBe(false);
     },
   );
+
+  it("rejects a null alternative without a usable typed base", () => {
+    const parameters = {
+      type: "object",
+      properties: { value: { anyOf: [null] } },
+    } as unknown as ToolParameters;
+    expect(() => makeTool(parameters)).toThrow(/anyOf.*schema/);
+  });
 });
