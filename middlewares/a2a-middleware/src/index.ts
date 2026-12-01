@@ -28,7 +28,7 @@ import {
   SendMessageResponse,
   SendMessageSuccessResponse,
 } from "@a2a-js/sdk";
-import { Observable, Subscriber, tap } from "rxjs";
+import { Observable, Subscriber, takeUntil, tap } from "rxjs";
 import { createSystemPrompt, sendMessageToA2AAgentTool } from "./utils";
 import { randomUUID } from "@ag-ui/client";
 
@@ -108,13 +108,16 @@ export class A2AMiddlewareAgent extends AbstractAgent {
     >();
     const encryptedValues = new Map<string, string>();
     const assistantsById = new Map<string, AssistantMessage>();
+    const usedMessageIds = new Set<string>();
     const nonAssistantIds = new Set<string>();
+    const fallbackParents = new Map<string, string>();
     const callsById = new Map<
       string,
       { assistantId: string; call: ToolCall }
     >();
     const completedCallIds = new Set<string>();
     for (const message of input.messages) {
+      usedMessageIds.add(message.id);
       if (message.role === "assistant") {
         assistantsById.set(message.id, message);
         for (const call of message.toolCalls ?? []) {
@@ -130,6 +133,7 @@ export class A2AMiddlewareAgent extends AbstractAgent {
 
     // A failed delegation must emit a terminal event and close the stream.
     const failRun = (error: unknown) => {
+      if (observer.closed) return;
       pendingA2ACalls.clear();
       this.finishTextMessages(observer, pendingTextMessages);
       observer.next({
@@ -141,8 +145,13 @@ export class A2AMiddlewareAgent extends AbstractAgent {
 
     const markTextMessageAsPending = (event: BaseEvent) => {
       if (event.type === EventType.TEXT_MESSAGE_START) {
-        const textMessageStartEvent = event as TextMessageStartEvent;
-        pendingTextMessages.add(textMessageStartEvent.messageId);
+        const { messageId, role = "assistant" } =
+          event as TextMessageStartEvent;
+        pendingTextMessages.add(messageId);
+        if (role !== "assistant" && !usedMessageIds.has(messageId)) {
+          nonAssistantIds.add(messageId);
+        }
+        usedMessageIds.add(messageId);
         return;
       }
       if (event.type === EventType.TEXT_MESSAGE_END) {
@@ -152,8 +161,19 @@ export class A2AMiddlewareAgent extends AbstractAgent {
       }
     };
 
+    // takeUntil attaches this teardown before subscribing to orchestration,
+    // which can emit an invalid start synchronously.
+    const cancelled = new Observable<void>((subscriber) => {
+      const cancel = () => subscriber.next();
+      observer.add(cancel);
+      return () => observer.remove(cancel);
+    });
     return stream
-      .pipe(transformChunks(this.debugLogger), tap(markTextMessageAsPending))
+      .pipe(
+        transformChunks(this.debugLogger),
+        tap(markTextMessageAsPending),
+        takeUntil(cancelled),
+      )
       .subscribe({
         next: (event: BaseEvent) => {
           if (observer.closed) return;
@@ -167,8 +187,8 @@ export class A2AMiddlewareAgent extends AbstractAgent {
               "send_message_to_a2a_agent",
             )
           ) {
-            const { toolCallId, toolCallName, parentMessageId } =
-              event as ToolCallStartEvent;
+            const start = event as ToolCallStartEvent;
+            const { toolCallId, toolCallName, parentMessageId } = start;
             if (completedCallIds.has(toolCallId)) {
               failRun(
                 new Error(`Tool call "${toolCallId}" is already completed`),
@@ -180,11 +200,17 @@ export class A2AMiddlewareAgent extends AbstractAgent {
               streamedCalls.get(toolCallId)?.parentId;
             // A parentless replay of an unfinished call retains its owner.
             // New calls use the same fallback as the AG-UI client.
-            const requestedParent = parentMessageId || existingParent;
-            const parentId =
-              requestedParent && !nonAssistantIds.has(requestedParent)
-                ? requestedParent
-                : toolCallId;
+            let parentId = parentMessageId || existingParent;
+            if (!parentId || nonAssistantIds.has(parentId)) {
+              parentId = fallbackParents.get(toolCallId) ?? toolCallId;
+              while (
+                parentId !== existingParent &&
+                usedMessageIds.has(parentId)
+              ) {
+                parentId = randomUUID();
+              }
+              fallbackParents.set(toolCallId, parentId);
+            }
             if (existingParent !== undefined && existingParent !== parentId) {
               failRun(
                 new Error(
@@ -193,6 +219,7 @@ export class A2AMiddlewareAgent extends AbstractAgent {
               );
               return;
             }
+            usedMessageIds.add(parentId);
             pendingA2ACalls.add(toolCallId);
             streamedCalls.set(toolCallId, {
               parentId,
@@ -202,8 +229,13 @@ export class A2AMiddlewareAgent extends AbstractAgent {
                 metadata: structuredClone_(event.metadata),
               }),
             });
-            // Proxy the start event normally
-            observer.next(event);
+            // Keep the implicit parent when the call ID is available.
+            const forwardedStart: ToolCallStartEvent =
+              parentId !== parentMessageId &&
+              (parentMessageId || parentId !== toolCallId)
+                ? { ...start, parentMessageId: parentId }
+                : start;
+            observer.next(forwardedStart);
             return;
           }
 
@@ -238,7 +270,9 @@ export class A2AMiddlewareAgent extends AbstractAgent {
             event.type === EventType.TOOL_CALL_RESULT &&
             "toolCallId" in event
           ) {
-            const { toolCallId } = event as ToolCallResultEvent;
+            const { toolCallId, messageId } = event as ToolCallResultEvent;
+            usedMessageIds.add(messageId);
+            nonAssistantIds.add(messageId);
             completedCallIds.add(toolCallId);
             pendingA2ACalls.delete(toolCallId);
           }
@@ -334,17 +368,17 @@ export class A2AMiddlewareAgent extends AbstractAgent {
                     if (this.debug.enabled) {
                       console.debug("newMessage From a2a agent", newMessage);
                     }
-                    this.addMessage(newMessage);
-                    this.orchestrationAgent.addMessage(newMessage);
-
-                    const newEvent: ToolCallResultEvent = {
-                      type: EventType.TOOL_CALL_RESULT,
-                      toolCallId: toolCallId,
-                      messageId: newMessage.id,
-                      content: a2aResponse,
-                    };
-
-                    observer.next(newEvent);
+                    if (!observer.closed) {
+                      this.addMessage(newMessage);
+                      this.orchestrationAgent.addMessage(newMessage);
+                      const result: ToolCallResultEvent = {
+                        type: EventType.TOOL_CALL_RESULT,
+                        toolCallId: toolCallId,
+                        messageId: newMessage.id,
+                        content: a2aResponse,
+                      };
+                      observer.next(result);
+                    }
 
                     pendingA2ACalls.delete(toolCallId);
                     return {
@@ -371,12 +405,14 @@ export class A2AMiddlewareAgent extends AbstractAgent {
 
               Promise.all(callProms)
                 .then((delegations) => {
+                  if (observer.closed) return;
                   this.finishTextMessages(observer, pendingTextMessages);
                   observer.next({
                     type: EventType.RUN_FINISHED,
                     threadId: input.threadId,
                     runId: input.runId,
                   } as RunFinishedEvent);
+                  if (observer.closed) return;
 
                   // Keep calls with their results for orchestrators that
                   // resolve function names from the input, such as ADK 0.9.0.
@@ -467,6 +503,7 @@ export class A2AMiddlewareAgent extends AbstractAgent {
         let pendingA2ACalls = new Set<string>();
         const pendingTextMessages = new Set<string>();
         const agentCards = await this.agentCards;
+        if (observer.closed) return;
         const newSystemPrompt = createSystemPrompt(
           agentCards,
           this.instructions,

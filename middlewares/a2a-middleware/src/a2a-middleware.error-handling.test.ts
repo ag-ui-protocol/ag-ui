@@ -7,6 +7,7 @@ import {
   ReasoningEncryptedValueEvent,
   RunAgentInput,
   Message,
+  ToolCallStartEvent,
 } from "@ag-ui/client";
 import { A2AMiddlewareAgent } from "./index";
 
@@ -96,6 +97,37 @@ const collect = (agent: A2AMiddlewareAgent, input = makeInput()) =>
   );
 
 describe("A2AMiddlewareAgent error handling (issue #2444)", () => {
+  it("unsubscribes upstream during synchronous validation failure", async () => {
+    const orchestrationAgent = new StubOrchestrationAgent([]);
+    const teardown = vi.fn();
+    let closedAfterStart = false;
+    vi.spyOn(orchestrationAgent, "run").mockReturnValue(
+      new Observable<BaseEvent>((observer) => {
+        const [runStart, callStart] = orchestrationEvents();
+        observer.next(runStart);
+        observer.next(callStart);
+        closedAfterStart = observer.closed;
+        return teardown;
+      }),
+    );
+    const agent = new A2AMiddlewareAgent({ agentUrls: [], orchestrationAgent });
+    const input = makeInput();
+    input.messages.push(assistantMessageWithArgs("{}"), {
+      id: "completed-result",
+      role: "tool",
+      toolCallId: TOOL_CALL_ID,
+      content: "Previous result",
+    });
+
+    const result = await collect(agent, input);
+
+    expect(result.error).toMatchObject({
+      message: expect.stringMatching(/already completed/),
+    });
+    expect(closedAfterStart).toBe(true);
+    expect(teardown).toHaveBeenCalledOnce();
+  });
+
   it("surfaces a RUN_ERROR when the pending tool call arguments are malformed JSON", async () => {
     const agent = new A2AMiddlewareAgent({
       agentUrls: [],
@@ -252,6 +284,34 @@ describe("delegated call arguments (PNI-549)", () => {
     ],
     ["two calls without parent message IDs", [undefined, undefined]],
     ["a parent ID that belongs to a user message", ["user-request"]],
+    [
+      "an explicit parent and fallback that both match the user message ID",
+      [TOOL_CALL_ID],
+      true,
+      undefined,
+      { occupiedFallback: "user" as const },
+    ],
+    [
+      "a parentless call whose fallback matches the user message ID",
+      [undefined],
+      false,
+      undefined,
+      { occupiedFallback: "user" as const },
+    ],
+    [
+      "a parentless call whose fallback matches an earlier assistant message ID",
+      [undefined],
+      false,
+      undefined,
+      { occupiedFallback: "assistant" as const },
+    ],
+    [
+      "an explicit parent and fallback that match a streamed user message ID",
+      [TOOL_CALL_ID],
+      false,
+      undefined,
+      { occupiedFallback: "streamed user" as const },
+    ],
     ["metadata on a streamed call", ["finance-request"], true],
     [
       "an encrypted value streamed before a new call starts",
@@ -300,11 +360,13 @@ describe("delegated call arguments (PNI-549)", () => {
         encryptedBeforeStart,
         encryptedAfterEnd,
         completed,
+        occupiedFallback,
         rejected,
       }: {
         encryptedBeforeStart?: boolean;
         encryptedAfterEnd?: boolean;
         completed?: boolean;
+        occupiedFallback?: "user" | "assistant" | "streamed user";
         rejected?: RegExp;
       } = {},
     ) => {
@@ -345,9 +407,24 @@ describe("delegated call arguments (PNI-549)", () => {
         encryptedValue: "streamed-opaque-value",
       };
       const streamedEncryption = encryptedBeforeStart || encryptedAfterEnd;
+      const precedingEvents: BaseEvent[] = [];
+      if (occupiedFallback === "streamed user") {
+        precedingEvents.push(
+          {
+            type: EventType.TEXT_MESSAGE_START,
+            messageId: TOOL_CALL_ID,
+            role: "user",
+          } as BaseEvent,
+          {
+            type: EventType.TEXT_MESSAGE_END,
+            messageId: TOOL_CALL_ID,
+          } as BaseEvent,
+        );
+      }
       const orchestrationAgent = new StubOrchestrationAgent([
         events[0],
         ...(encryptedBeforeStart ? [encryptedEvent] : []),
+        ...precedingEvents,
         ...callEvents,
         ...(encryptedAfterEnd ? [encryptedEvent] : []),
         events[events.length - 1],
@@ -397,12 +474,12 @@ describe("delegated call arguments (PNI-549)", () => {
         });
         const input = makeInput();
         const userRequest = {
-          id: "user-request",
+          id: occupiedFallback === "user" ? TOOL_CALL_ID : "user-request",
           role: "user" as const,
           content: "Ask Finance for the reference.",
         };
         const earlierReply = {
-          id: "earlier-reply",
+          id: occupiedFallback === "assistant" ? TOOL_CALL_ID : "earlier-reply",
           role: "assistant" as const,
           content: "I'll ask Finance.",
         };
@@ -490,11 +567,25 @@ describe("delegated call arguments (PNI-549)", () => {
           ]);
           return;
         }
-        const assistantIds = parentIds.map((parentId, index) =>
-          parentId && parentId !== userRequest.id
-            ? parentId
-            : `call-${index + 1}`,
+        const forwardedStarts = result.events.filter(
+          (event): event is ToolCallStartEvent =>
+            event.type === EventType.TOOL_CALL_START,
         );
+        const assistantIds = parentIds.map((parentId, index) => {
+          if (occupiedFallback && index === 0) {
+            const forwarded = forwardedStarts[index];
+            expect(forwarded.toolCallId).toBe(TOOL_CALL_ID);
+            expect(forwarded.parentMessageId).toEqual(expect.any(String));
+            expect(forwarded.parentMessageId).not.toBe(TOOL_CALL_ID);
+            expect(forwarded.metadata).toEqual(
+              withMetadata ? eventMetadata[0] : undefined,
+            );
+            return forwarded.parentMessageId!;
+          }
+          return parentId && parentId !== userRequest.id
+            ? parentId
+            : `call-${index + 1}`;
+        });
         const expected = [...new Set(assistantIds)].flatMap((parentId) => {
           const callIds = assistantIds.flatMap((id, index) =>
             id === parentId ? [`call-${index + 1}`] : [],
