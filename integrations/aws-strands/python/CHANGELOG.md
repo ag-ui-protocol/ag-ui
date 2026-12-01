@@ -8,6 +8,18 @@
 - Count delivered audio in `MediaDropped.delivered`.
 - Keep the client's original attachment filenames (`metadata.filename` or `metadata.fileName`) in native persistence: the user message records each named image, document, video and delivered audio block under `metadata.custom["ag-ui"]["attachments"]`, which Strands stores with the message and keeps out of provider requests. The model-visible document name stays neutral.
 
+## 1.1.0 — 2026-12-01
+
+- Added support for run guidance v1 in Python.
+- Restored OpenBot fallback when capability discovery fails.
+- Run guidance is now restored before session snapshots.
+- Request authority is applied to leading tagged system rows; reserved context replaces the entire guidance snapshot.
+
+### Breaking changes
+
+- Reserved context now replaces the entire guidance snapshot rather than merging; re-verify guidance behavior.
+- Request authority applied to leading tagged system rows may change system prompt handling.
+
 ## 1.0.4 — 2026-11-11
 
 - Fixed run handling so each run is driven from a single task, allowing OpenTelemetry spans to detach correctly.
