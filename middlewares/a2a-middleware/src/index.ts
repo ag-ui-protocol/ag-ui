@@ -167,8 +167,6 @@ export class A2AMiddlewareAgent extends AbstractAgent {
             this.finishTextMessages(observer, pendingTextMessages);
 
             if (pendingA2ACalls.size > 0) {
-              const fallbackParentId = randomUUID();
-
               // Any failure while resolving the pending A2A calls has to
               // terminate the stream with an error. Otherwise the run hangs
               // without ever emitting a terminal event.
@@ -281,8 +279,9 @@ export class A2AMiddlewareAgent extends AbstractAgent {
 
                     pendingA2ACalls.delete(toolCallId);
                     return {
+                      // Use the same fallback identity as the AG-UI client.
                       parentId:
-                        streamedCall.start.parentMessageId || fallbackParentId,
+                        streamedCall.start.parentMessageId || toolCallId,
                       call: {
                         id: toolCallId,
                         type: "function",
@@ -308,8 +307,8 @@ export class A2AMiddlewareAgent extends AbstractAgent {
                     runId: input.runId,
                   } as RunFinishedEvent);
 
-                  // ADK resolves a result's function name from the matching
-                  // assistant call in this input, even when it has the call in session history.
+                  // Keep calls with their results for orchestrators that
+                  // resolve function names from the input, such as ADK 0.9.0.
                   const assistantMessages = input.messages.filter(
                     (message) => message.role === "assistant",
                   );

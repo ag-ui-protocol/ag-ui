@@ -49,13 +49,16 @@ type GuidanceSettings = {
 
 export class A2ADojoAgent extends A2AMiddlewareAgent {
   declare orchestrationAgent: HttpAgent;
+  private hasGuidanceRelay = false;
 
   constructor(config: A2AAgentConfig & { orchestrationAgent: HttpAgent }) {
     super(config);
   }
 
   override clone(): this {
-    return super.clone() as this;
+    const agent = super.clone() as this;
+    agent.hasGuidanceRelay = this.hasGuidanceRelay;
+    return agent;
   }
 
   override run(input: RunAgentInput) {
@@ -77,7 +80,6 @@ export class A2ADojoAgent extends A2AMiddlewareAgent {
   forRequest(request: Request, settings: GuidanceSettings): A2ADojoAgent {
     const agent = this.clone();
     const headers = new Headers(agent.orchestrationAgent.headers);
-    headers.delete("authorization");
     headers.delete(authorityHeader);
     const { token, orchestratorToken, trustedIngress } = settings;
     if (token && token === orchestratorToken) {
@@ -96,12 +98,13 @@ export class A2ADojoAgent extends A2AMiddlewareAgent {
       }
     }
     agent.orchestrationAgent.headers = Object.fromEntries(headers);
+    agent.hasGuidanceRelay = Boolean(orchestratorToken);
     return agent;
   }
 
   override async getCapabilities(): Promise<AgentCapabilities> {
+    if (!this.hasGuidanceRelay) return {};
     const { headers, url, fetch } = this.orchestrationAgent;
-    if (!new Headers(headers).has("authorization")) return {};
     const capabilityUrl = new URL(url);
     capabilityUrl.pathname = capabilityUrl.pathname.replace(
       /\/?$/,

@@ -93,6 +93,32 @@ test("A2A distinguishes authenticated proxy traffic from caller authority", () =
   );
 });
 
+test("A2A preserves configured gateway auth without treating it as a guidance relay", async () => {
+  const agent = new A2ADojoAgent({
+    agentUrls: [],
+    orchestrationAgent: new HttpAgent({
+      url: "http://orchestrator.test",
+      headers: {
+        Authorization: "Bearer gateway-credential",
+        "X-A2A-Guidance-Authority": "trusted",
+      },
+      fetch: async () => assert.fail("gateway auth must not enable discovery"),
+    }),
+  });
+
+  const gateway = agent.forRequest(request("Bearer caller-credential"), {});
+  const headers = new Headers(gateway.clone().orchestrationAgent.headers);
+  assert.equal(headers.get("authorization"), "Bearer gateway-credential");
+  assert.equal(headers.get("x-a2a-guidance-authority"), null);
+  assert.deepEqual(await gateway.getCapabilities(), {});
+
+  const relay = agent.forRequest(request(), settings);
+  assert.equal(
+    new Headers(relay.orchestrationAgent.headers).get("authorization"),
+    "Bearer service-credential",
+  );
+});
+
 test("A2A exposes v1 when its orchestrator declares v1 over the authenticated relay", async () => {
   const capabilityRequests: Array<[string, string | null]> = [];
   let capabilityResponse: Record<string, unknown> = {
@@ -114,7 +140,9 @@ test("A2A exposes v1 when its orchestrator declares v1 over the authenticated re
   });
   const trusted = agent.forRequest(request("Bearer edge-credential"), settings);
   assert.deepEqual(await agent.getCapabilities(), {});
-  assert.deepEqual(await trusted.getCapabilities(), { custom: capability });
+  assert.deepEqual(await trusted.clone().getCapabilities(), {
+    custom: capability,
+  });
   assert.deepEqual(capabilityRequests, [
     [
       "http://orchestrator.test/agent/capabilities",

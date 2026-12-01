@@ -72,15 +72,15 @@ const makeInput = (): RunAgentInput =>
  * completion or error. Rejects if the stream neither completes nor errors,
  * which is the "hang" symptom of issue #2444.
  */
-const collect = (agent: A2AMiddlewareAgent, timeoutMs = 2000) =>
+const collect = (agent: A2AMiddlewareAgent, input = makeInput()) =>
   new Promise<{ events: BaseEvent[]; error?: unknown; completed: boolean }>(
     (resolve, reject) => {
       const events: BaseEvent[] = [];
       const timer = setTimeout(
         () => reject(new Error("stream neither completed nor errored (hang)")),
-        timeoutMs,
+        2000,
       );
-      agent.run(makeInput()).subscribe({
+      agent.run(input).subscribe({
         next: (event) => events.push(event),
         error: (error) => {
           clearTimeout(timer);
@@ -249,6 +249,7 @@ describe("delegated call arguments (PNI-549)", () => {
       "calls in separate assistant messages",
       ["finance-request", "second-request"],
     ],
+    ["two calls without parent message IDs", [undefined, undefined]],
   ])(
     "keeps the assistant calls and A2A results together for %s",
     async (_, parentIds) => {
@@ -314,13 +315,23 @@ describe("delegated call arguments (PNI-549)", () => {
           agentUrls: ["https://finance.example"],
           orchestrationAgent,
         });
-        const result = await collect(agent);
+        const input = makeInput();
+        const earlierReply = {
+          id: "earlier-reply",
+          role: "assistant" as const,
+          content: "I'll ask Finance.",
+        };
+        input.messages.push({ ...earlierReply });
+        const result = await collect(agent, input);
 
         expect(result.completed).toBe(true);
         expect(send).toHaveBeenCalledTimes(parentIds.length);
         expect(continuation).toHaveBeenCalledTimes(1);
-        const expected = [...new Set(parentIds)].flatMap((parentId) => {
-          const callIds = parentIds.flatMap((id, index) =>
+        const assistantIds = parentIds.map(
+          (parentId, index) => parentId ?? `call-${index + 1}`,
+        );
+        const expected = [...new Set(assistantIds)].flatMap((parentId) => {
+          const callIds = assistantIds.flatMap((id, index) =>
             id === parentId ? [`call-${index + 1}`] : [],
           );
           return [
@@ -341,9 +352,10 @@ describe("delegated call arguments (PNI-549)", () => {
             })),
           ];
         });
-        expect(continuation.mock.calls[0][0].messages.slice(1)).toEqual(
-          expected,
-        );
+        expect(continuation.mock.calls[0][0].messages.slice(1)).toEqual([
+          earlierReply,
+          ...expected,
+        ]);
       } finally {
         vi.unstubAllGlobals();
       }

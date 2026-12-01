@@ -59,7 +59,7 @@ guidance_enabled = bool(proxy_token)
 
 orchestrator_agent = LlmAgent(
     name="OrchestratorAgent",
-    model="gemini-2.5-flash",
+    model="gemini-3.8-flash",
     instruction=orchestrator_instruction,
     # The A2A middleware adds send_message_to_a2a_agent as a client tool.
     tools=[AGUIToolset()],
