@@ -71,6 +71,7 @@ from .session import SessionWorker
 from .loopback_mcp import LoopbackMcpServer
 from .utils import recovery_user_messages
 from .recovery import unresolved_tool_uses, historical_tool_results, SessionBinding, RecoveryRun
+from .run_guidance import append_prompt, prepare_run_guidance
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +104,7 @@ class ClaudeAgentAdapter:
         execution_profile: str = "default",
         defer_tools: tuple[str, ...] = (),
         native_child_recovery=None,
+        run_guidance: bool = False,
     ):
         self.name = name
         self.description = description
@@ -116,6 +118,7 @@ class ClaudeAgentAdapter:
         self._execution_profile = execution_profile
         self._defer_tools = defer_tools
         self._native_child_recovery = native_child_recovery
+        self._run_guidance = run_guidance
         self._max_workers = max_workers
         self._worker_ttl_seconds = worker_ttl_seconds
         self._query_timeout_seconds = query_timeout_seconds
@@ -277,9 +280,15 @@ class ClaudeAgentAdapter:
         self._per_thread_state.pop(thread_id, None)
         self._drop_thread_results(thread_id)
 
-    async def run(self, input_data: RunAgentInput) -> AsyncIterator[BaseEvent]:
-        """Run the agent and yield AG-UI events."""
+    async def run(
+        self, input_data: RunAgentInput, *, trusted_guidance: bool = False,
+    ) -> AsyncIterator[BaseEvent]:
+        """Run the agent. Only a host that has authorized this run may set trusted_guidance."""
         from .utils import process_messages
+
+        guidance = ""
+        if self._run_guidance:
+            input_data, guidance = prepare_run_guidance(input_data, trusted=trusted_guidance)
 
         thread_id = input_data.thread_id or str(uuid.uuid4())
         run_id = input_data.run_id or str(uuid.uuid4())
@@ -365,6 +374,10 @@ class ClaudeAgentAdapter:
                 profile = binding.profile if binding else self._execution_profile
                 profile_options = await self._resolve_profile(profile) if self._resolve_profile else {}
                 options = self.build_options(input_data, thread_id=thread_id, profile_options=profile_options)
+                if self._run_guidance:
+                    options.system_prompt = append_prompt(
+                        options.system_prompt, guidance, cwd=options.cwd, refresh=True,
+                    )
                 options.resume = binding.session_id if binding else (requested or options.resume)
                 options.session_id = None if options.resume else (options.session_id or str(uuid.uuid4()))
                 proxy = options.mcp_servers.get(AG_UI_MCP_SERVER_NAME) if isinstance(options.mcp_servers, dict) else None
@@ -389,7 +402,10 @@ class ClaudeAgentAdapter:
                     raise RuntimeError(result.get("result") or "SDK run failed")
                 yield RunFinishedEvent(type=EventType.RUN_FINISHED, thread_id=thread_id, run_id=run_id, **({"outcome": native.outcome} if native.outcome else {}))
                 return
-            if (self._session_binding_store is not None or input_data.tools or self._defer_tools
+            # A live ClaudeSDKClient cannot change its startup prompt. Use the
+            # existing fresh-worker resume path even for runs without tools.
+            if (self._run_guidance or self._session_binding_store is not None
+                    or input_data.tools or self._defer_tools
                     or thread_id in self._memory_bindings or getattr(input_data, 'resume', None)
                     or (input_data.messages and input_data.messages[-1].role == 'tool')):
                 from copy import deepcopy
@@ -415,6 +431,10 @@ class ClaudeAgentAdapter:
                 restored_input = input_data.model_copy(update={'tools': [Tool.model_validate(tool) for tool in tools]})
                 options = self.build_options(restored_input, thread_id=thread_id, profile_options=profile_options,
                                              resolve_frontend_result=lambda name, args: recovery.resolve_frontend_result(name, args))
+                if self._run_guidance:
+                    options.system_prompt = append_prompt(
+                        options.system_prompt, guidance, cwd=options.cwd, refresh=True,
+                    )
                 native_history = None
                 async def load_native_history():
                     from claude_agent_sdk import get_session_messages, get_session_messages_from_store
@@ -814,8 +834,11 @@ class ClaudeAgentAdapter:
         if input_data:
             addendum = build_state_context_addendum(input_data)
             if addendum:
-                base = merged_kwargs.get("system_prompt", "") or ""
-                merged_kwargs["system_prompt"] = f"{base}\n\n{addendum}" if base else addendum
+                base = merged_kwargs.get("system_prompt")
+                if self._run_guidance:
+                    merged_kwargs["system_prompt"] = append_prompt(base, addendum, cwd=merged_kwargs.get("cwd"))
+                else:
+                    merged_kwargs["system_prompt"] = f"{base}\n\n{addendum}" if base else addendum
                 logger.debug(f"Appended state/context ({len(addendum)} chars) to system_prompt")
         
         # Ensure ag_ui tools are always allowed (frontend tools + state management)

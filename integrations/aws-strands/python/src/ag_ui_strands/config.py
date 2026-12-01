@@ -370,6 +370,13 @@ class StrandsAgentConfig:
     history never holds audio its model would reject on every later turn.
     Audio also needs strands-agents 1.53.0+, whatever this says.
     """
+    run_guidance: bool = False
+    """Apply the OpenBot per-run guidance contract to a single agent with a stateless model.
+
+    A trusted transport may authorize instruction-channel guidance on each
+    run. Anonymous runs receive the role as transient user text. Existing
+    adapters keep ordinary context behavior unless they opt in.
+    """
 
     def __post_init__(self) -> None:
         if self.subagent_visibility not in SUBAGENT_VISIBILITIES:

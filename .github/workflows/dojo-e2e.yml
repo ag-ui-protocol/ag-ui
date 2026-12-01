@@ -552,6 +552,12 @@ jobs:
         if: ${{ matrix.suite == 'a2a-middleware' && !inputs.published }}
         run: pnpm exec nx run demo-viewer:test:a2a-run-guidance
 
+      - name: Verify Pydantic AI run guidance
+        if: ${{ matrix.suite == 'pydantic-ai' }}
+        working-directory: integrations/pydantic-ai/python/examples
+        # Published mode has already synced the selected releases during prep.
+        run: uv run --no-sync python -m unittest discover -s tests
+
       # A source override in the server (e.g. a sys.path insert) would keep a
       # Python lane on repo code while the report credits the PyPI release.
       - name: Verify the lane runs the installed releases
