@@ -250,18 +250,27 @@ describe("delegated call arguments (PNI-549)", () => {
       ["finance-request", "second-request"],
     ],
     ["two calls without parent message IDs", [undefined, undefined]],
+    ["a parent ID that belongs to a user message", ["user-request"]],
+    ["metadata on a streamed call", ["finance-request"], true],
   ])(
     "keeps the assistant calls and A2A results together for %s",
-    async (_, parentIds) => {
+    async (_, parentIds, withMetadata = false) => {
       const args = JSON.stringify({
         agentName: "Finance Agent",
         task: "Find the reference",
       });
       const events = streamedArgsEvents(args);
+      const eventMetadata = [
+        { traceId: "finance-1", phase: "start", detail: { initial: true } },
+        { phase: "args", detail: { latest: true } },
+        { chunkCount: 2 },
+        { phase: "end", finishReason: "stop" },
+      ];
       const callEvents = parentIds.flatMap((parentMessageId, index) =>
-        events.slice(1, -1).map((event) => ({
+        events.slice(1, -1).map((event, eventIndex) => ({
           ...event,
           toolCallId: `call-${index + 1}`,
+          ...(withMetadata ? { metadata: eventMetadata[eventIndex] } : {}),
           ...(event.type === EventType.TOOL_CALL_START
             ? { parentMessageId }
             : {}),
@@ -316,19 +325,26 @@ describe("delegated call arguments (PNI-549)", () => {
           orchestrationAgent,
         });
         const input = makeInput();
+        const userRequest = {
+          id: "user-request",
+          role: "user" as const,
+          content: "Ask Finance for the reference.",
+        };
         const earlierReply = {
           id: "earlier-reply",
           role: "assistant" as const,
           content: "I'll ask Finance.",
         };
-        input.messages.push({ ...earlierReply });
+        input.messages.push({ ...userRequest }, { ...earlierReply });
         const result = await collect(agent, input);
 
         expect(result.completed).toBe(true);
         expect(send).toHaveBeenCalledTimes(parentIds.length);
         expect(continuation).toHaveBeenCalledTimes(1);
-        const assistantIds = parentIds.map(
-          (parentId, index) => parentId ?? `call-${index + 1}`,
+        const assistantIds = parentIds.map((parentId, index) =>
+          parentId && parentId !== userRequest.id
+            ? parentId
+            : `call-${index + 1}`,
         );
         const expected = [...new Set(assistantIds)].flatMap((parentId) => {
           const callIds = assistantIds.flatMap((id, index) =>
@@ -342,6 +358,17 @@ describe("delegated call arguments (PNI-549)", () => {
                 id,
                 type: "function",
                 function: { name: TOOL_NAME, arguments: args },
+                ...(withMetadata
+                  ? {
+                      metadata: {
+                        traceId: "finance-1",
+                        phase: "end",
+                        detail: { latest: true },
+                        chunkCount: 2,
+                        finishReason: "stop",
+                      },
+                    }
+                  : {}),
               })),
             },
             ...callIds.map((toolCallId) => ({
@@ -353,6 +380,7 @@ describe("delegated call arguments (PNI-549)", () => {
           ];
         });
         expect(continuation.mock.calls[0][0].messages.slice(1)).toEqual([
+          userRequest,
           earlierReply,
           ...expected,
         ]);

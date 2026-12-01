@@ -7,9 +7,13 @@ import {
   RunAgentInput,
   ToolCallResultEvent,
   ToolCall,
+  Metadata,
   Message,
   ToolCallStartEvent,
   ToolCallArgsEvent,
+  ToolCallEndEvent,
+  mergeMetadata,
+  structuredClone_,
   transformChunks,
   RunFinishedEvent,
   RunErrorEvent,
@@ -93,13 +97,13 @@ export class A2AMiddlewareAgent extends AbstractAgent {
     }>,
     input: RunAgentInput,
   ): any {
-    // The arguments of each delegated call, collected from this stream's own
-    // TOOL_CALL_ARGS. Reading them back from `this.messages` instead needed a
+    // The arguments and metadata of each delegated call, collected from this
+    // stream's own events. Reading them back from `this.messages` instead needed a
     // second subscription to apply the events, which re-ran the orchestrator
     // and raced the RUN_FINISHED below (PNI-549).
     const streamedCalls = new Map<
       string,
-      { start: ToolCallStartEvent; args: string }
+      { start: ToolCallStartEvent; args: string; metadata?: Metadata }
     >();
 
     const markTextMessageAsPending = (event: BaseEvent) => {
@@ -133,6 +137,9 @@ export class A2AMiddlewareAgent extends AbstractAgent {
             streamedCalls.set(event.toolCallId as string, {
               start: event as ToolCallStartEvent,
               args: "",
+              ...(event.metadata !== undefined && {
+                metadata: structuredClone_(event.metadata),
+              }),
             });
             // Proxy the start event normally
             observer.next(event);
@@ -140,14 +147,22 @@ export class A2AMiddlewareAgent extends AbstractAgent {
           }
 
           if (
-            event.type === EventType.TOOL_CALL_ARGS &&
-            streamedCalls.has((event as ToolCallArgsEvent).toolCallId)
+            event.type === EventType.TOOL_CALL_ARGS ||
+            event.type === EventType.TOOL_CALL_END
           ) {
-            const { toolCallId, delta } = event as ToolCallArgsEvent;
-            const call = streamedCalls.get(toolCallId)!;
-            call.args += delta;
-            observer.next(event);
-            return;
+            const callEvent = event as ToolCallArgsEvent | ToolCallEndEvent;
+            const call = streamedCalls.get(callEvent.toolCallId);
+            if (call) {
+              if (callEvent.type === EventType.TOOL_CALL_ARGS) {
+                call.args += callEvent.delta;
+              }
+              if (callEvent.metadata !== undefined) {
+                call.metadata = mergeMetadata(
+                  call.metadata,
+                  structuredClone_(callEvent.metadata),
+                );
+              }
+            }
           }
 
           // Handle tool call result events for send_message_to_a2a_agent
@@ -289,6 +304,9 @@ export class A2AMiddlewareAgent extends AbstractAgent {
                           name: streamedCall.start.toolCallName,
                           arguments: toolArgs,
                         },
+                        ...(streamedCall.metadata !== undefined && {
+                          metadata: streamedCall.metadata,
+                        }),
                       } satisfies ToolCall,
                       result: newMessage,
                     };
@@ -315,20 +333,31 @@ export class A2AMiddlewareAgent extends AbstractAgent {
                   const assistantsById = new Map(
                     assistantMessages.map((message) => [message.id, message]),
                   );
-                  const callParents = new Map(
+                  const nonAssistantIds = new Set(
+                    input.messages
+                      .filter((message) => message.role !== "assistant")
+                      .map((message) => message.id),
+                  );
+                  const callsById = new Map(
                     assistantMessages.flatMap(
                       (message) =>
                         message.toolCalls?.map(
-                          (call) => [call.id, message.id] as const,
+                          (call) =>
+                            [
+                              call.id,
+                              { assistantId: message.id, call },
+                            ] as const,
                         ) ?? [],
                     ),
                   );
                   const continuation = new Map<string, Message[]>();
                   for (const { parentId, call, result } of delegations) {
-                    const existingParent = callParents.get(call.id);
-                    const assistantId = existingParent ?? parentId;
+                    const existing = callsById.get(call.id);
+                    const assistantId =
+                      existing?.assistantId ??
+                      (nonAssistantIds.has(parentId) ? call.id : parentId);
                     const group = continuation.get(assistantId) ?? [];
-                    if (!existingParent) {
+                    if (!existing) {
                       let assistant = assistantsById.get(assistantId);
                       if (!assistant) {
                         assistant = {
@@ -343,7 +372,12 @@ export class A2AMiddlewareAgent extends AbstractAgent {
                         ...(assistant.toolCalls ?? []),
                         call,
                       ];
-                      callParents.set(call.id, assistantId);
+                      callsById.set(call.id, { assistantId, call });
+                    } else if (call.metadata !== undefined) {
+                      existing.call.metadata = mergeMetadata(
+                        existing.call.metadata,
+                        call.metadata,
+                      );
                     }
                     group.push(result);
                     continuation.set(assistantId, group);
