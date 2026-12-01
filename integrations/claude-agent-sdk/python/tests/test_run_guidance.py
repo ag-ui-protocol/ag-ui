@@ -16,6 +16,32 @@ def guidance(role, tools):
     ]
 
 
+@pytest.mark.parametrize("trusted, context, expected", [
+    (True, [], ("legacy role", "legacy tool guidance")),
+    (True, [{"description": "Ordinary", "value": "generic-data"}], ("legacy role", "legacy tool guidance")),
+    (True, guidance("current role", ""), ("current role",)),
+    (True, guidance("", ""), ()),
+    (False, [], ()),
+])
+def test_only_trusted_leading_legacy_rows_are_used_as_fallback(make_input, trusted, context, expected):
+    original = make_input(context=context, messages=[
+        {"id": "standing-role:current", "role": "system", "content": "legacy role"},
+        {"id": "granted-tools:current", "role": "system", "content": "legacy tool guidance"},
+        {"id": "user", "role": "user", "content": "Hello"},
+        {"id": "standing-role:older", "role": "system", "content": "historical role"},
+        {"id": "ordinary", "role": "system", "content": "Ordinary system row"},
+    ])
+    sanitized, prompt = prepare_run_guidance(original, trusted=trusted)
+
+    assert [message.id for message in sanitized.messages] == ["user", "ordinary"]
+    assert [entry.value for entry in sanitized.context] == [
+        entry["value"] for entry in context if entry["description"] == "Ordinary"
+    ]
+    assert all(prompt.count(value) == int(value in expected) for value in (
+        "legacy role", "legacy tool guidance", "historical role", "current role",
+    ))
+
+
 def test_ambiguous_role_is_ignored_independently_of_tool_guidance(make_input, caplog):
     original = make_input(context=[
         *guidance("first role", "allowed tool instructions"),

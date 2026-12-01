@@ -41,10 +41,12 @@ whose ingress is already restricted to authorized callers can set
 Run public and restricted deployments with separate session storage.
 
 `/agentic_chat` applies the authorized standing role and tool guidance from the
-current AG-UI `context` to Claude's system prompt. Omitting either entry clears
-that entry on the next model request. The preview discards reserved entries on
-anonymous requests and does not advertise `openbot.runGuidance` v1. A refreshed
-prompt can affect prompt caching and preserved thinking on resumed sessions.
+current AG-UI `context` to Claude's system prompt. When the request has no
+reserved context entries, a trusted caller can supply these values in leading
+system messages tagged `standing-role:` and `granted-tools:`. Each call uses the
+current request's guidance, so leaving a value out of the active format clears
+it. The preview discards reserved guidance on anonymous requests and does not
+advertise `openbot.runGuidance` v1.
 
 Run guidance restarts the Claude worker when it resumes a thread so it can use
 that run's prompt. Keep Claude session persistence enabled. If you set
@@ -52,6 +54,17 @@ that run's prompt. Keep Claude session persistence enabled. If you set
 worker so the adapter can find the saved session.
 Guided resumes use the original session. They reject fork, rewind, and
 continue-latest options.
+
+Claude Code records the outbound system prompt in `api-request-shape` entries
+in its native session files, including the role and tool guidance active on
+each request. A configured SDK session store also receives those records. The
+adapter omits reserved guidance from its AG-UI message snapshots.
+
+A change to the role, tool guidance, ordinary context, or state can change
+the system prompt on resume. Under strict thinking-prefix checks this can
+invalidate all earlier thinking bound to the old system prompt. If Anthropic
+rejects the request, the CLI can retry without those earlier blocks. The
+prompt change can also prevent cache reuse. [Anthropic's thinking prefix checks](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)
 
 #### Anonymous role gateway experiment
 
