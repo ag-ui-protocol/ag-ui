@@ -548,6 +548,10 @@ jobs:
           fi
           node ./scripts/prep-dojo-everything.js --only "$SERVICES"
 
+      - name: Check A2A request authority
+        if: ${{ matrix.suite == 'a2a-middleware' && !inputs.published }}
+        run: pnpm exec nx run demo-viewer:test:a2a-run-guidance
+
       # A source override in the server (e.g. a sys.path insert) would keep a
       # Python lane on repo code while the report credits the PyPI release.
       - name: Verify the lane runs the installed releases

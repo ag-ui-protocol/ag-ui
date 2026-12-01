@@ -1,10 +1,12 @@
 import {
   AbstractAgent,
   AgentConfig,
+  AssistantMessage,
   BaseEvent,
   EventType,
   RunAgentInput,
   ToolCallResultEvent,
+  ToolCall,
   Message,
   ToolCallStartEvent,
   ToolCallArgsEvent,
@@ -95,7 +97,10 @@ export class A2AMiddlewareAgent extends AbstractAgent {
     // TOOL_CALL_ARGS. Reading them back from `this.messages` instead needed a
     // second subscription to apply the events, which re-ran the orchestrator
     // and raced the RUN_FINISHED below (PNI-549).
-    const streamedArgs = new Map<string, string>();
+    const streamedCalls = new Map<
+      string,
+      { start: ToolCallStartEvent; args: string }
+    >();
 
     const markTextMessageAsPending = (event: BaseEvent) => {
       if (event.type === EventType.TEXT_MESSAGE_START) {
@@ -125,7 +130,10 @@ export class A2AMiddlewareAgent extends AbstractAgent {
           ) {
             // Track this as a pending A2A call
             pendingA2ACalls.add(event.toolCallId as string);
-            streamedArgs.set(event.toolCallId as string, "");
+            streamedCalls.set(event.toolCallId as string, {
+              start: event as ToolCallStartEvent,
+              args: "",
+            });
             // Proxy the start event normally
             observer.next(event);
             return;
@@ -133,10 +141,11 @@ export class A2AMiddlewareAgent extends AbstractAgent {
 
           if (
             event.type === EventType.TOOL_CALL_ARGS &&
-            streamedArgs.has((event as ToolCallArgsEvent).toolCallId)
+            streamedCalls.has((event as ToolCallArgsEvent).toolCallId)
           ) {
             const { toolCallId, delta } = event as ToolCallArgsEvent;
-            streamedArgs.set(toolCallId, streamedArgs.get(toolCallId) + delta);
+            const call = streamedCalls.get(toolCallId)!;
+            call.args += delta;
             observer.next(event);
             return;
           }
@@ -158,8 +167,7 @@ export class A2AMiddlewareAgent extends AbstractAgent {
             this.finishTextMessages(observer, pendingTextMessages);
 
             if (pendingA2ACalls.size > 0) {
-              // Array to collect all new tool result messages
-              const newToolMessages: Message[] = [];
+              const fallbackParentId = randomUUID();
 
               // Any failure while resolving the pending A2A calls has to
               // terminate the stream with an error. Otherwise the run hangs
@@ -186,8 +194,9 @@ export class A2AMiddlewareAgent extends AbstractAgent {
               const callProms = [...pendingA2ACalls].map(async (toolCallId) => {
                 // Messages a caller seeded before the run can carry the call
                 // too, when the stream itself sent no arguments.
+                const streamedCall = streamedCalls.get(toolCallId)!;
                 const toolArgs =
-                  streamedArgs.get(toolCallId) ||
+                  streamedCall.args ||
                   this.messages
                     .filter((message) => message.role === "assistant")
                     .flatMap((message) => message.toolCalls || [])
@@ -261,9 +270,6 @@ export class A2AMiddlewareAgent extends AbstractAgent {
                     this.addMessage(newMessage);
                     this.orchestrationAgent.addMessage(newMessage);
 
-                    // Collect the message so we can add it to input.messages
-                    newToolMessages.push(newMessage);
-
                     const newEvent: ToolCallResultEvent = {
                       type: EventType.TOOL_CALL_RESULT,
                       toolCallId: toolCallId,
@@ -274,6 +280,19 @@ export class A2AMiddlewareAgent extends AbstractAgent {
                     observer.next(newEvent);
 
                     pendingA2ACalls.delete(toolCallId);
+                    return {
+                      parentId:
+                        streamedCall.start.parentMessageId || fallbackParentId,
+                      call: {
+                        id: toolCallId,
+                        type: "function",
+                        function: {
+                          name: streamedCall.start.toolCallName,
+                          arguments: toolArgs,
+                        },
+                      } satisfies ToolCall,
+                      result: newMessage,
+                    };
                   })
                   .finally(() => {
                     pendingA2ACalls.delete(toolCallId as string);
@@ -281,7 +300,7 @@ export class A2AMiddlewareAgent extends AbstractAgent {
               });
 
               Promise.all(callProms)
-                .then(() => {
+                .then((delegations) => {
                   this.finishTextMessages(observer, pendingTextMessages);
                   observer.next({
                     type: EventType.RUN_FINISHED,
@@ -289,11 +308,50 @@ export class A2AMiddlewareAgent extends AbstractAgent {
                     runId: input.runId,
                   } as RunFinishedEvent);
 
-                  // Add all tool result messages to input.messages BEFORE triggering new run
-                  // This ensures the orchestrator sees the tool results in its context
-                  newToolMessages.forEach((msg) => {
-                    input.messages.push(msg);
-                  });
+                  // ADK resolves a result's function name from the matching
+                  // assistant call in this input, even when it has the call in session history.
+                  const assistantMessages = input.messages.filter(
+                    (message) => message.role === "assistant",
+                  );
+                  const assistantsById = new Map(
+                    assistantMessages.map((message) => [message.id, message]),
+                  );
+                  const callParents = new Map(
+                    assistantMessages.flatMap(
+                      (message) =>
+                        message.toolCalls?.map(
+                          (call) => [call.id, message.id] as const,
+                        ) ?? [],
+                    ),
+                  );
+                  const continuation = new Map<string, Message[]>();
+                  for (const { parentId, call, result } of delegations) {
+                    const existingParent = callParents.get(call.id);
+                    const assistantId = existingParent ?? parentId;
+                    const group = continuation.get(assistantId) ?? [];
+                    if (!existingParent) {
+                      let assistant = assistantsById.get(assistantId);
+                      if (!assistant) {
+                        assistant = {
+                          id: assistantId,
+                          role: "assistant",
+                          toolCalls: [],
+                        } satisfies AssistantMessage;
+                        assistantsById.set(assistantId, assistant);
+                        group.push(assistant);
+                      }
+                      assistant.toolCalls = [
+                        ...(assistant.toolCalls ?? []),
+                        call,
+                      ];
+                      callParents.set(call.id, assistantId);
+                    }
+                    group.push(result);
+                    continuation.set(assistantId, group);
+                  }
+                  for (const group of continuation.values()) {
+                    input.messages.push(...group);
+                  }
 
                   this.triggerNewRun(
                     observer,

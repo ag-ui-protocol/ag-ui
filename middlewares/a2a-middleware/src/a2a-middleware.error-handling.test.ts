@@ -238,6 +238,117 @@ describe("delegated call arguments (PNI-549)", () => {
     expect((runError as any)?.message).toMatch(/missing-agent/);
     expect(orchestrationAgent.subscriptions).toBe(1);
   });
+
+  it.each([
+    ["a single call", ["finance-request"]],
+    [
+      "parallel calls in the same assistant message",
+      ["finance-request", "finance-request"],
+    ],
+    [
+      "calls in separate assistant messages",
+      ["finance-request", "second-request"],
+    ],
+  ])(
+    "keeps the assistant calls and A2A results together for %s",
+    async (_, parentIds) => {
+      const args = JSON.stringify({
+        agentName: "Finance Agent",
+        task: "Find the reference",
+      });
+      const events = streamedArgsEvents(args);
+      const callEvents = parentIds.flatMap((parentMessageId, index) =>
+        events.slice(1, -1).map((event) => ({
+          ...event,
+          toolCallId: `call-${index + 1}`,
+          ...(event.type === EventType.TOOL_CALL_START
+            ? { parentMessageId }
+            : {}),
+        })),
+      );
+      const orchestrationAgent = new StubOrchestrationAgent([
+        events[0],
+        ...callEvents,
+        events[events.length - 1],
+      ]);
+      const finish = new StubOrchestrationAgent([
+        { type: EventType.RUN_STARTED, threadId: "t1", runId: "r1" },
+        { type: EventType.RUN_FINISHED, threadId: "t1", runId: "r1" },
+      ]);
+      const continuation = vi.fn((input: RunAgentInput) => finish.run(input));
+      const firstRun = orchestrationAgent.run.bind(orchestrationAgent);
+      vi.spyOn(orchestrationAgent, "run")
+        .mockImplementationOnce(firstRun)
+        .mockImplementation(continuation);
+      const card = {
+        name: "Finance Agent",
+        description: "Finance",
+        url: "https://finance.example",
+        version: "1.0.0",
+        capabilities: {},
+        defaultInputModes: ["text"],
+        defaultOutputModes: ["text"],
+        skills: [],
+      };
+      const reply = {
+        jsonrpc: "2.0",
+        result: {
+          kind: "message",
+          messageId: "finance-reply",
+          role: "agent",
+          parts: [{ kind: "text", text: "FIN-4242" }],
+        },
+      };
+      const send = vi.fn((body: string) =>
+        Response.json({ ...reply, id: JSON.parse(body).id }),
+      );
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((_url, init) =>
+          init?.method === "POST" ? send(init.body) : Response.json(card),
+        ),
+      );
+
+      try {
+        const agent = new A2AMiddlewareAgent({
+          agentUrls: ["https://finance.example"],
+          orchestrationAgent,
+        });
+        const result = await collect(agent);
+
+        expect(result.completed).toBe(true);
+        expect(send).toHaveBeenCalledTimes(parentIds.length);
+        expect(continuation).toHaveBeenCalledTimes(1);
+        const expected = [...new Set(parentIds)].flatMap((parentId) => {
+          const callIds = parentIds.flatMap((id, index) =>
+            id === parentId ? [`call-${index + 1}`] : [],
+          );
+          return [
+            {
+              id: parentId,
+              role: "assistant",
+              toolCalls: callIds.map((id) => ({
+                id,
+                type: "function",
+                function: { name: TOOL_NAME, arguments: args },
+              })),
+            },
+            ...callIds.map((toolCallId) => ({
+              id: expect.any(String),
+              role: "tool",
+              toolCallId,
+              content: "FIN-4242",
+            })),
+          ];
+        });
+        expect(continuation.mock.calls[0][0].messages.slice(1)).toEqual(
+          expected,
+        );
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
 });
 
 describe("debug logging", () => {
