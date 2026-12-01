@@ -13,7 +13,8 @@ from fastapi import Depends, FastAPI, HTTPException
 from litellm import ModelResponse
 
 from agents import agentic_chat, interrupt_flow
-from ag_ui_crewai import add_crewai_flow_fastapi_endpoint
+from agents.conversational import CONVERSATIONAL_FLOW_TYPES
+from ag_ui_crewai import add_crewai_flow_fastapi_endpoint, endpoint
 from ag_ui_crewai._checkpoint import build_checkpoint_kwargs
 
 
@@ -283,6 +284,29 @@ async def test_opt_out_keeps_legacy_behavior_and_skips_capability(model_calls):
         assert_success(events)
         assert_guidance(model_calls[-1]["messages"], "legacy", role=[], tools=["system"])
         assert_guidance(model_calls[-1]["messages"], "context", role=[], tools=[])
+
+
+@pytest.mark.parametrize("conversational", [False, True], ids=["regular", "conversational"])
+async def test_guidance_disabled_supports_legacy_input_wrapper(monkeypatch, model_calls, conversational):
+    prepare_inputs = endpoint.crewai_prepare_inputs
+
+    def prepare(*, state, messages, tools, context=None, forwarded_props=None):
+        # OpenBot's bundled CrewAI engines wrap this helper with the 1.0 signature.
+        return prepare_inputs(
+            state=state, messages=messages, tools=tools, context=context,
+            forwarded_props=forwarded_props,
+        )
+
+    monkeypatch.setattr(endpoint, "crewai_prepare_inputs", prepare)
+    if conversational:
+        flow = CONVERSATIONAL_FLOW_TYPES["agentic_chat"]()
+    else:
+        flow = agentic_chat.AgenticChatFlow()
+    async with client_for(flow, conversational=conversational, enable_run_guidance=False) as client:
+        events = await post(client, run_input())
+
+    assert_success(events)
+    assert len(model_calls) == 1
 
 
 async def test_concurrent_trusted_and_public_requests_do_not_share_guidance(monkeypatch, model_calls):
