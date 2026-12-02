@@ -5,8 +5,10 @@ CLIs (Claude Code, Kiro CLI, Codex, and others) as real processes in tmux and se
 `POST /agui/v1/run`. When one of those CLIs stops at a permission prompt, CAO reports it as an
 AG-UI interrupt, and the answer you give in the browser is typed into that CLI.
 
-This integration is **local only**. Nothing is hosted and no CI lane runs it, because it needs
-a real CLI that is logged in on your machine. In the Dojo it backs one page, **Tool Approval**.
+This integration is **local only**. Nothing is hosted, and CI never runs real CAO or a coding CLI,
+because those need a CLI that is logged in on your machine. CI runs the Dojo page against a stub
+of CAO's run endpoint instead (see [Check it yourself](#check-it-yourself)). In the Dojo it backs
+one page, **Tool Approval**.
 The other standard Dojo features are left out because CAO can't genuinely back them yet.
 
 ## How the demo works
@@ -32,8 +34,11 @@ what is being asked.
 - macOS or Linux, with `tmux`, `curl` and [`uv`](https://docs.astral.sh/uv/)
 - Python 3.11 or later for CAO (`uv` downloads one if none is installed)
 - Node.js 22 and `pnpm` (see the [Dojo README](../../apps/dojo/README.md))
-- [Claude Code](https://docs.anthropic.com/en/docs/claude-code), installed and logged in
-  (`claude` works in a terminal). The demo uses the `haiku` model and costs a few hundred tokens.
+- [Claude Code](https://docs.anthropic.com/en/docs/claude-code), installed, logged in, and past its
+  first-run setup: run `claude` once in a normal terminal and finish every setup screen it shows
+  before you start the demo. Being logged in is not enough; on a clean machine the demo agent
+  otherwise stops at that setup and never reaches the permission prompt. The demo uses the
+  `haiku` model and costs a few hundred tokens.
 
 ## Run it
 
@@ -44,6 +49,20 @@ what is being asked.
    ```bash
    uv tool install 'cli-agent-orchestrator[agui]==2.5.5'
    ```
+
+   To try CAO's unreleased `main` instead, install the commit this integration was last checked
+   against:
+
+   ```bash
+   uv tool install 'cli-agent-orchestrator[agui] @ git+https://github.com/awslabs/cli-agent-orchestrator@13a73beb7b3f5372f98ede3bacc5da4730b44aba'
+   ```
+
+   Both report version 2.5.5, and both work the same way here. With Claude Code 2.1.334, the
+   card names the prompt `claude-code:unknown_prompt` on 2.5.5 and
+   `claude-code:permission_request` on `main`, which classifies Claude Code's prompt from its raw
+   output
+   ([cli-agent-orchestrator#1515](https://github.com/awslabs/cli-agent-orchestrator/pull/1515)).
+   Approve and Reject behave the same on both.
 
 2. **Start CAO and the agent.** All the commands below use paths relative to **the checkout root**
    (the top-level directory of your ag-ui clone, not a subdirectory such as `apps/dojo`). Start
@@ -118,11 +137,15 @@ what is being asked.
 
 ## Check it yourself
 
-Two checks cover this integration. The CI spec,
+Two end-to-end checks cover this integration. The CI spec,
 `apps/dojo/e2e/tests/cliAgentOrchestratorTests/toolApprovalPage.spec.ts`, runs against
 `scripts/ci-stub-server.mjs`, a stub that plays CAO's interrupt and resume shapes. It tests the Dojo
 page against CAO's contract and needs no CAO, tmux or coding CLI. `scripts/e2e-local.sh`, below,
 tests a real Claude Code CLI behind a real cao-server.
+
+The page's unit tests run with `pnpm exec nx run demo-viewer:test:tool-approval` from the checkout
+root. It builds `@ag-ui/client` and the packages it imports first; a bare
+`pnpm test:tool-approval` in `apps/dojo` needs that build to have run already.
 
 `scripts/e2e-local.sh` runs steps 2 to 7 unattended in a headless browser: approve, reject, a
 message with nothing pending, and two approvals whose first answer is dropped, once before it
@@ -168,13 +191,18 @@ integrations/cli-agent-orchestrator/scripts/e2e-local.sh
   script's `cao launch --auto-approve` is unrelated: it only skips CAO's own launch confirmation.
   The other cause is your own Claude Code settings: an allow rule for `Write` (for example in
   `~/.claude/settings.json` under `permissions.allow`) means Claude Code never asks.
-- **Claude Code asks you to log in in the pane.** Run `claude` once in a normal terminal and log
-  in, then rerun the script.
+- **The pane shows a Claude Code login or first-run setup screen** instead of
+  `Do you want to create approved-by-dojo.txt?`. That is not the permission prompt, and CAO raises
+  no interrupt for it. Tear the run down, run `claude` once in a normal terminal, finish login and
+  setup, then rerun the script.
 - **Security.** `cao-server` has authentication turned off by default and runs commands for
   anyone who can reach it. The script only ever binds `127.0.0.1`.
 
 ## Using the client elsewhere
 
 The TypeScript client, [`@ag-ui/cli-agent-orchestrator`](typescript/README.md), is a plain
-`HttpAgent` pointed at `http://127.0.0.1:9898/agui/v1/run` (CAO's own default port is 9889). CAO's AG-UI surface is documented in
+`HttpAgent` and uses whatever URL you pass it; it does not pick a port. Use
+`http://127.0.0.1:9898/agui/v1/run` for a server started by `scripts/run-local.sh` (or your
+`CAO_PORT`), and `http://127.0.0.1:9889/agui/v1/run` for a `cao-server` started on CAO's own
+default port. CAO's AG-UI surface is documented in
 the CAO repository's [`docs/agui.md`](https://github.com/awslabs/cli-agent-orchestrator/blob/main/docs/agui.md).

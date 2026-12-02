@@ -67,4 +67,17 @@ case "$out2" in *"x-stub-header: yes"*) check "the response headers are printed"
 case "$out2" in *"dojo-stub: up but serving nothing"*) check "the Dojo log tail is printed on a 404 timeout" ok ;; *) check "the Dojo log tail is printed on a 404 timeout" no ;; esac
 case "$out2" in *"a 404 here means"*) check "the 404 hint is printed" ok ;; *) check "the 404 hint is printed" no ;; esac
 
+
+# A prerequisite check that fails must not leave a log directory behind. Its
+# own TMPDIR: the failures above keep their logs on purpose.
+mkdir -p "$ROOT/tmp-prereq" || exit 1
+printf '#!/bin/sh\nexit 1\n' >"$STUBS/node"
+out3="$(PATH="$STUBS:$PATH" TMPDIR="$ROOT/tmp-prereq" DOJO_PORT=39997 bash "$SCRIPT_DIR/e2e-local.sh" 2>&1)"
+status3=$?
+printf '#!/bin/sh\nexit 0\n' >"$STUBS/node"
+if [ "$status3" -ne 0 ]; then check "a missing Playwright fails the script" ok; else check "a missing Playwright fails the script" no; fi
+case "$out3" in *"Playwright is not installed"*) check "the message names the missing prerequisite" ok ;; *) check "the message names the missing prerequisite" no ;; esac
+left="$(find "$ROOT/tmp-prereq" -maxdepth 1 -name 'cao-agui-e2e.*' | wc -l | tr -d ' ')"
+if [ "$left" = 0 ]; then check "a failed prerequisite check leaves no log directory" ok; else check "a failed prerequisite check leaves no log directory" no; fi
+
 if [ "$FAILS" -eq 0 ]; then echo "RESULT: PASS all"; else echo "RESULT: $FAILS failed"; echo "$out" | tail -15; echo "$out2" | tail -15; exit 1; fi

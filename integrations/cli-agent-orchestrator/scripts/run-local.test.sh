@@ -356,5 +356,40 @@ reap_stubs
 check "the same pid with its true start time is stopped" pid_gone "$U_PID"
 wait "$U_PID" 2>/dev/null
 
+# A run dir whose server is the stub, started by a parent that then becomes
+# `sleep` and never waits, so the server stays a zombie once it exits (as under
+# a container PID 1 that does not reap). `world` cannot make one: run-local.sh
+# exits, and its server is reparented and reaped.
+zombie_run() { # zombie_run <port> -> sets Z_DIR, Z_PID
+  Z_DIR="$TMPDIR/cao-agui-run.zombie$1"
+  mkdir "$Z_DIR" && touch "$Z_DIR/.cao-agui-run" && echo "$1" >"$Z_DIR/port"
+  sh -c '"$1" --port "$2" & echo $! >"$3"; exec sleep 300' _ "$STUBS/cao-server" "$1" "$Z_DIR/server.pid" &
+  zp=$!
+  n=0
+  while { [ ! -s "$Z_DIR/server.pid" ] || [ ! -e "$TMPDIR/port.$1" ]; } && [ "$n" -lt 50 ]; do n=$((n + 1)); sleep 0.1; done
+  printf '%s %s\n' "$zp" "$(proc_start "$zp")" >>"$STUB_PIDS"
+  Z_PID="$(cat "$Z_DIR/server.pid")"
+  proc_start "$Z_PID" >"$Z_DIR/server.start"
+}
+is_zombie() { [ "$(ps -o stat= -p "$1" 2>/dev/null | tr -d ' ' | cut -c1)" = Z ]; }
+
+echo "== a server that becomes a zombie after the stop counts as stopped"
+world
+zombie_run 9897
+CAO_STOP_TIMEOUT=2 "$RUN_LOCAL" --down "$Z_DIR" >"$ROOT/z.out" 2>&1; rz=$?
+check "--down succeeded" test "$rz" -eq 0
+check "the run directory was removed" test ! -e "$Z_DIR"
+check "the server was a zombie, not reaped (the case under test)" is_zombie "$Z_PID"
+
+echo "== a server that is already a zombie at --down counts as stopped"
+world
+zombie_run 9896
+kill "$Z_PID"
+n=0; while ! is_zombie "$Z_PID" && [ "$n" -lt 50 ]; do n=$((n + 1)); sleep 0.1; done
+check "the server is a zombie before --down" is_zombie "$Z_PID"
+CAO_STOP_TIMEOUT=2 "$RUN_LOCAL" --down "$Z_DIR" >"$ROOT/z2.out" 2>&1; rz2=$?
+check "--down succeeded" test "$rz2" -eq 0
+check "the run directory was removed" test ! -e "$Z_DIR"
+
 if [ "$FAILS" -eq 0 ]; then echo "RESULT: PASS all"; else echo "RESULT: FAIL $FAILS"; fi
 [ "$FAILS" -eq 0 ]
