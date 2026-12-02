@@ -78,7 +78,7 @@ describe("handleAGUIRequest", () => {
     client.messages = [{ id: "u1", role: "user", content: "Book an intro" }];
 
     await client.runAgent();
-    expect(finished.at(-1).outcome.interrupts[0].responseSchema.properties.value).toEqual({ type: "string" });
+    expect(finished.at(-1).outcome.interrupts[0].responseSchema.then.properties.value).toEqual({ type: "string" });
 
     await client.runAgent({
       resume: [{ interruptId: "tc1", status: "resolved", payload: { approved: true, value: "Mon 10:00" } }],

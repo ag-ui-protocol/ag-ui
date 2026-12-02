@@ -32,24 +32,31 @@ export const APPROVAL_RESPONSE_SCHEMA = {
 /**
  * The schema of an approval's answer. For a tool whose approval carries a
  * value, the answer approves with that value beside it:
- * `{ approved: true, value }`.
+ * `{ approved: true, value }`. A denial may carry anything, or nothing.
  */
 export function approvalResponseSchema(valueSchema?: Record<string, unknown>): Record<string, unknown> {
   if (!valueSchema) return { ...APPROVAL_RESPONSE_SCHEMA };
+  // The value schema moves to /then/properties/value; its local references
+  // move with it, and its dialect becomes the response schema's.
+  const { $schema, ...value } = valueSchema;
+  const ownResource = typeof valueSchema.$id === "string" && !valueSchema.$id.startsWith("#");
   return {
+    ...($schema !== undefined && { $schema }),
     type: "object",
-    // The value schema moves to /properties/value; its local references move with it.
-    properties: { approved: { type: "boolean" }, value: rebaseRefs(valueSchema, "#/properties/value") },
+    properties: { approved: { type: "boolean" } },
     required: ["approved"],
     if: { properties: { approved: { const: true } } },
-    then: { required: ["value"] },
+    then: {
+      properties: { value: rebaseRefs(ownResource ? valueSchema : value, "#/then/properties/value") },
+      required: ["value"],
+    },
   };
 }
 
 /** Keywords whose values are data, not schemas: a `$ref` in them refers to nothing. */
 const DATA_KEYWORDS = new Set(["const", "enum", "default", "examples"]);
 /** Keywords that map names to schemas: their keys are names, not keywords. */
-const SCHEMA_MAPS = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]);
+const SCHEMA_MAPS = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"]);
 
 /**
  * Copies a schema, moving its local references (`#`, `#/...`) under `base`.

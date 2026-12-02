@@ -733,10 +733,10 @@ describe.each(SDKS)("runAGUI with $name", (sdk: Sdk) => {
             reason: "tool_approval",
             responseSchema: {
               type: "object",
-              properties: { approved: { type: "boolean" }, value: slotJsonSchema },
+              properties: { approved: { type: "boolean" } },
               required: ["approved"],
               if: { properties: { approved: { const: true } } },
-              then: { required: ["value"] },
+              then: { properties: { value: slotJsonSchema }, required: ["value"] },
             },
           }),
         ]);
@@ -817,10 +817,43 @@ describe.each(SDKS)("runAGUI with $name", (sdk: Sdk) => {
         checks[0]!();
         await first;
         checks[1]!();
-        await second;
+        const lost = await second;
 
         expect(seen).toEqual([{ chosen_label: "Mon 10:00" }]);
         expect(approvals.recorded).toEqual([]);
+        // It neither runs the model nor saves an approval list over the first run's.
+        expect(lost).toEqual([
+          expect.objectContaining({
+            type: EventType.RUN_ERROR,
+            code: "INVALID_RESUME",
+            message: expect.stringContaining("answered by another request"),
+          }),
+        ]);
+      });
+
+      it("leaves the approval waiting when the client leaves during the value check", async () => {
+        const approvals = recordedApprovals();
+        const checks: Array<() => void> = [];
+        const waitingSchema = ai.jsonSchema<Slot>(slotJsonSchema as any, {
+          validate: (value: unknown) =>
+            new Promise((resolve) => checks.push(() => resolve({ success: true, value: value as Slot }))),
+        });
+        const controller = new AbortController();
+        const { agent, seen, resume } = schedulingAgent({
+          approvalValues: { schedule_meeting: waitingSchema },
+          approvals,
+          signal: controller.signal,
+        });
+        await agent.runAgent();
+
+        const left = resume({ approved: true, value: { chosen_label: "Mon 10:00" } });
+        await vi.waitFor(() => expect(checks).toHaveLength(1));
+        controller.abort();
+        checks[0]!();
+        await left;
+
+        expect(seen).toEqual([]);
+        expect(approvals.recorded).toHaveLength(1);
       });
 
       it("checks no value for an answer the server no longer waits for", async () => {
@@ -1850,11 +1883,13 @@ describe("streamToAGUI", () => {
     const get = vi.fn(() => ({}));
     const store = { get, set: vi.fn(), subscribe: () => () => {} };
     const reads: number[] = [];
+    const types: string[] = [];
     for await (const event of runAGUI(input, partsHandler(), { state: store })) {
       reads.push(get.mock.calls.length);
-      if (event.type === EventType.RUN_FINISHED) break;
+      types.push(event.type);
     }
     // Nothing reads the store between the run's last event and RUN_FINISHED.
+    expect(types.at(-1)).toBe(EventType.RUN_FINISHED);
     expect(reads.at(-1)).toBe(reads.at(-2));
   });
 

@@ -450,7 +450,33 @@ describe("approvalResponseSchema", () => {
       definitions: { Slot: { type: "string" } },
     });
 
-    expect(resolve(schema, schema.properties.value.$ref)).toEqual({ type: "string" });
+    expect(resolve(schema, schema.then.properties.value.$ref)).toEqual({ type: "string" });
+  });
+
+  it("applies the value schema only to an approval, so a denial may carry any value", () => {
+    const schema: any = approvalResponseSchema({ type: "string" });
+
+    expect(schema.properties).toEqual({ approved: { type: "boolean" } });
+    expect(schema.if).toEqual({ properties: { approved: { const: true } } });
+    expect(schema.then).toEqual({ properties: { value: { type: "string" } }, required: ["value"] });
+  });
+
+  it("declares the value schema's dialect on the response schema", () => {
+    const draft7 = "http://json-schema.org/draft-07/schema#";
+    const schema: any = approvalResponseSchema({ $schema: draft7, type: "string" });
+
+    expect(schema.$schema).toBe(draft7);
+    expect(schema.then.properties.value).toEqual({ type: "string" });
+  });
+
+  it("moves the references inside draft-7 dependencies", () => {
+    const schema: any = approvalResponseSchema({
+      type: "object",
+      dependencies: { default: { $ref: "#/definitions/Slot" } },
+      definitions: { Slot: { type: "string" } },
+    });
+
+    expect(resolve(schema, schema.then.properties.value.dependencies.default.$ref)).toEqual({ type: "string" });
   });
 
   it("leaves the references inside a value schema with its own $id as they are", () => {
@@ -461,7 +487,7 @@ describe("approvalResponseSchema", () => {
       definitions: { Label: { type: "string" } },
     };
     const schema: any = approvalResponseSchema(value);
-    const slot = schema.properties.value;
+    const slot = schema.then.properties.value;
 
     // The value is its own resource: its references resolve within it.
     expect(resolve(slot, slot.properties.label.$ref)).toEqual({ type: "string" });
@@ -481,7 +507,7 @@ describe("approvalResponseSchema", () => {
       },
       definitions: { Count: { type: "number" } },
     });
-    const { label, count } = schema.properties.value.properties;
+    const { label, count } = schema.then.properties.value.properties;
 
     expect(resolve(label, label.properties.text.$ref)).toEqual({ type: "string" });
     expect(resolve(schema, count.$ref)).toEqual({ type: "number" });
@@ -494,9 +520,9 @@ describe("approvalResponseSchema", () => {
     };
     const schema: any = approvalResponseSchema(value);
 
-    expect(resolve(schema, schema.properties.value.properties.next.$ref)).toBe(schema.properties.value);
+    expect(resolve(schema, schema.then.properties.value.properties.next.$ref)).toBe(schema.then.properties.value);
     // A value in `const` is data, not a schema: it stays as it was.
-    expect(schema.properties.value.properties.tag).toEqual({ const: { $ref: "#" } });
+    expect(schema.then.properties.value.properties.tag).toEqual({ const: { $ref: "#" } });
     expect(value.properties.next.$ref).toBe("#");
   });
 });

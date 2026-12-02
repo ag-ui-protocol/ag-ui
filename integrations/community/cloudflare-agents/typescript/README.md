@@ -202,15 +202,18 @@ export class Scheduler extends withAGUI(Agent<Env, State>) {
 }
 ```
 
-The interrupt's `responseSchema` then asks for the value beside the approval:
+The interrupt's `responseSchema` then asks for the value beside an approval (a denial may carry anything), under the value schema's `$schema` when it declares one:
 
 ```json
 {
   "type": "object",
-  "properties": { "approved": { "type": "boolean" }, "value": { "type": "object", "properties": { "chosen_label": { "type": "string" } }, "required": ["chosen_label"] } },
+  "properties": { "approved": { "type": "boolean" } },
   "required": ["approved"],
   "if": { "properties": { "approved": { "const": true } } },
-  "then": { "required": ["value"] }
+  "then": {
+    "properties": { "value": { "type": "object", "properties": { "chosen_label": { "type": "string" } }, "required": ["chosen_label"] } },
+    "required": ["value"]
+  }
 }
 ```
 

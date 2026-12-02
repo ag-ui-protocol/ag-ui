@@ -355,7 +355,7 @@ describe("withAGUI over HTTP", () => {
     client.messages = [user("Refund A1")];
 
     await client.runAgent();
-    expect(finished.at(-1).outcome.interrupts[0].responseSchema.properties.value).toEqual({
+    expect(finished.at(-1).outcome.interrupts[0].responseSchema.then.properties.value).toEqual({
       type: "object",
       properties: { amount: { type: "number" } },
     });

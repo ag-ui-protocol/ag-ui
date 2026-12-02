@@ -234,8 +234,7 @@ export async function* runAGUI<State = AGUIState>(
         );
       }
       valueSchemas.set(toolName, resolved);
-      const { $schema: _, ...jsonSchema } = (await resolved.jsonSchema) as Record<string, unknown>;
-      valueJsonSchemas.set(toolName, jsonSchema);
+      valueJsonSchemas.set(toolName, (await resolved.jsonSchema) as Record<string, unknown>);
     }
     const read = async () => {
       const record = options.approvals ? await options.approvals.load() : undefined;
@@ -265,9 +264,20 @@ export async function* runAGUI<State = AGUIState>(
       (answer) => valueSchemas.has(answer.toolName) && "value" in answer,
     );
     if (options.approvals && validated) {
+      const answered = converted.resumed;
       ({ record: recorded, conversion: converted } = await read());
       if (converted.resumeErrors.length > 0) {
         yield runError(converted.resumeErrors.join(" "), "INVALID_RESUME");
+        return;
+      }
+      // Another request claimed an answered approval meanwhile: this one is
+      // a duplicate, and runs nothing (nor saves its approvals over that run's).
+      const taken = answered.filter((toolCallId) => !converted.resumed.includes(toolCallId));
+      if (taken.length > 0) {
+        yield runError(
+          `Resume for ${taken.map((id) => `"${id}"`).join(", ")} was answered by another request meanwhile.`,
+          "INVALID_RESUME",
+        );
         return;
       }
     }
@@ -288,6 +298,9 @@ export async function* runAGUI<State = AGUIState>(
     return;
   }
   for (const warning of converted.resumeWarnings) warn(warning);
+  // A client that left during the checks gets nothing, and its approvals stay
+  // waiting for its next answer.
+  if (options.signal?.aborted) return;
 
   // The approvals this request answers leave the record before anything
   // runs, so a second request answering one of them (a retry, another tab)
