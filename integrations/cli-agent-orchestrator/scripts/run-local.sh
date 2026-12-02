@@ -45,6 +45,16 @@ is_our_server() {
   [ -n "$recorded" ] && [ "$(proc_start "$1")" = "$recorded" ]
 }
 
+# Whether pid is still running. `kill -0` also succeeds for a zombie (a
+# process that has exited but whose parent has not reaped it, as under a
+# container PID 1 that does not reap), so a zombie counts as stopped. If `ps`
+# prints nothing for a live pid, the pid counts as running.
+running() {
+  kill -0 "$1" 2>/dev/null || return 1
+  state="$(ps -o stat= -p "$1" 2>/dev/null | tr -d ' ')"
+  [ "${state#Z}" = "$state" ]
+}
+
 # Stop exactly what run dir $1 recorded: its tmux session and its server, then
 # remove the run dir (which holds the workdir). If the server does not exit in time, keep the run dir (and its pid
 # file) and return 1, so the stop can be retried.
@@ -64,12 +74,12 @@ stop_run() {
     tmux kill-session -t "=cao-$session" 2>/dev/null || true
   fi
   pid="$(cat "$dir/server.pid" 2>/dev/null || true)"
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+  if [ -n "$pid" ] && running "$pid"; then
     is_our_server "$pid" "$dir" || die "pid $pid is not the cao-server this run started (different process or start time); not stopping it (run dir $dir kept)"
     kill "$pid" 2>/dev/null || true
     i=0
-    while kill -0 "$pid" 2>/dev/null && [ "$i" -lt "$STOP_TIMEOUT" ]; do i=$((i + 1)); sleep 1; done
-    if kill -0 "$pid" 2>/dev/null; then
+    while running "$pid" && [ "$i" -lt "$STOP_TIMEOUT" ]; do i=$((i + 1)); sleep 1; done
+    if running "$pid"; then
       echo "run-local: cao-server (pid $pid) is still running after ${STOP_TIMEOUT}s; kept $dir, run '$0 --down $dir' again" >&2
       return 1
     fi
