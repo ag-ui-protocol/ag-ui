@@ -245,10 +245,16 @@ class AgUiSpanProcessor(SpanProcessor):
                 message_id = event.completion_id
                 if not message_id:
                     raise ValueError("Expected assistant message id in LLM response")
-                # A streamed message is open if chunks carried its text; the
-                # response closes it rather than re-emitting the (duplicate)
-                # full completion text.
-                streamed = self._open_text_message.get(span.id) == message_id
+                # Whether text was streamed is "is a message open for this
+                # span", not "do the ids agree". They legitimately differ:
+                # WayFlow streamed chunks carry no completion_id, so they are
+                # keyed by the span id, while the response reports the
+                # message's own id (wayflowcore/agentspec/tracing.py). Testing
+                # equality against the response id would treat a fully
+                # streamed message as absent, re-emit the whole completion
+                # under a second id, and strand the streamed one open.
+                open_id = self._open_text_message.get(span.id)
+                streamed = open_id is not None
                 if not streamed:
                     completion_text = event.content
                     if completion_text:
@@ -257,6 +263,10 @@ class AgUiSpanProcessor(SpanProcessor):
                         events.extend(
                             self._whole_text_events(message_id, completion_text)
                         )
+                # Tool calls announced on this response belong to the message
+                # the client actually saw, which is the streamed one when
+                # there is one.
+                tool_parent_id = open_id if streamed else message_id
                 # if a tool_call was not streamed, emit a single ToolCallChunkEvent
                 # Normalize arguments to a JSON string so frontends can JSON.parse() reliably
                 for tool_call in event.tool_calls:
@@ -269,12 +279,12 @@ class AgUiSpanProcessor(SpanProcessor):
                         events.append(
                             ToolCallChunkEvent(
                                 tool_call_id=tool_call.call_id,
-                                parent_message_id=message_id,
+                                parent_message_id=tool_parent_id,
                                 tool_call_name=tool_call.tool_name,
                                 delta=tool_call.arguments,
                             )
                         )
-                        self._started_tool_calls[tool_call.call_id] = {"message_id": message_id}
+                        self._started_tool_calls[tool_call.call_id] = {"message_id": tool_parent_id}
                 # The response is the last thing the span produces for this
                 # message, so an open streamed message closes here. Placed after
                 # the tool-call handling so a tool call announced on the same
@@ -282,7 +292,7 @@ class AgUiSpanProcessor(SpanProcessor):
                 if streamed:
                     self._open_text_message.pop(span.id, None)
                     events.append(
-                        TextMessageEndEvent(message_id=message_id)
+                        TextMessageEndEvent(message_id=open_id)
                     )
             case ToolExecutionRequest():
                 if self._runtime != "langgraph" and event.request_id not in self._started_tool_calls:
@@ -361,10 +371,14 @@ class AgUiSpanProcessor(SpanProcessor):
         stays open across the chunks that belong to it.
         """
         events: List[Any] = []
-        if self._open_text_message.get(span.id) != message_id:
-            # A different message id (or none yet) opens a new message. The id
-            # is stable across a span in practice, but a second id is a new
-            # message and is opened as one rather than silently merged.
+        open_id = self._open_text_message.get(span.id)
+        if open_id != message_id:
+            # A different message id (or none yet) opens a new message. A
+            # previous message on this span is closed first: the state map
+            # remembers one id per span, so leaving it open would strand it -
+            # nothing later in the run can match its id to close it.
+            if open_id is not None:
+                events.append(TextMessageEndEvent(message_id=open_id))
             events.append(
                 TextMessageStartEvent(message_id=message_id, role="assistant")
             )

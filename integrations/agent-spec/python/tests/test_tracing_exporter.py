@@ -357,6 +357,98 @@ class TestTextStreamWireShape:
         assert events[-1].type == EventType.TEXT_MESSAGE_END
         assert events[-1].message_id == "msg-1"
 
+    def test_wayflow_response_id_differs_from_streamed_id(self):
+        # WayFlow streamed chunks carry no completion_id, so the processor keys
+        # them by request_id (= span id). The response reports the message's own
+        # id, which is a fresh UUID. The streamed message must still be the one
+        # that closes, and the response text must not be emitted a second time.
+        proc = AgUiSpanProcessor(runtime="wayflow")
+        span = make_span(id="span-abc")
+        events = self._drive(
+            proc,
+            span,
+            [
+                llm_chunk(content="Hello ", request_id="span-abc", completion_id=None),
+                llm_chunk(content="world", request_id="span-abc", completion_id=None),
+            ],
+            llm_response(content="Hello world", request_id="span-abc", completion_id="msg-real"),
+        )
+        assert [e.type for e in events] == [
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_END,
+        ]
+        # One message only, under the id the client saw the START for.
+        assert {e.message_id for e in events} == {"span-abc"}
+        # And exactly the streamed text - not the full completion appended again.
+        deltas = "".join(
+            e.delta for e in events if e.type == EventType.TEXT_MESSAGE_CONTENT
+        )
+        assert deltas == "Hello world"
+
+    def test_response_tool_call_parents_the_streamed_message(self):
+        # A tool call announced on a response whose id differs from the streamed
+        # message's must hang off the message the client actually saw.
+        proc = AgUiSpanProcessor(runtime="wayflow")
+        span = make_span(id="span-abc")
+        tc = FakeToolCall(call_id="tc-1", tool_name="get_weather", arguments="{}")
+        self._drive(
+            proc,
+            span,
+            [llm_chunk(content="checking", request_id="span-abc", completion_id=None)],
+            llm_response(
+                content="checking", request_id="span-abc",
+                completion_id="msg-real", tool_calls=[tc],
+            ),
+        )
+        parent_ids = {
+            e.parent_message_id
+            for e in proc._gather_events_for_event(
+                llm_response(
+                    content="", request_id="span-abc",
+                    completion_id="msg-real", tool_calls=[
+                        FakeToolCall(call_id="tc-2", tool_name="t", arguments="{}")
+                    ],
+                ),
+                span,
+            )
+            if e.type == EventType.TOOL_CALL_CHUNK
+        }
+        # Nothing was streamed for this second response, so the response id is
+        # the correct parent here.
+        assert parent_ids == {"msg-real"}
+
+    def test_second_message_id_mid_span_closes_the_first(self):
+        # The open-message map holds one id per span, so a second id arriving
+        # mid-span must close the first rather than orphan it - nothing later
+        # can match the first id to close it.
+        proc = AgUiSpanProcessor(runtime="wayflow")
+        span = LlmGenerationSpan.model_construct(id="llm-1")
+        events = self._drive(
+            proc,
+            span,
+            [
+                llm_chunk(content="first ", completion_id="msg-A"),
+                llm_chunk(content="second", completion_id="msg-B"),
+            ],
+            llm_response(content="first second", completion_id="msg-B"),
+        )
+        assert [e.type for e in events] == [
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_END,
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_END,
+        ]
+        assert [e.message_id for e in events if e.type == EventType.TEXT_MESSAGE_END] == [
+            "msg-A",
+            "msg-B",
+        ]
+        # Balanced: every START has a matching END, so nothing is stranded.
+        assert proc._open_text_message == {}
+
 
 # ---------------------------------------------------------------------------
 # Tool-call streaming / emission
