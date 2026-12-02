@@ -1831,13 +1831,16 @@ def add_crewai_flow_fastapi_endpoint(
         # run driver is selected, so both drivers are covered.
         apply_thread_memory_scope(flow_copy, input_data.thread_id)
 
+        # Legacy integrations wrap this helper using its original signature.
+        # Only guidance-enabled flows need to keep the leading system message.
+        prepare_options = {"strip_leading_system": False} if guidance is not None else {}
         inputs = crewai_prepare_inputs(
             state=input_data.state,
             messages=input_data.messages,
             tools=input_data.tools or [],
             context=input_data.context,
             forwarded_props=input_data.forwarded_props,
-            strip_leading_system=guidance is None,
+            **prepare_options,
         )
         # Keep the thread linkage crewai has always used; checkpointing layers
         # on top and is off unless CREWAI_CHECKPOINT is set.

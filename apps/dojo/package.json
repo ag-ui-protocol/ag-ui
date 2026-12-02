@@ -2,6 +2,20 @@
   "name": "demo-viewer",
   "version": "0.1.0",
   "private": true,
+  "nx": {
+    "targets": {
+      "test:a2a-run-guidance": {
+        "dependsOn": [
+          {
+            "projects": [
+              "@ag-ui/a2a-middleware"
+            ],
+            "target": "build"
+          }
+        ]
+      }
+    }
+  },
   "scripts": {
     "dev": "npm run generate-content-json && next dev",
     "build": "next build",
@@ -9,6 +23,7 @@
     "lint": "eslint .",
     "mastra:dev": "mastra dev",
     "generate-content-json": "npx tsx scripts/generate-content-json.ts",
+    "test:a2a-run-guidance": "tsx --tsconfig e2e/tsconfig.event-trace.json --test src/lib/a2a-run-guidance.test.ts",
     "test:crewai-config": "tsx --test src/crewai.test.ts",
     "test:tool-approval": "tsx --tsconfig tsconfig.tool-approval-test.json --test src/tool-approval.test.ts src/tool-approval.cao-contract.test.ts src/tool-approval-panel.test.tsx",
     "run-everything": "./scripts/prep-dojo-everything.js && ./scripts/run-dojo-everything.js",
