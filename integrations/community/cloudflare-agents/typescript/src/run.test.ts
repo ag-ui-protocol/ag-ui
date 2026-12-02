@@ -1846,6 +1846,18 @@ describe("streamToAGUI", () => {
     expect(store.set).not.toHaveBeenCalled();
   });
 
+  it("reads no state at the end of a run for a store that records none", async () => {
+    const get = vi.fn(() => ({}));
+    const store = { get, set: vi.fn(), subscribe: () => () => {} };
+    const reads: number[] = [];
+    for await (const event of runAGUI(input, partsHandler(), { state: store })) {
+      reads.push(get.mock.calls.length);
+      if (event.type === EventType.RUN_FINISHED) break;
+    }
+    // Nothing reads the store between the run's last event and RUN_FINISHED.
+    expect(reads.at(-1)).toBe(reads.at(-2));
+  });
+
   it("saves the client's state into the store", async () => {
     const store = { get: () => ({}), set: vi.fn(), subscribe: () => () => {} };
     await collect(

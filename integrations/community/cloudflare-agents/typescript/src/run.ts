@@ -440,9 +440,12 @@ export async function* runAGUI<State = AGUIState>(
     else if (translation.returned) await reopen(translation.returned);
     // An agent without `initialState` has no state; the client then holds
     // `{}`, as at the start of the run. Durable Object storage refuses
-    // undefined. A null state is kept: the client holds null.
-    const synced = store.get();
-    await options.state?.markSynced?.(synced === undefined ? ({} as State) : synced);
+    // undefined. A null state is kept: the client holds null. A store that
+    // records no synced state is not read.
+    if (options.state?.markSynced) {
+      const synced = store.get();
+      await options.state.markSynced(synced === undefined ? ({} as State) : synced);
+    }
     yield translation.terminal;
   } catch (error) {
     // Nothing above may leave the client without a terminal event.
