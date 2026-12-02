@@ -389,11 +389,12 @@ class TestTextStreamWireShape:
 
     def test_response_tool_call_parents_the_streamed_message(self):
         # A tool call announced on a response whose id differs from the streamed
-        # message's must hang off the message the client actually saw.
+        # message's must hang off the message the client actually saw, or the
+        # client has a tool call parented to a message it never received.
         proc = AgUiSpanProcessor(runtime="wayflow")
         span = make_span(id="span-abc")
         tc = FakeToolCall(call_id="tc-1", tool_name="get_weather", arguments="{}")
-        self._drive(
+        events = self._drive(
             proc,
             span,
             [llm_chunk(content="checking", request_id="span-abc", completion_id=None)],
@@ -402,22 +403,12 @@ class TestTextStreamWireShape:
                 completion_id="msg-real", tool_calls=[tc],
             ),
         )
-        parent_ids = {
+        parents = {
             e.parent_message_id
-            for e in proc._gather_events_for_event(
-                llm_response(
-                    content="", request_id="span-abc",
-                    completion_id="msg-real", tool_calls=[
-                        FakeToolCall(call_id="tc-2", tool_name="t", arguments="{}")
-                    ],
-                ),
-                span,
-            )
+            for e in events
             if e.type == EventType.TOOL_CALL_CHUNK
         }
-        # Nothing was streamed for this second response, so the response id is
-        # the correct parent here.
-        assert parent_ids == {"msg-real"}
+        assert parents == {"span-abc"}
 
     def test_second_message_id_mid_span_closes_the_first(self):
         # The open-message map holds one id per span, so a second id arriving
