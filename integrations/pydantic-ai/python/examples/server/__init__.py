@@ -12,13 +12,12 @@ each of the AG-UI dojo features:
 - Predictive State Updates
 
 Each feature module defines an agent; the routes below serve them over
-the AG-UI protocol with `AGUIAdapter.dispatch_request()`, per
-https://ai.pydantic.dev/ui/ag-ui/
+the AG-UI protocol with Pydantic AI's `AGUIAdapter`.
 """
 
 from __future__ import annotations
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 import uvicorn
@@ -41,13 +40,27 @@ from .api import (
     shared_state,
     tool_based_generative_ui,
 )
+from .run_guidance import (
+    CAPABILITY,
+    authorize_guidance,
+    dispatch_with_run_guidance,
+    guidance_enabled,
+)
 
 app = FastAPI(title='Pydantic AI AG-UI server')
 
 
 @app.post('/agentic_chat')
 async def run_agentic_chat(request: Request) -> Response:
-    return await AGUIAdapter.dispatch_request(request, agent=agentic_chat.agent)
+    return await dispatch_with_run_guidance(request, agentic_chat.agent)
+
+
+@app.get('/agentic_chat/capabilities')
+async def agentic_chat_capabilities(request: Request) -> dict[str, object]:
+    authorize_guidance(request)
+    if not guidance_enabled():
+        raise HTTPException(status_code=404)
+    return {'custom': {CAPABILITY: {'version': 1}}}
 
 
 @app.post('/agentic_chat_multimodal')
