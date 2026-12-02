@@ -39,6 +39,7 @@ from .utils import (
     agui_messages_to_langchain,
     DEFAULT_SCHEMA_KEYS,
     filter_object_by_schema_keys,
+    filter_forwarded_props,
     get_stream_payload_input,
     langchain_messages_to_agui,
     resolve_reasoning_content,
@@ -2572,7 +2573,14 @@ class LangGraphAgent:
                 state=state,
                 schema_keys=self.active_run["schema_keys"],
             )
-            stream_input = {**forwarded_props, **payload_input} if payload_input else None
+            # Apply the same input-schema trust boundary to forwardedProps as
+            # to state: without this, a client could write any state channel
+            # (internal flags, tool intermediates) via forwardedProps on start
+            # runs. Reserved keys the integration consumes survive the filter.
+            filtered_forwarded_props = filter_forwarded_props(
+                forwarded_props, self.active_run.get("schema_keys") or {}
+            )
+            stream_input = {**filtered_forwarded_props, **payload_input} if payload_input else None
 
 
         subgraphs_stream_enabled = input.forwarded_props.get('stream_subgraphs', True) if input.forwarded_props else True
