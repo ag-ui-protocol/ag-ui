@@ -20,7 +20,7 @@ from ag_ui.core import (
 from ag_ui.encoder import AGUI_MEDIA_TYPE, EventEncoder
 
 from .agent import StrandsAgent
-from .utils import InvocationStateProvider
+from .utils import GuidanceAuthorizer, InvocationStateProvider
 
 
 async def _resolve_invocation_state(
@@ -279,6 +279,8 @@ def add_strands_fastapi_endpoint(
     *,
     auth: Optional[Callable[..., Any]] = None,
     invocation_state_provider: Optional[InvocationStateProvider] = None,
+    authorize_guidance: Optional[GuidanceAuthorizer] = None,
+    trusted_ingress: bool = False,
     **kwargs: Any,
 ) -> None:
     """Add a Strands agent endpoint to FastAPI app.
@@ -294,16 +296,41 @@ def add_strands_fastapi_endpoint(
         invocation_state_provider: Optional sync or async callable receiving the
             FastAPI request and validated AG-UI input. Its returned dictionary is
             forwarded as trusted, request-scoped Strands invocation state.
+        authorize_guidance: Return True to authorize instruction-channel
+            guidance for this request, False to allow anonymous handling, or
+            raise HTTPException to reject it. Takes precedence over
+            trusted_ingress.
+        trusted_ingress: Set only when deployment access controls restrict
+            this endpoint to authorized callers.
         **kwargs: Forwarded to ``app.post`` (``tags``, ``dependencies``, ...).
             Any ``dependencies`` given here run after the ones this helper
-            installs, rather than replacing them.
+            installs, and also guard capabilities discovery when enabled.
     """
 
-    dependencies = []
-    if auth is not None:
-        dependencies.append(Depends(auth))
-    dependencies.append(Depends(_require_json_content_type))
-    dependencies.extend(kwargs.pop("dependencies", []))
+    auth_dependencies = [Depends(auth)] if auth is not None else []
+    extra_dependencies = kwargs.pop("dependencies", [])
+    capabilities = agent.get_capabilities() if isinstance(agent, StrandsAgent) else None
+
+    async def guidance_is_trusted(request: Request) -> bool:
+        if authorize_guidance is None:
+            return trusted_ingress is True
+        authorized = authorize_guidance(request)
+        if inspect.isawaitable(authorized):
+            authorized = await authorized
+        return authorized is True
+
+    async def authorize_run(request: Request) -> bool:
+        trusted = await guidance_is_trusted(request)
+        await _require_json_content_type(request)
+        return trusted
+
+    if capabilities is not None:
+        @app.get(
+            f"{path.rstrip('/')}/capabilities",
+            dependencies=[*auth_dependencies, Depends(guidance_is_trusted), *extra_dependencies],
+        )
+        async def get_capabilities():
+            return capabilities
 
     kwargs.setdefault(
         "openapi_extra",
@@ -319,8 +346,14 @@ def add_strands_fastapi_endpoint(
         },
     )
 
-    @app.post(path, dependencies=dependencies, **kwargs)
-    async def strands_endpoint(request: Request):
+    @app.post(
+        path,
+        dependencies=[*auth_dependencies, Depends(authorize_run), *extra_dependencies],
+        **kwargs,
+    )
+    async def strands_endpoint(
+        request: Request, trusted_guidance: bool = Depends(authorize_run)
+    ):
         """AWS Strands agent endpoint."""
         input_data = await _parse_run_agent_input(request)
         invocation_state = (
@@ -351,6 +384,8 @@ def add_strands_fastapi_endpoint(
                     if invocation_state is not None
                     else {}
                 )
+                if capabilities is not None:
+                    run_kwargs["trusted_guidance"] = trusted_guidance
                 stream = agent.run(input_data, **run_kwargs)
                 # Drive the iterator, not the iterable it came from: an
                 # iterable whose __aiter__ builds a generator would otherwise
