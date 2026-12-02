@@ -119,7 +119,8 @@ export const CaoApprovalChat = () => {
             })),
           );
       } else {
-        // The batch was sent, so CAO may have applied some of it: lock it.
+        // Lock what was dispatched: CAO may have applied some of it. A setup
+        // failure dispatched nothing, so nothing is locked.
         setLocked(new Map(session.sentAnswers()));
         setError(outcome.message);
       }
