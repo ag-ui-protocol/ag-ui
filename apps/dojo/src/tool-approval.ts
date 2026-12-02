@@ -292,15 +292,23 @@ export function skippedNotice(reason: string, priorSend: boolean): string {
 // this agent. The error listener is created for this attempt and removed when
 // it ends, so an earlier failure cannot affect a later attempt. If the run
 // fails the agent keeps the interrupts pending, so calling this again resumes
-// the same interrupt ids.
+// the same interrupt ids. Setup (the run id, the payload and both subscriptions)
+// happens before dispatch; a failure there rejects, nothing is sent, and
+// whatever was already subscribed is released. `onDispatch` runs immediately
+// before `runAgent`.
 export async function sendResume(
   host: ResumeHost,
   agent: ResumeAgent,
   interrupts: readonly { id: string }[],
   answers: Answers,
+  onDispatch?: () => void,
 ): Promise<Delivery> {
   const errors: Error[] = [];
   const runId = crypto.randomUUID();
+  const resume = buildResumeArray(
+    interrupts as Parameters<typeof buildResumeArray>[0],
+    answers,
+  );
   let skipped: SkippedResume[] = [];
   let finished = false;
   const finishWatch = agent.subscribe({
@@ -314,25 +322,22 @@ export async function sendResume(
       skipped = readSkippedResume(event.result);
     },
   });
-  const subscription = host.subscribe({
-    onError: ({ error, context }) => {
-      if (context?.agentId === undefined || context.agentId === agent.agentId)
-        errors.push(error);
-    },
-  });
   try {
-    await host.runAgent({
-      agent,
-      runId,
-      resume: buildResumeArray(
-        interrupts as Parameters<typeof buildResumeArray>[0],
-        answers,
-      ),
+    const subscription = host.subscribe({
+      onError: ({ error, context }) => {
+        if (context?.agentId === undefined || context.agentId === agent.agentId)
+          errors.push(error);
+      },
     });
-  } catch (error) {
-    errors.push(error instanceof Error ? error : new Error(String(error)));
+    try {
+      onDispatch?.();
+      await host.runAgent({ agent, runId, resume });
+    } catch (error) {
+      errors.push(error instanceof Error ? error : new Error(String(error)));
+    } finally {
+      subscription.unsubscribe();
+    }
   } finally {
-    subscription.unsubscribe();
     finishWatch.unsubscribe();
   }
   // No error is not enough: when the user clicks Stop, the client's abort path
@@ -363,11 +368,12 @@ function toAnswers(answers: ReadonlyMap<string, boolean>): Answers {
 // several terminals at once and the library resumes only when each has an
 // answer, so earlier answers wait here until the last one arrives.
 //
-// Once a batch has been sent its answers are locked, whether or not the send
-// succeeded: CAO may have applied some of them before the failure, and on a
-// retry it skips interrupts it has already resolved. Changing a sent answer
-// would then be silently ignored for those interrupts, so a retry resends
-// exactly the same answers, and only interrupts never sent can still change.
+// Once a batch has been dispatched its answers are locked, whether or not the
+// send succeeded (a failure during setup, before dispatch, locks nothing):
+// CAO may have applied some of them before the failure, and on a retry it
+// skips interrupts it has already resolved. Changing a sent answer would then
+// be silently ignored for those interrupts, so a retry resends exactly the
+// same answers, and only interrupts never sent can still change.
 //
 // An id CAO no longer holds does not block the batch: its run plane skips a
 // resume entry for an unknown or already resolved interrupt with a warning and
@@ -427,13 +433,18 @@ export class ApprovalSession {
     if (!open.every((interrupt) => this.answers.has(interrupt.id)))
       return "waiting";
     const priorSend = new Set(this.sent.keys());
-    for (const interrupt of open)
-      this.sent.set(interrupt.id, this.answers.get(interrupt.id) as boolean);
     const delivery = await sendResume(
       this.host,
       this.agent,
       open,
       toAnswers(this.answers),
+      () => {
+        for (const interrupt of open)
+          this.sent.set(
+            interrupt.id,
+            this.answers.get(interrupt.id) as boolean,
+          );
+      },
     );
     if (delivery.ok) {
       this.answers.clear();
@@ -455,9 +466,10 @@ export class ApprovalSession {
 }
 
 // Runs one answer and always calls `release`, so the page cannot stay busy.
-// `session.answer()` can reject: sendResume calls crypto.randomUUID() and the
-// two subscribe() calls before its own try block. A rejection becomes a failed
-// delivery, which the page shows and lets the user retry.
+// `session.answer()` can reject: sendResume's setup (crypto.randomUUID(), the
+// payload and the two subscribe() calls) rejects instead of reporting a failed
+// delivery. A rejection becomes a failed delivery, which the page shows and
+// lets the user retry.
 export async function settleAnswer<T>(
   answer: () => Promise<T>,
   release: () => void,

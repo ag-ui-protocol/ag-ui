@@ -561,12 +561,20 @@ test("a run that resolves with no RUN_FINISHED and no error is NOT delivered (St
 });
 
 test("a cancelled run is not delivery either", async () => {
-  const { host } = fakeHost(["abort"]);
+  const listeners = new Set<Parameters<ResumeAgent["subscribe"]>[0]>();
   const cancelled: ResumeAgent = {
     agentId: "tool_approval",
     subscribe(subscriber) {
-      void subscriber.onRunFinishedEvent?.({ event: {}, outcome: "cancelled" });
-      return { unsubscribe() {} };
+      listeners.add(subscriber);
+      return { unsubscribe: () => void listeners.delete(subscriber) };
+    },
+  };
+  const host: ResumeHost = {
+    subscribe: () => ({ unsubscribe() {} }),
+    async runAgent({ runId }) {
+      // This attempt's own run, cancelled: only the outcome check rejects it.
+      for (const l of [...listeners])
+        await l.onRunFinishedEvent?.({ event: { runId }, outcome: "cancelled" });
     },
   };
   const out = await sendResume(host, cancelled, one, {
@@ -776,4 +784,70 @@ test("settleAnswer releases once and passes a normal outcome through", async () 
   );
   assert.equal(out, "waiting");
   assert.equal(released, 1);
+});
+
+
+test("a host.subscribe failure releases the agent listener it already took", async () => {
+  const listeners = new Set<unknown>();
+  const a: ResumeAgent = {
+    agentId: "tool_approval",
+    subscribe(subscriber) {
+      listeners.add(subscriber);
+      return { unsubscribe: () => void listeners.delete(subscriber) };
+    },
+  };
+  const host: ResumeHost = {
+    subscribe() {
+      throw new Error("subscribe failed");
+    },
+    async runAgent() {
+      throw new Error("must not dispatch");
+    },
+  };
+  await assert.rejects(
+    sendResume(host, a, one, {
+      "int-1": { status: "resolved", payload: { approved: true } },
+    }),
+    /subscribe failed/,
+  );
+  assert.equal(listeners.size, 0);
+});
+
+test("a setup failure before dispatch leaves the decision editable", async () => {
+  let dispatched = 0;
+  const host: ResumeHost = {
+    subscribe() {
+      throw new Error("subscribe failed");
+    },
+    async runAgent() {
+      dispatched++;
+    },
+  };
+  const session = new ApprovalSession(host, makeAgent());
+  await assert.rejects(session.answer(one, "int-1", true), /subscribe failed/);
+  assert.equal(dispatched, 0);
+  assert.equal(session.sentAnswers().size, 0);
+  // Not "locked": the opposite answer is accepted (and fails the same way).
+  await assert.rejects(session.answer(one, "int-1", false), /subscribe failed/);
+});
+
+test("an earlier dispatched answer stays locked after a later setup failure", async () => {
+  let fail = false;
+  const { host: base } = fakeHost(["run-error"]);
+  const host: ResumeHost = {
+    subscribe: (s) => {
+      if (fail) throw new Error("subscribe failed");
+      return base.subscribe(s);
+    },
+    runAgent: (p) => base.runAgent(p),
+  };
+  const session = new ApprovalSession(host, makeAgent());
+  assert.deepEqual(await session.answer(one, "int-1", true), {
+    ok: false,
+    message: "fetch failed",
+  });
+  fail = true;
+  await assert.rejects(session.answer(one, "int-1", true), /subscribe failed/);
+  assert.deepEqual([...session.sentAnswers()], [["int-1", true]]);
+  assert.equal(await session.answer(one, "int-1", false), "locked");
 });

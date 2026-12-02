@@ -81,19 +81,19 @@ export function runEvents(input) {
   if (Array.isArray(input.resume) && input.resume.length > 0) {
     // CAO reads `{ approved: boolean }` and nothing else for every interrupt.
     const entries = input.resume;
-    const bad = entries.find(
+    const badIndex = entries.findIndex(
       (entry) =>
         entry?.interruptId !== INTERRUPT.id ||
         (entry.status !== "cancelled" &&
           (entry.status !== "resolved" ||
             typeof entry.payload?.approved !== "boolean")),
     );
-    if (bad)
+    if (badIndex !== -1)
       return [
         started,
         {
           type: "RUN_ERROR",
-          message: `cannot resume ${JSON.stringify(bad)}`,
+          message: `cannot resume ${JSON.stringify(entries[badIndex])}`,
           code: "invalid_resume",
         },
       ];
