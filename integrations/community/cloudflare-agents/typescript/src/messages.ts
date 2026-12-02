@@ -51,10 +51,15 @@ const DATA_KEYWORDS = new Set(["const", "enum", "default", "examples"]);
 /** Keywords that map names to schemas: their keys are names, not keywords. */
 const SCHEMA_MAPS = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]);
 
-/** Copies a schema, moving its local references (`#`, `#/...`) under `base`. */
+/**
+ * Copies a schema, moving its local references (`#`, `#/...`) under `base`.
+ * A schema with its own `$id` is a resource of its own: the references in it
+ * resolve within it, so it stays as it is.
+ */
 function rebaseRefs(schema: unknown, base: string): unknown {
   if (Array.isArray(schema)) return schema.map((item) => rebaseRefs(item, base));
   if (!isRecord(schema)) return schema;
+  if (typeof schema.$id === "string" && !schema.$id.startsWith("#")) return schema;
   const copy: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(schema)) {
     if (key === "$ref" && typeof value === "string" && (value === "#" || value.startsWith("#/"))) {

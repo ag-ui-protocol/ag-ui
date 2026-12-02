@@ -823,6 +823,28 @@ describe.each(SDKS)("runAGUI with $name", (sdk: Sdk) => {
         expect(approvals.recorded).toEqual([]);
       });
 
+      it("checks no value for an answer the server no longer waits for", async () => {
+        const approvals = recordedApprovals();
+        const validate = vi.fn((value: unknown) => ({ success: true as const, value: value as Slot }));
+        const { agent, seen, resume } = schedulingAgent({
+          approvalValues: { schedule_meeting: ai.jsonSchema<Slot>(slotJsonSchema as any, { validate }) },
+          approvals,
+        });
+        await agent.runAgent();
+        const answer = { approved: true, value: { chosen_label: "Mon 10:00" } };
+        await resume(answer);
+        expect(seen).toHaveLength(1);
+        validate.mockImplementation(() => {
+          throw new Error("The calendar is unreachable.");
+        });
+
+        const retried = await resume(answer);
+
+        expect(retried.at(-1)).toMatchObject({ type: EventType.RUN_FINISHED, outcome: { type: "success" } });
+        expect(validate).toHaveBeenCalledOnce();
+        expect(seen).toHaveLength(1);
+      });
+
       it("refuses a value schema that cannot check a value", async () => {
         const handler = vi.fn();
         const events = await collect(

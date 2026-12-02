@@ -237,31 +237,51 @@ export async function* runAGUI<State = AGUIState>(
       const { $schema: _, ...jsonSchema } = (await resolved.jsonSchema) as Record<string, unknown>;
       valueJsonSchemas.set(toolName, jsonSchema);
     }
-    // A value check can wait on anything, so it runs before the record is
-    // read: nothing may be awaited between reading the record and claiming
-    // from it (below). Read without the record, the request yields every
-    // answer the record can accept, with the same tool and value.
-    const unrecorded = convertMessages(input.messages, { resume: input.resume, clientToolNames });
-    const checked = await checkApprovalValues(unrecorded.answers, valueSchemas);
-    recorded = options.approvals ? await options.approvals.load() : undefined;
-    converted = recorded
-      ? convertMessages(input.messages, { resume: input.resume, clientToolNames, pendingApprovals: recorded })
-      : unrecorded;
+    const read = async () => {
+      const record = options.approvals ? await options.approvals.load() : undefined;
+      const conversion = convertMessages(input.messages, {
+        resume: input.resume,
+        clientToolNames,
+        pendingApprovals: record,
+      });
+      return { record, conversion };
+    };
+    ({ record: recorded, conversion: converted } = await read());
     if (converted.resumeErrors.length > 0) {
       yield runError(converted.resumeErrors.join(" "), "INVALID_RESUME");
       return;
     }
-    const valueErrors: string[] = [];
-    values = new Map();
-    for (const toolCallId of converted.answers.keys()) {
-      const outcome = checked.get(toolCallId);
-      if (!outcome) throw new Error(`The answer to "${toolCallId}" was not checked.`);
-      if (outcome.error !== undefined) valueErrors.push(outcome.error);
-      else if ("value" in outcome) values.set(toolCallId, outcome.value);
-    }
+    // Only the answers the record still waits for reach the value checks.
+    const checked = await checkApprovalValues(converted.answers, valueSchemas);
+    const valueErrors = [...checked.values()].flatMap((check) => check.error ?? []);
     if (valueErrors.length > 0) {
       yield runError(valueErrors.join(" "), "INVALID_RESUME");
       return;
+    }
+    // A value check can wait on anything, and another request can claim an
+    // approval meanwhile. So the record is read again, and the claim below
+    // takes from it with nothing awaited in between.
+    const validated = [...converted.answers.values()].some(
+      (answer) => valueSchemas.has(answer.toolName) && "value" in answer,
+    );
+    if (options.approvals && validated) {
+      ({ record: recorded, conversion: converted } = await read());
+      if (converted.resumeErrors.length > 0) {
+        yield runError(converted.resumeErrors.join(" "), "INVALID_RESUME");
+        return;
+      }
+    }
+    values = new Map();
+    for (const toolCallId of converted.answers.keys()) {
+      const check = checked.get(toolCallId);
+      if (!check) {
+        yield runError(
+          `Resume for interrupt "${toolCallId}" was not checked: its approval changed meanwhile. Send it again.`,
+          "INVALID_RESUME",
+        );
+        return;
+      }
+      if ("value" in check) values.set(toolCallId, check.value);
     }
   } catch (error) {
     yield runError(error, "INTERNAL_ERROR");

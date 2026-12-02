@@ -453,6 +453,40 @@ describe("approvalResponseSchema", () => {
     expect(resolve(schema, schema.properties.value.$ref)).toEqual({ type: "string" });
   });
 
+  it("leaves the references inside a value schema with its own $id as they are", () => {
+    const value = {
+      $id: "urn:slot",
+      type: "object",
+      properties: { label: { $ref: "#/definitions/Label" } },
+      definitions: { Label: { type: "string" } },
+    };
+    const schema: any = approvalResponseSchema(value);
+    const slot = schema.properties.value;
+
+    // The value is its own resource: its references resolve within it.
+    expect(resolve(slot, slot.properties.label.$ref)).toEqual({ type: "string" });
+  });
+
+  it("moves references around a nested resource, and leaves the ones inside it", () => {
+    const schema: any = approvalResponseSchema({
+      type: "object",
+      properties: {
+        label: {
+          $id: "urn:label",
+          type: "object",
+          properties: { text: { $ref: "#/definitions/Text" } },
+          definitions: { Text: { type: "string" } },
+        },
+        count: { $ref: "#/definitions/Count" },
+      },
+      definitions: { Count: { type: "number" } },
+    });
+    const { label, count } = schema.properties.value.properties;
+
+    expect(resolve(label, label.properties.text.$ref)).toEqual({ type: "string" });
+    expect(resolve(schema, count.$ref)).toEqual({ type: "number" });
+  });
+
   it("points a value schema's reference to itself at the value", () => {
     const value = {
       type: "object",
