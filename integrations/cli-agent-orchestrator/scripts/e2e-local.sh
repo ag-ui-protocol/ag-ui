@@ -32,7 +32,6 @@ TMP_ROOT="${TMPDIR:-/tmp}"
 TMP_ROOT="${TMP_ROOT%/}"
 RUN_DIR=""
 SESSION=""
-LOG_DIR="$(mktemp -d "$TMP_ROOT/cao-agui-e2e.XXXXXX")"
 PROMPT_TEXT="Do you want to create approved-by-dojo.txt?"
 export CAO_PORT
 
@@ -79,6 +78,9 @@ cleanup() {
     [ "$status" -ne 0 ] || exit 1
   fi
 }
+# Made only now, after the checks that can exit, so a failed check leaves no
+# directory behind; cleanup removes it from here on.
+LOG_DIR="$(mktemp -d "$TMP_ROOT/cao-agui-e2e.XXXXXX")"
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 

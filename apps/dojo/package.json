@@ -13,6 +13,16 @@
             "target": "build"
           }
         ]
+      },
+      "test:tool-approval": {
+        "dependsOn": [
+          {
+            "projects": [
+              "@ag-ui/client"
+            ],
+            "target": "build"
+          }
+        ]
       }
     }
   },
