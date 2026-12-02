@@ -157,21 +157,24 @@ function issuedCallIds(message: unknown): string[] {
   return ids;
 }
 
-function snapshotToolCallReplacements(
+function snapshotToolCallPlacements(
   previous: Message[],
   snapshot: Message[],
   snapshotMap: ReadonlyMap<string, Message>,
-): Map<string, Message> {
-  const replacements = new Map<string, Message>();
+  preserveLocalReasoning: boolean,
+) {
+  const placements = new Map<string, Message[]>();
+  const placedIds = new Set<string>();
+  const movedLocalReasoning = new Set<Message>();
   const previousIds = new Set(previous.map((m) => m.id));
   if (
     !snapshot.some((m) => !previousIds.has(m.id) && issuedCallIds(m).length) ||
     !previous.some((m) => !snapshotMap.has(m.id) && issuedCallIds(m).length)
   ) {
-    return replacements;
+    return { placements, placedIds, movedLocalReasoning };
   }
 
-  const issuersByResultId = (history: Message[]) => {
+  const indexBatches = (history: Message[]) => {
     const ids = new Set<string>();
     const duplicates = new Set<string>();
     for (const { id } of history) {
@@ -180,6 +183,23 @@ function snapshotToolCallReplacements(
     }
 
     const issuers = new Map<string, { issuerId: string; callId: string }>();
+    const batches = new Map<string, ToolMessage[]>();
+    const reasoning = new Map<string, Message[]>();
+    let pending: Message[] = [];
+    for (const message of history) {
+      if (message.role === "activity") continue;
+      if (message.role === "reasoning") {
+        pending.push(message);
+        continue;
+      }
+      if (pending.length && !duplicates.has(message.id)) {
+        reasoning.set(
+          message.id,
+          pending.filter(({ id }) => !duplicates.has(id)),
+        );
+      }
+      pending = [];
+    }
     for (let i = 0; i < history.length; i++) {
       const issuer = history[i];
       if (issuer.role !== "assistant" || duplicates.has(issuer.id)) continue;
@@ -202,22 +222,24 @@ function snapshotToolCallReplacements(
       for (const result of results) {
         issuers.set(result.id, { issuerId: issuer.id, callId: result.toolCallId });
       }
+      if (results.length) batches.set(issuer.id, results);
     }
-    return issuers;
+    return { issuers, batches, reasoning };
   };
 
   // Stable result IDs can identify a caller even when a parallel call is
   // added or removed. A split or merged batch doesn't identify a replacement.
-  const previousIssuers = issuersByResultId(previous);
-  if (!previousIssuers.size) return replacements;
+  const oldHistory = indexBatches(previous);
+  if (!oldHistory.issuers.size) return { placements, placedIds, movedLocalReasoning };
+  const nextHistory = indexBatches(snapshot);
   const nextByPrevious = new Map<string, string | null>();
   const previousByNext = new Map<string, string | null>();
   const record = (matches: Map<string, string | null>, from: string, to: string) => {
     const existing = matches.get(from);
     if (existing !== to) matches.set(from, existing === undefined ? to : null);
   };
-  for (const [resultId, next] of issuersByResultId(snapshot)) {
-    const old = previousIssuers.get(resultId);
+  for (const [resultId, next] of nextHistory.issuers) {
+    const old = oldHistory.issuers.get(resultId);
     if (!old || old.callId !== next.callId) continue;
     record(nextByPrevious, old.issuerId, next.issuerId);
     record(previousByNext, next.issuerId, old.issuerId);
@@ -229,10 +251,39 @@ function snapshotToolCallReplacements(
       !snapshotMap.has(previousId) &&
       !previousIds.has(nextId)
     ) {
-      replacements.set(previousId, snapshotMap.get(nextId)!);
+      const place = (slot: string, message: Message) => {
+        const batch = placements.get(slot) ?? [];
+        for (const thought of nextHistory.reasoning.get(message.id) ?? []) {
+          batch.push(thought);
+          placedIds.add(thought.id);
+        }
+        const oldOwner = oldHistory.issuers.get(message.id);
+        if (
+          preserveLocalReasoning &&
+          message.role === "tool" &&
+          oldOwner?.issuerId === previousId &&
+          oldOwner.callId === message.toolCallId
+        ) {
+          for (const thought of oldHistory.reasoning.get(message.id) ?? []) {
+            batch.push(thought);
+            movedLocalReasoning.add(thought);
+          }
+        }
+        batch.push(message);
+        placedIds.add(message.id);
+        placements.set(slot, batch);
+      };
+      place(previousId, snapshotMap.get(nextId)!);
+      // Reuse the old result slots without moving intervening activity.
+      const oldResults = oldHistory.batches.get(previousId)!;
+      const nextResults = nextHistory.batches.get(nextId)!;
+      for (const result of oldResults) placements.set(result.id, []);
+      for (let i = 0; i < nextResults.length; i++) {
+        place(oldResults[Math.min(i, oldResults.length - 1)].id, nextResults[i]);
+      }
     }
   }
-  return replacements;
+  return { placements, placedIds, movedLocalReasoning };
 }
 
 /**
@@ -1442,15 +1493,22 @@ const applyEvents = (
                   : ownedActivityTypes !== null && !snapshotHasActivity)) ||
               (m.role === "reasoning" && !snapshotHasReasoning);
 
-            const replacements = snapshotToolCallReplacements(messages, newMessages, snapshotMap);
+            const { placements, placedIds, movedLocalReasoning } = snapshotToolCallPlacements(
+              messages,
+              newMessages,
+              snapshotMap,
+              !snapshotHasReasoning,
+            );
 
             // A matching ID updates even when this snapshot cannot delete that
             // activity type. Authority applies only to messages omitted from it.
-            messages = messages
-              .filter(
-                (m) => snapshotMap.has(m.id) || replacements.has(m.id) || isPreservedClientOnly(m),
-              )
-              .map((m) => snapshotMap.get(m.id) ?? replacements.get(m.id) ?? m);
+            messages = messages.flatMap((m) => {
+              const placement = placements.get(m.id);
+              if (placement) return placement;
+              if (placedIds.has(m.id) || movedLocalReasoning.has(m)) return [];
+              const replacement = snapshotMap.get(m.id);
+              return replacement ? [replacement] : isPreservedClientOnly(m) ? [m] : [];
+            });
 
             const existingIds = new Set(messages.map((m) => m.id));
             for (const snapshotMsg of newMessages) {

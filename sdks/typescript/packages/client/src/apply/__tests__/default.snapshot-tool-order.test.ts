@@ -564,14 +564,46 @@ describe("MESSAGES_SNAPSHOT keeps tool results next to their calls", () => {
           : [call("a2", "c", "extra"), retained, extra];
       const snapshotBatch =
         change === "adds"
-          ? [call("a2-snapshot", "c", "extra"), retained, extra]
+          ? [call("a2-snapshot", "c", "extra"), extra, retained]
           : [call("a2-snapshot", "c"), retained];
       const initial = [...earlier, ...initialBatch, answer];
       const snapshot = [...earlier, ...snapshotBatch, answer];
 
-      expect(await afterSnapshot(snapshot, initial)).toEqual(snapshot);
+      const merged = await afterSnapshot(snapshot, initial);
+      expect(merged).toEqual(snapshot);
+      expect(await afterSnapshot(snapshot, merged)).toEqual(snapshot);
     },
   );
+
+  it("keeps snapshot reasoning before its re-keyed caller on repeated snapshots", async () => {
+    const u = text("u", "user");
+    const t = result("t", "c");
+    const answer = text("answer");
+    const initial = [u, reasoning("old-thought"), call("a", "c"), t, answer];
+    const snapshot = [u, reasoning("new-thought"), call("new-a", "c"), t, answer];
+
+    const merged = await afterSnapshot(snapshot, initial);
+
+    expect(merged).toEqual(snapshot);
+    expect(await afterSnapshot(snapshot, merged)).toEqual(snapshot);
+  });
+
+  it("moves retained local reasoning with its result when the parallel results change order", async () => {
+    const u = text("u", "user");
+    const t1 = result("t1", "c1");
+    const t2 = result("t2", "c2");
+    const thought = reasoning("second-step");
+    const answer = text("answer");
+    const initial = [u, call("a", "c1", "c2"), t1, thought, t2, answer];
+    const replacement = call("new-a", "c1", "c2");
+    const snapshot = [u, replacement, t2, t1, answer];
+    const expected = [u, replacement, thought, t2, t1, answer];
+
+    const merged = await afterSnapshot(snapshot, initial);
+
+    expect(merged).toEqual(expected);
+    expect(await afterSnapshot(snapshot, merged)).toEqual(expected);
+  });
 
   it("does not infer a re-key when a second snapshot caller shares the old caller's results", async () => {
     const initial = [
