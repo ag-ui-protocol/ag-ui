@@ -157,6 +157,37 @@ function issuedCallIds(message: unknown): string[] {
   return ids;
 }
 
+function orderSnapshotResults(
+  previous: ToolMessage[],
+  snapshot: ToolMessage[],
+  localReasoning: ReadonlyMap<string, Message[]>,
+): ToolMessage[] {
+  const snapshotById = new Map(snapshot.map((result) => [result.id, result]));
+  const groupById = new Map<string, ToolMessage[] | null>();
+  let parallel: ToolMessage[] = [];
+  const groups = [parallel];
+  for (const result of previous) {
+    const retained = snapshotById.get(result.id);
+    if (!retained || retained.toolCallId !== result.toolCallId) continue;
+    if (localReasoning.get(result.id)?.length) {
+      // Earlier results mark completed steps. Keep them before the reasoning
+      // and the result it belongs to, even when the snapshot reverses them.
+      groupById.set(result.id, null);
+      parallel = [];
+      groups.push([retained], parallel);
+    } else {
+      groupById.set(result.id, parallel);
+    }
+  }
+  if (groups.length === 1) return snapshot;
+
+  for (const result of snapshot) {
+    const group = groupById.get(result.id);
+    if (group !== null) (group ?? parallel).push(result);
+  }
+  return groups.flat();
+}
+
 function snapshotToolCallPlacements(
   previous: Message[],
   snapshot: Message[],
@@ -276,7 +307,10 @@ function snapshotToolCallPlacements(
       place(previousId, snapshotMap.get(nextId)!);
       // Reuse the old result slots without moving intervening activity.
       const oldResults = oldHistory.batches.get(previousId)!;
-      const nextResults = nextHistory.batches.get(nextId)!;
+      const snapshotResults = nextHistory.batches.get(nextId)!;
+      const nextResults = preserveLocalReasoning
+        ? orderSnapshotResults(oldResults, snapshotResults, oldHistory.reasoning)
+        : snapshotResults;
       for (const result of oldResults) placements.set(result.id, []);
       for (let i = 0; i < nextResults.length; i++) {
         place(oldResults[Math.min(i, oldResults.length - 1)].id, nextResults[i]);

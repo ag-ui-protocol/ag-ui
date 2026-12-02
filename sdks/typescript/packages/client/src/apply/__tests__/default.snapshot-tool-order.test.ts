@@ -588,7 +588,7 @@ describe("MESSAGES_SNAPSHOT keeps tool results next to their calls", () => {
     expect(await afterSnapshot(snapshot, merged)).toEqual(snapshot);
   });
 
-  it("moves retained local reasoning with its result when the parallel results change order", async () => {
+  it("does not reorder results across retained step reasoning", async () => {
     const u = text("u", "user");
     const t1 = result("t1", "c1");
     const t2 = result("t2", "c2");
@@ -597,12 +597,34 @@ describe("MESSAGES_SNAPSHOT keeps tool results next to their calls", () => {
     const initial = [u, call("a", "c1", "c2"), t1, thought, t2, answer];
     const replacement = call("new-a", "c1", "c2");
     const snapshot = [u, replacement, t2, t1, answer];
-    const expected = [u, replacement, thought, t2, t1, answer];
+    const expected = [u, replacement, t1, thought, t2, answer];
 
     const merged = await afterSnapshot(snapshot, initial);
 
     expect(merged).toEqual(expected);
     expect(await afterSnapshot(snapshot, merged)).toEqual(expected);
+  });
+
+  it("keeps snapshot order for parallel results before retained step reasoning", async () => {
+    const u = text("u", "user");
+    const t1 = result("t1", "c1");
+    const t2 = result("t2", "c2");
+    const t3 = result("t3", "c3");
+    const thought = reasoning("second-step");
+    const answer = text("answer");
+    const initial = [u, call("a", "c1", "c2", "c3"), t1, t2, thought, t3, answer];
+    const replacement = call("new-a", "c1", "c2", "c3");
+    const snapshot = [u, replacement, t3, t2, t1, answer];
+
+    expect(await afterSnapshot(snapshot, initial)).toEqual([
+      u,
+      replacement,
+      t2,
+      t1,
+      thought,
+      t3,
+      answer,
+    ]);
   });
 
   it("does not infer a re-key when a second snapshot caller shares the old caller's results", async () => {

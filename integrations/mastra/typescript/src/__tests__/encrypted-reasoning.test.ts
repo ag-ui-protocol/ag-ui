@@ -753,6 +753,25 @@ function promptReasoning(prompt: unknown) {
     .filter((part: any) => part.type === "reasoning");
 }
 
+async function applyReplaySnapshot(
+  initialMessages: Message[],
+  snapshot: Message[],
+) {
+  class SnapshotAgent extends AbstractAgent {
+    run({ threadId, runId }: Parameters<AbstractAgent["run"]>[0]) {
+      return of<BaseEvent[]>(
+        { type: EventType.RUN_STARTED, threadId, runId },
+        { type: EventType.MESSAGES_SNAPSHOT, messages: snapshot },
+        { type: EventType.MESSAGES_SNAPSHOT, messages: snapshot },
+        { type: EventType.RUN_FINISHED, threadId, runId },
+      );
+    }
+  }
+  const client = new SnapshotAgent({ initialMessages });
+  await client.runAgent();
+  return client.messages;
+}
+
 async function frontendToolRoundTrip(opts: {
   memory: boolean;
   stripEncryptedValue?: boolean;
@@ -806,20 +825,9 @@ async function frontendToolRoundTrip(opts: {
         ? { ...m, id: `snapshot-${m.id}` }
         : m,
     );
-    class SnapshotAgent extends AbstractAgent {
-      run({ threadId, runId }: Parameters<AbstractAgent["run"]>[0]) {
-        return of<BaseEvent[]>(
-          { type: EventType.RUN_STARTED, threadId, runId },
-          { type: EventType.MESSAGES_SNAPSHOT, messages: snapshot },
-          { type: EventType.MESSAGES_SNAPSHOT, messages: snapshot },
-          { type: EventType.RUN_FINISHED, threadId, runId },
-        );
-      }
-    }
-    const client = new SnapshotAgent({ initialMessages: answeredHistory });
-    await client.runAgent();
+    const messages = await applyReplaySnapshot(answeredHistory, snapshot);
     agent.setMessages([
-      ...client.messages,
+      ...messages,
       { id: "u2", role: "user", content: "Thanks" },
     ]);
   } else {
@@ -964,7 +972,10 @@ function multiStepModel(prompts: unknown[]) {
   });
 }
 
-async function multiStepRoundTrip(opts: { memory: boolean }) {
+async function multiStepRoundTrip(opts: {
+  memory: boolean;
+  reorderSnapshot?: boolean;
+}) {
   const prompts: unknown[] = [];
   const lookup = createTool({
     id: "lookup",
@@ -991,7 +1002,7 @@ async function multiStepRoundTrip(opts: { memory: boolean }) {
   await agent.runAgent({ runId: "run-1", tools: [SHOW_CHART] });
 
   const history = agent.messages;
-  agent.setMessages([
+  const answeredHistory: Message[] = [
     ...history,
     {
       id: "tool-chart",
@@ -999,7 +1010,32 @@ async function multiStepRoundTrip(opts: { memory: boolean }) {
       toolCallId: "tc-chart",
       content: "rendered",
     } as Message,
-  ]);
+  ];
+  if (opts.reorderSnapshot) {
+    const [user, , caller, firstResult, , secondResult] = answeredHistory;
+    const answer: Message = {
+      id: "answer",
+      role: "assistant",
+      content: "Here is the chart.",
+    };
+    const snapshot = [
+      user,
+      { ...caller, id: "snapshot-caller" },
+      secondResult,
+      firstResult,
+      answer,
+    ];
+    const messages = await applyReplaySnapshot(
+      [...answeredHistory, answer],
+      snapshot,
+    );
+    agent.setMessages([
+      ...messages,
+      { id: "u2", role: "user", content: "Thanks" },
+    ]);
+  } else {
+    agent.setMessages(answeredHistory);
+  }
 
   await agent.runAgent({ runId: "run-2", tools: [SHOW_CHART] });
 
@@ -1038,5 +1074,32 @@ describe("encrypted reasoning: multi-step turn round trip", () => {
       ["Looking it up.", "sig-lookup"],
       ["Charting it.", "sig-chart"],
     ]);
+  });
+
+  it("replays the second span before the second call after a snapshot reorders the results", async () => {
+    const { prompts } = await multiStepRoundTrip({
+      memory: false,
+      reorderSnapshot: true,
+    });
+    expect(prompts).toHaveLength(3);
+    const parts = (
+      prompts[2] as {
+        role: string;
+        content: {
+          type: string;
+          toolCallId?: string;
+          providerOptions?: { anthropic?: { signature: string } };
+        }[];
+      }[]
+    )
+      .filter((m) => m.role === "assistant")
+      .flatMap((m) => m.content)
+      .filter((part) => part.type === "tool-call" || part.type === "reasoning");
+
+    expect(
+      parts.map(
+        (part) => part.toolCallId ?? part.providerOptions?.anthropic?.signature,
+      ),
+    ).toEqual(["sig-lookup", "tc-lookup", "sig-chart", "tc-chart"]);
   });
 });
