@@ -8,6 +8,26 @@
 - Count delivered audio in `MediaDropped.delivered`.
 - Keep the client's original attachment filenames (`metadata.filename` or `metadata.fileName`) in native persistence: the user message records each named image, document, video and delivered audio block under `metadata.custom["ag-ui"]["attachments"]`, which Strands stores with the message and keeps out of provider requests. The model-visible document name stays neutral.
 
+## 1.1.0 — 2026-12-01
+
+- Enable OpenBot run guidance v1 by default in the stock Python chat. Set `AG_UI_RUN_GUIDANCE=false` to opt out. Custom adapters can opt in with `StrandsAgentConfig(run_guidance=True)`.
+- Apply guidance from `RunAgentInput.context` on each run and continuation. Authorized callers receive the standing role and tool guidance as model instructions. Anonymous callers receive only the standing role as user text.
+- Accept leading `standing-role:` and `granted-tools:` legacy system messages when reserved context is absent. If either reserved context entry is present, even if blank, context supplies the full guidance snapshot.
+- Restore the original prompt and messages before saving session snapshots, including after an interrupted model stream, to keep run guidance out of session storage.
+
+### Breaking changes
+
+None.
+
+## 1.0.4 — 2026-11-11
+
+- Fixed run handling so each run is driven from a single task, allowing OpenTelemetry spans to detach correctly.
+- Prevents OTel context token reset errors caused by spanning multiple contextvars Contexts.
+
+### Breaking changes
+
+None.
+
 ## 1.0.3 — 2026-11-09
 
 - Add `StrandsAgentConfig.subagent_visibility` (`inline` default, `attributed`, `hidden`) controlling AG-UI subagent events for agents-as-tools.

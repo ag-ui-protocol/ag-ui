@@ -4,8 +4,10 @@ import {
   AbstractAgent,
   BaseEvent,
   EventType,
+  ReasoningEncryptedValueEvent,
   RunAgentInput,
   Message,
+  ToolCallStartEvent,
 } from "@ag-ui/client";
 import { A2AMiddlewareAgent } from "./index";
 
@@ -72,15 +74,15 @@ const makeInput = (): RunAgentInput =>
  * completion or error. Rejects if the stream neither completes nor errors,
  * which is the "hang" symptom of issue #2444.
  */
-const collect = (agent: A2AMiddlewareAgent, timeoutMs = 2000) =>
+const collect = (agent: A2AMiddlewareAgent, input = makeInput()) =>
   new Promise<{ events: BaseEvent[]; error?: unknown; completed: boolean }>(
     (resolve, reject) => {
       const events: BaseEvent[] = [];
       const timer = setTimeout(
         () => reject(new Error("stream neither completed nor errored (hang)")),
-        timeoutMs,
+        2000,
       );
-      agent.run(makeInput()).subscribe({
+      agent.run(input).subscribe({
         next: (event) => events.push(event),
         error: (error) => {
           clearTimeout(timer);
@@ -95,6 +97,37 @@ const collect = (agent: A2AMiddlewareAgent, timeoutMs = 2000) =>
   );
 
 describe("A2AMiddlewareAgent error handling (issue #2444)", () => {
+  it("unsubscribes upstream during synchronous validation failure", async () => {
+    const orchestrationAgent = new StubOrchestrationAgent([]);
+    const teardown = vi.fn();
+    let closedAfterStart = false;
+    vi.spyOn(orchestrationAgent, "run").mockReturnValue(
+      new Observable<BaseEvent>((observer) => {
+        const [runStart, callStart] = orchestrationEvents();
+        observer.next(runStart);
+        observer.next(callStart);
+        closedAfterStart = observer.closed;
+        return teardown;
+      }),
+    );
+    const agent = new A2AMiddlewareAgent({ agentUrls: [], orchestrationAgent });
+    const input = makeInput();
+    input.messages.push(assistantMessageWithArgs("{}"), {
+      id: "completed-result",
+      role: "tool",
+      toolCallId: TOOL_CALL_ID,
+      content: "Previous result",
+    });
+
+    const result = await collect(agent, input);
+
+    expect(result.error).toMatchObject({
+      message: expect.stringMatching(/already completed/),
+    });
+    expect(closedAfterStart).toBe(true);
+    expect(teardown).toHaveBeenCalledOnce();
+  });
+
   it("surfaces a RUN_ERROR when the pending tool call arguments are malformed JSON", async () => {
     const agent = new A2AMiddlewareAgent({
       agentUrls: [],
@@ -238,6 +271,411 @@ describe("delegated call arguments (PNI-549)", () => {
     expect((runError as any)?.message).toMatch(/missing-agent/);
     expect(orchestrationAgent.subscriptions).toBe(1);
   });
+
+  it.each([
+    ["a single call", ["finance-request"]],
+    [
+      "parallel calls in the same assistant message",
+      ["finance-request", "finance-request"],
+    ],
+    [
+      "calls in separate assistant messages",
+      ["finance-request", "second-request"],
+    ],
+    ["two calls without parent message IDs", [undefined, undefined]],
+    ["a parent ID that belongs to a user message", ["user-request"]],
+    [
+      "an explicit parent and fallback that both match the user message ID",
+      [TOOL_CALL_ID],
+      true,
+      undefined,
+      { occupiedFallback: "user" as const },
+    ],
+    [
+      "a parentless call whose fallback matches the user message ID",
+      [undefined],
+      false,
+      undefined,
+      { occupiedFallback: "user" as const },
+    ],
+    [
+      "a parentless call whose fallback matches an earlier assistant message ID",
+      [undefined],
+      false,
+      undefined,
+      { occupiedFallback: "assistant" as const },
+    ],
+    [
+      "an explicit parent and fallback that match a streamed user message ID",
+      [TOOL_CALL_ID],
+      false,
+      undefined,
+      { occupiedFallback: "streamed user" as const },
+    ],
+    ["metadata on a streamed call", ["finance-request"], true],
+    [
+      "streamed text metadata on only one of two assistant parents",
+      ["finance-request", "second-request"],
+      true,
+      undefined,
+      { withParentMetadata: true },
+    ],
+    [
+      "streamed text metadata on a seeded assistant with an unfinished call",
+      ["earlier-reply"],
+      false,
+      "",
+      { withParentMetadata: true },
+    ],
+    [
+      "an encrypted value streamed before a new call starts",
+      ["finance-request"],
+      false,
+      undefined,
+      { encryptedBeforeStart: true },
+    ],
+    ["a seeded call with empty arguments", ["earlier-reply"], false, ""],
+    [
+      "a seeded call with stale arguments and streamed metadata",
+      ["earlier-reply"],
+      true,
+      '{"agentName":"Finance Agent","task":"Old request"}',
+    ],
+    [
+      "a seeded call with an encrypted value streamed after the call ends",
+      ["earlier-reply"],
+      false,
+      "",
+      { encryptedAfterEnd: true },
+    ],
+    ["a parentless replay of an unfinished call", [undefined], false, ""],
+    [
+      "a reused ID from a completed call",
+      ["finance-request"],
+      false,
+      '{"agentName":"Finance Agent","task":"Old request"}',
+      { completed: true, rejected: /already completed/ },
+    ],
+    [
+      "a reused ID under a different assistant message",
+      ["finance-request"],
+      false,
+      '{"agentName":"Finance Agent","task":"Old request"}',
+      { rejected: /already belongs to assistant message/ },
+    ],
+  ])(
+    "keeps the assistant calls and A2A results together for %s",
+    async (
+      _,
+      parentIds,
+      withMetadata = false,
+      seededArguments?: string,
+      {
+        encryptedBeforeStart,
+        encryptedAfterEnd,
+        completed,
+        occupiedFallback,
+        rejected,
+        withParentMetadata,
+      }: {
+        encryptedBeforeStart?: boolean;
+        encryptedAfterEnd?: boolean;
+        completed?: boolean;
+        occupiedFallback?: "user" | "assistant" | "streamed user";
+        rejected?: RegExp;
+        withParentMetadata?: boolean;
+      } = {},
+    ) => {
+      const args = JSON.stringify({
+        agentName: "Finance Agent",
+        task: "Find the reference",
+      });
+      const events = streamedArgsEvents(args);
+      const eventMetadata = [
+        { traceId: "finance-1", phase: "start", detail: { initial: true } },
+        { phase: "args", detail: { latest: true } },
+        { chunkCount: 2 },
+        { phase: "end", finishReason: "stop" },
+      ];
+      const expectedMetadata = withMetadata
+        ? {
+            traceId: "finance-1",
+            phase: "end",
+            detail: { latest: true },
+            chunkCount: 2,
+            finishReason: "stop",
+          }
+        : undefined;
+      const callEvents = parentIds.flatMap((parentMessageId, index) =>
+        events.slice(1, -1).map((event, eventIndex) => ({
+          ...event,
+          toolCallId: `call-${index + 1}`,
+          ...(withMetadata ? { metadata: eventMetadata[eventIndex] } : {}),
+          ...(event.type === EventType.TOOL_CALL_START
+            ? { parentMessageId }
+            : {}),
+        })),
+      );
+      const encryptedEvent: ReasoningEncryptedValueEvent = {
+        type: EventType.REASONING_ENCRYPTED_VALUE,
+        subtype: "tool-call",
+        entityId: TOOL_CALL_ID,
+        encryptedValue: "streamed-opaque-value",
+      };
+      const streamedEncryption = encryptedBeforeStart || encryptedAfterEnd;
+      const precedingEvents: BaseEvent[] = [];
+      const parentMetadata = {
+        traceId: "parent-trace",
+        usage: { inputTokens: 5 },
+        phase: "end",
+      };
+      if (withParentMetadata) {
+        const messageId = parentIds[0];
+        precedingEvents.push(
+          {
+            type: EventType.TEXT_MESSAGE_START,
+            messageId,
+            metadata: { traceId: "parent-trace", phase: "start" },
+          } as BaseEvent,
+          {
+            type: EventType.TEXT_MESSAGE_CONTENT,
+            messageId,
+            delta: "I'll ask Finance.",
+            metadata: { usage: { inputTokens: 5 }, phase: "content" },
+          } as BaseEvent,
+          {
+            type: EventType.TEXT_MESSAGE_END,
+            messageId,
+            metadata: { phase: "end" },
+          } as BaseEvent,
+        );
+      }
+      if (occupiedFallback === "streamed user") {
+        precedingEvents.push(
+          {
+            type: EventType.TEXT_MESSAGE_START,
+            messageId: TOOL_CALL_ID,
+            role: "user",
+          } as BaseEvent,
+          {
+            type: EventType.TEXT_MESSAGE_END,
+            messageId: TOOL_CALL_ID,
+          } as BaseEvent,
+        );
+      }
+      const orchestrationAgent = new StubOrchestrationAgent([
+        events[0],
+        ...(encryptedBeforeStart ? [encryptedEvent] : []),
+        ...precedingEvents,
+        ...callEvents,
+        ...(encryptedAfterEnd ? [encryptedEvent] : []),
+        events[events.length - 1],
+      ]);
+      const finish = new StubOrchestrationAgent([
+        { type: EventType.RUN_STARTED, threadId: "t1", runId: "r1" },
+        { type: EventType.RUN_FINISHED, threadId: "t1", runId: "r1" },
+      ]);
+      const continuation = vi.fn((input: RunAgentInput) => finish.run(input));
+      const firstRun = orchestrationAgent.run.bind(orchestrationAgent);
+      vi.spyOn(orchestrationAgent, "run")
+        .mockImplementationOnce(firstRun)
+        .mockImplementation(continuation);
+      const card = {
+        name: "Finance Agent",
+        description: "Finance",
+        url: "https://finance.example",
+        version: "1.0.0",
+        capabilities: {},
+        defaultInputModes: ["text"],
+        defaultOutputModes: ["text"],
+        skills: [],
+      };
+      const reply = {
+        jsonrpc: "2.0",
+        result: {
+          kind: "message",
+          messageId: "finance-reply",
+          role: "agent",
+          parts: [{ kind: "text", text: "FIN-4242" }],
+        },
+      };
+      const send = vi.fn((body: string) =>
+        Response.json({ ...reply, id: JSON.parse(body).id }),
+      );
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((_url, init) =>
+          init?.method === "POST" ? send(init.body) : Response.json(card),
+        ),
+      );
+
+      try {
+        const agent = new A2AMiddlewareAgent({
+          agentUrls: ["https://finance.example"],
+          orchestrationAgent,
+        });
+        const input = makeInput();
+        const userRequest = {
+          id: occupiedFallback === "user" ? TOOL_CALL_ID : "user-request",
+          role: "user" as const,
+          content: "Ask Finance for the reference.",
+        };
+        const earlierReply = {
+          id: occupiedFallback === "assistant" ? TOOL_CALL_ID : "earlier-reply",
+          role: "assistant" as const,
+          content: "I'll ask Finance.",
+          ...(withParentMetadata &&
+            seededArguments !== undefined && {
+              metadata: { seeded: true, phase: "earlier" },
+            }),
+        };
+        const seededCall =
+          seededArguments === undefined
+            ? undefined
+            : {
+                id: TOOL_CALL_ID,
+                type: "function" as const,
+                function: {
+                  name: `${TOOL_NAME}_old`,
+                  arguments: seededArguments,
+                },
+                encryptedValue: "seeded-opaque-value",
+                metadata: { seeded: true },
+              };
+        input.messages.push(
+          { ...userRequest },
+          {
+            ...earlierReply,
+            ...(seededCall && { toolCalls: [{ ...seededCall }] }),
+          },
+        );
+        if (completed) {
+          input.messages.push({
+            id: "earlier-result",
+            role: "tool",
+            toolCallId: TOOL_CALL_ID,
+            content: "Earlier result",
+          });
+        }
+        const originalMessages = structuredClone(input.messages);
+        const result = await collect(agent, input);
+
+        if (rejected) {
+          expect(result.completed).toBe(false);
+          expect(result.error).toBeInstanceOf(Error);
+          expect(result.events).toContainEqual(
+            expect.objectContaining({
+              type: EventType.RUN_ERROR,
+              message: expect.stringMatching(rejected),
+            }),
+          );
+          expect(result.events.map((event) => event.type)).not.toContain(
+            EventType.TOOL_CALL_START,
+          );
+          expect(send).not.toHaveBeenCalled();
+          expect(continuation).not.toHaveBeenCalled();
+          expect(input.messages.slice(1)).toEqual(originalMessages);
+          return;
+        }
+        expect(result.completed).toBe(true);
+        if (streamedEncryption) {
+          expect(result.events).toContainEqual(encryptedEvent);
+        }
+        expect(send).toHaveBeenCalledTimes(parentIds.length);
+        expect(continuation).toHaveBeenCalledTimes(1);
+        const continuedMessages =
+          continuation.mock.calls[0][0].messages.slice(1);
+        if (seededCall) {
+          expect(
+            JSON.parse(send.mock.calls[0][0]).params.message.parts,
+          ).toEqual([{ kind: "text", text: "Find the reference" }]);
+          expect(continuedMessages).toEqual([
+            userRequest,
+            {
+              ...earlierReply,
+              ...(withParentMetadata && {
+                metadata: { ...earlierReply.metadata, ...parentMetadata },
+              }),
+              toolCalls: [
+                {
+                  ...seededCall,
+                  function: { name: TOOL_NAME, arguments: args },
+                  ...(streamedEncryption && {
+                    encryptedValue: encryptedEvent.encryptedValue,
+                  }),
+                  metadata: { seeded: true, ...expectedMetadata },
+                },
+              ],
+            },
+            {
+              id: expect.any(String),
+              role: "tool",
+              toolCallId: TOOL_CALL_ID,
+              content: "FIN-4242",
+            },
+          ]);
+          return;
+        }
+        const forwardedStarts = result.events.filter(
+          (event): event is ToolCallStartEvent =>
+            event.type === EventType.TOOL_CALL_START,
+        );
+        const assistantIds = parentIds.map((parentId, index) => {
+          if (occupiedFallback && index === 0) {
+            const forwarded = forwardedStarts[index];
+            expect(forwarded.toolCallId).toBe(TOOL_CALL_ID);
+            expect(forwarded.parentMessageId).toEqual(expect.any(String));
+            expect(forwarded.parentMessageId).not.toBe(TOOL_CALL_ID);
+            expect(forwarded.metadata).toEqual(
+              withMetadata ? eventMetadata[0] : undefined,
+            );
+            return forwarded.parentMessageId!;
+          }
+          return parentId && parentId !== userRequest.id
+            ? parentId
+            : `call-${index + 1}`;
+        });
+        const expected = [...new Set(assistantIds)].flatMap((parentId) => {
+          const callIds = assistantIds.flatMap((id, index) =>
+            id === parentId ? [`call-${index + 1}`] : [],
+          );
+          return [
+            {
+              id: parentId,
+              role: "assistant",
+              ...(withParentMetadata &&
+                parentId === parentIds[0] && {
+                  metadata: parentMetadata,
+                }),
+              toolCalls: callIds.map((id) => ({
+                id,
+                type: "function",
+                function: { name: TOOL_NAME, arguments: args },
+                ...(expectedMetadata && { metadata: expectedMetadata }),
+                ...(streamedEncryption &&
+                  id === encryptedEvent.entityId && {
+                    encryptedValue: encryptedEvent.encryptedValue,
+                  }),
+              })),
+            },
+            ...callIds.map((toolCallId) => ({
+              id: expect.any(String),
+              role: "tool",
+              toolCallId,
+              content: "FIN-4242",
+            })),
+          ];
+        });
+        expect(continuedMessages).toEqual([
+          userRequest,
+          earlierReply,
+          ...expected,
+        ]);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
 });
 
 describe("debug logging", () => {
