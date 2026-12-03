@@ -160,6 +160,7 @@ class ChatPageState extends ChangeNotifier {
   bool _disposed = false;
   ConnectionStatus _connectionStatus = ConnectionStatus.disconnected;
   ChatMessage? _currentStreamingMessage;
+  ChatMessage? _currentStateMessage;
   StreamSubscription<ConnectionStatus>? _connectionSubscription;
 
   ChatPageState({required this.endpoint, AgUiService? service})
@@ -177,6 +178,7 @@ class ChatPageState extends ChangeNotifier {
 
   void sendMessage(String text) async {
     if (text.trim().isEmpty) return;
+    _currentStateMessage = null;
 
     final userMessage = ChatMessage(
       id: 'user_${DateTime.now().millisecondsSinceEpoch}',
@@ -213,6 +215,11 @@ class ChatPageState extends ChangeNotifier {
   }
 
   void _handleEvent(BaseEvent event) {
+    if (event is RunStartedEvent ||
+        event is RunFinishedEvent ||
+        event is RunErrorEvent) {
+      _currentStateMessage = null;
+    }
     if (event is TextMessageStartEvent) {
       _currentStreamingMessage = ChatMessage(
         id: event.messageId ?? 'assistant_${DateTime.now().millisecondsSinceEpoch}',
@@ -420,12 +427,13 @@ class ChatPageState extends ChangeNotifier {
           } else {
             stateContent += snapshot['content'].toString();
           }
-          _messages.add(ChatMessage(
+          _currentStateMessage = ChatMessage(
             id: 'state_${DateTime.now().millisecondsSinceEpoch}',
             type: ChatMessageType.system,
             content: stateContent,
             timestamp: DateTime.now(),
-          ));
+          );
+          _messages.add(_currentStateMessage!);
         }
         // Unknown snapshot shapes (e.g. image-gen {status, prompt}) are silently ignored.
       }
@@ -433,13 +441,8 @@ class ChatPageState extends ChangeNotifier {
       // Handle state delta updates
       final delta = event.delta;
       if (delta != null && delta is List && delta.isNotEmpty) {
-        // Find the last state message to update
-        final stateMessages = _messages
-            .where((m) => m.type == ChatMessageType.system && m.content.startsWith('📊'))
-            .toList();
-
-        if (stateMessages.isNotEmpty) {
-          final lastState = stateMessages.last;
+        final lastState = _currentStateMessage;
+        if (lastState != null) {
           final index = _messages.indexOf(lastState);
 
           // Apply JSON patch operations to show what changed
@@ -465,9 +468,10 @@ class ChatPageState extends ChangeNotifier {
           }
 
           if (updateInfo.isNotEmpty && index != -1) {
-            _messages[index] = lastState.copyWith(
+            _currentStateMessage = lastState.copyWith(
               content: lastState.content + updateInfo,
             );
+            _messages[index] = _currentStateMessage!;
           }
         }
       }
@@ -559,6 +563,7 @@ class MultimodalChatPageState extends ChatPageState {
   void sendMultimodal(String questionText) async {
     if (_pickedBytes == null) return;
     if (_isLoading)           return;
+    _currentStateMessage = null;
 
     final bytes    = _pickedBytes!;
     final mime     = _pickedMimeType ?? 'application/octet-stream';
