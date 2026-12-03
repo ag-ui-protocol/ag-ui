@@ -195,6 +195,12 @@ const msg = UserMessage.fromContent(
 );
 ```
 
+Migration: `copyWith` overrides on `UserMessage` and `ReasoningMessage` must accept
+the new named parameters `Object? metadata = kUnsetSentinel` and
+`Object? subagentRunId = kUnsetSentinel`; `ToolCall.copyWith` overrides must accept
+`Object? metadata = kUnsetSentinel`. Forward these parameters to `super.copyWith`
+so omission preserves the value and explicit `null` clears it.
+
 ### Tool-Based Interactions
 
 ```dart
