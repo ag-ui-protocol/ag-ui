@@ -5,6 +5,7 @@ import {
   convertAGUIMessagesToMastra,
 } from "../utils";
 import { continuationMessageId, toolResultMessageId } from "../message-ids";
+import { decodeReasoningArtifact } from "../encrypted-reasoning";
 
 /**
  * `convertMastraMessagesToAGUI` is the inverse of `convertAGUIMessagesToMastra`:
@@ -320,6 +321,164 @@ describe("convertMastraMessagesToAGUI", () => {
     expect(result).toEqual([
       { id: "sys1", role: "system", content: "be terse" },
     ]);
+  });
+
+  it("restores flattened legacy text for user and assistant messages", () => {
+    const result = convertMastraMessagesToAGUI([
+      storedMessage("u1", "user", [], { content: "hello" }),
+      storedMessage("a1", "assistant", [{ type: "step-start" }], {
+        content: "hi there",
+      }),
+    ]);
+
+    expect(result).toEqual([
+      { id: "u1", role: "user", content: "hello" },
+      { id: "a1", role: "assistant", content: "hi there" },
+    ]);
+  });
+
+  it("splits tool calls at a step boundary and keeps one step's calls together", () => {
+    const result = convertMastraMessagesToAGUI([
+      storedMessage("a1", "assistant", [
+        toolInvocationPart({ toolCallId: "c1" }),
+        toolInvocationPart({ toolCallId: "c2" }),
+        { type: "step-start" },
+        toolInvocationPart({ toolCallId: "c3" }),
+        { type: "step-start" },
+        { type: "text", text: "Done." },
+      ]),
+    ]);
+
+    expect(
+      result.map((m) =>
+        m.role === "assistant"
+          ? [m.id, (m.toolCalls ?? []).map((c) => c.id), m.content ?? null]
+          : [m.role, (m as ToolMessage).toolCallId],
+      ),
+    ).toEqual([
+      ["a1", ["c1", "c2"], null],
+      ["tool", "c1"],
+      ["tool", "c2"],
+      [continuationMessageId("a1", 1), ["c3"], null],
+      ["tool", "c3"],
+      [continuationMessageId("a1", 2), [], "Done."],
+    ]);
+  });
+
+  it.each([
+    [
+      "an HTTPS URL",
+      {
+        data: "https://example.com/cat.png",
+        mimeType: "image/png",
+        filename: "cat.png",
+      },
+      {
+        type: "image",
+        source: {
+          type: "url",
+          value: "https://example.com/cat.png",
+          mimeType: "image/png",
+        },
+        metadata: { filename: "cat.png" },
+      },
+    ],
+    [
+      "a data URI",
+      {
+        data: "data:application/pdf;base64,JVBERi0=",
+        mimeType: "application/pdf",
+        filename: "doc.pdf",
+      },
+      {
+        type: "document",
+        source: {
+          type: "data",
+          value: "JVBERi0=",
+          mimeType: "application/pdf",
+        },
+        metadata: { filename: "doc.pdf" },
+      },
+    ],
+    [
+      "raw base64",
+      { data: "aGk=", mimeType: "audio/wav" },
+      {
+        type: "audio",
+        source: { type: "data", value: "aGk=", mimeType: "audio/wav" },
+      },
+    ],
+  ])("restores a user attachment stored as %s", (_label, file, expected) => {
+    const result = convertMastraMessagesToAGUI([
+      storedMessage("u1", "user", [
+        { type: "text", text: "see" },
+        { type: "file", ...file } as MastraMessagePart,
+      ]),
+    ]);
+
+    expect(result[0]!.content).toEqual([
+      { type: "text", text: "see" },
+      expected,
+    ]);
+  });
+
+  it("restores a tool result from the model output stored beside it", () => {
+    const result = convertMastraMessagesToAGUI([
+      storedMessage("a1", "assistant", [
+        {
+          ...toolInvocationPart({ result: { png: "aGk=" } }),
+          providerMetadata: {
+            mastra: {
+              modelOutput: {
+                type: "content",
+                value: [
+                  { type: "text", text: "Snapshot:" },
+                  { type: "media", data: "aGk=", mediaType: "image/png" },
+                ],
+              },
+            },
+          },
+        } as MastraMessagePart,
+      ]),
+    ]);
+
+    expect(result.find((m) => m.role === "tool")?.content).toEqual([
+      { type: "text", text: "Snapshot:" },
+      {
+        type: "image",
+        source: { type: "data", value: "aGk=", mimeType: "image/png" },
+      },
+    ]);
+  });
+
+  it("restores reasoning kept in details, including a redacted block with no text", () => {
+    const result = convertMastraMessagesToAGUI([
+      storedMessage("a1", "assistant", [
+        {
+          type: "reasoning",
+          reasoning: "",
+          details: [
+            { type: "text", text: "Weighing it.", signature: "sig-v4" },
+          ],
+        } as MastraMessagePart,
+        {
+          type: "reasoning",
+          reasoning: "",
+          details: [{ type: "redacted", data: "opaque" }],
+        } as MastraMessagePart,
+        { type: "text", text: "Answer." },
+      ]),
+    ]);
+
+    const reasoning = result.filter((m) => m.role === "reasoning");
+    expect(reasoning.map((m) => m.content)).toEqual(["Weighing it.", ""]);
+    expect(
+      reasoning.map((m) =>
+        decodeReasoningArtifact(
+          (m as { encryptedValue?: string }).encryptedValue,
+        ),
+      ),
+    ).toEqual([{ signature: "sig-v4" }, { redactedData: "opaque" }]);
   });
 
   it("preserves stored ids through a Mastra -> AG-UI -> Mastra round trip", () => {
