@@ -119,8 +119,12 @@ outcome means success. A success outcome can name `pendingToolCallIds` for the
 application to answer through later input messages. A cancelled run has nothing
 to resume.
 
-To answer an interrupt, send its ID in a new run on the same thread. Keep the
-conversation messages and state needed by your agent in the resumed input.
+A resume uses a new run ID on the same thread. Include one entry for every
+interrupt from the most recent interrupted run, either resolved or explicitly
+abandoned with `ResumeStatus.cancelled`. Omission does not abandon an interrupt.
+Keep the conversation messages and state needed by your agent in the resumed
+input. In this example, `run-1` on `thread-1` returned `approval-1` and
+`optional-value-1`; `run-2` answers both.
 
 ```dart
 final input = RunAgentInput(
@@ -134,6 +138,10 @@ final input = RunAgentInput(
       interruptId: 'approval-1',
       status: ResumeStatus.resolved,
       payload: {'approved': true},
+    ),
+    ResumeEntry(
+      interruptId: 'optional-value-1',
+      status: ResumeStatus.cancelled,
     ),
   ],
 );
@@ -153,8 +161,14 @@ Interrupt and outcome decoders ignore unrecognized protocol properties while
 validating required fields and known field types. An unrecognized optional
 outcome variant is omitted from the received terminal event. Serialization
 emits declared fields and preserves arbitrary nested application JSON.
-The client finishes its stream after `RUN_FINISHED` or `RUN_ERROR`, even when
-the server keeps the SSE connection open.
+A response can replay earlier runs before the requested run. Historical
+terminals remain in the stream and do not end the request. Transport EOF ends
+the response immediately. After the requested run's terminal, the client keeps
+reading for an allowed late `RUN_ERROR`; that event means the run failed even
+if `RUN_FINISHED` came first. `connectionTimeout` bounds this drain with one
+absolute deadline, including when the server keeps the response open. Heartbeat
+comments do not extend it. Events arriving after this transport policy limit
+cannot be observed.
 
 ### Activity & Reasoning Events
 
@@ -332,12 +346,18 @@ try {
 }
 ```
 
-`CancelToken.cancel()` cancels a pending request and remains effective after
-response headers arrive. During an active response, either cancellation through
-the token or `cancelRun(runId)` cancels the owned byte subscription, stops event
-delivery, and surfaces `CancellationError`. This applies to both `runAgent` and
-`runAgentInput`, including events already buffered in a response chunk. Cleanup
-releases the run ID without closing the shared HTTP client.
+On the SSE response path, `CancelToken.cancel()` or `cancelRun(runId)` cancels
+the owned byte subscription, stops buffered event delivery, and surfaces
+`CancellationError`. This applies to both `runAgent` and `runAgentInput`, including
+while a requested terminal is being drained. Cleanup releases the local run ID
+without closing the shared HTTP client. An encoder may translate the wire run
+ID; `cancelRun` still takes the caller's local ID.
+
+The header wait observes cancellation, but an already-cancelled token can still
+initiate the POST before that cancellation is processed. Skip the call when the
+token is already cancelled if dispatch must be avoided. HTTP error bodies with
+status 400 or higher are collected before the token-aware SSE subscription, so
+post-header cancellation does not interrupt that collection.
 
 ### Proxy notes: wire-spelling normalization
 

@@ -223,10 +223,15 @@ class AgUiClient {
       headers['Content-Type'] = 'application/json';
       headers.putIfAbsent('Accept', () => 'text/event-stream');
 
+      // Custom encoders may translate an explicit wire ID. Keep cancellation
+      // keyed by the caller's local ID, but correlate terminals with the body.
+      final body = <String, dynamic>{'runId': runId, ...encodeInput()};
+      final encodedRunId = body['runId'];
+      final expectedRunId = encodedRunId is String ? encodedRunId : runId;
       final uri = Uri.parse(endpoint);
       final request = http.Request('POST', uri)
         ..headers.addAll(headers)
-        ..body = json.encode(encodeInput());
+        ..body = json.encode(body);
 
       // Send with timeout and cancellation support
       final streamedResponse = await _sendWithCancellation(
@@ -254,14 +259,27 @@ class AgUiClient {
       );
       _activeStreams[runId] = sseClient;
 
-      // Parse SSE from response stream
+      final requestedTerminal = Completer<void>();
       final sseStream = sseClient.parseStream(
-        _cancelResponseOnToken(streamedResponse.stream, cancelToken, endpoint),
+        _readResponseBytes(
+          streamedResponse.stream,
+          cancelToken,
+          endpoint,
+          requestedTerminal.future,
+        ),
         headers: streamedResponse.headers,
       );
-
-      // Transform to AG-UI events
-      yield* _transformSseStream(sseStream, runId, cancelToken, endpoint);
+      yield* _transformSseStream(
+        sseStream,
+        expectedRunId,
+        cancelToken,
+        endpoint,
+        () {
+          if (!requestedTerminal.isCompleted) {
+            requestedTerminal.complete();
+          }
+        },
+      );
     } on AgUiError {
       rethrow;
     } on TimeoutException {
@@ -287,13 +305,10 @@ class AgUiClient {
 
   /// Send request with cancellation support.
   ///
-  /// **Known limitation**: cancellation only drops the response at the
-  /// Dart completer level — the underlying HTTP connection is NOT aborted.
-  /// The `http.Client` interface does not expose per-request abort; closing
-  /// the shared `_httpClient` would affect all concurrent requests. In
-  /// practice the OS/server timeout eventually cleans up the socket. A
-  /// future refactor to per-request `IOClient` instances could add true
-  /// abort support.
+  /// This cancels the header wait, not dispatch: send starts before the token
+  /// listener, so an already-cancelled token can still initiate a POST.
+  /// SSE response reading observes cancellation separately. HTTP error-body
+  /// collection happens before that token-aware subscription.
   ///
   /// Late-arriving responses or errors from the HTTP future after
   /// cancellation are silently swallowed by the `onError` handler below
@@ -355,16 +370,33 @@ class AgUiClient {
     return completer.future;
   }
 
-  /// Own the response subscription so token cancellation also stops a run
-  /// after headers, including when the server sends no more data.
-  Stream<List<int>> _cancelResponseOnToken(
+  /// Own SSE response cancellation and the absolute post-terminal drain bound.
+  /// Normal transport EOF completes immediately. Heartbeats do not reset the
+  /// configured bound once the requested run has delivered its terminal event.
+  Stream<List<int>> _readResponseBytes(
     Stream<List<int>> source,
     CancelToken token,
     String endpoint,
+    Future<void> requestedTerminal,
   ) {
     late final StreamController<List<int>> controller;
     StreamSubscription<List<int>>? subscription;
+    Timer? drainTimer;
     var stopped = false;
+
+    Future<void> stop([Object? error]) async {
+      if (stopped) {
+        return;
+      }
+      stopped = true;
+      drainTimer?.cancel();
+      if (error != null) {
+        controller.addError(error);
+      }
+      await subscription?.cancel();
+      await controller.close();
+    }
+
     controller = StreamController<List<int>>(
       onListen: () {
         subscription = source.listen(
@@ -381,21 +413,22 @@ class AgUiClient {
           onDone: () {
             if (!stopped && !token.isCancelled) {
               stopped = true;
+              drainTimer?.cancel();
               unawaited(controller.close());
             }
           },
         );
         unawaited(
-          token.onCancel.then((_) async {
-            if (stopped) {
-              return;
+          token.onCancel.then((_) => stop(
+                CancellationError('Request was cancelled', operation: endpoint),
+              )),
+        );
+        unawaited(
+          requestedTerminal.then((_) {
+            if (!stopped) {
+              drainTimer =
+                  Timer(config.connectionTimeout, () => unawaited(stop()));
             }
-            stopped = true;
-            controller.addError(
-              CancellationError('Request was cancelled', operation: endpoint),
-            );
-            await subscription?.cancel();
-            await controller.close();
           }),
         );
       },
@@ -403,6 +436,7 @@ class AgUiClient {
       onResume: () => subscription?.resume(),
       onCancel: () async {
         stopped = true;
+        drainTimer?.cancel();
         await subscription?.cancel();
       },
     );
@@ -423,16 +457,18 @@ class AgUiClient {
 
   /// Transform SSE messages to typed AG-UI events.
   ///
-  /// Lifecycle note: `_runAgentInternal` owns the `runId`/`SseClient` pair
+  /// Lifecycle note: `_runEncodedAgent` owns the `runId`/`SseClient` pair
   /// and calls `_closeStream` in its own `finally` block. This method does
   /// NOT clean up — do not add a `finally` here to avoid a redundant second
   /// `_closeStream` call.
   Stream<BaseEvent> _transformSseStream(
     Stream<SseMessage> sseStream,
-    String runId,
+    String expectedRunId,
     CancelToken cancelToken,
     String endpoint,
+    void Function() onRequestedTerminal,
   ) async* {
+    String? activeRunId;
     await for (final message in sseStream) {
       if (message.data == null || message.data!.isEmpty) {
         continue;
@@ -460,31 +496,31 @@ class AgUiClient {
               operation: endpoint,
             );
           }
-          yield event;
-          // A terminal event closes this run even when the HTTP peer keeps
-          // the SSE connection open. Release its cancellation/ID registration
-          // before a caller starts another run.
-          if (event is RunFinishedEvent || event is RunErrorEvent) {
-            return;
+          if (event is RunStartedEvent) {
+            activeRunId = event.runId;
           }
+          if ((event is RunFinishedEvent && event.runId == expectedRunId) ||
+              (event is RunErrorEvent && activeRunId == expectedRunId)) {
+            onRequestedTerminal();
+          }
+          // Keep the last started ID after RUN_FINISHED: an allowed late
+          // RUN_ERROR belongs to that run until another RUN_STARTED arrives.
+          yield event;
         }
-      } on AGUIError catch (e) {
-        // Re-throw any AG-UI error (AGUIValidationError, EncoderError,
-        // AgUiError, …) unchanged so field info is preserved. The former
-        // `on AgUiError` clause silently wrapped AGUIValidationError (which
-        // extends AGUIError but not AgUiError) as a generic DecodingError,
-        // discarding the structured field path.
-        yield* Stream.error(e);
+      } on AGUIError {
+        // Throwing terminates the run even when a listener handles errors.
+        // Preserve the decoder's indexed, cipher-safe diagnostic unchanged.
+        rethrow;
       } catch (e) {
         // Wrap other errors
-        yield* Stream.error(DecodingError(
+        throw DecodingError(
           'Failed to decode SSE message',
           field: 'message.data',
           expectedType: 'BaseEvent',
           // Avoid forwarding the raw payload — may contain encryptedValue.
           actualValue: '<${message.data?.length ?? 0} chars>',
           cause: e,
-        ));
+        );
       }
     }
   }
@@ -769,8 +805,9 @@ class AgUiClient {
 /// **One-shot contract**: a [CancelToken] must be used with exactly ONE
 /// request. Once [cancel] is called the token is permanently cancelled —
 /// passing the same token to a second [AgUiClient.runAgent] call will
-/// cause that call to see [isCancelled] as `true` immediately and
-/// complete with a [CancellationError] before the HTTP request is sent.
+/// completes that call with a [CancellationError]. It can still initiate the
+/// POST before cancellation is observed; check [isCancelled] before calling
+/// if dispatch itself must be avoided.
 ///
 /// The client observes [onCancel] once while awaiting headers and once while
 /// reading response bytes. It does not attach listeners per event. A finished

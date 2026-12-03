@@ -195,6 +195,7 @@ void main() {
     final client = AgUiClient(
       config: AgUiClientConfig(
         baseUrl: 'http://127.0.0.1:${server.port}',
+        connectionTimeout: const Duration(milliseconds: 30),
       ),
     );
     try {

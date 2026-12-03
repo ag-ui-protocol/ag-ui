@@ -249,7 +249,10 @@ void main() {
         );
       });
       final client = AgUiClient(
-        config: AgUiClientConfig(baseUrl: 'http://localhost:8000'),
+        config: AgUiClientConfig(
+          baseUrl: 'http://localhost:8000',
+          connectionTimeout: const Duration(milliseconds: 30),
+        ),
         httpClient: transport,
       );
       try {
@@ -309,7 +312,16 @@ void main() {
     test('legacy ${terminal['type']} also closes its open response', () async {
       final source = StreamController<List<int>>();
       final transport = _StreamingClient((request) async {
-        source.add(utf8.encode('data: ${jsonEncode(terminal)}\n\n'));
+        final frames = <Map<String, dynamic>>[
+          if (terminal['type'] == 'RUN_ERROR')
+            {'type': 'RUN_STARTED', 'threadId': 't', 'runId': 'r'},
+          terminal,
+        ];
+        source.add(
+          utf8.encode(
+            frames.map((event) => 'data: ${jsonEncode(event)}\n\n').join(),
+          ),
+        );
         return http.StreamedResponse(
           source.stream,
           200,
@@ -317,7 +329,10 @@ void main() {
         );
       });
       final client = AgUiClient(
-        config: AgUiClientConfig(baseUrl: 'http://localhost:8000'),
+        config: AgUiClientConfig(
+          baseUrl: 'http://localhost:8000',
+          connectionTimeout: const Duration(milliseconds: 30),
+        ),
         httpClient: transport,
       );
       try {
@@ -331,7 +346,7 @@ void main() {
             )
             .toList()
             .timeout(const Duration(seconds: 2));
-        expect(events.single.toJson(), terminal);
+        expect(events.last.toJson(), terminal);
       } finally {
         await client.close();
         await source.close();
