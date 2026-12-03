@@ -269,7 +269,7 @@ void main() {
         hasLength(1),
       );
       final row = state.messages
-          .where((message) => message.id == 'tool-1')
+          .where((message) => message.toolCallId == 'tool-1')
           .single;
       expect(row.toolResult, '4');
     },
@@ -355,7 +355,7 @@ void main() {
         hasLength(1),
       );
       final tool = state.messages
-          .where((message) => message.id == 'tool-1')
+          .where((message) => message.toolCallId == 'tool-1')
           .single;
       expect(tool.toolName, 'calculate');
       expect(tool.toolArgs, '{"expression":"2+2"}');

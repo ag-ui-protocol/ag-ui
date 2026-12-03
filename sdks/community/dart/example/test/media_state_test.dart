@@ -19,11 +19,17 @@ class _CapturingService extends AgUiService {
   _CapturingService(this.responses);
 
   @override
-  Stream<BaseEvent> sendMultimodalMessage(
-    String endpoint,
-    List<InputContent> parts,
-  ) {
-    requests.add((endpoint, List<InputContent>.unmodifiable(parts)));
+  Stream<BaseEvent> run(
+    String endpoint, {
+    required String threadId,
+    required List<Message> messages,
+    List<Tool> tools = const [],
+    dynamic state,
+    Map<String, String> extraQuery = const {},
+  }) {
+    final input = messages.last as UserMessage;
+    final content = input.messageContent as MultimodalContent;
+    requests.add((endpoint, List<InputContent>.unmodifiable(content.parts)));
     return responses.removeAt(0);
   }
 }

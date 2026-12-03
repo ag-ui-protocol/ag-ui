@@ -4,23 +4,23 @@ import 'package:flutter/foundation.dart';
 import '../models/chat_message.dart';
 import '../services/ids.dart';
 
+enum _RunPhase { active, finished, producerError }
+
 mixin AgUiEventHandling on ChangeNotifier {
   bool disposed = false;
-  bool _terminal = false;
-  bool _producerFailed = false;
+  _RunPhase _phase = _RunPhase.active;
+  String? projectionThreadId;
   final List<ChatMessage> messages = [];
   String? _textMessageId;
 
-  bool get runIsTerminal => _terminal;
-  bool get runHasProducerError => _producerFailed;
+  bool get runIsTerminal => _phase != _RunPhase.active;
 
   void onReplyChanged(String id) {}
 
   void onRunReset() {}
 
   void beginRun() {
-    _terminal = false;
-    _producerFailed = false;
+    _phase = _RunPhase.active;
     finishStreaming();
   }
 
@@ -31,11 +31,17 @@ mixin AgUiEventHandling on ChangeNotifier {
       beginRun();
       return true;
     }
-    if (_terminal) return true;
+    if (_phase == _RunPhase.finished && event is! RunErrorEvent) {
+      throw StateError("The run has already finished with RUN_FINISHED");
+    }
+    if (_phase == _RunPhase.producerError && event is! RunErrorEvent) {
+      return true;
+    }
     if (event is TextMessageStartEvent) {
       _textMessageId = event.messageId;
       _upsert(
         ChatMessage(
+          threadId: projectionThreadId,
           id: event.messageId,
           type: ChatMessageType.assistant,
           content: '',
@@ -43,6 +49,7 @@ mixin AgUiEventHandling on ChangeNotifier {
           isStreaming: true,
         ),
       );
+      onReplyChanged(event.messageId);
       return true;
     }
     if (event is TextMessageContentEvent) {
@@ -50,19 +57,23 @@ mixin AgUiEventHandling on ChangeNotifier {
       return true;
     }
     if (event is TextMessageChunkEvent) {
-      final id = event.messageId ?? _textMessageId ?? uid('assistant');
+      final supplied = event.messageId;
+      final id = supplied == null || supplied.isEmpty
+          ? _textMessageId ?? uid('assistant')
+          : supplied;
       _textMessageId = id;
       _append(id, ChatMessageType.assistant, event.delta ?? '', create: true);
       return true;
     }
     if (event is TextMessageEndEvent) {
-      _finish(event.messageId);
+      _finish(event.messageId, ChatMessageType.assistant);
       _textMessageId = null;
       return true;
     }
     if (event is ReasoningMessageStartEvent) {
       _upsert(
         ChatMessage(
+          threadId: projectionThreadId,
           id: event.messageId,
           type: ChatMessageType.reasoning,
           content: '',
@@ -70,6 +81,7 @@ mixin AgUiEventHandling on ChangeNotifier {
           isStreaming: true,
         ),
       );
+      onReplyChanged(event.messageId);
       return true;
     }
     if (event is ReasoningStartEvent) {
@@ -85,43 +97,55 @@ mixin AgUiEventHandling on ChangeNotifier {
       return true;
     }
     if (event is ReasoningMessageEndEvent) {
-      _finish(event.messageId);
+      _finish(event.messageId, ChatMessageType.reasoning);
       return true;
     }
     if (event is ReasoningEndEvent) {
-      _finish(event.messageId);
+      _finish(event.messageId, ChatMessageType.reasoning);
       return true;
     }
     if (event is RunErrorEvent) {
       finishStreaming();
       messages.add(
         ChatMessage(
+          threadId: projectionThreadId,
           id: uid('error'),
           type: ChatMessageType.system,
           content: '⚠️ Run error: ${event.message}',
           timestamp: _timestamp(event),
         ),
       );
-      _terminal = true;
-      _producerFailed = true;
+      _phase = _RunPhase.producerError;
       onRunReset();
       return true;
     }
     if (event is RunFinishedEvent) {
       finishStreaming();
-      _terminal = true;
+      _phase = _RunPhase.finished;
       return false;
     }
     return false;
   }
 
-  void reconcileSnapshot(List<Message> snapshot) {
-    final ids = snapshot.map((message) => message.id).toSet();
+  void reconcileSnapshot(
+    List<Message> snapshot, {
+    Set<String> retainedResultIds = const {},
+  }) {
+    final rendered = <(String?, ChatMessageType)>{
+      for (final message in snapshot)
+        if (message is AssistantMessage)
+          (message.id, ChatMessageType.assistant)
+        else if (message is ReasoningMessage &&
+            (message.content ?? message.thinking ?? '').isNotEmpty)
+          (message.id, ChatMessageType.reasoning),
+    };
     messages.removeWhere(
       (message) =>
+          message.threadId == projectionThreadId &&
           (message.type == ChatMessageType.assistant ||
               message.type == ChatMessageType.reasoning) &&
-          !ids.contains(message.id),
+          !rendered.contains((message.id, message.type)) &&
+          !retainedResultIds.contains(message.id),
     );
     for (final message in snapshot) {
       final id = message.id;
@@ -129,6 +153,7 @@ mixin AgUiEventHandling on ChangeNotifier {
       if (message is AssistantMessage) {
         _upsert(
           ChatMessage(
+            threadId: projectionThreadId,
             id: id,
             type: ChatMessageType.assistant,
             content: message.content ?? '',
@@ -140,6 +165,7 @@ mixin AgUiEventHandling on ChangeNotifier {
         if (content.isNotEmpty) {
           _upsert(
             ChatMessage(
+              threadId: projectionThreadId,
               id: id,
               type: ChatMessageType.reasoning,
               content: content,
@@ -155,6 +181,7 @@ mixin AgUiEventHandling on ChangeNotifier {
     if (text.isEmpty) return;
     _upsert(
       ChatMessage(
+        threadId: projectionThreadId,
         id: id ?? uid('reasoning'),
         type: ChatMessageType.reasoning,
         content: text,
@@ -165,7 +192,8 @@ mixin AgUiEventHandling on ChangeNotifier {
 
   void finishStreaming() {
     for (var i = 0; i < messages.length; i++) {
-      if (messages[i].isStreaming) {
+      if (messages[i].threadId == projectionThreadId &&
+          messages[i].isStreaming) {
         messages[i] = messages[i].copyWith(isStreaming: false);
       }
     }
@@ -178,11 +206,18 @@ mixin AgUiEventHandling on ChangeNotifier {
     String delta, {
     bool create = false,
   }) {
-    final index = messages.indexWhere((message) => message.id == id);
+    if (id.isEmpty) throw const FormatException('Message ID must not be empty');
+    final index = messages.indexWhere(
+      (message) =>
+          message.id == id &&
+          message.type == type &&
+          message.threadId == projectionThreadId,
+    );
     if (index < 0) {
       if (create) {
         _upsert(
           ChatMessage(
+            threadId: projectionThreadId,
             id: id,
             type: type,
             content: delta,
@@ -201,16 +236,26 @@ mixin AgUiEventHandling on ChangeNotifier {
     onReplyChanged(id);
   }
 
-  void _finish(String? id) {
+  void _finish(String? id, ChatMessageType type) {
     if (id == null) return;
-    final index = messages.indexWhere((message) => message.id == id);
+    final index = messages.indexWhere(
+      (message) =>
+          message.id == id &&
+          message.type == type &&
+          message.threadId == projectionThreadId,
+    );
     if (index >= 0) {
       messages[index] = messages[index].copyWith(isStreaming: false);
     }
   }
 
   void _upsert(ChatMessage message) {
-    final index = messages.indexWhere((item) => item.id == message.id);
+    if (message.id.isEmpty) {
+      throw const FormatException('Message ID must not be empty');
+    }
+    final index = messages.indexWhere(
+      (item) => item.displayKey == message.displayKey,
+    );
     if (index < 0) {
       messages.add(message);
     } else {

@@ -72,7 +72,7 @@ final _chatEndpoint = EndpointConfig.availableEndpoints.first;
 
 void main() {
   test(
-    'chat terminal cancellation disconnects the last active HTTP response',
+    'a delayed second run arrives after the first success without page cancellation',
     () async {
       final client = _ControlledClient();
       final service = AgUiService(httpClient: client);
@@ -84,10 +84,46 @@ void main() {
       client.emit(_started);
       client.emit({'type': 'RUN_FINISHED', 'threadId': 't', 'runId': 'r'});
       await pumpEventQueue();
-      expect(state.isLoading, isFalse);
-      expect(client.cancelCount, 1);
-      expect(state.connectionStatus, ConnectionStatus.disconnected);
+      expect(state.isLoading, isTrue);
+      expect(client.cancelCount, 0);
+      client.emit({'type': 'RUN_STARTED', 'threadId': 't', 'runId': 'second'});
+      client.emit({'type': 'TEXT_MESSAGE_START', 'messageId': 'second'});
+      client.emit({
+        'type': 'TEXT_MESSAGE_CONTENT',
+        'messageId': 'second',
+        'delta': 'delayed reply',
+      });
+      client.emit({'type': 'TEXT_MESSAGE_END', 'messageId': 'second'});
+      client.emit({'type': 'RUN_FINISHED', 'threadId': 't', 'runId': 'second'});
       await client.bytes.close();
+      await pumpEventQueue();
+      expect(
+        state.messages.any((message) => message.content == 'delayed reply'),
+        isTrue,
+      );
+      expect(state.isLoading, isFalse);
+    },
+  );
+
+  test(
+    'chat waits for actual EOF after a terminal and disconnects the response',
+    () async {
+      final client = _ControlledClient();
+      final service = AgUiService(httpClient: client);
+      final state = ChatPageState(endpoint: _chatEndpoint, service: service);
+      addTearDown(state.dispose);
+      state.sendMessage('hello');
+      await client.sent.future;
+      client.respond();
+      client.emit(_started);
+      client.emit({'type': 'RUN_FINISHED', 'threadId': 't', 'runId': 'r'});
+      await pumpEventQueue();
+      expect(state.isLoading, isTrue);
+      expect(client.cancelCount, 0);
+      await client.bytes.close();
+      await pumpEventQueue();
+      expect(state.isLoading, isFalse);
+      expect(state.connectionStatus, ConnectionStatus.disconnected);
     },
   );
 

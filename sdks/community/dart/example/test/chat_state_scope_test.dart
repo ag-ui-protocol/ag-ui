@@ -25,12 +25,6 @@ class _Service extends AgUiService {
     dynamic state,
     Map<String, String> extraQuery = const {},
   }) => Stream.fromIterable(responses.removeAt(0));
-
-  @override
-  Stream<BaseEvent> sendMultimodalMessage(
-    String endpoint,
-    List<InputContent> parts,
-  ) => Stream.fromIterable(responses.removeAt(0));
 }
 
 const _snapshot = StateSnapshotEvent(
@@ -112,7 +106,17 @@ void main() {
   ) async {
     final state = _state([
       [_started, _snapshot, _finished],
-      [_started, _delta, _finished],
+      [
+        _started,
+        _delta,
+        const TextMessageStartEvent(messageId: 'second-response-marker'),
+        const TextMessageContentEvent(
+          messageId: 'second-response-marker',
+          delta: 'second response observed',
+        ),
+        const TextMessageEndEvent(messageId: 'second-response-marker'),
+        _finished,
+      ],
       [_started, _snapshot, _delta, _finished],
     ]);
     await tester.pumpWidget(
@@ -135,6 +139,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text(original), findsOneWidget);
     expect(find.textContaining('Step 1 → completed'), findsNothing);
+    expect(find.text('second response observed'), findsOneWidget);
     state.sendMessage('third');
     await tester.runAsync(() => pumpEventQueue());
     expect(state.isLoading, isFalse);

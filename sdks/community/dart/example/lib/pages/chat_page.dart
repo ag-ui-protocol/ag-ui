@@ -112,6 +112,7 @@ class ChatPageView extends StatelessWidget {
                     itemBuilder: (context, index) {
                       final reversedIndex = state.messages.length - 1 - index;
                       return ChatMessageWidget(
+                        key: ValueKey(state.messages[reversedIndex].displayKey),
                         message: state.messages[reversedIndex],
                       );
                     },
@@ -153,6 +154,13 @@ class ChatPageView extends StatelessWidget {
   }
 }
 
+class _MediaExchange {
+  final UserMessage input;
+  final Map<String, Message> replies = {};
+
+  _MediaExchange(this.input);
+}
+
 class ChatPageState extends ChangeNotifier with AgUiEventHandling {
   final EndpointConfig endpoint;
   final AgUiService _service;
@@ -160,14 +168,17 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
   bool _disposed = false;
   ConnectionStatus _connectionStatus = ConnectionStatus.disconnected;
   ChatMessage? _currentStateMessage;
-  final List<Message> _history = [];
-  Set<String> _priorRunMessageIds = const {};
+  final Map<String, List<Message>> _wireHistories = {};
+  final Map<String, _MediaExchange> _mediaExchanges = {};
+  List<Message> get _history =>
+      _wireHistories.putIfAbsent(projectionThreadId ?? _threadId, () => []);
   final Set<String> _changedReplyIds = {};
   final String _threadId = uid('thread');
   late final StreamSubscription<ConnectionStatus> _connectionSubscription;
 
   ChatPageState({required this.endpoint, AgUiService? service})
     : _service = service ?? AgUiService() {
+    projectionThreadId = _threadId;
     _connectionSubscription = _service.connectionStatus.listen((status) {
       if (_disposed) return;
       _connectionStatus = status;
@@ -181,13 +192,11 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
   void sendMessage(String text) async {
     final trimmed = text.trim();
     if (trimmed.isEmpty || _isLoading || _disposed) return;
-    _currentStateMessage = null;
-    beginRun();
-    _priorRunMessageIds = messages.map((message) => message.id).toSet();
-    _changedReplyIds.clear();
+    _beginExchange(_threadId);
     final userId = uid('user');
 
     final userMessage = ChatMessage(
+      threadId: projectionThreadId,
       id: userId,
       type: ChatMessageType.user,
       content: trimmed,
@@ -208,12 +217,12 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
       )) {
         if (_disposed) break;
         _handleEvent(event);
-        if (runIsTerminal && !runHasProducerError) break;
       }
       if (!runIsTerminal && !_disposed) {
         finishStreaming();
         messages.add(
           ChatMessage(
+            threadId: projectionThreadId,
             id: uid('interrupted'),
             type: ChatMessageType.system,
             content: 'Connection closed before the run finished.',
@@ -225,7 +234,8 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
       if (!_disposed) {
         messages.add(
           ChatMessage(
-            id: 'error_${DateTime.now().millisecondsSinceEpoch}',
+            threadId: projectionThreadId,
+            id: uid('error'),
             type: ChatMessageType.system,
             content: 'Error: ${e.toString()}',
             timestamp: DateTime.now(),
@@ -241,6 +251,13 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
     }
   }
 
+  void _beginExchange(String threadId) {
+    projectionThreadId = threadId;
+    _currentStateMessage = null;
+    beginRun();
+    _changedReplyIds.clear();
+  }
+
   @override
   void onReplyChanged(String id) => _changedReplyIds.add(id);
 
@@ -250,13 +267,14 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
         event is RunErrorEvent) {
       _currentStateMessage = null;
     }
-    if (runIsTerminal && event is! RunStartedEvent) return;
+    final ignoredAfterProducerError =
+        runIsTerminal && event is! RunStartedEvent && event is! RunErrorEvent;
     if (event is RunStartedEvent) {
-      _priorRunMessageIds = messages.map((message) => message.id).toSet();
       _changedReplyIds.clear();
     }
     final handled = handleCommonEvent(event);
     if (handled) {
+      if (ignoredAfterProducerError) return;
       if (event is TextMessageEndEvent) {
         _rememberCompletedReplies(messageId: event.messageId);
       } else if (event is ReasoningMessageEndEvent) {
@@ -283,6 +301,7 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
       } catch (error) {
         messages.add(
           ChatMessage(
+            threadId: projectionThreadId,
             id: uid('snapshot-error'),
             type: ChatMessageType.system,
             content: 'The conversation snapshot cannot be replayed: $error',
@@ -292,7 +311,25 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
         notifyListeners();
         return;
       }
-      reconcileSnapshot(event.messages);
+      final exchange = _mediaExchanges[projectionThreadId];
+      final retained = event.messages.isEmpty && exchange != null
+          ? exchange.replies.keys.toSet()
+          : <String>{};
+      reconcileSnapshot(event.messages, retainedResultIds: retained);
+      if (exchange != null && event.messages.isNotEmpty) {
+        exchange.replies
+          ..clear()
+          ..addEntries(
+            event.messages
+                .where(
+                  (message) =>
+                      message is AssistantMessage ||
+                      message is ReasoningMessage ||
+                      message is ToolMessage,
+                )
+                .map((message) => MapEntry(message.id!, message)),
+          );
+      }
       _changedReplyIds.clear();
       _history
         ..clear()
@@ -324,7 +361,8 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
       if (bytes != null) {
         messages.add(
           ChatMessage(
-            id: 'image_${DateTime.now().millisecondsSinceEpoch}',
+            threadId: projectionThreadId,
+            id: uid('image'),
             type: ChatMessageType.image,
             content: url!,
             imageBytes: bytes,
@@ -334,6 +372,7 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
       } else {
         messages.add(
           ChatMessage(
+            threadId: projectionThreadId,
             id: uid('error'),
             type: ChatMessageType.system,
             content: 'The image response was invalid.',
@@ -368,7 +407,8 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
             stateContent += snapshot['content'].toString();
           }
           _currentStateMessage = ChatMessage(
-            id: 'state_${DateTime.now().millisecondsSinceEpoch}',
+            threadId: projectionThreadId,
+            id: uid('state'),
             type: ChatMessageType.system,
             content: stateContent,
             timestamp: DateTime.now(),
@@ -432,13 +472,20 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
     String? result,
     bool? isStreaming,
   }) {
-    final index = messages.indexWhere((message) => message.id == id);
+    final index = messages.indexWhere(
+      (message) =>
+          message.type == ChatMessageType.tool &&
+          message.toolCallId == id &&
+          message.threadId == projectionThreadId,
+    );
     final previous = index < 0 ? null : messages[index];
     final toolName = name ?? previous?.toolName ?? 'Tool';
     final toolArgs = args ?? '${previous?.toolArgs ?? ''}${argsDelta ?? ''}';
     final toolResult = result ?? previous?.toolResult;
     final message = ChatMessage(
-      id: id,
+      threadId: projectionThreadId,
+      id: previous?.id ?? uid('tool-row'),
+      toolCallId: id,
       type: ChatMessageType.tool,
       content: [
         '🔧 Tool: $toolName',
@@ -460,30 +507,35 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
 
   void _rememberCompletedReplies({String? messageId}) {
     for (final message in messages) {
-      if ((messageId != null && message.id != messageId) ||
-          (_priorRunMessageIds.contains(message.id) &&
-              !_changedReplyIds.contains(message.id))) {
+      if ((message.type != ChatMessageType.assistant &&
+              message.type != ChatMessageType.reasoning) ||
+          message.threadId != projectionThreadId ||
+          (messageId != null && message.id != messageId) ||
+          !_changedReplyIds.remove(message.id)) {
         continue;
       }
       final index = _history.indexWhere((item) => item.id == message.id);
+      Message? stored;
       if (index >= 0) {
-        if (!_changedReplyIds.remove(message.id)) continue;
         final previous = _history[index];
         if (previous is AssistantMessage) {
-          _history[index] = previous.copyWith(content: message.content);
+          stored = previous.copyWith(content: message.content);
         } else if (previous is ReasoningMessage) {
-          _history[index] = previous.copyWith(content: message.content);
+          stored = previous.copyWith(content: message.content);
         }
       } else if (message.type == ChatMessageType.assistant) {
-        _history.add(
-          AssistantMessage(id: message.id, content: message.content),
-        );
+        stored = AssistantMessage(id: message.id, content: message.content);
       } else if (message.type == ChatMessageType.reasoning &&
           message.content.isNotEmpty) {
-        _history.add(
-          ReasoningMessage(id: message.id, content: message.content),
-        );
+        stored = ReasoningMessage(id: message.id, content: message.content);
       }
+      if (stored == null) continue;
+      if (index < 0) {
+        _history.add(stored);
+      } else {
+        _history[index] = stored;
+      }
+      _mediaExchanges[projectionThreadId]?.replies[stored.id!] = stored;
     }
   }
 
@@ -568,6 +620,7 @@ class MultimodalChatPageState extends ChatPageState {
       if (!_disposed && generation == _pickGeneration) {
         messages.add(
           ChatMessage(
+            threadId: projectionThreadId,
             id: uid('error'),
             type: ChatMessageType.system,
             content: 'Could not pick file: $error',
@@ -618,8 +671,8 @@ class MultimodalChatPageState extends ChatPageState {
   void sendMultimodal(String questionText) async {
     if (_pickedBytes == null) return;
     if (_isLoading || _disposed) return;
-    _currentStateMessage = null;
-    beginRun();
+    final mediaThreadId = uid('thread');
+    _beginExchange(mediaThreadId);
 
     final bytes = _pickedBytes!;
     final mime = _pickedMimeType ?? 'application/octet-stream';
@@ -647,11 +700,17 @@ class MultimodalChatPageState extends ChatPageState {
         parts = [ImageInputContent(source: source)];
     }
 
+    final input = UserMessage.multimodal(id: uid('upload'), parts: parts);
+    final exchange = _MediaExchange(input);
+    _mediaExchanges[mediaThreadId] = exchange;
+    _history.add(exchange.input);
+
     switch (endpoint.path) {
       case 'vision':
         messages.add(
           ChatMessage(
-            id: 'attachment_${DateTime.now().millisecondsSinceEpoch}',
+            threadId: projectionThreadId,
+            id: uid('attachment'),
             type: ChatMessageType.imageAttachment,
             content: fileName,
             imageBytes: bytes,
@@ -661,7 +720,8 @@ class MultimodalChatPageState extends ChatPageState {
       case 'audio':
         messages.add(
           ChatMessage(
-            id: 'attachment_${DateTime.now().millisecondsSinceEpoch}',
+            threadId: projectionThreadId,
+            id: uid('attachment'),
             type: ChatMessageType.audioAttachment,
             content: fileName,
             fileName: fileName,
@@ -671,7 +731,8 @@ class MultimodalChatPageState extends ChatPageState {
       case 'document':
         messages.add(
           ChatMessage(
-            id: 'attachment_${DateTime.now().millisecondsSinceEpoch}',
+            threadId: projectionThreadId,
+            id: uid('attachment'),
             type: ChatMessageType.documentAttachment,
             content: fileName,
             fileName: fileName,
@@ -685,18 +746,19 @@ class MultimodalChatPageState extends ChatPageState {
     notifyListeners();
 
     try {
-      await for (final event in _service.sendMultimodalMessage(
+      await for (final event in _service.run(
         endpoint.path,
-        parts,
+        threadId: mediaThreadId,
+        messages: List<Message>.unmodifiable(_history),
       )) {
         if (_disposed) break;
         _handleEvent(event);
-        if (runIsTerminal && !runHasProducerError) break;
       }
       if (!runIsTerminal && !_disposed) {
         finishStreaming();
         messages.add(
           ChatMessage(
+            threadId: projectionThreadId,
             id: uid('interrupted'),
             type: ChatMessageType.system,
             content: 'Connection closed before the run finished.',
@@ -708,7 +770,8 @@ class MultimodalChatPageState extends ChatPageState {
       if (!_disposed) {
         messages.add(
           ChatMessage(
-            id: 'error_${DateTime.now().millisecondsSinceEpoch}',
+            threadId: projectionThreadId,
+            id: uid('error'),
             type: ChatMessageType.system,
             content: 'Error: ${e.toString()}',
             timestamp: DateTime.now(),
