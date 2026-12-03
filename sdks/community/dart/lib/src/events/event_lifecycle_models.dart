@@ -218,7 +218,10 @@ final class RunFinishedEvent extends BaseEvent {
         rawEvent: _readRawEvent(json),
       );
     } on AGUIValidationError catch (error) {
-      throw interrupt_wire.sanitizeValidationError(enclosingJson: json, error: error);
+      throw interrupt_wire.sanitizeValidationError(
+        enclosingJson: json,
+        error: error,
+      );
     }
   }
 
@@ -247,7 +250,9 @@ final class RunFinishedEvent extends BaseEvent {
       threadId: threadId ?? this.threadId,
       runId: runId ?? this.runId,
       result: identical(result, kUnsetSentinel) ? this.result : result,
-      outcome: identical(outcome, kUnsetSentinel) ? this.outcome : outcome as RunFinishedOutcome?,
+      outcome: identical(outcome, kUnsetSentinel)
+          ? this.outcome
+          : outcome as RunFinishedOutcome?,
       timestamp: timestamp ?? this.timestamp,
       rawEvent: rawEvent ?? this.rawEvent,
     );
