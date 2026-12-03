@@ -82,7 +82,6 @@ if (process.argv[2] === "--owned-group") {
   let stopping = false;
   let finished = false;
   let deadline: ReturnType<typeof setTimeout> | undefined;
-  let poll: ReturnType<typeof setInterval> | undefined;
   const owner = connect(config.socketPath);
   function groupExists() {
     if (child?.pid === undefined) return false;
@@ -95,16 +94,31 @@ if (process.argv[2] === "--owned-group") {
       throw error;
     }
   }
+  function cleanupConfirmed() {
+    if (child && !childClosed) return false;
+    try {
+      return (
+        !groupExists() ||
+        (child?.pid !== undefined && onlyZombiesRemain(child.pid))
+      );
+    } catch {
+      return false;
+    }
+  }
+  function startDeadline() {
+    if (finished) return;
+    deadline ??= setTimeout(() => finish(cleanupConfirmed()), 2500);
+  }
   function finish(clean: boolean) {
     if (finished) return;
-    if (clean && child && !childClosed) return;
     finished = true;
     process.exitCode = clean ? (nativeCode ?? 1) : 1;
     if (deadline) clearTimeout(deadline);
-    if (poll) clearInterval(poll);
     owner.end(clean ? "clean\n" : "failed\n");
     if (!clean) {
-      process.exitCode = 1;
+      // A message listener keeps IPC referenced independently of the child.
+      // Unconfirmed ownership must fail without keeping this controller alive.
+      child?.channel?.unref();
       child?.unref();
     }
   }
@@ -112,14 +126,7 @@ if (process.argv[2] === "--owned-group") {
     stopping = true;
     if (!child || finished) return;
     if (child.connected) child.send("stop", () => {});
-    deadline ??= setTimeout(
-      () =>
-        finish(
-          !groupExists() ||
-            (child?.pid !== undefined && onlyZombiesRemain(child.pid)),
-        ),
-      2500,
-    );
+    startDeadline();
   }
   for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, stop);
   owner.on("data", () => stop());
@@ -152,31 +159,15 @@ if (process.argv[2] === "--owned-group") {
         nativeCode = message.code;
     });
     child.once("error", () => {
+      if (finished) return;
       process.exitCode = 1;
-      finish(true);
+      startDeadline();
     });
     child.once("close", () => {
       childClosed = true;
       if (finished) return;
-      if (!groupExists()) {
-        finish(true);
-        return;
-      }
-      poll = setInterval(() => {
-        if (
-          !groupExists() ||
-          (child?.pid !== undefined && onlyZombiesRemain(child.pid))
-        )
-          finish(true);
-      }, 10);
-      deadline ??= setTimeout(
-        () =>
-          finish(
-            !groupExists() ||
-              (child?.pid !== undefined && onlyZombiesRemain(child.pid)),
-          ),
-        2500,
-      );
+      if (cleanupConfirmed()) finish(true);
+      else startDeadline();
     });
   });
 }
