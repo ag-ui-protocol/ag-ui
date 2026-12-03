@@ -15,3 +15,27 @@
 - For Nx plugin best practices, check `node_modules/@nx/<plugin>/PLUGIN.md`. Not all plugins have this file - proceed without it if unavailable.
 
 <!-- nx configuration end-->
+
+# Go module validation
+
+The Go SDK and its consumers in this repository have separate `go.mod` files:
+
+- `sdks/community/go`
+- `sdks/community/go/example/client`
+- `sdks/community/go/example/server`
+- `integrations/community/genkit/go/genkit`
+- `integrations/community/genkit/go/examples`
+
+Running `go test ./...` in the SDK directory does not test the nested example
+modules or Genkit modules. For Go code changes, run build, test, race, and vet
+checks in each affected module with `GOWORK=off`. Use a Go version that meets
+the module's `go` directive in `go.mod`. These modules have no Nx project definitions;
+run their Go checks directly and continue using Nx for projects with targets.
+
+Run `go mod tidy -diff` before dependency downloads or other module commands.
+Earlier commands can repair missing checksums and hide an incomplete
+`go.sum`. Record failures and their baseline evidence when a check fails.
+
+Use `spec/1.0/schema.json` and `spec/1.0/conformance` for current protocol
+expectations. Keep legacy compatibility cases separate from canonical 1.0
+coverage.
