@@ -157,12 +157,17 @@ if (process.argv[2] === "--owned-group") {
     });
     child.once("close", () => {
       childClosed = true;
+      if (finished) return;
       if (!groupExists()) {
         finish(true);
         return;
       }
       poll = setInterval(() => {
-        if (!groupExists()) finish(true);
+        if (
+          !groupExists() ||
+          (child?.pid !== undefined && onlyZombiesRemain(child.pid))
+        )
+          finish(true);
       }, 10);
       deadline ??= setTimeout(
         () =>

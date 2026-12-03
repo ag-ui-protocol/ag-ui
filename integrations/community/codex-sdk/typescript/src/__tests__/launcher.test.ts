@@ -98,3 +98,26 @@ it.each(["Z", "S", "unreadable"] satisfies ("Z" | "S" | "unreadable")[])(
     }
   },
 );
+
+it.each(["Z", "S", "unreadable"] satisfies ("Z" | "S" | "unreadable")[])(
+  "finishes a late close after the cleanup deadline for group state %s",
+  async (state) => {
+    vi.useFakeTimers();
+    try {
+      const { child, owner, status } = await supervisor(state);
+      owner.emit("data", Buffer.from("stop\n"));
+      vi.advanceTimersByTime(2500);
+      if (state === "Z") expect(owner.end).not.toHaveBeenCalled();
+      else expect(owner.end).toHaveBeenCalledWith("failed\n");
+      child.emit("message", { type: "native-exit", code: 0 });
+      child.emit("close", 0, null);
+      vi.advanceTimersByTime(10);
+      expect(owner.end).toHaveBeenCalledExactlyOnceWith(
+        state === "Z" ? "clean\n" : "failed\n",
+      );
+      expect(status.code).toBe(state === "Z" ? 0 : 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
