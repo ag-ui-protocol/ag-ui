@@ -55,6 +55,10 @@ class EventStreamAdapter {
   /// Returns a list of events parsed from the JSON data.
   /// If the JSON is a single event, returns a list with one event.
   /// If the JSON is an array of events, returns all events.
+  ///
+  /// When injected into `AgUiClient`, this method is called with each event
+  /// object separately and must return exactly one event for that object. The
+  /// client handles batch iteration so event ownership retains its wire order.
   List<BaseEvent> adaptJsonToEvents(dynamic jsonData) {
     try {
       if (jsonData is Map<String, dynamic>) {
