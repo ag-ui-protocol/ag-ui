@@ -25,6 +25,7 @@ import {
   contentToText,
 } from "@ag-ui/client";
 import { Observable } from "rxjs";
+import type { AgentCapabilities } from "@ag-ui/core";
 
 const IAM_TOKEN_URL = "https://iam.cloud.ibm.com/identity/token";
 const FETCH_TIMEOUT_MS = 120_000;
@@ -46,6 +47,16 @@ export interface WatsonxAgentConfig {
 }
 
 export class WatsonxAgent extends AbstractAgent {
+  /**
+   * Declares this agent's framework. A host reads `identity.type` to tell
+   * which framework an agent runs on; a bundler can rename the class, so the
+   * class name cannot tell it. Other capabilities stay undeclared, which AG-UI
+   * reads as unknown, not as unsupported.
+   */
+  override async getCapabilities(): Promise<AgentCapabilities> {
+    return { identity: { type: "watsonx" } };
+  }
+
   private region: string;
   private instanceId: string;
   private watsonxAgentId: string;
