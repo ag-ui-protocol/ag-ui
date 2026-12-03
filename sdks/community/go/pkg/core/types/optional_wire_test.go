@@ -91,3 +91,73 @@ func TestMessageToolCallsPresence(t *testing.T) {
 		})
 	}
 }
+
+func TestMessagePartialDecodePreservesEmptyOptionalFields(t *testing.T) {
+	initial := `{"id":"m","role":"tool","toolCallId":"c","content":"original","error":"","encryptedValue":"","subagentRunId":""}`
+	for _, patch := range []string{`{}`, `null`, `{"content":"updated"}`} {
+		t.Run(patch, func(t *testing.T) {
+			var message Message
+			require.NoError(t, json.Unmarshal([]byte(initial), &message))
+			require.NoError(t, json.Unmarshal([]byte(patch), &message))
+			encoded, err := json.Marshal(message)
+			require.NoError(t, err)
+			var expected map[string]any
+			require.NoError(t, json.Unmarshal([]byte(initial), &expected))
+			if patch == `{"content":"updated"}` {
+				expected["content"] = "updated"
+			}
+			var actual map[string]any
+			require.NoError(t, json.Unmarshal(encoded, &actual))
+			require.Equal(t, expected, actual)
+		})
+	}
+}
+
+func TestMessagePartialDecodeUpdatesPresentOptionalFields(t *testing.T) {
+	for _, field := range []struct {
+		key, canonical string
+		clear          func(*Message)
+	}{
+		{"error", "error", func(m *Message) { m.Error = "" }},
+		{"encryptedValue", "encryptedValue", func(m *Message) { m.EncryptedValue = "" }},
+		{"encrypted_value", "encryptedValue", func(m *Message) { m.EncryptedValue = "" }},
+		{"subagentRunId", "subagentRunId", func(m *Message) { m.SubagentRunID = "" }},
+		{"subagent_run_id", "subagentRunId", func(m *Message) { m.SubagentRunID = "" }},
+	} {
+		for _, update := range []struct {
+			name  string
+			value any
+		}{
+			{"null", nil}, {"nonempty", "replacement"}, {"empty", ""},
+		} {
+			t.Run(field.key+"/"+update.name, func(t *testing.T) {
+				initial := map[string]any{"id": "m", "role": "tool", "toolCallId": "c", "content": "original", field.canonical: ""}
+				seed, err := json.Marshal(initial)
+				require.NoError(t, err)
+				var message Message
+				require.NoError(t, json.Unmarshal(seed, &message))
+				patch, err := json.Marshal(map[string]any{field.key: update.value})
+				require.NoError(t, err)
+				require.NoError(t, json.Unmarshal(patch, &message))
+				if update.value == nil {
+					delete(initial, field.canonical)
+				} else {
+					initial[field.canonical] = update.value
+				}
+				encoded, err := json.Marshal(message)
+				require.NoError(t, err)
+				var actual map[string]any
+				require.NoError(t, json.Unmarshal(encoded, &actual))
+				require.Equal(t, initial, actual)
+				if update.name == "nonempty" {
+					field.clear(&message)
+					encoded, err = json.Marshal(message)
+					require.NoError(t, err)
+					var cleared map[string]any
+					require.NoError(t, json.Unmarshal(encoded, &cleared))
+					require.NotContains(t, cleared, field.canonical)
+				}
+			})
+		}
+	}
+}

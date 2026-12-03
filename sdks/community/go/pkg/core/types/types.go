@@ -293,9 +293,15 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	m.errorExplicitEmpty = hasEmptyStringField(raw, "error")
-	m.encryptedValueExplicitEmpty = hasEmptyStringField(raw, "encryptedValue", "encrypted_value")
-	m.subagentRunIDExplicitEmpty = hasEmptyStringField(raw, "subagentRunId", "subagent_run_id")
+	if _, present := findRawField(raw, "error"); present {
+		m.errorExplicitEmpty = hasEmptyStringField(raw, "error")
+	}
+	if _, present := findRawField(raw, "encryptedValue", "encrypted_value"); present {
+		m.encryptedValueExplicitEmpty = hasEmptyStringField(raw, "encryptedValue", "encrypted_value")
+	}
+	if _, present := findRawField(raw, "subagentRunId", "subagent_run_id"); present {
+		m.subagentRunIDExplicitEmpty = hasEmptyStringField(raw, "subagentRunId", "subagent_run_id")
+	}
 
 	return nil
 }
