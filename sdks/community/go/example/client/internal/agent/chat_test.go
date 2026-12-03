@@ -158,3 +158,30 @@ func TestConsumeStreamStopsBufferedDeliveryWhenCallbackCancels(t *testing.T) {
 		t.Fatalf("canceled callback: error=%v delivered=%d", err, delivered)
 	}
 }
+
+func TestConsumeStreamDrainsFramesBeforeReturningTransportError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	frames := make(chan sse.Frame, 2)
+	errorCh := make(chan error)
+	producerDone := make(chan struct{})
+	cause := errors.New("broken transport")
+	go func() {
+		defer close(producerDone)
+		defer close(frames)
+		defer close(errorCh)
+		select {
+		case errorCh <- cause:
+		case <-ctx.Done():
+			return
+		}
+		frames <- sse.Frame{Data: []byte(`{"type":"RUN_STARTED","threadId":"t","runId":"r"}`)}
+		frames <- sse.Frame{Data: []byte(`{"type":"RUN_FINISHED","threadId":"t","runId":"r"}`)}
+	}()
+	delivered := 0
+	err := consumeStream(ctx, frames, errorCh, func(*message.Message) { delivered++ })
+	<-producerDone
+	if !errors.Is(err, cause) || delivered != 2 {
+		t.Fatalf("error=%v delivered=%d; expected both frames before transport error", err, delivered)
+	}
+}

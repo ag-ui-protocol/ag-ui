@@ -68,6 +68,7 @@ func Chat(ctx context.Context, inputMsg string, endpoint string, send func(msg *
 }
 
 func consumeStream(ctx context.Context, frames <-chan sse.Frame, errorCh <-chan error, send func(msg *message.Message)) error {
+	var streamErr error
 	for frames != nil || errorCh != nil {
 		select {
 		case frame, ok := <-frames:
@@ -95,12 +96,16 @@ func consumeStream(ctx context.Context, frames <-chan sse.Frame, errorCh <-chan 
 				continue
 			}
 			if err != nil {
-				return fmt.Errorf("SSE stream failed: %w", err)
+				streamErr = fmt.Errorf("SSE stream failed: %w", err)
+				errorCh = nil
 			}
 
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return streamErr
 }
