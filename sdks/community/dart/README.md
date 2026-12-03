@@ -29,7 +29,15 @@ dependencies:
 ## Quick example
 
 ```dart
+import 'dart:math';
 import 'package:ag_ui/ag_ui.dart';
+
+final _idRandom = Random.secure();
+
+String newId() => List.generate(
+  16,
+  (_) => _idRandom.nextInt(256).toRadixString(16).padLeft(2, '0'),
+).join();
 
 // Initialize client
 final client = AgUiClient(
@@ -39,13 +47,16 @@ final client = AgUiClient(
   ),
 );
 
+// Create one thread ID for this conversation.
+final threadId = newId();
+
 // Create and send message
 final input = SimpleRunAgentInput(
-  threadId: 'thread-1',
-  runId: 'run_${DateTime.now().microsecondsSinceEpoch}',
+  threadId: threadId,
+  runId: newId(),
   messages: [
     UserMessage(
-      id: 'msg_123',
+      id: newId(),
       content: 'Hello from Dart!',
     ),
   ],
@@ -60,7 +71,9 @@ await for (final event in client.runAgent('agentic_chat', input)) {
 ```
 
 Keep the same `threadId` for a conversation and choose a new `runId` for each
-request. Both IDs are required by the protocol request schema.
+request. Both IDs are required by the protocol request schema. The `newId()`
+helper uses 128 random bits from Dart's `Random.secure()` and is reused by the
+examples below.
 
 ## Package
 
@@ -93,11 +106,11 @@ final client = AgUiClient(
 
 ```dart
 final input = SimpleRunAgentInput(
-  threadId: 'thread-1',
-  runId: 'run_${DateTime.now().microsecondsSinceEpoch}',
+  threadId: threadId,
+  runId: newId(),
   messages: [
     UserMessage(
-      id: 'msg_${DateTime.now().millisecondsSinceEpoch}',
+      id: newId(),
       content: 'Explain quantum computing',
     ),
   ],
@@ -162,11 +175,11 @@ A `UserMessage` accepts either plain text or an ordered list of typed parts
 const base64Pdf = 'JVBERi0xLjQKJ...';
 
 final input = SimpleRunAgentInput(
-  threadId: 'thread-1',
-  runId: 'run_${DateTime.now().microsecondsSinceEpoch}',
+  threadId: threadId,
+  runId: newId(),
   messages: [
     UserMessage.multimodal(
-      id: 'msg_${DateTime.now().millisecondsSinceEpoch}',
+      id: newId(),
       parts: [
         TextInputContent('What is in this image?'),
         ImageInputContent(
@@ -222,14 +235,14 @@ await for (final event in client.runToolBasedGenerativeUi(input)) {
 
 // Process tool calls and send results
 final toolResults = toolCalls.map((call) => ToolMessage(
-  id: 'tool_${DateTime.now().millisecondsSinceEpoch}',
+  id: newId(),
   toolCallId: call.id,
   content: processToolCall(call),
 )).toList();
 
 final followUp = SimpleRunAgentInput(
   threadId: input.threadId,
-  runId: 'run_${DateTime.now().microsecondsSinceEpoch}',
+  runId: newId(),
   messages: [...?input.messages, ...toolResults],
 );
 
@@ -338,7 +351,15 @@ normalization point.
 
 ```dart
 import 'dart:io';
+import 'dart:math';
 import 'package:ag_ui/ag_ui.dart';
+
+final _idRandom = Random.secure();
+
+String newId() => List.generate(
+  16,
+  (_) => _idRandom.nextInt(256).toRadixString(16).padLeft(2, '0'),
+).join();
 
 void main() async {
   // Initialize client from environment
@@ -351,16 +372,18 @@ void main() async {
     ),
   );
 
+  final threadId = newId();
+
   // Interactive chat loop
   stdout.write('You: ');
   final userInput = stdin.readLineSync() ?? '';
 
   final input = SimpleRunAgentInput(
-    threadId: 'thread-1',
-    runId: 'run_${DateTime.now().microsecondsSinceEpoch}',
+    threadId: threadId,
+    runId: newId(),
     messages: [
       UserMessage(
-        id: 'msg_${DateTime.now().millisecondsSinceEpoch}',
+        id: newId(),
         content: userInput,
       ),
     ],
