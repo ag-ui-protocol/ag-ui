@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.0 — 2026-12-03
+
+- Tool approvals now claim the approval record one request at a time, preventing duplicate requests from both running the tool.
+- Duplicate answers to an already-claimed approval are refused instead of re-running the model.
+- Approvals require an explicit decision: `true`/`false`, `{ approved: boolean }`, or a cancelled entry.
+- Tools can declare a value schema via `approvalValues` and read the value an approval was answered with.
+- A denial may carry any value; the value schema only applies to approvals.
+- Agents without `initialState` now run successfully; the client's `{}` is recorded instead of failing with RUN_ERROR.
+- A null state set by an agent is recorded as null rather than falling back to `{}`.
+- Value validation runs on the request's answers before claiming, so stale retries no longer call the validator.
+
+### Breaking changes
+
+- Approval answers now require an explicit decision; a bare value, null, missing payload, or misspelled decision is refused with INVALID_RESUME.
+- Previously any non-no payload approved a call; now only `false`, `{ approved: false }`, or a cancelled entry denies, and other answers approve and pass the value to the tool.
+- A value schema without `validate` (a bare `jsonSchema()`) is refused.
+- Duplicate or late answers to a claimed approval now return INVALID_RESUME.
+
 ## 0.1.0 — 2026-11-17
 
 - Added `withAGUI(Agent)`: an Agents SDK agent serves AG-UI from its Durable Object over HTTP (SSE) and WebSocket, one thread per Durable Object, with the agent's state as the thread's shared state.
