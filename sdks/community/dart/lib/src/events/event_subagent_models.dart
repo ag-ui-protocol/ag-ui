@@ -39,7 +39,7 @@ final class SubagentStartedEvent extends BaseEvent {
     this.parentToolCallId,
     this.parentMessageId,
     super.timestamp,
-    this.metadata,
+    super.metadata,
     super.rawEvent,
   }) : super(eventType: EventType.subagentStarted);
 
@@ -87,13 +87,9 @@ final class SubagentStartedEvent extends BaseEvent {
   final String? parentToolCallId;
   final String? parentMessageId;
 
-  /// Application metadata carried by this event.
-  final Map<String, dynamic>? metadata;
-
   @override
   Map<String, dynamic> toJson() => {
         ...super.toJson(),
-        if (metadata != null) 'metadata': metadata,
         'subagentRunId': subagentRunId,
         'name': name,
         if (description != null) 'description': description,
@@ -134,7 +130,7 @@ final class SubagentStartedEvent extends BaseEvent {
       timestamp: timestamp ?? this.timestamp,
       metadata: subagentNullableCopy<Map<String, dynamic>>(
         metadata,
-        this.metadata,
+        super.metadata,
       ),
       rawEvent: rawEvent ?? this.rawEvent,
     );
@@ -148,7 +144,7 @@ final class SubagentFinishedEvent extends BaseEvent {
     this.result,
     this.outcome,
     super.timestamp,
-    this.metadata,
+    super.metadata,
     super.rawEvent,
   }) : super(eventType: EventType.subagentFinished);
 
@@ -180,13 +176,9 @@ final class SubagentFinishedEvent extends BaseEvent {
   final dynamic result;
   final SubagentFinishedOutcome? outcome;
 
-  /// Application metadata carried by this event.
-  final Map<String, dynamic>? metadata;
-
   @override
   Map<String, dynamic> toJson() => {
         ...super.toJson(),
-        if (metadata != null) 'metadata': metadata,
         'subagentRunId': subagentRunId,
         if (result != null) 'result': result,
         if (outcome != null) 'outcome': outcome!.toJson(),
@@ -211,7 +203,7 @@ final class SubagentFinishedEvent extends BaseEvent {
       timestamp: timestamp ?? this.timestamp,
       metadata: subagentNullableCopy<Map<String, dynamic>>(
         metadata,
-        this.metadata,
+        super.metadata,
       ),
       rawEvent: rawEvent ?? this.rawEvent,
     );
@@ -225,7 +217,7 @@ final class SubagentErrorEvent extends BaseEvent {
     required this.message,
     this.code,
     super.timestamp,
-    this.metadata,
+    super.metadata,
     super.rawEvent,
   }) : super(eventType: EventType.subagentError);
 
@@ -255,13 +247,9 @@ final class SubagentErrorEvent extends BaseEvent {
   final String message;
   final String? code;
 
-  /// Application metadata carried by this event.
-  final Map<String, dynamic>? metadata;
-
   @override
   Map<String, dynamic> toJson() => {
         ...super.toJson(),
-        if (metadata != null) 'metadata': metadata,
         'subagentRunId': subagentRunId,
         'message': message,
         if (code != null) 'code': code,
@@ -283,7 +271,7 @@ final class SubagentErrorEvent extends BaseEvent {
       timestamp: timestamp ?? this.timestamp,
       metadata: subagentNullableCopy<Map<String, dynamic>>(
         metadata,
-        this.metadata,
+        super.metadata,
       ),
       rawEvent: rawEvent ?? this.rawEvent,
     );

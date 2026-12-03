@@ -483,10 +483,9 @@ class AgUiClient {
         continue;
       }
 
-      Object? jsonData;
       try {
         // Parse the SSE data as JSON
-        jsonData = json.decode(message.data!);
+        final jsonData = json.decode(message.data!);
 
         // Use the stream adapter to convert to typed events
         final events = _streamAdapter.adaptJsonToEvents(jsonData);

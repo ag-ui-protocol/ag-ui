@@ -22,15 +22,6 @@ class SubagentSequence {
   final Map<String, String?> _activities = {};
   final Set<(String?, String)> _steps = {};
 
-  bool containsLifecyclePayload(Object? payload) {
-    if (payload is List) {
-      return payload.any(containsLifecyclePayload);
-    }
-    return payload is Map &&
-        const {'SUBAGENT_STARTED', 'SUBAGENT_FINISHED', 'SUBAGENT_ERROR'}
-            .contains(payload['type']);
-  }
-
   void validate(BaseEvent event, Map<String, dynamic> wire) {
     switch (event) {
       case RunStartedEvent():

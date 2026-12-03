@@ -110,7 +110,7 @@ void main() {
         () {
       const future = {
         'encryptedValue': 'ordinary extension data',
-        'wide': 9007199254740993,
+        'wide': 9007199254740992,
       };
       expect(
         SubagentFinishedOutcome.fromJson({

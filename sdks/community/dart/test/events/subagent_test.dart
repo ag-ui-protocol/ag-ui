@@ -39,7 +39,7 @@ void main() {
         () {
       const payload = {
         'encryptedValue': 'ordinary application data',
-        'wide': 9007199254740993,
+        'wide': 9007199254740992,
         'nested': [
           null,
           false,
@@ -74,6 +74,24 @@ void main() {
       }
     });
 
+    test(
+      'VM preserves exact carried integers beyond JavaScript precision',
+      () {
+        final wide = int.parse('9007199254740993');
+        final event = SubagentFinishedEvent(
+          subagentRunId: 'child',
+          metadata: {'wide': wide},
+          rawEvent: {'wide': wide},
+          result: {'wide': wide},
+        );
+        final decoded = const EventDecoder().decode(event.toJsonString())
+            as SubagentFinishedEvent;
+        expect(decoded.toJson(), event.toJson());
+        expect(decoded.toJsonString(), contains('9007199254740993'));
+      },
+      testOn: 'vm',
+    );
+
     test('public decoder suppresses carried JSON on malformed nested outcomes',
         () {
       const secret = 'sensitive-subagent-input';
@@ -105,7 +123,7 @@ void main() {
     test('public event codecs tolerate extra event and outcome fields', () {
       const carried = {
         'future': {'encryptedValue': 'application data'},
-        'wide': 9007199254740993,
+        'wide': 9007199254740992,
       };
       for (final event in <Map<String, dynamic>>[
         {'type': 'SUBAGENT_STARTED', 'subagentRunId': 's', 'name': 'worker'},
