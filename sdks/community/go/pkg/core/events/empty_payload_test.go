@@ -169,3 +169,39 @@ func TestJSONDecoderPreservesRequiredPayloadPresence(t *testing.T) {
 		})
 	}
 }
+
+func TestPatchNumericTokensAcrossCodecs(t *testing.T) {
+	for _, tc := range []struct{ kind, fields string }{
+		{"STATE_DELTA", `"delta"`},
+		{"ACTIVITY_DELTA", `"messageId":"activity","activityType":"PLAN","patch"`},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			wire := []byte(`{"type":"` + tc.kind + `",` + tc.fields + `:[{"op":"replace","path":"","value":{"precise":9007199254740993,"unbounded":1e400}}]}`)
+			decoders := map[string]func([]byte) (events.Event, error){
+				"eventFromJSON": events.EventFromJSON,
+				"eventDecoder": func(data []byte) (events.Event, error) {
+					return events.NewEventDecoder(nil).DecodeEvent(tc.kind, data)
+				},
+				"jsonDecoder": func(data []byte) (events.Event, error) {
+					return jsoncodec.NewJSONDecoder(nil).Decode(context.Background(), data)
+				},
+			}
+			for name, decode := range decoders {
+				t.Run(name, func(t *testing.T) {
+					event, err := decode(wire)
+					require.NoError(t, err)
+					direct, err := event.ToJSON()
+					require.NoError(t, err)
+					encoded, err := jsoncodec.NewJSONEncoder(nil).Encode(context.Background(), event)
+					require.NoError(t, err)
+					var output bytes.Buffer
+					require.NoError(t, sse.NewSSEWriter().WriteEvent(context.Background(), &output, event))
+					for _, representation := range []string{string(direct), string(encoded), output.String()} {
+						require.Contains(t, representation, `"precise":9007199254740993`)
+						require.Contains(t, representation, `"unbounded":1e400`)
+					}
+				})
+			}
+		})
+	}
+}

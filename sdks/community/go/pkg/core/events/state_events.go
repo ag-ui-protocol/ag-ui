@@ -1,6 +1,7 @@
 package events
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 
@@ -83,6 +84,7 @@ func (op JSONPatchOperation) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON validates required member presence before decoding into the
 // public representation, which intentionally has no presence bookkeeping.
+// JSON numbers in values use json.Number, including nested values.
 // Missing members always fail here because their absence cannot be retained in
 // the public fields. Operation-name validation remains in event Validate methods.
 func (op *JSONPatchOperation) UnmarshalJSON(data []byte) error {
@@ -118,7 +120,9 @@ func (op *JSONPatchOperation) UnmarshalJSON(data []byte) error {
 
 	decoded := JSONPatchOperation{Op: operation, Path: path}
 	if raw, ok := payload["value"]; ok {
-		if err := json.Unmarshal(raw, &decoded.Value); err != nil {
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		if err := decoder.Decode(&decoded.Value); err != nil {
 			return fmt.Errorf("invalid value field: %w", err)
 		}
 	} else if operation == "add" || operation == "replace" || operation == "test" {
@@ -126,7 +130,7 @@ func (op *JSONPatchOperation) UnmarshalJSON(data []byte) error {
 	}
 	if _, ok := payload["from"]; ok {
 		decoded.From, err = decodeString("from")
-		if err != nil {
+		if err != nil && (operation == "move" || operation == "copy") {
 			return err
 		}
 	} else if operation == "move" || operation == "copy" {

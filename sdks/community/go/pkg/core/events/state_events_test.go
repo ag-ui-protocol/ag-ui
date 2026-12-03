@@ -355,3 +355,67 @@ func TestMessageMarshalJSON_IncludesOptionalFields_Tool(t *testing.T) {
 	assert.Equal(t, "tool-123", decoded["toolCallId"])
 	assert.Equal(t, "boom", decoded["error"])
 }
+
+func TestStateDeltaUseNumberPreservesPatchValues(t *testing.T) {
+	values := []string{
+		`9007199254740993`,
+		`9223372036854775808`,
+		`1e400`,
+		`1e-400`,
+		`-0`,
+		`1.2300`,
+		`{"array":[-0,9223372036854775808],"fraction":1.2300,"integer":9007199254740993,"overflow":1e400}`,
+	}
+	for _, value := range values {
+		t.Run(value, func(t *testing.T) {
+			wire := `{"type":"STATE_DELTA","delta":[{"op":"replace","path":"","value":` + value + `}]}`
+			decoder := json.NewDecoder(bytes.NewBufferString(wire))
+			decoder.UseNumber()
+			var event StateDeltaEvent
+			require.NoError(t, decoder.Decode(&event))
+
+			valueDecoder := json.NewDecoder(bytes.NewBufferString(value))
+			valueDecoder.UseNumber()
+			var expected any
+			require.NoError(t, valueDecoder.Decode(&expected))
+			require.Equal(t, expected, event.Delta[0].Value)
+
+			encoded, err := event.ToJSON()
+			require.NoError(t, err)
+			var roundTrip StateDeltaEvent
+			decoder = json.NewDecoder(bytes.NewReader(encoded))
+			decoder.UseNumber()
+			require.NoError(t, decoder.Decode(&roundTrip))
+			require.Equal(t, expected, roundTrip.Delta[0].Value)
+		})
+	}
+}
+
+func TestJSONPatchIgnoresIrrelevantFromMembers(t *testing.T) {
+	for _, operation := range []string{"add", "remove", "replace", "test"} {
+		for _, from := range []string{`null`, `false`, `42`, `[]`, `{}`} {
+			t.Run(operation+"/"+from, func(t *testing.T) {
+				wire := `{"op":"` + operation + `","path":"/target","value":null,"from":` + from + `}`
+				var patch JSONPatchOperation
+				require.NoError(t, json.Unmarshal([]byte(wire), &patch))
+				require.Empty(t, patch.From)
+				require.NoError(t, NewStateDeltaEvent([]JSONPatchOperation{patch}).Validate())
+			})
+		}
+		var patch JSONPatchOperation
+		wire := `{"op":"` + operation + `","path":"/target","value":null,"from":"/extension"}`
+		require.NoError(t, json.Unmarshal([]byte(wire), &patch))
+		encoded, err := json.Marshal(patch)
+		require.NoError(t, err)
+		require.Contains(t, string(encoded), `"from":"/extension"`)
+	}
+	for _, operation := range []string{"move", "copy"} {
+		for _, from := range []string{`null`, `false`, `42`, `[]`, `{}`} {
+			wire := `{"op":"` + operation + `","path":"/target","from":` + from + `}`
+			var patch JSONPatchOperation
+			err := json.Unmarshal([]byte(wire), &patch)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "from field must be a string")
+		}
+	}
+}
