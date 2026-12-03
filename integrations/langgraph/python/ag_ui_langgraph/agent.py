@@ -764,8 +764,10 @@ def is_graph_node_chain_end(event: dict, node_name: Optional[str]) -> bool:
     reducer counts the same write twice. Real node events carry a
     ``graph:step:N`` tag and nested ones use ``seq:step:N``, so the tag is
     what separates them. The run name is not compared: a node added as a
-    named runnable reports its own name, not the node name. Events without
-    tags (hand-built streams) are accepted.
+    named runnable reports its own name, not the node name. Events with no
+    ``tags`` key (hand-built streams) are accepted. An empty tag list is not
+    a node: LangChain gives a runnable nested two levels inside a node
+    ``tags=[]``.
 
     Compiled subgraphs also tag inner workers with graph:step. Those events
     live under the parent node's checkpoint_ns, so reducing them and then
@@ -777,7 +779,7 @@ def is_graph_node_chain_end(event: dict, node_name: Optional[str]) -> bool:
     if not node_name:
         return False
     tags = event.get("tags")
-    if tags and not any(isinstance(t, str) and t.startswith("graph:step:") for t in tags):
+    if tags is not None and not any(isinstance(t, str) and t.startswith("graph:step:") for t in tags):
         return False
     ns = (event.get("metadata") or {}).get("langgraph_checkpoint_ns") or ""
     if "|" in ns:

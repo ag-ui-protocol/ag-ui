@@ -815,3 +815,34 @@ class TestReducerChannelEdgeCases(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(snapshots[0]["items"], ["a", "b"])
         self.assertEqual(items, ["a"])
+
+
+class TestNestedRunnablesOnARealGraph(unittest.IsolatedAsyncioTestCase):
+    async def test_two_nested_lambdas_do_not_double_count(self):
+        """worker -> outer lambda -> leaf lambda. The leaf's chain end has tags=[]."""
+        from typing import Annotated, TypedDict
+
+        from langchain_core.runnables import RunnableLambda
+        from langgraph.graph import StateGraph
+
+        class State(TypedDict):
+            plan_results: Annotated[list, operator.add]
+
+        leaf = RunnableLambda(lambda _x: {"plan_results": [1]}, name="leaf")
+        outer = RunnableLambda(lambda x: leaf.invoke(x), name="outer")
+        graph = StateGraph(State)
+        graph.add_node("worker", lambda state: outer.invoke(state))
+        graph.set_entry_point("worker")
+        compiled = graph.compile()
+        events = [
+            ev async for ev in compiled.astream_events({"plan_results": []}, version="v2")
+            if ev["event"] in ("on_chain_start", "on_chain_end")
+        ]
+        self.assertIn([], [ev.get("tags") for ev in events if ev["name"] == "leaf"])
+
+        agent = make_agent(emit_raw_events=False)
+        agent.graph.channels = compiled.channels
+        snapshots = await _snapshots(agent, events, state={"plan_results": []})
+
+        streamed = [snap["plan_results"] for snap in snapshots if "plan_results" in snap]
+        self.assertEqual(streamed, [[1]])
