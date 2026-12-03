@@ -144,8 +144,11 @@ await for (final event in client.runAgentInput('agent', input)) {
 
 `SimpleRunAgentInput` also accepts `resume`. The typed `runAgentInput` path
 preserves arbitrary JSON values for `state` and `forwardedProps`, and omits
-unset optional fields. New interrupt and resume fields reject explicit wire
-nulls. Their `copyWith` methods accept null to clear optional values in memory.
+unset optional fields. Required fields and unlisted optional nulls remain
+validated. The documented legacy whole-null `RUN_FINISHED.outcome`, resume
+`payload`, and success `pendingToolCallIds` fields decode as absent, and
+serializers omit them. Nulls nested in arbitrary JSON remain data. `copyWith`
+methods accept null to clear optional values in memory.
 Interrupt and outcome decoders ignore unrecognized protocol properties while
 validating required fields and known field types. An unrecognized optional
 outcome variant is omitted from the received terminal event. Serialization

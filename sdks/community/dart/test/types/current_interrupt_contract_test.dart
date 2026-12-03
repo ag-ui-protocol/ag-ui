@@ -59,7 +59,7 @@ void main() {
     expect(const RunFinishedCancelledOutcome().copyWith().type, 'cancelled');
   });
 
-  test('new optional fields reject explicit wire null and wrong types', () {
+  test('known nested fields reject wrong types and unlisted nulls', () {
     for (final field in [
       'message',
       'toolCallId',
@@ -74,7 +74,7 @@ void main() {
         reason: field,
       );
     }
-    for (final field in ['payload', 'metadata']) {
+    for (final field in ['metadata']) {
       expect(
         () => ResumeEntry.fromJson(
           {'interruptId': 'i', 'status': 'resolved', field: null},
@@ -84,7 +84,7 @@ void main() {
       );
     }
     for (final outcome in <Map<String, dynamic>>[
-      {'type': 'success', 'pendingToolCallIds': null},
+      {'type': 'success', 'pendingToolCallIds': true},
       {
         'type': 'success',
         'pendingToolCallIds': [1],
@@ -102,17 +102,6 @@ void main() {
         throwsA(isA<AGUIValidationError>()),
       );
     }
-    expect(
-      () => const EventDecoder().decodeJson({
-        'type': 'RUN_FINISHED',
-        'threadId': 't',
-        'runId': 'r',
-        'outcome': null,
-      }),
-      throwsA(
-        isA<DecodingError>().having((e) => e.field, 'field', 'outcome'),
-      ),
-    );
   });
 
   test('enclosing factory failures scrub nested resume and outcome cipher data',

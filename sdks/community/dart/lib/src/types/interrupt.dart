@@ -152,9 +152,9 @@ class ResumeEntry extends AGUIModel {
         status: ResumeStatus.fromString(
           JsonDecoder.requireField<String>(json, 'status'),
         ),
-        payload: json.containsKey('payload')
-            ? JsonDecoder.requireField<Object>(json, 'payload')
-            : null,
+        // A legacy whole-null optional payload means absence; nested nulls
+        // remain arbitrary application data.
+        payload: json['payload'],
         metadata: _readMetadata(json),
       );
     } on AGUIValidationError catch (error) {

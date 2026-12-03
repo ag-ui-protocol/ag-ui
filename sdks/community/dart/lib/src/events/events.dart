@@ -118,7 +118,8 @@ AGUIValidationError _wrapPayloadValidationError({
 }
 
 RunFinishedOutcome? _readRunFinishedOutcome(Map<String, dynamic> json) {
-  if (!json.containsKey('outcome')) {
+  // RUN_FINISHED retains the documented legacy whole-null receive tolerance.
+  if (json['outcome'] == null) {
     return null;
   }
   try {

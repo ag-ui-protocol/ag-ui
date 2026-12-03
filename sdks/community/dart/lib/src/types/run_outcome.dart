@@ -65,7 +65,8 @@ final class RunFinishedSuccessOutcome extends RunFinishedOutcome {
         );
       }
       return RunFinishedSuccessOutcome(
-        pendingToolCallIds: json.containsKey('pendingToolCallIds')
+        // The named legacy whole-null list is absent; null list items are not.
+        pendingToolCallIds: json['pendingToolCallIds'] != null
             ? JsonDecoder.requireListField<String>(json, 'pendingToolCallIds')
             : null,
       );

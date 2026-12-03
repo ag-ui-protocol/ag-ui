@@ -209,8 +209,7 @@ void main() {
 
   test('malformed known outcomes remain fatal even with unknown properties',
       () {
-    for (final outcome in <Object?>[
-      null,
+    for (final outcome in <Object>[
       [],
       true,
       'paused',
