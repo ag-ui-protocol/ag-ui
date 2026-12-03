@@ -133,6 +133,8 @@ for frames != nil || errors != nil {
 			fmt.Printf("Content: %s\n", e.Delta)
 		case *events.TextMessageEndEvent:
 			fmt.Printf("Message ended: %s\n", e.MessageID)
+		case *events.RunErrorEvent:
+			log.Printf("agent run error: %s", e.Message)
 		}
 
 	case err, ok := <-errors:
