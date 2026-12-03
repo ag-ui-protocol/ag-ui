@@ -292,12 +292,14 @@ try {
 
 > **Cancellation note:** `CancelToken.cancel()` ends a request while it waits
 > for the HTTP response. After the response arrives, it does not stop event
-> delivery. Cancel the stream subscription or break out of `await for` to
-> stop consuming events. Token cancellation does not abort the HTTP socket.
-> `await client.close()` cancels active requests and closes its HTTP client,
-> including an injected `http.Client`. Give each `AgUiClient` that must close
-> independently its own HTTP client. Closing one instance affects requests
-> from every instance that shares the same injected HTTP client.
+> delivery. Cancel the stream subscription or break out of `await for` before
+> calling `await client.close()`. `close()` closes registered SSE clients and
+> its HTTP client, including an injected `http.Client`, but does not cancel the
+> `runAgent` stream subscription itself. An injected HTTP client can leave an
+> existing response stream open after `close()`. Token cancellation does not
+> abort the HTTP socket while waiting for the response. Give each `AgUiClient`
+> that must close independently its own HTTP client. Closing one instance
+> affects every instance that shares the same injected HTTP client.
 
 ### Proxy notes: wire-spelling normalization
 
@@ -506,14 +508,22 @@ defense-in-depth around those payloads:
 
 **Success paths** preserve an explicitly supplied `rawEvent` or `raw_event`
 field on ordinary events. The SDK does not automatically store the entire SSE
-payload in `BaseEvent.rawEvent`. `ReasoningEncryptedValueEvent.fromJson`
-always clears this field. `RunStartedEvent.fromJson` and
-`MessagesSnapshotEvent.fromJson` clear it when nested input or messages contain
-cipher data. Direct constructors do not sanitize a supplied `rawEvent` map.
-When constructing these events with cipher data, pass `rawEvent: null`;
-constructor guards do not detect every cipher field in an arbitrary map.
-Retain the original map or bytes before decoding if your proxy needs exact forwarding.
-`toJson()` serializes the parsed fields and cannot preserve exact wire bytes.
+payload in `BaseEvent.rawEvent`.
+
+- `ReasoningEncryptedValueEvent` always sets `rawEvent` to null, in both its
+  constructor and `fromJson` factory. Its constructor has no `rawEvent` argument.
+- `RunStartedEvent.fromJson` checks cipher fields in `input.messages`.
+  `MessagesSnapshotEvent.fromJson` checks its `messages`. Both clear `rawEvent`
+  when those messages carry cipher data. These checks do not sanitize
+  `input.state`, other application data, or arbitrary fields in a supplied raw
+  map. Handle sensitive data in those locations explicitly.
+- When directly constructing `RunStartedEvent` or `MessagesSnapshotEvent`
+  with cipher data, pass `rawEvent: null`. Their constructor guards do not
+  sanitize supplied maps or detect every cipher field in arbitrary data.
+
+Retain the original map or bytes before decoding if your proxy needs exact
+forwarding. `toJson()` serializes parsed fields and cannot preserve exact wire
+bytes.
 
 **Error paths** — when a factory (`fromJson`) fails to decode an event, the thrown
 `AGUIValidationError` intentionally omits the raw JSON map (`json:` field) for any event
