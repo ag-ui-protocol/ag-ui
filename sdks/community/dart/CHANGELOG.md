@@ -10,7 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Add `SubagentStartedEvent`, `SubagentFinishedEvent`, and `SubagentErrorEvent`
   with canonical linkage fields, metadata, and success or suspended outcomes.
-  Child terminal events leave the parent run's HTTP stream open.
+  Child terminal events leave the parent run's HTTP stream open. The HTTP client
+  rejects unknown terminals, repeated announcements, unfinished children, and
+  conflicting entity ownership while accepting attribution without announcements.
 - Add `EventType.subagentStarted`, `EventType.subagentFinished`, and
   `EventType.subagentError`. Existing enum values retain their indexes.
   Exhaustive switches over `EventType` or `BaseEvent` must handle the new cases.

@@ -13,6 +13,7 @@ import '../sse/sse_message.dart';
 import '../types/types.dart';
 import 'config.dart';
 import 'errors.dart';
+import 'subagent_sequence.dart';
 import 'validators.dart';
 
 /// Main client for interacting with AG-UI servers.
@@ -469,6 +470,7 @@ class AgUiClient {
     void Function() onRequestedTerminal,
   ) async* {
     String? activeRunId;
+    final subagents = SubagentSequence();
     await for (final message in sseStream) {
       if (message.data == null || message.data!.isEmpty) {
         continue;
@@ -481,14 +483,16 @@ class AgUiClient {
         continue;
       }
 
+      Object? jsonData;
       try {
         // Parse the SSE data as JSON
-        final jsonData = json.decode(message.data!);
+        jsonData = json.decode(message.data!);
 
         // Use the stream adapter to convert to typed events
         final events = _streamAdapter.adaptJsonToEvents(jsonData);
 
-        for (final event in events) {
+        for (var index = 0; index < events.length; index++) {
+          final event = events[index];
           // A byte chunk can already contain several events when cancelled.
           if (cancelToken.isCancelled) {
             throw CancellationError(
@@ -496,6 +500,8 @@ class AgUiClient {
               operation: endpoint,
             );
           }
+          final wire = jsonData is List ? jsonData[index] : jsonData;
+          subagents.validate(event, wire as Map<String, dynamic>);
           if (event is RunStartedEvent) {
             activeRunId = event.runId;
           }

@@ -480,7 +480,7 @@ void main() {
         };
         final observed = <BaseEvent>[];
         final next = <Completer<void>>[
-          for (var i = 0; i < 5; i++) Completer<void>(),
+          for (var i = 0; i < 6; i++) Completer<void>(),
         ];
         mockHttpClient = MockStreamingClient(
           (request) async => http.StreamedResponse(
@@ -513,6 +513,11 @@ void main() {
             'name': 'worker',
           },
           {
+            'type': 'SUBAGENT_STARTED',
+            'subagentRunId': 'sibling',
+            'name': 'other-worker',
+          },
+          {
             'type': 'SUBAGENT_ERROR',
             'subagentRunId': 'sibling',
             'message': 'failed',
@@ -533,7 +538,7 @@ void main() {
           for (var index = 0; index < frames.length; index++) {
             body.add(utf8.encode('data: ${jsonEncode(frames[index])}\n\n'));
             await next[index].future.timeout(const Duration(seconds: 5));
-            if (index < 4) {
+            if (index < 5) {
               expect(bodyCancelled, isFalse);
             }
           }
@@ -542,6 +547,7 @@ void main() {
         }
         await done;
         expect(observed.map((event) => event.runtimeType), [
+          SubagentStartedEvent,
           SubagentStartedEvent,
           SubagentErrorEvent,
           SubagentFinishedEvent,

@@ -110,11 +110,9 @@ void main() {
         () => SubagentFinishedOutcome.fromJson({
           'type': 'suspended',
           'interruptIds': [secret, 1],
-          'encryptedValue': secret,
         }),
         () => SubagentFinishedSuccessOutcome.fromJson({
           'type': secret,
-          'encryptedValue': secret,
         }),
       ]) {
         try {
