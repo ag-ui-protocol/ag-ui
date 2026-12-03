@@ -316,11 +316,17 @@ void _expectScrubbedValidationError(
   required String field,
   required Iterable<String> secrets,
   bool expectSafeCause = false,
+  Object? expectedValue = 'List<String>',
 }) {
   expect(error.field, field);
   expect(error.json, isNull);
-  expect(error.value, 'List<String>');
-  expect(error.message, contains('Expected String, got List<String>'));
+  expect(error.value, expectedValue);
+  expect(
+    error.message,
+    expectedValue == null
+        ? 'Invalid field in cipher-bearing payload'
+        : contains('Expected String, got List<String>'),
+  );
   _expectSanitizedValidationTree(error, secrets);
 
   if (expectSafeCause) {
@@ -637,7 +643,7 @@ void main() {
         error,
         field: 'messages[0].subagentRunId',
         secrets: const [cipher, attributionSecret],
-        expectSafeCause: true,
+        expectedValue: null,
       );
     });
 
@@ -791,10 +797,10 @@ void main() {
         }),
       );
       expect(nested.field, 'input.messages[0].toolCalls[0].metadata');
-      expect(nested.value, 'List<String>');
+      expect(nested.value, isNull);
       expect(nested.json, isNull);
       expect(nested.cause, isNull);
-      expect(nested.message, contains('Expected Map<String, dynamic>'));
+      expect(nested.message, 'Invalid field in cipher-bearing payload');
       _expectNoSecrets(nested, const [cipher, metadataSecret]);
     });
   });

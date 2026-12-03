@@ -559,41 +559,43 @@ final class MessagesSnapshotEvent extends BaseEvent {
         _messagesHaveCipher(messages.map((message) => message.toJson()))) {
       throw AGUIValidationError(
         message: 'Direct construction with rawEvent + cipher-bearing messages '
-            'violates the scrub invariant. Pass rawEvent: null or pre-scrub.',
+            'violates the scrub invariant. Pass rawEvent: null.',
         field: 'rawEvent',
       );
     }
   }
 
   factory MessagesSnapshotEvent.fromJson(Map<String, dynamic> json) {
-    final rawMessages = JsonDecoder.requireListField<Map<String, dynamic>>(
-      json,
-      'messages',
-    );
+    final List<Map<String, dynamic>> rawMessages;
+    try {
+      rawMessages = JsonDecoder.requireListField<Map<String, dynamic>>(
+        json,
+        'messages',
+      );
+    } on AGUIValidationError catch (error) {
+      throw _wrapPayloadValidationError(
+        json: json,
+        error: error,
+        field: error.field ?? 'messages',
+      );
+    }
     final messages = <Message>[];
     for (var i = 0; i < rawMessages.length; i++) {
       try {
         messages.add(Message.fromJson(rawMessages[i]));
       } catch (e) {
         if (e is AGUIValidationError) {
-          // Always drop json: — the inner Message map can carry encryptedValue
-          // for Tool/Reasoning subtypes. Preserve cause: only when the inner
-          // error already cleared its own json: field (e.json == null), which
-          // indicates the inner factory was cipher-aware and the cause chain
-          // does not expose raw wire data. Non-cipher messages (Developer,
-          // System, User) typically produce errors with e.json == null, so
-          // their cause is preserved for ergonomic debugging.
-          throw AGUIValidationError(
-            message: e.message,
+          throw _wrapPayloadValidationError(
+            json: rawMessages[i],
+            error: e,
             field: e.field != null ? 'messages[$i].${e.field}' : 'messages[$i]',
-            value: e.value,
-            cause: e.json == null ? e : null,
           );
         }
+        final sensitive = containsEncryptedValue(rawMessages[i]);
         throw AGUIValidationError(
-          message: 'Failed to decode message at index $i: $e',
+          message: 'Failed to decode message at index $i',
           field: 'messages[$i]',
-          cause: e,
+          cause: sensitive ? null : e,
         );
       }
     }
@@ -628,10 +630,8 @@ final class MessagesSnapshotEvent extends BaseEvent {
   /// (`encryptedValue != null`), [rawEvent] is silently forced to `null`
   /// regardless of the supplied value. This mirrors the `fromJson` invariant
   /// that prevents the raw wire map (which contains the cipher payload) from
-  /// leaking through `rawEvent`. Callers that have already scrubbed
-  /// `encryptedValue` and need to retain a sanitized `rawEvent` map should
-  /// construct a new [MessagesSnapshotEvent] directly with
-  /// `rawEvent: scrubbedMap` rather than using `copyWith`.
+  /// leaking through `rawEvent`. Direct construction enforces the same
+  /// restriction while the messages carry cipher fields.
   @override
   MessagesSnapshotEvent copyWith({
     Object? metadata = kUnsetSentinel,
@@ -652,8 +652,7 @@ final class MessagesSnapshotEvent extends BaseEvent {
     if (hasCipher && !identical(rawEvent, kUnsetSentinel) && rawEvent != null) {
       developer.log(
         'MessagesSnapshotEvent.copyWith: rawEvent is silently forced to null '
-        'when any message carries encryptedValue. Construct directly if you '
-        'need to retain a sanitized rawEvent.',
+        'when any message carries encryptedValue.',
         name: 'ag_ui.cipher_scrub',
         level: 900, // WARNING
       );

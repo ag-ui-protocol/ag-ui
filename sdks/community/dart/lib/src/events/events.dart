@@ -100,6 +100,21 @@ bool _messagesHaveCipher(Iterable<dynamic> messages) {
   return false;
 }
 
+AGUIValidationError _wrapPayloadValidationError({
+  required Map<String, dynamic> json,
+  required AGUIValidationError error,
+  required String field,
+}) {
+  final sensitive = containsEncryptedValue(json);
+  return AGUIValidationError(
+    message:
+        sensitive ? 'Invalid field in cipher-bearing payload' : error.message,
+    field: field,
+    value: sensitive ? null : error.value,
+    cause: sensitive ? null : (error.json == null ? error : null),
+  );
+}
+
 // Hoisted `@Deprecated` messages: each is repeated on the class
 // declaration AND the constructor of the corresponding event type, so a
 // constant lets the planned-removal version (1.0.0) and migration target

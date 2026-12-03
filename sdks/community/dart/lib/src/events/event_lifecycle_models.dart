@@ -34,14 +34,14 @@ final class RunStartedEvent extends BaseEvent {
       throw AGUIValidationError(
         message:
             'Direct construction with rawEvent + cipher-bearing input.messages '
-            'violates the scrub invariant. Pass rawEvent: null or pre-scrub.',
+            'violates the scrub invariant. Pass rawEvent: null.',
         field: 'rawEvent',
       );
     }
   }
 
   factory RunStartedEvent.fromJson(Map<String, dynamic> json) {
-    final inputJson = JsonDecoder.optionalField<Map<String, dynamic>>(
+    final inputJson = readCipherAwareOptionalField<Map<String, dynamic>>(
       json,
       'input',
     );
@@ -50,14 +50,12 @@ final class RunStartedEvent extends BaseEvent {
       try {
         input = RunAgentInput.fromJson(inputJson);
       } on AGUIValidationError catch (e) {
-        // Omit json: — e.json (the inner RunAgentInput payload) can carry
-        // encryptedValue via input.messages[*]. Omit cause: for the same
-        // reason: the cause chain exposes e.json to reflection-based log
-        // shippers. Surface only the field path and the non-cipher value.
-        throw AGUIValidationError(
-          message: e.message,
+        // A malformed container value can retain cipher fields just as the
+        // original JSON and cause can. Preserve values only for ordinary input.
+        throw _wrapPayloadValidationError(
+          json: inputJson,
+          error: e,
           field: e.field != null ? 'input.${e.field}' : 'input',
-          value: e.value,
         );
       }
     }
@@ -102,10 +100,8 @@ final class RunStartedEvent extends BaseEvent {
   /// list carries cipher data (`encryptedValue != null`), the `rawEvent`
   /// parameter is silently forced to `null` regardless of the value the caller
   /// supplies. This mirrors the `fromJson` invariant that prevents the raw wire
-  /// map from leaking cipher payloads through `rawEvent`. Callers that have
-  /// already scrubbed a sanitized `rawEvent` map should construct a new
-  /// [RunStartedEvent] directly with `rawEvent: scrubbedMap` rather than
-  /// calling `copyWith`.
+  /// map from leaking cipher payloads through `rawEvent`. Direct construction
+  /// enforces the same restriction while the input carries cipher fields.
   // See `_Unset` (top of file) for the sentinel rationale.
   @override
   RunStartedEvent copyWith({
@@ -142,8 +138,7 @@ final class RunStartedEvent extends BaseEvent {
     if (hasCipher && !identical(rawEvent, kUnsetSentinel) && rawEvent != null) {
       developer.log(
         'RunStartedEvent.copyWith: rawEvent is silently forced to null '
-        'when any input message carries encryptedValue. Construct directly if '
-        'you need to retain a sanitized rawEvent.',
+        'when any input message carries encryptedValue.',
         name: 'ag_ui.cipher_scrub',
         level: 900, // WARNING
       );
