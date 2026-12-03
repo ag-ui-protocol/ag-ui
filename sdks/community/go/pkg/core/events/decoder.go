@@ -22,25 +22,36 @@ func NewEventDecoder(logger *logrus.Logger) *EventDecoder {
 	return &EventDecoder{logger: logger}
 }
 
-// DecodeEvent decodes a raw SSE event into the concrete type selected by
-// eventName. The payload's type field remains authoritative when present.
-// Types that previously used a raw fallback retain its SSE name and numbers.
+// DecodeEvent uses the JSON body's type when present. For legacy payloads
+// without type, eventName supplies the type without synthesizing a timestamp.
 func (ed *EventDecoder) DecodeEvent(eventName string, data []byte) (Event, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, fmt.Errorf("failed to decode event object: %w", err)
+	}
+	if fields == nil {
+		return nil, fmt.Errorf("failed to decode event object: expected a JSON object")
+	}
+
 	eventType := EventType(eventName)
+	if rawType, present := fields["type"]; present {
+		var bodyType string
+		if err := json.Unmarshal(rawType, &bodyType); err != nil || bodyType == "" {
+			return nil, fmt.Errorf("failed to decode event type: type must be a nonempty string")
+		}
+		eventType = EventType(bodyType)
+	}
 	constructor, ok := eventConstructors[eventType]
 	if !ok {
-		ed.logger.WithField("event", eventName).Warn("Unknown event type")
-		return nil, fmt.Errorf("unknown event type: %s", eventName)
+		ed.logger.WithField("event", eventType).Warn("Unknown event type")
+		return nil, fmt.Errorf("unknown event type: %s", eventType)
 	}
-	// Use the shared factory mapping without preinitializing the base. Some
-	// legacy payloads omit all base fields and historically keep a nil base.
-	event := constructor(nil)
+	event := constructor(&BaseEvent{EventType: eventType})
 
 	var err error
 	switch eventType {
 	case EventTypeToolCallChunk, EventTypeSubagentStarted, EventTypeSubagentFinished, EventTypeSubagentError:
-		// Preserve the old raw fallback without changing legacy typed decoding.
-		event = constructor(&BaseEvent{EventType: eventType})
+		// Preserve exact arbitrary JSON numbers for the former raw-fallback kinds.
 		decoder := json.NewDecoder(bytes.NewReader(data))
 		decoder.UseNumber()
 		if err = decoder.Decode(event); err == nil {

@@ -88,19 +88,18 @@ func TestEventDecoderUsesFactoryAndPreservesDiscriminatorPolicy(t *testing.T) {
 	decoder := NewEventDecoder(nil)
 
 	tests := []struct {
-		name        string
-		eventName   EventType
-		data        string
-		want        Event
-		wantType    EventType
-		wantNilBase bool
+		name      string
+		eventName EventType
+		data      string
+		want      Event
+		wantType  EventType
 	}{
-		{"tool call chunk", EventTypeToolCallChunk, `{"type":"TOOL_CALL_CHUNK"}`, &ToolCallChunkEvent{}, EventTypeToolCallChunk, false},
-		{"subagent started", EventTypeSubagentStarted, `{"type":"SUBAGENT_STARTED"}`, &SubagentStartedEvent{}, EventTypeSubagentStarted, false},
-		{"subagent finished", EventTypeSubagentFinished, `{"type":"SUBAGENT_FINISHED"}`, &SubagentFinishedEvent{}, EventTypeSubagentFinished, false},
-		{"subagent error", EventTypeSubagentError, `{"type":"SUBAGENT_ERROR"}`, &SubagentErrorEvent{}, EventTypeSubagentError, false},
-		{"missing payload type keeps nil base", EventTypeTextMessageStart, `{"messageId":"m"}`, &TextMessageStartEvent{}, "", true},
-		{"mismatched payload type is retained", EventTypeTextMessageStart, `{"type":"TEXT_MESSAGE_END","messageId":"m"}`, &TextMessageStartEvent{}, EventTypeTextMessageEnd, false},
+		{"tool call chunk", EventTypeToolCallChunk, `{"type":"TOOL_CALL_CHUNK"}`, &ToolCallChunkEvent{}, EventTypeToolCallChunk},
+		{"subagent started", EventTypeSubagentStarted, `{"type":"SUBAGENT_STARTED"}`, &SubagentStartedEvent{}, EventTypeSubagentStarted},
+		{"subagent finished", EventTypeSubagentFinished, `{"type":"SUBAGENT_FINISHED"}`, &SubagentFinishedEvent{}, EventTypeSubagentFinished},
+		{"subagent error", EventTypeSubagentError, `{"type":"SUBAGENT_ERROR"}`, &SubagentErrorEvent{}, EventTypeSubagentError},
+		{"missing payload type uses header", EventTypeTextMessageStart, `{"messageId":"m"}`, &TextMessageStartEvent{}, EventTypeTextMessageStart},
+		{"body type chooses concrete event", EventTypeTextMessageStart, `{"type":"TEXT_MESSAGE_END","messageId":"m"}`, &TextMessageEndEvent{}, EventTypeTextMessageEnd},
 	}
 
 	for _, test := range tests {
@@ -112,11 +111,8 @@ func TestEventDecoderUsesFactoryAndPreservesDiscriminatorPolicy(t *testing.T) {
 			if reflect.TypeOf(event) != reflect.TypeOf(test.want) {
 				t.Fatalf("DecodeEvent() = %T, want %T", event, test.want)
 			}
-			if test.wantNilBase {
-				if event.GetBaseEvent() != nil {
-					t.Fatalf("DecodeEvent() base = %#v, want nil", event.GetBaseEvent())
-				}
-				return
+			if event.GetBaseEvent() == nil {
+				t.Fatal("DecodeEvent() returned a nil base")
 			}
 			if event.Type() != test.wantType {
 				t.Fatalf("DecodeEvent() = %T type %q, want %T type %q", event, event.Type(), test.want, test.wantType)

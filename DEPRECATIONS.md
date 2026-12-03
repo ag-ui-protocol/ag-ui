@@ -34,6 +34,14 @@ do not add event variants to the canonical 1.0 contract. Current producers
 should emit `REASONING_*`; applications translating legacy Go events must
 perform that conversion explicitly.
 
+Go's SSE `EventDecoder` selects the concrete event from the JSON body's `type`.
+When that field is present, the SSE `event:` header is ignored, including when
+it disagrees with the body. A missing body `type` uses the header as a legacy
+fallback and initializes the event's type without adding a timestamp. This
+replaces the earlier nil-base behavior for legacy typed payloads missing
+`type`. A present null, empty, non-string or unknown body type returns an error
+rather than falling back. Plain `EventFromJSON` still requires a body type.
+
 | Deprecated shape                                                                            | Replacement                                                                                                               | Shim                                                                  | Expires    |
 | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ---------- |
 | `THINKING_START` event                                                                      | `REASONING_START`                                                                                                         | inbound boundary (and `BackwardCompatibility_0_0_45` for gated flows) | 2027-09-17 |

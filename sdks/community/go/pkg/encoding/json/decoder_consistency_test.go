@@ -49,7 +49,7 @@ func decoderFixtures() []decoderFixture {
 		{events.EventTypeThinkingTextMessageContent, reflect.TypeOf(&events.ThinkingTextMessageContentEvent{}), events.NewThinkingTextMessageContentEvent("thought")},
 		{events.EventTypeThinkingTextMessageEnd, reflect.TypeOf(&events.ThinkingTextMessageEndEvent{}), events.NewThinkingTextMessageEndEvent()},
 		{events.EventTypeReasoningStart, reflect.TypeOf(&events.ReasoningStartEvent{}), events.NewReasoningStartEvent("rm-1")},
-		{events.EventTypeReasoningMessageStart, reflect.TypeOf(&events.ReasoningMessageStartEvent{}), events.NewReasoningMessageStartEvent("rm-1", "assistant")},
+		{events.EventTypeReasoningMessageStart, reflect.TypeOf(&events.ReasoningMessageStartEvent{}), events.NewReasoningMessageStartEvent("rm-1", "reasoning")},
 		{events.EventTypeReasoningMessageContent, reflect.TypeOf(&events.ReasoningMessageContentEvent{}), events.NewReasoningMessageContentEvent("rm-1", "because")},
 		{events.EventTypeReasoningMessageEnd, reflect.TypeOf(&events.ReasoningMessageEndEvent{}), events.NewReasoningMessageEndEvent("rm-1")},
 		{events.EventTypeReasoningMessageChunk, reflect.TypeOf(&events.ReasoningMessageChunkEvent{}), events.NewReasoningMessageChunkEvent(str("rm-1"), str("part"))},
