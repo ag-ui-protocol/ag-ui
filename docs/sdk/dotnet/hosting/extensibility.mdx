@@ -6,10 +6,10 @@ description: "Customize AG-UI stream conversion with AGUIStreamOptions"
 # Extensibility
 
 `AGUIStreamOptions` customizes how `ChatResponseUpdate` streams are converted
-to AG-UI events. Mapping is fluent and method-based: create an instance,
-register `Map*` hooks, and pass it to `ToChatRequestContext`. Plain toggles such
-as [`IncludeRawEvents`](#includerawevents) are init-only properties, so set them
-in an object initializer before chaining.
+to AG-UI events. Most configuration is fluent and method-based: create an
+instance, register `Map*` hooks or call `WithUsageProvider`, and pass it to
+`ToChatRequestContext`. [`IncludeRawEvents`](#includerawevents) is the one
+init-only property, so set it in an object initializer before chaining.
 
 ```csharp
 var streamOptions = new AGUIStreamOptions { IncludeRawEvents = false }
@@ -46,7 +46,8 @@ maps:
 
 By default the converter serializes each `ChatResponseUpdate` and attaches it as
 the `rawEvent` field of every event derived from that update — the
-`TEXT_MESSAGE_*`, `TOOL_CALL_*`, and `REASONING_ENCRYPTED_VALUE` events. It lets
+`TEXT_MESSAGE_*`, `TOOL_CALL_*` (including `TOOL_CALL_RESULT` and approval
+requests), and `REASONING_ENCRYPTED_VALUE` events. It lets
 a client inspect the provider payload behind an event, but it is not free: on a
 typical streaming response the `rawEvent` payloads are several times the size of
 the events that carry them, because a short text delta ships alongside a full
@@ -55,6 +56,10 @@ serialized update.
 Set `IncludeRawEvents` to `false` when no client reads the field. This skips the
 serialization altogether, so you save the per-update CPU and allocations as well
 as the bytes.
+
+`rawEvent` carries the full update, including tool-call arguments and tool
+results. If your host filters or trims what the client sees, account for this
+field too, or turn it off.
 
 ```csharp
 var streamOptions = new AGUIStreamOptions { IncludeRawEvents = false };
