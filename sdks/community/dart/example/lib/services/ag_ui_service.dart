@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:ag_ui/ag_ui.dart';
 import 'package:flutter/foundation.dart';
@@ -19,13 +20,8 @@ class AgUiService {
 
   /// The service owns [httpClient], including closing it on disposal.
   AgUiService({String? baseUrl, http.Client? httpClient})
-    : _httpClient = httpClient ?? http.Client(),
-      baseUrl =
-          baseUrl ??
-          const String.fromEnvironment(
-            'AG_UI_BASE_URL',
-            defaultValue: 'http://127.0.0.1:8080',
-          ) {
+    : baseUrl = resolveBaseUrl(baseUrl),
+      _httpClient = httpClient ?? http.Client() {
     _emitStatus(ConnectionStatus.disconnected);
   }
 
@@ -34,7 +30,8 @@ class AgUiService {
   }
 
   /// One run, caller-owned history. The caller passes the full message list each
-  /// time, including on tool-result continuations.
+  /// time, including on tool-result continuations. Request values are copied
+  /// when this method is called; listening starts the HTTP request.
   Stream<BaseEvent> run(
     String endpoint, {
     required String threadId,
@@ -47,15 +44,24 @@ class AgUiService {
     final input = SimpleRunAgentInput(
       threadId: threadId,
       runId: runId,
-      messages: messages,
-      tools: tools,
+      messages: messages
+          .map(
+            (message) => Message.fromJson(
+              _snapshot(message.toJson()) as Map<String, dynamic>,
+            ),
+          )
+          .toList(),
+      tools: tools
+          .map(
+            (tool) =>
+                Tool.fromJson(_snapshot(tool.toJson()) as Map<String, dynamic>),
+          )
+          .toList(),
       context: const [],
-      state: state ?? <String, dynamic>{},
+      state: _snapshot(state ?? <String, dynamic>{}),
       forwardedProps: <String, dynamic>{},
     );
-    final path = extraQuery.isEmpty
-        ? endpoint
-        : '$endpoint?${extraQuery.entries.map((e) => '${e.key}=${Uri.encodeQueryComponent(e.value)}').join('&')}';
+    final path = _endpointWithQuery(endpoint, extraQuery);
     late final _ActiveRun active;
     late final StreamController<BaseEvent> output;
 
@@ -148,12 +154,63 @@ class AgUiService {
     // Cancel owned response bodies before closing the shared transport. This
     // wakes idle parsers with EOF rather than a socket error.
     _closeFuture = Future.wait(cleanup).then<void>((_) {}).whenComplete(() {
-      _httpClient.close();
-      // A paused status listener must not keep transport cleanup alive.
-      unawaited(_connectionController.close());
+      try {
+        _httpClient.close();
+      } finally {
+        // A paused status listener must not keep transport cleanup alive.
+        unawaited(_connectionController.close());
+      }
     });
     return _closeFuture!;
   }
+
+  /// Validates the explicit override or compile-time URL without allocating a
+  /// client, so callers can report a configuration error before starting a run.
+  static String resolveBaseUrl([String? override]) {
+    final value =
+        (override ??
+                const String.fromEnvironment(
+                  'AG_UI_BASE_URL',
+                  defaultValue: 'http://127.0.0.1:8080',
+                ))
+            .trim();
+    final uri = Uri.tryParse(value);
+    if (value.isEmpty ||
+        uri == null ||
+        !uri.hasAuthority ||
+        uri.host.isEmpty ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.hasQuery ||
+        uri.hasFragment) {
+      throw ArgumentError.value(
+        value,
+        'baseUrl',
+        'must be an HTTP(S) URL without a query or fragment',
+      );
+    }
+    return uri
+        .replace(path: uri.path.replaceFirst(RegExp(r'/+$'), ''))
+        .toString()
+        .replaceFirst(RegExp(r'/+$'), '');
+  }
+
+  static String _endpointWithQuery(String endpoint, Map<String, String> query) {
+    final clean = endpoint.replaceFirst(RegExp(r'^/+'), '');
+    final uri = Uri.tryParse(clean);
+    if (clean.isEmpty || uri == null || uri.isAbsolute || uri.path.isEmpty) {
+      throw ArgumentError.value(
+        endpoint,
+        'endpoint',
+        'must be a relative endpoint path',
+      );
+    }
+    if (query.isEmpty) return uri.toString();
+    return uri
+        .replace(queryParameters: {...uri.queryParameters, ...query})
+        .toString();
+  }
+
+  static dynamic _snapshot(dynamic value) => jsonDecode(jsonEncode(value));
 
   void dispose() {
     unawaited(
