@@ -202,6 +202,55 @@ void main() {
     );
   }
 
+  for (final collision in ['parentless', 'user', 'reasoning', 'assistant']) {
+    test('result ID collision preserves $collision wire history', () async {
+      await check(
+        [
+          if (collision != 'parentless')
+            {
+              'type': 'MESSAGES_SNAPSHOT',
+              'messages': [
+                {'id': 'held', 'role': collision, 'content': 'existing'},
+              ],
+            },
+          {
+            'type': 'TOOL_CALL_START',
+            'toolCallId': 'call',
+            'toolCallName': 'calculate',
+            if (collision != 'parentless') 'parentMessageId': 'proposal',
+          },
+          {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'call', 'delta': '{}'},
+          {'type': 'TOOL_CALL_END', 'toolCallId': 'call'},
+          {
+            'type': 'TOOL_CALL_RESULT',
+            'messageId': collision == 'parentless' ? 'call' : 'held',
+            'toolCallId': 'call',
+            'content': 'done',
+          },
+        ],
+        (state, history) {
+          final proposal = history.singleWhere(
+            (m) => m['id'] == (collision == 'parentless' ? 'call' : 'proposal'),
+          );
+          expect(proposal['role'], 'assistant');
+          expect((proposal['toolCalls'] as List).single['id'], 'call');
+          if (collision != 'parentless') {
+            final held = history.singleWhere((m) => m['id'] == 'held');
+            expect(held['role'], collision);
+            expect(held['content'], 'existing');
+          }
+          expect(history.where((m) => m['role'] == 'tool'), isEmpty);
+          expect(
+            state.messages
+                .singleWhere((m) => m.type == ChatMessageType.tool)
+                .toolResult,
+            'done',
+          );
+        },
+      );
+    });
+  }
+
   for (final snapshotMode in ['proposal', 'replacement', 'empty']) {
     test(
       'full snapshots own tool results in the next POST, mode=$snapshotMode',

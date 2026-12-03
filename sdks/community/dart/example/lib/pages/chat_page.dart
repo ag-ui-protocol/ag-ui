@@ -554,6 +554,7 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
       (message) => message.id == event.messageId,
     );
     final previous = index < 0 ? null : _history[index];
+    if (previous != null && previous is! ToolMessage) return;
     final result = previous is ToolMessage
         ? previous.copyWith(
             content: event.content,
@@ -565,8 +566,8 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
             id: event.messageId,
             content: event.content,
             toolCallId: event.toolCallId,
-            metadata: mergeMetadata(previous?.metadata, event.metadata),
-            subagentRunId: event.subagentRunId ?? previous?.subagentRunId,
+            metadata: event.metadata,
+            subagentRunId: event.subagentRunId,
           );
     final updated = List<Message>.of(_history);
     if (index < 0) {
