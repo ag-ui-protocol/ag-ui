@@ -1015,15 +1015,16 @@ class EventTranslator:
                         yield event
                 streamed_backend_name = self._last_completed_streaming_fc_name
                 if streamed_backend_name:
-                    for fc in event_calls:
-                        fc_id = getattr(fc, 'id', None)
-                        if (
-                            fc_id
-                            and fc_id not in lro_ids
-                            and getattr(fc, 'name', None) == streamed_backend_name
-                            and self._last_completed_streaming_fc_id
-                        ):
-                            self._confirmed_to_streaming_id[fc_id] = self._last_completed_streaming_fc_id
+                    candidates = [
+                        fc for fc in event_calls
+                        if getattr(fc, 'id', None)
+                        and getattr(fc, 'id', None) not in lro_ids
+                        and getattr(fc, 'name', None) == streamed_backend_name
+                    ]
+                    # One stream is one call. Other same-name calls emit under their own ids.
+                    match = closing if closing in candidates else (candidates[0] if candidates else None)
+                    if match is not None and self._last_completed_streaming_fc_id:
+                        self._confirmed_to_streaming_id[match.id] = self._last_completed_streaming_fc_id
                     self._last_completed_streaming_fc_name = None
                     self._last_completed_streaming_fc_id = None
             seen_in_event: Dict[str, int] = {}
@@ -1392,7 +1393,7 @@ class EventTranslator:
                 yield ToolCallArgsEvent(
                     type=EventType.TOOL_CALL_ARGS,
                     tool_call_id=tool_call_id,
-                    delta=json.dumps(confirmed_args),
+                    delta=serialize_tool_args(confirmed_args),
                 )
 
             # Close any open JSON paths with closing quote + brace

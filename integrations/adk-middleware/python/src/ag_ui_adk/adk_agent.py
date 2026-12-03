@@ -742,10 +742,10 @@ class ADKAgent:
         """Return True if a tool result resumes a Workflow, so it must go in ``new_message``.
 
         A Workflow root always does. A root that only exposes a Workflow as a
-        NodeTool does only when the answered FunctionCall came from inside that
-        Workflow, that is, from an author other than the root. The root's own
-        frontend tools keep the #1534 pre-append, and so does a call whose
-        FunctionCall event can't be found.
+        NodeTool does only when the answered FunctionCall was authored by a
+        node inside that Workflow. The root's own frontend tools, calls from
+        ordinary sub-agents, and calls whose FunctionCall event can't be found
+        keep the #1534 pre-append.
         """
         if not self._root_agent_is_workflow():
             return False
@@ -756,7 +756,38 @@ class ADKAgent:
         if isinstance(root, Workflow):
             return True
         author = self._find_function_call_author(session, tool_call_id)
-        return author is not None and author != getattr(root, 'name', None)
+        return author is not None and author in self._exposed_workflow_node_names(root)
+
+    @classmethod
+    def _exposed_workflow_node_names(cls, root: Any) -> set:
+        """Names of the Workflows the root exposes as NodeTools, and of every node inside them."""
+        try:
+            from google.adk.workflow import Workflow  # type: ignore[import-not-found]
+        except ImportError:
+            return set()
+        names: set = set()
+        seen: set = set()
+
+        def walk(node: Any) -> None:
+            if node is None or id(node) in seen:
+                return
+            seen.add(id(node))
+            name = getattr(node, 'name', None)
+            if isinstance(name, str) and name:
+                names.add(name)
+            for child in cls._seq(getattr(getattr(node, 'graph', None), 'nodes', None)):
+                walk(child)
+            for child in cls._seq(getattr(node, 'sub_agents', None)):
+                walk(child)
+            for tool in cls._seq(getattr(node, 'tools', None)):
+                walk(cls._unwrap_tool_agent(tool))
+
+        for tool in cls._seq(getattr(root, 'tools', None)):
+            if cls._is_node_tool(tool):
+                wrapped = cls._unwrap_tool_agent(tool)
+                if isinstance(wrapped, Workflow):
+                    walk(wrapped)
+        return names
 
     @staticmethod
     def _unwrap_tool_agent(tool: Any) -> Any:

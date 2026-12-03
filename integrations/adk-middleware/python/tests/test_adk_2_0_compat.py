@@ -288,7 +288,7 @@ class TestWorkflowRootDetection:
         frontend tools keep the #1534 pre-append (ag-ui#2716 review)."""
         try:
             from google.adk.tools._node_tool import NodeTool
-            from google.adk.workflow import Workflow
+            from google.adk.workflow import START, Workflow
         except ImportError:
             pytest.skip("NodeTool requires ADK >= 2.8")
         from types import SimpleNamespace
@@ -297,19 +297,26 @@ class TestWorkflowRootDetection:
             part = SimpleNamespace(function_call=SimpleNamespace(id=call_id))
             return SimpleNamespace(author=author, content=SimpleNamespace(parts=[part]))
 
-        wf = Workflow(name="hs_classifier", description="Classify.", input_schema=str)
+        step = Agent(name="classify_step", instruction="classify")
+        wf = Workflow(
+            name="hs_classifier", description="Classify.", input_schema=str, edges=[(START, step)]
+        )
         root_agent = Agent(
             name="coordinator",
             instruction="coordinate",
             tools=[NodeTool(wf, name="run_classifier")],
+            sub_agents=[Agent(name="helper", instruction="help")],
         )
         adk_agent = ADKAgent(adk_agent=root_agent, app_name="t", user_id="u", use_in_memory_services=True)
         session = SimpleNamespace(events=[
             fc_event("coordinator", "root-call"),
+            fc_event("helper", "sub-agent-call"),
             fc_event("classify_step", "workflow-call"),
         ])
 
         assert adk_agent._resume_targets_workflow(session, "root-call") is False
+        # A delegated sub-agent outside the Workflow keeps the pre-append too.
+        assert adk_agent._resume_targets_workflow(session, "sub-agent-call") is False
         assert adk_agent._resume_targets_workflow(session, "workflow-call") is True
         assert adk_agent._resume_targets_workflow(session, "unknown-call") is False
 

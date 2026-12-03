@@ -1342,6 +1342,61 @@ async def test_mixed_lro_route_closes_streamed_backend_call():
     assert ("TOOL_CALL_START", "C1") in seq
 
 
+
+async def _stream_then_mixed(translator, persisted_calls, lro_ids):
+    """Open a streamed backend call, then close it with a persisted mixed LRO event."""
+    chunk = _call("chunk-1", "classify", None, will_continue=True)
+    event = MagicMock()
+    event.author = "coordinator"
+    event.partial = True
+    event.content = MagicMock()
+    event.content.parts = []
+    event.get_function_calls = MagicMock(return_value=[chunk])
+    event.get_function_responses = MagicMock(return_value=[])
+    event.long_running_tool_ids = []
+    event.actions = None
+    event.custom_data = None
+    events = [e async for e in translator.translate(event, "thread", "run")]
+    streamed_id = events[-1].tool_call_id
+    persisted = _mixed_lro_event(persisted_calls, lro_ids, partial=False)
+    events += [e async for e in translator.translate_lro_function_calls(persisted)]
+    seq = [(str(e.type).split(".")[-1], getattr(e, "tool_call_id", None)) for e in events]
+    return streamed_id, events, seq
+
+
+async def test_second_same_name_backend_call_emits_under_its_own_id():
+    """One stream maps to one confirmed call. A second same-name call is not hidden behind it."""
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    translator.backend_tool_ids.update({"B2", "B3"})
+    streamed_id, _, seq = await _stream_then_mixed(
+        translator,
+        [_call("B2", "classify", {"description": "a"}),
+         _call("B3", "classify", {"description": "b"}),
+         _call("C1", "check_status", {})],
+        ["C1"],
+    )
+    assert translator._confirmed_to_streaming_id == {"B2": streamed_id}
+    assert [t for t, i in seq if i == "B3"] == ["TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END"]
+
+
+async def test_confirmed_stream_args_with_enum_are_serialized():
+    """Confirmed args go through serialize_tool_args, so an Enum doesn't abort the close."""
+    import enum
+
+    class Kind(enum.Enum):
+        GOODS = 1
+
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    translator.backend_tool_ids.add("B2")
+    streamed_id, events, seq = await _stream_then_mixed(
+        translator,
+        [_call("B2", "classify", {"kind": Kind.GOODS}), _call("C1", "check_status", {})],
+        ["C1"],
+    )
+    args = [e.delta for e in events if "TOOL_CALL_ARGS" in str(e.type) and e.tool_call_id == streamed_id]
+    assert [json.loads(a) for a in args] == [{"kind": 1}]
+    assert ("TOOL_CALL_END", streamed_id) in seq
+
 if __name__ == "__main__":
     asyncio.run(test_translate_skips_lro_function_calls())
     asyncio.run(test_translate_lro_function_calls_only_emits_lro())
