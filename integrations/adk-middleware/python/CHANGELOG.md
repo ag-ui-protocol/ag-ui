@@ -331,6 +331,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   order. Previously only URL attachments came back, without a filename, and a
   user message that held only attachments was dropped from the history.
 
+## 0.15.1 — 2026-12-01
+
+- Show validated partial A2UI surfaces during Express streaming as referenced children and binding data arrive. Final validation and retries still use the full surface.
+- Keep established repeating lists visible during streamed updates when their data and component subtree are ready. New repeating templates wait for the final snapshot.
+
+### Breaking changes
+
+None.
+
 ## 0.15.0 — 2026-12-01
 
 - Added OpenBot run guidance v1 for standalone Python ADK agents. Authorized callers get the current role and tool guidance on each model request, including tool hand-backs and native resume. Custom wrappers can opt in with `enable_run_guidance=True`. Wrappers with a custom run config factory must declare the capability explicitly when supported.

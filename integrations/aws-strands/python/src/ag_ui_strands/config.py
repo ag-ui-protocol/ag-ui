@@ -391,6 +391,13 @@ class StrandsAgentConfig:
 
     ``None``, the default, keeps every thread for the life of the process.
     """
+    run_guidance: bool = False
+    """Apply the OpenBot per-run guidance contract to a single agent with a stateless model.
+
+    A trusted transport may authorize instruction-channel guidance on each
+    run. Anonymous runs receive the role as transient user text. Existing
+    adapters keep ordinary context behavior unless they opt in.
+    """
 
     def __post_init__(self) -> None:
         if self.thread_idle_timeout is not None and self.thread_idle_timeout < 0:
