@@ -199,23 +199,27 @@ final class RunFinishedEvent extends BaseEvent {
   }) : super(eventType: EventType.runFinished);
 
   factory RunFinishedEvent.fromJson(Map<String, dynamic> json) {
-    // Unlike StateSnapshotEvent / RawEvent / CustomEvent / ActivitySnapshotEvent
-    // which use containsKey to enforce key presence, `result` is truly optional
-    // (canonical `z.any().optional()` / `Optional[Any] = None`). An absent key
-    // and an explicit `'result': null` are equivalent — both produce `result == null`.
-    return RunFinishedEvent(
-      metadata: _readMetadata(json),
-      threadId: JsonDecoder.requireEitherField<String>(
-        json,
-        'threadId',
-        'thread_id',
-      ),
-      runId: JsonDecoder.requireEitherField<String>(json, 'runId', 'run_id'),
-      result: json['result'],
-      outcome: _readRunFinishedOutcome(json),
-      timestamp: JsonDecoder.optionalIntField(json, 'timestamp'),
-      rawEvent: _readRawEvent(json),
-    );
+    try {
+      // Unlike StateSnapshotEvent / RawEvent / CustomEvent / ActivitySnapshotEvent
+      // which use containsKey to enforce key presence, `result` is truly optional
+      // (canonical `z.any().optional()` / `Optional[Any] = None`). An absent key
+      // and an explicit `'result': null` are equivalent — both produce `result == null`.
+      return RunFinishedEvent(
+        metadata: _readMetadata(json),
+        threadId: JsonDecoder.requireEitherField<String>(
+          json,
+          'threadId',
+          'thread_id',
+        ),
+        runId: JsonDecoder.requireEitherField<String>(json, 'runId', 'run_id'),
+        result: json['result'],
+        outcome: _readRunFinishedOutcome(json),
+        timestamp: JsonDecoder.optionalIntField(json, 'timestamp'),
+        rawEvent: _readRawEvent(json),
+      );
+    } on AGUIValidationError catch (error) {
+      throw interrupt_wire.sanitizeValidationError(enclosingJson: json, error: error);
+    }
   }
 
   @override

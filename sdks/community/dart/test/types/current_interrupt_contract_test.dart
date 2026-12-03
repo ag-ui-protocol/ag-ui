@@ -113,6 +113,54 @@ void main() {
     );
   });
 
+  test('enclosing factory failures scrub nested resume and outcome cipher data',
+      () {
+    const secret = 'nested-cipher-before-fields';
+    final cases = <void Function()>[
+      () => RunAgentInput.fromJson({
+            'threadId': [secret],
+            'runId': 'r',
+            'messages': <Object>[],
+            'tools': <Object>[],
+            'context': <Object>[],
+            'resume': [
+              {
+                'interruptId': 'i',
+                'status': 'resolved',
+                'payload': {'encryptedValue': secret},
+              }
+            ],
+          }),
+      () => RunFinishedEvent.fromJson({
+            'type': 'RUN_FINISHED',
+            'threadId': [secret],
+            'runId': 'r',
+            'outcome': {
+              'type': 'interrupt',
+              'interrupts': [
+                {
+                  'id': 'i',
+                  'reason': 'approval',
+                  'metadata': {'encryptedValue': secret},
+                }
+              ],
+            },
+          }),
+    ];
+    for (final decode in cases) {
+      try {
+        decode();
+        fail('Expected validation error');
+      } on AGUIValidationError catch (error) {
+        expect(error.field, 'threadId');
+        expect(error.json, isNull);
+        expect(error.toString(), isNot(contains(secret)));
+        expect(error.value?.toString(), isNot(contains(secret)));
+        expect(error.cause?.toString(), isNot(contains(secret)));
+      }
+    }
+  });
+
   test('ordinary encryptedValue keys in arbitrary JSON stay opaque', () {
     final payload = {
       'encryptedValue': [false, 9007199254740993],
