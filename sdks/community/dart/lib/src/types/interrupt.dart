@@ -22,6 +22,29 @@ class Interrupt extends AGUIModel {
 
   factory Interrupt.fromJson(Map<String, dynamic> json) {
     try {
+      const allowedFields = {
+        'id',
+        'reason',
+        'message',
+        'toolCallId',
+        'tool_call_id',
+        'responseSchema',
+        'response_schema',
+        'expiresAt',
+        'expires_at',
+        'metadata',
+        'subagentRunId',
+        'subagent_run_id',
+      };
+      final unexpected = json.keys.where((key) => !allowedFields.contains(key));
+      if (unexpected.isNotEmpty) {
+        throw AGUIValidationError(
+          message: 'Interrupt contains unsupported fields',
+          field: 'fields',
+          value: unexpected.length,
+          json: json,
+        );
+      }
       return Interrupt(
         id: JsonDecoder.requireField<String>(json, 'id'),
         reason: JsonDecoder.requireField<String>(json, 'reason'),

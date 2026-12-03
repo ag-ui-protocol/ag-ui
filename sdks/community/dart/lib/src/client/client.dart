@@ -256,12 +256,12 @@ class AgUiClient {
 
       // Parse SSE from response stream
       final sseStream = sseClient.parseStream(
-        streamedResponse.stream,
+        _cancelResponseOnToken(streamedResponse.stream, cancelToken, endpoint),
         headers: streamedResponse.headers,
       );
 
       // Transform to AG-UI events
-      yield* _transformSseStream(sseStream, runId);
+      yield* _transformSseStream(sseStream, runId, cancelToken, endpoint);
     } on AgUiError {
       rethrow;
     } on TimeoutException {
@@ -355,6 +355,60 @@ class AgUiClient {
     return completer.future;
   }
 
+  /// Own the response subscription so token cancellation also stops a run
+  /// after headers, including when the server sends no more data.
+  Stream<List<int>> _cancelResponseOnToken(
+    Stream<List<int>> source,
+    CancelToken token,
+    String endpoint,
+  ) {
+    late final StreamController<List<int>> controller;
+    StreamSubscription<List<int>>? subscription;
+    var stopped = false;
+    controller = StreamController<List<int>>(
+      onListen: () {
+        subscription = source.listen(
+          (bytes) {
+            if (!stopped && !token.isCancelled) {
+              controller.add(bytes);
+            }
+          },
+          onError: (Object error, StackTrace stack) {
+            if (!stopped && !token.isCancelled) {
+              controller.addError(error, stack);
+            }
+          },
+          onDone: () {
+            if (!stopped && !token.isCancelled) {
+              stopped = true;
+              unawaited(controller.close());
+            }
+          },
+        );
+        unawaited(
+          token.onCancel.then((_) async {
+            if (stopped) {
+              return;
+            }
+            stopped = true;
+            controller.addError(
+              CancellationError('Request was cancelled', operation: endpoint),
+            );
+            await subscription?.cancel();
+            await controller.close();
+          }),
+        );
+      },
+      onPause: () => subscription?.pause(),
+      onResume: () => subscription?.resume(),
+      onCancel: () async {
+        stopped = true;
+        await subscription?.cancel();
+      },
+    );
+    return controller.stream;
+  }
+
   /// Cancel an active agent run
   Future<void> cancelRun(String runId) async {
     // Cancel the request token if it exists
@@ -376,6 +430,8 @@ class AgUiClient {
   Stream<BaseEvent> _transformSseStream(
     Stream<SseMessage> sseStream,
     String runId,
+    CancelToken cancelToken,
+    String endpoint,
   ) async* {
     await for (final message in sseStream) {
       if (message.data == null || message.data!.isEmpty) {
@@ -397,6 +453,13 @@ class AgUiClient {
         final events = _streamAdapter.adaptJsonToEvents(jsonData);
 
         for (final event in events) {
+          // A byte chunk can already contain several events when cancelled.
+          if (cancelToken.isCancelled) {
+            throw CancellationError(
+              'Request was cancelled',
+              operation: endpoint,
+            );
+          }
           yield event;
           // A terminal event closes this run even when the HTTP peer keeps
           // the SSE connection open. Release its cancellation/ID registration
@@ -709,11 +772,9 @@ class AgUiClient {
 /// cause that call to see [isCancelled] as `true` immediately and
 /// complete with a [CancellationError] before the HTTP request is sent.
 ///
-/// **Listener accumulation**: [_sendWithCancellation] attaches a single
-/// `.then` handler to [onCancel] per request via [unawaited]. Because
-/// [CancelToken] is one-shot (one request, one cancel), the handler is
-/// never re-attached across multiple calls, so no listener accumulation
-/// occurs as long as the one-shot contract is honored.
+/// The client observes [onCancel] once while awaiting headers and once while
+/// reading response bytes. It does not attach listeners per event. A finished
+/// response ignores later cancellation of its one-shot token.
 class CancelToken {
   final _completer = Completer<void>();
   bool _isCancelled = false;
