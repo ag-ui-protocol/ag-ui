@@ -83,43 +83,41 @@ class _MyHomePageState extends State<MyHomePage> {
           onClose: () => _scaffoldKey.currentState?.closeEndDrawer(),
         );
 
-        if (narrow) {
-          return Scaffold(
-            key: _scaffoldKey,
-            endDrawer: Drawer(width: 320, child: drawer),
-            body: Stack(
-              children: [
-                Positioned.fill(child: page),
-                Positioned.fill(
-                  child: SafeArea(
-                    child: Align(
-                      alignment: Alignment.topRight,
-                      child: IconButton(
-                        key: const Key('open-navigation-menu'),
-                        tooltip: 'Open navigation menu',
-                        icon: const Icon(Icons.menu),
-                        onPressed: () =>
-                            _scaffoldKey.currentState?.openEndDrawer(),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          );
+        if (!narrow && (_scaffoldKey.currentState?.isEndDrawerOpen ?? false)) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _scaffoldKey.currentState?.closeEndDrawer();
+          });
         }
 
         return Scaffold(
+          key: _scaffoldKey,
+          appBar: narrow
+              ? AppBar(
+                  title: const Text('AG-UI Flutter Dojo'),
+                  actions: [
+                    IconButton(
+                      key: const Key('open-navigation-menu'),
+                      tooltip: 'Open navigation menu',
+                      icon: const Icon(Icons.menu),
+                      onPressed: () =>
+                          _scaffoldKey.currentState?.openEndDrawer(),
+                    ),
+                  ],
+                )
+              : null,
+          endDrawer: Drawer(width: 320, child: drawer),
+          endDrawerEnableOpenDragGesture: narrow,
           body: Row(
             children: [
-              SafeArea(
-                child: _DesktopNavigation(
-                  endpoints: appState.endpoints,
-                  selectedIndex: selectedIndex,
-                  onDestinationSelected: appState.selectEndpoint,
+              if (!narrow)
+                SafeArea(
+                  child: _DesktopNavigation(
+                    endpoints: appState.endpoints,
+                    selectedIndex: selectedIndex,
+                    onDestinationSelected: appState.selectEndpoint,
+                  ),
                 ),
-              ),
-              Expanded(child: page),
+              Expanded(key: const ValueKey('active-destination'), child: page),
             ],
           ),
         );

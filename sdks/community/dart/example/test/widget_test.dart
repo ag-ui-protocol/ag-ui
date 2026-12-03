@@ -1,9 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
 
 import 'package:ag_ui_example/main.dart';
 import 'package:ag_ui_example/models/endpoint_config.dart';
+import 'package:ag_ui_example/models/chat_message.dart';
+import 'package:ag_ui_example/pages/client_tools_page.dart';
 
 void main() {
   setUp(() => WidgetController.hitTestWarningShouldBeFatal = true);
@@ -103,6 +106,68 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('open-navigation-menu')), findsOneWidget);
     expect(find.byKey(const ValueKey('drawer-nav-agentic_chat')), findsNothing);
+  });
+
+  testWidgets('resizing preserves populated page state', (tester) async {
+    _setSurface(tester, const Size(1400, 600));
+    await tester.pumpWidget(const MyApp());
+    final endpoint = EndpointConfig.availableEndpoints.firstWhere(
+      (endpoint) => endpoint.featureKind == FeatureKind.approval,
+    );
+    final destination = find.byKey(ValueKey('nav-${endpoint.path}'));
+    await tester.ensureVisible(destination);
+    await tester.tap(destination);
+    await tester.pump();
+    final state = tester
+        .element(find.byType(Switch))
+        .read<ClientToolsPageState>();
+    state.messages.add(
+      ChatMessage(
+        id: 'saved',
+        type: ChatMessageType.user,
+        content: 'Saved conversation',
+        timestamp: DateTime.utc(2026),
+      ),
+    );
+    state.setApprovalGate(false);
+    await tester.pump();
+
+    for (final size in const [Size(390, 600), Size(1400, 600)]) {
+      tester.view.physicalSize = size;
+      await tester.pumpAndSettle();
+      expect(
+        tester.element(find.byType(Switch)).read<ClientToolsPageState>(),
+        same(state),
+      );
+      expect(find.text('Saved conversation'), findsOneWidget);
+      expect(tester.widget<Switch>(find.byType(Switch)).value, isFalse);
+    }
+  });
+
+  testWidgets('narrow menu and approval gate can be tapped independently', (
+    tester,
+  ) async {
+    _setSurface(tester, const Size(390, 600));
+    await tester.pumpWidget(const MyApp());
+    final menu = find.byKey(const Key('open-navigation-menu'));
+    await tester.tap(menu);
+    await tester.pumpAndSettle();
+    final endpoint = EndpointConfig.availableEndpoints.firstWhere(
+      (endpoint) => endpoint.featureKind == FeatureKind.approval,
+    );
+    final destination = find.byKey(ValueKey('drawer-nav-${endpoint.path}'));
+    await tester.ensureVisible(destination);
+    await tester.tap(destination);
+    await tester.pumpAndSettle();
+    final gate = find.byType(Switch);
+    expect(tester.getRect(menu).overlaps(tester.getRect(gate)), isFalse);
+    await tester.tap(gate);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(gate).value, isFalse);
+    expect(find.byKey(ValueKey('drawer-nav-${endpoint.path}')), findsNothing);
+    await tester.tap(menu);
+    await tester.pumpAndSettle();
+    expect(find.byKey(ValueKey('drawer-nav-${endpoint.path}')), findsOneWidget);
   });
 }
 
