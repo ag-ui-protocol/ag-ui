@@ -117,6 +117,8 @@ void main() {
     for (final endpoint in [
       '',
       'http://elsewhere/path',
+      'https://elsewhere/path#fragment',
+      'https://elsewhere/path#',
       '?query=only',
       '#fragment',
     ]) {
@@ -131,6 +133,32 @@ void main() {
         .drain<void>();
     expect(sends, 1);
   });
+
+  test(
+    'preserves repeated query values unless explicitly overridden',
+    () async {
+      late Uri requested;
+      final service = AgUiService(
+        httpClient: MockClient((request) async {
+          requested = request.url;
+          return http.Response('', 200);
+        }),
+      );
+      addTearDown(service.close);
+      await service
+          .run(
+            'agentic_chat?tag=a%26b&tag=c%3Dd&approval=old&approval=older',
+            threadId: 'thread',
+            messages: const [],
+            extraQuery: {'approval': 'off'},
+          )
+          .drain<void>();
+      expect(requested.queryParametersAll, {
+        'tag': ['a&b', 'c=d'],
+        'approval': ['off'],
+      });
+    },
+  );
 
   test(
     'invalid snapshots fail synchronously and do not reserve a run',

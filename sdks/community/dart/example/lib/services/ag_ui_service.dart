@@ -197,7 +197,7 @@ class AgUiService {
   static String _endpointWithQuery(String endpoint, Map<String, String> query) {
     final clean = endpoint.replaceFirst(RegExp(r'^/+'), '');
     final uri = Uri.tryParse(clean);
-    if (clean.isEmpty || uri == null || uri.isAbsolute || uri.path.isEmpty) {
+    if (clean.isEmpty || uri == null || uri.hasScheme || uri.path.isEmpty) {
       throw ArgumentError.value(
         endpoint,
         'endpoint',
@@ -206,7 +206,7 @@ class AgUiService {
     }
     if (query.isEmpty) return uri.toString();
     return uri
-        .replace(queryParameters: {...uri.queryParameters, ...query})
+        .replace(queryParameters: {...uri.queryParametersAll, ...query})
         .toString();
   }
 
