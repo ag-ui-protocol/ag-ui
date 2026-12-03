@@ -588,22 +588,63 @@ describe("MESSAGES_SNAPSHOT keeps tool results next to their calls", () => {
     expect(await afterSnapshot(snapshot, merged)).toEqual(snapshot);
   });
 
-  it("does not reorder results across retained step reasoning", async () => {
-    const u = text("u", "user");
-    const t1 = result("t1", "c1");
-    const t2 = result("t2", "c2");
-    const thought = reasoning("second-step");
-    const answer = text("answer");
-    const initial = [u, call("a", "c1", "c2"), t1, thought, t2, answer];
-    const replacement = call("new-a", "c1", "c2");
-    const snapshot = [u, replacement, t2, t1, answer];
-    const expected = [u, replacement, t1, thought, t2, answer];
+  it.each([
+    ["reversed results", ["t2", "t1"], ["t1", "thought", "t2"]],
+    ["re-keyed first result", ["new-t1", "t2"], ["new-t1", "thought", "t2"]],
+    ["re-keyed first result and reversal", ["t2", "new-t1"], ["new-t1", "thought", "t2"]],
+    ["re-keyed second result", ["new-t2", "t1"], ["t1", "thought", "new-t2"]],
+    [
+      "re-keyed results in both steps",
+      ["new-t2", "t3", "new-t1"],
+      ["new-t1", "thought", "new-t2", "t3"],
+      ["t3"],
+    ],
+    [
+      "re-keyed reasoning and first result",
+      ["new-thought", "t2", "new-t1"],
+      ["new-t1", "new-thought", "t2"],
+    ],
+    ["added parallel result", ["t2", "t4", "new-t1"], ["new-t1", "thought", "t2", "t4"]],
+    ["dropped parallel result", ["new-t1", "t2"], ["new-t1", "thought", "t2"], ["t3"]],
+    ["no reasoning", ["t2", "new-t1"], ["t2", "new-t1"], [], false],
+    ["no stable result", ["new-t1", "new-t2"], ["thought", "answer", "new-a", "new-t1", "new-t2"]],
+  ] as const)(
+    "reconciles a tool turn with %s",
+    async (_, delivered, expected, oldExtra = [], withReasoning: boolean = true) => {
+      const earlier = [call("earlier", "c1"), result("earlier-result", "c1"), text("u", "user")];
+      const answer = text("answer");
+      const message = (id: string) =>
+        id.endsWith("thought") ? reasoning(id) : result(id, `c${id.at(-1)}`);
+      const callIds = (resultIds: readonly string[]) =>
+        resultIds
+          .filter((id) => !id.endsWith("thought"))
+          .map((id) => `c${id.at(-1)}`)
+          .sort();
+      const oldBatch = ["t1", ...(withReasoning ? ["thought"] : []), "t2", ...oldExtra];
+      const initial = [
+        ...earlier,
+        call("a", ...callIds(oldBatch)),
+        ...oldBatch.map(message),
+        answer,
+      ];
+      const replacement = call("new-a", ...callIds(delivered));
+      const snapshot = [...earlier, replacement, ...delivered.map(message), answer];
+      const expectedTurn = expected.some((id) => id === "new-a")
+        ? expected.map((id) =>
+            id === "new-a" ? replacement : id === "answer" ? answer : message(id),
+          )
+        : [replacement, ...expected.map(message), answer];
+      const savedInitial = structuredClone(initial);
+      const savedSnapshot = structuredClone(snapshot);
 
-    const merged = await afterSnapshot(snapshot, initial);
+      const merged = await afterSnapshot(snapshot, initial);
 
-    expect(merged).toEqual(expected);
-    expect(await afterSnapshot(snapshot, merged)).toEqual(expected);
-  });
+      expect(merged).toEqual([...earlier, ...expectedTurn]);
+      expect(await afterSnapshot(snapshot, merged)).toEqual(merged);
+      expect(initial).toEqual(savedInitial);
+      expect(snapshot).toEqual(savedSnapshot);
+    },
+  );
 
   it("keeps snapshot order for parallel results before retained step reasoning", async () => {
     const u = text("u", "user");

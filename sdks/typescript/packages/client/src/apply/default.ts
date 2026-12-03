@@ -160,29 +160,29 @@ function issuedCallIds(message: unknown): string[] {
 function orderSnapshotResults(
   previous: ToolMessage[],
   snapshot: ToolMessage[],
-  localReasoning: ReadonlyMap<string, Message[]>,
+  hasStepBoundary: (previous: ToolMessage, snapshot: ToolMessage) => boolean,
 ): ToolMessage[] {
-  const snapshotById = new Map(snapshot.map((result) => [result.id, result]));
-  const groupById = new Map<string, ToolMessage[] | null>();
+  const snapshotByCallId = new Map(snapshot.map((result) => [result.toolCallId, result]));
+  const groupByCallId = new Map<string, ToolMessage[] | null>();
   let parallel: ToolMessage[] = [];
   const groups = [parallel];
   for (const result of previous) {
-    const retained = snapshotById.get(result.id);
-    if (!retained || retained.toolCallId !== result.toolCallId) continue;
-    if (localReasoning.get(result.id)?.length) {
+    const retained = snapshotByCallId.get(result.toolCallId);
+    if (!retained) continue;
+    if (hasStepBoundary(result, retained)) {
       // Earlier results mark completed steps. Keep them before the reasoning
       // and the result it belongs to, even when the snapshot reverses them.
-      groupById.set(result.id, null);
+      groupByCallId.set(result.toolCallId, null);
       parallel = [];
       groups.push([retained], parallel);
     } else {
-      groupById.set(result.id, parallel);
+      groupByCallId.set(result.toolCallId, parallel);
     }
   }
   if (groups.length === 1) return snapshot;
 
   for (const result of snapshot) {
-    const group = groupById.get(result.id);
+    const group = groupByCallId.get(result.toolCallId);
     if (group !== null) (group ?? parallel).push(result);
   }
   return groups.flat();
@@ -282,22 +282,31 @@ function snapshotToolCallPlacements(
       !snapshotMap.has(previousId) &&
       !previousIds.has(nextId)
     ) {
+      // The callers are matched. Call IDs now identify results within these
+      // batches, even when those IDs are reused in other turns.
+      const oldResults = oldHistory.batches.get(previousId)!;
+      const snapshotResults = nextHistory.batches.get(nextId)!;
+      const oldResultByCallId = new Map(oldResults.map((result) => [result.toolCallId, result]));
+      const nextResults = orderSnapshotResults(
+        oldResults,
+        snapshotResults,
+        (old, next) =>
+          !!oldHistory.reasoning.get(old.id)?.length &&
+          (preserveLocalReasoning || !!nextHistory.reasoning.get(next.id)?.length),
+      );
       const place = (slot: string, message: Message) => {
         const batch = placements.get(slot) ?? [];
         for (const thought of nextHistory.reasoning.get(message.id) ?? []) {
           batch.push(thought);
           placedIds.add(thought.id);
         }
-        const oldOwner = oldHistory.issuers.get(message.id);
-        if (
-          preserveLocalReasoning &&
-          message.role === "tool" &&
-          oldOwner?.issuerId === previousId &&
-          oldOwner.callId === message.toolCallId
-        ) {
-          for (const thought of oldHistory.reasoning.get(message.id) ?? []) {
-            batch.push(thought);
-            movedLocalReasoning.add(thought);
+        if (preserveLocalReasoning && message.role === "tool") {
+          const oldResult = oldResultByCallId.get(message.toolCallId);
+          if (oldResult) {
+            for (const thought of oldHistory.reasoning.get(oldResult.id) ?? []) {
+              batch.push(thought);
+              movedLocalReasoning.add(thought);
+            }
           }
         }
         batch.push(message);
@@ -306,11 +315,6 @@ function snapshotToolCallPlacements(
       };
       place(previousId, snapshotMap.get(nextId)!);
       // Reuse the old result slots without moving intervening activity.
-      const oldResults = oldHistory.batches.get(previousId)!;
-      const snapshotResults = nextHistory.batches.get(nextId)!;
-      const nextResults = preserveLocalReasoning
-        ? orderSnapshotResults(oldResults, snapshotResults, oldHistory.reasoning)
-        : snapshotResults;
       for (const result of oldResults) placements.set(result.id, []);
       for (let i = 0; i < nextResults.length; i++) {
         place(oldResults[Math.min(i, oldResults.length - 1)].id, nextResults[i]);

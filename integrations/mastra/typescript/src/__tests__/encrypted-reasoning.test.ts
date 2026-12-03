@@ -974,7 +974,7 @@ function multiStepModel(prompts: unknown[]) {
 
 async function multiStepRoundTrip(opts: {
   memory: boolean;
-  reorderSnapshot?: boolean;
+  snapshot?: "reversed" | "re-keyed first result";
 }) {
   const prompts: unknown[] = [];
   const lookup = createTool({
@@ -1011,7 +1011,7 @@ async function multiStepRoundTrip(opts: {
       content: "rendered",
     } as Message,
   ];
-  if (opts.reorderSnapshot) {
+  if (opts.snapshot) {
     const [user, , caller, firstResult, , secondResult] = answeredHistory;
     const answer: Message = {
       id: "answer",
@@ -1021,8 +1021,9 @@ async function multiStepRoundTrip(opts: {
     const snapshot = [
       user,
       { ...caller, id: "snapshot-caller" },
-      secondResult,
-      firstResult,
+      ...(opts.snapshot === "reversed"
+        ? [secondResult, firstResult]
+        : [{ ...firstResult, id: "snapshot-first-result" }, secondResult]),
       answer,
     ];
     const messages = await applyReplaySnapshot(
@@ -1076,30 +1077,36 @@ describe("encrypted reasoning: multi-step turn round trip", () => {
     ]);
   });
 
-  it("replays the second span before the second call after a snapshot reorders the results", async () => {
-    const { prompts } = await multiStepRoundTrip({
-      memory: false,
-      reorderSnapshot: true,
-    });
-    expect(prompts).toHaveLength(3);
-    const parts = (
-      prompts[2] as {
-        role: string;
-        content: {
-          type: string;
-          toolCallId?: string;
-          providerOptions?: { anthropic?: { signature: string } };
-        }[];
-      }[]
-    )
-      .filter((m) => m.role === "assistant")
-      .flatMap((m) => m.content)
-      .filter((part) => part.type === "tool-call" || part.type === "reasoning");
+  it.each(["reversed", "re-keyed first result"] as const)(
+    "replays the second span before the second call with a snapshot containing %s",
+    async (snapshot) => {
+      const { prompts } = await multiStepRoundTrip({
+        memory: false,
+        snapshot,
+      });
+      expect(prompts).toHaveLength(3);
+      const parts = (
+        prompts[2] as {
+          role: string;
+          content: {
+            type: string;
+            toolCallId?: string;
+            providerOptions?: { anthropic?: { signature: string } };
+          }[];
+        }[]
+      )
+        .filter((m) => m.role === "assistant")
+        .flatMap((m) => m.content)
+        .filter(
+          (part) => part.type === "tool-call" || part.type === "reasoning",
+        );
 
-    expect(
-      parts.map(
-        (part) => part.toolCallId ?? part.providerOptions?.anthropic?.signature,
-      ),
-    ).toEqual(["sig-lookup", "tc-lookup", "sig-chart", "tc-chart"]);
-  });
+      expect(
+        parts.map(
+          (part) =>
+            part.toolCallId ?? part.providerOptions?.anthropic?.signature,
+        ),
+      ).toEqual(["sig-lookup", "tc-lookup", "sig-chart", "tc-chart"]);
+    },
+  );
 });
