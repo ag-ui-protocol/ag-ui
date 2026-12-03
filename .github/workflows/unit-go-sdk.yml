@@ -91,6 +91,8 @@ jobs:
             path: sdks/community/go/example/client
           - name: genkit
             path: integrations/community/genkit/go/genkit
+          - name: genkit examples
+            path: integrations/community/genkit/go/examples
     defaults:
       run:
         working-directory: ${{ matrix.module.path }}
