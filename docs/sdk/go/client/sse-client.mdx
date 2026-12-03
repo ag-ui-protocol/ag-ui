@@ -98,7 +98,8 @@ type Frame struct {
 }
 ```
 
-Process frames using the event decoder:
+Process frames using the SDK JSON decoder. These examples allow unknown fields
+and skip model validation:
 
 ```go
 import (
@@ -106,10 +107,13 @@ import (
 	"fmt"
 	"log"
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/events"
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/encoding"
 	json "github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/encoding/json"
 )
 
-decoder := json.NewDecoder()
+decoder := json.NewJSONDecoder(&encoding.DecodingOptions{
+	Strict: false, ValidateEvents: false, AllowUnknownFields: true,
+})
 
 for frames != nil || errors != nil {
 	select {
@@ -280,6 +284,8 @@ import (
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/client/sse"
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/events"
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/encoding"
+	jsoncodec "github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/encoding/json"
 )
 
 func main() {
@@ -287,6 +293,9 @@ func main() {
 	defer cancel()
 	client := sse.NewClient(sse.Config{Endpoint: "http://localhost:8080/agentic"})
 	defer client.Close()
+	decoder := jsoncodec.NewJSONDecoder(&encoding.DecodingOptions{
+		Strict: false, ValidateEvents: false, AllowUnknownFields: true,
+	})
 	frames, streamErrors, err := client.Stream(sse.StreamOptions{
 		Context: ctx,
 		Payload: types.RunAgentInput{
@@ -308,13 +317,16 @@ func main() {
 				frames = nil
 				continue
 			}
-			event, err := events.EventFromJSON(frame.Data)
+			event, err := decoder.Decode(ctx, frame.Data)
 			if err != nil {
 				log.Printf("decode error: %v", err)
 				return
 			}
-			if text, ok := event.(*events.TextMessageContentEvent); ok {
-				fmt.Print(text.Delta)
+			switch e := event.(type) {
+			case *events.TextMessageContentEvent:
+				fmt.Print(e.Delta)
+			case *events.RunErrorEvent:
+				log.Printf("agent run error: %s", e.Message)
 			}
 		case err, ok := <-streamErrors:
 			if !ok {
