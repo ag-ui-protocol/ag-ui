@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Child terminal events leave the parent run's HTTP stream open. The HTTP client
   rejects unknown terminals, repeated announcements, unfinished children, and
   conflicting entity ownership while accepting attribution without announcements.
+  Receivers drop extra protocol properties and unknown optional outcome variants;
+  malformed known fields still fail validation.
 - Add `EventType.subagentStarted`, `EventType.subagentFinished`, and
   `EventType.subagentError`. Existing enum values retain their indexes.
   Exhaustive switches over `EventType` or `BaseEvent` must handle the new cases.

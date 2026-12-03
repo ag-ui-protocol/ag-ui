@@ -152,6 +152,10 @@ void main() {
       ]);
       expect(closed.errors, isEmpty);
       expect(closed.events.last, isA<RunFinishedEvent>());
+      expect(
+        closed.events.whereType<SubagentFinishedEvent>().last.outcome,
+        isNull,
+      );
       final abandoned = await _consume([
         _start('child'),
         {'type': 'RUN_ERROR', 'message': 'run failed'},

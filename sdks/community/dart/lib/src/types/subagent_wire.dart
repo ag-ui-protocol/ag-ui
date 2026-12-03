@@ -15,15 +15,3 @@ AGUIValidationError subagentValidationError(
       message: error.message,
       field: field ?? error.field,
     );
-
-void rejectSubagentOutcomeKeys(
-  Map<String, dynamic> json,
-  Set<String> allowed,
-) {
-  if (json.keys.any((key) => !allowed.contains(key))) {
-    throw const AGUIValidationError(
-      message: 'Unsupported subagent outcome field',
-      field: 'outcome',
-    );
-  }
-}

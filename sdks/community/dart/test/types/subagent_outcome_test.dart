@@ -36,8 +36,8 @@ void main() {
       }
       expect(
         const SubagentFinishedSuspendedOutcome().toJson().containsKey(
-          'interruptIds',
-        ),
+              'interruptIds',
+            ),
         isFalse,
       );
       expect(
@@ -63,12 +63,15 @@ void main() {
         isEmpty,
       );
       expect(
-        SubagentFinishedSuspendedOutcome.fromJson({
+        () => SubagentFinishedSuspendedOutcome.fromJson({
           'type': 'suspended',
           'interruptIds': null,
           'interrupt_ids': ['snake'],
-        }).interruptIds,
-        isNull,
+        }),
+        throwsA(
+          isA<AGUIValidationError>()
+              .having((error) => error.field, 'field', 'interruptIds'),
+        ),
       );
     });
 
@@ -85,12 +88,11 @@ void main() {
       expect(original.copyWith(interruptIds: null).interruptIds, isNull);
     });
 
-    test('strict decode rejects unknown, wrong, and extra variant keys', () {
+    test('decode rejects unknown discriminators and malformed known fields',
+        () {
       for (final json in <Map<String, dynamic>>[
         {'type': 'unknown'},
         {'type': 1},
-        {'type': 'success', 'interruptIds': <String>[]},
-        {'type': 'suspended', 'extra': true},
         {
           'type': 'suspended',
           'interruptIds': ['ok', 1],
@@ -104,16 +106,42 @@ void main() {
       }
     });
 
+    test('receivers drop unrecognized fields and emit only supported fields',
+        () {
+      const future = {
+        'encryptedValue': 'ordinary extension data',
+        'wide': 9007199254740993,
+      };
+      expect(
+        SubagentFinishedOutcome.fromJson({
+          'type': 'success',
+          'future': future,
+          'interruptIds': ['unused'],
+        }).toJson(),
+        {'type': 'success'},
+      );
+      expect(
+          SubagentFinishedOutcome.fromJson({
+            'type': 'suspended',
+            'interruptIds': ['i'],
+            'future': future,
+          }).toJson(),
+          {
+            'type': 'suspended',
+            'interruptIds': ['i'],
+          });
+    });
+
     test('malformed cipher-bearing outcomes do not leak cipher text', () {
       const secret = 'cipher-secret-subagent-outcome';
       for (final decode in <void Function()>[
         () => SubagentFinishedOutcome.fromJson({
-          'type': 'suspended',
-          'interruptIds': [secret, 1],
-        }),
+              'type': 'suspended',
+              'interruptIds': [secret, 1],
+            }),
         () => SubagentFinishedSuccessOutcome.fromJson({
-          'type': secret,
-        }),
+              'type': secret,
+            }),
       ]) {
         try {
           decode();

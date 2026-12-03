@@ -3,13 +3,21 @@ part of 'events.dart';
 SubagentFinishedOutcome? _readSubagentFinishedOutcome(
   Map<String, dynamic> json,
 ) {
-  if (!json.containsKey('outcome') || json['outcome'] == null) {
+  if (!json.containsKey('outcome')) {
     return null;
   }
   try {
-    return SubagentFinishedOutcome.fromJson(
-      JsonDecoder.requireField<Map<String, dynamic>>(json, 'outcome'),
-    );
+    final outcome =
+        JsonDecoder.requireField<Map<String, dynamic>>(json, 'outcome');
+    final type = JsonDecoder.requireField<String>(outcome, 'type');
+    if (type != 'success' && type != 'suspended') {
+      developer.log(
+        'Stripped unrecognized union member at /outcome',
+        name: 'ag_ui.subagents',
+      );
+      return null;
+    }
+    return SubagentFinishedOutcome.fromJson(outcome);
   } on AGUIValidationError catch (error) {
     final nestedField = error.field;
     throw subagentValidationError(
@@ -84,15 +92,16 @@ final class SubagentStartedEvent extends BaseEvent {
 
   @override
   Map<String, dynamic> toJson() => {
-    ...super.toJson(),
-    if (metadata != null) 'metadata': metadata,
-    'subagentRunId': subagentRunId,
-    'name': name,
-    if (description != null) 'description': description,
-    if (parentSubagentRunId != null) 'parentSubagentRunId': parentSubagentRunId,
-    if (parentToolCallId != null) 'parentToolCallId': parentToolCallId,
-    if (parentMessageId != null) 'parentMessageId': parentMessageId,
-  };
+        ...super.toJson(),
+        if (metadata != null) 'metadata': metadata,
+        'subagentRunId': subagentRunId,
+        'name': name,
+        if (description != null) 'description': description,
+        if (parentSubagentRunId != null)
+          'parentSubagentRunId': parentSubagentRunId,
+        if (parentToolCallId != null) 'parentToolCallId': parentToolCallId,
+        if (parentMessageId != null) 'parentMessageId': parentMessageId,
+      };
 
   @override
   SubagentStartedEvent copyWith({
@@ -176,12 +185,12 @@ final class SubagentFinishedEvent extends BaseEvent {
 
   @override
   Map<String, dynamic> toJson() => {
-    ...super.toJson(),
-    if (metadata != null) 'metadata': metadata,
-    'subagentRunId': subagentRunId,
-    if (result != null) 'result': result,
-    if (outcome != null) 'outcome': outcome!.toJson(),
-  };
+        ...super.toJson(),
+        if (metadata != null) 'metadata': metadata,
+        'subagentRunId': subagentRunId,
+        if (result != null) 'result': result,
+        if (outcome != null) 'outcome': outcome!.toJson(),
+      };
 
   @override
   SubagentFinishedEvent copyWith({
@@ -251,12 +260,12 @@ final class SubagentErrorEvent extends BaseEvent {
 
   @override
   Map<String, dynamic> toJson() => {
-    ...super.toJson(),
-    if (metadata != null) 'metadata': metadata,
-    'subagentRunId': subagentRunId,
-    'message': message,
-    if (code != null) 'code': code,
-  };
+        ...super.toJson(),
+        if (metadata != null) 'metadata': metadata,
+        'subagentRunId': subagentRunId,
+        'message': message,
+        if (code != null) 'code': code,
+      };
 
   @override
   SubagentErrorEvent copyWith({

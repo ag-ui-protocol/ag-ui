@@ -83,7 +83,10 @@ void main() {
         {
           'type': 'SUBAGENT_FINISHED',
           'subagentRunId': 'child',
-          'outcome': {'type': secret},
+          'outcome': {
+            'type': 'suspended',
+            'interruptIds': [secret, 1],
+          },
         },
       ]) {
         payload['rawEvent'] = {'encryptedValue': secret};
@@ -96,6 +99,85 @@ void main() {
           final cause = error.cause! as AGUIValidationError;
           _expectCipherSafe(cause, secret);
         }
+      }
+    });
+
+    test('public event codecs tolerate extra event and outcome fields', () {
+      const carried = {
+        'future': {'encryptedValue': 'application data'},
+        'wide': 9007199254740993,
+      };
+      for (final event in <Map<String, dynamic>>[
+        {'type': 'SUBAGENT_STARTED', 'subagentRunId': 's', 'name': 'worker'},
+        {
+          'type': 'SUBAGENT_FINISHED',
+          'subagentRunId': 's',
+          'outcome': {
+            'type': 'suspended',
+            'interruptIds': <String>[],
+            'futureOutcome': carried,
+          },
+        },
+        {'type': 'SUBAGENT_ERROR', 'subagentRunId': 's', 'message': 'failed'},
+      ]) {
+        final decoded = const EventDecoder().decode(
+          jsonEncode({
+            ...event,
+            'futureEvent': carried,
+            'metadata': carried,
+            'rawEvent': carried,
+          }),
+        );
+        final encoded = decoded.toJson();
+        expect(encoded.containsKey('futureEvent'), isFalse);
+        expect(encoded['metadata'], carried);
+        expect(encoded['rawEvent'], carried);
+        if (decoded is SubagentFinishedEvent) {
+          expect(
+            encoded['outcome'],
+            {'type': 'suspended', 'interruptIds': <String>[]},
+          );
+        }
+      }
+    });
+
+    test('optional unknown outcomes are stripped while malformed outcomes fail',
+        () {
+      final event = const EventDecoder().decode(
+        jsonEncode({
+          'type': 'SUBAGENT_FINISHED',
+          'subagentRunId': 'child',
+          'outcome': {
+            'type': 'future',
+            'futureData': {'encryptedValue': 'data'},
+          },
+        }),
+      ) as SubagentFinishedEvent;
+      expect(event.outcome, isNull);
+      expect(
+        event.toJson(),
+        {'type': 'SUBAGENT_FINISHED', 'subagentRunId': 'child'},
+      );
+      for (final outcome in <Object?>[
+        null,
+        1,
+        <Object>[],
+        <String, dynamic>{},
+        {'type': 1},
+        {'type': 'suspended', 'interruptIds': null},
+        {
+          'type': 'suspended',
+          'interruptIds': [1],
+        },
+      ]) {
+        expect(
+          () => SubagentFinishedEvent.fromJson({
+            'type': 'SUBAGENT_FINISHED',
+            'subagentRunId': 'child',
+            'outcome': outcome,
+          }),
+          throwsA(isA<AGUIValidationError>()),
+        );
       }
     });
 
@@ -185,14 +267,15 @@ void main() {
       }
     });
 
-    test('finished normalizes absent and null result/outcome to omission', () {
+    test(
+        'finished normalizes absent/null results and absent outcomes to omission',
+        () {
       for (final json in <Map<String, dynamic>>[
         {'type': 'SUBAGENT_FINISHED', 'subagentRunId': 'child'},
         {
           'type': 'SUBAGENT_FINISHED',
           'subagentRunId': 'child',
           'result': null,
-          'outcome': null,
         },
       ]) {
         final event = SubagentFinishedEvent.fromJson(json);
@@ -270,7 +353,7 @@ void main() {
         {
           'type': 'SUBAGENT_FINISHED',
           'subagentRunId': 'child',
-          'outcome': {'type': 'unknown'},
+          'outcome': {'type': 1},
         },
         {'type': 'SUBAGENT_ERROR', 'subagentRunId': 'child'},
       ]) {
@@ -293,7 +376,10 @@ void main() {
           'type': 'SUBAGENT_FINISHED',
           'subagentRunId': 'child',
           'result': {'encryptedValue': secret},
-          'outcome': {'type': 'unknown', 'detail': secret},
+          'outcome': {
+            'type': 'suspended',
+            'interruptIds': [secret, 1],
+          },
         },
         {
           'type': 'SUBAGENT_ERROR',

@@ -4,7 +4,7 @@ library;
 import 'base.dart';
 import 'subagent_wire.dart';
 
-/// A strict discriminated outcome attached to a finished subagent.
+/// A discriminated outcome attached to a finished subagent.
 sealed class SubagentFinishedOutcome extends AGUIModel {
   const SubagentFinishedOutcome();
 
@@ -35,9 +35,6 @@ final class SubagentFinishedSuccessOutcome extends SubagentFinishedOutcome {
 
   factory SubagentFinishedSuccessOutcome.fromJson(Map<String, dynamic> json) {
     try {
-      rejectSubagentOutcomeKeys(json, const {
-        'type',
-      });
       final type = JsonDecoder.requireField<String>(json, 'type');
       if (type != 'success') {
         throw AGUIValidationError(
@@ -70,11 +67,6 @@ final class SubagentFinishedSuspendedOutcome extends SubagentFinishedOutcome {
 
   factory SubagentFinishedSuspendedOutcome.fromJson(Map<String, dynamic> json) {
     try {
-      rejectSubagentOutcomeKeys(json, const {
-        'type',
-        'interruptIds',
-        'interrupt_ids',
-      });
       final type = JsonDecoder.requireField<String>(json, 'type');
       if (type != 'suspended') {
         throw AGUIValidationError(
@@ -85,11 +77,11 @@ final class SubagentFinishedSuspendedOutcome extends SubagentFinishedOutcome {
         );
       }
       return SubagentFinishedSuspendedOutcome(
-        interruptIds: JsonDecoder.optionalEitherListField<String>(
-          json,
-          'interruptIds',
-          'interrupt_ids',
-        ),
+        interruptIds: json.containsKey('interruptIds')
+            ? JsonDecoder.requireListField<String>(json, 'interruptIds')
+            : json.containsKey('interrupt_ids')
+                ? JsonDecoder.requireListField<String>(json, 'interrupt_ids')
+                : null,
       );
     } on AGUIValidationError catch (error) {
       throw subagentValidationError(error);
