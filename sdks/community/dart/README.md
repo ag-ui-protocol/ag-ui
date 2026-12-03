@@ -41,6 +41,8 @@ final client = AgUiClient(
 
 // Create and send message
 final input = SimpleRunAgentInput(
+  threadId: 'thread-1',
+  runId: 'run_${DateTime.now().microsecondsSinceEpoch}',
   messages: [
     UserMessage(
       id: 'msg_123',
@@ -56,6 +58,9 @@ await for (final event in client.runAgent('agentic_chat', input)) {
   }
 }
 ```
+
+Keep the same `threadId` for a conversation and choose a new `runId` for each
+request. Both IDs are required by the protocol request schema.
 
 ## Package
 
@@ -88,6 +93,8 @@ final client = AgUiClient(
 
 ```dart
 final input = SimpleRunAgentInput(
+  threadId: 'thread-1',
+  runId: 'run_${DateTime.now().microsecondsSinceEpoch}',
   messages: [
     UserMessage(
       id: 'msg_${DateTime.now().millisecondsSinceEpoch}',
@@ -155,6 +162,8 @@ A `UserMessage` accepts either plain text or an ordered list of typed parts
 const base64Pdf = 'JVBERi0xLjQKJ...';
 
 final input = SimpleRunAgentInput(
+  threadId: 'thread-1',
+  runId: 'run_${DateTime.now().microsecondsSinceEpoch}',
   messages: [
     UserMessage.multimodal(
       id: 'msg_${DateTime.now().millisecondsSinceEpoch}',
@@ -220,12 +229,15 @@ final toolResults = toolCalls.map((call) => ToolMessage(
 
 final followUp = SimpleRunAgentInput(
   threadId: input.threadId,
-  messages: [...input.messages, ...toolResults],
+  runId: 'run_${DateTime.now().microsecondsSinceEpoch}',
+  messages: [...?input.messages, ...toolResults],
 );
 
 // Get final response
 await for (final event in client.runToolBasedGenerativeUi(followUp)) {
-  // Handle response
+  if (event is TextMessageContentEvent) {
+    print(event.delta);
+  }
 }
 ```
 
@@ -344,6 +356,8 @@ void main() async {
   final userInput = stdin.readLineSync() ?? '';
 
   final input = SimpleRunAgentInput(
+    threadId: 'thread-1',
+    runId: 'run_${DateTime.now().microsecondsSinceEpoch}',
     messages: [
       UserMessage(
         id: 'msg_${DateTime.now().millisecondsSinceEpoch}',
@@ -525,10 +539,14 @@ Retain the original bytes before decoding for byte-exact forwarding. A decoded
 map preserves parsed data, but loses JSON whitespace and escape spelling.
 `toJson()` serializes parsed fields and cannot preserve exact wire bytes.
 
-**Error paths** — when a factory (`fromJson`) fails to decode an event, the thrown
-`AGUIValidationError` intentionally omits the raw JSON map (`json:` field) for any event
-that may carry cipher data. This prevents raw cipher bytes from leaking through
-reflection-based log shippers or error serializers that walk the exception cause chain.
+**Error paths** omit the enclosing error's raw `json` map on specific decoding
+paths. `RunStartedEvent.fromJson` does this when input decoding throws an
+`AGUIValidationError`; `MessagesSnapshotEvent.fromJson` does this when wrapping
+a nested message error. Cipher-specific field readers also omit that map.
+Outer field checks can still attach the original event map to
+`AGUIValidationError.json`, and error values or causes may contain application
+data. Treat exceptions as potentially sensitive and redact diagnostics before
+logging them.
 
 **`copyWith` and `rawEvent`** usually preserve the existing value when passed
 null. `RunStartedEvent` and `MessagesSnapshotEvent` apply additional cipher
