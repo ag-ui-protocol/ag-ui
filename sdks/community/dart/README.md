@@ -147,6 +147,65 @@ await for (final event in client.runAgent('agentic_chat', input)) {
 }
 ```
 
+### Interrupt and resume a run
+
+`RunFinishedEvent.outcome` distinguishes `RunFinishedSuccessOutcome`,
+`RunFinishedInterruptOutcome`, and `RunFinishedCancelledOutcome`. An absent
+outcome means success. A success outcome can name `pendingToolCallIds` for the
+application to answer through later input messages. A cancelled run has nothing
+to resume.
+
+A resume uses a new run ID on the same thread. Include one entry for every
+interrupt from the most recent interrupted run, either resolved or explicitly
+abandoned with `ResumeStatus.cancelled`. Omission does not abandon an interrupt.
+Keep the conversation messages and state needed by your agent in the resumed
+input. In this example, `run-1` on `thread-1` returned `approval-1` and
+`optional-value-1`; `run-2` answers both.
+
+```dart
+final input = RunAgentInput(
+  threadId: 'thread-1',
+  runId: 'run-2',
+  messages: [],
+  tools: [],
+  context: [],
+  resume: [
+    ResumeEntry(
+      interruptId: 'approval-1',
+      status: ResumeStatus.resolved,
+      payload: {'approved': true},
+    ),
+    ResumeEntry(
+      interruptId: 'optional-value-1',
+      status: ResumeStatus.cancelled,
+    ),
+  ],
+);
+await for (final event in client.runAgentInput('agent', input)) {
+  print(event.type);
+}
+```
+
+`SimpleRunAgentInput` also accepts `resume`. The typed `runAgentInput` path
+preserves arbitrary JSON values for `state` and `forwardedProps`, and omits
+unset optional fields. Required fields and unlisted optional nulls remain
+validated. The documented legacy whole-null `RUN_FINISHED.outcome`, resume
+`payload`, and success `pendingToolCallIds` fields decode as absent, and
+serializers omit them. Nulls nested in arbitrary JSON remain data. `copyWith`
+methods accept null to clear optional values in memory.
+Interrupt and outcome decoders ignore unrecognized protocol properties while
+validating required fields and known field types. An unrecognized optional
+outcome variant is omitted from the received terminal event. Serialization
+emits declared fields and preserves arbitrary nested application JSON.
+A response can replay earlier runs before the requested run. Historical
+terminals remain in the stream and do not end the request. Transport EOF ends
+the response immediately. After the requested run's terminal, the client keeps
+reading for an allowed late `RUN_ERROR`; that event means the run failed even
+if `RUN_FINISHED` came first. `connectionTimeout` bounds this drain with one
+absolute deadline, including when the server keeps the response open. Heartbeat
+comments do not extend it. Events arriving after this transport policy limit
+cannot be observed.
+
 ### Activity & Reasoning Events
 
 ```dart
@@ -231,6 +290,12 @@ const msg = UserMessage.fromContent(
 );
 ```
 
+Migration: `copyWith` overrides on `UserMessage` and `ReasoningMessage` must accept
+the new named parameters `Object? metadata = kUnsetSentinel` and
+`Object? subagentRunId = kUnsetSentinel`; `ToolCall.copyWith` overrides must accept
+`Object? metadata = kUnsetSentinel`. Forward these parameters to `super.copyWith`
+so omission preserves the value and explicit `null` clears it.
+
 ### Tool-Based Interactions
 
 ```dart
@@ -299,7 +364,6 @@ try {
     // Process events
     if (shouldCancel(event)) {
       cancelToken.cancel();
-      break;
     }
   }
 } on TransportError catch (e) {
@@ -318,7 +382,18 @@ try {
 }
 ```
 
-> **Cancellation note:** `CancelToken.cancel()` stops event delivery to your stream, but does **not** abort the underlying HTTP socket. The connection releases when the server closes it or the OS idle-timeout fires. If you need true connection abort, provide a custom `IOClient` per request.
+On the SSE response path, `CancelToken.cancel()` or `cancelRun(runId)` cancels
+the owned byte subscription, stops buffered event delivery, and surfaces
+`CancellationError`. This applies to both `runAgent` and `runAgentInput`, including
+while a requested terminal is being drained. Cleanup releases the local run ID
+without closing the shared HTTP client. An encoder may translate the wire run
+ID; `cancelRun` still takes the caller's local ID.
+
+The header wait observes cancellation, but an already-cancelled token can still
+initiate the POST before that cancellation is processed. Skip the call when the
+token is already cancelled if dispatch must be avoided. HTTP error bodies with
+status 400 or higher are collected before the token-aware SSE subscription, so
+post-header cancellation does not interrupt that collection.
 
 ### Proxy notes: wire-spelling normalization
 

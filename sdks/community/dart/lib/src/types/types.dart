@@ -3,5 +3,9 @@ library;
 
 export 'base.dart';
 export 'message.dart';
+export 'metadata.dart';
 export 'tool.dart';
 export 'context.dart';
+
+export 'interrupt.dart';
+export 'run_outcome.dart';
