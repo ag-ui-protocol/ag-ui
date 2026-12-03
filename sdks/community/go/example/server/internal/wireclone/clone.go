@@ -49,6 +49,9 @@ func jsonValue(value any) any {
 	case aguitypes.Metadata:
 		return jsonMap(value)
 	case []any:
+		if value == nil {
+			return value
+		}
 		out := make([]any, len(value))
 		for i := range value {
 			out[i] = jsonValue(value[i])

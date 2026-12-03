@@ -1,6 +1,7 @@
 package runstore
 
 import (
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
@@ -235,4 +236,53 @@ func TestPausedWireMetadataHasIndependentSaveAndLoadOwnership(t *testing.T) {
 		t.Fatal("missing paused run")
 	}
 	check(second.WireMessages, "load")
+}
+
+func TestPausedWireMetadataPreservesJSONNullAndEmptyArrays(t *testing.T) {
+	metadata := aguitypes.Metadata{
+		"nullArray":  []any(nil),
+		"emptyArray": []any{},
+		"nested":     []any{map[string]any{"nullArray": []any(nil), "emptyArray": []any{}}},
+	}
+	for _, field := range []string{"message", "tool call", "input content"} {
+		t.Run(field, func(t *testing.T) {
+			saved := testSaved("hi")
+			switch field {
+			case "message":
+				saved.WireMessages[0].Metadata = metadata
+			case "tool call":
+				saved.WireMessages[0] = aguitypes.Message{ID: "owner", Role: aguitypes.RoleAssistant,
+					ToolCalls: []aguitypes.ToolCall{{ID: "call", Type: aguitypes.ToolCallTypeFunction,
+						Function: aguitypes.FunctionCall{Name: "file_read", Arguments: `{}`}, Metadata: metadata}}}
+			case "input content":
+				saved.WireMessages[0].Content = []aguitypes.InputContent{{Type: aguitypes.InputContentTypeText, Text: "hi", Metadata: metadata}}
+			}
+			encode := func(wire []aguitypes.Message) string {
+				t.Helper()
+				encoded, err := json.Marshal(wire)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(encoded)
+			}
+			want := encode(saved.WireMessages)
+			store := New()
+			store.Save("paused", saved)
+			for _, claim := range []bool{false, true} {
+				var got *Saved
+				var ok bool
+				if claim {
+					got, ok = store.LoadAndDelete("paused")
+				} else {
+					got, ok = store.Load("paused")
+				}
+				if !ok {
+					t.Fatal("missing paused run")
+				}
+				if actual := encode(got.WireMessages); actual != want {
+					t.Errorf("claim=%v changed wire JSON: got %s, want %s", claim, actual, want)
+				}
+			}
+		})
+	}
 }
