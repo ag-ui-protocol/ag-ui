@@ -402,7 +402,7 @@ void main() {
       );
     },
   );
-  for (final replacementRole in ['reasoning', 'user']) {
+  for (final replacementRole in ['reasoning', 'user', 'system']) {
     test(
       'snapshot wire message identity replaces roles with $replacementRole',
       () async {
@@ -466,6 +466,235 @@ void main() {
         );
         expect(replacement['role'], replacementRole);
         expect(replacement['content'], 'new role content');
+      },
+    );
+  }
+  for (final reissueUsers in [false, true]) {
+    testWidgets(
+      'ordered snapshots preserve questions and reissued replies, users=$reissueUsers',
+      (tester) async {
+        final requests = <Map<String, dynamic>>[];
+        late String firstUserId;
+        final service = AgUiService(
+          httpClient: MockClient((request) async {
+            final input = jsonDecode(request.body) as Map<String, dynamic>;
+            requests.add(input);
+            final messages = (input['messages'] as List)
+                .cast<Map<String, dynamic>>();
+            if (requests.length == 1) {
+              firstUserId = messages.single['id'] as String;
+              return _response([
+                _started(input),
+                ..._reply('stream-first', 'first answer'),
+                _finished(input),
+              ]);
+            }
+            if (requests.length == 2) {
+              return _response([
+                _started(input),
+                {
+                  'type': 'MESSAGES_SNAPSHOT',
+                  'messages': [
+                    {
+                      'id': reissueUsers ? 'snapshot-user-1' : firstUserId,
+                      'role': 'user',
+                      'content': 'first question',
+                      'metadata': {'question': 1},
+                    },
+                    {
+                      'id': 'snapshot-answer-1',
+                      'role': 'assistant',
+                      'content': 'first answer',
+                      'metadata': {'answer': 1},
+                      'encryptedValue': 'opaque-first',
+                    },
+                    {
+                      'id': reissueUsers
+                          ? 'snapshot-user-2'
+                          : messages.last['id'],
+                      'role': 'user',
+                      'content': 'second question',
+                      'metadata': {'question': 2},
+                    },
+                    {
+                      'id': 'snapshot-answer-2',
+                      'role': 'assistant',
+                      'content': 'second answer',
+                      'metadata': {'answer': 2},
+                    },
+                  ],
+                },
+                _finished(input),
+              ]);
+            }
+            return _response([_started(input), _finished(input)]);
+          }),
+        );
+        final state = ChatPageState(
+          endpoint: EndpointConfig.availableEndpoints.first,
+          service: service,
+        );
+        addTearDown(state.dispose);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ChangeNotifierProvider<ChatPageState>.value(
+              value: state,
+              child: const ChatPageView(),
+            ),
+          ),
+        );
+        await tester.runAsync(() async {
+          state.sendMessage('first question');
+          await pumpEventQueue();
+        });
+        await tester.pumpAndSettle();
+        await tester.runAsync(() async {
+          state.sendMessage('second question');
+          await pumpEventQueue();
+        });
+        await tester.pumpAndSettle();
+        expect(
+          state.messages
+              .where(
+                (message) => message.displayKey.$2 == ChatRowNamespace.message,
+              )
+              .map((message) => message.content),
+          [
+            'first question',
+            'first answer',
+            'second question',
+            'second answer',
+          ],
+        );
+        final positions = [
+          'first question',
+          'first answer',
+          'second question',
+          'second answer',
+        ].map((text) => tester.getTopLeft(find.text(text)).dy).toList();
+        expect(positions[0], lessThan(positions[1]));
+        expect(positions[1], lessThan(positions[2]));
+        expect(positions[2], lessThan(positions[3]));
+        await tester.runAsync(() async {
+          state.sendMessage('follow-up');
+          await pumpEventQueue();
+        });
+        final history = (requests.last['messages'] as List)
+            .cast<Map<String, dynamic>>();
+        expect(history.take(4).map((message) => message['content']), [
+          'first question',
+          'first answer',
+          'second question',
+          'second answer',
+        ]);
+        expect(history.take(4).map((message) => message['role']), [
+          'user',
+          'assistant',
+          'user',
+          'assistant',
+        ]);
+        expect(history[0]['metadata'], {'question': 1});
+        expect(history[1]['metadata'], {'answer': 1});
+        expect(history[1]['encryptedValue'], 'opaque-first');
+      },
+    );
+  }
+
+  for (final existingResult in [false, true]) {
+    test(
+      'streamed tool results replay once with snapshot metadata, existing=$existingResult',
+      () async {
+        final requests = <Map<String, dynamic>>[];
+        final service = AgUiService(
+          httpClient: MockClient((request) async {
+            final input = jsonDecode(request.body) as Map<String, dynamic>;
+            requests.add(input);
+            return _response([
+              _started(input),
+              if (requests.length == 1) ...[
+                {
+                  'type': 'MESSAGES_SNAPSHOT',
+                  'messages': [
+                    {
+                      'id': 'proposal',
+                      'role': 'assistant',
+                      'metadata': {'proposal': 'kept'},
+                      'toolCalls': [
+                        {
+                          'id': 'call',
+                          'type': 'function',
+                          'function': {'name': 'calculate', 'arguments': '{}'},
+                          'metadata': {'tool': 'kept'},
+                        },
+                      ],
+                    },
+                    if (existingResult)
+                      {
+                        'id': 'result',
+                        'role': 'tool',
+                        'toolCallId': 'call',
+                        'content': 'old',
+                        'encryptedValue': 'opaque-result',
+                        'error': 'snapshot diagnostic',
+                        'metadata': {'snapshot': 'kept'},
+                        'subagentRunId': 'snapshot-child',
+                      },
+                  ],
+                },
+                for (var duplicate = 0; duplicate < 2; duplicate++)
+                  {
+                    'type': 'TOOL_CALL_RESULT',
+                    'messageId': 'result',
+                    'toolCallId': 'call',
+                    'content': 'new result',
+                    'metadata': {'event': 'arrived'},
+                  },
+              ],
+              _finished(input),
+            ]);
+          }),
+        );
+        final state = ChatPageState(
+          endpoint: EndpointConfig.availableEndpoints.first,
+          service: service,
+        );
+        addTearDown(state.dispose);
+        state.sendMessage('calculate');
+        await pumpEventQueue();
+        state.sendMessage('next');
+        await pumpEventQueue();
+        expect(requests, hasLength(2));
+        final history = (requests.last['messages'] as List)
+            .cast<Map<String, dynamic>>();
+        final results = history
+            .where((message) => message['role'] == 'tool')
+            .toList();
+        expect(results, hasLength(1));
+        expect(results.single['id'], 'result');
+        expect(results.single['toolCallId'], 'call');
+        expect(results.single['content'], 'new result');
+        expect(results.single['metadata'], {
+          if (existingResult) 'snapshot': 'kept',
+          'event': 'arrived',
+        });
+        if (existingResult) {
+          expect(results.single['encryptedValue'], 'opaque-result');
+          expect(results.single['error'], 'snapshot diagnostic');
+          expect(results.single['subagentRunId'], 'snapshot-child');
+        }
+        final proposal = history.singleWhere(
+          (message) => message['id'] == 'proposal',
+        );
+        expect(proposal['metadata'], {'proposal': 'kept'});
+        expect((proposal['toolCalls'] as List).single['metadata'], {
+          'tool': 'kept',
+        });
+        expect(
+          state.messages.where(
+            (message) => message.type == ChatMessageType.tool,
+          ),
+          hasLength(1),
+        );
       },
     );
   }

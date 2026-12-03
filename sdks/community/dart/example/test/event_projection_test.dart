@@ -599,4 +599,57 @@ void main() {
       expect(reasoning.single.content, 'why more');
     },
   );
+  test(
+    'scoped ordered snapshots preserve unrelated threads and local row anchors',
+    () {
+      final projection = _Projection()..projectionThreadId = 'thread-a';
+      ChatMessage row(
+        String id,
+        ChatMessageType type,
+        String content,
+        String thread,
+      ) => ChatMessage(
+        id: id,
+        type: type,
+        content: content,
+        threadId: thread,
+        timestamp: DateTime(2026),
+      );
+      final local = row(
+        'state',
+        ChatMessageType.system,
+        'local state',
+        'thread-a',
+      );
+      final other = row(
+        'other',
+        ChatMessageType.assistant,
+        'other thread',
+        'thread-b',
+      );
+      projection.messages.addAll([
+        row('u1', ChatMessageType.user, 'question 1', 'thread-a'),
+        row('old', ChatMessageType.assistant, 'old answer', 'thread-a'),
+        local,
+        other,
+        row('u2', ChatMessageType.user, 'question 2', 'thread-a'),
+      ]);
+      projection.reconcileSnapshot([
+        UserMessage(id: 'u1-new', content: 'question 1'),
+        const AssistantMessage(id: 'answer-1', content: 'answer 1'),
+        UserMessage(id: 'u2-new', content: 'question 2'),
+        const AssistantMessage(id: 'answer-2', content: 'answer 2'),
+      ]);
+      expect(projection.messages.map((message) => message.content), [
+        'question 1',
+        'answer 1',
+        'local state',
+        'other thread',
+        'question 2',
+        'answer 2',
+      ]);
+      expect(identical(projection.messages[2], local), isTrue);
+      expect(identical(projection.messages[3], other), isTrue);
+    },
+  );
 }

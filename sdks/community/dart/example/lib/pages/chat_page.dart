@@ -284,6 +284,7 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
       return;
     }
     if (event is ToolCallResultEvent) {
+      _rememberToolResult(event);
       _updateTool(event.toolCallId, result: event.content, isStreaming: false);
     } else if (event is ToolCallStartEvent) {
       _updateTool(
@@ -462,6 +463,38 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
     }
 
     notifyListeners();
+  }
+
+  void _rememberToolResult(ToolCallResultEvent event) {
+    final index = _history.indexWhere(
+      (message) => message.id == event.messageId,
+    );
+    final previous = index < 0 ? null : _history[index];
+    final result = previous is ToolMessage
+        ? previous.copyWith(
+            content: event.content,
+            toolCallId: event.toolCallId,
+            metadata: mergeMetadata(previous.metadata, event.metadata),
+            subagentRunId: event.subagentRunId ?? previous.subagentRunId,
+          )
+        : ToolMessage(
+            id: event.messageId,
+            content: event.content,
+            toolCallId: event.toolCallId,
+            metadata: mergeMetadata(previous?.metadata, event.metadata),
+            subagentRunId: event.subagentRunId ?? previous?.subagentRunId,
+          );
+    final updated = List<Message>.of(_history);
+    if (index < 0) {
+      updated.add(result);
+    } else {
+      updated[index] = result;
+    }
+    _validateSnapshot(updated);
+    _history
+      ..clear()
+      ..addAll(updated);
+    _mediaExchanges[projectionThreadId]?.replies[event.messageId] = result;
   }
 
   void _updateTool(

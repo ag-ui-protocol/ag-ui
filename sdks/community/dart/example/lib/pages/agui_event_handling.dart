@@ -131,50 +131,78 @@ mixin AgUiEventHandling on ChangeNotifier {
     List<Message> snapshot, {
     Set<String> retainedResultIds = const {},
   }) {
-    final rendered = <(String?, ChatMessageType)>{
-      for (final message in snapshot)
-        if (message is AssistantMessage)
-          (message.id, ChatMessageType.assistant)
-        else if (message is ReasoningMessage &&
-            (message.content ?? message.thinking ?? '').isNotEmpty)
-          (message.id, ChatMessageType.reasoning),
+    final previous = {
+      for (final message in messages)
+        if (message.threadId == projectionThreadId &&
+            message.displayKey.$2 == ChatRowNamespace.message)
+          message.id: message,
     };
-    messages.removeWhere(
-      (message) =>
-          message.threadId == projectionThreadId &&
-          (message.type == ChatMessageType.assistant ||
-              message.type == ChatMessageType.reasoning) &&
-          !rendered.contains((message.id, message.type)) &&
-          !retainedResultIds.contains(message.id),
-    );
+    final ordered = <ChatMessage>[];
     for (final message in snapshot) {
       final id = message.id;
       if (id == null || id.isEmpty) continue;
-      if (message is AssistantMessage) {
-        _upsert(
-          ChatMessage(
-            threadId: projectionThreadId,
-            id: id,
-            type: ChatMessageType.assistant,
-            content: message.content ?? '',
-            timestamp: DateTime.now(),
-          ),
-        );
-      } else if (message is ReasoningMessage) {
-        final content = message.content ?? message.thinking ?? '';
-        if (content.isNotEmpty) {
-          _upsert(
-            ChatMessage(
-              threadId: projectionThreadId,
-              id: id,
-              type: ChatMessageType.reasoning,
-              content: content,
-              timestamp: DateTime.now(),
-            ),
-          );
-        }
+      final (type, content) = switch (message) {
+        UserMessage(:final messageContent) => (
+          ChatMessageType.user,
+          switch (messageContent) {
+            TextContent(:final text) => text,
+            MultimodalContent(:final parts) =>
+              parts
+                  .whereType<TextInputContent>()
+                  .map((part) => part.text)
+                  .join('\n'),
+          },
+        ),
+        AssistantMessage() => (
+          ChatMessageType.assistant,
+          message.content ?? '',
+        ),
+        ReasoningMessage() => (
+          ChatMessageType.reasoning,
+          message.content ?? message.thinking ?? '',
+        ),
+        _ => (null, ''),
+      };
+      if (type == null ||
+          (type != ChatMessageType.assistant && content.isEmpty)) {
+        continue;
+      }
+      ordered.add(
+        ChatMessage(
+          threadId: projectionThreadId,
+          id: id,
+          type: type,
+          content: content,
+          timestamp: previous[id]?.timestamp ?? DateTime.now(),
+        ),
+      );
+    }
+
+    // Replace this thread's message slots in wire order. Local UI rows and
+    // other threads retain their identity and relative placement.
+    bool managed(ChatMessage message) =>
+        message.threadId == projectionThreadId &&
+        message.displayKey.$2 == ChatRowNamespace.message &&
+        !retainedResultIds.contains(message.id);
+    final lastSlot = messages.lastIndexWhere(managed);
+    final reconciled = <ChatMessage>[];
+    var next = 0;
+    for (var i = 0; i < messages.length; i++) {
+      final message = messages[i];
+      if (managed(message)) {
+        if (next < ordered.length) reconciled.add(ordered[next++]);
+      } else {
+        reconciled.add(message);
+      }
+      if (i == lastSlot) {
+        reconciled.addAll(ordered.skip(next));
+        next = ordered.length;
       }
     }
+    if (lastSlot < 0) reconciled.addAll(ordered);
+    messages
+      ..clear()
+      ..addAll(reconciled);
   }
 
   void addReasoningMessage(String text, {String? id}) {
