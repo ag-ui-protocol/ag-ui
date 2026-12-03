@@ -580,8 +580,34 @@ class TestToolExecutionWayflow:
 
 
 class TestExceptionRaised:
-    def test_exception_event_raises_runtime_error(self):
+    def test_exception_closes_open_message_then_reports_run_error(self):
+        """A span exception must not leave a message open, and must be visible.
+
+        ``Span.__aexit__`` delivers ``ExceptionRaised`` *before* ending the span,
+        so ``_gather_end_events`` never runs on this path. The exception case is
+        therefore the last chance to close a streamed message: raising here
+        would skip ``end_async`` and strand START/CONTENT with no END before
+        RUN_FINISHED.
+        """
         proc = AgUiSpanProcessor(runtime="langgraph")
         span = make_span(id="span-1")
-        with pytest.raises(RuntimeError, match="ExceptionRaised occurred"):
-            proc._gather_events_for_event(exception_raised(message="kaboom"), span)
+        proc._open_text_message[span.id] = "msg-1"
+
+        events = proc._gather_events_for_event(exception_raised(message="kaboom"), span)
+
+        assert [e.type for e in events] == [
+            EventType.TEXT_MESSAGE_END,
+            EventType.RUN_ERROR,
+        ]
+        assert events[0].message_id == "msg-1"
+        assert "kaboom" in events[1].message
+        assert span.id not in proc._open_text_message
+
+    def test_exception_with_no_open_message_reports_run_error_only(self):
+        proc = AgUiSpanProcessor(runtime="langgraph")
+        span = make_span(id="span-1")
+
+        events = proc._gather_events_for_event(exception_raised(message="kaboom"), span)
+
+        assert [e.type for e in events] == [EventType.RUN_ERROR]
+        assert "kaboom" in events[0].message

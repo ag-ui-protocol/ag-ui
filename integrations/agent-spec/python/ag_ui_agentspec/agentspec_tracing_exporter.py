@@ -25,7 +25,6 @@ import os
 import json
 import uuid
 import logging
-import traceback
 from contextvars import ContextVar
 from typing import Any, Dict, List
 from json_repair import repair_json
@@ -33,6 +32,7 @@ from json_repair import repair_json
 # AG‑UI Python SDK (events)
 from ag_ui.core import PROTOCOL_VERSION
 from ag_ui.core.events import (
+    RunErrorEvent,
     RunFinishedEvent,
     RunStartedEvent,
     StepFinishedEvent,
@@ -352,11 +352,20 @@ class AgUiSpanProcessor(SpanProcessor):
                     )
                 )
             case ExceptionRaised():
-                raise RuntimeError(
-                    "[AG-UI SpanProcessor] ExceptionRaised occurred during agent execution:"
-                    + event.exception_message
-                    + f"\n\nStacktrace: {traceback.format_exc()}"
+                # A span that raises never reaches end_async: this event is
+                # delivered from Span.__aexit__ *before* the span ends, and
+                # raising here skips that call entirely. Close any message the
+                # span left open first, otherwise START/CONTENT reach the
+                # consumer with no END before RUN_FINISHED.
+                open_id = self._open_text_message.pop(span.id, None)
+                if open_id is not None:
+                    events.append(TextMessageEndEvent(message_id=open_id))
+                events.append(
+                    RunErrorEvent(
+                        message=f"Exception raised during agent execution: {event.exception_message}"
+                    )
                 )
+                return events
             case _:
                 return events
         return events
