@@ -12,10 +12,14 @@ mixin AgUiEventHandling on ChangeNotifier {
   String? projectionThreadId;
   final List<ChatMessage> messages = [];
   String? _textMessageId;
+  final Set<String> _startedTextIds = {};
+  final Set<String> _preStartTextIds = {};
 
   bool get runIsTerminal => _phase != _RunPhase.active;
 
   void onReplyChanged(String id) {}
+
+  void onReasoningDelta(String id, String delta) {}
 
   void onRunReset() {}
 
@@ -38,13 +42,27 @@ mixin AgUiEventHandling on ChangeNotifier {
       return true;
     }
     if (event is TextMessageStartEvent) {
+      final adoptChunk = _preStartTextIds.remove(event.messageId);
+      final prefix = adoptChunk
+          ? messages
+                    .where(
+                      (message) =>
+                          message.threadId == projectionThreadId &&
+                          message.type == ChatMessageType.assistant &&
+                          message.id == event.messageId,
+                    )
+                    .firstOrNull
+                    ?.content ??
+                ''
+          : '';
+      _startedTextIds.add(event.messageId);
       _textMessageId = event.messageId;
       _upsert(
         ChatMessage(
           threadId: projectionThreadId,
           id: event.messageId,
           type: ChatMessageType.assistant,
-          content: '',
+          content: prefix,
           timestamp: _timestamp(event),
           isStreaming: true,
         ),
@@ -62,10 +80,13 @@ mixin AgUiEventHandling on ChangeNotifier {
           ? _textMessageId ?? uid('assistant')
           : supplied;
       _textMessageId = id;
+      if (!_startedTextIds.contains(id)) _preStartTextIds.add(id);
       _append(id, ChatMessageType.assistant, event.delta ?? '', create: true);
       return true;
     }
     if (event is TextMessageEndEvent) {
+      _startedTextIds.remove(event.messageId);
+      _preStartTextIds.remove(event.messageId);
       _finish(event.messageId, ChatMessageType.assistant);
       _textMessageId = null;
       return true;
@@ -94,6 +115,7 @@ mixin AgUiEventHandling on ChangeNotifier {
         event.delta,
         create: true,
       );
+      onReasoningDelta(event.messageId, event.delta);
       return true;
     }
     if (event is ReasoningMessageEndEvent) {
@@ -131,6 +153,9 @@ mixin AgUiEventHandling on ChangeNotifier {
     List<Message> snapshot, {
     Set<String> retainedResultIds = const {},
   }) {
+    _startedTextIds.clear();
+    _preStartTextIds.clear();
+    _textMessageId = null;
     final previous = {
       for (final message in messages)
         if (message.threadId == projectionThreadId &&
@@ -226,6 +251,8 @@ mixin AgUiEventHandling on ChangeNotifier {
       }
     }
     _textMessageId = null;
+    _startedTextIds.clear();
+    _preStartTextIds.clear();
   }
 
   void _append(
