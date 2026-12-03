@@ -580,8 +580,8 @@ class TestToolExecutionWayflow:
 
 
 class TestExceptionRaised:
-    def test_exception_closes_open_message_then_reports_run_error(self):
-        """A span exception must not leave a message open, and must be visible.
+    def test_exception_closes_open_message(self):
+        """A span exception must not leave a message open.
 
         ``Span.__aexit__`` delivers ``ExceptionRaised`` *before* ending the span,
         so ``_gather_end_events`` never runs on this path. The exception case is
@@ -595,19 +595,20 @@ class TestExceptionRaised:
 
         events = proc._gather_events_for_event(exception_raised(message="kaboom"), span)
 
-        assert [e.type for e in events] == [
-            EventType.TEXT_MESSAGE_END,
-            EventType.RUN_ERROR,
-        ]
+        assert [e.type for e in events] == [EventType.TEXT_MESSAGE_END]
         assert events[0].message_id == "msg-1"
-        assert "kaboom" in events[1].message
         assert span.id not in proc._open_text_message
 
-    def test_exception_with_no_open_message_reports_run_error_only(self):
+    def test_exception_with_no_open_message_emits_nothing(self):
+        """No open message, nothing to close.
+
+        The failure is reported by the caller: the exception still propagates out
+        of the Trace and ``endpoint.py`` forwards it as a RunErrorEvent. Emitting
+        one here too would double-report the error.
+        """
         proc = AgUiSpanProcessor(runtime="langgraph")
         span = make_span(id="span-1")
 
         events = proc._gather_events_for_event(exception_raised(message="kaboom"), span)
 
-        assert [e.type for e in events] == [EventType.RUN_ERROR]
-        assert "kaboom" in events[0].message
+        assert events == []
