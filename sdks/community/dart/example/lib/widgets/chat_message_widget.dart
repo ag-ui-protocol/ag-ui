@@ -1,16 +1,46 @@
 import 'package:flutter/material.dart';
+
 import '../models/chat_message.dart';
 
 class ChatMessageWidget extends StatelessWidget {
   final ChatMessage message;
 
-  const ChatMessageWidget({Key? key, required this.message}) : super(key: key);
+  const ChatMessageWidget({super.key, required this.message});
+
+  Widget _imageFallback(BuildContext context, {required String label}) {
+    final theme = Theme.of(context);
+    return Container(
+      constraints: const BoxConstraints(minWidth: 180, minHeight: 72),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.errorContainer,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.broken_image_outlined,
+            color: theme.colorScheme.onErrorContainer,
+          ),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              label,
+              style: TextStyle(color: theme.colorScheme.onErrorContainer),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
 
     if (message.type == ChatMessageType.image) {
+      final bytes = message.imageBytes;
       return Padding(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
         child: Row(
@@ -29,14 +59,19 @@ class ChatMessageWidget extends StatelessWidget {
             Flexible(
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(12),
-                child: message.imageBytes == null
-                    ? const Text('(image failed to load)')
+                child: bytes == null
+                    ? _imageFallback(
+                        context,
+                        label: 'Image could not be loaded',
+                      )
                     : Image.memory(
-                        message.imageBytes!,
+                        bytes,
                         fit: BoxFit.contain,
                         width: 300,
-                        errorBuilder: (_, __, ___) =>
-                            const Text('(image failed to load)'),
+                        errorBuilder: (_, _, _) => _imageFallback(
+                          context,
+                          label: 'Image could not be loaded',
+                        ),
                       ),
               ),
             ),
@@ -60,10 +95,12 @@ class ChatMessageWidget extends StatelessWidget {
                         message.imageBytes!,
                         fit: BoxFit.contain,
                         width: 200,
-                        errorBuilder: (_, __, ___) =>
-                            const Text('(image failed to load)'),
+                        errorBuilder: (_, _, _) => _imageFallback(
+                          context,
+                          label: 'Preview could not be loaded',
+                        ),
                       )
-                    : const Text('(no image data)'),
+                    : _imageFallback(context, label: 'No image data'),
               ),
             ),
             const SizedBox(width: 8),
@@ -90,28 +127,42 @@ class ChatMessageWidget extends StatelessWidget {
           mainAxisAlignment: MainAxisAlignment.end,
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                color: theme.colorScheme.primaryContainer,
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    isAudio ? Icons.audio_file : Icons.picture_as_pdf,
-                    size: 20,
-                    color: theme.colorScheme.onPrimaryContainer,
+            Flexible(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: MediaQuery.sizeOf(context).width * .75,
+                ),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
                   ),
-                  const SizedBox(width: 8),
-                  Text(
-                    message.fileName ?? message.content,
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: theme.colorScheme.onPrimaryContainer,
-                    ),
+                  decoration: BoxDecoration(
+                    color: theme.colorScheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(12),
                   ),
-                ],
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        isAudio ? Icons.audio_file : Icons.picture_as_pdf,
+                        size: 20,
+                        color: theme.colorScheme.onPrimaryContainer,
+                      ),
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Text(
+                          message.fileName ?? message.content,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: theme.colorScheme.onPrimaryContainer,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ),
             const SizedBox(width: 8),
@@ -174,8 +225,8 @@ class ChatMessageWidget extends StatelessWidget {
                 color: isUser
                     ? theme.colorScheme.primaryContainer
                     : (isThinking || isReasoning)
-                    ? theme.colorScheme.tertiaryContainer.withOpacity(0.5)
-                    : theme.colorScheme.surfaceVariant,
+                    ? theme.colorScheme.tertiaryContainer.withValues(alpha: 0.5)
+                    : theme.colorScheme.surfaceContainerHighest,
                 borderRadius: BorderRadius.only(
                   topLeft: Radius.circular(isUser ? 20 : 4),
                   topRight: Radius.circular(isUser ? 4 : 20),
@@ -224,7 +275,7 @@ class ChatMessageWidget extends StatelessWidget {
                       child: LinearProgressIndicator(
                         backgroundColor: Colors.transparent,
                         valueColor: AlwaysStoppedAnimation<Color>(
-                          theme.colorScheme.primary.withOpacity(0.5),
+                          theme.colorScheme.primary.withValues(alpha: 0.5),
                         ),
                       ),
                     ),
