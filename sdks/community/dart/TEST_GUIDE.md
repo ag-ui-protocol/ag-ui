@@ -1,15 +1,27 @@
-# Testing Guide for AG-UI Dart SDK
+# Test the AG-UI Dart SDK
 
-## Running Tests
+Run SDK commands from `sdks/community/dart`. The parent SDK uses Dart directly.
+The Flutter example has separate setup and checks in its [README](example/README.md).
 
-### Unit Tests Only (Recommended)
-Run unit tests excluding integration tests that require external services:
+## Run without a live server
 
 ```bash
-dart test --exclude-tags requires-server
+dart pub get --no-example
+AGUI_SKIP_DOJO=1 dart test
 ```
 
-### Public API compatibility
+`AGUI_SKIP_DOJO=1` skips live cases in `dojo_smoke_test.dart` and
+`dojo_resilience_test.dart`. Local tests in the resilience suite still run,
+including the in-process HTTP server case. The tests do not use a
+`requires-server` tag.
+
+The suite covers SSE parsing and streaming, protocol codecs, events, message
+and input types, client configuration, validation, and error handling.
+`test/integration/event_decoding_integration_test.dart`,
+`fixtures_integration_test.dart`, and `dojo_new_events_decode_test.dart` use
+local fixtures or synthesized payloads and need no external server.
+
+## Public API compatibility
 
 Run the public import, constructor, copying, JSON, and exhaustive-switch probes:
 
@@ -22,44 +34,29 @@ They do not define canonical protocol parity. Current protocol definitions and
 stream fixtures live in `spec/1.0/schema.json` and `spec/1.0/conformance/` at the
 repository root. The compatibility probes need neither peer SDKs nor Git history.
 
-### All Tests
-To run all tests including integration tests (requires TypeScript SDK server setup):
+## Run against a Dojo server
+
+Start a compatible Dojo server, then run:
 
 ```bash
-dart test
+AGUI_DOJO_BASE_URL=http://127.0.0.1:18000 dart test test/integration
 ```
 
-## Test Categories
+Leave `AGUI_SKIP_DOJO` unset for this command. The live suites use
+`AGUI_DOJO_BASE_URL`, then `AGUI_BASE_URL`, then `http://127.0.0.1:18000`.
+They probe `/openapi.json` and report skips when the server is unreachable.
+A passing run with those cases skipped does not verify live interoperability.
 
-### Unit Tests (381+ tests) ✅
-- **SSE Components**: Parser, client, messages, backoff strategies
-- **Types**: Base types, messages, tools, context
-- **Encoder/Decoder**: Client codec, error handling
-- **Events**: Event types, event handling
-- **Client**: Configuration, error handling
+For the full suite with the same server, run:
 
-### Integration Tests
-These tests require the TypeScript SDK's Python server to be running:
-- `simple_qa_test.dart` - Tests Q&A functionality
-- `tool_generative_ui_test.dart` - Tests tool-based UI generation
-- `simple_qa_docker_test.dart` - Docker-based integration tests
+```bash
+AGUI_DOJO_BASE_URL=http://127.0.0.1:18000 dart test
+```
 
-**Note**: Integration tests are tagged with `@Tags(['integration', 'requires-server'])` and will be skipped by default when using `--exclude-tags requires-server`.
+## Run one test file
 
-## Test Coverage
+```bash
+dart test test/integration/dojo_new_events_decode_test.dart
+```
 
-The SDK has comprehensive unit test coverage including:
-- 6 SSE client basic tests
-- 8 SSE stream parsing tests
-- 13 SSE message tests
-- 67 base types and JSON decoder tests
-- 39 error handling tests
-- 59 event type tests
-- 23 client configuration tests
-- And many more...
-
-## Known Limitations
-
-1. **SSE Retry Tests**: Two tests are skipped because SSE protocol doesn't support automatic retry on HTTP errors - this is a protocol limitation, not a bug.
-
-2. **Integration Tests**: Require TypeScript SDK infrastructure that may not be available in the Dart SDK directory structure.
+This decoder suite runs locally despite the `dojo_` filename prefix.
