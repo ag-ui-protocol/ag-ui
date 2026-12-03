@@ -2,6 +2,8 @@ import { expect } from "@playwright/test";
 import { test } from "../../test-isolation-helper";
 import { AgenticChatPage } from "../../featurePages/AgenticChatPage";
 
+test.skip(process.env.CODEX_TEST_MODE !== "1", "Controlled Codex fixtures require CODEX_TEST_MODE=1.");
+
 const route = "/codex-sdk-typescript/feature/agentic_chat";
 
 function toolsIn(value: unknown): unknown[][] {
@@ -50,7 +52,8 @@ test("[Codex SDK] a new browser conversation has independent memory", async ({
   const second = new AgenticChatPage(other);
   await second.openChat();
   await second.sendMessage("What is my name?");
-  await expect(second.agentMessage.last()).not.toContainText("Alex");
+  await expect(second.agentMessage.last()).toHaveText("I do not know your name.");
+  for (const reply of await second.agentMessage.allTextContents()) expect(reply).not.toContain("Alex");
   await other.close();
 });
 

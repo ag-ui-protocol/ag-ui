@@ -67,8 +67,8 @@ test.describe("[Codex SDK] standalone Flutter chat", () => {
           await editor.pressSequentially(text, { delay: 10 });
           await expect(editor).toHaveValue(text, { timeout: 1000 });
         }).toPass({ timeout: 10000 });
+        await editor.press("Enter");
         await expect(async () => {
-          if (requests.length < count) await editor.press("Enter");
           expect(requests).toHaveLength(count);
         }).toPass({ timeout: 10000 });
         await (await completed).finished();

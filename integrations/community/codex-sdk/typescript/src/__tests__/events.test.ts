@@ -295,7 +295,7 @@ describe("CodexEventTranslator", () => {
     translator.push(terminal);
     expect(() =>
       translator.push({ type: "error", message: "secret stderr" }),
-    ).toThrow("could not complete");
+    ).not.toThrow();
     expect(() =>
       translator.push({
         type: "turn.failed",
@@ -456,5 +456,70 @@ describe("CodexEventTranslator", () => {
       { type: EventType.REASONING_MESSAGE_END, messageId: "run:codex:r" },
       { type: EventType.REASONING_END, messageId: "run:codex:r" },
     ]);
+  });
+  it("accepts native null progress fields while preserving populated validation", () => {
+    const translator = new CodexEventTranslator({ runId: "run" });
+    for (const item of [
+      {
+        id: "command",
+        type: "command_execution",
+        command: "pwd",
+        aggregated_output: "",
+        status: "in_progress",
+        exit_code: null,
+      },
+      {
+        id: "mcp",
+        type: "mcp_tool_call",
+        server: "test",
+        tool: "test",
+        arguments: {},
+        status: "in_progress",
+        result: null,
+        error: null,
+      },
+    ]) {
+      const events = translator.push(
+        JSON.parse(JSON.stringify({ type: "item.started", item })),
+      );
+      expect(events).toHaveLength(1);
+      expect(JSON.stringify(events)).not.toContain("exitCode");
+    }
+  });
+  it("allows a native retry diagnostic followed by a successful turn", () => {
+    const translator = new CodexEventTranslator({ runId: "run" });
+    translator.push({ type: "error", message: "retrying connection" });
+    translator.push(completed(message("a", "Recovered")));
+    translator.push(terminal);
+    expect(translator.finish().assistantMessages[0]).toMatchObject({
+      content: "Recovered",
+    });
+  });
+  it("allocates assistant IDs outside all input IDs", () => {
+    const translator = new CodexEventTranslator({
+      runId: "run",
+      messageIds: ["run:codex:a", "run:codex:a:assistant"],
+    });
+    const events = translator.push(completed(message("a", "Answer")));
+    expect(events[0]).toMatchObject({
+      messageId: "run:codex:a:assistant:assistant",
+    });
+  });
+  it("clips progress at complete Unicode code points", () => {
+    const translator = new CodexEventTranslator({
+      runId: "run",
+      maxProgressBytes: 256,
+    });
+    const events = translator.push(
+      completed({
+        id: "a",
+        type: "command_execution",
+        command: "a".repeat(29) + "💬",
+        aggregated_output: "",
+        status: "completed",
+        exit_code: 0,
+      }),
+    );
+    expect(JSON.stringify(events)).not.toMatch(/\\ud[89ab][0-9a-f]{2}/i);
   });
 });

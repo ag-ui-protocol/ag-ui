@@ -45,6 +45,16 @@ async function main() {
   assert.equal(finished, 2);
   assert.equal(failed, 0);
   const isolated = new HttpAgent({ url, threadId: randomUUID() });
+  let isolatedFinished = 0;
+  let isolatedFailed = 0;
+  isolated.subscribe({
+    onRunFinishedEvent() {
+      isolatedFinished++;
+    },
+    onRunErrorEvent() {
+      isolatedFailed++;
+    },
+  });
   isolated.addMessage({
     id: randomUUID(),
     role: "user",
@@ -52,11 +62,14 @@ async function main() {
       "What marker did I ask you to remember in this conversation? If none was provided, reply NONE.",
   });
   await isolated.runAgent();
+  assert.equal(isolatedFinished, 1);
+  assert.equal(isolatedFailed, 0);
   const other = isolated.messages.at(-1);
   assert(
     other &&
-      "content" in other &&
+      other.role === "assistant" &&
       typeof other.content === "string" &&
+      other.content.length > 0 &&
       !other.content.includes(marker),
     "Independent native thread leaked context.",
   );
@@ -67,13 +80,32 @@ async function main() {
     content:
       "Write a detailed numbered list of 1000 different short sentences.",
   });
-  const cancellation = cancelled.runAgent();
-  const abort = setTimeout(() => cancelled.abortRun(), 500);
+  let requested = false;
+  cancelled.subscribe({
+    onTextMessageContentEvent() {
+      if (!requested) {
+        requested = true;
+        cancelled.abortRun();
+      }
+    },
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await cancellation;
-  } catch {
+    await Promise.race([
+      cancelled.runAgent().catch((error: unknown) => {
+        if (!requested) throw error;
+      }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("No active reply could be cancelled.")),
+          15000,
+        );
+      }),
+    ]);
+    assert(requested, "The cancellation check never aborted an active reply.");
   } finally {
-    clearTimeout(abort);
+    if (timer) clearTimeout(timer);
+    cancelled.abortRun();
   }
   process.stdout.write(
     "Real provider two-turn continuation, separate-thread isolation and client cancellation completed. Verify owned process exit on the server host.\n",

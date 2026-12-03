@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, lstat, readFile, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
 import { join } from "node:path";
 
 if (process.env.CODEX_TEST_MODE !== "1" || !process.env.CODEX_FIXTURE_DIR) {
@@ -10,7 +11,18 @@ if (process.env.CODEX_TEST_MODE !== "1" || !process.env.CODEX_FIXTURE_DIR) {
   process.exit(2);
 }
 const directory = process.env.CODEX_FIXTURE_DIR;
-await mkdir(directory, { recursive: true });
+await mkdir(directory, { recursive: true, mode: 0o700 });
+const permissions = await lstat(directory);
+if (
+  !permissions.isDirectory() ||
+  permissions.isSymbolicLink() ||
+  (permissions.mode & 0o077) !== 0 ||
+  (process.getuid && permissions.uid !== process.getuid())
+) {
+  throw new Error(
+    "Fixture records require a private directory owned by the current user.",
+  );
+}
 const args = process.argv.slice(2);
 const resumeIndex = args.indexOf("resume");
 const id = resumeIndex < 0 ? randomUUID() : args[resumeIndex + 1];
@@ -29,6 +41,14 @@ await writeFile(recordPath, JSON.stringify(record));
 await writeFile(
   join(directory, "invocation.json"),
   JSON.stringify({ args, prompt, pid: process.pid, id }),
+  {
+    flag:
+      constants.O_WRONLY |
+      constants.O_CREAT |
+      constants.O_TRUNC |
+      constants.O_NOFOLLOW,
+    mode: 0o600,
+  },
 );
 const emit = (event) => process.stdout.write(`${JSON.stringify(event)}\n`);
 emit({ type: "thread.started", thread_id: id });
@@ -47,8 +67,9 @@ if (prompt.includes("[fixture:error]") || prompt.includes("codex-test-error")) {
   });
   process.exit(0);
 }
-const text =
-  /(?:what.*my name|remember.*name)/i.test(prompt) && !match
+const text = prompt.includes("[fixture:large]")
+  ? "x".repeat(1100 * 1024)
+  : /(?:what.*my name|remember.*name)/i.test(prompt) && !match
     ? record.name
       ? `Your name is ${record.name}.`
       : "I do not know your name."

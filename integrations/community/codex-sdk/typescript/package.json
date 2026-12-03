@@ -20,7 +20,7 @@
   "scripts": {
     "build": "tsdown",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "pnpm run build && vitest run",
     "test:exports": "publint --strict && attw --pack",
     "test:packed": "node scripts/test-packed.mjs",
     "start": "node dist/examples/server.js",

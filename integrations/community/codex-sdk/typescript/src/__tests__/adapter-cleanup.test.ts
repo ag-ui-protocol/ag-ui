@@ -1,4 +1,5 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,19 +9,26 @@ import { EventType } from "@ag-ui/core";
 import { CodexAgentAdapter } from "../adapter";
 import { MemoryCodexSessionStore } from "../sessions";
 
-const children: number[] = [];
 const directories: string[] = [];
 afterEach(async () => {
-  for (const pid of children.splice(0)) {
+  for (const directory of directories.splice(0)) {
     try {
-      process.kill(pid, "SIGKILL");
+      const pidFile = join(directory, "pid");
+      const pid = Number(readFileSync(pidFile, "utf8"));
+      const command = execFileSync(
+        "ps",
+        ["-p", String(pid), "-o", "command="],
+        { encoding: "utf8" },
+      );
+      if (
+        Number.isSafeInteger(pid) &&
+        pid > 1 &&
+        (command.includes(directory) || command.includes(pidFile))
+      )
+        process.kill(pid, "SIGKILL");
     } catch {}
+    await rm(directory, { recursive: true, force: true });
   }
-  await Promise.all(
-    directories
-      .splice(0)
-      .map((directory) => rm(directory, { recursive: true, force: true })),
-  );
 });
 
 function alive(pid: number): boolean {
@@ -79,7 +87,6 @@ setInterval(() => {}, 1000);
                 event.type === EventType.RUN_FINISHED
               ) {
                 const pid = Number(readFileSync(pidFile, "utf8"));
-                children.push(pid);
                 aliveAtTerminal = alive(pid);
                 terminalCount++;
               }
@@ -104,7 +111,7 @@ setInterval(() => {}, 1000);
       `#!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
-const descendant = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {stdio:'inherit'});
+const descendant = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', process.env.PID_FILE], {stdio:'inherit'});
 writeFileSync(process.env.PID_FILE, String(descendant.pid));
 for await (const chunk of process.stdin) {}
 process.stdout.write(JSON.stringify({type:'thread.started',thread_id:'orphan'})+'\\n');
@@ -132,8 +139,50 @@ process.exit(0);
         .pipe(toArray()),
     );
     const descendant = Number(readFileSync(pidFile, "utf8"));
-    children.push(descendant);
     expect(events.at(-1)).toMatchObject({ type: EventType.RUN_FINISHED });
     expect(alive(descendant)).toBe(false);
+  });
+  it("reports bounded cleanup failure if the native child destroys its supervisor", async () => {
+    const directory = await mkdtemp(
+      join(tmpdir(), "ag-ui-codex-broken-owner-"),
+    );
+    directories.push(directory);
+    const executable = join(directory, "codex.mjs");
+    const pidFile = join(directory, "pid");
+    await writeFile(
+      executable,
+      `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs';
+writeFileSync(process.env.PID_FILE, String(process.pid));
+process.kill(process.ppid, 'SIGKILL');
+setInterval(() => {}, 1000);
+`,
+      { mode: 0o755 },
+    );
+    const store = new MemoryCodexSessionStore();
+    const agent = new CodexAgentAdapter({
+      sessionStore: store,
+      runTimeoutMs: 3000,
+      codexOptions: {
+        codexPathOverride: executable,
+        env: { PATH: process.env.PATH ?? "", PID_FILE: pidFile },
+      },
+    });
+    const events = await lastValueFrom(
+      agent
+        .run({
+          threadId: "broken",
+          runId: "run",
+          messages: [{ id: "u", role: "user", content: "Hello" }],
+          tools: [],
+          context: [],
+        })
+        .pipe(toArray()),
+    );
+    expect(events.at(-1)).toMatchObject({
+      type: EventType.RUN_ERROR,
+      code: "CLEANUP_FAILED",
+    });
+    expect(() => store.acquire("broken")).toThrow("already active");
   });
 });

@@ -34,7 +34,7 @@ Select Codex SDK in the sidebar. Its text-chat page registers no frontend tools.
 Select the fixture explicitly. It is a test executable, not a Codex provider.
 
 ```sh
-CODEX_TEST_MODE=1 CODEX_FIXTURE_DIR=/tmp/ag-ui-codex-fixture CODEX_PATH="$PWD/integrations/community/codex-sdk/typescript/examples/testing/codex-exec.mjs" HOST=127.0.0.1 pnpm exec nx run @ag-ui/codex-sdk:start
+CODEX_TEST_MODE=1 CODEX_FIXTURE_DIR="$(mktemp -d)" CODEX_PATH="$PWD/integrations/community/codex-sdk/typescript/examples/testing/codex-exec.mjs" HOST=127.0.0.1 pnpm exec nx run @ag-ui/codex-sdk:start
 ```
 
 The fixture requires Node.js on PATH. It records native session state only in the selected temporary directory. The normal server never substitutes the fixture for missing credentials.
@@ -48,3 +48,7 @@ AG_UI_SMOKE_URL=http://127.0.0.1:8032/agentic_chat pnpm exec nx run @ag-ui/codex
 ```
 
 The smoke checks native two-turn continuation and independent-thread isolation through `HttpAgent`. Repeat the two-turn conversation in the actual Flutter app. Record SDK and CLI versions, platform, displayed replies, and process exit after cancellation separately. Deterministic fixture tests do not satisfy this provider gate.
+
+The default scratch workspace requires Git on `PATH`. Set `CODEX_WORKING_DIRECTORY` to an existing scratch Git repository to skip initialization. The standalone server binds to `127.0.0.1` by default; set `HOST` explicitly when the host supplies access controls. Server-created scratch workspaces are removed after owned runs finish during shutdown.
+
+User content must be a plain string; content-part arrays are rejected with `UNSUPPORTED_CONTENT`. The adapter reports token usage for new native threads only. The adapter cannot establish per-run usage from resumed CLI counts, so it omits them.

@@ -175,4 +175,49 @@ void main() {
       isTrue,
     );
   });
+  test('new conversation clears failed history and uses a fresh thread', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final requests = <Map<String, dynamic>>[];
+    server.listen((request) async {
+      final payload = jsonDecode(
+        await utf8.decoder.bind(request).join(),
+      ) as Map<String, dynamic>;
+      requests.add(payload);
+      request.response.headers.contentType = ContentType(
+        'text',
+        'event-stream',
+      );
+      request.response.write(
+        'data: ${jsonEncode({'type': 'RUN_ERROR', 'message': 'Failed', 'code': 'SESSION_FAILED'})}\n\n',
+      );
+      await request.response.close();
+    });
+    final state = ClientToolsPageState(
+      endpoint: EndpointConfig.codexEndpoints.single,
+      service: AgUiService(baseUrl: 'http://127.0.0.1:${server.port}'),
+    );
+    addTearDown(() async {
+      state.dispose();
+      await server.close(force: true);
+    });
+    state.sendMessage('First');
+    await _waitUntil(() => !state.busy && requests.length == 1);
+    final firstThread = requests.first['threadId'];
+    state.newConversation();
+    expect(state.messages, isEmpty);
+    state.sendMessage('Fresh');
+    await _waitUntil(() => !state.busy && requests.length == 2);
+    expect(requests.last['threadId'], isNot(firstThread));
+    expect((requests.last['messages'] as List).length, 1);
+  });
+}
+
+Future<void> _waitUntil(bool Function() ready) async {
+  final deadline = DateTime.now().add(const Duration(seconds: 5));
+  while (!ready()) {
+    if (DateTime.now().isAfter(deadline)) {
+      throw StateError('Conversation did not settle');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+  }
 }

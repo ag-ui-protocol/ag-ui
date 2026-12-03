@@ -18,7 +18,7 @@ Authenticate with native Codex login or provide `CODEX_API_KEY` on the server ho
 
 After release, an installed consumer starts the same compiled server with `npm explore @ag-ui/codex-sdk -- npm start`. The archive contains the compiled server and requires no repository sources or development dependencies.
 
-`GET /health` reports readiness. `POST /agentic_chat` accepts AG-UI `RunAgentInput` and returns SSE through the official `EventEncoder`. Invalid JSON or schema receives HTTP 400. Requests above 1 MiB receive HTTP 413. Loopback browser origins and requests without an Origin header work by default. Set `CODEX_ALLOWED_ORIGINS` to a comma-separated allowlist for additional browser origins. Output buffering is bounded to 1 MiB. A stalled consumer disconnects after five seconds and cancels its run.
+`GET /health` reports readiness. `POST /agentic_chat` accepts AG-UI `RunAgentInput` and returns SSE through the official `EventEncoder`. Invalid JSON or schema receives HTTP 400. Requests above 1 MiB receive HTTP 413. Loopback browser origins and requests without an Origin header work by default. Set `CODEX_ALLOWED_ORIGINS` to a comma-separated allowlist for additional browser origins. Queued output is bounded to 1 MiB, with one bounded encoded frame admitted to the transport at a time. Large text is split into 8 KiB deltas and yields between batches so a healthy reader can drain. A stalled consumer disconnects after five seconds and cancels its run.
 
 ## Use the HTTP client
 
@@ -56,7 +56,7 @@ agent.run({
 }).subscribe({ next: event => process.stdout.write(`${JSON.stringify(event)}\n`) });
 ```
 
-Call `abortRun()` to cancel this adapter's active invocations. Unsubscribing also cancels owned work. `clone()` shares the trusted session store but has independent cancellation controllers. Concurrent invocations on one public thread receive `THREAD_BUSY`; distinct threads can run concurrently. Failed or interrupted native turns require a new public thread, because retrying could duplicate native side effects.
+Call `abortRun()` to cancel this adapter's active invocations. Confirmed caller cancellation ends with `RUN_FINISHED` and a cancelled outcome; timeouts and unconfirmed cleanup remain errors. Unsubscribing also cancels owned work. `clone()` shares the trusted session store but has independent cancellation controllers. Concurrent invocations on one public thread receive `THREAD_BUSY`; distinct threads can run concurrently. Failed or interrupted native turns require a new public thread, because retrying could duplicate native side effects.
 
 The in-memory store defaults to 1,000 sessions and a 30-minute idle TTL. Restart or eviction expires continuation. Imported assistant history without a trusted session receives `SESSION_EXPIRED`. Configure shared trusted storage through `CodexSessionStore` for host-specific needs. Browser input cannot select a native ID.
 
@@ -76,7 +76,7 @@ Errors expose a stable adapter code and safe message. Host diagnostics are avail
 
 Constructor settings `maxInputBytes`, `maxMessages`, `maxTextBytes`, `maxItems`, `maxProgressBytes`, and `runTimeoutMs` default to 1 MiB, 2,000, 4 MiB, 1,000, 16 KiB, and 120 seconds. All limits are finite positive integers. Assistant text is never silently truncated. Limit violations cancel the run and require a new thread after native execution begins.
 
-The SDK can buffer a JSONL line or stderr before the adapter receives it. Adapter limits cannot bound those upstream buffers. The package supervises the SDK executable in an owned process group. Cancellation first sends SIGTERM, then escalates to SIGKILL after one second. The adapter waits for confirmed process cleanup before releasing thread admission. Unconfirmed cleanup quarantines the thread with `CLEANUP_FAILED`. Process tests cover delayed shutdown after malformed output and output-limit failures on Linux.
+The SDK can buffer a JSONL line or stderr before the adapter receives it. Adapter limits cannot bound those upstream buffers. The package supervises the SDK executable in an owned process group. Cancellation first sends SIGTERM, then escalates to SIGKILL after one second. A private socket establishes ownership before native spawn. A live group leader signals its own process group, and parent cleanup accepts only the supervisor’s explicit completion handshake. It never signals PIDs read from disk. The adapter waits for confirmed process cleanup before releasing thread admission. Unconfirmed cleanup quarantines the thread with `CLEANUP_FAILED`. Process tests cover delayed shutdown after malformed output and output-limit failures on Linux.
 
 ## Verify the integration
 
@@ -90,3 +90,9 @@ pnpm exec nx run @ag-ui/codex-sdk:test:packed
 The deterministic tests use the real SDK with an explicitly selected JSONL fixture. They verify adapter behavior and process invocation, without contacting a provider. The installed-package check runs ESM and CommonJS consumers and starts the packaged server outside repository sources.
 
 See [the example guide](examples/README.md) for Flutter, web Dojo, fixture mode, and separate real-provider verification.
+
+The default scratch workspace requires Git on `PATH`. Set `CODEX_WORKING_DIRECTORY` to an existing scratch Git repository to skip initialization. The standalone server binds to `127.0.0.1` by default; set `HOST` explicitly when the host supplies access controls. Server-created scratch workspaces are removed after owned runs finish during shutdown.
+
+User content must be a plain string; content-part arrays are rejected with `UNSUPPORTED_CONTENT`. The adapter reports token usage for new native threads only. The adapter cannot establish per-run usage from resumed CLI counts, so it omits them.
+
+Custom `CodexSessionStore` methods must be synchronous. `acquire()` grants exclusive access or throws before returning, and writes complete before returning. Async stores are not supported. Stable package publication is deferred until its first release is approved.

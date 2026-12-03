@@ -466,6 +466,7 @@ export const menuIntegrations = [
   },
   {
     id: "codex-sdk-typescript",
+    localOnly: true,
     name: "Codex SDK (TypeScript)",
     features: ["agentic_chat"],
   },

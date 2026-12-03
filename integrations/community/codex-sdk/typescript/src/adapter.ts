@@ -10,7 +10,7 @@ import {
 import { RunAgentInputSchema } from "@ag-ui/core/schemas";
 import { Observable } from "rxjs";
 import type { ThreadEvent, ThreadOptions } from "@openai/codex-sdk";
-import { CodexAdapterError } from "./errors";
+import { CodexAdapterError, isCodexAdapterError } from "./errors";
 import { CodexEventTranslator } from "./events";
 import { fingerprint, projectInput } from "./inputs";
 import { createCodex, type CodexClient } from "./sdk";
@@ -108,8 +108,15 @@ export class CodexAgentAdapter extends AbstractAgent {
         };
         let translator: CodexEventTranslator | undefined;
         let terminal: RunFinishedEvent | RunErrorEvent;
-        const emit = (events: BaseEvent[]) => {
-          for (const event of events) observer.next(event);
+        const emit = async (events: BaseEvent[], closing = false) => {
+          for (let index = 0; index < events.length; index++) {
+            if (!closing && controller.signal.aborted)
+              throw controller.signal.reason;
+            const event = events[index];
+            if (event) observer.next(event);
+            if (index % 8 === 7)
+              await new Promise<void>((resolve) => setImmediate(resolve));
+          }
         };
         observer.next({
           type: EventType.RUN_STARTED,
@@ -131,20 +138,14 @@ export class CodexAgentAdapter extends AbstractAgent {
           const projection = projectInput(input, record, this.limits);
           translator = new CodexEventTranslator({
             runId: input.runId,
+            messageIds: input.messages.map((message) => message.id),
             showReasoning: this.config.showReasoning,
             ...this.limits,
             maxMessages:
               this.limits.maxMessages - projection.fingerprints.length,
           });
           const nativeId = record?.nativeId;
-          record = {
-            status: "reserved",
-            nativeId,
-            fingerprints: projection.fingerprints,
-          };
-          this.store.set(input.threadId, record);
           if (controller.signal.aborted) throw controller.signal.reason;
-          invoked = true;
           sdk = await createCodex(this.config.codexOptions ?? {});
           controller.signal.addEventListener("abort", beginDisposal, {
             once: true,
@@ -161,6 +162,13 @@ export class CodexAgentAdapter extends AbstractAgent {
           const thread = nativeId
             ? sdk.resumeThread(nativeId, options)
             : sdk.startThread(options);
+          record = {
+            status: "reserved",
+            nativeId,
+            fingerprints: projection.fingerprints,
+          };
+          this.store.set(input.threadId, record);
+          invoked = true;
           iterator = (
             await thread.runStreamed(projection.prompt, {
               signal: controller.signal,
@@ -169,7 +177,25 @@ export class CodexAgentAdapter extends AbstractAgent {
           while (true) {
             let next: IteratorResult<ThreadEvent>;
             try {
-              next = await iterator.next();
+              const source = iterator;
+              next = await new Promise<IteratorResult<ThreadEvent>>(
+                (resolve, reject) => {
+                  const abort = () => reject(controller.signal.reason);
+                  controller.signal.addEventListener("abort", abort, {
+                    once: true,
+                  });
+                  if (controller.signal.aborted) {
+                    abort();
+                    return;
+                  }
+                  void source
+                    .next()
+                    .then(resolve, reject)
+                    .finally(() =>
+                      controller.signal.removeEventListener("abort", abort),
+                    );
+                },
+              );
             } catch (error) {
               iteratorSettled = true;
               throw error;
@@ -195,7 +221,7 @@ export class CodexAgentAdapter extends AbstractAgent {
                 record.nativeId = event.thread_id;
                 this.store.set(input.threadId, record);
               }
-              emit(translator.push(event));
+              await emit(translator.push(event));
             } catch (error) {
               controller.abort(error);
               throw error;
@@ -203,7 +229,7 @@ export class CodexAgentAdapter extends AbstractAgent {
           }
           if (controller.signal.aborted) throw controller.signal.reason;
           const final = translator.finish();
-          emit(final.events);
+          await emit(final.events);
           if (!record.nativeId)
             throw new CodexAdapterError(
               "INCOMPLETE_STREAM",
@@ -221,24 +247,28 @@ export class CodexAgentAdapter extends AbstractAgent {
             type: EventType.RUN_FINISHED,
             threadId: input.threadId,
             runId: input.runId,
-            ...(final.usage ? { usage: [final.usage] } : {}),
+            ...(!nativeId && final.usage ? { usage: [final.usage] } : {}),
           };
         } catch (error) {
-          if (invoked && acquired && input && record)
-            this.store.set(input.threadId, { ...record, status: "failed" });
-          emit(translator?.close() ?? []);
+          if (invoked && acquired && input && record) {
+            try {
+              this.store.set(input.threadId, { ...record, status: "failed" });
+            } catch {
+              /* Keep admission locked if storage cannot record failure. */ acquired = false;
+            }
+          }
+          await emit(translator?.close() ?? [], true);
           const reason: unknown = controller.signal.reason;
-          const safe =
-            reason instanceof CodexAdapterError
-              ? reason
-              : error instanceof CodexAdapterError
-                ? error
-                : new CodexAdapterError(
-                    "CODEX_ERROR",
-                    "The Codex run failed. Check host diagnostics and start a new AG-UI thread.",
-                  );
+          const safe = isCodexAdapterError(reason)
+            ? reason
+            : isCodexAdapterError(error)
+              ? error
+              : new CodexAdapterError(
+                  "CODEX_ERROR",
+                  "The Codex run failed. Check host diagnostics and start a new AG-UI thread.",
+                );
           try {
-            this.config.onError?.(error);
+            void Promise.resolve(this.config.onError?.(error)).catch(() => {});
           } catch {}
           terminal = {
             type: EventType.RUN_ERROR,
@@ -247,25 +277,22 @@ export class CodexAgentAdapter extends AbstractAgent {
           };
         } finally {
           beginDisposal();
-          if (iterator) {
-            if (!iteratorSettled && controller.signal.aborted) {
-              try {
-                while (!(await iterator.next()).done) continue;
-              } catch {}
-            }
-            try {
-              await iterator.return(undefined);
-            } catch {}
-          }
+          if (iterator && !iteratorSettled)
+            void iterator.return(undefined).catch(() => {});
           let cleanupVerified = true;
           try {
             await disposal;
           } catch (error) {
             cleanupVerified = false;
-            if (acquired && input && record)
-              this.store.set(input.threadId, { ...record, status: "failed" });
+            if (acquired && input && record) {
+              try {
+                this.store.set(input.threadId, { ...record, status: "failed" });
+              } catch {}
+            }
             try {
-              this.config.onError?.(error);
+              void Promise.resolve(this.config.onError?.(error)).catch(
+                () => {},
+              );
             } catch {}
             terminal = {
               type: EventType.RUN_ERROR,
@@ -279,6 +306,18 @@ export class CodexAgentAdapter extends AbstractAgent {
           controller.signal.removeEventListener("abort", beginDisposal);
           clearTimeout(timer);
           this.controllers.delete(controller);
+        }
+        if (
+          terminal.type === EventType.RUN_ERROR &&
+          terminal.code === "CANCELLED" &&
+          input
+        ) {
+          terminal = {
+            type: EventType.RUN_FINISHED,
+            threadId: input.threadId,
+            runId: input.runId,
+            outcome: { type: "cancelled" },
+          };
         }
         completed = true;
         observer.next(terminal);

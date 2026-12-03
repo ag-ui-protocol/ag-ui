@@ -26,6 +26,7 @@ on:
       - "sdks/typescript/**"
       - "sdks/dotnet/**"
       - "sdks/community/java/spring/**"
+      - "sdks/community/dart/**"
   pull_request:
     branches: [main]
     paths:
@@ -39,6 +40,7 @@ on:
       - "sdks/typescript/**"
       - "sdks/dotnet/**"
       - "sdks/community/java/spring/**"
+      - "sdks/community/dart/**"
 
 permissions:
   contents: read
@@ -662,6 +664,8 @@ jobs:
           retention-days: 30
 
   codex-sdk-typescript:
+    permissions:
+      contents: read
     name: dojo / codex-sdk-typescript
     if: ${{ !inputs.published }}
     needs: check-generated-files

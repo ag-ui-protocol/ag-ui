@@ -809,7 +809,7 @@ export const agentsIntegrations = {
   "codex-sdk-typescript": async () =>
     mapAgents(
       (path) =>
-        new HttpAgent({ url: `${envVars.codexSdkTypescriptUrl}/${path}` }).use(
+        new HttpAgent({ url: `${envVars.codexSdkTypescriptUrl.replace(/\/+$/, "")}/${path}` }).use(
           codexRequestMetadata,
         ),
       { agentic_chat: "agentic_chat" },

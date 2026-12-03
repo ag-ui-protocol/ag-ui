@@ -92,6 +92,22 @@ if(!agent.messages.some(m=>m.role==='assistant' && m.content==='Your name is Ali
     join(consumer, "commonjs.cjs"),
     `const { CodexAgentAdapter } = require('@ag-ui/codex-sdk');\n(async()=>{${run}})().catch(e=>{console.error(e);process.exitCode=1;});`,
   );
+  await writeFile(
+    join(consumer, "formats.mjs"),
+    `
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { CodexAgentAdapter as EsmAdapter } from '@ag-ui/codex-sdk';
+const { CodexAgentAdapter: CjsAdapter, MemoryCodexSessionStore } = createRequire(import.meta.url)('@ag-ui/codex-sdk');
+const store = new MemoryCodexSessionStore();
+store.acquire('busy');
+for (const Adapter of [EsmAdapter, CjsAdapter]) {
+ const events = [];
+ await new Promise((resolve, reject) => new Adapter({sessionStore:store}).run({threadId:'busy',runId:'run',messages:[{id:'u',role:'user',content:'Hello'}],tools:[],context:[]}).subscribe({next:event=>events.push(event),error:reject,complete:resolve}));
+ assert.equal(events.at(-1).code, 'THREAD_BUSY');
+}
+`,
+  );
   for (const scope of ["normal", "esm"]) {
     const temporaryRoot = join(directory, `tmp-${scope}`);
     await mkdir(temporaryRoot);
@@ -101,7 +117,7 @@ if(!agent.messages.some(m=>m.role==='assistant' && m.content==='Your name is Ali
         JSON.stringify({ type: "module" }),
       );
     }
-    for (const script of ["esm.mjs", "commonjs.cjs"]) {
+    for (const script of ["esm.mjs", "commonjs.cjs", "formats.mjs"]) {
       execFileSync(process.execPath, [script], {
         cwd: consumer,
         env: {
@@ -150,9 +166,17 @@ if(!agent.messages.some(m=>m.role==='assistant' && m.content==='Your name is Ali
       }
     });
   });
-  assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200);
+  assert.equal(
+    (
+      await fetch(`http://127.0.0.1:${port}/health`, {
+        signal: AbortSignal.timeout(15000),
+      })
+    ).status,
+    200,
+  );
   const response = await fetch(`http://127.0.0.1:${port}/agentic_chat`, {
     method: "POST",
+    signal: AbortSignal.timeout(15000),
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       threadId: "packed-http",
@@ -164,14 +188,35 @@ if(!agent.messages.some(m=>m.role==='assistant' && m.content==='Your name is Ali
       forwardedProps: {},
     }),
   });
-  const events = await response.text();
-  assert.match(events, /RUN_FINISHED/);
-  assert.doesNotMatch(events, /RUN_ERROR/);
+  assert.equal(response.status, 200);
+  assert.match(
+    response.headers.get("content-type") ?? "",
+    /^text\/event-stream/,
+  );
+  const events = (await response.text())
+    .split(/\r?\n\r?\n/)
+    .filter(Boolean)
+    .map((frame) => {
+      const data = frame
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trimStart())
+        .join("\n");
+      return JSON.parse(data);
+    });
+  assert.deepEqual(
+    events
+      .filter(
+        (event) => event.type === "RUN_FINISHED" || event.type === "RUN_ERROR",
+      )
+      .map((event) => event.type),
+    ["RUN_FINISHED"],
+  );
   process.stdout.write(
     "Packed ESM and CommonJS adapters and installed standalone server passed.\n",
   );
 } finally {
-  if (server && server.exitCode === null) {
+  if (server && server.exitCode === null && server.signalCode === null) {
     server.kill();
     await once(server, "exit");
   }

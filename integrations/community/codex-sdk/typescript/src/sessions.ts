@@ -5,6 +5,7 @@ export type CodexSessionRecord =
   | { status: "ready"; nativeId: string; fingerprints: string[] }
   | { status: "failed"; nativeId?: string; fingerprints: string[] };
 
+/** All methods are synchronous. acquire must grant exclusive ownership or throw before returning; writes must complete before returning. */
 export interface CodexSessionStore {
   acquire(threadId: string): void;
   get(threadId: string): CodexSessionRecord | undefined;
@@ -41,7 +42,7 @@ export class MemoryCodexSessionStore implements CodexSessionStore {
   }
 
   private prune(): void {
-    const now = Date.now();
+    const now = performance.now();
     for (const [id, entry] of this.entries) {
       if (!entry.active && now - entry.touched >= this.idleTtlMs)
         this.entries.delete(id);
@@ -61,24 +62,15 @@ export class MemoryCodexSessionStore implements CodexSessionStore {
       entry.active = true;
       return;
     }
-    if (this.entries.size >= this.maxEntries) {
-      let oldest: [string, Entry] | undefined;
-      for (const candidate of this.entries) {
-        if (
-          !candidate[1].active &&
-          (!oldest || candidate[1].touched < oldest[1].touched)
-        ) {
-          oldest = candidate;
-        }
-      }
-      if (!oldest)
-        throw new CodexAdapterError(
-          "SESSION_CAPACITY",
-          "All session slots are active. Retry after a run finishes.",
-        );
-      this.entries.delete(oldest[0]);
-    }
-    this.entries.set(threadId, { active: true, touched: Date.now() });
+    if (
+      [...this.entries.values()].filter((value) => value.active).length >=
+      this.maxEntries
+    )
+      throw new CodexAdapterError(
+        "SESSION_CAPACITY",
+        "All session slots are active. Retry after a run finishes.",
+      );
+    this.entries.set(threadId, { active: true, touched: performance.now() });
   }
 
   get(threadId: string): CodexSessionRecord | undefined {
@@ -91,6 +83,22 @@ export class MemoryCodexSessionStore implements CodexSessionStore {
     const entry = this.entries.get(threadId);
     if (!entry?.active)
       throw new Error("Acquire the session before writing it.");
+    if (!entry.record && this.entries.size > this.maxEntries) {
+      let oldest: [string, Entry] | undefined;
+      for (const candidate of this.entries) {
+        if (
+          !candidate[1].active &&
+          (!oldest || candidate[1].touched < oldest[1].touched)
+        )
+          oldest = candidate;
+      }
+      if (!oldest)
+        throw new CodexAdapterError(
+          "SESSION_CAPACITY",
+          "All session slots are active. Retry after a run finishes.",
+        );
+      this.entries.delete(oldest[0]);
+    }
     entry.record = structuredClone(record);
   }
 
@@ -111,6 +119,6 @@ export class MemoryCodexSessionStore implements CodexSessionStore {
       return;
     }
     entry.active = false;
-    entry.touched = Date.now();
+    entry.touched = performance.now();
   }
 }

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { lastValueFrom, toArray } from "rxjs";
+import { lastValueFrom, tap, toArray } from "rxjs";
 import {
   EventType,
   type BaseEvent,
@@ -190,8 +190,8 @@ describe("CodexAgentAdapter", () => {
     expect(store.get("thread")?.status).toBe("reserved");
     agent.abortRun();
     expect(terminal(await first)[0]).toMatchObject({
-      type: EventType.RUN_ERROR,
-      code: "CANCELLED",
+      type: EventType.RUN_FINISHED,
+      outcome: { type: "cancelled" },
     });
     expect(store.get("thread")?.status).toBe("failed");
     expect(() => store.acquire("thread")).not.toThrow();
@@ -211,7 +211,9 @@ describe("CodexAgentAdapter", () => {
     const b = collect(second, input({ threadId: "other" }));
     await vi.waitFor(() => expect(sdk.run).toHaveBeenCalledTimes(2));
     first.abortRun();
-    expect(terminal(await a)[0]).toMatchObject({ code: "CANCELLED" });
+    expect(terminal(await a)[0]).toMatchObject({
+      outcome: { type: "cancelled" },
+    });
     expect(store.get("other")?.status).toBe("reserved");
     second.abortRun();
     await b;
@@ -264,9 +266,27 @@ describe("CodexAgentAdapter", () => {
       code: "RUN_TIMEOUT",
     });
     const other = input({ threadId: "disconnect" });
-    const subscription = agent.run(other).subscribe();
-    await vi.waitFor(() => expect(sdk.run).toHaveBeenCalledTimes(2));
+    let started: () => void = () => {};
+    const nativeStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let nativeSignal: AbortSignal | undefined;
+    sdk.run.mockImplementationOnce(
+      async (_prompt: string, options: { signal: AbortSignal }) => {
+        nativeSignal = options.signal;
+        started();
+        return { events: waiting(options.signal) };
+      },
+    );
+    const unsubscribeAgent = new CodexAgentAdapter({
+      sessionStore: store,
+      runTimeoutMs: 60000,
+    });
+    const subscription = unsubscribeAgent.run(other).subscribe();
+    await nativeStarted;
     subscription.unsubscribe();
+    expect(nativeSignal?.aborted).toBe(true);
+    expect(nativeSignal?.reason.code).toBe("CANCELLED");
     await vi.waitFor(() =>
       expect(store.get("disconnect")?.status).toBe("failed"),
     );
@@ -297,6 +317,14 @@ describe("CodexAgentAdapter", () => {
     let releaseCleanup: (() => void) | undefined;
     let cleanupStarted = false;
     let abortedBeforeReturn = false;
+    const cleanup = new Promise<void>((resolve) => {
+      releaseCleanup = resolve;
+    });
+    sdk.create.mockResolvedValue({
+      startThread: sdk.start,
+      resumeThread: sdk.resume,
+      dispose: () => cleanup,
+    });
     sdk.run.mockImplementation(
       async (_prompt: string, options: { signal: AbortSignal }) => ({
         events: (async function* () {
@@ -312,9 +340,7 @@ describe("CodexAgentAdapter", () => {
           } finally {
             abortedBeforeReturn = options.signal.aborted;
             cleanupStarted = true;
-            await new Promise<void>((resolve) => {
-              releaseCleanup = resolve;
-            });
+            await cleanup;
           }
         })(),
       }),
@@ -456,5 +482,103 @@ describe("CodexAgentAdapter", () => {
     expect(store.get("thread")?.status).toBe("failed");
     expect(() => store.acquire("thread")).toThrow("already active");
     expect(diagnostics).toHaveBeenCalledOnce();
+  });
+  it("keeps a ready session on pre-launch cancellation and setup failure", async () => {
+    const store = new MemoryCodexSessionStore();
+    const agent = new CodexAgentAdapter({ sessionStore: store });
+    await collect(agent);
+    const ready = store.get("thread");
+    const continuation = input({
+      runId: "next",
+      messages: [
+        user,
+        { id: "run:codex:item", role: "assistant", content: "Answer" },
+        { id: "next-user", role: "user", content: "Next" },
+      ],
+    });
+    await lastValueFrom(
+      agent.run(continuation).pipe(
+        tap((event) => {
+          if (event.type === EventType.RUN_STARTED) agent.abortRun();
+        }),
+        toArray(),
+      ),
+    );
+    expect(store.get("thread")).toEqual(ready);
+    sdk.create.mockRejectedValueOnce(new Error("setup failed"));
+    expect(terminal(await collect(agent, continuation))[0]).toMatchObject({
+      code: "CODEX_ERROR",
+    });
+    expect(store.get("thread")).toEqual(ready);
+    const resumed = terminal(await collect(agent, continuation))[0];
+    expect(resumed?.type).toBe(EventType.RUN_FINISHED);
+    expect(resumed).not.toHaveProperty("usage");
+  });
+  it("does not evict accepted history for an invalid new-thread request", async () => {
+    const store = new MemoryCodexSessionStore({ maxEntries: 1 });
+    const agent = new CodexAgentAdapter({ sessionStore: store });
+    await collect(agent);
+    const ready = store.get("thread");
+    expect(
+      terminal(
+        await collect(agent, input({ threadId: "invalid", messages: [] })),
+      )[0],
+    ).toMatchObject({ code: "MISSING_USER_INPUT" });
+    expect(store.get("thread")).toEqual(ready);
+  });
+  it("delivers an error terminal even if both recovery writes and async diagnostics reject", async () => {
+    const store = new MemoryCodexSessionStore();
+    const originalSet = store.set.bind(store);
+    vi.spyOn(store, "set").mockImplementation((id, record) => {
+      if (record.status !== "reserved") throw new Error("storage offline");
+      originalSet(id, record);
+    });
+    const agent = new CodexAgentAdapter({
+      sessionStore: store,
+      onError: async () => {
+        throw new Error("logging offline");
+      },
+    });
+    expect(terminal(await collect(agent))[0]).toMatchObject({
+      type: EventType.RUN_ERROR,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(() => store.acquire("thread")).toThrow("already active");
+  });
+  it("bounds cancellation with a stuck iterator and quarantines unconfirmed cleanup", async () => {
+    let started: () => void = () => {};
+    const nativeStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    sdk.run.mockImplementation(async () => {
+      started();
+      return {
+        events: {
+          next: () => new Promise(() => {}),
+          return: () => new Promise(() => {}),
+        },
+      };
+    });
+    sdk.create.mockResolvedValue({
+      startThread: sdk.start,
+      resumeThread: sdk.resume,
+      dispose: async () => {
+        throw new Error("lost ownership");
+      },
+    });
+    const store = new MemoryCodexSessionStore();
+    const agent = new CodexAgentAdapter({
+      sessionStore: store,
+      onError: async () => {
+        throw new Error("logging offline");
+      },
+    });
+    const pending = collect(agent);
+    await nativeStarted;
+    agent.abortRun();
+    expect(terminal(await pending)[0]).toMatchObject({
+      code: "CLEANUP_FAILED",
+    });
+    expect(() => store.acquire("thread")).toThrow("already active");
   });
 });

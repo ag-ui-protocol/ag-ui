@@ -10,6 +10,7 @@ import { CodexAdapterError } from "./errors";
 
 type TranslatorOptions = {
   runId: string;
+  messageIds?: string[];
   showReasoning?: boolean;
   maxTextBytes?: number;
   maxItems?: number;
@@ -41,6 +42,7 @@ export class CodexEventTranslator {
 
   constructor(options: TranslatorOptions) {
     this.options = {
+      messageIds: [],
       showReasoning: false,
       maxTextBytes: 4 * 1024 * 1024,
       maxItems: 1000,
@@ -60,8 +62,9 @@ export class CodexEventTranslator {
         if (!this.success) this.usage = mapUsage(event.usage);
         this.success = true;
         return [];
-      case "turn.failed":
       case "error":
+        return [];
+      case "turn.failed":
         throw new CodexAdapterError(
           "CODEX_RUN_FAILED",
           "Codex could not complete this turn. Start a new thread.",
@@ -189,9 +192,14 @@ export class CodexEventTranslator {
           "This session has reached its message limit. Start a new thread.",
         );
       }
+      const baseId = `${this.options.runId}:codex:${item.id}`;
+      let messageId = baseId;
+      while (this.options.messageIds.includes(messageId))
+        messageId += ":assistant";
+      this.options.messageIds.push(messageId);
       state = {
         id: item.id,
-        messageId: `${this.options.runId}:codex:${item.id}`,
+        messageId,
         kind: item.type,
         text: "",
         emitted: 0,
@@ -244,14 +252,19 @@ export class CodexEventTranslator {
         }
         const delta = item.text.slice(item.emitted);
         if (delta) {
-          events.push({
-            type:
-              item.kind === "agent_message"
-                ? EventType.TEXT_MESSAGE_CONTENT
-                : EventType.REASONING_MESSAGE_CONTENT,
-            messageId: item.messageId,
-            delta,
-          });
+          let offset = 0;
+          while (offset < delta.length) {
+            const part = clip(delta.slice(offset), 8192);
+            events.push({
+              type:
+                item.kind === "agent_message"
+                  ? EventType.TEXT_MESSAGE_CONTENT
+                  : EventType.REASONING_MESSAGE_CONTENT,
+              messageId: item.messageId,
+              delta: part,
+            });
+            offset += part.length;
+          }
           item.emitted = item.text.length;
         }
       }
@@ -323,7 +336,7 @@ export class CodexEventTranslator {
           isStatus(item.status, ["in_progress", "completed", "failed"]),
         );
         requireProgress(
-          item.exit_code === undefined ||
+          item.exit_code == null ||
             (typeof item.exit_code === "number" &&
               Number.isSafeInteger(item.exit_code)),
         );
@@ -332,7 +345,7 @@ export class CodexEventTranslator {
           command: boundedText(item.command),
           status: item.status,
           output: boundedText(item.aggregated_output),
-          exitCode: item.exit_code,
+          ...(item.exit_code == null ? {} : { exitCode: item.exit_code }),
         };
         break;
       case "mcp_tool_call":
@@ -340,11 +353,11 @@ export class CodexEventTranslator {
           isStatus(item.status, ["in_progress", "completed", "failed"]),
         );
         requireProgress(
-          item.result === undefined ||
+          item.result == null ||
             (isRecord(item.result) && Array.isArray(item.result.content)),
         );
         requireProgress(
-          item.error === undefined ||
+          item.error == null ||
             (isRecord(item.error) && typeof item.error.message === "string"),
         );
         projected = {
@@ -446,10 +459,14 @@ function isStatus(value: unknown, allowed: readonly string[]): boolean {
   return typeof value === "string" && allowed.includes(value);
 }
 
-function clip(value: string, maxBytes: number): string {
-  let result = value.slice(0, maxBytes);
-  while (Buffer.byteLength(result, "utf8") > maxBytes)
-    result = result.slice(0, Math.max(0, result.length - 1));
+function clip(value: string, bytes: number): string {
+  let result = "";
+  let size = 0;
+  for (const character of value) {
+    size += Buffer.byteLength(character);
+    if (size > bytes) break;
+    result += character;
+  }
   return result;
 }
 

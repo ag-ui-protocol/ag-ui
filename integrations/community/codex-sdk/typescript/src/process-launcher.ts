@@ -1,79 +1,123 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { connect } from "node:net";
 
 const configPath = process.env.AG_UI_CODEX_LAUNCH;
 if (!configPath) throw new Error("Missing Codex launch configuration.");
-const config: { executable: string; args: string[]; record: string } =
+const config: { executable: string; args: string[]; socketPath: string } =
   JSON.parse(readFileSync(configPath, "utf8"));
-const childEnvironment = { ...process.env };
-delete childEnvironment.AG_UI_CODEX_LAUNCH;
-let stopping = false;
-let escalation: ReturnType<typeof setTimeout> | undefined;
-function record(childPid?: number) {
-  writeFileSync(
-    `${config.record}.tmp`,
-    JSON.stringify({ supervisor: process.pid, child: childPid }),
+
+if (process.argv[2] === "--owned-group") {
+  const environment = { ...process.env };
+  delete environment.AG_UI_CODEX_LAUNCH;
+  let stopping = false;
+  let escalation: ReturnType<typeof setTimeout> | undefined;
+  const killGroup = () => process.kill(-process.pid, "SIGKILL");
+  const stop = () => {
+    if (stopping) return;
+    stopping = true;
+    // This process remains the group leader until its final group-wide kill.
+    process.kill(-process.pid, "SIGTERM");
+    escalation = setTimeout(killGroup, 1000);
+  };
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
+  process.on("message", stop);
+  process.on("disconnect", stop);
+  const native = spawn(
+    config.executable,
+    [...config.args, ...process.argv.slice(3)],
+    { env: environment, stdio: "inherit" },
   );
-  renameSync(`${config.record}.tmp`, config.record);
-}
-function signalGroup(signal: NodeJS.Signals) {
-  if (child?.pid === undefined) return;
-  try {
-    process.kill(-child.pid, signal);
-  } catch (error) {
-    if (!(error instanceof Error && "code" in error && error.code === "ESRCH"))
+  const finished = (code: number) => {
+    if (escalation) clearTimeout(escalation);
+    if (process.connected)
+      process.send?.({ type: "native-exit", code }, killGroup);
+    else killGroup();
+  };
+  native.once("error", () => finished(1));
+  native.once("exit", (code, signal) => finished(signal ? 1 : (code ?? 1)));
+} else {
+  let child: ChildProcess | undefined;
+  let nativeCode: number | undefined;
+  let stopping = false;
+  let finished = false;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  let poll: ReturnType<typeof setInterval> | undefined;
+  const owner = connect(config.socketPath);
+  function groupExists() {
+    if (child?.pid === undefined) return false;
+    try {
+      process.kill(-child.pid, 0);
+      return true;
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ESRCH")
+        return false;
       throw error;
-  }
-}
-function groupExists() {
-  if (child?.pid === undefined) return false;
-  try {
-    process.kill(-child.pid, 0);
-    return true;
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ESRCH")
-      return false;
-    throw error;
-  }
-}
-function stop() {
-  stopping = true;
-  signalGroup("SIGTERM");
-  if (!escalation) escalation = setTimeout(() => signalGroup("SIGKILL"), 1000);
-}
-for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, stop);
-record();
-const child = spawn(
-  config.executable,
-  [...config.args, ...process.argv.slice(2)],
-  {
-    env: childEnvironment,
-    stdio: "inherit",
-    detached: true,
-  },
-);
-record(child.pid);
-if (stopping) stop();
-child.once("error", () => {
-  if (escalation) clearTimeout(escalation);
-  process.exitCode = 1;
-});
-child.once("exit", (code, signal) => {
-  process.exitCode = signal ? 1 : (code ?? 1);
-  if (!groupExists()) {
-    if (escalation) clearTimeout(escalation);
-    return;
-  }
-  stop();
-  const wait = setInterval(() => {
-    if (!groupExists()) {
-      clearInterval(wait);
-      if (escalation) clearTimeout(escalation);
     }
-  }, 10);
-  setTimeout(() => {
-    clearInterval(wait);
-    if (escalation) clearTimeout(escalation);
-  }, 2000);
-});
+  }
+  function finish(clean: boolean) {
+    if (finished) return;
+    finished = true;
+    if (deadline) clearTimeout(deadline);
+    if (poll) clearInterval(poll);
+    owner.end(clean ? "clean\n" : "failed\n");
+    if (!clean) {
+      process.exitCode = 1;
+      child?.unref();
+    }
+  }
+  function stop() {
+    stopping = true;
+    if (!child || finished) return;
+    if (child.connected) child.send("stop", () => {});
+    deadline ??= setTimeout(() => finish(false), 2500);
+  }
+  for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, stop);
+  owner.on("data", () => stop());
+  owner.on("error", () => {
+    process.exitCode = 1;
+    if (child) stop();
+  });
+  owner.on("close", () => {
+    if (!finished && child) stop();
+  });
+  owner.once("connect", () => {
+    if (stopping) {
+      finish(true);
+      return;
+    }
+    child = spawn(
+      process.execPath,
+      [__filename, "--owned-group", ...process.argv.slice(2)],
+      { stdio: ["inherit", "inherit", "inherit", "ipc"], detached: true },
+    );
+    child.on("message", (message: unknown) => {
+      if (
+        message &&
+        typeof message === "object" &&
+        "type" in message &&
+        message.type === "native-exit" &&
+        "code" in message &&
+        typeof message.code === "number"
+      )
+        nativeCode = message.code;
+    });
+    child.once("error", () => {
+      process.exitCode = 1;
+      finish(true);
+    });
+    child.once("exit", () => {
+      process.exitCode = nativeCode ?? 1;
+      if (!groupExists()) {
+        finish(true);
+        return;
+      }
+      poll = setInterval(() => {
+        if (!groupExists()) finish(true);
+      }, 10);
+      deadline ??= setTimeout(() => finish(false), 2500);
+    });
+  });
+}

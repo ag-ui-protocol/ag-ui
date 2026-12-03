@@ -44,7 +44,8 @@ jobs:
           path: |
             sdks/typescript/packages/*/dist/
             integrations/*/typescript/dist/
-            integrations/community/*/typescript/dist/
+            integrations/community/cloudflare-agents/typescript/dist/
+            integrations/community/codex-sdk/typescript/dist/
             integrations/adk-middleware/js/dist/
             middlewares/*/dist/
           retention-days: 1
@@ -75,5 +76,5 @@ jobs:
 
       - name: Publish via pkg-pr-new
         run: |
-          npx pkg-pr-new publish --pnpm --packageManager pnpm ./sdks/typescript/packages/* ./middlewares/* ./integrations/*/typescript ./integrations/community/*/typescript ./integrations/adk-middleware/js || \
-          (sleep 10 && npx pkg-pr-new publish --pnpm --packageManager pnpm ./sdks/typescript/packages/* ./middlewares/* ./integrations/*/typescript ./integrations/community/*/typescript ./integrations/adk-middleware/js)
+          npx pkg-pr-new publish --pnpm --packageManager pnpm ./sdks/typescript/packages/* ./middlewares/* ./integrations/*/typescript ./integrations/community/cloudflare-agents/typescript ./integrations/community/codex-sdk/typescript ./integrations/adk-middleware/js || \
+          (sleep 10 && npx pkg-pr-new publish --pnpm --packageManager pnpm ./sdks/typescript/packages/* ./middlewares/* ./integrations/*/typescript ./integrations/community/cloudflare-agents/typescript ./integrations/community/codex-sdk/typescript ./integrations/adk-middleware/js)

@@ -78,9 +78,7 @@ frontend tools.
 | Images and arbitrary local paths  | Unsupported.                                                                      |
 | Hosted multi-tenant service       | Outside the local example's scope.                                                |
 
-After a failed, interrupted, or expired session, start a new public AG-UI
-thread. Edited or truncated continuation history is rejected. The adapter does
-not retry native work whose side effects may already have occurred.
+Edited or truncated continuation history is rejected without changing the stored session. To continue, resend the accepted history on the same thread and append a new user message. After a failed, interrupted, or expired session, start a new public AG-UI thread. The adapter does not retry native work whose side effects may already have occurred.
 
 Native session files remain under Codex's control. Native session IDs are not a
 client resume API. Progress can expose workspace text. Authentication, tenant

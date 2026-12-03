@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import type { Server } from "node:http";
+import { request, type Server } from "node:http";
 import { once } from "node:events";
 import { afterEach, describe, expect, it } from "vitest";
 import { HttpAgent } from "@ag-ui/client";
@@ -166,5 +166,57 @@ describe("standalone HTTP/SSE server", () => {
         { timeout: 3000 },
       )
       .toBe(false);
+  });
+  it("returns 413 for an oversized unfinished chunked request", async () => {
+    const { url } = await boot({ maxBodyBytes: 512 });
+    const status = await new Promise<number>((resolveStatus, reject) => {
+      const outgoing = request(
+        `${url}/agentic_chat`,
+        { method: "POST", timeout: 3000 },
+        (response) => {
+          response.resume();
+          response.once("end", () => {
+            resolveStatus(response.statusCode ?? 0);
+            outgoing.destroy();
+          });
+        },
+      );
+      outgoing.once("error", reject);
+      outgoing.once("timeout", () =>
+        outgoing.destroy(new Error("No HTTP rejection arrived.")),
+      );
+      outgoing.write("x".repeat(1024));
+    });
+    expect(status).toBe(413);
+  });
+  it("delivers a large native text event to a healthy SSE reader", async () => {
+    const { url } = await boot();
+    const agent = new HttpAgent({
+      url: `${url}/agentic_chat`,
+      threadId: "large",
+    });
+    agent.addMessage({ id: "u", role: "user", content: "[fixture:large]" });
+    let finished = 0;
+    let failed = 0;
+    agent.subscribe({
+      onRunFinishedEvent() {
+        finished++;
+      },
+      onRunErrorEvent() {
+        failed++;
+      },
+    });
+    await agent.runAgent();
+    expect(finished).toBe(1);
+    expect(failed).toBe(0);
+    expect(agent.messages.at(-1)?.content?.length).toBe(1100 * 1024);
+  });
+  it("rejects stall deadlines above the Node timer limit", () => {
+    expect(() =>
+      createCodexServer({
+        agent: new CodexAgentAdapter(),
+        stalledClientTimeoutMs: 2147483648,
+      }),
+    ).toThrow("2147483647");
   });
 });

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:ag_ui/ag_ui.dart';
@@ -58,6 +59,11 @@ class ClientToolsPageView extends StatelessWidget {
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: 'New conversation',
+            onPressed: state.busy ? null : state.newConversation,
+            icon: const Icon(Icons.add_comment_outlined),
+          ),
           if (state.isApproval)
             Row(
               children: [
@@ -142,7 +148,15 @@ class _EmptyState extends StatelessWidget {
 class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
   final EndpointConfig endpoint;
   final AgUiService _service;
-  final String _threadId = 'thread_${DateTime.now().millisecondsSinceEpoch}';
+  String _threadId = _newThreadId();
+
+  static String _newThreadId() {
+    final random = Random.secure();
+    return List.generate(
+      16,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+  }
 
   /// Conversation history sent on every run, replaced by full snapshots.
   final List<Message> _history = [];
@@ -178,6 +192,22 @@ class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
   /// [service] is injectable for tests; production constructs the default.
   ClientToolsPageState({required this.endpoint, AgUiService? service})
       : _service = service ?? AgUiService();
+
+  void newConversation() {
+    if (_busy || _resolving || disposed) return;
+    _threadId = _newThreadId();
+    _history.clear();
+    messages.clear();
+    _priorRunMessageIds = const {};
+    _snapshotCoveredMessageIds.clear();
+    _seenReasoningIds.clear();
+    _pendingCalls = const [];
+    _pendingAssistant = null;
+    _pendingResults = const [];
+    _runCompleted = false;
+    _aborted = false;
+    _notify();
+  }
 
   bool get busy => _busy;
   bool get isApproval => endpoint.featureKind == FeatureKind.approval;

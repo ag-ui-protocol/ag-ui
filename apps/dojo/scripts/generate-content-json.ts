@@ -86,12 +86,15 @@ function resolveFeatureDir(featureId: string): string {
   return path.join(FEATURE_BASE, "(v2)", featureId);
 }
 
-async function getFeatureFrontendFiles(featureId: string) {
+async function getFeatureFrontendFiles(featureId: string, integrationId: string) {
   const featurePath = resolveFeatureDir(featureId);
   const retrievedFiles = [];
 
   for (const fileName of featureFiles) {
-    retrievedFiles.push(await getFile(featurePath, fileName));
+    if (integrationId === "codex-sdk-typescript" && fileName === "README.mdx") {
+      const readme = await getFile(path.join(__dirname, "../src/components/codex-chat/README.mdx"));
+      retrievedFiles.push({ ...readme, name: "README.mdx" });
+    } else retrievedFiles.push(await getFile(featurePath, fileName));
   }
 
   return retrievedFiles;
@@ -819,7 +822,7 @@ async function runGenerateContent() {
       const agentFilePathsForFeature = agentFilePaths[featureId] ?? [];
       const allFiles = [
         // Get all frontend files for the feature
-        ...(await getFeatureFrontendFiles(featureId)),
+        ...(await getFeatureFrontendFiles(featureId, agentConfig.id)),
         // Get the agent (python/TS) file
         ...(await Promise.all(
           agentFilePathsForFeature.map(async (f) => await getFile(f)),

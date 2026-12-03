@@ -18,6 +18,8 @@ describe("session store", () => {
     expect(() => store.acquire("two")).toThrow("All session slots");
     store.release("one");
     store.acquire("two");
+    expect(store.get("one")?.nativeId).toBe("n");
+    store.set("two", { status: "reserved", fingerprints: [] });
     expect(store.get("one")).toBeUndefined();
   });
   it("expires only idle sessions and restarts the idle clock on release", () => {
@@ -51,5 +53,16 @@ describe("session store", () => {
         "positive safe integer",
       );
     }
+  });
+  it("does not expire a recent session when the wall clock jumps", () => {
+    vi.useFakeTimers();
+    const store = new MemoryCodexSessionStore({ idleTtlMs: 50 });
+    store.acquire("one");
+    store.set("one", { status: "ready", nativeId: "n", fingerprints: [] });
+    store.release("one");
+    vi.setSystemTime(new Date("2040-01-01"));
+    expect(store.get("one")?.nativeId).toBe("n");
+    vi.advanceTimersByTime(50);
+    expect(store.get("one")).toBeUndefined();
   });
 });

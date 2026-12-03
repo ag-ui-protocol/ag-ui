@@ -42,7 +42,7 @@ async function body(
 ): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
-  for await (const chunk of request) {
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += bytes.byteLength;
     if (size > maxBytes) throw new Error("BODY_TOO_LARGE");
@@ -57,6 +57,10 @@ function stream(
   input: ReturnType<typeof RunAgentInputSchema.parse>,
   options: ServerOptions,
 ) {
+  let settle: () => void = () => {};
+  const done = new Promise<void>((resolve) => {
+    settle = resolve;
+  });
   const encoder = new EventEncoder();
   response.writeHead(200, {
     "Content-Type": encoder.getContentType(),
@@ -74,7 +78,7 @@ function stream(
   const cleanup = () => {
     detached = true;
     if (timer) clearTimeout(timer);
-    subscription?.unsubscribe();
+    agent.abortRun();
     queue.length = 0;
   };
   const disconnect = () => {
@@ -107,6 +111,16 @@ function stream(
       next(event: BaseEvent) {
         if (detached) return;
         const chunk = encoder.encode(event);
+        if (!blocked && queue.length === 0) {
+          if (!response.write(chunk)) {
+            blocked = true;
+            timer = setTimeout(
+              disconnect,
+              options.stalledClientTimeoutMs ?? 5000,
+            );
+          }
+          return;
+        }
         queuedBytes += Buffer.byteLength(chunk);
         if (
           queuedBytes + response.writableLength >
@@ -119,15 +133,18 @@ function stream(
         flush();
       },
       error() {
+        settle();
         disconnect();
       },
       complete() {
+        settle();
         completed = true;
         flush();
       },
     }),
   );
-  if (detached) subscription.unsubscribe();
+  if (detached) agent.abortRun();
+  return done;
 }
 
 export function createCodexServer(options: ServerOptions) {
@@ -139,7 +156,10 @@ export function createCodexServer(options: ServerOptions) {
     if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0))
       throw new Error("Server limits must be positive integers.");
   }
-  return createServer(async (request, response) => {
+  if ((options.stalledClientTimeoutMs ?? 5000) > 2147483647)
+    throw new Error("stalledClientTimeoutMs must not exceed 2147483647.");
+  const active = new Set<Promise<void>>();
+  const server = createServer(async (request, response) => {
     try {
       const origin = request.headers.origin;
       response.setHeader("Vary", "Origin");
@@ -167,20 +187,22 @@ export function createCodexServer(options: ServerOptions) {
       try {
         raw = await body(request, maxBytes);
       } catch (error) {
-        return json(
-          response,
-          error instanceof Error && error.message === "BODY_TOO_LARGE"
-            ? 413
-            : 400,
-          "Invalid request body.",
-        );
+        const oversized =
+          error instanceof Error && error.message === "BODY_TOO_LARGE";
+        if (oversized) response.setHeader("Connection", "close");
+        json(response, oversized ? 413 : 400, "Invalid request body.");
+        if (oversized) response.once("finish", () => request.destroy());
+        return;
       }
       const parsed = RunAgentInputSchema.safeParse(raw);
       if (!parsed.success) return json(response, 400, "Invalid RunAgentInput.");
-      stream(response, options.agent.clone(), parsed.data, options);
+      const run = stream(response, options.agent.clone(), parsed.data, options);
+      active.add(run);
+      void run.finally(() => active.delete(run));
     } catch {
       if (response.headersSent) response.destroy();
       else json(response, 500, "Server request failed.");
     }
   });
+  return Object.assign(server, { waitForRuns: () => Promise.all([...active]) });
 }

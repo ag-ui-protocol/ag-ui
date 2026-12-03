@@ -1,4 +1,14 @@
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  chmod,
+  symlink,
+  link,
+  readFile,
+  readdir,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,12 +18,15 @@ const directories: string[] = [];
 const clients: CodexClient[] = [];
 afterEach(async () => {
   vi.unstubAllEnvs();
-  await Promise.all(clients.splice(0).map((client) => client.dispose?.()));
-  await Promise.all(
-    directories
-      .splice(0)
-      .map((path) => rm(path, { recursive: true, force: true })),
-  );
+  try {
+    await Promise.all(clients.splice(0).map((client) => client.dispose?.()));
+  } finally {
+    await Promise.all(
+      directories
+        .splice(0)
+        .map((path) => rm(path, { recursive: true, force: true })),
+    );
+  }
 });
 async function client() {
   const directory = await mkdtemp(join(tmpdir(), "ag-ui-codex-sdk-"));
@@ -46,6 +59,23 @@ describe.each(["normal", "ESM-scoped"])(
       for (const name of ["TMPDIR", "TMP", "TEMP"])
         vi.stubEnv(name, temporaryRoot);
     });
+    it("rejects public fixture directories and symlinked invocation records", async () => {
+      const { codex, directory } = await client();
+      const drain = async () => {
+        for await (const event of (
+          await codex.startThread().runStreamed("Hello")
+        ).events)
+          void event;
+      };
+      await chmod(directory, 0o777);
+      await expect(drain()).rejects.toThrow();
+      await chmod(directory, 0o700);
+      const victim = join(directory, "victim");
+      await writeFile(victim, "unchanged");
+      await symlink(victim, join(directory, "invocation.json"));
+      await expect(drain()).rejects.toThrow();
+      expect(await readFile(victim, "utf8")).toBe("unchanged");
+    });
     it("launches lazily and resumes the native conversation with fresh input", async () => {
       const { codex, directory } = await client();
       const first = codex.startThread({ sandboxMode: "read-only" });
@@ -74,7 +104,13 @@ describe.each(["normal", "ESM-scoped"])(
           name.startsWith("ag-ui-codex-process-"),
         ),
       ).toBe(true);
-      await codex.dispose?.();
+      const signals = vi.spyOn(process, "kill");
+      try {
+        await codex.dispose?.();
+        expect(signals).not.toHaveBeenCalled();
+      } finally {
+        signals.mockRestore();
+      }
       expect(
         (await readdir(temporaryRoot)).some((name) =>
           name.startsWith("ag-ui-codex-process-"),
@@ -129,3 +165,32 @@ describe.each(["normal", "ESM-scoped"])(
     });
   },
 );
+
+it("launches with a Node executable path containing spaces and no inherited PATH", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ag-ui-codex-node-space-"));
+  directories.push(directory);
+  const node = join(directory, "node with spaces");
+  await link(process.execPath, node);
+  const executable = join(directory, "native.sh");
+  await writeFile(
+    executable,
+    `#!/bin/sh
+while read line; do :; done
+printf '%s\\n' '{"type":"thread.started","thread_id":"space"}' '{"type":"turn.completed","usage":{"input_tokens":0,"output_tokens":0,"cached_input_tokens":0,"cache_write_input_tokens":0,"reasoning_output_tokens":0}}'
+`,
+    { mode: 0o700 },
+  );
+  const script = `import { CodexAgentAdapter } from ${JSON.stringify(resolve("dist/index.mjs"))};
+const agent = new CodexAgentAdapter({codexOptions:{env:{},codexPathOverride:${JSON.stringify(executable)}}});
+let failed = false; agent.subscribe({onRunErrorEvent(){failed=true;}});
+agent.addMessage({id:'u',role:'user',content:'Hello'}); await agent.runAgent();
+if(failed) throw new Error('Space-path launch failed');`;
+  await new Promise<void>((resolveRun, reject) =>
+    execFile(
+      node,
+      ["--input-type=module", "-e", script],
+      { timeout: 10000 },
+      (error) => (error ? reject(error) : resolveRun()),
+    ),
+  );
+});

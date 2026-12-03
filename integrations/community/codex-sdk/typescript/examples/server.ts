@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir } from "node:fs/promises";
+import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -23,39 +23,60 @@ async function main() {
   const workingDirectory =
     process.env.CODEX_WORKING_DIRECTORY ??
     (await mkdtemp(join(tmpdir(), "ag-ui-codex-workspace-")));
-  await mkdir(workingDirectory, { recursive: true });
-  if (!process.env.CODEX_WORKING_DIRECTORY)
-    execFileSync("git", ["init", "--quiet", workingDirectory]);
-  const agent = new CodexAgentAdapter({
-    codexOptions: {
-      apiKey: process.env.CODEX_API_KEY,
-      codexPathOverride: process.env.CODEX_PATH,
-    },
-    threadOptions: {
-      workingDirectory,
-      model: process.env.CODEX_MODEL,
-      sandboxMode: "read-only",
-      approvalPolicy: "never",
-      networkAccessEnabled: false,
-      webSearchMode: "disabled",
-    },
-  });
-  const server = createCodexServer({
-    agent,
-    allowedOrigins: process.env.CODEX_ALLOWED_ORIGINS?.split(",")
-      .map((origin) => origin.trim())
-      .filter(Boolean),
-  });
-  server.listen(port, process.env.HOST ?? "0.0.0.0", () => {
-    const address = server.address();
-    if (address && typeof address !== "string")
-      process.stdout.write(`Codex AG-UI server listening on ${address.port}\n`);
-  });
-  for (const signal of ["SIGINT", "SIGTERM"] as const) {
-    process.once(signal, () => {
-      server.close();
-      server.closeAllConnections();
+  const ownedWorkspace = !process.env.CODEX_WORKING_DIRECTORY;
+  try {
+    await mkdir(workingDirectory, { recursive: true });
+    if (!process.env.CODEX_WORKING_DIRECTORY)
+      execFileSync("git", ["init", "--quiet", workingDirectory]);
+    const agent = new CodexAgentAdapter({
+      codexOptions: {
+        apiKey: process.env.CODEX_API_KEY,
+        codexPathOverride: process.env.CODEX_PATH,
+      },
+      threadOptions: {
+        workingDirectory,
+        model: process.env.CODEX_MODEL,
+        sandboxMode: "read-only",
+        approvalPolicy: "never",
+        networkAccessEnabled: false,
+        webSearchMode: "disabled",
+      },
     });
+    const server = createCodexServer({
+      agent,
+      allowedOrigins: process.env.CODEX_ALLOWED_ORIGINS?.split(",")
+        .map((origin) => origin.trim())
+        .filter(Boolean),
+    });
+    server.once("error", () => {
+      process.exitCode = 1;
+      process.stderr.write(
+        "Codex server could not start. Check host configuration.\n",
+      );
+      if (ownedWorkspace)
+        void rm(workingDirectory, { recursive: true, force: true });
+    });
+    server.listen(port, process.env.HOST ?? "127.0.0.1", () => {
+      const address = server.address();
+      if (address && typeof address !== "string")
+        process.stdout.write(
+          `Codex AG-UI server listening on ${address.port}\n`,
+        );
+    });
+    for (const signal of ["SIGINT", "SIGTERM"] as const) {
+      process.once(signal, () => {
+        server.close();
+        server.closeAllConnections();
+        void server.waitForRuns().then(async () => {
+          if (ownedWorkspace)
+            await rm(workingDirectory, { recursive: true, force: true });
+        });
+      });
+    }
+  } catch (error) {
+    if (ownedWorkspace)
+      await rm(workingDirectory, { recursive: true, force: true });
+    throw error;
   }
 }
 
