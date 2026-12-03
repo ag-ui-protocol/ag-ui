@@ -111,6 +111,44 @@ await for (final event in client.runAgent('agentic_chat', input)) {
 }
 ```
 
+### Interrupt and resume a run
+
+`RunFinishedEvent.outcome` distinguishes `RunFinishedSuccessOutcome`,
+`RunFinishedInterruptOutcome`, and `RunFinishedCancelledOutcome`. An absent
+outcome means success. A success outcome can name `pendingToolCallIds` for the
+application to answer through later input messages. A cancelled run has nothing
+to resume.
+
+To answer an interrupt, send its ID in a new run on the same thread. Keep the
+conversation messages and state needed by your agent in the resumed input.
+
+```dart
+final input = RunAgentInput(
+  threadId: 'thread-1',
+  runId: 'run-2',
+  messages: [],
+  tools: [],
+  context: [],
+  resume: [
+    ResumeEntry(
+      interruptId: 'approval-1',
+      status: ResumeStatus.resolved,
+      payload: {'approved': true},
+    ),
+  ],
+);
+await for (final event in client.runAgentInput('agent', input)) {
+  print(event.type);
+}
+```
+
+`SimpleRunAgentInput` also accepts `resume`. The typed `runAgentInput` path
+preserves arbitrary JSON values for `state` and `forwardedProps`, and omits
+unset optional fields. New interrupt and resume fields reject explicit wire
+nulls. Their `copyWith` methods accept null to clear optional values in memory.
+The client finishes its stream after `RUN_FINISHED` or `RUN_ERROR`, even when
+the server keeps the SSE connection open.
+
 ### Activity & Reasoning Events
 
 ```dart

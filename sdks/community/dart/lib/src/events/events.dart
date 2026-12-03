@@ -14,6 +14,8 @@ import '../types/context.dart';
 import '../types/copy_utils.dart';
 import '../types/metadata.dart';
 import '../types/message.dart';
+import '../types/run_outcome.dart';
+import '../types/interrupt_wire.dart' as interrupt_wire;
 import '../types/wire_safety.dart';
 import 'event_type.dart';
 
@@ -113,6 +115,28 @@ AGUIValidationError _wrapPayloadValidationError({
     value: sensitive ? null : error.value,
     cause: sensitive ? null : (error.json == null ? error : null),
   );
+}
+
+RunFinishedOutcome? _readRunFinishedOutcome(Map<String, dynamic> json) {
+  if (!json.containsKey('outcome')) {
+    return null;
+  }
+  try {
+    final outcome = JsonDecoder.requireField<Map<String, dynamic>>(
+      json,
+      'outcome',
+    );
+    return RunFinishedOutcome.fromJson(outcome);
+  } on AGUIValidationError catch (error) {
+    final nestedField = error.field;
+    throw interrupt_wire.wrapNestedValidationError(
+      enclosingJson: json,
+      error: error,
+      field: nestedField == null || nestedField == 'outcome'
+          ? 'outcome'
+          : 'outcome.$nestedField',
+    );
+  }
 }
 
 // Hoisted `@Deprecated` messages: each is repeated on the class

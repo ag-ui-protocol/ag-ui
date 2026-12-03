@@ -2,11 +2,43 @@
 library;
 
 import 'base.dart';
+import 'interrupt.dart';
+import 'interrupt_wire.dart';
 import 'message.dart';
 import 'tool.dart';
 
 // `kUnsetSentinel` (from `base.dart`) is the shared sentinel for all
 // `copyWith` methods in this file.
+
+List<ResumeEntry>? _readResume(Map<String, dynamic> json) {
+  if (!json.containsKey('resume')) {
+    return null;
+  }
+  try {
+    final raw = JsonDecoder.requireListField<Map<String, dynamic>>(
+      json,
+      'resume',
+    );
+    final result = <ResumeEntry>[];
+    for (var index = 0; index < raw.length; index++) {
+      try {
+        result.add(ResumeEntry.fromJson(raw[index]));
+      } on AGUIValidationError catch (error) {
+        throw wrapNestedValidationError(
+          enclosingJson: json,
+          error: error,
+          field: 'resume[$index].${error.field ?? 'unknown'}',
+        );
+      }
+    }
+    return result;
+  } on AGUIValidationError catch (error) {
+    throw sanitizeValidationError(
+      enclosingJson: json,
+      error: error,
+    );
+  }
+}
 
 /// Additional context for the agent
 class Context extends AGUIModel {
@@ -57,6 +89,7 @@ class RunAgentInput extends AGUIModel {
   final List<Tool> tools;
   final List<Context> context;
   final dynamic forwardedProps;
+  final List<ResumeEntry>? resume;
 
   const RunAgentInput({
     required this.threadId,
@@ -67,6 +100,7 @@ class RunAgentInput extends AGUIModel {
     required this.tools,
     required this.context,
     this.forwardedProps,
+    this.resume,
   });
 
   factory RunAgentInput.fromJson(Map<String, dynamic> json) {
@@ -182,6 +216,7 @@ class RunAgentInput extends AGUIModel {
       forwardedProps: json.containsKey('forwardedProps')
           ? json['forwardedProps']
           : json['forwarded_props'],
+      resume: _readResume(json),
     );
   }
 
@@ -195,6 +230,8 @@ class RunAgentInput extends AGUIModel {
         'tools': tools.map((t) => t.toJson()).toList(),
         'context': context.map((c) => c.toJson()).toList(),
         if (forwardedProps != null) 'forwardedProps': forwardedProps,
+        if (resume != null)
+          'resume': resume!.map((entry) => entry.toJson()).toList(),
       };
 
   // `parentRunId`, `state`, and `forwardedProps` are nullable —
@@ -210,6 +247,7 @@ class RunAgentInput extends AGUIModel {
     List<Tool>? tools,
     List<Context>? context,
     Object? forwardedProps = kUnsetSentinel,
+    Object? resume = kUnsetSentinel,
   }) {
     return RunAgentInput(
       threadId: threadId ?? this.threadId,
@@ -224,6 +262,9 @@ class RunAgentInput extends AGUIModel {
       forwardedProps: identical(forwardedProps, kUnsetSentinel)
           ? this.forwardedProps
           : forwardedProps,
+      resume: identical(resume, kUnsetSentinel)
+          ? this.resume
+          : resume as List<ResumeEntry>?,
     );
   }
 }
