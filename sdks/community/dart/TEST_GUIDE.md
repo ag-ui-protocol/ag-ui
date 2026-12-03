@@ -9,6 +9,19 @@ Run unit tests excluding integration tests that require external services:
 dart test --exclude-tags requires-server
 ```
 
+### Public API compatibility
+
+Run the public import, constructor, copying, JSON, and exhaustive-switch probes:
+
+```bash
+dart test test/public_api_compatibility_test.dart
+```
+
+These tests preserve the Dart SDK's existing API, including deprecated variants.
+They do not define canonical protocol parity. Current protocol definitions and
+stream fixtures live in `spec/1.0/schema.json` and `spec/1.0/conformance/` at the
+repository root. The compatibility probes need neither peer SDKs nor Git history.
+
 ### All Tests
 To run all tests including integration tests (requires TypeScript SDK server setup):
 
