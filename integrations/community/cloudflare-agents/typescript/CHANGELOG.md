@@ -2,21 +2,16 @@
 
 ## 0.2.0 — 2026-12-03
 
-- Tool approvals now claim the approval record one request at a time, preventing duplicate requests from both running the tool.
-- Duplicate answers to an already-claimed approval are refused instead of re-running the model.
-- Approvals require an explicit decision: `true`/`false`, `{ approved: boolean }`, or a cancelled entry.
-- Tools can declare a value schema via `approvalValues` and read the value an approval was answered with.
-- A denial may carry any value; the value schema only applies to approvals.
-- Agents without `initialState` now run successfully; the client's `{}` is recorded instead of failing with RUN_ERROR.
-- A null state set by an agent is recorded as null rather than falling back to `{}`.
-- Value validation runs on the request's answers before claiming, so stale retries no longer call the validator.
+- Tools can opt in to value-bearing approvals with `approvalValues` and read the validated value with `run.approvalValue(toolCallId)`. The interrupt advertises the value schema. A `jsonSchema()` used with `approvalValues` must provide a runtime `validate` function.
+- An explicit affirmative decision is still required to run a tool. The value schema applies to approvals. Denials and cancellations may omit the value. Any accompanying value is ignored.
+- Requests sharing an approval store claim pending approvals one at a time. If another request claims an approval while a resume is in progress, the losing request returns `INVALID_RESUME` before the model or tool runs.
+- When an approval store is configured, only answers matching a pending approval reach the value validator.
+- Agents without `initialState` now record the client's `{}` state and can finish the run.
+- An explicit `null` state is recorded as `null`.
 
 ### Breaking changes
 
-- Approval answers now require an explicit decision; a bare value, null, missing payload, or misspelled decision is refused with INVALID_RESUME.
-- Previously any non-no payload approved a call; now only `false`, `{ approved: false }`, or a cancelled entry denies, and other answers approve and pass the value to the tool.
-- A value schema without `validate` (a bare `jsonSchema()`) is refused.
-- Duplicate or late answers to a claimed approval now return INVALID_RESUME.
+- An affirmative approval carrying `value` now returns `INVALID_RESUME` when the tool has no `approvalValues` schema. In `0.1.0`, that field was ignored.
 
 ## 0.1.0 — 2026-11-17
 
