@@ -160,6 +160,10 @@ func TestJSONDecoderOptionsAndBatchContracts(t *testing.T) {
 	limited := NewJSONDecoderWithConcurrencyLimit(&encoding.DecodingOptions{ValidateEvents: false}, 1)
 	decoded, err = limited.DecodeMultiple(context.Background(), batchData)
 	require.NoError(t, err, "batch admission must not exhaust its own MaxConcurrent=1")
+	require.Len(t, decoded, len(batch))
+	for i := range decoded {
+		require.Equal(t, batch[i].Type(), decoded[i].Type())
+	}
 	_, err = NewJSONDecoder(&encoding.DecodingOptions{ValidateEvents: false, MaxSize: 1}).Decode(context.Background(), data)
 	require.Error(t, err)
 

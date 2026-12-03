@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -217,7 +218,9 @@ func TestValidateSequenceSuspendedSubagentCanResume(t *testing.T) {
 		NewRunStartedEvent("thread", "run-1"),
 		NewSubagentStartedEvent("sub", "researcher"),
 		NewSubagentFinishedEvent("sub", WithSubagentSuspendedOutcome([]string{"interrupt"})),
-		NewRunFinishedEvent("thread", "run-1"),
+		NewRunFinishedEventWithOptions("thread", "run-1", WithInterruptOutcome([]types.Interrupt{
+			{ID: "interrupt", Reason: "approval", SubagentRunID: "sub"},
+		})),
 		NewRunStartedEvent("thread", "run-2"),
 		NewSubagentStartedEvent("sub", "researcher"),
 		NewSubagentFinishedEvent("sub", WithSubagentSuccessOutcome()),

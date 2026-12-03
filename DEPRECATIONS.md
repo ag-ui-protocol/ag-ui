@@ -27,6 +27,13 @@ non-lossy binary upgrade for a modern peer is silent).
 `SUPPRESS_TRANSFORMATION_WARNINGS=true` silences the warnings, not the
 conversions.
 
+The Go SDK also retains its exported `THINKING_*` types for compatibility.
+`EventFromJSON`, `EventDecoder`, and the Go JSON codec return those legacy Go
+types without translating them to `REASONING_*`. These Go compatibility APIs
+do not add event variants to the canonical 1.0 contract. Current producers
+should emit `REASONING_*`; applications translating legacy Go events must
+perform that conversion explicitly.
+
 | Deprecated shape                                                                            | Replacement                                                                                                               | Shim                                                                  | Expires    |
 | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ---------- |
 | `THINKING_START` event                                                                      | `REASONING_START`                                                                                                         | inbound boundary (and `BackwardCompatibility_0_0_45` for gated flows) | 2027-09-17 |
