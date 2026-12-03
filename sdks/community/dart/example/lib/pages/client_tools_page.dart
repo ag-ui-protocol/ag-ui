@@ -242,6 +242,7 @@ class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
   }
 
   Stream<BaseEvent> _run() {
+    beginRun();
     _runCompleted = false;
     _priorRunMessageIds = messages.map((message) => message.id).toSet();
     _snapshotCoveredMessageIds.clear();
