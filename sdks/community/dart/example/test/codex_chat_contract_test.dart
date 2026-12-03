@@ -267,6 +267,59 @@ void main() {
       await _waitUntil(() => !state.busy);
     },
   );
+  test(
+    'new conversation clears a failed partial stream before a chunk-only reply',
+    () async {
+      final service = _HeldCancellationService();
+      service.releaseCancellation.complete();
+      final state = ClientToolsPageState(
+        endpoint: EndpointConfig.codexEndpoints.single,
+        service: service,
+      );
+      addTearDown(() async {
+        state.dispose();
+        for (final run in service.runs) {
+          await run.close();
+        }
+      });
+      state.sendMessage('First');
+      await _waitUntil(() => service.runs.length == 1);
+      service.runs.first.add(TextMessageStartEvent(messageId: 'old'));
+      service.runs.first.add(
+        TextMessageContentEvent(messageId: 'old', delta: 'Partial old reply'),
+      );
+      service.runs.first.add(
+        RunErrorEvent(message: 'Failed', code: 'SESSION_FAILED'),
+      );
+      await _waitUntil(() => !state.busy);
+      expect(
+        state.messages.any((message) => message.content == 'Partial old reply'),
+        isTrue,
+      );
+      state.newConversation();
+      state.sendMessage('Fresh');
+      await _waitUntil(() => service.runs.length == 2);
+      service.runs.last.add(
+        TextMessageChunkEvent(messageId: 'fresh', delta: 'Fresh chunk'),
+      );
+      service.runs.last.add(TextMessageEndEvent(messageId: 'fresh'));
+      service.runs.last.add(
+        RunFinishedEvent(threadId: 'fresh', runId: 'fresh'),
+      );
+      await service.runs.last.close();
+      await _waitUntil(() => !state.busy);
+      expect(
+        state.messages.any((message) => message.content == 'Fresh chunk'),
+        isTrue,
+      );
+      expect(
+        state.messages.any(
+          (message) => message.content.contains('Partial old'),
+        ),
+        isFalse,
+      );
+    },
+  );
 }
 
 Future<void> _waitUntil(bool Function() ready) async {

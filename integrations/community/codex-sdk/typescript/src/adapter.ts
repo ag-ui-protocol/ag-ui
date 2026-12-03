@@ -188,7 +188,10 @@ export class CodexAgentAdapter extends AbstractAgent {
           });
           const nativeId = record?.nativeId;
           if (controller.signal.aborted) throw controller.signal.reason;
-          sdk = await createCodex(this.config.codexOptions ?? {});
+          sdk = await createCodex(
+            this.config.codexOptions ?? {},
+            this.config.onError,
+          );
           controller.signal.addEventListener("abort", beginDisposal, {
             once: true,
           });

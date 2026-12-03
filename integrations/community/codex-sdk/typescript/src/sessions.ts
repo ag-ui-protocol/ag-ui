@@ -11,6 +11,7 @@ export interface CodexSessionStore {
   get(threadId: string): CodexSessionRecord | undefined;
   set(threadId: string, record: CodexSessionRecord): void;
   delete(threadId: string): void;
+  /** A throwing release must retain ownership and make any ready record unavailable until host recovery. It must never unlock and then throw. Earlier writes may already have persisted; failure is not a rollback guarantee. */
   release(threadId: string): void;
 }
 

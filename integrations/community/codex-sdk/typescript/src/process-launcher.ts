@@ -1,12 +1,49 @@
 #!/usr/bin/env node
 import { spawn, type ChildProcess } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { connect } from "node:net";
 
 const configPath = process.env.AG_UI_CODEX_LAUNCH;
 if (!configPath) throw new Error("Missing Codex launch configuration.");
 const config: { executable: string; args: string[]; socketPath: string } =
   JSON.parse(readFileSync(configPath, "utf8"));
+
+function onlyZombiesRemain(group: number): boolean {
+  if (process.platform !== "linux") return false;
+  try {
+    const entries = readdirSync("/proc");
+    if (entries.length > 10000) return false;
+    let found = false;
+    for (const pid of entries) {
+      if (!/^\d+$/.test(pid)) continue;
+      let stat: string;
+      try {
+        stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          "code" in error &&
+          error.code === "ENOENT"
+        )
+          continue;
+        return false;
+      }
+      const fields = stat
+        .slice(stat.lastIndexOf(")") + 1)
+        .trim()
+        .split(/\s+/);
+      const processGroup = Number(fields[2]);
+      if (fields.length < 3 || !Number.isSafeInteger(processGroup))
+        return false;
+      if (processGroup !== group) continue;
+      if (fields[0] !== "Z") return false;
+      found = true;
+    }
+    return found;
+  } catch {
+    return false;
+  }
+}
 
 if (process.argv[2] === "--owned-group") {
   const environment = { ...process.env };
@@ -75,7 +112,14 @@ if (process.argv[2] === "--owned-group") {
     stopping = true;
     if (!child || finished) return;
     if (child.connected) child.send("stop", () => {});
-    deadline ??= setTimeout(() => finish(false), 2500);
+    deadline ??= setTimeout(
+      () =>
+        finish(
+          !groupExists() ||
+            (child?.pid !== undefined && onlyZombiesRemain(child.pid)),
+        ),
+      2500,
+    );
   }
   for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, stop);
   owner.on("data", () => stop());
@@ -120,7 +164,14 @@ if (process.argv[2] === "--owned-group") {
       poll = setInterval(() => {
         if (!groupExists()) finish(true);
       }, 10);
-      deadline ??= setTimeout(() => finish(false), 2500);
+      deadline ??= setTimeout(
+        () =>
+          finish(
+            !groupExists() ||
+              (child?.pid !== undefined && onlyZombiesRemain(child.pid)),
+          ),
+        2500,
+      );
     });
   });
 }

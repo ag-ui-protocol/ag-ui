@@ -108,6 +108,27 @@ for (const Adapter of [EsmAdapter, CjsAdapter]) {
 }
 `,
   );
+  await copyFile(
+    join(root, "scripts/stdin-consumer.mjs"),
+    join(consumer, "stdin.mjs"),
+  );
+  assert.match(
+    await readFile(
+      join(
+        consumer,
+        "node_modules/@ag-ui/codex-sdk/licenses/openai-codex-sdk-LICENSE",
+      ),
+      "utf8",
+    ),
+    /Apache License/,
+  );
+  assert.match(
+    await readFile(
+      join(consumer, "node_modules/@ag-ui/codex-sdk/THIRD_PARTY_NOTICES.md"),
+      "utf8",
+    ),
+    /0\.167\.1/,
+  );
   for (const scope of ["normal", "esm"]) {
     const temporaryRoot = join(directory, `tmp-${scope}`);
     await mkdir(temporaryRoot);
@@ -117,7 +138,12 @@ for (const Adapter of [EsmAdapter, CjsAdapter]) {
         JSON.stringify({ type: "module" }),
       );
     }
-    for (const script of ["esm.mjs", "commonjs.cjs", "formats.mjs"]) {
+    for (const script of [
+      "esm.mjs",
+      "commonjs.cjs",
+      "formats.mjs",
+      "stdin.mjs",
+    ]) {
       execFileSync(process.execPath, [script], {
         cwd: consumer,
         env: {

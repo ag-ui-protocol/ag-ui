@@ -1,5 +1,6 @@
 import {
   mkdtemp,
+  mkdir,
   chmod,
   symlink,
   copyFile,
@@ -28,17 +29,20 @@ afterEach(async () => {
     );
   }
 });
-async function client() {
+async function client(onError?: (error: unknown) => void) {
   const directory = await mkdtemp(join(tmpdir(), "ag-ui-codex-sdk-"));
   directories.push(directory);
-  const codex = await createCodex({
-    codexPathOverride: resolve("examples/testing/codex-exec.mjs"),
-    env: {
-      PATH: process.env.PATH ?? "",
-      CODEX_TEST_MODE: "1",
-      CODEX_FIXTURE_DIR: directory,
+  const codex = await createCodex(
+    {
+      codexPathOverride: resolve("examples/testing/codex-exec.mjs"),
+      env: {
+        PATH: process.env.PATH ?? "",
+        CODEX_TEST_MODE: "1",
+        CODEX_FIXTURE_DIR: directory,
+      },
     },
-  });
+    onError,
+  );
   clients.push(codex);
   return { codex, directory };
 }
@@ -76,6 +80,33 @@ describe.each(["normal", "ESM-scoped"])(
       await expect(drain()).rejects.toThrow();
       expect(await readFile(victim, "utf8")).toBe("unchanged");
     });
+    it.skipIf(process.getuid?.() === 0)(
+      "reports file removal failure without rejecting confirmed process cleanup",
+      async () => {
+        const diagnostics = vi.fn();
+        const { codex } = await client(diagnostics);
+        for await (const event of (
+          await codex.startThread().runStreamed("Hello")
+        ).events)
+          void event;
+        const name = (await readdir(temporaryRoot)).find((entry) =>
+          entry.startsWith("ag-ui-codex-process-"),
+        );
+        if (!name) throw new Error("Missing private launcher directory");
+        const directory = join(temporaryRoot, name);
+        const locked = join(directory, "locked");
+        await mkdir(locked);
+        await writeFile(join(locked, "file"), "fixture");
+        await chmod(locked, 0o000);
+        try {
+          await expect(codex.dispose?.()).resolves.toBeUndefined();
+          expect(diagnostics).toHaveBeenCalledOnce();
+        } finally {
+          await chmod(locked, 0o700);
+          await rm(directory, { recursive: true, force: true });
+        }
+      },
+    );
     it("launches lazily and resumes the native conversation with fresh input", async () => {
       const { codex, directory } = await client();
       const first = codex.startThread({ sandboxMode: "read-only" });

@@ -195,6 +195,7 @@ class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
 
   void newConversation() {
     if (_busy || _resolving || disposed) return;
+    endStreaming();
     _threadId = _newThreadId();
     _history.clear();
     messages.clear();

@@ -89,6 +89,9 @@ export class CodexEventTranslator {
             "Codex returned an invalid item.",
           );
         }
+        const wireItem: unknown = item;
+        if (isRecord(wireItem) && wireItem.type === "collab_tool_call")
+          return [];
         const previousKind = this.seen.get(item.id);
         if (previousKind && previousKind !== item.type) {
           throw new CodexAdapterError(

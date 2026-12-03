@@ -10,7 +10,9 @@
     "dist/**",
     "README.md",
     "LICENSE",
-    "examples/README.md"
+    "examples/README.md",
+    "licenses/**",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "keywords": [
     "ag-ui",

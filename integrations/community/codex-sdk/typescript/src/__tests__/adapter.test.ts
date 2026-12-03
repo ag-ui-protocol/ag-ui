@@ -627,19 +627,45 @@ describe("CodexAgentAdapter", () => {
         ),
       );
       for (const event of events) EventSchemas.parse(event);
-      expect(
-        events.filter(
-          (event) =>
-            event.type ===
-            (kind === "reasoning"
-              ? EventType.REASONING_MESSAGE_END
-              : EventType.TEXT_MESSAGE_END),
-        ),
-      ).toHaveLength(1);
-      if (kind === "reasoning")
-        expect(
-          events.filter((event) => event.type === EventType.REASONING_END),
-        ).toHaveLength(1);
+      const messageStart = events.find(
+        (event) =>
+          event.type ===
+          (kind === "reasoning"
+            ? EventType.REASONING_MESSAGE_START
+            : EventType.TEXT_MESSAGE_START),
+      );
+      if (!messageStart || !("messageId" in messageStart))
+        throw new Error("Missing observed message start");
+      const messageEnds = events.filter(
+        (event) =>
+          event.type ===
+          (kind === "reasoning"
+            ? EventType.REASONING_MESSAGE_END
+            : EventType.TEXT_MESSAGE_END),
+      );
+      expect(messageEnds).toEqual([
+        expect.objectContaining({ messageId: messageStart.messageId }),
+      ]);
+      if (kind === "reasoning") {
+        const reasoningStart = events.find(
+          (event) => event.type === EventType.REASONING_START,
+        );
+        if (!reasoningStart || !("messageId" in reasoningStart))
+          throw new Error("Missing observed reasoning start");
+        const reasoningEnds = events.filter(
+          (event) => event.type === EventType.REASONING_END,
+        );
+        expect(reasoningEnds).toEqual([
+          expect.objectContaining({ messageId: reasoningStart.messageId }),
+        ]);
+        const messageEnd = messageEnds[0];
+        const reasoningEnd = reasoningEnds[0];
+        if (!messageEnd || !reasoningEnd)
+          throw new Error("Missing observed lifecycle end");
+        expect(events.indexOf(messageEnd)).toBeLessThan(
+          events.indexOf(reasoningEnd),
+        );
+      }
       expect(JSON.stringify(events)).not.toContain("unseen");
       expect(terminal(events)[0]).toMatchObject({
         outcome: { type: "cancelled" },
@@ -718,5 +744,23 @@ describe("CodexAgentAdapter", () => {
     expect(() => store.acquire("thread")).toThrow("already active");
     agent.abortRun();
     expect(signal?.aborted).toBe(false);
+  });
+  it("keeps a conforming throwing release unavailable even when the ready write persisted", async () => {
+    const store = new MemoryCodexSessionStore();
+    const set = store.set.bind(store);
+    vi.spyOn(store, "set").mockImplementation((id, record) => {
+      if (record.status === "failed")
+        throw new Error("recovery write unavailable");
+      set(id, record);
+    });
+    vi.spyOn(store, "release").mockImplementation(() => {
+      throw new Error("release unavailable");
+    });
+    const events = await collect(
+      new CodexAgentAdapter({ sessionStore: store }),
+    );
+    expect(terminal(events)[0]).toMatchObject({ code: "SESSION_STORE_ERROR" });
+    expect(store.get("thread")?.status).toBe("ready");
+    expect(() => store.acquire("thread")).toThrow("already active");
   });
 });

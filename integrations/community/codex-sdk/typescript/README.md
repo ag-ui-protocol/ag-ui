@@ -96,3 +96,11 @@ The default scratch workspace requires Git on `PATH`. Set `CODEX_WORKING_DIRECTO
 User content must be a plain string; content-part arrays are rejected with `UNSUPPORTED_CONTENT`. The adapter reports token usage for new native threads only. The adapter cannot establish per-run usage from resumed CLI counts, so it omits them.
 
 Custom `CodexSessionStore` methods must be synchronous. `acquire()` grants exclusive access or throws before returning, and writes complete before returning. Async stores are not supported. Stable package publication is deferred until its first release is approved.
+
+The published build bundles the pinned official SDK with one guarded stdin error listener so cancellation during a large startup write cannot terminate the host. The build fails if the pinned entry, version or expected source declarations drift. `THIRD_PARTY_NOTICES.md` identifies the modification and the included Apache license.
+
+Native `collab_tool_call` progress is ignored because this adapter exposes text chat rather than AG-UI subagent state. It does not expose native subagent prompts or state messages.
+
+Confirmed process cleanup and temporary-file removal are separate. A file removal failure is sent to the optional host `onError` callback and does not keep a cleaned thread leased. On Linux, a remaining process group containing only zombies has no runnable work and may complete cleanup; only `ESRCH` proves the group itself is gone. Unreadable or uncertain group state remains a cleanup failure. Container init processes should reap exited descendants.
+
+A custom store that throws from `release()` must retain ownership and keep the record unavailable until host recovery. It must not unlock and then throw. Earlier writes may already be persisted; `SESSION_STORE_ERROR` is not a rollback guarantee. The adapter attempts to mark the session failed while ownership is retained.

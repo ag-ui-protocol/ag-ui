@@ -61,7 +61,7 @@ mixin AgUiEventHandling on ChangeNotifier {
       return true;
     }
     if (event is TextMessageEndEvent) {
-      _endStreaming();
+      endStreaming();
       return true;
     }
     if (event is ReasoningStartEvent) {
@@ -115,7 +115,7 @@ mixin AgUiEventHandling on ChangeNotifier {
     messages[i] = _streaming!;
   }
 
-  void _endStreaming() {
+  void endStreaming() {
     final s = _streaming;
     if (s == null) return;
     final i = messages.indexOf(s);

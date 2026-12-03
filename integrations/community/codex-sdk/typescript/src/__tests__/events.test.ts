@@ -546,4 +546,40 @@ describe("CodexEventTranslator", () => {
       content: "Recovered",
     });
   });
+  it("ignores native collaboration progress without leaking prompts or blocking a reply", () => {
+    const translator = new CodexEventTranslator({ runId: "run" });
+    for (const type of ["item.started", "item.updated", "item.completed"]) {
+      expect(
+        translator.push(
+          JSON.parse(
+            JSON.stringify({
+              type,
+              item: {
+                id: "collab",
+                type: "collab_tool_call",
+                tool: "spawn_agent",
+                sender_thread_id: "native",
+                receiver_thread_ids: ["child"],
+                prompt: "PRIVATE",
+                agents_states: {},
+                status: "in_progress",
+              },
+            }),
+          ),
+        ),
+      ).toEqual([]);
+    }
+    translator.push(completed(message("reply", "Answer")));
+    translator.push(terminal);
+    expect(translator.finish().assistantMessages[0]).toMatchObject({
+      content: "Answer",
+    });
+    expect(() =>
+      new CodexEventTranslator({ runId: "bad" }).push(
+        JSON.parse(
+          '{"type":"item.started","item":{"type":"command_execution","id":"bad","status":"wrong"}}',
+        ),
+      ),
+    ).toThrow();
+  });
 });

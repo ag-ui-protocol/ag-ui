@@ -15,7 +15,10 @@ const localRequire = createRequire(
   typeof __filename === "string" ? __filename : import.meta.url,
 );
 
-export async function createCodex(options: CodexOptions): Promise<CodexClient> {
+export async function createCodex(
+  options: CodexOptions,
+  onError?: (error: unknown) => void,
+): Promise<CodexClient> {
   if (process.platform === "win32")
     throw new Error(
       "Codex process supervision currently requires a POSIX host.",
@@ -129,8 +132,13 @@ export async function createCodex(options: CodexOptions): Promise<CodexClient> {
       if (timer) clearTimeout(timer);
       for (const socket of sockets) socket.destroy();
       const removal = rm(directory, { recursive: true, force: true });
-      if (failed) await removal.catch(() => {});
-      else await removal;
+      await removal.catch((error: unknown) => {
+        if (!failed) {
+          try {
+            void Promise.resolve(onError?.(error)).catch(() => {});
+          } catch {}
+        }
+      });
     }
   }
   return {
