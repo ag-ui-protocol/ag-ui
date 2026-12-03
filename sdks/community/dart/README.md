@@ -460,21 +460,52 @@ void main() async {
     ],
   );
 
-  stdout.write('Assistant: ');
-  await for (final event in client.runAgent('agentic_chat', input)) {
-    if (event is TextMessageContentEvent) {
-      stdout.write(event.delta);
-    } else if (event is ToolCallStartEvent) {
-      print('\nCalling tool: ${event.toolCallName}');
-    } else if (event.eventType == EventType.runFinished) {
-      print('\nDone!');
-      break;
-    }
-  }
+  String? activeRunId;
+  RunFinishedEvent? requestedFinish;
+  String? requestedError;
 
-  await client.close();
+  stdout.write('Assistant: ');
+  try {
+    await for (final event in client.runAgent('agentic_chat', input)) {
+      if (event is RunStartedEvent) {
+        activeRunId = event.threadId == input.threadId ? event.runId : null;
+      } else if (event is RunFinishedEvent) {
+        if (event.threadId == input.threadId && event.runId == input.runId) {
+          requestedFinish = event;
+        }
+      } else if (activeRunId == input.runId) {
+        if (event is RunErrorEvent) {
+          requestedError = event.message;
+        } else if (event is TextMessageContentEvent) {
+          stdout.write(event.delta);
+        } else if (event is ToolCallStartEvent) {
+          print('\nCalling tool: ${event.toolCallName}');
+        }
+      }
+    }
+
+    if (requestedError != null) {
+      stderr.writeln('\nRun failed: $requestedError');
+      exitCode = 1;
+    } else if (requestedFinish == null) {
+      stderr.writeln('\nStream ended without the requested run completing.');
+      exitCode = 1;
+    } else if (requestedFinish.outcome is RunFinishedInterruptOutcome) {
+      print('\nRun interrupted.');
+    } else if (requestedFinish.outcome is RunFinishedCancelledOutcome) {
+      print('\nRun cancelled.');
+    } else {
+      print('\nDone!');
+    }
+  } finally {
+    await client.close();
+  }
 }
 ```
+
+The example scopes untagged `RUN_ERROR` events using `RUN_STARTED` and matches
+completion to the requested thread and run. It reports the result after the
+SDK stream ends, subject to the bounded terminal-drain policy described above.
 
 ## Migrating from 0.1.0
 
