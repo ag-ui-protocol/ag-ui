@@ -5,11 +5,13 @@ on:
     branches: [main]
     paths:
       - "sdks/community/go/**"
+      - "integrations/community/genkit/go/**"
       - ".github/workflows/unit-go-sdk.yml"
   pull_request:
     branches: [main]
     paths:
       - "sdks/community/go/**"
+      - "integrations/community/genkit/go/**"
       - ".github/workflows/unit-go-sdk.yml"
 
 permissions:
@@ -18,6 +20,11 @@ permissions:
 jobs:
   go:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      GOWORK: "off"
 
     steps:
       - name: Checkout code
@@ -40,7 +47,8 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
-          go-version: "1.24.4"
+          go-version-file: sdks/community/go/go.mod
+          cache: false
 
       - name: Setup Go module cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
@@ -52,10 +60,57 @@ jobs:
           restore-keys: |
             ${{ steps.fork-check.outputs.prefix }}${{ runner.os }}-go-
 
+      - name: Check module tidiness
+        working-directory: sdks/community/go
+        run: go mod tidy -diff
+
       - name: Download dependencies
         working-directory: sdks/community/go
         run: go mod download
 
-      - name: Run tests
+      - name: Build, test, and vet
         working-directory: sdks/community/go
-        run: go test ./... -v
+        run: |
+          go build ./...
+          go test ./... -v
+          go vet ./...
+
+  go-consumers:
+    name: go / ${{ matrix.module.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      GOWORK: "off"
+    strategy:
+      fail-fast: false
+      matrix:
+        module:
+          - name: example client
+            path: sdks/community/go/example/client
+          - name: genkit
+            path: integrations/community/genkit/go/genkit
+    defaults:
+      run:
+        working-directory: ${{ matrix.module.path }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up module Go toolchain
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: ${{ matrix.module.path }}/go.mod
+          cache-dependency-path: |
+            sdks/community/go/go.sum
+            ${{ matrix.module.path }}/go.sum
+      - name: Verify module
+        run: |
+          go mod tidy -diff
+          go mod download
+          go build ./...
+          go test ./...
+          go test -race ./...
+          go vet ./...
