@@ -329,10 +329,11 @@ What a client sees of the harness's own features:
 - **Approvals** (`interventions="ask"`, `"smart"`, or a policy) arrive as
   `tool_call` approval interrupts; see
   [Approvals from Strands' own gate](#approvals-from-strands-own-gate).
-  The harness's gate decides about every tool, the ones a client sends with a
-  run included. Where the client asks about its own tools itself, pass
-  `StrandsHarnessAgent(..., gate_client_tools=False)`: a client's tool then goes
-  straight to the client, and the gate decides about the harness's tools only.
+  The harness's gate decides about the harness's own tools. A tool the client
+  sends with a run goes straight to the client, without a question: it runs
+  there, and a client runs it as soon as it is shown the call, so an approval
+  asked for on the server would be answered after the fact. Ask about a client's
+  tool in the client.
 - **Subagents** run in the background by default; see
   [Background tasks](#background-tasks). The delegate's own steps are not
   streamed, because the SDK runs a background task outside the parent's stream.
@@ -759,6 +760,13 @@ Only the gate as the SDK ships it is mapped. A gate built with a custom
 stays a generic interrupt and its `evaluate` receives the `{"response": ...}`
 envelope described above, as before. So does a gate on a node of a multi-agent
 orchestrator. A gate with an inline `ask` callback never pauses the run at all.
+
+A `HumanInTheLoop` you put on a plain `StrandsAgent` asks about every tool the
+agent has, the ones a client sends with a run included. That does not hold a
+client's tool back: the call is streamed before the gate asks, and a client
+(CopilotKit, for one) runs a frontend tool when it is shown the call, while the
+approval is still open. Name the client's tools in the gate's `allowed_tools`
+and ask about them in the client. `StrandsHarnessAgent` does this for you.
 
 ### Persistence and proxy-tool boundaries
 

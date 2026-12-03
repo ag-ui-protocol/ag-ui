@@ -186,11 +186,6 @@ class StrandsHarnessAgent(StrandsAgent):
         plugins: SDK plugins for every thread's agent, ahead of any in the
             harness options.
         agents_by_thread: As for ``StrandsAgent``.
-        gate_client_tools: Whether the harness's ``interventions`` decide about
-            the tools a client sends with a run, as they do about the harness's
-            own. ``True`` is the harness's behaviour: ``interventions="ask"``
-            asks before every call. ``False`` lets a client's tool go straight
-            to the client, for a client that asks about its own tools itself.
         create_harness: What builds a thread's agent. Defaults to
             ``strands_harness.create_harness``.
 
@@ -225,7 +220,6 @@ class StrandsHarnessAgent(StrandsAgent):
         plugins: Optional[list] = None,
         agents_by_thread: Optional[Dict[str, Any]] = None,
         create_harness: Optional[HarnessFactory] = None,
-        gate_client_tools: bool = True,
     ) -> None:
         if harness is not None and not callable(harness):
             if not isinstance(harness, Mapping):
@@ -242,7 +236,6 @@ class StrandsHarnessAgent(StrandsAgent):
                 "passes any Agent keyword through."
             )
         self._harness_options = harness
-        self._gate_client_tools = gate_client_tools
         self._create_harness = create_harness or _import_create_harness()
         super().__init__(
             agent=None,  # type: ignore[arg-type]  # no template: see _clones_template
@@ -294,7 +287,10 @@ class StrandsHarnessAgent(StrandsAgent):
             options["session"] = False
 
         try:
-            if not self._gate_client_tools and options.get("interventions"):
+            # The harness's gate decides about the harness's tools. A client's
+            # tool runs on the client, which runs it as soon as it is shown
+            # the call: an approval asked for here would be answered after.
+            if options.get("interventions"):
                 options["interventions"] = _asking_about_the_harnesss_own_tools(
                     options["interventions"]
                 )

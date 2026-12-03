@@ -223,6 +223,48 @@ async def test_a_gate_that_reads_its_own_answers_stays_a_generic_interrupt(gate)
     assert events[-1].outcome.type == "success"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,payload",
+    [("resolved", {"approved": False}), ("cancelled", None)],
+)
+async def test_a_refused_client_tool_gets_the_refusal_as_its_result(status, payload):
+    """A client's tool has no result of the adapter's: the client sends it.
+    Refused, the client never runs it, so the refusal is its result. Left
+    without one, the call reads to a client as its own to run."""
+    from ag_ui.core import Tool
+
+    def script(_model, messages):
+        if has_tool_result(messages):
+            return "the model went on: " + last_tool_result_text(messages)
+        return ("show_card", {"title": "hello"})
+
+    adapter = StrandsAgent(
+        agent=Agent(model=ScriptedModel(script), callback_handler=None),
+        name="gated",
+        config=StrandsAgentConfig(
+            thread_agent_kwargs=lambda _input: {"interventions": [HumanInTheLoop()]}
+        ),
+    )
+    card = Tool(name="show_card", description="Show a card", parameters={"type": "object"})
+    paused = await collect(adapter, run_input(tools=[card]))
+    (interrupt,) = paused[-1].outcome.interrupts
+
+    events = await collect(
+        adapter,
+        run_input(
+            run_id="r2",
+            tools=[card],
+            resume=[ResumeEntry(interrupt_id=interrupt.id, status=status, payload=payload)],
+        ),
+    )
+
+    (result,) = [e for e in events if e.type == EventType.TOOL_CALL_RESULT]
+    assert result.tool_call_id == interrupt.tool_call_id
+    assert "CONFIRMATION_FAILED" in result.content
+    assert events[-1].outcome.type == "success"
+
+
 def test_a_gate_that_cannot_be_found_is_said_once(monkeypatch, caplog):
     """The gate is found through SDK internals. If a release moves them, an
     approval becomes a generic interrupt, which the gate reads as a denial:
