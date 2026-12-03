@@ -47,6 +47,8 @@ The [Pi TypeScript example](../../../../integrations/community/pi/typescript/REA
 flutter run -d chrome --dart-define=AG_UI_BASE_URL=http://127.0.0.1:8032
 ```
 
+The Pi server binds to `127.0.0.1` by default. For a physical device, explicitly start Pi with `HOST` set to a reachable interface address and use that address in `AG_UI_BASE_URL`. The example server has no authentication; restrict access to trusted clients.
+
 Open **Agentic Chat** and ask the model to use `calculate` for `6 * 7`. Flutter executes the tool and sends its result back to Pi. In **Tool-based UI**, ask for a card titled *Pi Test*. After Flutter renders it, the server accepts the acknowledgment and ends the turn. Ask for another card to start a fresh turn. Use the paired Go server for the other demos.
 
 ## Source provenance

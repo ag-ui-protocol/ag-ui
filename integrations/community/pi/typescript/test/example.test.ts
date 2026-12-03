@@ -99,6 +99,38 @@ test("HttpAgent delivers each new prompt once and restores the preceding convers
   ]);
 });
 
+test("registered context reaches Pi without replacing the user prompt or leaking into snapshots", async (t) => {
+  const contexts = [
+    [
+      { description: "Name of the user", value: "Bob" },
+      { description: "Favorite city", value: "Paris" },
+    ],
+    [{ description: "Name of the user", value: "Alice" }],
+  ];
+  const { agent } = await fixture(
+    t,
+    contexts.map((entries) => (request: TranscriptContext) => {
+      const userText = request.messages.flatMap((message) =>
+        message.role === "user" ? [contentText(message.content)] : [],
+      );
+      for (const entry of entries) {
+        assert.ok(userText.some((text) => text.includes(entry.description) && text.includes(entry.value)));
+      }
+      assert.equal(userText.at(-1), "What is my name?");
+      if (entries[0].value === "Alice") {
+        assert.ok(!userText.some((text) => text.includes('"Bob"')));
+      }
+      return fauxAssistantMessage(`Your name is ${entries[0].value}.`);
+    }),
+  );
+  for (const [index, context] of contexts.entries()) {
+    agent.addMessage({ id: `context-user-${index}`, role: "user", content: "What is my name?" });
+    await agent.runAgent({ runId: `context-${index}`, context });
+    assert.equal(agent.messages.at(-1)?.content, `Your name is ${context[0].value}.`);
+    assert.equal(agent.messages.length, (index + 1) * 2);
+  }
+});
+
 test("HttpAgent receives a correlated native tool call and its executed result", async (t) => {
   const calls: string[] = [];
   const tool: ToolDefinition = {

@@ -181,6 +181,13 @@ test("tool calls close their arguments before the matching native results arrive
       [],
     );
   }
+
+  translator.translate({ type: "message_start", message });
+  assert.deepEqual(
+    translator.translate({ type: "message_end", message }),
+    calls,
+    "completed tool IDs can be proposed again on a later turn",
+  );
 });
 
 test("an interrupted tool proposal is absent from live events and history", () => {

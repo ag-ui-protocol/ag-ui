@@ -185,6 +185,9 @@ jobs:
         working-directory: apps/dojo/e2e
         run: pnpm install --frozen-lockfile --ignore-scripts
 
+      - name: Validate Pi endpoint configuration
+        run: pnpm exec nx run demo-viewer:test:pi-config
+
       - name: Run event trace unit tests
         working-directory: apps/dojo/e2e
         run: pnpm test:event-trace-unit

@@ -45,6 +45,13 @@ export function conversation(input: RunAgentInput, model: Model<Api>) {
   if (prompt !== undefined && !prompt.trim()) throw new Error("Expected a nonempty prompt");
 
   const sessionManager = SessionManager.inMemory();
+  if (input.context.length) {
+    sessionManager.appendCustomMessageEntry(
+      "agui-context",
+      `AG-UI context:\n${JSON.stringify(input.context)}`,
+      false,
+    );
+  }
   const pending = new Map<string, string>();
   const history = latest.role === "user" ? input.messages.slice(0, -1) : input.messages;
   for (const message of history) {

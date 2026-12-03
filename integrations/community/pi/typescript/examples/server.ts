@@ -227,6 +227,6 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
   if (!model) throw new Error("Could not register the configured model");
   createExampleServer({ modelRuntime, model }).listen(
     Number(process.env.PORT ?? 8032),
-    process.env.HOST ?? "0.0.0.0",
+    process.env.HOST ?? "127.0.0.1",
   );
 }
