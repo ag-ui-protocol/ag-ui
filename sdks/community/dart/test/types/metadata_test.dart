@@ -34,8 +34,55 @@ List<Message> _messagesForPropagation() {
   ];
 }
 
+AssistantMessage _messageWithCipherNamedData() => const AssistantMessage(
+      id: 'message',
+      content: 'hello',
+      metadata: {'encryptedValue': 'ordinary metadata'},
+      toolCalls: [
+        ToolCall(
+          id: 'call',
+          function: FunctionCall(name: 'lookup', arguments: '{}'),
+          metadata: {'encrypted_value': 'ordinary tool metadata'},
+        ),
+      ],
+    );
+
 void main() {
   group('Metadata', () {
+    test('cipher-named metadata keys do not scrub ordinary snapshots', () {
+      final event = MessagesSnapshotEvent(
+        messages: [_messageWithCipherNamedData()],
+        rawEvent: const {'provider': 'debug'},
+      );
+      expect(event.copyWith().rawEvent, {'provider': 'debug'});
+      final decoded = MessagesSnapshotEvent.fromJson(event.toJson());
+      expect(decoded.rawEvent, {'provider': 'debug'});
+      expect(decoded.messages.single.metadata, {
+        'encryptedValue': 'ordinary metadata',
+      });
+    });
+
+    test('cipher-named open input data does not scrub run input', () {
+      final event = RunStartedEvent(
+        threadId: 'thread',
+        runId: 'run',
+        input: RunAgentInput(
+          threadId: 'thread',
+          runId: 'run',
+          messages: [_messageWithCipherNamedData()],
+          tools: const [],
+          context: const [],
+          state: const {'encryptedValue': 'ordinary state'},
+          forwardedProps: const {'encrypted_value': 'ordinary properties'},
+        ),
+        rawEvent: const {'provider': 'debug'},
+      );
+      expect(event.copyWith().rawEvent, {'provider': 'debug'});
+      final decoded = RunStartedEvent.fromJson(event.toJson());
+      expect(decoded.rawEvent, {'provider': 'debug'});
+      expect(decoded.input!.state, {'encryptedValue': 'ordinary state'});
+    });
+
     test('open JSON values do not inherit token or execution integer bounds',
         () {
       final values = <String, dynamic>{
@@ -73,19 +120,23 @@ void main() {
       }
     });
 
-    test('VM roundtrips exact open JSON integers beyond the web range', () {
-      const wide = '9007199254740993';
-      final payload = jsonDecode(
-        '{"type":"RUN_FINISHED","threadId":"thread","runId":"run",'
-        '"metadata":{"wide":$wide},"rawEvent":{"wide":$wide},'
-        '"result":{"wide":$wide}}',
-      ) as Map<String, dynamic>;
-      final event = BaseEvent.fromJson(payload);
-      final encoded = jsonEncode(event.toJson());
-      expect(RegExp(wide).allMatches(encoded), hasLength(3));
-      final sse = EventEncoder().encodeSSE(event);
-      expect(const EventDecoder().decodeSSE(sse).toJson(), payload);
-    }, testOn: 'vm');
+    test(
+      'VM roundtrips exact open JSON integers beyond the web range',
+      () {
+        const wide = '9007199254740993';
+        final payload = jsonDecode(
+          '{"type":"RUN_FINISHED","threadId":"thread","runId":"run",'
+          '"metadata":{"wide":$wide},"rawEvent":{"wide":$wide},'
+          '"result":{"wide":$wide}}',
+        ) as Map<String, dynamic>;
+        final event = BaseEvent.fromJson(payload);
+        final encoded = jsonEncode(event.toJson());
+        expect(RegExp(wide).allMatches(encoded), hasLength(3));
+        final sse = EventEncoder().encodeSSE(event);
+        expect(const EventDecoder().decodeSSE(sse).toJson(), payload);
+      },
+      testOn: 'vm',
+    );
 
     test('is publicly exported and merges shallowly without mutation', () {
       final existing = <String, dynamic>{

@@ -72,6 +72,34 @@ String? _readSubagentRunId(Map<String, dynamic> json) =>
       'subagent_run_id',
     );
 
+bool _hasCipherField(Map<dynamic, dynamic> value) =>
+    value.containsKey('encryptedValue') || value.containsKey('encrypted_value');
+
+// Cipher artifacts belong to messages and their tool calls. Open metadata,
+// state and provider JSON may use the same keys as ordinary application data.
+bool _messagesHaveCipher(Iterable<dynamic> messages) {
+  for (final message in messages) {
+    if (message is! Map) {
+      continue;
+    }
+    if (_hasCipherField(message)) {
+      return true;
+    }
+    for (final key in const ['toolCalls', 'tool_calls']) {
+      final calls = message[key];
+      if (calls is! List) {
+        continue;
+      }
+      for (final call in calls) {
+        if (call is Map && _hasCipherField(call)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 // Hoisted `@Deprecated` messages: each is repeated on the class
 // declaration AND the constructor of the corresponding event type, so a
 // constant lets the planned-removal version (1.0.0) and migration target

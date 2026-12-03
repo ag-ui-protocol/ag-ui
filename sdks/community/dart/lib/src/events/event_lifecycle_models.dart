@@ -28,7 +28,9 @@ final class RunStartedEvent extends BaseEvent {
   }) : super(eventType: EventType.runStarted) {
     if (rawEvent != null &&
         input != null &&
-        containsEncryptedValue(input!.toJson())) {
+        _messagesHaveCipher(
+          input!.messages.map((message) => message.toJson()),
+        )) {
       throw AGUIValidationError(
         message:
             'Direct construction with rawEvent + cipher-bearing input.messages '
@@ -62,20 +64,10 @@ final class RunStartedEvent extends BaseEvent {
     // Auto-scrub rawEvent when any input message carries cipher data, mirroring
     // the MessagesSnapshotEvent.fromJson invariant.
     //
-    // Inspect the raw input recursively so ActivityMessage wire fields and
-    // nested ToolCall cipher values are covered before their containing models
-    // normalize the payload.
-    //
-    // Scope note: this predicate only sweeps input.messages (the structured
-    // RunAgentInput). If a malformed payload omits `input` entirely but carries
-    // encrypted material under a top-level key, that material is not caught
-    // here. The attack surface is narrow (requires a malformed payload AND an
-    // absent `input` key) and asymmetric with MessagesSnapshotEvent by design:
-    // RunStartedEvent only encrypts the input.messages path.
-    //
-    // SCRUB CONTRACT: encryptedValue / encrypted_value are the protocol's
-    // cipher-bearing keys at every nesting depth.
-    final hasCipher = inputJson != null && containsEncryptedValue(inputJson);
+    // Inspect actual message/tool-call fields before model normalization.
+    // Open state, properties and metadata remain ordinary application data.
+    final hasCipher = inputJson != null &&
+        _messagesHaveCipher(inputJson['messages'] as List<dynamic>);
     return RunStartedEvent(
       metadata: _readMetadata(json),
       threadId: JsonDecoder.requireEitherField<String>(
@@ -139,8 +131,10 @@ final class RunStartedEvent extends BaseEvent {
     final newInput =
         identical(input, kUnsetSentinel) ? this.input : input as RunAgentInput?;
     // Re-apply the fromJson cipher-scrub invariant on the resolved input.
-    final hasCipher =
-        newInput != null && containsEncryptedValue(newInput.toJson());
+    final hasCipher = newInput != null &&
+        _messagesHaveCipher(
+          newInput.messages.map((message) => message.toJson()),
+        );
     // Log in all builds (including release) when a caller passes a non-null
     // rawEvent that will be silently scrubbed. The force-to-null below is
     // the authoritative safety measure; the log helps callers diagnose

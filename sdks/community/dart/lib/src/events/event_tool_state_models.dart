@@ -554,10 +554,9 @@ final class MessagesSnapshotEvent extends BaseEvent {
     super.metadata,
     super.rawEvent,
   }) : super(eventType: EventType.messagesSnapshot) {
-    // Inspect each structured message recursively so nested ToolCall cipher
-    // values receive the same protection as message-level cipher values.
+    // Protect modeled tool-call ciphers alongside message-level artifacts.
     if (rawEvent != null &&
-        containsEncryptedValue(messages.map((m) => m.toJson()).toList())) {
+        _messagesHaveCipher(messages.map((message) => message.toJson()))) {
       throw AGUIValidationError(
         message: 'Direct construction with rawEvent + cipher-bearing messages '
             'violates the scrub invariant. Pass rawEvent: null or pre-scrub.',
@@ -604,12 +603,8 @@ final class MessagesSnapshotEvent extends BaseEvent {
     // Proxies that need the verbatim wire form should keep their own copy of
     // the raw JSON before calling fromJson.
     //
-    // Inspect rawMessages recursively so ActivityMessage wire fields and nested
-    // ToolCall cipher values are covered before model normalization.
-    //
-    // SCRUB CONTRACT: encryptedValue / encrypted_value are the protocol's
-    // cipher-bearing keys at every nesting depth.
-    final hasCipher = containsEncryptedValue(rawMessages);
+    // Inspect message/tool-call fields before normalization, including aliases.
+    final hasCipher = _messagesHaveCipher(rawMessages);
     return MessagesSnapshotEvent(
       metadata: _readMetadata(json),
       messages: messages,
@@ -648,10 +643,8 @@ final class MessagesSnapshotEvent extends BaseEvent {
     // Re-apply the fromJson cipher-scrub invariant: if any message in the
     // (possibly updated) list carries cipher data, force rawEvent to null so
     // the wire map cannot be reattached and expose encrypted content.
-    // Serialization exposes every retained nested cipher field to the same
-    // recursive predicate used by fromJson.
     final hasCipher =
-        containsEncryptedValue(newMessages.map((m) => m.toJson()).toList());
+        _messagesHaveCipher(newMessages.map((message) => message.toJson()));
     // Log in all builds (including release) when a caller passes a non-null
     // rawEvent that will be silently scrubbed. The force-to-null below is
     // the authoritative safety measure; the log helps callers diagnose
