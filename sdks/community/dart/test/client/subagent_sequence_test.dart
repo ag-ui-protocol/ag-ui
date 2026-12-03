@@ -492,6 +492,70 @@ void main() {
       expect(result.events.whereType<TextMessageChunkEvent>(), hasLength(2));
     });
 
+    test('canonical null alias fields do not invent owners or entity IDs',
+        () async {
+      final aliases = <(Map<String, dynamic>, Map<String, dynamic>, String)>[
+        (
+          {
+            'type': 'TEXT_MESSAGE_CHUNK',
+            'messageId': null,
+            'message_id': 'ghost',
+            'delta': 'text',
+            'subagentRunId': 'one',
+          },
+          {
+            'type': 'TEXT_MESSAGE_CONTENT',
+            'messageId': 'ghost',
+            'delta': 'text',
+            'subagentRunId': 'two',
+          },
+          'messageId'
+        ),
+        (
+          {
+            'type': 'TOOL_CALL_CHUNK',
+            'toolCallId': null,
+            'tool_call_id': 'ghost',
+            'toolCallName': 'lookup',
+            'subagentRunId': 'one',
+          },
+          {
+            'type': 'TOOL_CALL_ARGS',
+            'toolCallId': 'ghost',
+            'delta': '{}',
+            'subagentRunId': 'two',
+          },
+          'toolCallId'
+        ),
+      ];
+      for (final (opener, continuation, key) in aliases) {
+        final result = await _consume([opener, continuation, _runFinished]);
+        expect(result.errors, isEmpty);
+        expect(result.events.first.toJson().containsKey(key), isFalse);
+      }
+      final attribution = await _consume([
+        {
+          'type': 'TEXT_MESSAGE_START',
+          'messageId': 'm',
+          'role': 'assistant',
+          'subagentRunId': null,
+          'subagent_run_id': 'phantom',
+        },
+        {
+          'type': 'TEXT_MESSAGE_CONTENT',
+          'messageId': 'm',
+          'delta': 'text',
+          'subagentRunId': 'phantom',
+        },
+        _runFinished,
+      ]);
+      expect(attribution.errors, hasLength(1));
+      expect(
+        attribution.events.first.toJson().containsKey('subagentRunId'),
+        isFalse,
+      );
+    });
+
     test('later runs and concurrent requests may reuse invocation IDs',
         () async {
       final frames = [_start('child'), _finish('child'), _runFinished];
