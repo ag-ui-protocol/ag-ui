@@ -554,25 +554,27 @@ func TestMessageContentActivity(t *testing.T) {
 	assert.False(t, ok)
 }
 
-func TestToolMetadataWirePresence(t *testing.T) {
-	for _, extra := range []string{"", `,"metadata":{}`, `,"metadata":{"nested":[null,false,0]}`} {
-		t.Run(extra, func(t *testing.T) {
-			raw := `{"name":"tool","description":"","parameters":{}` + extra + `}`
-			var tool Tool
-			require.NoError(t, json.Unmarshal([]byte(raw), &tool))
-			for _, value := range []any{tool, &tool, []Tool{tool}} {
-				encoded, err := json.Marshal(value)
-				require.NoError(t, err)
-				want := raw
-				if _, ok := value.([]Tool); ok {
-					want = "[" + raw + "]"
+func TestToolOptionalWirePresence(t *testing.T) {
+	for _, parameters := range []string{"", `,"parameters":{}`, `,"parameters":false`} {
+		for _, metadata := range []string{"", `,"metadata":{}`, `,"metadata":{"nested":[null,false,0]}`} {
+			raw := `{"name":"tool","description":""` + parameters + metadata + `}`
+			t.Run(raw, func(t *testing.T) {
+				var tool Tool
+				require.NoError(t, json.Unmarshal([]byte(raw), &tool))
+				for _, value := range []any{tool, &tool, []Tool{tool}} {
+					encoded, err := json.Marshal(value)
+					require.NoError(t, err)
+					want := raw
+					if _, ok := value.([]Tool); ok {
+						want = "[" + raw + "]"
+					}
+					assert.JSONEq(t, want, string(encoded))
 				}
-				assert.JSONEq(t, want, string(encoded))
-			}
-			caps := AgentCapabilities{Tools: &ToolsCapabilities{Items: &[]Tool{tool}}}
-			encoded, err := json.Marshal(caps)
-			require.NoError(t, err)
-			assert.JSONEq(t, `{"tools":{"items":[`+raw+`]}}`, string(encoded))
-		})
+				caps := AgentCapabilities{Tools: &ToolsCapabilities{Items: &[]Tool{tool}}}
+				encoded, err := json.Marshal(caps)
+				require.NoError(t, err)
+				assert.JSONEq(t, `{"tools":{"items":[`+raw+`]}}`, string(encoded))
+			})
+		}
 	}
 }

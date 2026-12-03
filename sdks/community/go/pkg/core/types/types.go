@@ -264,7 +264,7 @@ type Tool struct {
 	// Description describes what the tool does.
 	Description string `json:"description"`
 	// Parameters contains the JSON Schema for the tool parameters.
-	Parameters any `json:"parameters"`
+	Parameters any `json:"parameters,omitempty"`
 	// Metadata is optional arbitrary tool metadata (e.g. an A2UI schema).
 	Metadata Metadata `json:"metadata,omitempty"`
 }
