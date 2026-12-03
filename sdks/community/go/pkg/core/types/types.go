@@ -2,6 +2,7 @@
 package types
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 )
@@ -200,6 +201,52 @@ type Message struct {
 	// SubagentRunID attributes this message to a subagent invocation.
 	// Empty when the message comes from the root agent.
 	SubagentRunID string `json:"subagentRunId,omitempty"`
+
+	// These flags retain explicit empty optional wire members without changing
+	// the public field types. Message already contains ToolCalls, so the type is
+	// not comparable and these flags do not alter comparable-value semantics.
+	errorExplicitEmpty          bool
+	encryptedValueExplicitEmpty bool
+	subagentRunIDExplicitEmpty  bool
+}
+
+// MarshalJSON preserves explicit empty optional fields and discriminator-
+// required empty fields while retaining omitempty behavior for Go literals.
+func (m Message) MarshalJSON() ([]byte, error) {
+	type messageAlias Message
+	var errorValue, encryptedValue, subagentRunID *string
+	if m.Error != "" || m.errorExplicitEmpty {
+		errorValue = &m.Error
+	}
+	if m.EncryptedValue != "" || m.encryptedValueExplicitEmpty {
+		encryptedValue = &m.EncryptedValue
+	}
+	if m.SubagentRunID != "" || m.subagentRunIDExplicitEmpty {
+		subagentRunID = &m.SubagentRunID
+	}
+	var toolCalls *[]ToolCall
+	if m.ToolCalls != nil {
+		toolCalls = &m.ToolCalls
+	}
+	var toolCallID, activityType *string
+	if m.Role == RoleTool || m.ToolCallID != "" {
+		toolCallID = &m.ToolCallID
+	}
+	if m.Role == RoleActivity || m.ActivityType != "" {
+		activityType = &m.ActivityType
+	}
+	return json.Marshal(struct {
+		messageAlias
+		ToolCalls      *[]ToolCall `json:"toolCalls,omitempty"`
+		ToolCallID     *string     `json:"toolCallId,omitempty"`
+		ActivityType   *string     `json:"activityType,omitempty"`
+		Error          *string     `json:"error,omitempty"`
+		EncryptedValue *string     `json:"encryptedValue,omitempty"`
+		SubagentRunID  *string     `json:"subagentRunId,omitempty"`
+	}{
+		messageAlias: messageAlias(m), ToolCalls: toolCalls, ToolCallID: toolCallID, ActivityType: activityType,
+		Error: errorValue, EncryptedValue: encryptedValue, SubagentRunID: subagentRunID,
+	})
 }
 
 // UnmarshalJSON implements json.Unmarshaler and supports snake_case compatibility.
@@ -245,6 +292,10 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 	if err := unmarshalField(raw, &m.SubagentRunID, "subagentRunId", "subagent_run_id"); err != nil {
 		return err
 	}
+
+	m.errorExplicitEmpty = hasEmptyStringField(raw, "error")
+	m.encryptedValueExplicitEmpty = hasEmptyStringField(raw, "encryptedValue", "encrypted_value")
+	m.subagentRunIDExplicitEmpty = hasEmptyStringField(raw, "subagentRunId", "subagent_run_id")
 
 	return nil
 }
@@ -464,4 +515,9 @@ func validateBinaryInputContent(content InputContent) error {
 		return fmt.Errorf("BinaryInputContent requires at least one of id, url, or data")
 	}
 	return nil
+}
+
+func hasEmptyStringField(raw map[string]json.RawMessage, keys ...string) bool {
+	value, ok := findRawField(raw, keys...)
+	return ok && bytes.Equal(bytes.TrimSpace(value), []byte(`""`))
 }
