@@ -5,24 +5,6 @@ import 'base.dart';
 import 'interrupt.dart';
 import 'interrupt_wire.dart';
 
-void _rejectExtraKeys(
-  Map<String, dynamic> json,
-  Set<String> allowed,
-  String variant,
-) {
-  final extra = json.keys.where((key) => !allowed.contains(key)).toList();
-  if (extra.isNotEmpty) {
-    final hasCipher = containsEncryptedValue(json);
-    throw AGUIValidationError(
-      message:
-          '$variant outcome contains unsupported fields: ${extra.join(', ')}',
-      field: 'outcome',
-      value: json[extra.first]?.runtimeType.toString(),
-      json: hasCipher ? null : json,
-    );
-  }
-}
-
 AGUIValidationError _nestedInterruptError(
   AGUIValidationError error,
   int index,
@@ -36,7 +18,9 @@ AGUIValidationError _nestedInterruptError(
   );
 }
 
-/// A strict discriminated outcome attached to a finished run.
+/// A discriminated outcome attached to a finished run.
+///
+/// Known variants read their declared fields and ignore unknown properties.
 sealed class RunFinishedOutcome extends AGUIModel {
   const RunFinishedOutcome();
 
@@ -71,7 +55,6 @@ final class RunFinishedSuccessOutcome extends RunFinishedOutcome {
 
   factory RunFinishedSuccessOutcome.fromJson(Map<String, dynamic> json) {
     try {
-      _rejectExtraKeys(json, const {'type', 'pendingToolCallIds'}, 'Success');
       final type = JsonDecoder.requireField<String>(json, 'type');
       if (type != 'success') {
         throw AGUIValidationError(
@@ -133,7 +116,6 @@ final class RunFinishedInterruptOutcome extends RunFinishedOutcome {
 
   factory RunFinishedInterruptOutcome.fromJson(Map<String, dynamic> json) {
     try {
-      _rejectExtraKeys(json, const {'type', 'interrupts'}, 'Interrupt');
       final type = JsonDecoder.requireField<String>(json, 'type');
       if (type != 'interrupt') {
         throw AGUIValidationError(
@@ -197,7 +179,6 @@ final class RunFinishedCancelledOutcome extends RunFinishedOutcome {
 
   factory RunFinishedCancelledOutcome.fromJson(Map<String, dynamic> json) {
     try {
-      _rejectExtraKeys(json, const {'type'}, 'Cancelled');
       if (JsonDecoder.requireField<String>(json, 'type') != 'cancelled') {
         throw const AGUIValidationError(
           message: 'Expected cancelled outcome',

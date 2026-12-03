@@ -126,6 +126,17 @@ RunFinishedOutcome? _readRunFinishedOutcome(Map<String, dynamic> json) {
       json,
       'outcome',
     );
+    final type = JsonDecoder.requireField<String>(outcome, 'type');
+    if (type != 'success' && type != 'interrupt' && type != 'cancelled') {
+      // Optional unknown union members are stripped at the receive boundary.
+      // Do not interpolate the payload's discriminator into diagnostics.
+      developer.log(
+        'Ignoring unrecognized outcome at /outcome',
+        name: 'ag_ui.compatibility',
+        level: 900,
+      );
+      return null;
+    }
     return RunFinishedOutcome.fromJson(outcome);
   } on AGUIValidationError catch (error) {
     final nestedField = error.field;

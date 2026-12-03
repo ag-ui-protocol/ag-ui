@@ -89,10 +89,12 @@ void main() {
         'type': 'success',
         'pendingToolCallIds': [1],
       },
-      {'type': 'cancelled', 'interrupts': <Object>[]},
+      {'type': 'interrupt', 'interrupts': null},
       {
-        'type': 'cancelled',
-        'pendingToolCallIds': ['c'],
+        'type': 'interrupt',
+        'interrupts': [
+          {'id': 'i', 'reason': null},
+        ],
       },
     ]) {
       expect(

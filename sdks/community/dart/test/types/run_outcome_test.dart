@@ -49,14 +49,13 @@ void main() {
       );
     });
 
-    test('strict variants reject unknown types, wrong types, and extra keys',
+    test(
+        'typed factories reject unknown discriminators and malformed known fields',
         () {
       for (final json in <Map<String, dynamic>>[
         <String, dynamic>{},
         {'type': 'future'},
         {'type': 1},
-        {'type': 'success', 'interrupts': <Object>[]},
-        {'type': 'success', 'extra': true},
         {'type': 'interrupt', 'interrupts': 'wrong'},
         {'type': 'interrupt'},
         {
@@ -74,17 +73,17 @@ void main() {
       }
     });
 
-    test('cipher-bearing extra key does not leak through error fields', () {
+    test('malformed known field does not leak cipher-bearing payloads', () {
       const secret = 'outcome-cipher-secret';
       try {
         RunFinishedOutcome.fromJson({
           'type': 'success',
-          secret: true,
+          'pendingToolCallIds': secret,
           'metadata': {'encryptedValue': secret},
         });
         fail('Expected AGUIValidationError');
       } on AGUIValidationError catch (error) {
-        expect(error.field, 'outcome');
+        expect(error.field, 'pendingToolCallIds');
         expect(error.message, isNot(contains(secret)));
         expect(error.value?.toString(), isNot(contains(secret)));
         expect(error.json, isNull);
@@ -98,7 +97,7 @@ void main() {
       for (final decode in <void Function()>[
         () => RunFinishedSuccessOutcome.fromJson({
               'type': 'success',
-              secret: true,
+              'pendingToolCallIds': secret,
               'metadata': {'encryptedValue': secret},
             }),
         () => RunFinishedInterruptOutcome.fromJson({

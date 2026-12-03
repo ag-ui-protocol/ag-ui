@@ -146,6 +146,10 @@ await for (final event in client.runAgentInput('agent', input)) {
 preserves arbitrary JSON values for `state` and `forwardedProps`, and omits
 unset optional fields. New interrupt and resume fields reject explicit wire
 nulls. Their `copyWith` methods accept null to clear optional values in memory.
+Interrupt and outcome decoders ignore unrecognized protocol properties while
+validating required fields and known field types. An unrecognized optional
+outcome variant is omitted from the received terminal event. Serialization
+emits declared fields and preserves arbitrary nested application JSON.
 The client finishes its stream after `RUN_FINISHED` or `RUN_ERROR`, even when
 the server keeps the SSE connection open.
 
@@ -307,7 +311,6 @@ try {
     // Process events
     if (shouldCancel(event)) {
       cancelToken.cancel();
-      break;
     }
   }
 } on TransportError catch (e) {
@@ -326,7 +329,12 @@ try {
 }
 ```
 
-> **Cancellation note:** `CancelToken.cancel()` stops event delivery to your stream, but does **not** abort the underlying HTTP socket. The connection releases when the server closes it or the OS idle-timeout fires. If you need true connection abort, provide a custom `IOClient` per request.
+`CancelToken.cancel()` cancels a pending request and remains effective after
+response headers arrive. During an active response, either cancellation through
+the token or `cancelRun(runId)` cancels the owned byte subscription, stops event
+delivery, and surfaces `CancellationError`. This applies to both `runAgent` and
+`runAgentInput`, including events already buffered in a response chunk. Cleanup
+releases the run ID without closing the shared HTTP client.
 
 ### Proxy notes: wire-spelling normalization
 
