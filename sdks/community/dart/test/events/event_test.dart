@@ -1151,6 +1151,9 @@ void main() {
           ReasoningMessageEndEvent(messageId: 'm'),
           ReasoningMessageChunkEvent(),
           ReasoningEndEvent(messageId: 'm'),
+          const SubagentStartedEvent(subagentRunId: 'sub', name: 'worker'),
+          const SubagentFinishedEvent(subagentRunId: 'sub'),
+          const SubagentErrorEvent(subagentRunId: 'sub', message: 'failed'),
           ReasoningEncryptedValueEvent(
             subtype: ReasoningEncryptedValueSubtype.message,
             entityId: 'e',

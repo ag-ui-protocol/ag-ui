@@ -5,6 +5,17 @@ All notable changes to the AG-UI Dart SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Add `SubagentStartedEvent`, `SubagentFinishedEvent`, and `SubagentErrorEvent`
+  with canonical linkage fields, metadata, and success or suspended outcomes.
+  Child terminal events leave the parent run's HTTP stream open.
+- Add `EventType.subagentStarted`, `EventType.subagentFinished`, and
+  `EventType.subagentError`. Existing enum values retain their indexes.
+  Exhaustive switches over `EventType` or `BaseEvent` must handle the new cases.
+  Existing constructors and legacy thinking events remain available.
+
 ## [0.3.0]
 
 ### Breaking Changes (review-fix pass)
