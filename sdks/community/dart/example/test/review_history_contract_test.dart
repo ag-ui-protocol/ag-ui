@@ -109,6 +109,13 @@ void main() {
             {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'call', 'delta': '{"x":'},
             {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'call', 'delta': '1}'},
             {'type': 'TOOL_CALL_END', 'toolCallId': 'call'},
+            {'type': 'TEXT_MESSAGE_START', 'messageId': parent ?? 'call'},
+            {
+              'type': 'TEXT_MESSAGE_CONTENT',
+              'messageId': parent ?? 'call',
+              'delta': 'visible text',
+            },
+            {'type': 'TEXT_MESSAGE_END', 'messageId': parent ?? 'call'},
             {
               'type': 'TOOL_CALL_RESULT',
               'messageId': 'result',
@@ -121,6 +128,7 @@ void main() {
               (m) => m['id'] == (parent ?? 'call'),
             );
             expect(proposal['role'], 'assistant');
+            expect(proposal['content'], 'visible text');
             expect(proposal['subagentRunId'], 'child');
             final call = (proposal['toolCalls'] as List).single as Map;
             expect(call['id'], 'call');
@@ -229,11 +237,13 @@ void main() {
           },
         ],
         (state, history) {
-          final proposal = history.singleWhere(
-            (m) => m['id'] == (collision == 'parentless' ? 'call' : 'proposal'),
+          expect(
+            history.where(
+              (m) =>
+                  m['id'] == (collision == 'parentless' ? 'call' : 'proposal'),
+            ),
+            isEmpty,
           );
-          expect(proposal['role'], 'assistant');
-          expect((proposal['toolCalls'] as List).single['id'], 'call');
           if (collision != 'parentless') {
             final held = history.singleWhere((m) => m['id'] == 'held');
             expect(held['role'], collision);

@@ -175,6 +175,7 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
   final Set<String> _changedReplyIds = {};
   final Set<String> _replaceToolArgs = {};
   final Set<String> _activeToolCalls = {};
+  final Map<String, AssistantMessage> _pendingToolCalls = {};
   final String _threadId = uid('thread');
   late final StreamSubscription<ConnectionStatus> _connectionSubscription;
 
@@ -245,6 +246,7 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
         );
       }
     } finally {
+      _clearProvisionalCalls();
       if (!_disposed) {
         _isLoading = false;
         finishStreaming();
@@ -258,8 +260,7 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
     _currentStateMessage = null;
     beginRun();
     _changedReplyIds.clear();
-    _replaceToolArgs.clear();
-    _activeToolCalls.clear();
+    _clearProvisionalCalls();
   }
 
   @override
@@ -270,13 +271,12 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
         event is RunFinishedEvent ||
         event is RunErrorEvent) {
       _currentStateMessage = null;
+      _clearProvisionalCalls();
     }
     final ignoredAfterProducerError =
         runIsTerminal && event is! RunStartedEvent && event is! RunErrorEvent;
     if (event is RunStartedEvent) {
       _changedReplyIds.clear();
-      _replaceToolArgs.clear();
-      _activeToolCalls.clear();
     }
     final handled = handleCommonEvent(event);
     if (handled) {
@@ -341,8 +341,7 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
           );
       }
       _changedReplyIds.clear();
-      _activeToolCalls.clear();
-      _replaceToolArgs.clear();
+      _clearProvisionalCalls();
       _history
         ..clear()
         ..addAll(event.messages);
@@ -476,6 +475,12 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
     notifyListeners();
   }
 
+  void _clearProvisionalCalls() {
+    _pendingToolCalls.clear();
+    _replaceToolArgs.clear();
+    _activeToolCalls.clear();
+  }
+
   int _toolOwner(String callId) => _history.lastIndexWhere(
     (message) =>
         message is AssistantMessage &&
@@ -486,25 +491,28 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
 
   void _rememberToolStart(ToolCallStartEvent event) {
     Validators.requireNonEmpty(event.toolCallId, 'toolCallId');
-    var owner = _toolOwner(event.toolCallId);
-    AssistantMessage previous;
-    if (owner < 0) {
-      final id = (event.parentMessageId?.isNotEmpty ?? false)
-          ? event.parentMessageId!
-          : event.toolCallId;
-      owner = _history.indexWhere((message) => message.id == id);
-      final existing = owner < 0 ? null : _history[owner];
-      // A tool-call identifier must not overwrite a different wire role.
-      if (existing != null && existing is! AssistantMessage) return;
-      previous =
-          existing as AssistantMessage? ??
-          AssistantMessage(id: id, subagentRunId: event.subagentRunId);
-    } else {
-      previous = _history[owner] as AssistantMessage;
+    var previous = _pendingToolCalls[event.toolCallId];
+    if (previous == null) {
+      final owner = _toolOwner(event.toolCallId);
+      if (owner >= 0) {
+        previous = _history[owner] as AssistantMessage;
+      } else {
+        final id = (event.parentMessageId?.isNotEmpty ?? false)
+            ? event.parentMessageId!
+            : event.toolCallId;
+        final existing = _history
+            .where((message) => message.id == id)
+            .firstOrNull;
+        // A tool-call identifier must not overwrite a different wire role.
+        if (existing != null && existing is! AssistantMessage) return;
+        previous =
+            existing as AssistantMessage? ??
+            AssistantMessage(id: id, subagentRunId: event.subagentRunId);
+      }
     }
-    final calls = List<ToolCall>.of(previous.toolCalls ?? const []);
-    final index = calls.indexWhere((call) => call.id == event.toolCallId);
-    final old = index < 0 ? null : calls[index];
+    final old = (previous.toolCalls ?? const <ToolCall>[])
+        .where((call) => call.id == event.toolCallId)
+        .firstOrNull;
     if (_activeToolCalls.add(event.toolCallId) && old != null) {
       _replaceToolArgs.add(event.toolCallId);
     }
@@ -518,38 +526,37 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
             function: old.function.copyWith(name: event.toolCallName),
             metadata: mergeMetadata(old.metadata, event.metadata),
           );
-    if (index < 0) {
-      calls.add(call);
-    } else {
-      calls[index] = call;
-    }
-    final proposal = previous.copyWith(toolCalls: calls);
-    if (owner < 0) {
-      _history.add(proposal);
-    } else {
-      _history[owner] = proposal;
-    }
+    _pendingToolCalls[event.toolCallId] = previous.copyWith(toolCalls: [call]);
   }
 
   void _rememberToolArgs(ToolCallArgsEvent event) {
-    final owner = _toolOwner(event.toolCallId);
-    if (owner < 0) return;
-    final previous = _history[owner] as AssistantMessage;
-    final calls = List<ToolCall>.of(previous.toolCalls!);
-    final index = calls.indexWhere((call) => call.id == event.toolCallId);
-    final call = calls[index];
+    var proposal = _pendingToolCalls[event.toolCallId];
+    if (proposal == null) {
+      final owner = _toolOwner(event.toolCallId);
+      if (owner < 0) return;
+      final source = _history[owner] as AssistantMessage;
+      final call = source.toolCalls!.firstWhere(
+        (call) => call.id == event.toolCallId,
+      );
+      proposal = source.copyWith(toolCalls: [call]);
+    }
+    final call = proposal.toolCalls!.single;
     final prefix = _replaceToolArgs.remove(event.toolCallId)
         ? ''
         : call.function.arguments;
-    calls[index] = call.copyWith(
-      function: call.function.copyWith(arguments: prefix + event.delta),
-      metadata: mergeMetadata(call.metadata, event.metadata),
+    _pendingToolCalls[event.toolCallId] = proposal.copyWith(
+      toolCalls: [
+        call.copyWith(
+          function: call.function.copyWith(arguments: prefix + event.delta),
+          metadata: mergeMetadata(call.metadata, event.metadata),
+        ),
+      ],
     );
-    _history[owner] = previous.copyWith(toolCalls: calls);
   }
 
   void _rememberToolResult(ToolCallResultEvent event) {
-    if (_toolOwner(event.toolCallId) < 0) return;
+    final pending = _pendingToolCalls[event.toolCallId];
+    if (pending == null && _toolOwner(event.toolCallId) < 0) return;
     final index = _history.indexWhere(
       (message) => message.id == event.messageId,
     );
@@ -570,6 +577,36 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
             subagentRunId: event.subagentRunId,
           );
     final updated = List<Message>.of(_history);
+    AssistantMessage? proposal;
+    if (pending != null) {
+      // A completion must fit both wire identities before either is committed.
+      if (pending.id == event.messageId) return;
+      final parentIndex = updated.indexWhere(
+        (message) => message.id == pending.id,
+      );
+      final parent = parentIndex < 0 ? null : updated[parentIndex];
+      if (parent != null && parent is! AssistantMessage) return;
+      final base =
+          parent as AssistantMessage? ??
+          pending.copyWith(toolCalls: const <ToolCall>[]);
+      final calls = List<ToolCall>.of(base.toolCalls ?? const []);
+      final callIndex = calls.indexWhere((call) => call.id == event.toolCallId);
+      final completed = pending.toolCalls!.single;
+      if (callIndex < 0) {
+        calls.add(completed);
+      } else {
+        calls[callIndex] = completed;
+      }
+      proposal = base.copyWith(
+        toolCalls: calls,
+        subagentRunId: base.subagentRunId ?? pending.subagentRunId,
+      );
+      if (parentIndex < 0) {
+        updated.add(proposal);
+      } else {
+        updated[parentIndex] = proposal;
+      }
+    }
     if (index < 0) {
       updated.add(result);
     } else {
@@ -579,7 +616,12 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
     _history
       ..clear()
       ..addAll(updated);
-    _mediaExchanges[projectionThreadId]?.replies[event.messageId] = result;
+    _pendingToolCalls.remove(event.toolCallId);
+    _replaceToolArgs.remove(event.toolCallId);
+    _activeToolCalls.remove(event.toolCallId);
+    final exchange = _mediaExchanges[projectionThreadId];
+    if (proposal != null) exchange?.replies[proposal.id!] = proposal;
+    exchange?.replies[event.messageId] = result;
   }
 
   void _updateTool(
@@ -696,6 +738,7 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
 
   @override
   void dispose() {
+    _clearProvisionalCalls();
     _disposed = true;
     disposed = true;
     unawaited(_connectionSubscription.cancel());
@@ -903,6 +946,7 @@ class MultimodalChatPageState extends ChatPageState {
         );
       }
     } finally {
+      _clearProvisionalCalls();
       if (!_disposed) {
         _isLoading = false;
         finishStreaming();
