@@ -581,4 +581,142 @@ describe("CodexAgentAdapter", () => {
     });
     expect(() => store.acquire("thread")).toThrow("already active");
   });
+  it.each(["agent_message", "reasoning"] satisfies (
+    | "agent_message"
+    | "reasoning"
+  )[])(
+    "closes only the observed %s lifecycle when a completed batch is cancelled",
+    async (kind) => {
+      sdk.run.mockImplementation(async () => ({
+        events: (async function* () {
+          yield {
+            type: "thread.started",
+            thread_id: "native",
+          } satisfies ThreadEvent;
+          yield {
+            type: "item.started",
+            item: { type: kind, id: "visible", text: "" },
+          } satisfies ThreadEvent;
+          yield {
+            type: "item.completed",
+            item: {
+              type: "agent_message",
+              id: "unseen",
+              text: "Must stay unseen",
+            },
+          } satisfies ThreadEvent;
+          yield {
+            type: "item.completed",
+            item: { type: kind, id: "visible", text: "x".repeat(64 * 1024) },
+          } satisfies ThreadEvent;
+          yield { type: "turn.completed", usage } satisfies ThreadEvent;
+        })(),
+      }));
+      const agent = new CodexAgentAdapter({ showReasoning: true });
+      let chunks = 0;
+      const events = await lastValueFrom(
+        agent.run(input()).pipe(
+          tap((event) => {
+            if (
+              event.type === EventType.TEXT_MESSAGE_CONTENT ||
+              event.type === EventType.REASONING_MESSAGE_CONTENT
+            )
+              if (++chunks === 7) agent.abortRun();
+          }),
+          toArray(),
+        ),
+      );
+      for (const event of events) EventSchemas.parse(event);
+      expect(
+        events.filter(
+          (event) =>
+            event.type ===
+            (kind === "reasoning"
+              ? EventType.REASONING_MESSAGE_END
+              : EventType.TEXT_MESSAGE_END),
+        ),
+      ).toHaveLength(1);
+      if (kind === "reasoning")
+        expect(
+          events.filter((event) => event.type === EventType.REASONING_END),
+        ).toHaveLength(1);
+      expect(JSON.stringify(events)).not.toContain("unseen");
+      expect(terminal(events)[0]).toMatchObject({
+        outcome: { type: "cancelled" },
+      });
+    },
+  );
+  it.each(["cancel", "timeout", "cleanup-failure"])(
+    "honors %s while disposal is pending before committing history",
+    async (mode) => {
+      vi.useFakeTimers();
+      let started: () => void = () => {};
+      let release: () => void = () => {};
+      let fail: (error: Error) => void = () => {};
+      const disposing = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const disposal = new Promise<void>((resolve, reject) => {
+        release = resolve;
+        fail = reject;
+      });
+      sdk.create.mockResolvedValue({
+        startThread: sdk.start,
+        resumeThread: sdk.resume,
+        dispose: () => {
+          started();
+          return disposal;
+        },
+      });
+      const store = new MemoryCodexSessionStore();
+      const agent = new CodexAgentAdapter({
+        sessionStore: store,
+        runTimeoutMs: 100,
+      });
+      const pending = collect(agent);
+      await disposing;
+      expect(store.get("thread")?.status).toBe("reserved");
+      if (mode === "timeout") vi.advanceTimersByTime(100);
+      else agent.abortRun();
+      if (mode === "cleanup-failure") fail(new Error("ownership unavailable"));
+      else release();
+      const last = terminal(await pending)[0];
+      if (mode === "cancel")
+        expect(last).toMatchObject({
+          type: EventType.RUN_FINISHED,
+          outcome: { type: "cancelled" },
+        });
+      else
+        expect(last).toMatchObject({
+          type: EventType.RUN_ERROR,
+          code: mode === "timeout" ? "RUN_TIMEOUT" : "CLEANUP_FAILED",
+        });
+      expect(store.get("thread")?.status).toBe("failed");
+    },
+  );
+  it("emits one safe terminal and retires its controller when store release throws", async () => {
+    const store = new MemoryCodexSessionStore();
+    vi.spyOn(store, "release").mockImplementation(() => {
+      throw new Error("SECRET release error");
+    });
+    let signal: AbortSignal | undefined;
+    sdk.run.mockImplementation(
+      async (_prompt: string, options: { signal: AbortSignal }) => {
+        signal = options.signal;
+        return { events: success() };
+      },
+    );
+    const agent = new CodexAgentAdapter({ sessionStore: store });
+    const events = await collect(agent);
+    expect(terminal(events)).toEqual([
+      expect.objectContaining({
+        type: EventType.RUN_ERROR,
+        code: "SESSION_STORE_ERROR",
+      }),
+    ]);
+    expect(JSON.stringify(events)).not.toContain("SECRET");
+    expect(() => store.acquire("thread")).toThrow("already active");
+    agent.abortRun();
+    expect(signal?.aborted).toBe(false);
+  });
 });

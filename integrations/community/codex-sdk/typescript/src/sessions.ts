@@ -58,10 +58,6 @@ export class MemoryCodexSessionStore implements CodexSessionStore {
         "A run is already active on this thread.",
       );
     }
-    if (entry) {
-      entry.active = true;
-      return;
-    }
     if (
       [...this.entries.values()].filter((value) => value.active).length >=
       this.maxEntries
@@ -70,6 +66,10 @@ export class MemoryCodexSessionStore implements CodexSessionStore {
         "SESSION_CAPACITY",
         "All session slots are active. Retry after a run finishes.",
       );
+    if (entry) {
+      entry.active = true;
+      return;
+    }
     this.entries.set(threadId, { active: true, touched: performance.now() });
   }
 

@@ -107,6 +107,7 @@ export async function createCodex(options: CodexOptions): Promise<CodexClient> {
       server.close((error) => (error ? reject(error) : resolve())),
     );
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let failed = false;
     try {
       await Promise.race([
         (async () => {
@@ -121,10 +122,15 @@ export async function createCodex(options: CodexOptions): Promise<CodexClient> {
           );
         }),
       ]);
-      await rm(directory, { recursive: true, force: true });
+    } catch (error) {
+      failed = true;
+      throw error;
     } finally {
       if (timer) clearTimeout(timer);
       for (const socket of sockets) socket.destroy();
+      const removal = rm(directory, { recursive: true, force: true });
+      if (failed) await removal.catch(() => {});
+      else await removal;
     }
   }
   return {

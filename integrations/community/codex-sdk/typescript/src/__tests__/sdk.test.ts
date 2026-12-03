@@ -2,7 +2,7 @@ import {
   mkdtemp,
   chmod,
   symlink,
-  link,
+  copyFile,
   readFile,
   readdir,
   rm,
@@ -170,7 +170,8 @@ it("launches with a Node executable path containing spaces and no inherited PATH
   const directory = await mkdtemp(join(tmpdir(), "ag-ui-codex-node-space-"));
   directories.push(directory);
   const node = join(directory, "node with spaces");
-  await link(process.execPath, node);
+  await copyFile(process.execPath, node);
+  await chmod(node, 0o700);
   const executable = join(directory, "native.sh");
   await writeFile(
     executable,

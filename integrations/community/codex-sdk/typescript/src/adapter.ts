@@ -95,6 +95,10 @@ export class CodexAgentAdapter extends AbstractAgent {
         let input: RunAgentInput | undefined;
         let acquired = false;
         let invoked = false;
+        let quarantined = false;
+        let readyRecord:
+          | Extract<CodexSessionRecord, { status: "ready" }>
+          | undefined;
         let record: CodexSessionRecord | undefined;
         let iterator: AsyncGenerator<ThreadEvent> | undefined;
         let iteratorSettled = false;
@@ -107,13 +111,51 @@ export class CodexAgentAdapter extends AbstractAgent {
           }
         };
         let translator: CodexEventTranslator | undefined;
-        let terminal: RunFinishedEvent | RunErrorEvent;
+        let terminal: RunFinishedEvent | RunErrorEvent = {
+          type: EventType.RUN_ERROR,
+          code: "CODEX_ERROR",
+          message: "The Codex run failed.",
+        };
+        const openLifecycles = new Map<
+          string,
+          BaseEvent & { messageId: string }
+        >();
+        const endTypes: Partial<Record<EventType, EventType>> = {
+          [EventType.TEXT_MESSAGE_START]: EventType.TEXT_MESSAGE_END,
+          [EventType.REASONING_START]: EventType.REASONING_END,
+          [EventType.REASONING_MESSAGE_START]: EventType.REASONING_MESSAGE_END,
+        };
+        const reportError = (error: unknown) => {
+          try {
+            void Promise.resolve(this.config.onError?.(error)).catch(() => {});
+          } catch {}
+        };
+        const failSession = () => {
+          if (invoked && acquired && input && record) {
+            try {
+              this.store.set(input.threadId, { ...record, status: "failed" });
+            } catch {
+              quarantined = true;
+            }
+          }
+        };
         const emit = async (events: BaseEvent[], closing = false) => {
           for (let index = 0; index < events.length; index++) {
             if (!closing && controller.signal.aborted)
               throw controller.signal.reason;
             const event = events[index];
-            if (event) observer.next(event);
+            if (event && !observer.closed) {
+              if ("messageId" in event && typeof event.messageId === "string") {
+                const end = endTypes[event.type];
+                if (end)
+                  openLifecycles.set(`${end}:${event.messageId}`, {
+                    type: end,
+                    messageId: event.messageId,
+                  });
+                else openLifecycles.delete(`${event.type}:${event.messageId}`);
+              }
+              observer.next(event);
+            }
             if (index % 8 === 7)
               await new Promise<void>((resolve) => setImmediate(resolve));
           }
@@ -235,14 +277,14 @@ export class CodexAgentAdapter extends AbstractAgent {
               "INCOMPLETE_STREAM",
               "Codex did not assign a native session.",
             );
-          this.store.set(input.threadId, {
+          readyRecord = {
             status: "ready",
             nativeId: record.nativeId,
             fingerprints: [
               ...projection.fingerprints,
               ...final.assistantMessages.map(fingerprint),
             ],
-          });
+          };
           terminal = {
             type: EventType.RUN_FINISHED,
             threadId: input.threadId,
@@ -250,14 +292,9 @@ export class CodexAgentAdapter extends AbstractAgent {
             ...(!nativeId && final.usage ? { usage: [final.usage] } : {}),
           };
         } catch (error) {
-          if (invoked && acquired && input && record) {
-            try {
-              this.store.set(input.threadId, { ...record, status: "failed" });
-            } catch {
-              /* Keep admission locked if storage cannot record failure. */ acquired = false;
-            }
-          }
-          await emit(translator?.close() ?? [], true);
+          failSession();
+          translator?.close();
+          await emit([...openLifecycles.values()].reverse(), true);
           const reason: unknown = controller.signal.reason;
           const safe = isCodexAdapterError(reason)
             ? reason
@@ -267,9 +304,7 @@ export class CodexAgentAdapter extends AbstractAgent {
                   "CODEX_ERROR",
                   "The Codex run failed. Check host diagnostics and start a new AG-UI thread.",
                 );
-          try {
-            void Promise.resolve(this.config.onError?.(error)).catch(() => {});
-          } catch {}
+          reportError(error);
           terminal = {
             type: EventType.RUN_ERROR,
             code: safe.code,
@@ -284,16 +319,8 @@ export class CodexAgentAdapter extends AbstractAgent {
             await disposal;
           } catch (error) {
             cleanupVerified = false;
-            if (acquired && input && record) {
-              try {
-                this.store.set(input.threadId, { ...record, status: "failed" });
-              } catch {}
-            }
-            try {
-              void Promise.resolve(this.config.onError?.(error)).catch(
-                () => {},
-              );
-            } catch {}
+            failSession();
+            reportError(error);
             terminal = {
               type: EventType.RUN_ERROR,
               code: "CLEANUP_FAILED",
@@ -301,8 +328,37 @@ export class CodexAgentAdapter extends AbstractAgent {
                 "Codex process cleanup could not be confirmed. This thread is unavailable until the host resolves cleanup.",
             };
           }
-          if (cleanupVerified && acquired && input)
-            this.store.release(input.threadId);
+          if (
+            cleanupVerified &&
+            terminal.type === EventType.RUN_FINISHED &&
+            controller.signal.aborted
+          ) {
+            failSession();
+            const reason: unknown = controller.signal.reason;
+            terminal = {
+              type: EventType.RUN_ERROR,
+              code: isCodexAdapterError(reason) ? reason.code : "CANCELLED",
+              message: isCodexAdapterError(reason)
+                ? reason.message
+                : "The Codex run was cancelled.",
+            };
+          }
+          if (cleanupVerified && acquired && input && !quarantined) {
+            try {
+              if (terminal.type === EventType.RUN_FINISHED && readyRecord)
+                this.store.set(input.threadId, readyRecord);
+              this.store.release(input.threadId);
+            } catch (error) {
+              failSession();
+              reportError(error);
+              terminal = {
+                type: EventType.RUN_ERROR,
+                code: "SESSION_STORE_ERROR",
+                message:
+                  "The session store could not confirm the completed run. Start a new thread.",
+              };
+            }
+          }
           controller.signal.removeEventListener("abort", beginDisposal);
           clearTimeout(timer);
           this.controllers.delete(controller);

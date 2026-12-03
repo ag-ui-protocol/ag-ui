@@ -225,14 +225,13 @@ class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
 
   @override
   void onRunReset() {
-    // Called by the mixin on RUN_ERROR. Mark aborted and clear pending work, but do NOT
-    // touch _busy/_resolving while a resolve loop owns them — its finally tears down.
+    // The request/resolve loop retains loading ownership until its cancelled
+    // subscription settles.
     _aborted = true;
     _runCompleted = false;
     _pendingCalls = const [];
     _pendingAssistant = null;
     _pendingResults = const [];
-    if (!_resolving) _busy = false;
   }
 
   void sendMessage(String text) async {
@@ -260,6 +259,7 @@ class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
       await for (final event in _run()) {
         if (disposed || _aborted) return;
         _handleEvent(event);
+        if (_aborted) return;
       }
     } catch (e) {
       if (!disposed) _addError(e);
@@ -410,6 +410,7 @@ class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
         await for (final event in _run()) {
           if (disposed || _aborted) return; // stop consuming a post-error stream
           _handleEvent(event);
+          if (_aborted) return;
         }
       }
     } catch (e) {

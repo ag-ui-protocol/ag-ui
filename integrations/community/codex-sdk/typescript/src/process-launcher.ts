@@ -41,6 +41,7 @@ if (process.argv[2] === "--owned-group") {
 } else {
   let child: ChildProcess | undefined;
   let nativeCode: number | undefined;
+  let childClosed = false;
   let stopping = false;
   let finished = false;
   let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -59,7 +60,9 @@ if (process.argv[2] === "--owned-group") {
   }
   function finish(clean: boolean) {
     if (finished) return;
+    if (clean && child && !childClosed) return;
     finished = true;
+    process.exitCode = clean ? (nativeCode ?? 1) : 1;
     if (deadline) clearTimeout(deadline);
     if (poll) clearInterval(poll);
     owner.end(clean ? "clean\n" : "failed\n");
@@ -108,8 +111,8 @@ if (process.argv[2] === "--owned-group") {
       process.exitCode = 1;
       finish(true);
     });
-    child.once("exit", () => {
-      process.exitCode = nativeCode ?? 1;
+    child.once("close", () => {
+      childClosed = true;
       if (!groupExists()) {
         finish(true);
         return;

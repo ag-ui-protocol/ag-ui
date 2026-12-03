@@ -522,4 +522,28 @@ describe("CodexEventTranslator", () => {
     );
     expect(JSON.stringify(events)).not.toMatch(/\\ud[89ab][0-9a-f]{2}/i);
   });
+  it("lets declined commands and started file changes precede a recovered reply", () => {
+    const translator = new CodexEventTranslator({ runId: "run" });
+    for (const item of [
+      {
+        id: "declined",
+        type: "command_execution",
+        command: "pwd",
+        aggregated_output: "",
+        status: "declined",
+        exit_code: null,
+      },
+      { id: "patch", type: "file_change", changes: [], status: "in_progress" },
+    ])
+      expect(
+        translator.push(
+          JSON.parse(JSON.stringify({ type: "item.started", item })),
+        ),
+      ).toHaveLength(1);
+    translator.push(completed(message("reply", "Recovered")));
+    translator.push(terminal);
+    expect(translator.finish().assistantMessages[0]).toMatchObject({
+      content: "Recovered",
+    });
+  });
 });

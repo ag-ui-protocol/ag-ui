@@ -1,9 +1,9 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { lastValueFrom, tap, toArray } from "rxjs";
 import { EventType } from "@ag-ui/core";
 import { CodexAgentAdapter } from "../adapter";
@@ -11,6 +11,7 @@ import { MemoryCodexSessionStore } from "../sessions";
 
 const directories: string[] = [];
 afterEach(async () => {
+  vi.unstubAllEnvs();
   for (const directory of directories.splice(0)) {
     try {
       const pidFile = join(directory, "pid");
@@ -147,6 +148,7 @@ process.exit(0);
       join(tmpdir(), "ag-ui-codex-broken-owner-"),
     );
     directories.push(directory);
+    vi.stubEnv("TMPDIR", directory);
     const executable = join(directory, "codex.mjs");
     const pidFile = join(directory, "pid");
     await writeFile(
@@ -184,5 +186,10 @@ setInterval(() => {}, 1000);
       code: "CLEANUP_FAILED",
     });
     expect(() => store.acquire("broken")).toThrow("already active");
+    expect(
+      (await readdir(directory)).some((name) =>
+        name.startsWith("ag-ui-codex-process-"),
+      ),
+    ).toBe(false);
   });
 });

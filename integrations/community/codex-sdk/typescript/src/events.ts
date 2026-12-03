@@ -333,7 +333,12 @@ export class CodexEventTranslator {
     switch (item.type) {
       case "command_execution":
         requireProgress(
-          isStatus(item.status, ["in_progress", "completed", "failed"]),
+          isStatus(item.status, [
+            "in_progress",
+            "completed",
+            "failed",
+            "declined",
+          ]),
         );
         requireProgress(
           item.exit_code == null ||
@@ -374,7 +379,9 @@ export class CodexEventTranslator {
         };
         break;
       case "file_change":
-        requireProgress(isStatus(item.status, ["completed", "failed"]));
+        requireProgress(
+          isStatus(item.status, ["in_progress", "completed", "failed"]),
+        );
         requireProgress(Array.isArray(item.changes));
         for (const change of item.changes.slice(0, listLimit)) {
           requireProgress(

@@ -65,4 +65,16 @@ describe("session store", () => {
     vi.advanceTimersByTime(50);
     expect(store.get("one")).toBeUndefined();
   });
+  it("does not reactivate idle history while another thread owns capacity", () => {
+    const store = new MemoryCodexSessionStore({ maxEntries: 1 });
+    store.acquire("one");
+    store.set("one", { status: "ready", nativeId: "n", fingerprints: [] });
+    store.release("one");
+    store.acquire("two");
+    expect(() => store.acquire("one")).toThrow("All session slots");
+    expect(() => store.acquire("two")).toThrow("already active");
+    expect(store.get("one")?.nativeId).toBe("n");
+    store.release("two");
+    expect(() => store.acquire("one")).not.toThrow();
+  });
 });

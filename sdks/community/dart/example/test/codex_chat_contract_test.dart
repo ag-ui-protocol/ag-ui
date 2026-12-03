@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:ag_ui/ag_ui.dart';
 import 'package:ag_ui_example/models/chat_message.dart';
 import 'package:ag_ui_example/models/endpoint_config.dart';
 import 'package:ag_ui_example/pages/client_tools_page.dart';
@@ -210,6 +212,61 @@ void main() {
     expect(requests.last['threadId'], isNot(firstThread));
     expect((requests.last['messages'] as List).length, 1);
   });
+
+  test(
+    'reset waits for error-stream cancellation and cannot overlap another run',
+    () async {
+      final service = _HeldCancellationService();
+      final state = ClientToolsPageState(
+        endpoint: EndpointConfig.codexEndpoints.single,
+        service: service,
+      );
+      addTearDown(() async {
+        if (!service.releaseCancellation.isCompleted) {
+          service.releaseCancellation.complete();
+        }
+        state.dispose();
+        for (final run in service.runs) {
+          await run.close();
+        }
+      });
+      state.sendMessage('First');
+      await _waitUntil(() => service.runs.length == 1);
+      service.runs.first.add(
+        RunErrorEvent(message: 'Failed', code: 'SESSION_FAILED'),
+      );
+      await service.cancellationStarted.future;
+      expect(state.busy, isTrue);
+      state.newConversation();
+      state.sendMessage('Blocked');
+      expect(service.runs.length, 1);
+      expect(
+        state.messages.any((message) => message.content == 'First'),
+        isTrue,
+      );
+      service.releaseCancellation.complete();
+      await _waitUntil(() => !state.busy);
+      state.newConversation();
+      state.sendMessage('Fresh');
+      await _waitUntil(() => service.runs.length == 2);
+      service.runs.first.add(
+        TextMessageChunkEvent(messageId: 'stale', delta: 'Late old reply'),
+      );
+      await service.runs.first.close();
+      expect(state.busy, isTrue);
+      expect(
+        state.messages.any(
+          (message) => message.content.contains('Late old reply'),
+        ),
+        isFalse,
+      );
+      state.sendMessage('Still blocked');
+      expect(service.runs.length, 2);
+      service.runs.last.add(RunFinishedEvent(threadId: 'new', runId: 'new'));
+      await service.runs.last.close();
+      await _waitUntil(() => !state.busy);
+    },
+  );
 }
 
 Future<void> _waitUntil(bool Function() ready) async {
@@ -219,5 +276,33 @@ Future<void> _waitUntil(bool Function() ready) async {
       throw StateError('Conversation did not settle');
     }
     await Future<void>.delayed(const Duration(milliseconds: 10));
+  }
+}
+
+class _HeldCancellationService extends AgUiService {
+  final runs = <StreamController<BaseEvent>>[];
+  final cancellationStarted = Completer<void>();
+  final releaseCancellation = Completer<void>();
+
+  @override
+  Stream<BaseEvent> run(
+    String endpoint, {
+    required String threadId,
+    required List<Message> messages,
+    List<Tool> tools = const [],
+    dynamic state,
+    Map<String, String> extraQuery = const {},
+  }) {
+    final first = runs.isEmpty;
+    final output = StreamController<BaseEvent>(
+      onCancel: () async {
+        if (first) {
+          cancellationStarted.complete();
+          await releaseCancellation.future;
+        }
+      },
+    );
+    runs.add(output);
+    return output.stream;
   }
 }
