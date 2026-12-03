@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { EventType } from "@ag-ui/client";
+import { AbstractAgent, EventType } from "@ag-ui/client";
 import type { BaseEvent, Message, Tool } from "@ag-ui/client";
 import { ReasoningEncryptedValueEventSchema } from "@ag-ui/core/schemas";
 import { Agent } from "@mastra/core/agent";
@@ -7,6 +7,7 @@ import { MockMemory } from "@mastra/core/memory";
 import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
 import { MastraLanguageModelV2Mock } from "@mastra/core/test-utils/llm-mock";
+import { of } from "rxjs";
 import {
   collectEvents,
   FakeLocalAgent,
@@ -752,9 +753,29 @@ function promptReasoning(prompt: unknown) {
     .filter((part: any) => part.type === "reasoning");
 }
 
+async function applyReplaySnapshot(
+  initialMessages: Message[],
+  snapshot: Message[],
+) {
+  class SnapshotAgent extends AbstractAgent {
+    run({ threadId, runId }: Parameters<AbstractAgent["run"]>[0]) {
+      return of<BaseEvent[]>(
+        { type: EventType.RUN_STARTED, threadId, runId },
+        { type: EventType.MESSAGES_SNAPSHOT, messages: snapshot },
+        { type: EventType.MESSAGES_SNAPSHOT, messages: snapshot },
+        { type: EventType.RUN_FINISHED, threadId, runId },
+      );
+    }
+  }
+  const client = new SnapshotAgent({ initialMessages });
+  await client.runAgent();
+  return client.messages;
+}
+
 async function frontendToolRoundTrip(opts: {
   memory: boolean;
   stripEncryptedValue?: boolean;
+  rekeySnapshot?: boolean;
 }) {
   const prompts: unknown[] = [];
   const mastraAgent = new Agent({
@@ -783,7 +804,7 @@ async function frontendToolRoundTrip(opts: {
       ? { ...m, encryptedValue: undefined }
       : m,
   );
-  agent.setMessages([
+  const answeredHistory: Message[] = [
     ...history,
     {
       id: "tool-1",
@@ -791,7 +812,27 @@ async function frontendToolRoundTrip(opts: {
       toolCallId: call.toolCalls[0].id,
       content: "rendered",
     } as Message,
-  ]);
+  ];
+  if (opts.rekeySnapshot) {
+    const answer: Message = {
+      id: "answer",
+      role: "assistant",
+      content: "Here is the chart.",
+    };
+    answeredHistory.push(answer);
+    const snapshot = answeredHistory.map((m) =>
+      m.id === stored.id || m.id === call.id
+        ? { ...m, id: `snapshot-${m.id}` }
+        : m,
+    );
+    const messages = await applyReplaySnapshot(answeredHistory, snapshot);
+    agent.setMessages([
+      ...messages,
+      { id: "u2", role: "user", content: "Thanks" },
+    ]);
+  } else {
+    agent.setMessages(answeredHistory);
+  }
 
   await agent.runAgent({ runId: "run-2", tools: [SHOW_CHART] });
 
@@ -828,6 +869,34 @@ describe("encrypted reasoning: real @mastra/core round trip", () => {
     });
 
     expect(promptReasoning(prompts[1])).toEqual([]);
+  });
+
+  it("replays a re-keyed reasoning artefact once on its tool-calling assistant", async () => {
+    const { prompts } = await frontendToolRoundTrip({
+      memory: false,
+      rekeySnapshot: true,
+    });
+    expect(prompts).toHaveLength(2);
+    const prompt = prompts[1] as {
+      role: string;
+      content: { type: string; toolCallId?: string }[];
+    }[];
+    const caller = prompt.find(
+      (m) =>
+        m.role === "assistant" &&
+        m.content.some(
+          (p) => p.type === "tool-call" && p.toolCallId === "tc-chart",
+        ),
+    );
+    const parts = promptReasoning(prompt);
+    expect(parts).toEqual([
+      expect.objectContaining({
+        type: "reasoning",
+        text: "Charting it.",
+        providerOptions: expect.objectContaining(ANTHROPIC_SIGNATURE),
+      }),
+    ]);
+    expect(caller?.content[0]).toEqual(parts[0]);
   });
 
   it("an agent with memory sends the reasoning once", async () => {
@@ -903,7 +972,10 @@ function multiStepModel(prompts: unknown[]) {
   });
 }
 
-async function multiStepRoundTrip(opts: { memory: boolean }) {
+async function multiStepRoundTrip(opts: {
+  memory: boolean;
+  snapshot?: "reversed" | "re-keyed first result";
+}) {
   const prompts: unknown[] = [];
   const lookup = createTool({
     id: "lookup",
@@ -930,7 +1002,7 @@ async function multiStepRoundTrip(opts: { memory: boolean }) {
   await agent.runAgent({ runId: "run-1", tools: [SHOW_CHART] });
 
   const history = agent.messages;
-  agent.setMessages([
+  const answeredHistory: Message[] = [
     ...history,
     {
       id: "tool-chart",
@@ -938,7 +1010,33 @@ async function multiStepRoundTrip(opts: { memory: boolean }) {
       toolCallId: "tc-chart",
       content: "rendered",
     } as Message,
-  ]);
+  ];
+  if (opts.snapshot) {
+    const [user, , caller, firstResult, , secondResult] = answeredHistory;
+    const answer: Message = {
+      id: "answer",
+      role: "assistant",
+      content: "Here is the chart.",
+    };
+    const snapshot = [
+      user,
+      { ...caller, id: "snapshot-caller" },
+      ...(opts.snapshot === "reversed"
+        ? [secondResult, firstResult]
+        : [{ ...firstResult, id: "snapshot-first-result" }, secondResult]),
+      answer,
+    ];
+    const messages = await applyReplaySnapshot(
+      [...answeredHistory, answer],
+      snapshot,
+    );
+    agent.setMessages([
+      ...messages,
+      { id: "u2", role: "user", content: "Thanks" },
+    ]);
+  } else {
+    agent.setMessages(answeredHistory);
+  }
 
   await agent.runAgent({ runId: "run-2", tools: [SHOW_CHART] });
 
@@ -978,4 +1076,37 @@ describe("encrypted reasoning: multi-step turn round trip", () => {
       ["Charting it.", "sig-chart"],
     ]);
   });
+
+  it.each(["reversed", "re-keyed first result"] as const)(
+    "replays the second span before the second call with a snapshot containing %s",
+    async (snapshot) => {
+      const { prompts } = await multiStepRoundTrip({
+        memory: false,
+        snapshot,
+      });
+      expect(prompts).toHaveLength(3);
+      const parts = (
+        prompts[2] as {
+          role: string;
+          content: {
+            type: string;
+            toolCallId?: string;
+            providerOptions?: { anthropic?: { signature: string } };
+          }[];
+        }[]
+      )
+        .filter((m) => m.role === "assistant")
+        .flatMap((m) => m.content)
+        .filter(
+          (part) => part.type === "tool-call" || part.type === "reasoning",
+        );
+
+      expect(
+        parts.map(
+          (part) =>
+            part.toolCallId ?? part.providerOptions?.anthropic?.signature,
+        ),
+      ).toEqual(["sig-lookup", "tc-lookup", "sig-chart", "tc-chart"]);
+    },
+  );
 });
