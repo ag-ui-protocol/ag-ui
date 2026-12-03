@@ -93,11 +93,15 @@ class EventStreamAdapter {
             final composedField = innerField != null
                 ? 'events[$i].$innerField'
                 : 'events[$i]';
+            // A decoder that omitted its input must not have that payload
+            // restored by this indexing wrapper.
+            final suppressed = e is DecodingError && e.actualValue == null ||
+                e is AGUIValidationError && e.json == null;
             throw DecodingError(
               'Failed to decode event at index $i',
               field: composedField,
               expectedType: 'BaseEvent',
-              actualValue: element,
+              actualValue: suppressed ? null : element,
               cause: e,
             );
           }

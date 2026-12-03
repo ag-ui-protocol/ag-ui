@@ -188,11 +188,15 @@ final class RunFinishedEvent extends BaseEvent {
   /// directly with the field always emitted.
   final dynamic result;
 
+  /// Token usage accrued by this run, grouped by provider and model.
+  final List<TokenUsage>? usage;
+
   const RunFinishedEvent({
     required this.threadId,
     required this.runId,
     this.result,
     this.outcome,
+    this.usage,
     super.timestamp,
     super.metadata,
     super.rawEvent,
@@ -214,6 +218,7 @@ final class RunFinishedEvent extends BaseEvent {
         runId: JsonDecoder.requireEitherField<String>(json, 'runId', 'run_id'),
         result: json['result'],
         outcome: _readRunFinishedOutcome(json),
+        usage: readTokenUsageList(json),
         timestamp: JsonDecoder.optionalIntField(json, 'timestamp'),
         rawEvent: _readRawEvent(json),
       );
@@ -231,6 +236,7 @@ final class RunFinishedEvent extends BaseEvent {
         'threadId': threadId,
         'runId': runId,
         if (result != null) 'result': result,
+        if (usage != null) 'usage': encodeTokenUsageList(usage),
         if (outcome != null) 'outcome': outcome!.toJson(),
       };
 
@@ -242,6 +248,7 @@ final class RunFinishedEvent extends BaseEvent {
     String? runId,
     Object? result = kUnsetSentinel,
     Object? outcome = kUnsetSentinel,
+    Object? usage = kUnsetSentinel,
     int? timestamp,
     dynamic rawEvent,
   }) {
@@ -253,6 +260,11 @@ final class RunFinishedEvent extends BaseEvent {
       outcome: identical(outcome, kUnsetSentinel)
           ? this.outcome
           : outcome as RunFinishedOutcome?,
+      usage: identical(usage, kUnsetSentinel)
+          ? this.usage
+          : usage == null
+              ? null
+              : List<TokenUsage>.from(usage as List<Object?>),
       timestamp: timestamp ?? this.timestamp,
       rawEvent: rawEvent ?? this.rawEvent,
     );
@@ -266,9 +278,13 @@ final class RunErrorEvent extends BaseEvent {
   /// Optional machine-readable error code.
   final String? code;
 
+  /// Token usage accrued before this run failed.
+  final List<TokenUsage>? usage;
+
   const RunErrorEvent({
     required this.message,
     this.code,
+    this.usage,
     super.timestamp,
     super.metadata,
     super.rawEvent,
@@ -279,6 +295,7 @@ final class RunErrorEvent extends BaseEvent {
       metadata: _readMetadata(json),
       message: JsonDecoder.requireField<String>(json, 'message'),
       code: JsonDecoder.optionalField<String>(json, 'code'),
+      usage: readTokenUsageList(json),
       timestamp: JsonDecoder.optionalIntField(json, 'timestamp'),
       rawEvent: _readRawEvent(json),
     );
@@ -289,6 +306,7 @@ final class RunErrorEvent extends BaseEvent {
         ...super.toJson(),
         'message': message,
         if (code != null) 'code': code,
+        if (usage != null) 'usage': encodeTokenUsageList(usage),
       };
 
   @override
@@ -296,6 +314,7 @@ final class RunErrorEvent extends BaseEvent {
     Object? metadata = kUnsetSentinel,
     String? message,
     Object? code = kUnsetSentinel,
+    Object? usage = kUnsetSentinel,
     int? timestamp,
     dynamic rawEvent,
   }) {
@@ -303,6 +322,11 @@ final class RunErrorEvent extends BaseEvent {
       metadata: resolveNullableCopy<Metadata>(metadata, this.metadata),
       message: message ?? this.message,
       code: identical(code, kUnsetSentinel) ? this.code : code as String?,
+      usage: identical(usage, kUnsetSentinel)
+          ? this.usage
+          : usage == null
+              ? null
+              : List<TokenUsage>.from(usage as List<Object?>),
       timestamp: timestamp ?? this.timestamp,
       rawEvent: rawEvent ?? this.rawEvent,
     );
