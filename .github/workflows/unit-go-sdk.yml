@@ -64,6 +64,8 @@ jobs:
     name: go / example server
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     env:
       GOWORK: "off"
     defaults:
@@ -83,8 +85,8 @@ jobs:
             sdks/community/go/example/server/go.sum
       - name: Verify nested server module
         run: |
+          go mod tidy -diff
           go mod download
           go build ./...
           go test ./...
           go test -race ./...
-          go mod tidy -diff
