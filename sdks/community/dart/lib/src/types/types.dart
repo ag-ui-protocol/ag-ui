@@ -2,6 +2,7 @@
 library;
 
 export 'base.dart';
+export 'capabilities.dart';
 export 'context.dart';
 export 'interrupt.dart';
 export 'message.dart';
