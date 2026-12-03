@@ -416,7 +416,7 @@ void main() {
     });
 
     test(
-      'stream lifecycle keeps child terminals observable and reuses IDs',
+      'raw SSE codec delivers child terminal outcomes and results across run IDs',
       () async {
         final frames = <Map<String, dynamic>>[
           {'type': 'RUN_STARTED', 'threadId': 't', 'runId': 'r1'},
@@ -483,6 +483,30 @@ void main() {
           'child',
         );
         expect(events.whereType<SubagentErrorEvent>(), hasLength(1));
+        final suspendedChild = events[4] as SubagentFinishedEvent;
+        expect(suspendedChild.subagentRunId, 'child');
+        expect(
+          (suspendedChild.outcome! as SubagentFinishedSuspendedOutcome)
+              .interruptIds,
+          ['interrupt-1'],
+        );
+        expect(suspendedChild.result, {'partial': true});
+        final suspendedParent = events[5] as SubagentFinishedEvent;
+        expect(suspendedParent.subagentRunId, 'parent');
+        expect(
+          suspendedParent.outcome,
+          isA<SubagentFinishedSuspendedOutcome>(),
+        );
+        expect(
+          (suspendedParent.outcome! as SubagentFinishedSuspendedOutcome)
+              .interruptIds,
+          isNull,
+        );
+        final successfulChild = events[10] as SubagentFinishedEvent;
+        expect(successfulChild.subagentRunId, 'child');
+        expect(successfulChild.result, isFalse);
+        expect(successfulChild.outcome, isA<SubagentFinishedSuccessOutcome>());
+        // The raw adapter is stateless; HTTP tests enforce lifecycle ordering.
         expect(events.last, isA<RunFinishedEvent>());
       },
     );

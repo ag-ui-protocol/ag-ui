@@ -13,6 +13,7 @@ import '../sse/sse_message.dart';
 import '../types/types.dart';
 import 'config.dart';
 import 'errors.dart';
+import 'stream_adapter_boundary.dart';
 import 'subagent_sequence.dart';
 import 'validators.dart';
 
@@ -46,6 +47,12 @@ class AgUiClient {
   final Map<String, SseClient> _activeStreams = {};
   final Map<String, CancelToken> _requestTokens = {};
 
+  /// Creates a client with optional transport and codec overrides.
+  ///
+  /// An injected [streamAdapter] receives each decoded JSON event object
+  /// separately, including entries in SSE batches. It must return exactly one
+  /// event for each object. The client preserves batch order and validates each
+  /// returned event against its corresponding wire object before delivery.
   AgUiClient({
     required this.config,
     http.Client? httpClient,
@@ -55,7 +62,8 @@ class AgUiClient {
   })  : _httpClient = httpClient ?? http.Client(),
         _encoder = encoder ?? const codec.Encoder(),
         _decoder = decoder ?? const codec.Decoder(),
-        _streamAdapter = streamAdapter ?? EventStreamAdapter();
+        _streamAdapter =
+            bindClientStreamAdapter(streamAdapter ?? EventStreamAdapter());
 
   /// Run an agent with the given input and stream the response events.
   ///

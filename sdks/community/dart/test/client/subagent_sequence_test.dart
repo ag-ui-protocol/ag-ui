@@ -556,6 +556,91 @@ void main() {
       );
     });
 
+    for (final withChild in [false, true]) {
+      test(
+          'mismatched finish cannot release the guard or requested cleanup, child=$withChild',
+          () async {
+        final result = await _consume([
+          {'type': 'RUN_STARTED', 'threadId': 't', 'runId': 'history'},
+          if (withChild) _start('child'),
+          {'type': 'RUN_FINISHED', 'threadId': 't', 'runId': 'r'},
+          {'type': 'RUN_STARTED', 'threadId': 't', 'runId': 'history'},
+          {'type': 'RUN_FINISHED', 'threadId': 't', 'runId': 'history'},
+        ]);
+        expect(result.errors, hasLength(1));
+        expect((result.errors.single as ValidationError).field, 'runId');
+        expect(result.events.whereType<RunStartedEvent>(), hasLength(1));
+        expect(result.events.whereType<RunFinishedEvent>(), isEmpty);
+      });
+    }
+
+    for (final withChild in [false, true]) {
+      test(
+          'real HTTP mismatched finish is fatal before draining, child=$withChild',
+          () async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final requests = server.listen((request) async {
+          await request.drain<void>();
+          request.response.bufferOutput = false;
+          request.response.headers.contentType =
+              ContentType('text', 'event-stream');
+          for (final frame in [
+            {'type': 'RUN_STARTED', 'threadId': 't', 'runId': 'history'},
+            if (withChild) _start('child'),
+            _runFinished,
+          ]) {
+            request.response.write('data: ${jsonEncode(frame)}\n\n');
+          }
+          await request.response.flush();
+          // Keep the HTTP response open. A mismatched requested terminal must
+          // fail immediately, before arming the 30-second terminal drain.
+        });
+        final client = AgUiClient(
+          config: AgUiClientConfig(
+            baseUrl: 'http://127.0.0.1:${server.port}',
+            maxRetries: 0,
+            connectionTimeout: const Duration(seconds: 30),
+          ),
+        );
+        try {
+          final events = <BaseEvent>[];
+          final errors = <Object>[];
+          final done = Completer<void>();
+          client
+              .runAgent(
+                'run',
+                const SimpleRunAgentInput(
+                  threadId: 't',
+                  runId: 'r',
+                  messages: [],
+                ),
+              )
+              .listen(events.add, onError: errors.add, onDone: done.complete);
+          await done.future.timeout(const Duration(seconds: 2));
+          expect(errors, hasLength(1));
+          expect((errors.single as ValidationError).field, 'runId');
+          expect(events.whereType<RunFinishedEvent>(), isEmpty);
+          expect(events.whereType<RunStartedEvent>().single.runId, 'history');
+        } finally {
+          await client.close();
+          await server.close(force: true);
+          await requests.cancel();
+        }
+      });
+    }
+
+    test('an omitted step owner means the parent and cannot infer a child',
+        () async {
+      final result = await _consume([
+        {'type': 'STEP_STARTED', 'stepName': 'plan', 'subagentRunId': 'child'},
+        {'type': 'STEP_FINISHED', 'stepName': 'plan'},
+        _runFinished,
+      ]);
+      expect(result.errors, hasLength(1));
+      expect((result.errors.single as ValidationError).field, 'subagentRunId');
+      expect(result.events.whereType<StepFinishedEvent>(), isEmpty);
+    });
+
     test('later runs and concurrent requests may reuse invocation IDs',
         () async {
       final frames = [_start('child'), _finish('child'), _runFinished];

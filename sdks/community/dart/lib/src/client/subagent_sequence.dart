@@ -12,7 +12,7 @@ class SubagentSequenceError extends ValidationError {
 
 /// Keeps sequence state at the client boundary; individual codecs stay stateless.
 class SubagentSequence {
-  bool _runActive = false;
+  String? _activeRunId;
   final Set<String> _active = {};
   final Set<String> _announced = {};
   final Set<String> _attributedBeforeStart = {};
@@ -24,15 +24,15 @@ class SubagentSequence {
 
   void validate(BaseEvent event, Map<String, dynamic> wire) {
     switch (event) {
-      case RunStartedEvent():
-        if (_runActive || _active.isNotEmpty) {
+      case RunStartedEvent(:final runId):
+        if (_activeRunId != null || _active.isNotEmpty) {
           throw const SubagentSequenceError(
             'Cannot start another run while the current run is active',
             field: 'runId',
           );
         }
         _reset();
-        _runActive = true;
+        _activeRunId = runId;
         final input = wire['input'];
         if (input is Map) {
           _seedMessages(input['messages']);
@@ -73,14 +73,20 @@ class SubagentSequence {
           );
         }
         return;
-      case RunFinishedEvent():
+      case RunFinishedEvent(:final runId):
+        if (_activeRunId != null && runId != _activeRunId) {
+          throw const SubagentSequenceError(
+            'RUN_FINISHED does not match the active run',
+            field: 'runId',
+          );
+        }
         if (_active.isNotEmpty) {
           throw SubagentSequenceError(
             'Run finished with active subagents: ${_active.join(', ')}',
             field: 'subagentRunId',
           );
         }
-        _runActive = false;
+        _activeRunId = null;
         return;
       case RunErrorEvent():
         _reset();
@@ -222,7 +228,7 @@ class SubagentSequence {
   }
 
   void _reset() {
-    _runActive = false;
+    _activeRunId = null;
     _active.clear();
     _announced.clear();
     _attributedBeforeStart.clear();

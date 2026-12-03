@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve decoder redaction through indexed batch errors, honor canonical tool
   aliases when seeding ownership, and validate encrypted-value target ownership.
   A second run cannot start while the earlier root or its children remain active.
+  A mismatched root finish fails before changing lifecycle or response cleanup.
+- Bind injected client adapters to one wire object at a time, requiring exactly
+  one returned event and preserving batch order with indexed, redacted failures.
 - Compact chunks currently pass through without lane expansion. Subagent lane
   closure before a child terminal is tracked in ag-ui-protocol/ag-ui#3563.
 - Add `EventType.subagentStarted`, `EventType.subagentFinished`, and
