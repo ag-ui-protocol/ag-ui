@@ -12,8 +12,10 @@ import 'dart:developer' as developer;
 import '../types/base.dart';
 import '../types/context.dart';
 import '../types/copy_utils.dart';
+import '../types/interrupt_wire.dart' as interrupt_wire;
 import '../types/metadata.dart';
 import '../types/message.dart';
+import '../types/run_outcome.dart';
 import '../types/wire_safety.dart';
 import 'event_type.dart';
 
@@ -113,6 +115,40 @@ AGUIValidationError _wrapPayloadValidationError({
     value: sensitive ? null : error.value,
     cause: sensitive ? null : (error.json == null ? error : null),
   );
+}
+
+RunFinishedOutcome? _readRunFinishedOutcome(Map<String, dynamic> json) {
+  // RUN_FINISHED retains the documented legacy whole-null receive tolerance.
+  if (json['outcome'] == null) {
+    return null;
+  }
+  try {
+    final outcome = JsonDecoder.requireField<Map<String, dynamic>>(
+      json,
+      'outcome',
+    );
+    final type = JsonDecoder.requireField<String>(outcome, 'type');
+    if (type != 'success' && type != 'interrupt' && type != 'cancelled') {
+      // Optional unknown union members are stripped at the receive boundary.
+      // Do not interpolate the payload's discriminator into diagnostics.
+      developer.log(
+        'Ignoring unrecognized outcome at /outcome',
+        name: 'ag_ui.compatibility',
+        level: 900,
+      );
+      return null;
+    }
+    return RunFinishedOutcome.fromJson(outcome);
+  } on AGUIValidationError catch (error) {
+    final nestedField = error.field;
+    throw interrupt_wire.wrapNestedValidationError(
+      enclosingJson: json,
+      error: error,
+      field: nestedField == null || nestedField == 'outcome'
+          ? 'outcome'
+          : 'outcome.$nestedField',
+    );
+  }
 }
 
 // Hoisted `@Deprecated` messages: each is repeated on the class
