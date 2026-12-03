@@ -290,11 +290,14 @@ try {
 }
 ```
 
-> **Cancellation note:** `CancelToken.cancel()` stops event delivery but does
-> not abort the underlying HTTP socket. You can inject an `http.Client` when
-> constructing `AgUiClient`. `await client.close()` cancels active requests
-> and closes that shared HTTP client, including an injected client. Use a
-> separate `AgUiClient` if closing one request must not close other requests.
+> **Cancellation note:** `CancelToken.cancel()` ends a request while it waits
+> for the HTTP response. After the response arrives, it does not stop event
+> delivery. Cancel the stream subscription or break out of `await for` to
+> stop consuming events. Token cancellation does not abort the HTTP socket.
+> `await client.close()` cancels active requests and closes its HTTP client,
+> including an injected `http.Client`. Give each `AgUiClient` that must close
+> independently its own HTTP client. Closing one instance affects requests
+> from every instance that shares the same injected HTTP client.
 
 ### Proxy notes: wire-spelling normalization
 
@@ -504,9 +507,12 @@ defense-in-depth around those payloads:
 **Success paths** preserve an explicitly supplied `rawEvent` or `raw_event`
 field on ordinary events. The SDK does not automatically store the entire SSE
 payload in `BaseEvent.rawEvent`. `ReasoningEncryptedValueEvent.fromJson`
-always clears this field. `RunStartedEvent` and `MessagesSnapshotEvent` also
-clear it when nested input or messages contain cipher data. Retain the
-original map or bytes before decoding if your proxy needs exact forwarding.
+always clears this field. `RunStartedEvent.fromJson` and
+`MessagesSnapshotEvent.fromJson` clear it when nested input or messages contain
+cipher data. Direct constructors do not sanitize a supplied `rawEvent` map.
+When constructing these events with cipher data, pass `rawEvent: null`;
+constructor guards do not detect every cipher field in an arbitrary map.
+Retain the original map or bytes before decoding if your proxy needs exact forwarding.
 `toJson()` serializes the parsed fields and cannot preserve exact wire bytes.
 
 **Error paths** — when a factory (`fromJson`) fails to decode an event, the thrown
