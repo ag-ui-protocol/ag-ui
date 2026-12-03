@@ -521,9 +521,9 @@ payload in `BaseEvent.rawEvent`.
   with cipher data, pass `rawEvent: null`. Their constructor guards do not
   sanitize supplied maps or detect every cipher field in arbitrary data.
 
-Retain the original map or bytes before decoding if your proxy needs exact
-forwarding. `toJson()` serializes parsed fields and cannot preserve exact wire
-bytes.
+Retain the original bytes before decoding for byte-exact forwarding. A decoded
+map preserves parsed data, but loses JSON whitespace and escape spelling.
+`toJson()` serializes parsed fields and cannot preserve exact wire bytes.
 
 **Error paths** — when a factory (`fromJson`) fails to decode an event, the thrown
 `AGUIValidationError` intentionally omits the raw JSON map (`json:` field) for any event
