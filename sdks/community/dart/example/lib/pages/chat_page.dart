@@ -159,6 +159,7 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
   bool _isLoading = false;
   bool _disposed = false;
   ConnectionStatus _connectionStatus = ConnectionStatus.disconnected;
+  ChatMessage? _currentStateMessage;
   final List<Message> _history = [];
   Set<String> _priorRunMessageIds = const {};
   final Set<String> _changedReplyIds = {};
@@ -180,6 +181,7 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
   void sendMessage(String text) async {
     final trimmed = text.trim();
     if (trimmed.isEmpty || _isLoading || _disposed) return;
+    _currentStateMessage = null;
     beginRun();
     _priorRunMessageIds = messages.map((message) => message.id).toSet();
     _changedReplyIds.clear();
@@ -243,6 +245,11 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
   void onReplyChanged(String id) => _changedReplyIds.add(id);
 
   void _handleEvent(BaseEvent event) {
+    if (event is RunStartedEvent ||
+        event is RunFinishedEvent ||
+        event is RunErrorEvent) {
+      _currentStateMessage = null;
+    }
     if (runIsTerminal && event is! RunStartedEvent) return;
     if (event is RunStartedEvent) {
       _priorRunMessageIds = messages.map((message) => message.id).toSet();
@@ -360,14 +367,13 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
           } else {
             stateContent += snapshot['content'].toString();
           }
-          messages.add(
-            ChatMessage(
-              id: 'state_${DateTime.now().millisecondsSinceEpoch}',
-              type: ChatMessageType.system,
-              content: stateContent,
-              timestamp: DateTime.now(),
-            ),
+          _currentStateMessage = ChatMessage(
+            id: 'state_${DateTime.now().millisecondsSinceEpoch}',
+            type: ChatMessageType.system,
+            content: stateContent,
+            timestamp: DateTime.now(),
           );
+          messages.add(_currentStateMessage!);
         }
         // Unknown snapshot shapes (e.g. image-gen {status, prompt}) are silently ignored.
       }
@@ -375,17 +381,8 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
       // Handle state delta updates
       final delta = event.delta;
       if (delta.isNotEmpty) {
-        // Find the last state message to update
-        final stateMessages = messages
-            .where(
-              (m) =>
-                  m.type == ChatMessageType.system &&
-                  m.content.startsWith('📊'),
-            )
-            .toList();
-
-        if (stateMessages.isNotEmpty) {
-          final lastState = stateMessages.last;
+        final lastState = _currentStateMessage;
+        if (lastState != null) {
           final index = messages.indexOf(lastState);
 
           // Apply JSON patch operations to show what changed
@@ -413,9 +410,10 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
           }
 
           if (updateInfo.isNotEmpty && index != -1) {
-            messages[index] = lastState.copyWith(
+            _currentStateMessage = lastState.copyWith(
               content: lastState.content + updateInfo,
             );
+            messages[index] = _currentStateMessage!;
           }
         }
       }
@@ -620,6 +618,7 @@ class MultimodalChatPageState extends ChatPageState {
   void sendMultimodal(String questionText) async {
     if (_pickedBytes == null) return;
     if (_isLoading || _disposed) return;
+    _currentStateMessage = null;
     beginRun();
 
     final bytes = _pickedBytes!;
