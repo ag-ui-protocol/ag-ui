@@ -108,6 +108,12 @@ void main() {
       );
       final id = _messageId(message);
       expect(id, 'u1');
+      const Message activity = ActivityMessage(
+        id: null,
+        activityType: 'test',
+        activityContent: {},
+      );
+      expect(_messageId(activity), isNull);
       expect(message.copyWith().name, 'named');
       expect(message.copyWith(name: null).name, isNull);
       expect(message.copyWith(encryptedValue: null).encryptedValue, isNull);
@@ -283,7 +289,9 @@ void main() {
         }).toJson(),
         input.toJson(),
       );
-      expect(input.copyWith(parentRunId: null).parentRunId, isNull);
+      final withParent = input.copyWith(parentRunId: 'parent');
+      expect(withParent.copyWith().parentRunId, 'parent');
+      expect(withParent.copyWith(parentRunId: null).parentRunId, isNull);
       expect(input.copyWith(state: null).state, isNull);
       expect(input.copyWith(forwardedProps: null).forwardedProps, isNull);
       expect(input.copyWith().forwardedProps, {'trace': true});
