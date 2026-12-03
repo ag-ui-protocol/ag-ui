@@ -10,6 +10,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ag_ui_example/models/endpoint_config.dart';
 import 'package:ag_ui_example/models/chat_message.dart';
 import 'package:ag_ui_example/pages/chat_page.dart';
+import 'package:ag_ui_example/widgets/chat_message_widget.dart';
 import 'package:ag_ui_example/services/ag_ui_service.dart';
 
 class _CapturingService extends AgUiService {
@@ -217,10 +218,10 @@ void main() {
 
   for (final invalidValue in <Object?>[
     null,
-    'https://example.com/image.png',
-    'data:text/plain;base64,SGVsbG8=',
-    'data:image/png;base64,',
-    'data:image/png;base64,***',
+    <String, Object?>{'url': 'https://example.com/image.png'},
+    <String, Object?>{'url': 'data:text/plain;base64,SGVsbG8='},
+    <String, Object?>{'url': 'data:image/png;base64,'},
+    <String, Object?>{'url': 'data:image/png;base64,***'},
     <String, Object?>{'url': 42},
     'unexpected payload',
   ]) {
@@ -369,4 +370,85 @@ void main() {
       expect(state.isLoading, isFalse);
     },
   );
+  for (final percentEncoded in [false, true]) {
+    testWidgets(
+      'generated PNG reaches renderer as decoded bytes, percent=$percentEncoded',
+      (tester) async {
+        final bytes = base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        );
+        final url = percentEncoded
+            ? 'data:image/png,${bytes.map((byte) => '%${byte.toRadixString(16).padLeft(2, '0')}').join()}'
+            : 'data:image/png;base64,${base64Encode(bytes)}';
+        final state = ChatPageState(
+          endpoint: EndpointConfig.availableEndpoints.first,
+          service: _RunService(
+            Stream.fromIterable([
+              CustomEvent(name: 'image_generated', value: {'url': url}),
+              const RunFinishedEvent(threadId: 'thread', runId: 'run'),
+            ]),
+          ),
+        );
+        addTearDown(state.dispose);
+        state.sendMessage('image');
+        await tester.pump();
+        final message = state.messages
+            .where((message) => message.type == ChatMessageType.image)
+            .single;
+        expect(message.imageBytes, orderedEquals(bytes));
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(body: ChatMessageWidget(message: message)),
+          ),
+        );
+        expect(tester.takeException(), isNull);
+        final image = tester.widget<Image>(find.byType(Image));
+        expect((image.image as MemoryImage).bytes, orderedEquals(bytes));
+      },
+    );
+  }
+
+  testWidgets('multimodal recovers on RUN_STARTED after producer RUN_ERROR', (
+    tester,
+  ) async {
+    final endpoint = EndpointConfig.availableEndpoints.firstWhere(
+      (item) => item.path == 'vision',
+    );
+    final service = _CapturingService([
+      Stream<BaseEvent>.fromIterable([
+        RunErrorEvent(message: 'first failed'),
+        RunStartedEvent(threadId: 'thread', runId: 'retry'),
+        TextMessageStartEvent(messageId: 'recovered'),
+        TextMessageContentEvent(messageId: 'recovered', delta: 'visible'),
+        TextMessageEndEvent(messageId: 'recovered'),
+        RunFinishedEvent(threadId: 'thread', runId: 'retry'),
+      ]),
+    ]);
+    final state = MultimodalChatPageState(
+      endpoint: endpoint,
+      service: service,
+      filePicker: (_) async => PlatformFile(
+        name: 'tiny.png',
+        size: 1,
+        bytes: Uint8List.fromList([1]),
+      ),
+    );
+    addTearDown(state.dispose);
+    await tester.pumpWidget(
+      const MaterialApp(home: Scaffold(body: Text('host'))),
+    );
+    await state.pickFile(['png'], tester.element(find.byType(Scaffold)));
+    state.sendMultimodal('image');
+    await tester.pump();
+    await tester.runAsync(() => pumpEventQueue());
+    await tester.pump();
+    expect(
+      state.messages
+          .where((message) => message.id == 'recovered')
+          .single
+          .content,
+      'visible',
+    );
+    expect(state.isLoading, isFalse);
+  });
 }

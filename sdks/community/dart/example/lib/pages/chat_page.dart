@@ -161,7 +161,7 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
   ConnectionStatus _connectionStatus = ConnectionStatus.disconnected;
   final List<Message> _history = [];
   Set<String> _priorRunMessageIds = const {};
-  final Set<String> _snapshotCoveredMessageIds = {};
+  final Set<String> _changedReplyIds = {};
   final String _threadId = uid('thread');
   late final StreamSubscription<ConnectionStatus> _connectionSubscription;
 
@@ -182,7 +182,7 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
     if (trimmed.isEmpty || _isLoading || _disposed) return;
     beginRun();
     _priorRunMessageIds = messages.map((message) => message.id).toSet();
-    _snapshotCoveredMessageIds.clear();
+    _changedReplyIds.clear();
     final userId = uid('user');
 
     final userMessage = ChatMessage(
@@ -206,7 +206,7 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
       )) {
         if (_disposed) break;
         _handleEvent(event);
-        if (runIsTerminal) break;
+        if (runIsTerminal && !runHasProducerError) break;
       }
       if (!runIsTerminal && !_disposed) {
         finishStreaming();
@@ -239,7 +239,15 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
     }
   }
 
+  @override
+  void onReplyChanged(String id) => _changedReplyIds.add(id);
+
   void _handleEvent(BaseEvent event) {
+    if (runIsTerminal && event is! RunStartedEvent) return;
+    if (event is RunStartedEvent) {
+      _priorRunMessageIds = messages.map((message) => message.id).toSet();
+      _changedReplyIds.clear();
+    }
     final handled = handleCommonEvent(event);
     if (handled) {
       if (event is TextMessageEndEvent) {
@@ -247,7 +255,6 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
       } else if (event is ReasoningMessageEndEvent) {
         _rememberCompletedReplies(messageId: event.messageId);
       }
-      if (event is RunErrorEvent) _isLoading = false;
       notifyListeners();
       return;
     }
@@ -264,8 +271,22 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
     } else if (event is ToolCallEndEvent) {
       _updateTool(event.toolCallId, isStreaming: false);
     } else if (event is MessagesSnapshotEvent) {
+      try {
+        _validateSnapshot(event.messages);
+      } catch (error) {
+        messages.add(
+          ChatMessage(
+            id: uid('snapshot-error'),
+            type: ChatMessageType.system,
+            content: 'The conversation snapshot cannot be replayed: $error',
+            timestamp: DateTime.now(),
+          ),
+        );
+        notifyListeners();
+        return;
+      }
       reconcileSnapshot(event.messages);
-      _snapshotCoveredMessageIds.addAll(messages.map((message) => message.id));
+      _changedReplyIds.clear();
       _history
         ..clear()
         ..addAll(event.messages);
@@ -292,12 +313,14 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
       final url = value is Map && value['url'] is String
           ? value['url'] as String
           : null;
-      if (url != null && _isValidImageDataUrl(url)) {
+      final bytes = url == null ? null : _decodeImageDataUrl(url);
+      if (bytes != null) {
         messages.add(
           ChatMessage(
             id: 'image_${DateTime.now().millisecondsSinceEpoch}',
             type: ChatMessageType.image,
-            content: url,
+            content: url!,
+            imageBytes: bytes,
             timestamp: DateTime.now(),
           ),
         );
@@ -439,13 +462,21 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
 
   void _rememberCompletedReplies({String? messageId}) {
     for (final message in messages) {
-      if (_priorRunMessageIds.contains(message.id) ||
-          _snapshotCoveredMessageIds.contains(message.id) ||
-          (messageId != null && message.id != messageId) ||
-          _history.any((item) => item.id == message.id)) {
+      if ((messageId != null && message.id != messageId) ||
+          (_priorRunMessageIds.contains(message.id) &&
+              !_changedReplyIds.contains(message.id))) {
         continue;
       }
-      if (message.type == ChatMessageType.assistant) {
+      final index = _history.indexWhere((item) => item.id == message.id);
+      if (index >= 0) {
+        if (!_changedReplyIds.remove(message.id)) continue;
+        final previous = _history[index];
+        if (previous is AssistantMessage) {
+          _history[index] = previous.copyWith(content: message.content);
+        } else if (previous is ReasoningMessage) {
+          _history[index] = previous.copyWith(content: message.content);
+        }
+      } else if (message.type == ChatMessageType.assistant) {
         _history.add(
           AssistantMessage(id: message.id, content: message.content),
         );
@@ -458,15 +489,34 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
     }
   }
 
-  bool _isValidImageDataUrl(String value) {
+  void _validateSnapshot(List<Message> snapshot) {
+    final ids = <String>{};
+    for (final message in snapshot) {
+      Validators.requireNonEmpty(message.id, 'message.id');
+      if (!ids.add(message.id!)) {
+        throw const FormatException('Duplicate message.id');
+      }
+      if (message is UserMessage) {
+        Validators.validateUserMessageContent(message.messageContent);
+      } else if (message is AssistantMessage) {
+        final calls = message.toolCalls ?? const <ToolCall>[];
+        if (calls.map((call) => call.id).toSet().length != calls.length) {
+          throw const FormatException('Duplicate toolCall.id');
+        }
+      }
+    }
+  }
+
+  Uint8List? _decodeImageDataUrl(String value) {
     try {
       final uri = Uri.parse(value);
-      if (uri.scheme != 'data') return false;
+      if (uri.scheme != 'data') return null;
       final data = UriData.fromUri(uri);
-      return data.mimeType.startsWith('image/') &&
-          data.contentAsBytes().isNotEmpty;
+      if (!data.mimeType.startsWith('image/')) return null;
+      final bytes = data.contentAsBytes();
+      return bytes.isEmpty ? null : bytes;
     } on Object {
-      return false;
+      return null;
     }
   }
 
@@ -642,7 +692,7 @@ class MultimodalChatPageState extends ChatPageState {
       )) {
         if (_disposed) break;
         _handleEvent(event);
-        if (runIsTerminal) break;
+        if (runIsTerminal && !runHasProducerError) break;
       }
       if (!runIsTerminal && !_disposed) {
         finishStreaming();

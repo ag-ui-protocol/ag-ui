@@ -7,21 +7,30 @@ import '../services/ids.dart';
 mixin AgUiEventHandling on ChangeNotifier {
   bool disposed = false;
   bool _terminal = false;
+  bool _producerFailed = false;
   final List<ChatMessage> messages = [];
   String? _textMessageId;
 
   bool get runIsTerminal => _terminal;
+  bool get runHasProducerError => _producerFailed;
+
+  void onReplyChanged(String id) {}
 
   void onRunReset() {}
 
   void beginRun() {
     _terminal = false;
+    _producerFailed = false;
     finishStreaming();
   }
 
   /// Handles shared projections. Snapshots deliberately return false so hosts can
   /// reconcile authoritative tool/state history before calling [reconcileSnapshot].
   bool handleCommonEvent(BaseEvent event) {
+    if (event is RunStartedEvent) {
+      beginRun();
+      return true;
+    }
     if (_terminal) return true;
     if (event is TextMessageStartEvent) {
       _textMessageId = event.messageId;
@@ -64,17 +73,6 @@ mixin AgUiEventHandling on ChangeNotifier {
       return true;
     }
     if (event is ReasoningStartEvent) {
-      // REASONING_START identifies the enclosing block. Use it unless the
-      // canonical message-start event supplies the message identity afterward.
-      _upsert(
-        ChatMessage(
-          id: event.messageId,
-          type: ChatMessageType.reasoning,
-          content: '',
-          timestamp: _timestamp(event),
-          isStreaming: true,
-        ),
-      );
       return true;
     }
     if (event is ReasoningMessageContentEvent) {
@@ -105,6 +103,7 @@ mixin AgUiEventHandling on ChangeNotifier {
         ),
       );
       _terminal = true;
+      _producerFailed = true;
       onRunReset();
       return true;
     }
@@ -117,6 +116,13 @@ mixin AgUiEventHandling on ChangeNotifier {
   }
 
   void reconcileSnapshot(List<Message> snapshot) {
+    final ids = snapshot.map((message) => message.id).toSet();
+    messages.removeWhere(
+      (message) =>
+          (message.type == ChatMessageType.assistant ||
+              message.type == ChatMessageType.reasoning) &&
+          !ids.contains(message.id),
+    );
     for (final message in snapshot) {
       final id = message.id;
       if (id == null || id.isEmpty) continue;
@@ -184,6 +190,7 @@ mixin AgUiEventHandling on ChangeNotifier {
             isStreaming: true,
           ),
         );
+        onReplyChanged(id);
       }
       return;
     }
@@ -191,6 +198,7 @@ mixin AgUiEventHandling on ChangeNotifier {
       content: messages[index].content + delta,
       isStreaming: true,
     );
+    onReplyChanged(id);
   }
 
   void _finish(String? id) {
