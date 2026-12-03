@@ -36,21 +36,45 @@ export const APPROVAL_RESPONSE_SCHEMA = {
  */
 export function approvalResponseSchema(valueSchema?: Record<string, unknown>): Record<string, unknown> {
   if (!valueSchema) return { ...APPROVAL_RESPONSE_SCHEMA };
-  // The value schema moves to /then/properties/value; its local references
-  // move with it, and its dialect becomes the response schema's.
+  // The value schema moves to /anyOf/1/properties/value; its local
+  // references move with it, and its dialect becomes the response schema's.
+  // The answer's own keywords (`anyOf`, `enum`, ...) mean the same in every
+  // draft from 4 on; `if`/`then` would be ignored before draft 7.
   const { $schema, ...value } = valueSchema;
-  const ownResource = typeof valueSchema.$id === "string" && !valueSchema.$id.startsWith("#");
+  const idKeyword = isDraft4(valueSchema) ? "id" : "$id";
+  const slot = ownsResource(valueSchema, idKeyword) ? valueSchema : value;
   return {
     ...($schema !== undefined && { $schema }),
     type: "object",
     properties: { approved: { type: "boolean" } },
     required: ["approved"],
-    if: { properties: { approved: { const: true } } },
-    then: {
-      properties: { value: rebaseRefs(ownResource ? valueSchema : value, "#/then/properties/value") },
-      required: ["value"],
-    },
+    anyOf: [
+      { properties: { approved: { enum: [false] } } },
+      {
+        properties: {
+          approved: { enum: [true] },
+          value: rebaseRefs(slot, "#/anyOf/1/properties/value", idKeyword),
+        },
+        required: ["value"],
+      },
+    ],
   };
+}
+
+/** Whether a schema says it is draft 3 or older, which cannot describe an approval's answer. */
+export function isBeforeDraft4(schema: Record<string, unknown>): boolean {
+  return typeof schema.$schema === "string" && /json-schema\.org\/draft-0[0-3]\//.test(schema.$schema);
+}
+
+/** Draft 4 names a schema's identifier `id`; later drafts call it `$id`. */
+function isDraft4(schema: Record<string, unknown>): boolean {
+  return typeof schema.$schema === "string" && /json-schema\.org\/draft-04\//.test(schema.$schema);
+}
+
+/** A schema with an identifier of its own (not a `#` anchor) is a resource: its references resolve within it. */
+function ownsResource(schema: Record<string, unknown>, idKeyword: string): boolean {
+  const id = schema[idKeyword];
+  return typeof id === "string" && !id.startsWith("#");
 }
 
 /** Keywords whose values are data, not schemas: a `$ref` in them refers to nothing. */
@@ -60,13 +84,13 @@ const SCHEMA_MAPS = new Set(["properties", "patternProperties", "$defs", "defini
 
 /**
  * Copies a schema, moving its local references (`#`, `#/...`) under `base`.
- * A schema with its own `$id` is a resource of its own: the references in it
- * resolve within it, so it stays as it is.
+ * A schema with its own identifier (`$id`, or `id` in draft 4) is a resource
+ * of its own: the references in it resolve within it, so it stays as it is.
  */
-function rebaseRefs(schema: unknown, base: string): unknown {
-  if (Array.isArray(schema)) return schema.map((item) => rebaseRefs(item, base));
+function rebaseRefs(schema: unknown, base: string, idKeyword: string): unknown {
+  if (Array.isArray(schema)) return schema.map((item) => rebaseRefs(item, base, idKeyword));
   if (!isRecord(schema)) return schema;
-  if (typeof schema.$id === "string" && !schema.$id.startsWith("#")) return schema;
+  if (ownsResource(schema, idKeyword)) return schema;
   const copy: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(schema)) {
     if (key === "$ref" && typeof value === "string" && (value === "#" || value.startsWith("#/"))) {
@@ -74,9 +98,9 @@ function rebaseRefs(schema: unknown, base: string): unknown {
     } else if (DATA_KEYWORDS.has(key)) {
       copy[key] = value;
     } else if (SCHEMA_MAPS.has(key) && isRecord(value)) {
-      copy[key] = Object.fromEntries(Object.entries(value).map(([name, sub]) => [name, rebaseRefs(sub, base)]));
+      copy[key] = Object.fromEntries(Object.entries(value).map(([name, sub]) => [name, rebaseRefs(sub, base, idKeyword)]));
     } else {
-      copy[key] = rebaseRefs(value, base);
+      copy[key] = rebaseRefs(value, base, idKeyword);
     }
   }
   return copy;

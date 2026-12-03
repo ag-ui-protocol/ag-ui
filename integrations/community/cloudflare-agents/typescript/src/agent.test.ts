@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { EventType, type BaseEvent, type Message } from "@ag-ui/client";
+import { EventType, type BaseEvent, type Message, type RunAgentInput } from "@ag-ui/client";
 import { withAGUI, type AGUIConnection } from "./agent";
 import { CloudflareAgentsClient, CloudflareAgentsHttpAgent } from "./client";
 import type { AGUIRun } from "./run";
 import { EVENT_FRAME, RUN_FRAME, ABORT_FRAME } from "./protocol";
-import { SDKS, chunks, turn } from "./test-utils";
+import { SDKS, chunks, collect, turn } from "./test-utils";
 
 const sdk = SDKS[0]!;
 const { ai } = sdk;
@@ -355,7 +355,7 @@ describe("withAGUI over HTTP", () => {
     client.messages = [user("Refund A1")];
 
     await client.runAgent();
-    expect(finished.at(-1).outcome.interrupts[0].responseSchema.then.properties.value).toEqual({
+    expect(finished.at(-1).outcome.interrupts[0].responseSchema.anyOf[1].properties.value).toEqual({
       type: "object",
       properties: { amount: { type: "number" } },
     });
@@ -374,6 +374,85 @@ describe("withAGUI over HTTP", () => {
     });
     expect(agent.refunded).toEqual([{ amount: 20 }]);
     expect(agent.stored.get("ag-ui:pending-approvals")).toEqual([]);
+  });
+
+  it("runs an approved tool once when two answers' value checks finish together", async () => {
+    type Refund = { amount: number };
+    let finishLookup!: () => void;
+    const lookup = new Promise<void>((resolve) => (finishLookup = resolve));
+    const checking = vi.fn();
+    class RefundAgent extends withAGUI(FakeAgent<{}>) {
+      approvalValues = {
+        issue_refund: ai.jsonSchema<Refund>({ type: "object", properties: { amount: { type: "number" } } }, {
+          // Both checks wait on the same lookup, so they finish together.
+          validate: async (value: unknown) => {
+            checking();
+            await lookup;
+            return { success: true, value: value as Refund };
+          },
+        }),
+      };
+      model = sdk.model([
+        turn(chunks.toolCall("tc1", "issue_refund", { order: "A1" })),
+        turn(chunks.toolCall("tc2", "issue_refund", { order: "B2" })),
+      ]);
+      execute = vi.fn(async () => "refunded");
+      onAGUIRun(run: AGUIRun<{}>) {
+        return ai.streamText({
+          model: this.model as any,
+          messages: run.messages,
+          stopWhen: ai.stepCountIs(3),
+          tools: {
+            issue_refund: ai.tool({
+              inputSchema: ai.jsonSchema({ type: "object", properties: { order: { type: "string" } } }),
+              needsApproval: true,
+              execute: this.execute,
+            }),
+          },
+          abortSignal: run.abortSignal,
+        });
+      }
+    }
+    const agent = new RefundAgent({});
+    const client = new CloudflareAgentsHttpAgent({
+      url: "https://worker.example/agents/refund-agent",
+      fetch: async (url, init) => agent.onRequest(new Request(url, init)),
+    });
+    client.messages = [user("Refund A1")];
+    await client.runAgent();
+    const answer = (runId: string): RunAgentInput => ({
+      threadId: client.threadId,
+      runId,
+      messages: client.messages,
+      tools: [],
+      context: [],
+      resume: [{ interruptId: "tc1", status: "resolved", payload: { approved: true, value: { amount: 20 } } }],
+    });
+
+    const runs = [
+      collect(agent.aguiEvents(answer("r2"), new AbortController().signal)),
+      collect(agent.aguiEvents(answer("r3"), new AbortController().signal)),
+    ];
+    await vi.waitFor(() => expect(checking).toHaveBeenCalledTimes(2));
+    finishLookup();
+    const [won, lost] = (await Promise.all(runs)).sort((a, b) => b.length - a.length);
+
+    expect(agent.execute).toHaveBeenCalledOnce();
+    expect(won!.at(-1)).toMatchObject({
+      type: EventType.RUN_FINISHED,
+      outcome: { type: "interrupt", interrupts: [expect.objectContaining({ id: "tc2" })] },
+    });
+    expect(lost).toEqual([
+      expect.objectContaining({
+        type: EventType.RUN_ERROR,
+        code: "INVALID_RESUME",
+        message: expect.stringContaining("answered by another request"),
+      }),
+    ]);
+    // The approval the winning run recorded still waits.
+    expect(agent.stored.get("ag-ui:pending-approvals")).toEqual([
+      expect.objectContaining({ toolCallId: "tc2", input: { order: "B2" } }),
+    ]);
   });
 });
 

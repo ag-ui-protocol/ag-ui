@@ -202,28 +202,33 @@ export class Scheduler extends withAGUI(Agent<Env, State>) {
 }
 ```
 
-The interrupt's `responseSchema` then asks for the value beside an approval (a denial may carry anything), under the value schema's `$schema` when it declares one:
+The interrupt's `responseSchema` then asks for the value beside an approval (a denial may carry anything), under the value schema's `$schema` when it declares one. It says so with `anyOf` and `enum`, which every JSON Schema draft from 4 on reads the same way:
 
 ```json
 {
   "type": "object",
   "properties": { "approved": { "type": "boolean" } },
   "required": ["approved"],
-  "if": { "properties": { "approved": { "const": true } } },
-  "then": {
-    "properties": { "value": { "type": "object", "properties": { "chosen_label": { "type": "string" } }, "required": ["chosen_label"] } },
-    "required": ["value"]
-  }
+  "anyOf": [
+    { "properties": { "approved": { "enum": [false] } } },
+    {
+      "properties": {
+        "approved": { "enum": [true] },
+        "value": { "type": "object", "properties": { "chosen_label": { "type": "string" } }, "required": ["chosen_label"] }
+      },
+      "required": ["value"]
+    }
+  ]
 }
 ```
 
-The resume approves with the value, `{ "approved": true, "value": { "chosen_label": "Mon 10:00" } }`, or denies as usual. In CopilotKit, `useInterrupt`'s `resolve({ approved: true, value })` sends it. Before anything runs, the value is checked against the schema, and the tool gets it as the schema returns it. An approval without the value, a value the schema refuses, or a value for a tool that takes none is refused with `INVALID_RESUME`, and the approval stays waiting for a valid answer. A schema that cannot check a value (a `jsonSchema()` without `validate`) fails every run with `INTERNAL_ERROR`. `runAGUI` and `handleAGUIRequest` take the same `approvalValues` option.
+The resume approves with the value, `{ "approved": true, "value": { "chosen_label": "Mon 10:00" } }`, or denies as usual. In CopilotKit, `useInterrupt`'s `resolve({ approved: true, value })` sends it. Before anything runs, the value is checked against the schema, and the tool gets it as the schema returns it. An approval without the value, a value the schema refuses, or a value for a tool that takes none is refused with `INVALID_RESUME`, and the approval stays waiting for a valid answer. A schema that cannot check a value (a `jsonSchema()` without `validate`), or one that declares draft 3 or older, fails every run with `INTERNAL_ERROR`. `runAGUI` and `handleAGUIRequest` take the same `approvalValues` option.
 
 The reason is `tool_approval` rather than AG-UI's `tool_call` because clients treat `tool_call` answers as the tool's result; here the server runs the tool.
 
 A request is refused before the run starts, with a single `RUN_ERROR` (code `INVALID_RESUME`) and without calling the model, when it leaves a waiting approval unanswered, leaves its call out of the conversation or sends a result for it, answers one in a way that cannot be honoured, or resumes a call the conversation has already moved past: AG-UI forbids an agent to drop an approval nobody answered. A client that no longer has the call, or already has a result for it, can still reject or cancel the approval. A `resume` entry for something that is not waiting for approval is ignored with a warning, as AG-UI asks.
 
-An approved tool runs at most once. The request that answers an approval claims it before anything runs, so a second request answering it too (a retry after a dropped connection, a second tab) cannot run the tool again; its copy of the call is closed as interrupted. A Durable Object makes the claim atomic. For a tool whose effect must never repeat, pass the tool call id (`execute`'s second argument has `toolCallId`) as the idempotency key of the API it calls.
+An approved tool runs at most once. The request that answers an approval claims it before anything runs, so a second request answering it too (a retry after a dropped connection, a second tab) cannot run the tool again: one that comes after the claim has its copy of the call closed as interrupted, and one whose value was checked at the same time is refused with `INVALID_RESUME`. A Durable Object makes the claim atomic: runs change the record through one `ApprovalStore` object one at a time, and the agent uses one store for all its requests. For a tool whose effect must never repeat, pass the tool call id (`execute`'s second argument has `toolCallId`) as the idempotency key of the API it calls.
 
 A run that stops before it finishes asks nothing. Its server tool calls without a result, a call paused for approval included, are closed with a result saying they were interrupted, and the conversation carries on. If a run resuming an approval fails (`RUN_ERROR`) before the tool returns, the approval opens again: the client still holds its interrupt and can answer it again. Once the tool has returned, the approval stays answered, even if the run fails afterwards. If the run is cancelled, the approval is closed as interrupted.
 

@@ -44,6 +44,8 @@ interface Internals {
   socketRuns: Map<string, SocketRun>;
   /** Stands in for Durable Object storage when the agent has none (tests). */
   memory: Map<string, unknown>;
+  /** One store for all runs, so their claims take turns. */
+  approvals?: ApprovalStore;
 }
 
 const internalsByAgent = new WeakMap<object, Internals>();
@@ -253,10 +255,10 @@ function agentStateStore<State>(agent: AgentLike<State>): StateStore<State> {
 
 function agentApprovalStore(agent: object): ApprovalStore {
   const storage = storageOf(agent);
-  return {
+  return (internals(agent).approvals ??= {
     load: async () => (await storage.get<PendingApproval[]>(PENDING_APPROVALS_KEY)) ?? [],
     save: (approvals) => storage.put(PENDING_APPROVALS_KEY, approvals),
-  };
+  });
 }
 
 function runErrorEvent(error: unknown, code: string): BaseEvent {

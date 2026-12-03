@@ -450,15 +450,45 @@ describe("approvalResponseSchema", () => {
       definitions: { Slot: { type: "string" } },
     });
 
-    expect(resolve(schema, schema.then.properties.value.$ref)).toEqual({ type: "string" });
+    expect(resolve(schema, schema.anyOf[1].properties.value.$ref)).toEqual({ type: "string" });
   });
 
   it("applies the value schema only to an approval, so a denial may carry any value", () => {
     const schema: any = approvalResponseSchema({ type: "string" });
 
     expect(schema.properties).toEqual({ approved: { type: "boolean" } });
-    expect(schema.if).toEqual({ properties: { approved: { const: true } } });
-    expect(schema.then).toEqual({ properties: { value: { type: "string" } }, required: ["value"] });
+    expect(schema.anyOf).toEqual([
+      { properties: { approved: { enum: [false] } } },
+      { properties: { approved: { enum: [true] }, value: { type: "string" } }, required: ["value"] },
+    ]);
+  });
+
+  it("asks for the value in words every draft from 4 on knows", () => {
+    // A draft-4 or draft-6 validator, reduced to the keywords those drafts
+    // define. It skips the ones it does not know, `if` and `then` among them.
+    const accepts = (schema: any, data: any): boolean => {
+      const isObject = typeof data === "object" && data !== null && !Array.isArray(data);
+      if (schema.type === "object" && !isObject) return false;
+      if (schema.type === "string" && typeof data !== "string") return false;
+      if (schema.type === "boolean" && typeof data !== "boolean") return false;
+      if (schema.enum && !schema.enum.includes(data)) return false;
+      if (isObject && schema.required?.some((key: string) => !(key in data))) return false;
+      if (isObject && Object.entries(schema.properties ?? {}).some(([key, sub]) => key in data && !accepts(sub, data[key]))) {
+        return false;
+      }
+      if (schema.anyOf && !schema.anyOf.some((sub: unknown) => accepts(sub, data))) return false;
+      return true;
+    };
+    const draft6 = "http://json-schema.org/draft-06/schema#";
+    const schema: any = approvalResponseSchema({ $schema: draft6, type: "string" });
+
+    expect(schema.$schema).toBe(draft6);
+    expect(accepts(schema, { approved: true, value: "Mon 10:00" })).toBe(true);
+    expect(accepts(schema, { approved: true })).toBe(false);
+    expect(accepts(schema, { approved: true, value: 10 })).toBe(false);
+    expect(accepts(schema, { approved: false })).toBe(true);
+    expect(accepts(schema, { approved: false, value: 10 })).toBe(true);
+    expect(accepts(schema, { value: "Mon 10:00" })).toBe(false);
   });
 
   it("declares the value schema's dialect on the response schema", () => {
@@ -466,7 +496,7 @@ describe("approvalResponseSchema", () => {
     const schema: any = approvalResponseSchema({ $schema: draft7, type: "string" });
 
     expect(schema.$schema).toBe(draft7);
-    expect(schema.then.properties.value).toEqual({ type: "string" });
+    expect(schema.anyOf[1].properties.value).toEqual({ type: "string" });
   });
 
   it("moves the references inside draft-7 dependencies", () => {
@@ -476,7 +506,7 @@ describe("approvalResponseSchema", () => {
       definitions: { Slot: { type: "string" } },
     });
 
-    expect(resolve(schema, schema.then.properties.value.dependencies.default.$ref)).toEqual({ type: "string" });
+    expect(resolve(schema, schema.anyOf[1].properties.value.dependencies.default.$ref)).toEqual({ type: "string" });
   });
 
   it("leaves the references inside a value schema with its own $id as they are", () => {
@@ -487,10 +517,35 @@ describe("approvalResponseSchema", () => {
       definitions: { Label: { type: "string" } },
     };
     const schema: any = approvalResponseSchema(value);
-    const slot = schema.then.properties.value;
+    const slot = schema.anyOf[1].properties.value;
 
     // The value is its own resource: its references resolve within it.
     expect(resolve(slot, slot.properties.label.$ref)).toEqual({ type: "string" });
+  });
+
+  it("leaves the references inside a draft-4 value schema with its own id as they are", () => {
+    const value = {
+      $schema: "http://json-schema.org/draft-04/schema#",
+      id: "urn:slot",
+      type: "object",
+      properties: { label: { $ref: "#/definitions/Label" } },
+      definitions: { Label: { type: "string" } },
+    };
+    const schema: any = approvalResponseSchema(value);
+    const slot = schema.anyOf[1].properties.value;
+
+    expect(resolve(slot, slot.properties.label.$ref)).toEqual({ type: "string" });
+  });
+
+  it("treats id as a plain keyword after draft 4", () => {
+    const schema: any = approvalResponseSchema({
+      id: "urn:slot",
+      type: "object",
+      properties: { label: { $ref: "#/definitions/Label" } },
+      definitions: { Label: { type: "string" } },
+    });
+
+    expect(resolve(schema, schema.anyOf[1].properties.value.properties.label.$ref)).toEqual({ type: "string" });
   });
 
   it("moves references around a nested resource, and leaves the ones inside it", () => {
@@ -507,7 +562,7 @@ describe("approvalResponseSchema", () => {
       },
       definitions: { Count: { type: "number" } },
     });
-    const { label, count } = schema.then.properties.value.properties;
+    const { label, count } = schema.anyOf[1].properties.value.properties;
 
     expect(resolve(label, label.properties.text.$ref)).toEqual({ type: "string" });
     expect(resolve(schema, count.$ref)).toEqual({ type: "number" });
@@ -520,9 +575,9 @@ describe("approvalResponseSchema", () => {
     };
     const schema: any = approvalResponseSchema(value);
 
-    expect(resolve(schema, schema.then.properties.value.properties.next.$ref)).toBe(schema.then.properties.value);
+    expect(resolve(schema, schema.anyOf[1].properties.value.properties.next.$ref)).toBe(schema.anyOf[1].properties.value);
     // A value in `const` is data, not a schema: it stays as it was.
-    expect(schema.then.properties.value.properties.tag).toEqual({ const: { $ref: "#" } });
+    expect(schema.anyOf[1].properties.value.properties.tag).toEqual({ const: { $ref: "#" } });
     expect(value.properties.next.$ref).toBe("#");
   });
 });

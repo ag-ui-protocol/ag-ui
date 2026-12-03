@@ -735,8 +735,10 @@ describe.each(SDKS)("runAGUI with $name", (sdk: Sdk) => {
               type: "object",
               properties: { approved: { type: "boolean" } },
               required: ["approved"],
-              if: { properties: { approved: { const: true } } },
-              then: { properties: { value: slotJsonSchema }, required: ["value"] },
+              anyOf: [
+                { properties: { approved: { enum: [false] } } },
+                { properties: { approved: { enum: [true] }, value: slotJsonSchema }, required: ["value"] },
+              ],
             },
           }),
         ]);
@@ -876,6 +878,31 @@ describe.each(SDKS)("runAGUI with $name", (sdk: Sdk) => {
         expect(retried.at(-1)).toMatchObject({ type: EventType.RUN_FINISHED, outcome: { type: "success" } });
         expect(validate).toHaveBeenCalledOnce();
         expect(seen).toHaveLength(1);
+      });
+
+      it("refuses a value schema in a draft that cannot describe the answer", async () => {
+        const handler = vi.fn();
+        const draft3 = { $schema: "http://json-schema.org/draft-03/schema#", ...slotJsonSchema };
+        const events = await collect(
+          runAGUI(
+            { threadId: "t", runId: "r1", messages: [userMessage("Book an intro call")], tools: [], context: [] },
+            handler,
+            {
+              approvalValues: {
+                schedule_meeting: ai.jsonSchema(draft3 as any, { validate: (value: unknown) => ({ success: true, value }) }),
+              },
+            },
+          ),
+        );
+
+        expect(events).toEqual([
+          expect.objectContaining({
+            type: EventType.RUN_ERROR,
+            code: "INTERNAL_ERROR",
+            message: expect.stringContaining('"schedule_meeting" declares a JSON Schema draft before 4'),
+          }),
+        ]);
+        expect(handler).not.toHaveBeenCalled();
       });
 
       it("refuses a value schema that cannot check a value", async () => {

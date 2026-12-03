@@ -16,6 +16,7 @@ import { buildInstructions } from "./instructions";
 import {
   INTERRUPTED,
   convertMessages,
+  isBeforeDraft4,
   type ApprovalAnswer,
   type ConvertedMessages,
   type PendingApproval,
@@ -54,10 +55,13 @@ export interface StateStore<State = AGUIState> {
  * keeps them in its storage.
  *
  * A run claims the approvals its request answers before anything runs (it
- * loads the record and saves it without them, back to back), so an approved
- * tool runs once. If the run fails before a claimed tool returns, the
- * approval is saved back for the client to answer again. Only a store that
- * serves one request at a time, like a Durable Object, makes the claim atomic.
+ * loads the record and saves it without them), so an approved tool runs
+ * once. Runs change the record through the same store object one at a time,
+ * so two requests never both read an approval as waiting; a Durable Object
+ * agent uses one store for all its requests. If the run fails before a claimed
+ * tool returns, the approval is saved back for the client to answer again.
+ * Only a store that serves its thread from one place, like a Durable Object,
+ * makes the claim atomic.
  */
 export interface ApprovalStore {
   load(): PendingApproval[] | Promise<PendingApproval[]>;
@@ -223,7 +227,17 @@ export async function* runAGUI<State = AGUIState>(
   let recorded: PendingApproval[] | undefined;
   const valueSchemas = new Map<string, Schema<unknown>>();
   const valueJsonSchemas = new Map<string, Record<string, unknown>>();
-  let values: Map<string, unknown>;
+  const values = new Map<string, unknown>();
+  let checked: Map<string, ValueCheck>;
+  const read = async () => {
+    const record = options.approvals ? await options.approvals.load() : undefined;
+    const conversion = convertMessages(input.messages, {
+      resume: input.resume,
+      clientToolNames,
+      pendingApprovals: record,
+    });
+    return { record, conversion };
+  };
   try {
     for (const [toolName, schema] of Object.entries(options.approvalValues ?? {})) {
       const resolved = asSchema(schema);
@@ -233,91 +247,94 @@ export async function* runAGUI<State = AGUIState>(
           `approvalValues: "${toolName}" cannot check a value. Use a zod schema, or jsonSchema() with a validate function.`,
         );
       }
+      const jsonSchema = (await resolved.jsonSchema) as Record<string, unknown>;
+      if (isBeforeDraft4(jsonSchema)) {
+        throw new Error(
+          `approvalValues: "${toolName}" declares a JSON Schema draft before 4, which cannot describe its approval's answer. Use draft 4 or later.`,
+        );
+      }
       valueSchemas.set(toolName, resolved);
-      valueJsonSchemas.set(toolName, (await resolved.jsonSchema) as Record<string, unknown>);
+      valueJsonSchemas.set(toolName, jsonSchema);
     }
-    const read = async () => {
-      const record = options.approvals ? await options.approvals.load() : undefined;
-      const conversion = convertMessages(input.messages, {
-        resume: input.resume,
-        clientToolNames,
-        pendingApprovals: record,
-      });
-      return { record, conversion };
-    };
     ({ record: recorded, conversion: converted } = await read());
     if (converted.resumeErrors.length > 0) {
       yield runError(converted.resumeErrors.join(" "), "INVALID_RESUME");
       return;
     }
     // Only the answers the record still waits for reach the value checks.
-    const checked = await checkApprovalValues(converted.answers, valueSchemas);
+    checked = await checkApprovalValues(converted.answers, valueSchemas);
     const valueErrors = [...checked.values()].flatMap((check) => check.error ?? []);
     if (valueErrors.length > 0) {
       yield runError(valueErrors.join(" "), "INVALID_RESUME");
       return;
     }
-    // A value check can wait on anything, and another request can claim an
-    // approval meanwhile. So the record is read again, and the claim below
-    // takes from it with nothing awaited in between.
-    const validated = [...converted.answers.values()].some(
-      (answer) => valueSchemas.has(answer.toolName) && "value" in answer,
-    );
-    if (options.approvals && validated) {
-      const answered = converted.resumed;
-      ({ record: recorded, conversion: converted } = await read());
-      if (converted.resumeErrors.length > 0) {
-        yield runError(converted.resumeErrors.join(" "), "INVALID_RESUME");
-        return;
-      }
-      // Another request claimed an answered approval meanwhile: this one is
-      // a duplicate, and runs nothing (nor saves its approvals over that run's).
-      const taken = answered.filter((toolCallId) => !converted.resumed.includes(toolCallId));
-      if (taken.length > 0) {
-        yield runError(
-          `Resume for ${taken.map((id) => `"${id}"`).join(", ")} was answered by another request meanwhile.`,
-          "INVALID_RESUME",
-        );
-        return;
-      }
-    }
-    values = new Map();
-    for (const toolCallId of converted.answers.keys()) {
-      const check = checked.get(toolCallId);
-      if (!check) {
-        yield runError(
-          `Resume for interrupt "${toolCallId}" was not checked: its approval changed meanwhile. Send it again.`,
-          "INVALID_RESUME",
-        );
-        return;
-      }
-      if ("value" in check) values.set(toolCallId, check.value);
-    }
   } catch (error) {
     yield runError(error, "INTERNAL_ERROR");
     return;
   }
-  for (const warning of converted.resumeWarnings) warn(warning);
-  // A client that left during the checks gets nothing, and its approvals stay
-  // waiting for its next answer.
-  if (options.signal?.aborted) return;
 
   // The approvals this request answers leave the record before anything
   // runs, so a second request answering one of them (a retry, another tab)
-  // finds it answered and cannot run its tool again. Nothing is awaited
-  // between reading the record and writing it: in a Durable Object, no other
-  // request can come in between.
+  // finds it answered and cannot run its tool again. A value check can wait
+  // on anything, and several requests' checks can end at once; so the claim
+  // reads the record again and writes it back in its turn: claims on one
+  // store run one after another.
+  let refusal: BaseEvent | undefined;
+  let left = false;
+  await inTurn(options.approvals, async () => {
+    try {
+      if (options.approvals && (converted.resumed.length > 0 || converted.abandoned.length > 0)) {
+        const answered = converted.resumed;
+        ({ record: recorded, conversion: converted } = await read());
+        if (converted.resumeErrors.length > 0) {
+          refusal = runError(converted.resumeErrors.join(" "), "INVALID_RESUME");
+          return;
+        }
+        // Another request claimed an answered approval meanwhile: this one is
+        // a duplicate, and runs nothing (nor saves its approvals over that run's).
+        const taken = answered.filter((toolCallId) => !converted.resumed.includes(toolCallId));
+        if (taken.length > 0) {
+          refusal = runError(
+            `Resume for ${taken.map((id) => `"${id}"`).join(", ")} was answered by another request meanwhile.`,
+            "INVALID_RESUME",
+          );
+          return;
+        }
+      }
+      for (const toolCallId of converted.answers.keys()) {
+        const check = checked.get(toolCallId);
+        if (!check) {
+          refusal = runError(
+            `Resume for interrupt "${toolCallId}" was not checked: its approval changed meanwhile. Send it again.`,
+            "INVALID_RESUME",
+          );
+          return;
+        }
+        if ("value" in check) values.set(toolCallId, check.value);
+      }
+      // A client that left during the checks gets nothing, and its approvals
+      // stay waiting for its next answer.
+      if (options.signal?.aborted) {
+        left = true;
+        return;
+      }
+      const answering = new Set([...converted.resumed, ...converted.abandoned]);
+      const claiming = recorded?.some((approval) => converted.resumed.includes(approval.toolCallId));
+      if (options.approvals && recorded && (claiming || converted.abandoned.length > 0)) {
+        await options.approvals.save(recorded.filter((approval) => !answering.has(approval.toolCallId)));
+      }
+    } catch (error) {
+      refusal = runError(error, "INTERNAL_ERROR");
+    }
+  });
+  if (refusal) {
+    yield refusal;
+    return;
+  }
+  for (const warning of converted.resumeWarnings) warn(warning);
+  if (left) return;
   const resumed = new Set(converted.resumed);
   const claimed = recorded?.filter((approval) => resumed.has(approval.toolCallId)) ?? [];
-  if (options.approvals && recorded && (claimed.length > 0 || converted.abandoned.length > 0)) {
-    const answering = new Set([...converted.resumed, ...converted.abandoned]);
-    try {
-      await options.approvals.save(recorded.filter((approval) => !answering.has(approval.toolCallId)));
-    } catch (error) {
-      yield runError(error, "INTERNAL_ERROR");
-      return;
-    }
-  }
   /**
    * Puts back the claimed approvals whose tools did not return, after a run
    * that failed: the client still holds their interrupts and answers again.
@@ -328,12 +345,15 @@ export async function* runAGUI<State = AGUIState>(
     const open = claimed.filter((approval) => !done.has(approval.toolCallId));
     if (!options.approvals || open.length === 0) return;
     const ids = new Set(open.map((approval) => approval.toolCallId));
-    try {
-      const current = await options.approvals.load();
-      await options.approvals.save([...current.filter((approval) => !ids.has(approval.toolCallId)), ...open]);
-    } catch (error) {
-      warn(`Could not reopen the approvals of a failed run (${[...ids].join(", ")}): ${errorText(error)}`);
-    }
+    const store = options.approvals;
+    await inTurn(store, async () => {
+      try {
+        const current = await store.load();
+        await store.save([...current.filter((approval) => !ids.has(approval.toolCallId)), ...open]);
+      } catch (error) {
+        warn(`Could not reopen the approvals of a failed run (${[...ids].join(", ")}): ${errorText(error)}`);
+      }
+    });
   };
 
   yield runStarted(input);
@@ -425,7 +445,7 @@ export async function* runAGUI<State = AGUIState>(
       // cancelled run waits for nothing: the calls it was resuming never ran,
       // and are closed.
       for (const toolCallId of converted.resumed) yield toolCallResult(toolCallId, INTERRUPTED);
-      await options.approvals?.save([]);
+      await inTurn(options.approvals, async () => void (await options.approvals?.save([])));
       yield runFinished(input, { type: "cancelled" });
       return;
     }
@@ -449,7 +469,8 @@ export async function* runAGUI<State = AGUIState>(
     // The previous run's approvals are answered now; record this run's. After
     // an error, the approvals whose tools did not return open again: the
     // client still holds their interrupts and answers them again.
-    if (translation.approvals) await options.approvals?.save(translation.approvals);
+    const approvals = translation.approvals;
+    if (approvals) await inTurn(options.approvals, async () => void (await options.approvals?.save(approvals)));
     else if (translation.returned) await reopen(translation.returned);
     // An agent without `initialState` has no state; the client then holds
     // `{}`, as at the start of the run. Durable Object storage refuses
@@ -498,6 +519,20 @@ export async function* streamToAGUI(
     abortSignal: options.signal,
   });
   yield terminal;
+}
+
+/** The last change to each approval store's record, for the next one to wait on. */
+const storeTurns = new WeakMap<ApprovalStore, Promise<void>>();
+
+/**
+ * Runs `change` once the changes queued before it on `store` are done, so
+ * two requests never read the record before either writes it back.
+ */
+function inTurn(store: ApprovalStore | undefined, change: () => Promise<void>): Promise<void> {
+  if (!store) return change();
+  const turn = (storeTurns.get(store) ?? Promise.resolve()).then(change);
+  storeTurns.set(store, turn.catch(() => {}));
+  return turn;
 }
 
 /** An answer's check: why it is refused, or its value as the schema returns it (none for a tool that takes none). */
