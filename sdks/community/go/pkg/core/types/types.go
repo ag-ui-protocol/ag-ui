@@ -269,8 +269,18 @@ type Tool struct {
 	Metadata Metadata `json:"metadata,omitempty"`
 }
 
-// MarshalJSON preserves explicitly empty tool metadata while omitting absent metadata.
+// MarshalJSON preserves empty metadata and omits whole-null optional values.
 func (t Tool) MarshalJSON() ([]byte, error) {
+	var parameters json.RawMessage
+	if t.Parameters != nil {
+		encoded, err := json.Marshal(t.Parameters)
+		if err != nil {
+			return nil, err
+		}
+		if string(encoded) != "null" {
+			parameters = encoded
+		}
+	}
 	type alias Tool
 	var metadata *Metadata
 	if t.Metadata != nil {
@@ -278,8 +288,9 @@ func (t Tool) MarshalJSON() ([]byte, error) {
 	}
 	return json.Marshal(struct {
 		alias
-		Metadata *Metadata `json:"metadata,omitempty"`
-	}{alias: alias(t), Metadata: metadata})
+		Parameters json.RawMessage `json:"parameters,omitempty"`
+		Metadata   *Metadata       `json:"metadata,omitempty"`
+	}{alias: alias(t), Parameters: parameters, Metadata: metadata})
 }
 
 // Interrupt represents a pause point requiring user input before the agent can continue.

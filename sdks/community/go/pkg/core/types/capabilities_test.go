@@ -157,7 +157,6 @@ func TestExecutionCapabilitiesRejectInvalidLimits(t *testing.T) {
 		`{"maxIterations":1.5}`,
 		`{"maxIterations":-1}`,
 		`{"maxExecutionTime":9007199254740992}`,
-		`{"maxIterations":null}`,
 		`{"maxExecutionTime":2.25}`,
 		`{"maxIterations":9007199254740991.0000000001}`,
 		`{"maxIterations":9223372036854775808}`,
@@ -258,5 +257,67 @@ func TestExecutionCapabilitiesInvalidDecodeDoesNotMutateExistingBooleans(t *test
 	}
 	if *caps.CodeExecution || !*caps.Sandboxed || codeExecution || !sandboxed {
 		t.Fatal("failed decode changed existing boolean values")
+	}
+}
+
+func TestCapabilityNilContainersAreOmitted(t *testing.T) {
+	var nilTools []Tool
+	var nilStrings []string
+	var nilSubagents []SubagentInfo
+	var nilMap map[string]any
+	emptyMap := map[string]any{}
+	nestedNull := map[string]any{"value": nil}
+	for _, tt := range []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{"identity", IdentityCapabilities{Metadata: &nilMap}, `{}`},
+		{"tools", ToolsCapabilities{Items: &nilTools}, `{}`},
+		{"output", OutputCapabilities{SupportedMimeTypes: &nilStrings}, `{}`},
+		{"subagents", MultiAgentCapabilities{Subagents: &nilSubagents}, `{}`},
+		{"custom", AgentCapabilities{Custom: &nilMap}, `{}`},
+		{"empty metadata", IdentityCapabilities{Metadata: &emptyMap}, `{"metadata":{}}`},
+		{"nested null metadata", IdentityCapabilities{Metadata: &nestedNull}, `{"metadata":{"value":null}}`},
+		{"empty custom", AgentCapabilities{Custom: &emptyMap}, `{"custom":{}}`},
+		{"nested null custom", AgentCapabilities{Custom: &nestedNull}, `{"custom":{"value":null}}`},
+		{"nested categories", AgentCapabilities{Identity: &IdentityCapabilities{Metadata: &nilMap}, Tools: &ToolsCapabilities{Items: &nilTools}, Custom: &nilMap}, `{"identity":{},"tools":{}}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			data, err := json.Marshal(tt.value)
+			if err != nil || string(data) != tt.want {
+				t.Fatalf("Marshal = %s, %v; want %s", data, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestExecutionNullLimitsNormalizeToOmission(t *testing.T) {
+	iterations, duration := int64(5), int64(1000)
+	caps := ExecutionCapabilities{MaxIterations: &iterations, MaxExecutionTime: &duration}
+	if err := json.Unmarshal([]byte(`{"maxIterations":null}`), &caps); err != nil {
+		t.Fatal(err)
+	}
+	if caps.MaxIterations != nil || caps.MaxExecutionTime == nil || *caps.MaxExecutionTime != 1000 {
+		t.Fatalf("unexpected limits after null: %#v", caps)
+	}
+	data, err := json.Marshal(caps)
+	if err != nil || string(data) != `{"maxExecutionTime":1000}` {
+		t.Fatalf("Marshal = %s, %v", data, err)
+	}
+	if err := json.Unmarshal([]byte(`{"maxExecutionTime":null}`), &caps); err != nil {
+		t.Fatal(err)
+	}
+	data, err = json.Marshal(caps)
+	if err != nil || string(data) != `{}` {
+		t.Fatalf("Marshal = %s, %v", data, err)
+	}
+	var declaration AgentCapabilities
+	if err := json.Unmarshal([]byte(`{"execution":{"maxIterations":null,"maxExecutionTime":null}}`), &declaration); err != nil {
+		t.Fatal(err)
+	}
+	data, err = json.Marshal(declaration)
+	if err != nil || string(data) != `{"execution":{}}` {
+		t.Fatalf("Marshal = %s, %v", data, err)
 	}
 }

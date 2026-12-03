@@ -124,7 +124,8 @@ func (c ExecutionCapabilities) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON accepts in-range integral JSON spellings for execution limits,
 // including decimal and exponent notation. Unknown fields retain the
-// package's normal permissive encoding/json behavior.
+// package's normal permissive encoding/json behavior. Optional null limits
+// normalize to absence and are omitted when encoded.
 func (c *ExecutionCapabilities) UnmarshalJSON(data []byte) error {
 	type executionCapabilitiesAlias ExecutionCapabilities
 	var wire struct {
@@ -166,7 +167,7 @@ func (c *ExecutionCapabilities) UnmarshalJSON(data []byte) error {
 func decodeIntegralLimit(raw json.RawMessage) (*int64, error) {
 	s := string(raw)
 	if s == "null" {
-		return nil, fmt.Errorf("must be an integer between 0 and %d", maxCapabilityLimit)
+		return nil, nil
 	}
 	// Syntax has already been checked by the enclosing JSON decoder. Bound
 	// the exponent before exact arithmetic so its magnitude cannot cause an
@@ -221,4 +222,49 @@ type AgentCapabilities struct {
 	Execution      *ExecutionCapabilities      `json:"execution,omitempty"`
 	HumanInTheLoop *HumanInTheLoopCapabilities `json:"humanInTheLoop,omitempty"`
 	Custom         *map[string]any             `json:"custom,omitempty"`
+}
+
+// MarshalJSON omits a nil Metadata container while preserving an allocated empty one.
+func (c IdentityCapabilities) MarshalJSON() ([]byte, error) {
+	if c.Metadata != nil && *c.Metadata == nil {
+		c.Metadata = nil
+	}
+	type alias IdentityCapabilities
+	return json.Marshal(alias(c))
+}
+
+// MarshalJSON omits a nil Items container while preserving an allocated empty one.
+func (c ToolsCapabilities) MarshalJSON() ([]byte, error) {
+	if c.Items != nil && *c.Items == nil {
+		c.Items = nil
+	}
+	type alias ToolsCapabilities
+	return json.Marshal(alias(c))
+}
+
+// MarshalJSON omits a nil SupportedMimeTypes container while preserving an allocated empty one.
+func (c OutputCapabilities) MarshalJSON() ([]byte, error) {
+	if c.SupportedMimeTypes != nil && *c.SupportedMimeTypes == nil {
+		c.SupportedMimeTypes = nil
+	}
+	type alias OutputCapabilities
+	return json.Marshal(alias(c))
+}
+
+// MarshalJSON omits a nil Subagents container while preserving an allocated empty one.
+func (c MultiAgentCapabilities) MarshalJSON() ([]byte, error) {
+	if c.Subagents != nil && *c.Subagents == nil {
+		c.Subagents = nil
+	}
+	type alias MultiAgentCapabilities
+	return json.Marshal(alias(c))
+}
+
+// MarshalJSON omits a nil Custom container while preserving an allocated empty one.
+func (c AgentCapabilities) MarshalJSON() ([]byte, error) {
+	if c.Custom != nil && *c.Custom == nil {
+		c.Custom = nil
+	}
+	type alias AgentCapabilities
+	return json.Marshal(alias(c))
 }

@@ -578,3 +578,27 @@ func TestToolOptionalWirePresence(t *testing.T) {
 		}
 	}
 }
+
+func TestToolNullParametersAreOmitted(t *testing.T) {
+	var nilMap map[string]any
+	var nilSlice []any
+	var nilPointer *string
+	for _, parameters := range []any{nil, nilMap, nilSlice, nilPointer, json.RawMessage(nil), json.RawMessage(`null`)} {
+		data, err := json.Marshal(Tool{Name: "tool", Parameters: parameters})
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"name":"tool","description":""}`, string(data))
+	}
+	for _, tt := range []struct {
+		parameters any
+		want       string
+	}{
+		{false, `false`}, {0, `0`}, {"", `""`}, {map[string]any{}, `{}`}, {[]any{}, `[]`},
+		{map[string]any{"value": nil}, `{"value":null}`}, {[]any{nil}, `[null]`},
+	} {
+		data, err := json.Marshal(Tool{Name: "tool", Parameters: tt.parameters})
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"name":"tool","description":"","parameters":`+tt.want+`}`, string(data))
+	}
+	_, err := json.Marshal(Tool{Name: "tool", Parameters: map[string]any{"invalid": make(chan int)}})
+	require.Error(t, err)
+}
