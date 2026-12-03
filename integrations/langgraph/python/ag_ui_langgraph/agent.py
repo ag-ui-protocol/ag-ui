@@ -2,7 +2,7 @@ import logging
 import re
 import uuid
 import json
-from copy import deepcopy
+from copy import copy as shallow_copy, deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Optional, List, Any, Union, AsyncGenerator, Generator, Literal, Dict, TypedDict
@@ -145,6 +145,16 @@ def _run_started_event(*, thread_id: str, run_id: str) -> RunStartedEvent:
 
 
 logger = logging.getLogger(__name__)
+
+_MISSING = object()
+
+
+def _channel_initial_value(channel: Any) -> Any:
+    """The value a reducer channel starts from, or _MISSING if it has none."""
+    try:
+        return channel.copy().get()
+    except Exception:
+        return _MISSING
 
 ROOT_SUBGRAPH_NAME = "root"
 
@@ -2109,6 +2119,7 @@ class LangGraphAgent:
                     else None
                 )
                 reducers: Dict[str, Any] = {}
+                reducer_channels: Dict[str, Any] = {}
                 if isinstance(chain_output, dict):
                     channels = getattr(self.graph, "channels", None)
                     if isinstance(channels, dict):
@@ -2116,6 +2127,7 @@ class LangGraphAgent:
                             op = getattr(channels.get(key), "operator", None)
                             if key != "messages" and callable(op):
                                 reducers[key] = op
+                                reducer_channels[key] = channels[key]
                 is_node_end = is_graph_node_chain_end(event, current_node_name)
 
                 # dict.update overwrites reducer channels
@@ -2132,10 +2144,18 @@ class LangGraphAgent:
                     output = chain_output
                     for key, value in output.items():
                         operator = reducers.get(key)
-                        if operator is not None and key in current_graph_state:
+                        left = _MISSING
+                        if operator is not None:
+                            if key in current_graph_state:
+                                left = current_graph_state[key]
+                            else:
+                                left = _channel_initial_value(reducer_channels[key])
+                        if left is not _MISSING:
                             try:
+                                # A copy, so an in-place reducer (operator.iadd)
+                                # can't mutate a value the graph also holds.
                                 current_graph_state[key] = operator(
-                                    current_graph_state[key], value
+                                    shallow_copy(left), value
                                 )
                                 continue
                             except Exception as exc:

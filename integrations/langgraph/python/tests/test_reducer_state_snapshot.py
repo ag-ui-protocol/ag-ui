@@ -739,3 +739,79 @@ class TestReducerLoopEdges(unittest.IsolatedAsyncioTestCase):
         seqs = [_ids(snap) for snap in snapshots[:-1] if _ids(snap)]
         self.assertIn([0, 1], seqs, f"named runnable write must stream, got {seqs!r}")
         self.assertNotIn([0, 1, 1], seqs)
+
+
+def _real_channels(**reducers):
+    """Channels from a compiled LangGraph graph, one reducer channel per key."""
+    from typing import Annotated, TypedDict
+
+    from langgraph.graph import StateGraph
+
+    State = TypedDict("State", {k: Annotated[list, op] for k, op in reducers.items()})
+    graph = StateGraph(State)
+    graph.add_node("noop", lambda _state: {})
+    graph.set_entry_point("noop")
+    return {k: graph.compile().channels[k] for k in reducers}
+
+
+async def _snapshots(agent, events, state):
+    async def fake_stream():
+        for ev in events:
+            yield ev
+
+    async def fake_prepare(*_args, **_kwargs):
+        return {
+            "stream": fake_stream(),
+            "state": state,
+            "config": {"configurable": {"thread_id": "thread-1"}},
+        }
+
+    async def final_aget_state(_config=None):
+        snap = MagicMock()
+        snap.values = {}
+        snap.tasks = []
+        snap.next = []
+        snap.metadata = {"writes": {}}
+        return snap
+
+    input_data = RunAgentInput(
+        thread_id="thread-1", run_id="run-1", messages=[], state={},
+        tools=[], context=[], forwarded_props={},
+    )
+    snapshots = []
+    with patch.object(agent, "prepare_stream", AsyncMock(side_effect=fake_prepare)), \
+         patch.object(agent.graph, "aget_state", side_effect=final_aget_state), \
+         patch.object(agent, "get_state_snapshot", side_effect=lambda s: s if isinstance(s, dict) else {}):
+        async for ev in agent._handle_stream_events(input_data):
+            if ev is not None and getattr(ev, "type", None) == EventType.STATE_SNAPSHOT:
+                snapshots.append(ev.model_copy(deep=True).snapshot)
+    return snapshots
+
+
+class TestReducerChannelEdgeCases(unittest.IsolatedAsyncioTestCase):
+    async def test_first_write_goes_through_the_reducer(self):
+        """A key missing from the request starts from the channel's initial value, like LangGraph."""
+        agent = make_agent(emit_raw_events=False)
+        agent.graph.channels = _real_channels(ids=lambda left, right: sorted(set(left) | set(right)))
+
+        snapshots = await _snapshots(
+            agent,
+            [_chain_start("worker"), _chain_end("worker", {"ids": [2, 2, 1]})],
+            state={},
+        )
+
+        self.assertEqual(snapshots[0]["ids"], [1, 2])
+
+    async def test_in_place_reducer_does_not_mutate_the_input_state(self):
+        agent = make_agent(emit_raw_events=False)
+        agent.graph.channels = _real_channels(items=operator.iadd)
+        items = ["a"]
+
+        snapshots = await _snapshots(
+            agent,
+            [_chain_start("worker"), _chain_end("worker", {"items": ["b"]})],
+            state={"items": items},
+        )
+
+        self.assertEqual(snapshots[0]["items"], ["a", "b"])
+        self.assertEqual(items, ["a"])
