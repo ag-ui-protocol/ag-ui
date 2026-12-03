@@ -1997,11 +1997,16 @@ class TestThreadIdSessionIdMapping:
             events = [event async for event in adk_agent.run(sample_input)]
 
         backend = [
-            str(ev.type).split(".")[-1]
+            (str(ev.type).split(".")[-1], ev.tool_call_id)
             for ev in events
             if getattr(ev, "tool_call_id", None) in ("B1", "B2")
         ]
-        assert backend == ["TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END"]
+        # One trio, under the persisted id. Nothing for the preview id.
+        assert backend == [
+            ("TOOL_CALL_START", "B2"),
+            ("TOOL_CALL_ARGS", "B2"),
+            ("TOOL_CALL_END", "B2"),
+        ]
 
         session, _ = await adk_agent._ensure_session_exists(
             "test_app", "test_user", "test_thread", {}

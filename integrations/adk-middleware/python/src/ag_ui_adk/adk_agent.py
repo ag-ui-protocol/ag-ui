@@ -738,6 +738,26 @@ class ADKAgent:
             return False
         return ADKAgent._agent_tree_contains_workflow(root)
 
+    def _resume_targets_workflow(self, session: Any, tool_call_id: str) -> bool:
+        """Return True if a tool result resumes a Workflow, so it must go in ``new_message``.
+
+        A Workflow root always does. A root that only exposes a Workflow as a
+        NodeTool does only when the answered FunctionCall came from inside that
+        Workflow, that is, from an author other than the root. The root's own
+        frontend tools keep the #1534 pre-append, and so does a call whose
+        FunctionCall event can't be found.
+        """
+        if not self._root_agent_is_workflow():
+            return False
+        root = self._adk_agent
+        if root is None and self._app is not None:
+            root = getattr(self._app, 'root_agent', None)
+        from google.adk.workflow import Workflow  # type: ignore[import-not-found]
+        if isinstance(root, Workflow):
+            return True
+        author = self._find_function_call_author(session, tool_call_id)
+        return author is not None and author != getattr(root, 'name', None)
+
     @staticmethod
     def _unwrap_tool_agent(tool: Any) -> Any:
         """Return the agent/node a tool wraps, or None.
@@ -976,6 +996,17 @@ class ADKAgent:
                 fc_id = getattr(fc, "id", None) if fc else None
                 if fc_id and fc_id == tool_call_id:
                     return getattr(event, "invocation_id", None)
+        return None
+
+    @staticmethod
+    def _find_function_call_author(session, tool_call_id: str) -> Optional[str]:
+        """Return the author of the event that holds the FunctionCall ``tool_call_id``, or None."""
+        for event in reversed(getattr(session, "events", None) or []):
+            content = getattr(event, "content", None)
+            for part in (getattr(content, "parts", None) or []) if content else []:
+                fc = getattr(part, "function_call", None)
+                if fc is not None and getattr(fc, "id", None) == tool_call_id:
+                    return getattr(event, "author", None)
         return None
 
     @staticmethod
@@ -3633,7 +3664,9 @@ class ADKAgent:
         }
 
     @staticmethod
-    def _collect_output_schema_agent_names(agent: Any, result: Optional[set] = None) -> set:
+    def _collect_output_schema_agent_names(
+        agent: Any, result: Optional[set] = None, seen: Optional[set] = None
+    ) -> set:
         """Walk the agent tree and collect names of LlmAgents with output_schema.
 
         These agents produce structured output (e.g. a classifier returning
@@ -3643,23 +3676,29 @@ class ADKAgent:
         """
         if result is None:
             result = set()
+        if seen is None:
+            seen = set()
+        # A node reachable under several aliases is walked once.
+        if id(agent) in seen:
+            return result
+        seen.add(id(agent))
         if isinstance(agent, LlmAgent) and getattr(agent, 'output_schema', None):
             result.add(agent.name)
         sub_agents = getattr(agent, 'sub_agents', None)
         if isinstance(sub_agents, (list, tuple)):
             for sub in sub_agents:
-                ADKAgent._collect_output_schema_agent_names(sub, result)
+                ADKAgent._collect_output_schema_agent_names(sub, result, seen)
         graph = getattr(agent, 'graph', None)
         graph_nodes = getattr(graph, 'nodes', None)
         if isinstance(graph_nodes, (list, tuple)):
             for node in graph_nodes:
-                ADKAgent._collect_output_schema_agent_names(node, result)
+                ADKAgent._collect_output_schema_agent_names(node, result, seen)
         tools = getattr(agent, 'tools', None)
         if isinstance(tools, (list, tuple)):
             for tool in tools:
                 nested = ADKAgent._unwrap_tool_agent(tool)
-                if nested is not None and nested is not agent:
-                    ADKAgent._collect_output_schema_agent_names(nested, result)
+                if nested is not None:
+                    ADKAgent._collect_output_schema_agent_names(nested, result, seen)
         return result
 
     @staticmethod
@@ -4326,7 +4365,13 @@ class ADKAgent:
                 if (
                     _ADK_OVERRIDES_INVOCATION_ID
                     and self._is_adk_resumable()
-                    and not self._root_agent_is_workflow()
+                    and not self._resume_targets_workflow(
+                        session,
+                        lro_id_remap.get(
+                            active_tool_results[0]['message'].tool_call_id,
+                            active_tool_results[0]['message'].tool_call_id,
+                        ),
+                    )
                     and not is_confirmation_resume
                 ):
                     # ADK with _resolve_invocation_id (~1.28+) routing, non-Workflow root:

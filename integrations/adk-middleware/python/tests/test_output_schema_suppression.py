@@ -269,6 +269,27 @@ class TestCollectOutputSchemaAgentNames:
         result = ADKAgent._collect_output_schema_agent_names(root)
         assert result == {"classifier", "scorer"}
 
+    def test_shared_node_is_walked_once(self):
+        """A node listed under several aliases is visited once, not once per path."""
+        from ag_ui_adk.adk_agent import ADKAgent
+
+        class Node:
+            def __init__(self, child):
+                self.child = child
+                self.walks = 0
+
+            @property
+            def sub_agents(self):
+                self.walks += 1
+                return [self.child, self.child] if self.child is not None else []
+
+        nodes = [Node(None)]
+        for _ in range(20):
+            nodes.append(Node(nodes[-1]))
+
+        assert ADKAgent._collect_output_schema_agent_names(nodes[-1]) == set()
+        assert [n.walks for n in nodes] == [1] * len(nodes)
+
     def test_workflow_graph_nodes_with_output_schema(self):
         """ADK Workflow graph nodes are walked in addition to sub_agents."""
         from google.adk.agents import LlmAgent, BaseAgent

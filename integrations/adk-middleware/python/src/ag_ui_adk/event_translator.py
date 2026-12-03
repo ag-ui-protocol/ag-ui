@@ -504,11 +504,15 @@ class EventTranslator:
                 function_calls = adk_event.get_function_calls()
                 # Non-Gemini adapters (OpenAI, Anthropic, LiteLLM) send no end
                 # marker: the aggregated call itself closes the open stream.
-                if self._active_streaming_fc_id is not None and any(
-                    getattr(fc, 'name', None) == self._active_streaming_fc_name
-                    for fc in function_calls or []
-                ):
-                    async for event in self._translate_streaming_function_call(types.FunctionCall()):
+                closing = next(
+                    (fc for fc in function_calls or []
+                     if getattr(fc, 'name', None) == self._active_streaming_fc_name),
+                    None,
+                ) if self._active_streaming_fc_id is not None else None
+                if closing is not None:
+                    async for event in self._translate_streaming_function_call(
+                        types.FunctionCall(), confirmed_args=getattr(closing, 'args', None)
+                    ):
                         yield event
                 if function_calls:
                     # Filter out long-running tool calls; those are handled by translate_lro_function_calls
@@ -998,11 +1002,16 @@ class EventTranslator:
                 # generated id. Close it and map the confirmed id, as
                 # translate() does, so its RESULT finds the streamed START.
                 event_calls = [p.function_call for p in adk_event.content.parts if p.function_call]
-                if self._active_streaming_fc_id is not None and any(
-                    getattr(fc, 'name', None) == self._active_streaming_fc_name
-                    for fc in event_calls
-                ):
-                    async for event in self._translate_streaming_function_call(types.FunctionCall()):
+                closing = next(
+                    (fc for fc in event_calls
+                     if getattr(fc, 'name', None) == self._active_streaming_fc_name
+                     and getattr(fc, 'id', None) not in lro_ids),
+                    None,
+                ) if self._active_streaming_fc_id is not None else None
+                if closing is not None:
+                    async for event in self._translate_streaming_function_call(
+                        types.FunctionCall(), confirmed_args=getattr(closing, 'args', None)
+                    ):
                         yield event
                 streamed_backend_name = self._last_completed_streaming_fc_name
                 if streamed_backend_name:
@@ -1276,6 +1285,7 @@ class EventTranslator:
     async def _translate_streaming_function_call(
         self,
         func_call: Any,
+        confirmed_args: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[BaseEvent, None]:
         """Translate a streaming function call chunk to AG-UI tool call events.
 
@@ -1292,6 +1302,8 @@ class EventTranslator:
 
         Args:
             func_call: A FunctionCall from a partial ADK event.
+            confirmed_args: Arguments of the confirmed call that closes the
+                stream. Emitted as one TOOL_CALL_ARGS if no deltas were streamed.
 
         Yields:
             TOOL_CALL_START, TOOL_CALL_ARGS (incremental JSON), TOOL_CALL_END
@@ -1375,6 +1387,13 @@ class EventTranslator:
         # --- End marker: no partial_args, will_continue is None/False ---
         if not partial_args and not will_continue:
             resolved_name = self._active_streaming_fc_name
+
+            if confirmed_args and not self._streaming_fc_started_paths:
+                yield ToolCallArgsEvent(
+                    type=EventType.TOOL_CALL_ARGS,
+                    tool_call_id=tool_call_id,
+                    delta=json.dumps(confirmed_args),
+                )
 
             # Close any open JSON paths with closing quote + brace
             if self._streaming_fc_open_paths:

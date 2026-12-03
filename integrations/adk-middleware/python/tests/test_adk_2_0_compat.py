@@ -282,6 +282,40 @@ class TestWorkflowRootDetection:
         assert adk_agent._root_agent_is_workflow() is True
         assert ADKAgent._collect_node_tool_names(root_agent) == {"run_classifier"}
 
+    def test_node_tool_root_keeps_pre_append_for_its_own_tools(self) -> None:
+        """A root that only exposes a Workflow NodeTool takes the Workflow
+        resume path only for calls made inside that Workflow. Its own
+        frontend tools keep the #1534 pre-append (ag-ui#2716 review)."""
+        try:
+            from google.adk.tools._node_tool import NodeTool
+            from google.adk.workflow import Workflow
+        except ImportError:
+            pytest.skip("NodeTool requires ADK >= 2.8")
+        from types import SimpleNamespace
+
+        def fc_event(author, call_id):
+            part = SimpleNamespace(function_call=SimpleNamespace(id=call_id))
+            return SimpleNamespace(author=author, content=SimpleNamespace(parts=[part]))
+
+        wf = Workflow(name="hs_classifier", description="Classify.", input_schema=str)
+        root_agent = Agent(
+            name="coordinator",
+            instruction="coordinate",
+            tools=[NodeTool(wf, name="run_classifier")],
+        )
+        adk_agent = ADKAgent(adk_agent=root_agent, app_name="t", user_id="u", use_in_memory_services=True)
+        session = SimpleNamespace(events=[
+            fc_event("coordinator", "root-call"),
+            fc_event("classify_step", "workflow-call"),
+        ])
+
+        assert adk_agent._resume_targets_workflow(session, "root-call") is False
+        assert adk_agent._resume_targets_workflow(session, "workflow-call") is True
+        assert adk_agent._resume_targets_workflow(session, "unknown-call") is False
+
+        adk_agent._adk_agent = wf
+        assert adk_agent._resume_targets_workflow(session, "root-call") is True
+
     def test_workflow_sub_agent_or_graph_node_is_not_workflow_root(self) -> None:
         """Only a Workflow root or a NodeTool Workflow on tools disables the
         #1534 pre-append workaround. A Workflow reachable through sub_agents

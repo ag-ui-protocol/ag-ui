@@ -7,6 +7,7 @@ These tests verify that:
 """
 
 import asyncio
+import json
 from unittest.mock import MagicMock
 
 from ag_ui.core import EventType
@@ -1333,8 +1334,11 @@ async def test_mixed_lro_route_closes_streamed_backend_call():
     ]
     assert ("TOOL_CALL_START", "B2") not in seq
     assert seq.index(("TOOL_CALL_START", streamed_id)) < seq.index(
-        ("TOOL_CALL_END", streamed_id)
-    ) < seq.index(("TOOL_CALL_RESULT", streamed_id))
+        ("TOOL_CALL_ARGS", streamed_id)
+    ) < seq.index(("TOOL_CALL_END", streamed_id)) < seq.index(("TOOL_CALL_RESULT", streamed_id))
+    # No argument deltas were streamed, so the confirmed arguments arrive on the streamed id.
+    args = [e.delta for e in events if "TOOL_CALL_ARGS" in str(e.type) and e.tool_call_id == streamed_id]
+    assert [json.loads(a) for a in args] == [{"description": "widget"}]
     assert ("TOOL_CALL_START", "C1") in seq
 
 
