@@ -68,5 +68,7 @@ func (ed *EventDecoder) DecodeEvent(eventName string, data []byte) (Event, error
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode %s: %w", eventType, err)
 	}
+	// Struct decoding accepts case-folded keys; they cannot change dispatch.
+	event.GetBaseEvent().EventType = eventType
 	return event, nil
 }

@@ -32,6 +32,10 @@ func TestSSEDecoderBodyDiscriminatorChoosesConcreteType(t *testing.T) {
 			require.Equal(t, reflect.TypeOf(tc.want), reflect.TypeOf(event))
 			require.NotNil(t, event.GetBaseEvent())
 			assert.Equal(t, tc.kind, event.Type())
+			direct, err := EventFromJSON([]byte(tc.payload))
+			require.NoError(t, err)
+			assert.Equal(t, reflect.TypeOf(direct), reflect.TypeOf(event))
+			assert.Equal(t, direct.Type(), event.Type())
 			switch typed := event.(type) {
 			case *RunErrorEvent:
 				assert.Equal(t, "denied", typed.Message)
@@ -108,6 +112,47 @@ func TestSSEDecoderMalformedBodyTypeDoesNotUseHeader(t *testing.T) {
 	} {
 		event, err := NewEventDecoder(nil).DecodeEvent("RUN_FINISHED", []byte(payload))
 		require.Error(t, err, "known malformed fields must be decoded against the body's kind")
+		assert.Nil(t, event)
+	}
+}
+
+func TestSSEDecoderSelectedTypeSurvivesCaseFoldedKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		header  string
+		payload string
+		want    Event
+		kind    EventType
+	}{
+		{"body error remains error", "RUN_FINISHED", `{"type":"RUN_ERROR","Type":"RUN_FINISHED","message":"denied"}`, &RunErrorEvent{}, EventTypeRunError},
+		{"lowercase type last", "RUN_FINISHED", `{"TYPE":"RUN_FINISHED","type":"RUN_ERROR","message":"denied"}`, &RunErrorEvent{}, EventTypeRunError},
+		{"newly typed result", "RUN_FINISHED", `{"type":"SUBAGENT_FINISHED","tYpe":"RUN_ERROR","subagentRunId":"s","result":{"id":9007199254740993}}`, &SubagentFinishedEvent{}, EventTypeSubagentFinished},
+		{"legacy thinking body", "RUN_FINISHED", `{"type":"THINKING_TEXT_MESSAGE_CONTENT","TYPE":"RUN_ERROR","delta":"legacy"}`, &ThinkingTextMessageContentEvent{}, EventTypeThinkingTextMessageContent},
+		{"missing lowercase type uses header", "RUN_ERROR", `{"Type":"RUN_FINISHED","message":"denied","timestamp":42}`, &RunErrorEvent{}, EventTypeRunError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			event, err := NewEventDecoder(nil).DecodeEvent(tc.header, []byte(tc.payload))
+			require.NoError(t, err)
+			require.Equal(t, reflect.TypeOf(tc.want), reflect.TypeOf(event))
+			assert.Equal(t, tc.kind, event.Type())
+			if result, ok := event.(*SubagentFinishedEvent); ok {
+				encoded, err := result.ToJSON()
+				require.NoError(t, err)
+				assert.Contains(t, string(encoded), `"id":9007199254740993`)
+			}
+			if tc.name == "missing lowercase type uses header" {
+				require.NotNil(t, event.Timestamp())
+				assert.EqualValues(t, 42, *event.Timestamp())
+			}
+		})
+	}
+	for _, payload := range []string{
+		`{"type":null,"Type":"RUN_FINISHED"}`,
+		`{"type":"","Type":"RUN_FINISHED"}`,
+		`{"type":"RUN_ERROR","Type":"RUN_FINISHED","message":42}`,
+	} {
+		event, err := NewEventDecoder(nil).DecodeEvent("RUN_FINISHED", []byte(payload))
+		require.Error(t, err)
 		assert.Nil(t, event)
 	}
 }

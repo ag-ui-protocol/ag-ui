@@ -40,7 +40,10 @@ it disagrees with the body. A missing body `type` uses the header as a legacy
 fallback and initializes the event's type without adding a timestamp. This
 replaces the earlier nil-base behavior for legacy typed payloads missing
 `type`. A present null, empty, non-string or unknown body type returns an error
-rather than falling back. Plain `EventFromJSON` still requires a body type.
+rather than falling back. Once selected, the SSE event's type cannot be
+changed by case-folded keys during struct decoding. This SSE selection rule
+does not change the other Go JSON entry points' existing case-insensitive
+field aliases. Plain `EventFromJSON` still requires a body type.
 
 | Deprecated shape                                                                            | Replacement                                                                                                               | Shim                                                                  | Expires    |
 | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ---------- |
