@@ -108,10 +108,12 @@ async def test_message_closed_before_run_finished_when_model_raises():
 
 
 @pytest.mark.asyncio
-async def test_model_failure_reports_run_error():
-    """A failure reaches the client as RUN_ERROR, not as silence."""
+async def test_model_failure_is_reported_exactly_once():
+    """The failure reaches the client once, not twice.
+
+    The exception propagates out of the Trace and ``endpoint.py`` forwards it as
+    a RunErrorEvent, so the exporter must not emit one of its own.
+    """
     _, events = await _collect(raise_mid_stream=True)
-    types = [e.type for e in events]
-    assert EventType.RUN_ERROR in types, f"no RUN_ERROR in {types}"
-    error = next(e for e in events if e.type == EventType.RUN_ERROR)
-    assert "model failed mid-stream" in error.message
+    errors = [e for e in events if e.type == EventType.RUN_ERROR]
+    assert errors == [], f"exporter should not emit RUN_ERROR, got {len(errors)}"
