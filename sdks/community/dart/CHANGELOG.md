@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   conflicting entity ownership while accepting attribution without announcements.
   Receivers drop extra protocol properties and unknown optional outcome variants;
   malformed known fields still fail validation.
+- Preserve decoder redaction through indexed batch errors, honor canonical tool
+  aliases when seeding ownership, and validate encrypted-value target ownership.
+  A second run cannot start while the earlier root or its children remain active.
+- Compact chunks currently pass through without lane expansion. Subagent lane
+  closure before a child terminal is tracked in ag-ui-protocol/ag-ui#3563.
 - Add `EventType.subagentStarted`, `EventType.subagentFinished`, and
   `EventType.subagentError`. Existing enum values retain their indexes.
   Exhaustive switches over `EventType` or `BaseEvent` must handle the new cases.

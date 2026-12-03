@@ -288,6 +288,210 @@ void main() {
       expect(result.errors.single.toString(), contains('does not match'));
     });
 
+    test('snapshot tool aliases respect a present null canonical key',
+        () async {
+      final result = await _consume([
+        {
+          'type': 'MESSAGES_SNAPSHOT',
+          'messages': [
+            {
+              'id': 'm',
+              'role': 'assistant',
+              'content': 'history',
+              'subagentRunId': 'one',
+              'toolCalls': null,
+              'tool_calls': [
+                {
+                  'id': 'ghost',
+                  'type': 'function',
+                  'function': {'name': 'lookup', 'arguments': '{}'},
+                },
+              ],
+            },
+          ],
+        },
+        {
+          'type': 'TOOL_CALL_ARGS',
+          'toolCallId': 'ghost',
+          'delta': '{}',
+          'subagentRunId': 'two',
+        },
+        _runFinished,
+      ]);
+      expect(result.errors, isEmpty);
+      final snapshot = result.events.first as MessagesSnapshotEvent;
+      expect((snapshot.messages.single as AssistantMessage).toolCalls, isNull);
+    });
+
+    test('batched decoding preserves suppressed payloads and the failing index',
+        () async {
+      const secret = 'batch-redaction-round-two';
+      final result = await _consume(
+        [
+          {'type': 'CUSTOM', 'name': 'ok', 'value': 0},
+          {
+            'type': 'SUBAGENT_STARTED',
+            'subagentRunId': 1,
+            'name': 'worker',
+            'metadata': {'encryptedValue': secret},
+            'rawEvent': {'secret': secret},
+          },
+        ],
+        batch: true,
+      );
+      expect(result.errors, hasLength(1));
+      final error = result.errors.single as DecodingError;
+      expect(error.field, 'events[1].subagentRunId');
+      expect(error.actualValue, isNull);
+      final decoded = error.cause! as DecodingError;
+      expect(decoded.actualValue, isNull);
+      final validation = decoded.cause! as AGUIValidationError;
+      expect(validation.json, isNull);
+      expect(validation.value?.toString(), isNot(contains(secret)));
+      expect(error.toString(), isNot(contains(secret)));
+    });
+
+    test(
+        'encrypted reasoning values check known targets without rejecting unknown ones',
+        () async {
+      final openers = <(Map<String, dynamic>, String)>[
+        (
+          {
+            'type': 'TEXT_MESSAGE_START',
+            'messageId': 'target',
+            'role': 'assistant',
+          },
+          'message'
+        ),
+        (
+          {
+            'type': 'REASONING_MESSAGE_START',
+            'messageId': 'target',
+            'role': 'reasoning',
+          },
+          'message'
+        ),
+        (
+          {
+            'type': 'TOOL_CALL_START',
+            'toolCallId': 'target',
+            'toolCallName': 'lookup',
+          },
+          'tool-call'
+        ),
+      ];
+      for (final (opener, subtype) in openers) {
+        for (final tag in <String?>['other', null, 'one']) {
+          final result = await _consume([
+            {...opener, 'subagentRunId': 'one'},
+            {
+              'type': 'REASONING_ENCRYPTED_VALUE',
+              'subtype': subtype,
+              'entityId': 'target',
+              'encryptedValue': 'cipher',
+              if (tag != null) 'subagentRunId': tag,
+            },
+            _runFinished,
+          ]);
+          if (tag == 'other') {
+            expect(result.errors, hasLength(1));
+            expect(
+              result.events.whereType<ReasoningEncryptedValueEvent>(),
+              isEmpty,
+            );
+          } else {
+            expect(result.errors, isEmpty);
+            expect(
+              result.events.whereType<ReasoningEncryptedValueEvent>(),
+              hasLength(1),
+            );
+          }
+        }
+        final unknown = await _consume([
+          {...opener, 'subagentRunId': 'one'},
+          {
+            'type': 'REASONING_ENCRYPTED_VALUE',
+            'subtype': subtype,
+            'entityId': 'unknown',
+            'encryptedValue': 'cipher',
+            'subagentRunId': 'other',
+          },
+          _runFinished,
+        ]);
+        expect(unknown.errors, isEmpty);
+      }
+    });
+
+    test('a second run start cannot erase an active root or its children',
+        () async {
+      for (final children in <List<Map<String, dynamic>>>[
+        [],
+        [_start('child')],
+      ]) {
+        final result = await _consume([
+          {'type': 'RUN_STARTED', 'threadId': 't', 'runId': 'r'},
+          ...children,
+          {'type': 'RUN_STARTED', 'threadId': 't', 'runId': 'other'},
+          {'type': 'RUN_FINISHED', 'threadId': 't', 'runId': 'other'},
+        ]);
+        expect(result.errors, hasLength(1));
+        expect(result.events.whereType<RunStartedEvent>(), hasLength(1));
+        expect(result.events.whereType<RunFinishedEvent>(), isEmpty);
+      }
+    });
+
+    test(
+        'completed replay followed by the requested run keeps both child segments',
+        () async {
+      final frames = <Map<String, dynamic>>[
+        {'type': 'RUN_STARTED', 'threadId': 't', 'runId': 'history'},
+        _start('child'),
+        _finish('child'),
+        {'type': 'RUN_FINISHED', 'threadId': 't', 'runId': 'history'},
+        {'type': 'RUN_STARTED', 'threadId': 't', 'runId': 'r'},
+        _start('child'),
+        _finish('child'),
+        _runFinished,
+      ];
+      final result = await _consume(frames);
+      expect(result.errors, isEmpty);
+      expect(
+        result.events.map((event) => event.toJson()),
+        frames.map((frame) => BaseEvent.fromJson(frame).toJson()),
+      );
+    });
+
+    test(
+        'multi-event batches preserve one event per entry and each ownership tag',
+        () async {
+      final frames = <Map<String, dynamic>>[
+        _start('one'),
+        _start('two'),
+        {
+          'type': 'TEXT_MESSAGE_CHUNK',
+          'messageId': 'm1',
+          'delta': 'one',
+          'subagentRunId': 'one',
+        },
+        {
+          'type': 'TEXT_MESSAGE_CHUNK',
+          'messageId': 'm2',
+          'delta': 'two',
+          'subagentRunId': 'two',
+        },
+        _finish('one'),
+        _finish('two'),
+        _runFinished,
+      ];
+      final result = await _consume(frames, batch: true);
+      expect(result.errors, isEmpty);
+      expect(
+        result.events.map((event) => event.toJson()),
+        frames.map((frame) => BaseEvent.fromJson(frame).toJson()),
+      );
+      expect(result.events.whereType<TextMessageChunkEvent>(), hasLength(2));
+    });
+
     test('later runs and concurrent requests may reuse invocation IDs',
         () async {
       final frames = [_start('child'), _finish('child'), _runFinished];

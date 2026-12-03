@@ -12,6 +12,7 @@ class SubagentSequenceError extends ValidationError {
 
 /// Keeps sequence state at the client boundary; individual codecs stay stateless.
 class SubagentSequence {
+  bool _runActive = false;
   final Set<String> _active = {};
   final Set<String> _announced = {};
   final Set<String> _attributedBeforeStart = {};
@@ -33,7 +34,14 @@ class SubagentSequence {
   void validate(BaseEvent event, Map<String, dynamic> wire) {
     switch (event) {
       case RunStartedEvent():
+        if (_runActive || _active.isNotEmpty) {
+          throw const SubagentSequenceError(
+            'Cannot start another run while the current run is active',
+            field: 'runId',
+          );
+        }
         _reset();
+        _runActive = true;
         final input = wire['input'];
         if (input is Map) {
           _seedMessages(input['messages']);
@@ -81,6 +89,7 @@ class SubagentSequence {
             field: 'subagentRunId',
           );
         }
+        _runActive = false;
         return;
       case RunErrorEvent():
         _reset();
@@ -155,6 +164,13 @@ class SubagentSequence {
             field: 'subagentRunId',
           );
         }
+      case ReasoningEncryptedValueEvent(:final subtype, :final entityId):
+        final owners = subtype == ReasoningEncryptedValueSubtype.toolCall
+            ? _tools
+            : _messages.containsKey(entityId)
+                ? _messages
+                : _reasoning;
+        _check(owners, entityId, owner);
       case MessagesSnapshotEvent():
         _seedMessages(wire['messages']);
       default:
@@ -201,7 +217,9 @@ class SubagentSequence {
         _ => _messages,
       };
       bucket[id] = owner;
-      final tools = message['toolCalls'] ?? message['tool_calls'];
+      final tools = message.containsKey('toolCalls')
+          ? message['toolCalls']
+          : message['tool_calls'];
       if (tools is List) {
         for (final tool in tools) {
           if (tool is Map && tool['id'] is String) {
@@ -213,6 +231,7 @@ class SubagentSequence {
   }
 
   void _reset() {
+    _runActive = false;
     _active.clear();
     _announced.clear();
     _attributedBeforeStart.clear();
