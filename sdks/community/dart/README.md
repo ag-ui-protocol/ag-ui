@@ -457,11 +457,9 @@ try {
 
 ## Examples
 
-See the [`example/`](example/) directory for:
-- Interactive CLI for testing AG-UI servers
-- Tool-based generative UI flows
-- Message streaming patterns
-- Complete end-to-end demonstrations
+The [Flutter dojo](example/) uses this SDK with the local Go example server.
+Its pages demonstrate streaming chat, client tools, state updates, and media.
+See the example README for the two-terminal quickstart.
 
 ## Testing
 
