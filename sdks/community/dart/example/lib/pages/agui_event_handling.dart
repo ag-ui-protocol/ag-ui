@@ -1,141 +1,324 @@
-import 'package:flutter/foundation.dart';
 import 'package:ag_ui/ag_ui.dart';
+import 'package:flutter/foundation.dart';
+
 import '../models/chat_message.dart';
 import '../services/ids.dart';
 
-/// Shared AG-UI event handling for the dojo page state classes.
-///
-/// Centralizes the cross-cutting behaviors that every page needs and that are NOT
-/// inherited from `ChatPageState`:
-///  - text-message streaming (start/content/end/chunk),
-///  - reasoning passthrough (the current AG-UI path; the deprecated THINKING_* events
-///    are not handled — the dojo server emits REASONING_*),
-///  - `RUN_ERROR` (which arrives as a [RunErrorEvent] *through the stream*, not a throw).
-///
-/// Host classes mix this in (`with AgUiEventHandling`), maintain [messages], set
-/// [disposed] in their `dispose()`, and call [handleCommonEvent] from their own
-/// `_handleEvent`; if it returns true the event was consumed. Override [onRunReset] to
-/// clear host-specific busy/loading flags when a run errors.
+enum _RunPhase { active, finished, producerError }
+
 mixin AgUiEventHandling on ChangeNotifier {
-  /// Set true in the host's `dispose()` BEFORE `super.dispose()`.
   bool disposed = false;
-
-  /// The display message list rendered by the page.
+  _RunPhase _phase = _RunPhase.active;
+  String? projectionThreadId;
   final List<ChatMessage> messages = [];
+  String? _textMessageId;
+  final Set<String> _startedTextIds = {};
+  final Set<String> _preStartTextIds = {};
 
-  ChatMessage? _streaming;
+  bool get runIsTerminal => _phase != _RunPhase.active;
 
-  /// Hook for the host to reset its own state (e.g. `_busy`, `_loading`) on RUN_ERROR.
+  void onReplyChanged(String id) {}
+
+  void onReasoningDelta(String id, String delta) {}
+
   void onRunReset() {}
 
-  /// Returns true if [event] was one of the common types and has been handled.
+  void beginRun() {
+    _phase = _RunPhase.active;
+    finishStreaming();
+  }
+
+  /// Handles shared projections. Snapshots deliberately return false so hosts can
+  /// reconcile authoritative tool/state history before calling [reconcileSnapshot].
   bool handleCommonEvent(BaseEvent event) {
+    if (event is RunStartedEvent) {
+      beginRun();
+      return true;
+    }
+    if (_phase == _RunPhase.finished && event is! RunErrorEvent) {
+      throw StateError("The run has already finished with RUN_FINISHED");
+    }
+    if (_phase == _RunPhase.producerError && event is! RunErrorEvent) {
+      return true;
+    }
     if (event is TextMessageStartEvent) {
-      _streaming = ChatMessage(
-        id: event.messageId,
-        type: ChatMessageType.assistant,
-        content: '',
-        timestamp: DateTime.now(),
-        isStreaming: true,
+      final adoptChunk = _preStartTextIds.remove(event.messageId);
+      final prefix = adoptChunk
+          ? messages
+                    .where(
+                      (message) =>
+                          message.threadId == projectionThreadId &&
+                          message.type == ChatMessageType.assistant &&
+                          message.id == event.messageId,
+                    )
+                    .firstOrNull
+                    ?.content ??
+                ''
+          : '';
+      _startedTextIds.add(event.messageId);
+      _textMessageId = event.messageId;
+      _upsert(
+        ChatMessage(
+          threadId: projectionThreadId,
+          id: event.messageId,
+          type: ChatMessageType.assistant,
+          content: prefix,
+          timestamp: _timestamp(event),
+          isStreaming: true,
+        ),
       );
-      messages.add(_streaming!);
+      onReplyChanged(event.messageId);
       return true;
     }
     if (event is TextMessageContentEvent) {
-      _appendStreaming(event.delta);
+      _append(event.messageId, ChatMessageType.assistant, event.delta);
       return true;
     }
     if (event is TextMessageChunkEvent) {
-      if (_streaming == null) {
-        _streaming = ChatMessage(
-          id: event.messageId ?? uid('assistant'),
-          type: ChatMessageType.assistant,
-          content: event.delta ?? '',
-          timestamp: DateTime.now(),
-          isStreaming: true,
-        );
-        messages.add(_streaming!);
-      } else {
-        _appendStreaming(event.delta ?? '');
-      }
+      final supplied = event.messageId;
+      final id = supplied == null || supplied.isEmpty
+          ? _textMessageId ?? uid('assistant')
+          : supplied;
+      _textMessageId = id;
+      if (!_startedTextIds.contains(id)) _preStartTextIds.add(id);
+      _append(id, ChatMessageType.assistant, event.delta ?? '', create: true);
       return true;
     }
     if (event is TextMessageEndEvent) {
-      endStreaming();
+      _startedTextIds.remove(event.messageId);
+      _preStartTextIds.remove(event.messageId);
+      _finish(event.messageId, ChatMessageType.assistant);
+      _textMessageId = null;
+      return true;
+    }
+    if (event is ReasoningMessageStartEvent) {
+      _upsert(
+        ChatMessage(
+          threadId: projectionThreadId,
+          id: event.messageId,
+          type: ChatMessageType.reasoning,
+          content: '',
+          timestamp: _timestamp(event),
+          isStreaming: true,
+        ),
+      );
+      onReplyChanged(event.messageId);
       return true;
     }
     if (event is ReasoningStartEvent) {
-      messages.add(ChatMessage(
-        id: uid('reasoning'),
-        type: ChatMessageType.reasoning,
-        content: '',
-        timestamp: DateTime.now(),
-        isStreaming: true,
-      ));
       return true;
     }
     if (event is ReasoningMessageContentEvent) {
-      _appendStreamingOfType(ChatMessageType.reasoning, event.delta);
+      _append(
+        event.messageId,
+        ChatMessageType.reasoning,
+        event.delta,
+        create: true,
+      );
+      onReasoningDelta(event.messageId, event.delta);
+      return true;
+    }
+    if (event is ReasoningMessageEndEvent) {
+      _finish(event.messageId, ChatMessageType.reasoning);
       return true;
     }
     if (event is ReasoningEndEvent) {
-      _endStreamingOfType(ChatMessageType.reasoning);
+      _finish(event.messageId, ChatMessageType.reasoning);
       return true;
     }
     if (event is RunErrorEvent) {
-      messages.add(ChatMessage(
-        id: uid('error'),
-        type: ChatMessageType.system,
-        content: '⚠️ Run error: ${event.message}',
-        timestamp: DateTime.now(),
-      ));
+      finishStreaming();
+      messages.add(
+        ChatMessage(
+          threadId: projectionThreadId,
+          id: uid('error'),
+          type: ChatMessageType.system,
+          content: '⚠️ Run error: ${event.message}',
+          timestamp: _timestamp(event),
+        ),
+      );
+      _phase = _RunPhase.producerError;
       onRunReset();
       return true;
+    }
+    if (event is RunFinishedEvent) {
+      finishStreaming();
+      _phase = _RunPhase.finished;
+      return false;
     }
     return false;
   }
 
-  /// Append a reasoning message extracted from a MESSAGES_SNAPSHOT (host calls this).
-  void addReasoningMessage(String text) {
+  void reconcileSnapshot(
+    List<Message> snapshot, {
+    Set<String> retainedResultIds = const {},
+  }) {
+    _startedTextIds.clear();
+    _preStartTextIds.clear();
+    _textMessageId = null;
+    final previous = {
+      for (final message in messages)
+        if (message.threadId == projectionThreadId &&
+            message.displayKey.$2 == ChatRowNamespace.message)
+          message.id: message,
+    };
+    final ordered = <ChatMessage>[];
+    for (final message in snapshot) {
+      final id = message.id;
+      if (id == null || id.isEmpty) continue;
+      final (type, content) = switch (message) {
+        UserMessage(:final messageContent) => (
+          ChatMessageType.user,
+          switch (messageContent) {
+            TextContent(:final text) => text,
+            MultimodalContent(:final parts) =>
+              parts
+                  .whereType<TextInputContent>()
+                  .map((part) => part.text)
+                  .join('\n'),
+          },
+        ),
+        AssistantMessage() => (
+          ChatMessageType.assistant,
+          message.content ?? '',
+        ),
+        ReasoningMessage() => (
+          ChatMessageType.reasoning,
+          message.content ?? message.thinking ?? '',
+        ),
+        _ => (null, ''),
+      };
+      if (type == null ||
+          (type != ChatMessageType.assistant && content.isEmpty)) {
+        continue;
+      }
+      ordered.add(
+        ChatMessage(
+          threadId: projectionThreadId,
+          id: id,
+          type: type,
+          content: content,
+          timestamp: previous[id]?.timestamp ?? DateTime.now(),
+        ),
+      );
+    }
+
+    // Replace this thread's message slots in wire order. Local UI rows and
+    // other threads retain their identity and relative placement.
+    bool managed(ChatMessage message) =>
+        message.threadId == projectionThreadId &&
+        message.displayKey.$2 == ChatRowNamespace.message &&
+        !retainedResultIds.contains(message.id);
+    final lastSlot = messages.lastIndexWhere(managed);
+    final reconciled = <ChatMessage>[];
+    var next = 0;
+    for (var i = 0; i < messages.length; i++) {
+      final message = messages[i];
+      if (managed(message)) {
+        if (next < ordered.length) reconciled.add(ordered[next++]);
+      } else {
+        reconciled.add(message);
+      }
+      if (i == lastSlot) {
+        reconciled.addAll(ordered.skip(next));
+        next = ordered.length;
+      }
+    }
+    if (lastSlot < 0) reconciled.addAll(ordered);
+    messages
+      ..clear()
+      ..addAll(reconciled);
+  }
+
+  void addReasoningMessage(String text, {String? id}) {
     if (text.isEmpty) return;
-    messages.add(ChatMessage(
-      id: uid('reasoning'),
-      type: ChatMessageType.reasoning,
-      content: text,
-      timestamp: DateTime.now(),
-    ));
+    _upsert(
+      ChatMessage(
+        threadId: projectionThreadId,
+        id: id ?? uid('reasoning'),
+        type: ChatMessageType.reasoning,
+        content: text,
+        timestamp: DateTime.now(),
+      ),
+    );
   }
 
-  void _appendStreaming(String delta) {
-    final s = _streaming;
-    if (s == null) return;
-    final i = messages.indexOf(s);
-    if (i == -1) return;
-    _streaming = s.copyWith(content: s.content + delta);
-    messages[i] = _streaming!;
+  void finishStreaming() {
+    for (var i = 0; i < messages.length; i++) {
+      if (messages[i].threadId == projectionThreadId &&
+          messages[i].isStreaming) {
+        messages[i] = messages[i].copyWith(isStreaming: false);
+      }
+    }
+    _textMessageId = null;
+    _startedTextIds.clear();
+    _preStartTextIds.clear();
   }
 
-  void endStreaming() {
-    final s = _streaming;
-    if (s == null) return;
-    final i = messages.indexOf(s);
-    if (i != -1) messages[i] = s.copyWith(isStreaming: false);
-    _streaming = null;
+  void _append(
+    String id,
+    ChatMessageType type,
+    String delta, {
+    bool create = false,
+  }) {
+    if (id.isEmpty) throw const FormatException('Message ID must not be empty');
+    final index = messages.indexWhere(
+      (message) =>
+          message.id == id &&
+          message.type == type &&
+          message.threadId == projectionThreadId,
+    );
+    if (index < 0) {
+      if (create) {
+        _upsert(
+          ChatMessage(
+            threadId: projectionThreadId,
+            id: id,
+            type: type,
+            content: delta,
+            timestamp: DateTime.now(),
+            isStreaming: true,
+          ),
+        );
+        onReplyChanged(id);
+      }
+      return;
+    }
+    messages[index] = messages[index].copyWith(
+      content: messages[index].content + delta,
+      isStreaming: true,
+    );
+    onReplyChanged(id);
   }
 
-  void _appendStreamingOfType(ChatMessageType type, String delta) {
-    final matches = messages.where((m) => m.type == type && m.isStreaming);
-    if (matches.isEmpty) return;
-    final last = matches.last;
-    final i = messages.indexOf(last);
-    if (i != -1) messages[i] = last.copyWith(content: last.content + delta);
+  void _finish(String? id, ChatMessageType type) {
+    if (id == null) return;
+    final index = messages.indexWhere(
+      (message) =>
+          message.id == id &&
+          message.type == type &&
+          message.threadId == projectionThreadId,
+    );
+    if (index >= 0) {
+      messages[index] = messages[index].copyWith(isStreaming: false);
+    }
   }
 
-  void _endStreamingOfType(ChatMessageType type) {
-    final matches = messages.where((m) => m.type == type && m.isStreaming);
-    if (matches.isEmpty) return;
-    final last = matches.last;
-    final i = messages.indexOf(last);
-    if (i != -1) messages[i] = last.copyWith(isStreaming: false);
+  void _upsert(ChatMessage message) {
+    if (message.id.isEmpty) {
+      throw const FormatException('Message ID must not be empty');
+    }
+    final index = messages.indexWhere(
+      (item) => item.displayKey == message.displayKey,
+    );
+    if (index < 0) {
+      messages.add(message);
+    } else {
+      messages[index] = message;
+    }
   }
+
+  DateTime _timestamp(BaseEvent event) => event.timestamp == null
+      ? DateTime.now()
+      : DateTime.fromMillisecondsSinceEpoch(event.timestamp!);
 }

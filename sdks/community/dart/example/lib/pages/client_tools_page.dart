@@ -169,10 +169,6 @@ class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
   // A continuation snapshot is staged until that run emits RUN_FINISHED.
   bool _runCompleted = false;
 
-  /// Reasoning message ids already rendered, so a cumulative MESSAGES_SNAPSHOT
-  /// (the full history each round) doesn't re-append earlier reasoning blocks.
-  final Set<String> _seenReasoningIds = {};
-
   /// Loading flag spanning the whole exchange (first send → last re-run).
   bool _busy = false;
 
@@ -195,13 +191,12 @@ class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
 
   void newConversation() {
     if (_busy || _resolving || disposed) return;
-    endStreaming();
+    finishStreaming();
     _threadId = _newThreadId();
     _history.clear();
     messages.clear();
     _priorRunMessageIds = const {};
     _snapshotCoveredMessageIds.clear();
-    _seenReasoningIds.clear();
     _pendingCalls = const [];
     _pendingAssistant = null;
     _pendingResults = const [];
@@ -275,6 +270,7 @@ class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
   }
 
   Stream<BaseEvent> _run() {
+    beginRun();
     _runCompleted = false;
     _priorRunMessageIds = messages.map((message) => message.id).toSet();
     _snapshotCoveredMessageIds.clear();
@@ -340,8 +336,7 @@ class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
       // round would re-render earlier reasoning blocks.
       for (final m in event.messages.whereType<ReasoningMessage>()) {
         final rid = m.id;
-        if (rid != null && !_seenReasoningIds.add(rid)) continue;
-        addReasoningMessage(m.content ?? '');
+        addReasoningMessage(m.content ?? '', id: rid);
       }
     } else if (event is RunFinishedEvent) {
       _runCompleted = true;
