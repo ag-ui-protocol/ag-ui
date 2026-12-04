@@ -21,15 +21,23 @@ dependencies:
 
 - 🎯 **Dart-native** – Idiomatic Dart APIs with full type safety and null safety
 - 🔗 **HTTP connectivity** – `AgUiClient` for direct server connections with SSE streaming
-- 📡 **Event streaming** – Event-type parity with the canonical Python and TypeScript SDKs (text messages, tool calls, state, activity, reasoning, lifecycle, and more) for real-time agent communication.
-- 🔄 **State management** – Automatic message/state tracking with JSON Patch support
+- 📡 **Event streaming** – Models for text messages, tool calls, state, activity, reasoning, and run lifecycle events.
+- 🔄 **State management** – Models for message and state snapshots plus JSON Patch deltas
 - 🛠️ **Tool interactions** – Full support for tool calls and generative UI
 - ⚡ **High performance** – Efficient event decoding with backpressure handling
 
 ## Quick example
 
 ```dart
+import 'dart:math';
 import 'package:ag_ui/ag_ui.dart';
+
+final _idRandom = Random.secure();
+
+String newId() => List.generate(
+  16,
+  (_) => _idRandom.nextInt(256).toRadixString(16).padLeft(2, '0'),
+).join();
 
 // Initialize client
 final client = AgUiClient(
@@ -39,11 +47,16 @@ final client = AgUiClient(
   ),
 );
 
+// Create one thread ID for this conversation.
+final threadId = newId();
+
 // Create and send message
 final input = SimpleRunAgentInput(
+  threadId: threadId,
+  runId: newId(),
   messages: [
     UserMessage(
-      id: 'msg_123',
+      id: newId(),
       content: 'Hello from Dart!',
     ),
   ],
@@ -57,13 +70,16 @@ await for (final event in client.runAgent('agentic_chat', input)) {
 }
 ```
 
-## Packages
+Keep the same `threadId` for a conversation and choose a new `runId` for each
+request. Both IDs are required by the protocol request schema. The `newId()`
+helper uses 128 random bits from Dart's `Random.secure()` and is reused by the
+examples below.
 
-- **`ag_ui`** – Core client library for AG-UI protocol
-- **`ag_ui.client`** – HTTP client with SSE streaming support
-- **`ag_ui.events`** – Event types and event handling
-- **`ag_ui.types`** – Message types, tools, and data models
-- **`ag_ui.encoder`** – Event encoding/decoding utilities
+## Package
+
+Import `package:ag_ui/ag_ui.dart` for the public client, event and message
+models, SSE support, and protocol codecs. These APIs are part of the single
+`ag_ui` package.
 
 ## Documentation
 
@@ -90,9 +106,11 @@ final client = AgUiClient(
 
 ```dart
 final input = SimpleRunAgentInput(
+  threadId: threadId,
+  runId: newId(),
   messages: [
     UserMessage(
-      id: 'msg_${DateTime.now().millisecondsSinceEpoch}',
+      id: newId(),
       content: 'Explain quantum computing',
     ),
   ],
@@ -107,9 +125,70 @@ await for (final event in client.runAgent('agentic_chat', input)) {
     case EventType.runFinished:
       print('Complete');
       break;
+    default:
+      break;
   }
 }
 ```
+
+### Interrupt and resume a run
+
+`RunFinishedEvent.outcome` distinguishes `RunFinishedSuccessOutcome`,
+`RunFinishedInterruptOutcome`, and `RunFinishedCancelledOutcome`. An absent
+outcome means success. A success outcome can name `pendingToolCallIds` for the
+application to answer through later input messages. A cancelled run has nothing
+to resume.
+
+A resume uses a new run ID on the same thread. Include one entry for every
+interrupt from the most recent interrupted run, either resolved or explicitly
+abandoned with `ResumeStatus.cancelled`. Omission does not abandon an interrupt.
+Keep the conversation messages and state needed by your agent in the resumed
+input. In this example, `run-1` on `thread-1` returned `approval-1` and
+`optional-value-1`; `run-2` answers both.
+
+```dart
+final input = RunAgentInput(
+  threadId: 'thread-1',
+  runId: 'run-2',
+  messages: [],
+  tools: [],
+  context: [],
+  resume: [
+    ResumeEntry(
+      interruptId: 'approval-1',
+      status: ResumeStatus.resolved,
+      payload: {'approved': true},
+    ),
+    ResumeEntry(
+      interruptId: 'optional-value-1',
+      status: ResumeStatus.cancelled,
+    ),
+  ],
+);
+await for (final event in client.runAgentInput('agent', input)) {
+  print(event.type);
+}
+```
+
+`SimpleRunAgentInput` also accepts `resume`. The typed `runAgentInput` path
+preserves arbitrary JSON values for `state` and `forwardedProps`, and omits
+unset optional fields. Required fields and unlisted optional nulls remain
+validated. The documented legacy whole-null `RUN_FINISHED.outcome`, resume
+`payload`, and success `pendingToolCallIds` fields decode as absent, and
+serializers omit them. Nulls nested in arbitrary JSON remain data. `copyWith`
+methods accept null to clear optional values in memory.
+Interrupt and outcome decoders ignore unrecognized protocol properties while
+validating required fields and known field types. An unrecognized optional
+outcome variant is omitted from the received terminal event. Serialization
+emits declared fields and preserves arbitrary nested application JSON.
+A response can replay earlier runs before the requested run. Historical
+terminals remain in the stream and do not end the request. Transport EOF ends
+the response immediately. After the requested run's terminal, the client keeps
+reading for an allowed late `RUN_ERROR`; that event means the run failed even
+if `RUN_FINISHED` came first. `connectionTimeout` bounds this drain with one
+absolute deadline, including when the server keeps the response open. Heartbeat
+comments do not extend it. Events arriving after this transport policy limit
+cannot be observed.
 
 ### Activity & Reasoning Events
 
@@ -155,9 +234,11 @@ A `UserMessage` accepts either plain text or an ordered list of typed parts
 const base64Pdf = 'JVBERi0xLjQKJ...';
 
 final input = SimpleRunAgentInput(
+  threadId: threadId,
+  runId: newId(),
   messages: [
     UserMessage.multimodal(
-      id: 'msg_${DateTime.now().millisecondsSinceEpoch}',
+      id: newId(),
       parts: [
         TextInputContent('What is in this image?'),
         ImageInputContent(
@@ -195,6 +276,12 @@ const msg = UserMessage.fromContent(
 );
 ```
 
+Migration: `copyWith` overrides on `UserMessage` and `ReasoningMessage` must accept
+the new named parameters `Object? metadata = kUnsetSentinel` and
+`Object? subagentRunId = kUnsetSentinel`; `ToolCall.copyWith` overrides must accept
+`Object? metadata = kUnsetSentinel`. Forward these parameters to `super.copyWith`
+so omission preserves the value and explicit `null` clears it.
+
 ### Tool-Based Interactions
 
 ```dart
@@ -213,23 +300,29 @@ await for (final event in client.runToolBasedGenerativeUi(input)) {
 
 // Process tool calls and send results
 final toolResults = toolCalls.map((call) => ToolMessage(
-  id: 'tool_${DateTime.now().millisecondsSinceEpoch}',
+  id: newId(),
   toolCallId: call.id,
   content: processToolCall(call),
 )).toList();
 
 final followUp = SimpleRunAgentInput(
   threadId: input.threadId,
-  messages: [...input.messages, ...toolResults],
+  runId: newId(),
+  messages: [...?input.messages, ...toolResults],
 );
 
 // Get final response
 await for (final event in client.runToolBasedGenerativeUi(followUp)) {
-  // Handle response
+  if (event is TextMessageContentEvent) {
+    print(event.delta);
+  }
 }
 ```
 
 ### State Management
+
+This example tracks object-shaped state. `applyJsonPatch` is an
+application-provided helper for RFC 6902 operations.
 
 ```dart
 Map<String, dynamic> state = {};
@@ -238,7 +331,10 @@ List<Message> messages = [];
 await for (final event in client.runSharedState(input)) {
   switch (event.eventType) {
     case EventType.stateSnapshot:
-      state = (event as StateSnapshotEvent).snapshot;
+      final snapshot = (event as StateSnapshotEvent).snapshot;
+      if (snapshot is Map<String, dynamic>) {
+        state = snapshot;
+      }
       break;
     case EventType.stateDelta:
       // Apply JSON Patch (RFC 6902) operations
@@ -246,6 +342,8 @@ await for (final event in client.runSharedState(input)) {
       break;
     case EventType.messagesSnapshot:
       messages = (event as MessagesSnapshotEvent).messages;
+      break;
+    default:
       break;
   }
 }
@@ -263,7 +361,6 @@ try {
     // Process events
     if (shouldCancel(event)) {
       cancelToken.cancel();
-      break;
     }
   }
 } on TransportError catch (e) {
@@ -282,7 +379,23 @@ try {
 }
 ```
 
-> **Cancellation note:** `CancelToken.cancel()` stops event delivery to your stream, but does **not** abort the underlying HTTP socket. The connection releases when the server closes it or the OS idle-timeout fires. If you need true connection abort, provide a custom `IOClient` per request.
+On the SSE response path, `CancelToken.cancel()` or `cancelRun(runId)` cancels
+the owned byte subscription, stops buffered event delivery, and surfaces
+`CancellationError`. This applies to both `runAgent` and `runAgentInput`, including
+while a requested terminal is being drained. Cleanup releases the local run ID
+without closing the shared HTTP client. An encoder may translate the wire run
+ID; `cancelRun` still takes the caller's local ID.
+
+The header wait observes cancellation, but an already-cancelled token can still
+initiate the POST before that cancellation is processed. Skip the call when the
+token is already cancelled if dispatch must be avoided. HTTP error bodies with
+status 400 or higher are collected before the token-aware SSE subscription, so
+post-header cancellation does not interrupt that collection.
+
+`await client.close()` cancels active requests and closes its HTTP client,
+including an injected `http.Client`. Give each `AgUiClient` that must close
+independently its own HTTP client. Closing one instance affects every instance
+that shares the same injected HTTP client.
 
 ### Proxy notes: wire-spelling normalization
 
@@ -309,7 +422,15 @@ normalization point.
 
 ```dart
 import 'dart:io';
+import 'dart:math';
 import 'package:ag_ui/ag_ui.dart';
+
+final _idRandom = Random.secure();
+
+String newId() => List.generate(
+  16,
+  (_) => _idRandom.nextInt(256).toRadixString(16).padLeft(2, '0'),
+).join();
 
 void main() async {
   // Initialize client from environment
@@ -318,38 +439,73 @@ void main() async {
       baseUrl: Platform.environment['AGUI_BASE_URL'] ?? 'http://localhost:8000',
       defaultHeaders: Platform.environment['AGUI_API_KEY'] != null
           ? {'Authorization': 'Bearer ${Platform.environment['AGUI_API_KEY']}'}
-          : null,
+          : const {},
     ),
   );
+
+  final threadId = newId();
 
   // Interactive chat loop
   stdout.write('You: ');
   final userInput = stdin.readLineSync() ?? '';
 
   final input = SimpleRunAgentInput(
+    threadId: threadId,
+    runId: newId(),
     messages: [
       UserMessage(
-        id: 'msg_${DateTime.now().millisecondsSinceEpoch}',
+        id: newId(),
         content: userInput,
       ),
     ],
   );
 
-  stdout.write('Assistant: ');
-  await for (final event in client.runAgent('agentic_chat', input)) {
-    if (event is TextMessageContentEvent) {
-      stdout.write(event.delta);
-    } else if (event is ToolCallStartEvent) {
-      print('\nCalling tool: ${event.toolCallName}');
-    } else if (event.eventType == EventType.runFinished) {
-      print('\nDone!');
-      break;
-    }
-  }
+  String? activeRunId;
+  RunFinishedEvent? requestedFinish;
+  String? requestedError;
 
-  client.dispose();
+  stdout.write('Assistant: ');
+  try {
+    await for (final event in client.runAgent('agentic_chat', input)) {
+      if (event is RunStartedEvent) {
+        activeRunId = event.threadId == input.threadId ? event.runId : null;
+      } else if (event is RunFinishedEvent) {
+        if (event.threadId == input.threadId && event.runId == input.runId) {
+          requestedFinish = event;
+        }
+      } else if (activeRunId == input.runId) {
+        if (event is RunErrorEvent) {
+          requestedError = event.message;
+        } else if (event is TextMessageContentEvent) {
+          stdout.write(event.delta);
+        } else if (event is ToolCallStartEvent) {
+          print('\nCalling tool: ${event.toolCallName}');
+        }
+      }
+    }
+
+    if (requestedError != null) {
+      stderr.writeln('\nRun failed: $requestedError');
+      exitCode = 1;
+    } else if (requestedFinish == null) {
+      stderr.writeln('\nStream ended without the requested run completing.');
+      exitCode = 1;
+    } else if (requestedFinish.outcome is RunFinishedInterruptOutcome) {
+      print('\nRun interrupted.');
+    } else if (requestedFinish.outcome is RunFinishedCancelledOutcome) {
+      print('\nRun cancelled.');
+    } else {
+      print('\nDone!');
+    }
+  } finally {
+    await client.close();
+  }
 }
 ```
+
+The example scopes untagged `RUN_ERROR` events using `RUN_STARTED` and matches
+completion to the requested thread and run. It reports the result after the
+SDK stream ends, subject to the bounded terminal-drain policy described above.
 
 ## Migrating from 0.1.0
 
@@ -457,22 +613,22 @@ try {
 
 ## Examples
 
-The [Flutter dojo](example/) uses this SDK with the local Go example server.
-Its pages demonstrate streaming chat, client tools, state updates, and media.
-See the example README for the two-terminal quickstart.
+The [Flutter example](example/README.md) connects to the Go example server
+and demonstrates chat, tool interactions, state updates, and streamed messages.
+Its README describes the Flutter toolchain and server setup.
 
 ## Testing
 
-```bash
-# Run unit tests
-dart test
+Run these commands from `sdks/community/dart`:
 
-# Run integration tests (requires server)
-cd test/integration
-./helpers/start_server.sh
-dart test
-./helpers/stop_server.sh
+```bash
+dart pub get --no-example
+AGUI_SKIP_DOJO=1 dart test
 ```
+
+The suite includes local integration tests. The environment variable skips
+live Dojo cases while keeping local decoder and in-process HTTP tests enabled.
+See [the test guide](TEST_GUIDE.md) to run against a Dojo server.
 
 ## Contributing
 
@@ -489,31 +645,39 @@ Some AG-UI events (`ReasoningEncryptedValueEvent`, `ReasoningMessage`, `ToolMess
 opaque cipher payloads that must be forwarded verbatim between agents. This SDK implements
 defense-in-depth around those payloads:
 
-**Success paths** — the `rawEvent` field on every `BaseEvent` is set to the verbatim
-wire-format map read from the SSE stream. A proxy that needs to re-emit a
-`ReasoningEncryptedValueEvent` should read `rawEvent` (or maintain its own copy of the raw
-bytes) and forward it unchanged rather than calling `toJson()`, which emits only the
-parsed fields.
+**Success paths** preserve an explicitly supplied `rawEvent` or `raw_event`
+field on ordinary events. The SDK does not automatically store the entire SSE
+payload in `BaseEvent.rawEvent`.
 
-**Error paths** — when a factory (`fromJson`) fails to decode an event, the thrown
-`AGUIValidationError` intentionally omits the raw JSON map (`json:` field) for any event
-that may carry cipher data. This prevents raw cipher bytes from leaking through
-reflection-based log shippers or error serializers that walk the exception cause chain.
+- `ReasoningEncryptedValueEvent` always sets `rawEvent` to null, in both its
+  constructor and `fromJson` factory. Its constructor has no `rawEvent` argument.
+- `RunStartedEvent.fromJson` checks cipher fields in `input.messages`.
+  `MessagesSnapshotEvent.fromJson` checks its `messages`. Both clear `rawEvent`
+  when those messages carry cipher data. These checks do not sanitize
+  `input.state`, other application data, or arbitrary fields in a supplied raw
+  map. Handle sensitive data in those locations explicitly.
+- When directly constructing `RunStartedEvent` or `MessagesSnapshotEvent`
+  with cipher data, pass `rawEvent: null`. Their constructor guards do not
+  sanitize supplied maps or detect every cipher field in arbitrary data.
 
-**`ReasoningEncryptedValueEvent` specifically** sets `rawEvent: null` unconditionally —
-unlike every other factory, forwarding `_readRawEvent(json)` would store the full cipher
-payload in-memory on `BaseEvent.rawEvent`, undoing the per-field cipher scrubbing above.
-Proxy operators that need the verbatim wire form must maintain their own copy before
-calling `fromJson`.
+Retain the original bytes before decoding for byte-exact forwarding. A decoded
+map preserves parsed data, but loses JSON whitespace and escape spelling.
+`toJson()` serializes parsed fields and cannot preserve exact wire bytes.
 
-**`copyWith` and `rawEvent`** — the `copyWith` methods across all event types treat
-`rawEvent` as "sticky": passing `null` keeps the existing value (i.e. `rawEvent ?? this.rawEvent`).
-To clear `rawEvent`, construct the event directly with `rawEvent: null`. This prevents an
-accidental `copyWith()` call from silently preserving a cipher payload that the caller
-intended to drop.
+**Error paths** omit the enclosing error's raw `json` map on specific decoding
+paths. `RunStartedEvent.fromJson` does this when input decoding throws an
+`AGUIValidationError`; `MessagesSnapshotEvent.fromJson` does this when wrapping
+a nested message error. Cipher-specific field readers also omit that map.
+Outer field checks can still attach the original event map to
+`AGUIValidationError.json`, and error values or causes may contain application
+data. Treat exceptions as potentially sensitive and redact diagnostics before
+logging them.
+
+**`copyWith` and `rawEvent`** usually preserve the existing value when passed
+null. `RunStartedEvent` and `MessagesSnapshotEvent` apply additional cipher
+checks and allow explicit clearing. To clear an ordinary event's `rawEvent`,
+construct a new event with `rawEvent: null`.
 
 ## License
 
 This SDK is part of the AG-UI Protocol project. See the [main repository](https://github.com/ag-ui-protocol/ag-ui) for license information.
-
-

@@ -9,6 +9,7 @@ import 'dart:typed_data';
 import '../client/errors.dart';
 import '../client/validators.dart';
 import '../events/events.dart';
+import '../internal/token_usage_codec.dart';
 import '../types/base.dart';
 // `encoder/errors.dart` defines its own `ValidationError`, distinct from
 // the `client/errors.dart` one. Hide it on import so the `on ValidationError`
@@ -437,9 +438,16 @@ class EventDecoder {
         Validators.validateThreadId(event.threadId);
         Validators.validateRunId(event.runId);
       case RunFinishedEvent():
+        validateTokenUsageList(event.usage);
         Validators.validateThreadId(event.threadId);
         Validators.validateRunId(event.runId);
+      case SubagentStartedEvent():
+      case SubagentFinishedEvent():
+      case SubagentErrorEvent():
+        // Canonical identifiers, names, and messages permit empty strings.
+        break;
       case RunErrorEvent():
+        validateTokenUsageList(event.usage);
         Validators.requireNonEmpty(event.message, 'message');
       case StepStartedEvent():
         Validators.requireNonEmpty(event.stepName, 'stepName');
