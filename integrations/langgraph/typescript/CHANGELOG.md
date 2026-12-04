@@ -1,5 +1,58 @@
 # Changelog
 
+## 0.0.47 — 2026-11-21
+
+- Added a `durability` agent option; the adapter sends it with runs and uses it to read boundary checkpoints instead of a client-controlled `forwardedProps.durability`.
+- Client `forwardedProps` now reach `runs.stream` only via an allowlist (`streamSubgraphs`, `durability`); `context`, `checkpoint`, `checkpointId` and others are dropped with a warning.
+- `forwardedProps.config` is no longer merged over `assistantConfig`; `forwardedProps.command` accepts only `resume` (`goto`/`update` dropped with a warning).
+- Continue mode now resumes only from the node that thread history shows ran in the latest step, using it as `asNode`, and filters client state by the graph input schema.
+- A continue that would change an input channel now starts a new run so prior gates re-evaluate the changed input.
+- A continue that proceeds unchanged no longer writes client state, avoiding reducer channels (e.g. `operator.add`) doubling stored values.
+- Fixed a pending interrupt being dropped when a continue was requested on an interrupted thread.
+
+### Breaking changes
+
+- Client-sent `forwardedProps.durability`, `context`, `checkpoint`, `checkpointId` and other non-allowlisted run options are now ignored; use the new `durability` agent option instead.
+- `forwardedProps.config` is no longer merged over `assistantConfig`.
+- `forwardedProps.command` now accepts only `resume`; `goto` and `update` are dropped.
+- Continue behavior changed: continues with altered input now start a new run, and resume node/state are constrained by thread history and input schema; re-verify continue flows.
+
+## 0.0.46 — 2026-11-13
+
+- Read LangGraph's native `Interrupt.response_schema` field (langgraph >= 1.2.12), falling back to value-level `responseSchema`/`response_schema` keys.
+- Unwrap LangChain-serialized `ToolMessage` outputs under `kwargs` on tool end so tool calls and results emit correctly.
+- Skip `on_tool_end` outputs with no tool call id instead of throwing or emitting events with an undefined id.
+- Declare `protocolVersion` on `RUN_STARTED` events.
+- Refreshed Gemini thinking demos.
+
+### Breaking changes
+
+- `@ag-ui/client` and related peer dependencies now require >=1.0.0; `utils.ts` uses `contentToText`/`contentHasMedia`, which only exist in 1.0.
+
+## 0.0.45 — 2026-10-05
+
+- Non-streamed tool calls now attach to their owning assistant message, recorded at OnChatModelEnd, so clients no longer hang calls on unrecognized stand-in messages.
+- Image and video filenames are preserved through native conversion; reopened threads retain names like sample.png.
+- Fixed loss of tool calls emitted after streamed text in the same assistant message (e.g. Anthropic tool_use after text).
+- messages-tuple mode now accepts the real AIMessageChunk wire type; previously every tuple was discarded, producing no output.
+- Chunk type and finish-reason checks now accept both Python and JavaScript runtime vocabularies and all provider stop markers.
+- connectAgent can now read a thread with pending interrupts; a second connect or reload no longer fails before transport start.
+- Provider failures now surface as terminal run errors.
+- Stop pressed at the start of a run is now delivered instead of leaving the run executing server-side.
+- Clones no longer inherit a pending stop that would self-cancel the first run.
+- Cancel retry is now gated on known server run id, avoiding cancels addressed to unknown client-generated ids.
+- Tool call arguments are preserved across streamed tool boundaries.
+- Plain string entries in list-form multimodal content are preserved instead of dropped.
+- Non-image media types preserved across runtimes; Gemini video compatibility retained.
+- Subgraph and root state snapshot ordering and caching fixes prevent stale STATE_SNAPSHOT emissions.
+- Whitespace-only image_url values (e.g. "   ") are now rejected alongside empty strings.
+
+### Breaking changes
+
+- Validation tightened: whitespace-only image_url payloads are now rejected as malformed input.
+- Follows @ag-ui/core/schemas 1.0 part renames and content flattening; re-verify multimodal and tool-result handling.
+- Dropped file sources now emit a warning instead of sending a provider handle.
+
 ## 0.0.44 — 2026-10-01
 
 - Non-image attachments (PDF, audio, video) now sent as their own media block instead of `image_url`, preventing provider MIME rejections.

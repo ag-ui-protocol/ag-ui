@@ -13,7 +13,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { LangGraphAgent } from "../agent";
 
-function buildAgent(opts: { tasks?: any[]; nodeName?: string } = {}) {
+function buildAgent(
+  opts: { tasks?: any[]; nodeName?: string; history?: any[] } = {},
+) {
   const checkpointMessages = [
     { type: "human", id: "h1", content: "schedule a meeting" },
     { type: "ai", id: "ai1", content: "which time?" },
@@ -46,7 +48,7 @@ function buildAgent(opts: { tasks?: any[]; nodeName?: string } = {}) {
         values: { messages: checkpointMessages },
         tasks: opts.tasks ?? [],
       }),
-      getHistory: vi.fn().mockResolvedValue([]),
+      getHistory: vi.fn().mockResolvedValue(opts.history ?? []),
       updateState: vi
         .fn()
         .mockResolvedValue({ checkpoint: { checkpoint_id: "ck-1" } }),
@@ -190,7 +192,16 @@ describe("#2173: resume sends command without input", () => {
   });
 
   it("still sends a null input on a non-resume continuation", async () => {
-    const { agent, streamCalls } = buildAgent({ nodeName: "ask_human" });
+    // A continuation is only honored when the thread's own history backs the
+    // node name: the latest step came from the graph loop, has moved past
+    // `ask_human`, and the step before it had `ask_human` waiting.
+    const { agent, streamCalls } = buildAgent({
+      nodeName: "ask_human",
+      history: [
+        { metadata: { source: "loop" }, next: ["agent"] },
+        { metadata: { source: "loop" }, next: ["ask_human"] },
+      ],
+    });
 
     await agent.prepareStream(baseInput() as any, STREAM_MODE as any);
 
@@ -198,7 +209,9 @@ describe("#2173: resume sends command without input", () => {
     const payload = streamCalls[0];
     expect(payload.command).toBeUndefined();
     expect(payload.input ?? null).toBeNull();
-    // The continuation still seeds state through updateState, not through input.
-    expect((agent as any).client.threads.updateState).toHaveBeenCalled();
+    // A continuation resumes the thread as it stands, so nothing is written
+    // ahead of the run either: LangGraph runs the tasks the latest checkpoint
+    // already has waiting.
+    expect((agent as any).client.threads.updateState).not.toHaveBeenCalled();
   });
 });

@@ -102,7 +102,7 @@ rather than overriding anything:
   `REASONING_*` events still arrive; on `gemini` they do not.
 
 The citations demo also needs `strands-agents>=1.35.0`. This server's
-`pyproject.toml` asks for `^1.35.0` and there is no lockfile beside it, so the
+`pyproject.toml` asks for `^1.55.0` and there is no lockfile beside it, so the
 version you get is resolved fresh at install time. Earlier releases ship the
 Responses model without the URL-citation mapping, and the run then succeeds and
 cites nothing there too.
@@ -125,6 +125,40 @@ default, though. `server/__init__.py` uses `setdefault`, which an operator value
 would survive, but most `server/api/*.py` modules then assign both variables
 outright and overwrite whatever you set, so turning telemetry back on means
 editing those modules rather than the environment.
+
+### OpenBot run guidance
+
+The Python `agentic_chat` example enables per-run guidance by default and
+advertises `openbot.runGuidance` version 1 at
+`GET /agentic-chat/capabilities`. Send the current `OpenBot standing role`
+and `OpenBot granted tools guidance` in `RunAgentInput.context` on every
+run, including tool hand-backs. Omitted or blank values clear that entry.
+
+When a request has no reserved context entries, the adapter accepts
+OpenBot's leading `standing-role:` and `granted-tools:` system rows under
+the same per-request trust rules. If a request includes either reserved
+context entry, it uses context for the entire guidance snapshot.
+
+- With no authorization configured, the example accepts anonymous requests
+  and supplies the role as ordinary user text.
+- Set `AG_UI_GUIDANCE_TOKEN` to require a bearer credential. Configure the
+  OpenBot connection to send it on runs and capabilities discovery. Calls
+  with the credential receive both entries in the model instruction channel.
+- For keyless deployments, set `AG_UI_TRUSTED_INGRESS=true` only after
+  restricting the listener to authorized backends. Use a separate instance
+  for public traffic. A configured bearer credential takes precedence.
+- Set `AG_UI_RUN_GUIDANCE=false` to use legacy context handling.
+
+Use TLS with authenticated endpoints or an encrypted tunnel for cross-host traffic.
+
+Custom Python endpoints can opt in with
+`StrandsAgentConfig(run_guidance=True)` on a single Strands agent with a
+stateless model. Provider-managed conversations can retain prior guidance.
+Hosts that record model inputs can also capture guidance in their traces.
+The `authorize_guidance` callback on `create_strands_app` or
+`add_strands_fastapi_endpoint` can authorize guidance from a verified
+request identity. Return `False` for anonymous handling or raise an
+`HTTPException` to reject the request.
 
 ## How it works
 

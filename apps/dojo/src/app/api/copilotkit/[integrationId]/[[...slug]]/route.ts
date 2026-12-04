@@ -16,6 +16,7 @@ import {
 import { IntegrationId } from "@/menu";
 import { getPostHogClient } from "@/lib/posthog-server";
 import { ensureSseUtf8 } from "@/lib/ensure-sse-utf8";
+import { a2aAgentsForRequest } from "@/lib/a2a-run-guidance";
 
 type RouteParams = {
   params: Promise<{
@@ -37,7 +38,7 @@ async function getHandler(integrationId: string) {
     return null;
   }
 
-  const agents = await getAgents();
+  const agents = (await getAgents()) as Record<string, AbstractAgent>;
 
   // The LangGraph a2ui demos rely on the runtime forwarding `injectA2UITool`
   // integration-wide (their tools are defined in-backend but the dojo demos
@@ -79,12 +80,21 @@ async function getHandler(integrationId: string) {
           ? CREWAI_A2UI_INJECT_AGENTS
           : [];
   const a2uiAgents = allA2UIAgents.filter(
-    (id) => !perAgentInjectIds.includes(id),
+    (id) =>
+      !perAgentInjectIds.includes(id) &&
+      // This journey explicitly exercises the workspace A2UI middleware.
+      !(integrationId === "langgraph-typescript" && id === "a2ui_recovery"),
   );
 
   const runtime = new CopilotRuntime({
-    agents: agents as Record<string, AbstractAgent>,
+    agents:
+      integrationId === "a2a"
+        ? ({ request }) => a2aAgentsForRequest(agents, request)
+        : agents,
     runner: new InMemoryAgentRunner(),
+    // The generative UI tool demo gets the render_ui tool; the markdown demo
+    // needs none (the agent writes ```a2ui fences).
+    generativeUI: { agents: ["generative_ui_tool"] },
     a2ui: {
       agents: a2uiAgents,
       // Catalog used when creating a surface from a STREAMED render_a2ui call.
@@ -93,6 +103,11 @@ async function getHandler(integrationId: string) {
       // catalog id here is correct for every streaming agent.
       defaultCatalogId: "https://a2ui.org/demos/dojo/dynamic_catalog.json",
       ...(injectsA2UITool ? { injectA2UITool: true } : {}),
+      // Antigravity's harness parks every client-side tool until a later run
+      // answers it, so an injected render_a2ui would never resolve. Its A2UI
+      // demos render from a backend generate_a2ui tool instead. Explicit,
+      // because a page that provides a catalog turns injection on by default.
+      ...(integrationId === "antigravity" ? { injectA2UITool: false } : {}),
     },
   });
 
