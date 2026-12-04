@@ -781,6 +781,8 @@ class ADKAgent:
                 walk(child)
             for tool in cls._seq(getattr(node, 'tools', None)):
                 walk(cls._unwrap_tool_agent(tool))
+            for child in cls._wrapped_workflow_children(node):
+                walk(child)
 
         for tool in cls._seq(getattr(root, 'tools', None)):
             if cls._is_node_tool(tool):
@@ -788,6 +790,39 @@ class ADKAgent:
                 if isinstance(wrapped, Workflow):
                     walk(wrapped)
         return names
+
+    @staticmethod
+    def _wrapped_workflow_children(node: Any) -> list:
+        """Nodes that an ADK 2.x wrapper node holds outside graph/sub_agents/tools.
+
+        ``node(x, parallel_worker=True)`` returns a ``_ParallelWorker`` that keeps
+        ``x`` on ``_node``, and a ``Node`` subclass built with
+        ``parallel_worker=True`` keeps its worker on ``_inner_node``. ADK also
+        reports these through ``_iter_static_children()``, which is read when
+        present. Only real ``BaseNode`` instances are followed, so ADK 1.x (no
+        ``BaseNode``) and Mock trees yield nothing.
+        """
+        try:
+            from google.adk.workflow import BaseNode  # type: ignore[import-not-found]
+        except ImportError:
+            return []
+        if not isinstance(node, BaseNode):
+            return []
+        children: list = []
+        for attr in ('_node', '_inner_node'):
+            try:
+                child = getattr(node, attr, None)
+            except Exception:
+                child = None
+            if isinstance(child, BaseNode):
+                children.append(child)
+        iter_children = getattr(node, '_iter_static_children', None)
+        if callable(iter_children):
+            try:
+                children.extend(c for c in iter_children() if isinstance(c, BaseNode))
+            except Exception:
+                pass
+        return children
 
     @staticmethod
     def _unwrap_tool_agent(tool: Any) -> Any:

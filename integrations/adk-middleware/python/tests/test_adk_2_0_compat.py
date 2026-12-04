@@ -323,6 +323,45 @@ class TestWorkflowRootDetection:
         adk_agent._adk_agent = wf
         assert adk_agent._resume_targets_workflow(session, "root-call") is True
 
+    def test_node_tool_walk_follows_parallel_worker_wrapper(self) -> None:
+        """node(inner_workflow, parallel_worker=True) keeps the inner Workflow
+        on _ParallelWorker._node. Its LlmAgent's calls must resume through the
+        Workflow, and a sibling sub-agent outside it must not (ag-ui#2716 review)."""
+        try:
+            from google.adk.tools._node_tool import NodeTool
+            from google.adk.workflow import START, Workflow, node
+        except ImportError:
+            pytest.skip("NodeTool requires ADK >= 2.8")
+        from types import SimpleNamespace
+
+        def fc_event(author, call_id):
+            part = SimpleNamespace(function_call=SimpleNamespace(id=call_id))
+            return SimpleNamespace(author=author, content=SimpleNamespace(parts=[part]))
+
+        step = Agent(name="fanout_step", instruction="classify one item")
+        inner_wf = Workflow(name="inner_wf", edges=[(START, step)])
+        worker = node(inner_wf, parallel_worker=True)
+        outer_wf = Workflow(name="outer_wf", input_schema=str, edges=[(START, worker)])
+        root_agent = Agent(
+            name="coordinator",
+            instruction="coordinate",
+            tools=[NodeTool(outer_wf, name="run_outer")],
+            sub_agents=[Agent(name="helper", instruction="help")],
+        )
+
+        names = ADKAgent._exposed_workflow_node_names(root_agent)
+        assert "fanout_step" in names
+        assert "helper" not in names
+        assert "coordinator" not in names
+
+        adk_agent = ADKAgent(adk_agent=root_agent, app_name="t", user_id="u", use_in_memory_services=True)
+        session = SimpleNamespace(events=[
+            fc_event("fanout_step", "worker-call"),
+            fc_event("helper", "sub-agent-call"),
+        ])
+        assert adk_agent._resume_targets_workflow(session, "worker-call") is True
+        assert adk_agent._resume_targets_workflow(session, "sub-agent-call") is False
+
     def test_workflow_sub_agent_or_graph_node_is_not_workflow_root(self) -> None:
         """Only a Workflow root or a NodeTool Workflow on tools disables the
         #1534 pre-append workaround. A Workflow reachable through sub_agents
