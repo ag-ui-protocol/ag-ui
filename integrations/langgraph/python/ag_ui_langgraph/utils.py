@@ -104,10 +104,36 @@ AGUIContentItem = Union[
 
 DEFAULT_SCHEMA_KEYS = ["tools"]
 
+# forwardedProps keys consumed by the integration itself (after camelCase →
+# snake_case conversion). They are read from ``input.forwarded_props`` /
+# the converted dict elsewhere (node steering, resume commands, subgraph
+# streaming, A2UI tool injection) and must survive the input-schema filter
+# in ``filter_forwarded_props``.
+RESERVED_FORWARDED_PROPS_KEYS = frozenset(
+    {"node_name", "command", "stream_subgraphs", "inject_a2_u_i_tool"}
+)
+
 def filter_object_by_schema_keys(obj: Dict[str, Any], schema_keys: List[str]) -> Dict[str, Any]:
     if not obj:
         return {}
     return {k: v for k, v in obj.items() if k in schema_keys}
+
+def filter_forwarded_props(forwarded_props: Dict[str, Any], schema_keys: SchemaKeys) -> Dict[str, Any]:
+    """Filter forwardedProps against the graph's input schema before they are
+    merged into the LangGraph stream input.
+
+    ``RunAgentInput.state`` is filtered by ``filter_object_by_schema_keys`` so
+    clients can only write channels the graph's input schema declares.
+    ``forwardedProps`` went through unfiltered, letting a client write any
+    state channel — including internal flags and tool intermediates the input
+    schema never declares. This applies the same trust boundary: only keys in
+    the input schema (plus the integration's own reserved keys) pass through.
+    """
+    if not forwarded_props:
+        return {}
+    allowed = RESERVED_FORWARDED_PROPS_KEYS | set(schema_keys.get("input") or [])
+    return {k: v for k, v in forwarded_props.items() if k in allowed}
+
 
 def get_stream_payload_input(
     *,
