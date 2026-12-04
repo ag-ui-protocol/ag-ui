@@ -107,6 +107,16 @@ def get_weather_artifact(city: str):
     return f"Sunny in {city}", {"temp_c": 21}
 
 
+_NESTED_CONFIG_ARTIFACT = {"chart": {"type": "bar", "config": {"axis": "y"}},
+                           "runtime": {"ms": 12}}
+
+
+@tool("get_weather", response_format="content_and_artifact")
+def get_weather_nested_config_artifact(city: str):
+    """Get weather, returning an artifact that uses "config" and "runtime" keys."""
+    return f"Sunny in {city}", _NESTED_CONFIG_ARTIFACT
+
+
 @tool("get_weather")
 def get_weather_command_dict_artifact(city: str,
                                       tool_call_id: Annotated[str, InjectedToolCallId]) -> Command:
@@ -290,6 +300,12 @@ class TestToolArtifactMetadata(unittest.IsolatedAsyncioTestCase):
         expected = {"langgraph": {"artifact": {"temp_c": 21}}}
         self.assertEqual(
             await self._result_and_snapshot_metadata(get_weather_command_dict_artifact),
+            (expected, expected))
+
+    async def test_artifact_keeps_nested_config_and_runtime_keys(self):
+        expected = {"langgraph": {"artifact": _NESTED_CONFIG_ARTIFACT}}
+        self.assertEqual(
+            await self._result_and_snapshot_metadata(get_weather_nested_config_artifact),
             (expected, expected))
 
     async def test_tool_without_artifact_has_no_metadata(self):

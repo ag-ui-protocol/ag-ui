@@ -1632,6 +1632,9 @@ class LangGraphAgent:
                 "content": event.content or "",
                 "tool_call_id": event.tool_call_id,
                 "subagent_run_id": event.subagent_run_id,
+                # The tool's artifact. The snapshot rebuilds this message from
+                # the entry, so without it the streamed artifact would vanish.
+                "metadata": getattr(event, "metadata", None),
             }
 
     async def run(self, input: RunAgentInput) -> AsyncGenerator[ProcessedEvents, None]:
@@ -4807,6 +4810,7 @@ class LangGraphAgent:
                         content=entry["content"],
                         tool_call_id=entry["tool_call_id"],
                         subagent_run_id=entry["subagent_run_id"],
+                        metadata=entry.get("metadata"),
                     )
                 )
                 existing_ids.add(entry["id"])
