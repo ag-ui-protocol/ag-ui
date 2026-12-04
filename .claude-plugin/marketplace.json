@@ -2,7 +2,8 @@
   "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
   "name": "ag-ui",
   "owner": {
-    "name": "AG-UI"
+    "name": "AG-UI",
+    "url": "https://github.com/ag-ui-protocol"
   },
   "description": "Plugins for working with the AG-UI protocol SDKs.",
   "version": "0.1.0",
@@ -11,6 +12,19 @@
     "version": "0.1.0"
   },
   "plugins": [
+    {
+      "name": "ag-ui",
+      "source": "./plugins/ag-ui",
+      "description": "Skills for building with the AG-UI protocol: events, SDKs, agents, integrations, and A2UI.",
+      "version": "0.1.0",
+      "category": "development",
+      "keywords": [
+        "ag-ui",
+        "protocol",
+        "agents",
+        "a2ui"
+      ]
+    },
     {
       "name": "ag-ui-dotnet",
       "source": "./sdks/dotnet/plugins/ag-ui-dotnet",
