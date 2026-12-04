@@ -2,7 +2,7 @@ import logging
 import re
 import uuid
 import json
-from copy import deepcopy
+from copy import copy as shallow_copy, deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Optional, List, Any, Union, AsyncGenerator, Generator, Literal, Dict, TypedDict
@@ -146,6 +146,16 @@ def _run_started_event(*, thread_id: str, run_id: str) -> RunStartedEvent:
 
 
 logger = logging.getLogger(__name__)
+
+_MISSING = object()
+
+
+def _channel_initial_value(channel: Any) -> Any:
+    """The value a reducer channel starts from, or _MISSING if it has none."""
+    try:
+        return channel.copy().get()
+    except Exception:
+        return _MISSING
 
 ROOT_SUBGRAPH_NAME = "root"
 
@@ -731,6 +741,55 @@ def error_open_subagents(active_run, message: str) -> list:
     active_run.setdefault("closed_subagents", set()).update(ids)
     active_run["current_subagent_run_id"] = None
     return events
+
+
+def _checkpoint_ns_root_node(ns: str) -> Optional[str]:
+    """Node that owns the outermost checkpoint_ns segment, if any.
+
+    Root-graph events use an empty ns, or ``node:task_id``. Compiled
+    subgraphs prefix inner events with the parent node (``child:id`` or
+    ``child:id|child_worker:id``), so the root segment is the parent.
+    """
+    if not ns:
+        return None
+    root_seg = ns.split("|", 1)[0]
+    if ":" not in root_seg:
+        return root_seg or None
+    return root_seg.rsplit(":", 1)[0] or None
+
+
+def is_graph_node_chain_end(event: dict, node_name: Optional[str]) -> bool:
+    """True when this on_chain_end is the graph node's own write.
+
+    Nested runnables inside a node (RunnableLambda, tools, etc.) also emit
+    on_chain_end with the parent langgraph_node. Merging those through a
+    reducer counts the same write twice. Real node events carry a
+    ``graph:step:N`` tag and nested ones use ``seq:step:N``, so the tag is
+    what separates them. The run name is not compared: a node added as a
+    named runnable reports its own name, not the node name. Events with no
+    ``tags`` key (hand-built streams) are accepted. An empty tag list is not
+    a node: LangChain gives a runnable nested two levels inside a node
+    ``tags=[]``.
+
+    Compiled subgraphs also tag inner workers with graph:step. Those events
+    live under the parent node's checkpoint_ns, so reducing them and then
+    the parent subgraph node would count the same write twice. An inner
+    worker's ns has one ``|``-separated segment per graph level
+    (``child:id|child_worker:id``), so any nested ns is skipped, even when
+    the worker has the same name as the parent node.
+    """
+    if not node_name:
+        return False
+    tags = event.get("tags")
+    if tags is not None and not any(isinstance(t, str) and t.startswith("graph:step:") for t in tags):
+        return False
+    ns = (event.get("metadata") or {}).get("langgraph_checkpoint_ns") or ""
+    if "|" in ns:
+        return False
+    root_node = _checkpoint_ns_root_node(ns)
+    if root_node and root_node != node_name:
+        return False
+    return True
 
 
 class PreparedStream(TypedDict):
@@ -2061,11 +2120,59 @@ class LangGraphAgent:
                     )
                 exiting_node = False
 
-                if event_type == "on_chain_end" and isinstance(
-                        event.get("data", {}).get("output"), dict
-                ):
-                    output = event["data"]["output"]
-                    current_graph_state.update(output)
+                chain_output = (
+                    event.get("data", {}).get("output")
+                    if event_type == "on_chain_end"
+                    else None
+                )
+                reducers: Dict[str, Any] = {}
+                reducer_channels: Dict[str, Any] = {}
+                if isinstance(chain_output, dict):
+                    channels = getattr(self.graph, "channels", None)
+                    if isinstance(channels, dict):
+                        for key in chain_output:
+                            op = getattr(channels.get(key), "operator", None)
+                            if key != "messages" and callable(op):
+                                reducers[key] = op
+                                reducer_channels[key] = channels[key]
+                is_node_end = is_graph_node_chain_end(event, current_node_name)
+
+                # dict.update overwrites reducer channels
+                # (Annotated[list, operator.add] fan-out). Merge through the
+                # compiled graph's channel operators instead of aget_state: the
+                # checkpoint can still hold the previous value when on_chain_end
+                # fires, which would undo this node's write (#2628). Nested
+                # on_chain_end callbacks and the graph aggregate are skipped when
+                # they carry a reducer key, so the same write is not counted
+                # twice. ``messages`` keeps the pre-existing overwrite so its
+                # streamed snapshot still carries the node's new messages, not
+                # the full add_messages history.
+                if isinstance(chain_output, dict) and (is_node_end or not reducers):
+                    output = chain_output
+                    for key, value in output.items():
+                        operator = reducers.get(key)
+                        left = _MISSING
+                        if operator is not None:
+                            if key in current_graph_state:
+                                left = current_graph_state[key]
+                            else:
+                                left = _channel_initial_value(reducer_channels[key])
+                        if left is not _MISSING:
+                            try:
+                                # A copy, so an in-place reducer (operator.iadd)
+                                # can't mutate a value the graph also holds.
+                                current_graph_state[key] = operator(
+                                    shallow_copy(left), value
+                                )
+                                continue
+                            except Exception as exc:
+                                logger.warning(
+                                    "Reducer for state key %r failed (%s); "
+                                    "overwriting with the node output",
+                                    key,
+                                    exc,
+                                )
+                        current_graph_state[key] = value
                     exiting_node = self.active_run["node_name"] == current_node_name
                     # If output contains any key outside the protocol-internal set
                     # ("messages", "tools", "ag-ui"), the local current_graph_state
@@ -2197,7 +2304,7 @@ class LangGraphAgent:
                         yield self._dispatch_event(
                             StateSnapshotEvent(
                                 type=EventType.STATE_SNAPSHOT,
-                                snapshot=self.get_state_snapshot(state),
+                                snapshot=deepcopy(self.get_state_snapshot(state)),
                                 raw_event=event,
                             )
                         )
