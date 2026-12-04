@@ -2,7 +2,7 @@
 
 This example is a Fiber v3 AG-UI server for local development and Dojo testing.
 It replaces the older minimal `/agentic` example with a broader route surface
-based on the Go Dojo server example.
+based on the Go Dojo server example. It pairs with the [Flutter dojo](../../../dart/example).
 
 ## Run
 
@@ -11,10 +11,13 @@ updates this example module to `go 1.25.0`.
 
 ```bash
 cd sdks/community/go/example/server
-OPENAI_API_KEY=... go run ./cmd
+# OPENAI_API_KEY must already be set in this terminal.
+go run ./cmd
 ```
 
 The default server address is `http://127.0.0.1:8080`.
+The executable requires `OPENAI_API_KEY` at startup, including when you intend
+to use a scripted route.
 
 The server uses the reproducible `MODEL_PROVIDER=openai` path from
 `github.com/cloudwego/eino-ext/components/model/openai`. Prototype-only provider
@@ -30,7 +33,7 @@ example. The read-only `file_read` tool is implemented locally in
 | `PORT` | `8080` | Server port. |
 | `MODEL_PROVIDER` | `openai` | Only `openai` is supported in this monorepo example. |
 | `MODEL` | `gpt-4o` | Model passed to the OpenAI Eino provider. |
-| `OPENAI_API_KEY` | unset | Required for model-backed routes and multimodal helper clients. |
+| `OPENAI_API_KEY` | unset | Required at executable startup. |
 | `AGENT_WORKSPACE` | process working directory | Read-only root for the `file_read` tool. Set it deliberately. |
 | `AGENT_AUTO_APPROVE` | `false` | Bypass the approval interrupt path for `/agentic`. |
 | `AGENT_MAX_ITERATIONS` | `8` | Model/tool loop iteration budget. |
