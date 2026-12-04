@@ -128,11 +128,48 @@ def filter_forwarded_props(forwarded_props: Dict[str, Any], schema_keys: SchemaK
     state channel — including internal flags and tool intermediates the input
     schema never declares. This applies the same trust boundary: only keys in
     the input schema (plus the integration's own reserved keys) pass through.
+
+    Matching is alias-aware: client keys are normalized to snake_case before
+    reaching this filter, while the graph's input schema may expose Pydantic
+    field aliases in their original camelCase form (LangGraph surfaces aliases
+    in its JSON schema). Each declared input key is therefore accepted both in
+    its declared form and in its snake_case normalization, so alias-declared
+    inputs survive the filter without widening the boundary to undeclared
+    properties.
     """
     if not forwarded_props:
         return {}
-    allowed = RESERVED_FORWARDED_PROPS_KEYS | set(schema_keys.get("input") or [])
+    input_keys = schema_keys.get("input") or []
+    allowed = RESERVED_FORWARDED_PROPS_KEYS | set(input_keys) | {camel_to_snake(k) for k in input_keys}
     return {k: v for k, v in forwarded_props.items() if k in allowed}
+
+
+def validate_forwarded_props_for_unresolved_schema(
+    forwarded_props: Dict[str, Any],
+    schema_keys: SchemaKeys,
+) -> None:
+    """Raise a clear error when forwardedProps cannot be validated.
+
+    When the graph's input schema could not be introspected there is no
+    declared key list to filter against; silently filtering would drop
+    client-supplied settings the graph would otherwise receive. Reserved
+    integration keys are exempt — the integration consumes them itself, so
+    they never needed the graph's input schema to be resolvable.
+    """
+    if schema_keys.get("input_resolved") is not False:
+        return
+    non_reserved = {
+        k: v for k, v in forwarded_props.items()
+        if k not in RESERVED_FORWARDED_PROPS_KEYS
+    }
+    if non_reserved:
+        raise ValueError(
+            "Cannot validate forwardedProps keys "
+            f"{sorted(non_reserved)}: the graph's input schema could not be "
+            "introspected, so there is no declared input list to filter "
+            "against. Declare these properties in the graph's input schema "
+            "or remove them from forwardedProps."
+        )
 
 
 def get_stream_payload_input(

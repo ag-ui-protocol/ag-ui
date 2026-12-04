@@ -109,6 +109,7 @@ class TestGetSchemaKeysPartialFailure(unittest.TestCase):
             "output": CONSTANT_KEYS,
             "config": [],
             "context": [],
+            "input_resolved": False,
         })
 
     def test_all_succeed(self):

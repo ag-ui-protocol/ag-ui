@@ -48,7 +48,8 @@ from .utils import (
     camel_to_snake,
     json_safe_stringify,
     make_json_safe,
-    normalize_tool_content
+    normalize_tool_content,
+    validate_forwarded_props_for_unresolved_schema
 )
 
 from ag_ui.core import (
@@ -2577,8 +2578,17 @@ class LangGraphAgent:
             # to state: without this, a client could write any state channel
             # (internal flags, tool intermediates) via forwardedProps on start
             # runs. Reserved keys the integration consumes survive the filter.
+            #
+            # When the input schema could not be introspected there is no
+            # declared key list to filter against; filtering would silently
+            # drop client-supplied settings the graph would otherwise receive
+            # (regression reported in review), so surface a clear error
+            # instead. Runs without client forwardedProps keep the fallback
+            # behavior.
+            run_schema_keys = self.active_run.get("schema_keys") or {}
+            validate_forwarded_props_for_unresolved_schema(forwarded_props, run_schema_keys)
             filtered_forwarded_props = filter_forwarded_props(
-                forwarded_props, self.active_run.get("schema_keys") or {}
+                forwarded_props, run_schema_keys
             )
             stream_input = {**filtered_forwarded_props, **payload_input} if payload_input else None
 
@@ -2799,6 +2809,7 @@ class LangGraphAgent:
                 "output": self.constant_schema_keys,
                 "config": [],
                 "context": [],
+                "input_resolved": False,
             }
 
         output_schema_keys: List[str] = []
@@ -2832,15 +2843,20 @@ class LangGraphAgent:
         # input/output/config triple above — if it raises, keep the keys we
         # already computed rather than falling back all four to defaults.
         context_schema_keys: List[str] = []
-        if hasattr(self.graph, "context_schema") and self.graph.context_schema is not None:
-            try:
+        # The attribute lookup itself is guarded: ``context_schema`` may be a
+        # property whose getter raises (e.g. ValueError on some graph
+        # classes), and an unguarded access would escape the introspection
+        # handling and fail the whole run (regression reported in review).
+        try:
+            graph_context_schema = getattr(self.graph, "context_schema", None)
+            if graph_context_schema is not None:
                 if hasattr(self.graph, "get_context_jsonschema"):
                     context_schema = self.graph.get_context_jsonschema()
                 else:
-                    context_schema = self.graph.context_schema().schema()
+                    context_schema = graph_context_schema().schema()
                 if context_schema is not None:
                     context_schema_keys = list(context_schema["properties"].keys()) if "properties" in context_schema else []
-            except introspection_errors as ctx_exc:
+        except introspection_errors as ctx_exc:
                 logger.warning(
                     "get_schema_keys: context_schema introspection failed (%s: %s); "
                     "falling back to empty context keys while keeping input/output/config",
@@ -2852,6 +2868,7 @@ class LangGraphAgent:
             "output": [*output_schema_keys, *self.constant_schema_keys],
             "config": config_schema_keys,
             "context": context_schema_keys,
+            "input_resolved": True,
         }
 
     def _filter_reserved_input_messages(self, messages: List[BaseMessage]) -> List[BaseMessage]:
