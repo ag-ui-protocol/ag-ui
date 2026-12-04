@@ -733,9 +733,8 @@ def test_with_the_middleware_the_hook_keeps_only_the_instruction_channel():
     assert agent.messages == [_turn("user", "Q1")]
 
 
-def test_a_writer_model_keeps_the_merged_block():
-    """Two text blocks in one turn are what the Writer formatter refuses."""
-    agent = _HookAgent([_turn("user", "Q1")], model=WriterModel(), middleware=True)
+def test_without_the_middleware_the_hook_merges_the_block_and_restores_it():
+    agent = _HookAgent([_turn("user", "Q1")])
 
     messages, _ = _hook_call(agent, _BLOCK)
 
@@ -749,6 +748,7 @@ class _CallContext:
 
     agent: object
     messages: list
+    model: object = None
     dynamic_trailing_blocks: int = 0
 
 
@@ -785,16 +785,43 @@ async def test_the_middleware_places_context_and_guidance_text_after_the_cache_p
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "agent",
-    [
-        _HookAgent([]),
-        _HookAgent([], model=WriterModel(), middleware=True),
-    ],
-    ids=["hook only", "writer"],
-)
-async def test_the_middleware_leaves_the_call_alone_where_the_hook_places_context(agent):
-    context = _CallContext(agent=agent, messages=[_turn("user", "Q1")])
+async def test_a_call_that_goes_to_writer_gets_one_merged_text_block():
+    """Two text blocks in one turn are what the Writer formatter refuses.
+
+    The shape follows the model of the call, so a call another middleware
+    routed to Writer is merged even though the agent's own model is not."""
+    history = [_turn("user", "Q1")]
+    context = _CallContext(
+        agent=_HookAgent(history, middleware=True),
+        messages=copy.deepcopy(history),
+        model=WriterModel(),
+    )
+
+    result = await _middleware_call(context, _BLOCK)
+
+    assert result.messages == [_turn("user", f"{_BLOCK}\n\nQ1")]
+    assert result.dynamic_trailing_blocks == 0
+    assert context.messages == history
+
+
+@pytest.mark.asyncio
+async def test_a_call_routed_away_from_writer_gets_the_trailing_block():
+    history = [_turn("user", "Q1")]
+    context = _CallContext(
+        agent=_HookAgent(history, model=WriterModel(), middleware=True),
+        messages=copy.deepcopy(history),
+        model=SimpleNamespace(stateful=False),
+    )
+
+    result = await _middleware_call(context, _BLOCK)
+
+    assert result.messages[0]["content"] == [{"text": "Q1"}, {"text": f"\n\n{_BLOCK}"}]
+    assert result.dynamic_trailing_blocks == 1
+
+
+@pytest.mark.asyncio
+async def test_the_middleware_leaves_the_call_alone_where_the_hook_places_context():
+    context = _CallContext(agent=_HookAgent([]), messages=[_turn("user", "Q1")])
 
     assert await _middleware_call(context, _BLOCK) is context
 

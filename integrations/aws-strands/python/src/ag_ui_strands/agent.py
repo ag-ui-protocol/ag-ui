@@ -3695,14 +3695,34 @@ def _is_writer_model(model: Any) -> bool:
     )
 
 
-def _context_after_cache_point(agent: Any) -> bool:
+def _context_placed_by_middleware(agent: Any) -> bool:
     """Whether the middleware places this agent's request context.
 
     When it does, the hook leaves the user side of the conversation alone and
-    applies only the instruction channel."""
-    return getattr(agent, _MODEL_CONTEXT_MIDDLEWARE_MARKER, False) is True and not (
-        _is_writer_model(getattr(agent, "model", None))
-    )
+    applies only the instruction channel. The middleware then picks the shape
+    from the model of the call, which another middleware may have routed away
+    from ``agent.model``."""
+    return getattr(agent, _MODEL_CONTEXT_MIDDLEWARE_MARKER, False) is True
+
+
+def _merged_into_question(messages: List[Any], text: str) -> List[Any]:
+    """Return a copy of ``messages`` with ``text`` merged as the hook merges it.
+
+    This is ``_place_user_text`` on a copy: the text joins the question's own
+    text block, for a formatter that takes one text block per user turn. The
+    question gets its own content list first, so the input list and its
+    messages are never mutated."""
+    copied = list(messages)
+    index = _latest_question_index(copied)
+    if index >= 0:
+        question = copied[index]
+        content = question.get("content")
+        copied[index] = {
+            **question,
+            "content": list(content) if isinstance(content, list) else [],
+        }
+    _place_user_text(copied, text, "prepend")
+    return copied
 
 
 def _append_after_cache_point(
@@ -3752,11 +3772,16 @@ async def _place_context_after_cache_point(context: Any) -> Any:
     """``InvokeModelStage.Input`` handler that places the request context.
 
     It rewrites only the messages of this call. The agent's own history is not
-    touched, so nothing needs restoring and nothing reaches a session store."""
+    touched, so nothing needs restoring and nothing reaches a session store.
+    A call that goes to a Writer model gets the merged block instead."""
     context_block, guidance = _MODEL_CONTEXT.get()
     text = _model_context_user_text(context_block, guidance)
-    if not text or not _context_after_cache_point(context.agent):
+    if not text or not _context_placed_by_middleware(context.agent):
         return context
+    if _is_writer_model(context.model):
+        return dataclasses.replace(
+            context, messages=_merged_into_question(context.messages, text)
+        )
     messages, trailing = _append_after_cache_point(context.messages, text)
     return dataclasses.replace(
         context,
@@ -3792,7 +3817,7 @@ class _TransientModelContextHook:
         mutations = []
         setattr(agent, _MODEL_CONTEXT_MUTATION_MARKER, mutations)
         user_text = _model_context_user_text(context_block, guidance)
-        if user_text and not _context_after_cache_point(agent):
+        if user_text and not _context_placed_by_middleware(agent):
             mutation = _place_user_text(agent.messages, user_text, "prepend")
             if mutation is not None:
                 mutations.append(mutation)
