@@ -59,7 +59,7 @@
           },
           {
             "group": "Integrations",
-            "pages": ["integrations", "integrations/google-adk-js"]
+            "pages": ["integrations", "integrations/ag2", "integrations/google-adk-js"]
           },
           {
             "group": "Proposals",
