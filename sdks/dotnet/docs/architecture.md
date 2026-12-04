@@ -79,7 +79,9 @@ On the server, the negotiating `AGUIResults.Events` result picks the formatter f
 
 ### Tool mapping with AGUIStreamOptions
 
-`AGUIStreamOptions` is the configuration object passed to `ToChatRequestContext` and consumed by `AsAGUIEventStreamAsync`. It is method-only — no public getters or setters; everything is configured fluently.
+`AGUIStreamOptions` is the configuration object passed to `ToChatRequestContext` and consumed by `AsAGUIEventStreamAsync`. Most configuration is fluent: the `Map*` methods (including `MapStreamingToolCallArguments`) register mappings, and `WithUsageProvider` labels reported token usage. The one exception is the init-only property `IncludeRawEvents`, set in an object initializer before chaining.
+
+**`IncludeRawEvents`** (default `true`) controls whether the converter serializes each `ChatResponseUpdate` and attaches it as the `rawEvent` field of the `TEXT_MESSAGE_*`, `TOOL_CALL_*` (including tool results and approval requests), and `REASONING_ENCRYPTED_VALUE` events derived from it. The payload is the full update, tool-call arguments and tool results included, so a host that trims what the client sees must account for it too. Among the core SDKs this attachment is .NET-only — the core TypeScript and Python server SDKs do not populate `rawEvent` (some integrations, such as LangGraph, do) — and it is not cheap: on a typical streaming response the attached payloads outweigh the events carrying them several times over. Setting it to `false` skips the serialization entirely. Events supplied by the caller (via `RawRepresentation` or a `Map*` mapping) keep whatever `RawEvent` they were given either way.
 
 The most common use case is state management. Suppose your agent has a `write_document` tool that writes a markdown document. You want the frontend to update a live preview as the document is written. Without tool mapping, you'd have to intercept the stream manually and inject `StateSnapshotEvent`s. With tool mapping:
 
