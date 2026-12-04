@@ -10,24 +10,9 @@ from fastapi.responses import StreamingResponse
 from ag_ui.core.types import RunAgentInput
 from ag_ui.encoder import EventEncoder
 
-from ._util import get, maybe_await
+from ._util import maybe_await
 from .agent import ManagedAgentsAgent
-
-_GUIDANCE_DESCRIPTIONS = {"OpenBot standing role", "OpenBot granted tools guidance"}
-# https://platform.claude.com/docs/en/managed-agents/events-and-streaming#supported-models
-_SYSTEM_MESSAGE_MODELS = {
-    "claude-fable-5-2",
-    "claude-mythos-5-2",
-    "claude-fable-5-1",
-    "claude-mythos-5-1",
-    "claude-fable-5",
-    "claude-mythos-5",
-    "claude-opus-5-5",
-    "claude-opus-5",
-    "claude-opus-4-8",
-    "claude-sonnet-5-5",
-    "claude-haiku-5-5",
-}
+from .context import primary_model_id, strip_openbot_guidance, supports_system_messages
 
 
 def add_managed_agents_fastapi_endpoint(
@@ -63,33 +48,16 @@ def add_managed_agents_fastapi_endpoint(
     """
     route_prefix = path.rstrip("/")
 
-    async def accepts_guidance(request: Request) -> bool:
+    async def guidance_is_trusted(request: Request) -> bool:
         if not enable_run_guidance or authorize_guidance is None:
             return False
-        if await maybe_await(authorize_guidance(request)) is not True:
-            return False
-
-        try:
-            definition = await agent._retrieve_managed_agent()
-        except APIError as exc:
-            await agent._report("run_guidance_model_lookup", exc)
-            return False
-        model = get(definition, "model")
-        model_id = model if isinstance(model, str) else get(model, "id")
-        return isinstance(model_id, str) and model_id in _SYSTEM_MESSAGE_MODELS
+        return await maybe_await(authorize_guidance(request)) is True
 
     @app.post(path, **kwargs)
     async def managed_agents_endpoint(input_data: RunAgentInput, request: Request):
-        ordinary_context = [
-            entry
-            for entry in input_data.context
-            if entry.description not in _GUIDANCE_DESCRIPTIONS
-        ]
-        if (
-            len(ordinary_context) != len(input_data.context)
-            and not await accepts_guidance(request)
-        ):
-            input_data = input_data.model_copy(update={"context": ordinary_context})
+        ordinary_input = strip_openbot_guidance(input_data)
+        if ordinary_input is not input_data and not await guidance_is_trusted(request):
+            input_data = ordinary_input
 
         accept_header = request.headers.get("accept")
         encoder = EventEncoder(accept=accept_header)
@@ -109,7 +77,15 @@ def add_managed_agents_fastapi_endpoint(
     )
     async def capabilities(request: Request, response: Response):
         response.headers["Cache-Control"] = "no-store"
-        if await accepts_guidance(request):
+        if not await guidance_is_trusted(request):
+            return {}
+        # Discovery has no thread ID, so describe the configured hosted agent.
+        try:
+            definition = await agent._retrieve_managed_agent()
+        except APIError as exc:
+            await agent._report("run_guidance_model_lookup", exc)
+            return {}
+        if supports_system_messages(primary_model_id(definition)):
             return {"custom": {"openbot.runGuidance": {"version": 1}}}
         return {}
 

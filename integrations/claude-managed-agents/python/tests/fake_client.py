@@ -105,6 +105,7 @@ class FakeClient:
         )
         self.session_id = session_id
         self.agent_model = agent_model
+        self.session_models: dict[str, str | None] = {}
         self.send_failures = dict(send_failures or {})
         self.send_attempts = 0
         self.create_gate = create_gate
@@ -113,6 +114,7 @@ class FakeClient:
         self.create_calls: list[dict[str, Any]] = []
         self.update_calls: list[tuple[str, dict[str, Any]]] = []
         self.retrieve_calls: list[tuple[str, dict[str, Any]]] = []
+        self.session_retrieve_calls: list[str] = []
         self.stream_calls: list[tuple[str, dict[str, Any]]] = []
         self.streams_opened: list[FakeStream] = []
 
@@ -158,7 +160,10 @@ class FakeClient:
             await self.create_gate.wait()
         if self.create_error is not None:
             raise self.create_error
-        return SimpleNamespace(id=self.session_id)
+        self.session_models[self.session_id] = self.agent_model
+        return SimpleNamespace(
+            id=self.session_id, agent={"model": {"id": self.agent_model}}
+        )
 
     async def _update(self, session_id: str, **kwargs: Any) -> SimpleNamespace:
         self.update_calls.append((session_id, kwargs))
@@ -169,4 +174,11 @@ class FakeClient:
         return SimpleNamespace(tools=self.agent_tools, model={"id": self.agent_model})
 
     async def _session_retrieve(self, session_id):
-        return SimpleNamespace(agent={"id": "agent_1", "tools": self.agent_tools})
+        self.session_retrieve_calls.append(session_id)
+        return SimpleNamespace(
+            agent={
+                "id": "agent_1",
+                "tools": self.agent_tools,
+                "model": {"id": self.session_models.get(session_id)},
+            }
+        )

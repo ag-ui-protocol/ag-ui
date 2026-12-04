@@ -46,12 +46,19 @@ uses the pinned `agent_version` when configured. Claude Sonnet 5.5
 (`claude-sonnet-5-5`) supports these events. See [Anthropic's supported models](https://platform.claude.com/docs/en/managed-agents/events-and-streaming#supported-models).
 
 OpenBot sends `OpenBot standing role` and `OpenBot granted tools guidance` in
-`RunAgentInput.context`. The run route applies the same gate as discovery. When
-the gate declines, discovery returns `{}` and the run route filters both reserved
-entries. Ordinary AG-UI context keeps its existing delivery behavior. FastAPI
-`dependencies` passed to the helper apply to both POST and discovery. Use them
-or authenticated middleware to protect the whole endpoint and scope session
-access to the authenticated caller. The liveness route stays independent.
+`RunAgentInput.context`. Discovery and the run route share the authorization
+check. Discovery describes the endpoint's configured model for new sessions.
+The run route checks the model bound to the actual session, including sessions
+adopted through `resolve_session`. Existing sessions keep their original model
+when the agent configuration changes.
+
+The run route filters both reserved entries when the caller lacks guidance
+authority or the session's primary model is unsupported or unavailable. It also
+filters them when targeting a native child thread. Ordinary AG-UI context keeps
+its existing delivery behavior. FastAPI `dependencies` passed to the helper
+apply to both POST and discovery. Use them or authenticated middleware to
+protect the endpoint and scope session access to the authenticated caller. The
+liveness route stays independent.
 
 On the primary session thread, a user message or tool result can carry a new
 context snapshot. A changed snapshot supersedes the previous one, omitting an

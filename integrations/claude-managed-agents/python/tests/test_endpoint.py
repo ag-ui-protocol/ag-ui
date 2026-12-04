@@ -8,14 +8,17 @@ from anthropic import APIConnectionError
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 
 from ag_ui_claude_managed_agents import (
+    InMemorySessionStore,
     ManagedAgentsAgent,
+    SessionBinding,
+    SessionRecord,
     add_managed_agents_fastapi_endpoint,
 )
 
 from .fake_client import FakeClient
-from .test_agent import base_input
+from .test_agent import SESSION_KEY, base_input
 from .test_context import snapshot
-from .test_recovery import call, idle
+from .test_recovery import RecoveryClient, call, idle
 
 IDLE_END_TURN = {
     "type": "session.status_idle",
@@ -37,11 +40,16 @@ def authorize(request: Request) -> bool:
     return request.headers.get("authorization") == TRUSTED["Authorization"]
 
 
-def make_app(fake: FakeClient, path: str = "/agentic_chat", **options) -> FastAPI:
+def make_app(
+    fake: FakeClient, path: str = "/agentic_chat", *, agent_options=None, **options
+) -> FastAPI:
     app = FastAPI()
     agent = ManagedAgentsAgent(
-        managed_agent_id="agent_1", environment_id="env_1", client=fake
-    )  # type: ignore[arg-type]
+        managed_agent_id="agent_1",
+        environment_id="env_1",
+        client=fake,  # type: ignore[arg-type]
+        **(agent_options or {}),
+    )
     add_managed_agents_fastapi_endpoint(app=app, agent=agent, path=path, **options)
     return app
 
@@ -225,6 +233,161 @@ async def test_discovery_fails_closed_when_model_lookup_fails(monkeypatch):
         response = await client.get("/agentic_chat/capabilities")
     assert response.status_code == 200
     assert response.json() == {}
+
+
+@pytest.mark.parametrize(
+    ("session_model", "configured_model", "session_supports_guidance"),
+    [
+        ("claude-haiku-4-5", "claude-sonnet-5-5", False),
+        ("claude-sonnet-5-5", "claude-haiku-4-5", True),
+    ],
+)
+async def test_guidance_follows_the_reused_session_after_a_model_change(
+    session_model, configured_model, session_supports_guidance
+):
+    fake = FakeClient(agent_model=session_model, streams=[[IDLE_END_TURN]] * 2)
+    app = make_app(fake, enable_run_guidance=True, authorize_guidance=authorize)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=TRUSTED
+    ) as client:
+        assert (await post_run(client))[-1]["type"] == "RUN_FINISHED"
+        fake.agent_model = configured_model
+
+        discovery = await client.get("/agentic_chat/capabilities")
+        assert discovery.json() == ({} if session_supports_guidance else CAPABILITIES)
+        followup = await post_run(
+            client,
+            run_id="followup",
+            context=GUIDANCE,
+            messages=[{"id": "u2", "role": "user", "content": "Continue"}],
+        )
+        assert followup[-1]["type"] == "RUN_FINISHED"
+
+    assert len(fake.create_calls) == 1
+    assert fake.sent[1]["session_id"] == fake.sent[0]["session_id"]
+    sent = fake.sent[1]["events"]
+    if session_supports_guidance:
+        assert snapshot(sent) == GUIDANCE
+    else:
+        assert [event["type"] for event in sent] == ["user.message"]
+    assert not fake.session_retrieve_calls  # The real create response identifies the model.
+
+
+@pytest.mark.parametrize("session_model", ["claude-sonnet-5-5", "claude-haiku-4-5", None])
+async def test_guidance_checks_the_model_of_an_adopted_session(session_model):
+    fake = FakeClient(agent_model="claude-sonnet-5-5", streams=[[IDLE_END_TURN]])
+    fake.session_models["adopted"] = session_model
+    app = make_app(
+        fake,
+        agent_options={
+            "resolve_session": lambda _: SessionBinding("adopted", last_user_message_id="old")
+        },
+        enable_run_guidance=True,
+        authorize_guidance=authorize,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=TRUSTED
+    ) as client:
+        events = await post_run(client, context=GUIDANCE)
+        assert events[-1]["type"] == "RUN_FINISHED"
+
+    assert not fake.create_calls
+    assert fake.sent[0]["session_id"] == "adopted"
+    sent = fake.sent[0]["events"]
+    if session_model == "claude-sonnet-5-5":
+        assert snapshot(sent) == GUIDANCE
+    else:
+        assert [event["type"] for event in sent] == ["user.message"]
+
+
+async def test_guidance_does_not_block_a_native_child_thread_tool_result():
+    fake = RecoveryClient(
+        [[call("ctu_1", kind="agent.custom_tool_use")]],
+        agent_model="claude-sonnet-5-5",
+        streams=[[IDLE_END_TURN]],
+    )
+    fake.session_models["adopted"] = "claude-sonnet-5-5"
+    app = make_app(
+        fake,
+        agent_options={
+            "resolve_session": lambda _: SessionBinding("adopted", session_thread_id="child")
+        },
+        enable_run_guidance=True,
+        authorize_guidance=authorize,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=TRUSTED
+    ) as client:
+        events = await post_run(
+            client, context=GUIDANCE,
+            messages=[{"id": "t1", "role": "tool", "toolCallId": "ctu_1", "content": "found"}],
+        )
+
+    assert events[-1]["type"] == "RUN_FINISHED"
+    assert [event["type"] for event in fake.sent[0]["events"]] == ["user.custom_tool_result"]
+    assert not fake.session_retrieve_calls
+
+
+async def test_guidance_skips_an_unavailable_session_model_lookup_and_can_retry(monkeypatch):
+    fake = FakeClient(agent_model="claude-sonnet-5-5", streams=[[IDLE_END_TURN]] * 2)
+    store = InMemorySessionStore()
+    # Simulate a session record saved by an older version of the adapter.
+    store.set(SESSION_KEY, SessionRecord(session_id="legacy", last_user_message_id="old"))
+    fake.session_models["legacy"] = "claude-sonnet-5-5"
+    app = make_app(
+        fake,
+        agent_options={"session_store": store},
+        enable_run_guidance=True,
+        authorize_guidance=authorize,
+    )
+
+    async def unavailable(session_id):
+        raise APIConnectionError(request=httpx.Request("GET", "https://api.anthropic.com"))
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=TRUSTED
+    ) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(fake.beta.sessions, "retrieve", unavailable)
+            assert (await post_run(client, context=GUIDANCE))[-1]["type"] == "RUN_FINISHED"
+        assert [event["type"] for event in fake.sent[0]["events"]] == ["user.message"]
+
+        next_turn = await post_run(
+            client,
+            run_id="retry",
+            context=GUIDANCE,
+            messages=[{"id": "u2", "role": "user", "content": "Continue"}],
+        )
+        assert next_turn[-1]["type"] == "RUN_FINISHED"
+        assert snapshot(fake.sent[1]["events"]) == GUIDANCE
+
+    assert fake.session_retrieve_calls == ["legacy"]
+
+
+async def test_authorized_guidance_still_uses_the_public_run_method():
+    calls = []
+
+    class ManagedAgentWithRunHook(ManagedAgentsAgent):
+        async def run(self, input):
+            calls.append(input.run_id)
+            async for event in super().run(input):
+                yield event
+
+    fake = FakeClient(agent_model="claude-sonnet-5-5", streams=[[IDLE_END_TURN]])
+    app = FastAPI()
+    agent = ManagedAgentWithRunHook(
+        managed_agent_id="agent_1", environment_id="env_1", client=fake
+    )  # type: ignore[arg-type]
+    add_managed_agents_fastapi_endpoint(
+        app, agent, "/agentic_chat", enable_run_guidance=True, authorize_guidance=authorize
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=TRUSTED
+    ) as client:
+        assert (await post_run(client, context=GUIDANCE))[-1]["type"] == "RUN_FINISHED"
+
+    assert calls == ["run_1"]
+    assert snapshot(fake.sent[0]["events"]) == GUIDANCE
 
 
 async def test_trusted_guidance_reaches_native_turns_and_replaces_snapshot():
