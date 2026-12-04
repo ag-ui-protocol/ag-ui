@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Exhaustive switches over `EventType` or `BaseEvent` must handle the new cases.
   Existing constructors and legacy thinking events remain available.
 
+### Fixed
+
+- Bound incremental SSE byte-to-line framing before a terminator or end of
+  stream. `SseParser` and `SseClient` now accept `maxLineCodeUnits`, derived
+  from `maxDataCodeUnits + 7` when omitted. Oversized lines and malformed
+  UTF-8 cancel the input once, discard partial fields, and report a
+  content-free `FormatException` without flushing a partial message.
+- Forward synchronous SSE source subscription failures through the returned
+  stream with their original stack, then close without an uncaught zone error.
+
 ## [0.3.0]
 
 ### Breaking Changes (review-fix pass)

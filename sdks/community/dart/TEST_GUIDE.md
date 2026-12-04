@@ -21,6 +21,30 @@ and input types, client configuration, validation, and error handling.
 `fixtures_integration_test.dart`, and `dojo_new_events_decode_test.dart` use
 local fixtures or synthesized payloads and need no external server.
 
+## SSE byte-bound verification
+Run these checks from `sdks/community/dart`:
+
+```bash
+dart test test/sse/sse_parser_test.dart test/sse/sse_client_stream_test.dart test/sse/sse_client_basic_test.dart test/sse/sse_byte_bounds_http_test.dart test/client/http_endpoints_test.dart
+dart test --platform chrome test/sse/sse_parser_test.dart test/sse/sse_client_stream_test.dart
+dart run tool/verify_sse_byte_bounds.dart
+dart --enable-vm-service=0 run tool/verify_sse_logging.dart
+AGUI_SKIP_DOJO=1 dart test
+dart analyze lib
+dart analyze test
+dart analyze tool
+dart format --output=none --set-exit-if-changed lib test tool
+```
+
+The focused VM tests, both public probes, and the full non-server VM suite are
+required. The Chrome command verifies JavaScript-safe limit validation and
+stream lifecycle behavior. A local Chrome run may be unavailable when no
+Chrome executable is installed; the dedicated Dart workflow runs it in CI.
+
+The repository contains inherited analyzer and formatter findings. New and
+changed files must add no diagnostics and must be formatted. Do not treat an
+unrelated whole-package finding as evidence that the SSE checks failed.
+
 ## Public API compatibility
 
 Run the public import, constructor, copying, JSON, and exhaustive-switch probes:
