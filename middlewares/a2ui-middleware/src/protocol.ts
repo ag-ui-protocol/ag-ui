@@ -19,7 +19,7 @@ export const A2UI_PROTOCOL_V1_0: A2UIProtocolVersion = "1.0";
 export function basicCatalogId(protocol: A2UIProtocolVersion): string {
   return protocol === A2UI_PROTOCOL_V1_0
     ? "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
-    : "https://a2ui.org/specification/v0_9/basic_catalog.json";
+    : "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json";
 }
 
 // A declared version as the a2ui SDK reads it (the ADK adapter uses the same
