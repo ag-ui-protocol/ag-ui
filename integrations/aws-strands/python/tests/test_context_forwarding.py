@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import base64
 import copy
+import dataclasses
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -15,7 +17,8 @@ from strands import Agent
 from strands import tool as strands_tool
 from strands.agent.state import AgentState
 from strands.hooks.registry import HookRegistry
-from strands.models.model import Model
+from strands.models import BedrockModel
+from strands.models.model import CacheConfig, Model
 from strands.session.file_session_manager import FileSessionManager
 from strands.tools.registry import ToolRegistry
 
@@ -40,8 +43,17 @@ except ImportError:
         class JSONSerializableDict(dict):  # type: ignore[no-redef]
             def set(self, key, value): self[key] = value  # noqa: E704
 
-from ag_ui_strands.agent import StrandsAgent, describe_model_bound_history
+from ag_ui_strands.agent import (
+    _MODEL_CONTEXT,
+    _MODEL_CONTEXT_MIDDLEWARE_MARKER,
+    _TransientModelContextHook,
+    _append_after_cache_point,
+    _place_context_after_cache_point,
+    StrandsAgent,
+    describe_model_bound_history,
+)
 from ag_ui_strands.config import StrandsAgentConfig
+from ag_ui_strands.run_guidance import RunGuidance
 from tests.hook_helpers import invoke_after_model_call, invoke_before_model_call
 from tests.provider_binding import (
     PROVIDER_FORMATTERS,
@@ -566,3 +578,298 @@ def test_the_diagnostic_names_the_turn_that_breaks_a_tool_call():
         "roles=[user, assistant, user] tool-call adjacency=broken at [2] "
         "role alternation=ok"
     )
+
+
+# ---------------------------------------------------------------------------
+# Where the block sits against the provider's prompt cache (#3506)
+# ---------------------------------------------------------------------------
+
+_BLOCK = "Context provided by the application:\n- account: premium"
+_TOOL_USE = {
+    "role": "assistant",
+    "content": [{"toolUse": {"toolUseId": "t1", "name": "lookup", "input": {}}}],
+}
+_TOOL_RESULT = {
+    "role": "user",
+    "content": [
+        {
+            "toolResult": {
+                "toolUseId": "t1",
+                "status": "success",
+                "content": [{"text": "42"}],
+            }
+        }
+    ],
+}
+
+
+def _turn(role, text):
+    return {"role": role, "content": [{"text": text}]}
+
+
+def test_the_block_goes_after_the_question_as_a_block_of_its_own():
+    history = [_turn("user", "Q1"), _turn("assistant", "A1"), _turn("user", "Q2")]
+    original = copy.deepcopy(history)
+
+    placed, trailing = _append_after_cache_point(history, _BLOCK)
+
+    assert placed == [
+        _turn("user", "Q1"),
+        _turn("assistant", "A1"),
+        {"role": "user", "content": [{"text": "Q2"}, {"text": f"\n\n{_BLOCK}"}]},
+    ]
+    # The question is the last message, so the block is the trailing block the
+    # provider rebuilds on every call.
+    assert trailing == 1
+    assert history == original
+
+
+def test_a_question_followed_by_tool_turns_counts_no_trailing_block():
+    history = [_turn("user", "Q1"), _TOOL_USE, _TOOL_RESULT]
+    original = copy.deepcopy(history)
+
+    placed, trailing = _append_after_cache_point(history, _BLOCK)
+
+    assert placed[0] == {
+        "role": "user",
+        "content": [{"text": "Q1"}, {"text": f"\n\n{_BLOCK}"}],
+    }
+    assert placed[1:] == original[1:]
+    # A provider puts its cache point only in the last message.
+    assert trailing == 0
+    assert describe_model_bound_history(placed) == (
+        "roles=[user, assistant, user] tool-call adjacency=ok role alternation=ok"
+    )
+    assert history == original
+
+
+def test_a_history_with_no_question_falls_back_to_a_turn_of_its_own():
+    history = [_TOOL_USE, _TOOL_RESULT]
+    original = copy.deepcopy(history)
+
+    placed, trailing = _append_after_cache_point(history, _BLOCK)
+
+    assert placed == [_turn("user", _BLOCK), *original]
+    assert trailing == 0
+    assert history == original
+
+
+def test_a_question_without_text_takes_the_block_without_a_separator():
+    image = {"image": {"format": "png", "source": {"bytes": b"x"}}}
+
+    placed, trailing = _append_after_cache_point(
+        [{"role": "user", "content": [image]}], _BLOCK
+    )
+
+    assert placed == [{"role": "user", "content": [image, {"text": _BLOCK}]}]
+    assert trailing == 1
+
+
+def test_bedrock_puts_the_cache_point_ahead_of_the_block():
+    """The real Bedrock formatter, with no network call."""
+    model = BedrockModel(
+        model_id="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        region_name="us-east-1",
+        cache_config=CacheConfig(strategy="auto"),
+    )
+    first, first_trailing = _append_after_cache_point([_turn("user", "Q1")], _BLOCK)
+    second, second_trailing = _append_after_cache_point(
+        [_turn("user", "Q1"), _turn("assistant", "A1"), _turn("user", "Q2")], _BLOCK
+    )
+
+    first_request = model.format_request(first, dynamic_trailing_blocks=first_trailing)
+    second_request = model.format_request(
+        second, dynamic_trailing_blocks=second_trailing
+    )
+
+    question = first_request["messages"][0]["content"]
+    assert [next(iter(block)) for block in question] == ["text", "cachePoint", "text"]
+    # The part of the first turn's question the cache entry covers is exactly
+    # what the second turn sends for that question.
+    assert second_request["messages"][0]["content"] == question[:1]
+
+
+class _HookAgent:
+    """Agent-like object for driving the hook directly."""
+
+    def __init__(self, messages, *, model=None, middleware=False):
+        self.messages = messages
+        self.model = model if model is not None else SimpleNamespace(stateful=False)
+        self.system_prompt = "SYS"
+        if middleware:
+            setattr(self, _MODEL_CONTEXT_MIDDLEWARE_MARKER, True)
+
+
+class WriterModel:
+    """Named and placed like the Strands Writer provider."""
+
+    __module__ = "strands.models.writer"
+    stateful = False
+
+
+def _hook_call(agent, context_block="", guidance=RunGuidance()):
+    """What the model sees during one call, and the agent after it."""
+    hook = _TransientModelContextHook()
+    token = _MODEL_CONTEXT.set((context_block, guidance))
+    try:
+        hook._before_model_call(SimpleNamespace(agent=agent))
+        seen = (copy.deepcopy(agent.messages), agent.system_prompt)
+        hook._restore_model_context(SimpleNamespace(agent=agent))
+    finally:
+        _MODEL_CONTEXT.reset(token)
+    return seen
+
+
+def test_with_the_middleware_the_hook_keeps_only_the_instruction_channel():
+    agent = _HookAgent([_turn("user", "Q1")], middleware=True)
+
+    messages, system_prompt = _hook_call(
+        agent, _BLOCK, RunGuidance(user_text="ROLE", instructions="GUIDE")
+    )
+
+    assert messages == [_turn("user", "Q1")]
+    assert system_prompt == "SYS\n\nGUIDE"
+    assert agent.system_prompt == "SYS"
+    assert agent.messages == [_turn("user", "Q1")]
+
+
+def test_a_writer_model_keeps_the_merged_block():
+    """Two text blocks in one turn are what the Writer formatter refuses."""
+    agent = _HookAgent([_turn("user", "Q1")], model=WriterModel(), middleware=True)
+
+    messages, _ = _hook_call(agent, _BLOCK)
+
+    assert messages == [_turn("user", f"{_BLOCK}\n\nQ1")]
+    assert agent.messages == [_turn("user", "Q1")]
+
+
+@dataclasses.dataclass
+class _CallContext:
+    """The fields of Strands' ``InvokeModelContext`` the middleware reads."""
+
+    agent: object
+    messages: list
+    dynamic_trailing_blocks: int = 0
+
+
+async def _middleware_call(context, context_block="", guidance=RunGuidance()):
+    token = _MODEL_CONTEXT.set((context_block, guidance))
+    try:
+        return await _place_context_after_cache_point(context)
+    finally:
+        _MODEL_CONTEXT.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_the_middleware_places_context_and_guidance_text_after_the_cache_point():
+    history = [_turn("user", "Q1")]
+    context = _CallContext(
+        agent=_HookAgent(history, middleware=True), messages=copy.deepcopy(history)
+    )
+
+    result = await _middleware_call(
+        context, _BLOCK, RunGuidance(user_text="Application-provided role: helper")
+    )
+
+    assert result.messages == [
+        {
+            "role": "user",
+            "content": [
+                {"text": "Q1"},
+                {"text": f"\n\n{_BLOCK}\n\nApplication-provided role: helper"},
+            ],
+        }
+    ]
+    assert result.dynamic_trailing_blocks == 1
+    assert context.messages == history
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "agent",
+    [
+        _HookAgent([]),
+        _HookAgent([], model=WriterModel(), middleware=True),
+    ],
+    ids=["hook only", "writer"],
+)
+async def test_the_middleware_leaves_the_call_alone_where_the_hook_places_context(agent):
+    context = _CallContext(agent=agent, messages=[_turn("user", "Q1")])
+
+    assert await _middleware_call(context, _BLOCK) is context
+
+
+try:  # asked of the SDK, not of the adapter, so the adapter cannot opt out
+    from strands.middleware import InvokeModelStage as _SdkInvokeModelStage
+except ImportError:  # Strands < 1.62.0
+    _SdkInvokeModelStage = None
+
+needs_middleware = pytest.mark.skipif(
+    _SdkInvokeModelStage is None,
+    reason="model-call middleware arrived in Strands 1.62.0",
+)
+
+
+class _TrailingRecordingModel(_CapturingModel):
+    """Also records how many trailing blocks each call marks as rebuilt."""
+
+    def __init__(self):
+        super().__init__()
+        self.trailing = []
+
+    async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+        self.trailing.append(kwargs.get("dynamic_trailing_blocks"))
+        async for event in super().stream(
+            messages, tool_specs=tool_specs, system_prompt=system_prompt, **kwargs
+        ):
+            yield event
+
+
+@needs_middleware
+@pytest.mark.asyncio
+async def test_the_next_turn_starts_with_what_this_turn_cached():
+    model = _TrailingRecordingModel()
+    agent = StrandsAgent(Agent(model=model, callback_handler=None), name="test")
+    context = [Context(description="account", value="premium")]
+    first = UserMessage(id="u1", content="first question")
+
+    def run(run_id, messages):
+        return RunAgentInput(
+            thread_id="t-cache",
+            run_id=run_id,
+            state={},
+            messages=messages,
+            tools=[],
+            context=context,
+            forwarded_props={},
+        )
+
+    await _drive(agent, run("r1", [first]), complete=True)
+    instance = await _drive(
+        agent,
+        run(
+            "r2",
+            [
+                first,
+                AssistantMessage(id="a1", content="ok"),
+                UserMessage(id="u2", content="second question"),
+            ],
+        ),
+        complete=True,
+    )
+
+    assert model.calls[0] == [
+        {
+            "role": "user",
+            "content": [{"text": "first question"}, {"text": f"\n\n{_BLOCK}"}],
+        }
+    ]
+    # The first question goes back to the bytes the first turn cached, and the
+    # block rides on the new question instead.
+    assert model.calls[1][0] == _turn("user", "first question")
+    assert model.calls[1][-1]["content"] == [
+        {"text": "second question"},
+        {"text": f"\n\n{_BLOCK}"},
+    ]
+    assert model.trailing == [1, 1]
+    assert "premium" not in repr(instance.messages)

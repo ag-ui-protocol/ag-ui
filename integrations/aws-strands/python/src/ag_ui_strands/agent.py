@@ -5,6 +5,7 @@ Translates Strands streaming events into the AG-UI event protocol.
 
 import asyncio
 import base64
+import dataclasses
 import hashlib
 import functools
 import inspect
@@ -44,6 +45,19 @@ from strands.hooks import (
 from strands.session import SessionManager
 from strands.types.content import SystemContentBlock
 from strands.types.interrupt import InterruptResponseContent
+
+try:
+    # Model-call middleware arrived in Strands 1.62.0. Its input phase can tell
+    # the provider how many trailing blocks of the last user message change on
+    # every call, so the provider puts its cache point ahead of them. Older
+    # SDKs keep placing the request context with the hook alone.
+    from strands.middleware import InvokeModelStage as _InvokeModelStage
+except ImportError:  # Strands < 1.62.0
+    _InvokeModelStage = None
+# Only the SDK's own Agent runs model-call middleware, so this is what decides
+# whether the request context can go through it. A separate name from
+# ``StrandsAgentCore``, which tests replace with stand-in cores.
+from strands.agent.agent import Agent as _SdkAgent
 
 from .run_guidance import (
     CAPABILITY,
@@ -513,6 +527,7 @@ _MODEL_CONTEXT: ContextVar[tuple[str, RunGuidance]] = ContextVar(
 )
 _MODEL_CONTEXT_HOOK_MARKER = "_ag_ui_transient_model_context_hook"
 _MODEL_CONTEXT_MUTATION_MARKER = "_ag_ui_transient_model_context_mutation"
+_MODEL_CONTEXT_MIDDLEWARE_MARKER = "_ag_ui_transient_model_context_middleware"
 
 
 def _exception_text(exc: BaseException) -> str:
@@ -3663,6 +3678,93 @@ def _system_prompt(agent: Any) -> str | list[SystemContentBlock] | None:
     return blocks if isinstance(blocks, list) else agent.system_prompt
 
 
+def _model_context_user_text(context_block: str, guidance: RunGuidance) -> str:
+    """The text this model call adds to the user side of the conversation."""
+    return "\n\n".join(text for text in (context_block, guidance.user_text) if text)
+
+
+def _is_writer_model(model: Any) -> bool:
+    """Whether ``model`` is the Strands Writer provider.
+
+    The Writer formatter refuses a user turn that carries more than one text
+    block (``palmyra-x5`` aside), so it keeps the merged placement."""
+    return any(
+        cls.__name__ == "WriterModel"
+        and cls.__module__.startswith("strands.models.writer")
+        for cls in type(model).__mro__
+    )
+
+
+def _context_after_cache_point(agent: Any) -> bool:
+    """Whether the middleware places this agent's request context.
+
+    When it does, the hook leaves the user side of the conversation alone and
+    applies only the instruction channel."""
+    return getattr(agent, _MODEL_CONTEXT_MIDDLEWARE_MARKER, False) is True and not (
+        _is_writer_model(getattr(agent, "model", None))
+    )
+
+
+def _append_after_cache_point(
+    messages: List[Any], text: str
+) -> Tuple[List[Any], int]:
+    """Return a copy of ``messages`` with ``text`` placed for one model call.
+
+    The hook prepends the block to the latest question, so the block moves to
+    each new question and the previous one goes back to bare text. The request
+    for the next turn then shares no history with the request for this one, and
+    a provider prompt cache can match only the system prompt and the tools.
+
+    Here the text is the last block of the same question instead, a block of its
+    own so that ``dynamic_trailing_blocks`` can count it: the Bedrock and
+    Anthropic formatters put the message cache point ahead of that many trailing
+    blocks of the last user message. Everything before the block, the question
+    text included, is then the same bytes the next turn sends.
+
+    The question stays one message, so the role sequence and tool-result
+    adjacency are what ``_place_user_text`` gives (see
+    ``describe_model_bound_history``). A provider only places its cache point in
+    the last message, so the count is 1 when the question is the last message
+    and 0 when tool turns follow it. A history with no question falls back to
+    ``_place_user_text`` on the copy, with no trailing block to count.
+
+    The input list and its messages are never mutated."""
+    copied = list(messages)
+    index = _latest_question_index(copied)
+    if index < 0:
+        _place_user_text(copied, text, "prepend")
+        return copied, 0
+    question = copied[index]
+    content = question.get("content")
+    blocks = list(content) if isinstance(content, list) else []
+    # Some providers join adjacent text blocks, which would run the block onto
+    # the question's own last words.
+    has_text = any(
+        isinstance(block, dict) and isinstance(block.get("text"), str)
+        for block in blocks
+    )
+    separator = "\n\n" if has_text else ""
+    copied[index] = {**question, "content": [*blocks, {"text": f"{separator}{text}"}]}
+    return copied, 1 if index == len(copied) - 1 else 0
+
+
+async def _place_context_after_cache_point(context: Any) -> Any:
+    """``InvokeModelStage.Input`` handler that places the request context.
+
+    It rewrites only the messages of this call. The agent's own history is not
+    touched, so nothing needs restoring and nothing reaches a session store."""
+    context_block, guidance = _MODEL_CONTEXT.get()
+    text = _model_context_user_text(context_block, guidance)
+    if not text or not _context_after_cache_point(context.agent):
+        return context
+    messages, trailing = _append_after_cache_point(context.messages, text)
+    return dataclasses.replace(
+        context,
+        messages=messages,
+        dynamic_trailing_blocks=context.dynamic_trailing_blocks + trailing,
+    )
+
+
 class _TransientModelContextHook:
     """Apply request context and instructions for the current model call."""
 
@@ -3689,12 +3791,9 @@ class _TransientModelContextHook:
 
         mutations = []
         setattr(agent, _MODEL_CONTEXT_MUTATION_MARKER, mutations)
-        if guidance.user_text:
-            context_block = "\n\n".join(
-                text for text in (context_block, guidance.user_text) if text
-            )
-        if context_block:
-            mutation = _place_user_text(agent.messages, context_block, "prepend")
+        user_text = _model_context_user_text(context_block, guidance)
+        if user_text and not _context_after_cache_point(agent):
+            mutation = _place_user_text(agent.messages, user_text, "prepend")
             if mutation is not None:
                 mutations.append(mutation)
         if guidance.instructions:
@@ -3752,7 +3851,11 @@ def _undo_one(mutation: Tuple[Any, ...]) -> None:
 
 
 def _ensure_transient_context_hook(agent: Any) -> bool:
-    """Install the model-only context hook once on a Strands agent."""
+    """Install the model-only context hook once on a Strands agent.
+
+    Where the SDK has model-call middleware, the request context goes through
+    it instead (see ``_append_after_cache_point``); the hook still applies the
+    instruction channel and restores it."""
     if getattr(agent, _MODEL_CONTEXT_HOOK_MARKER, False) is True:
         return True
     hooks = getattr(agent, "hooks", None)
@@ -3761,6 +3864,9 @@ def _ensure_transient_context_hook(agent: Any) -> bool:
         return False
     add_hook(_TransientModelContextHook())
     setattr(agent, _MODEL_CONTEXT_HOOK_MARKER, True)
+    if _InvokeModelStage is not None and isinstance(agent, _SdkAgent):
+        agent.add_middleware(_InvokeModelStage.Input, _place_context_after_cache_point)
+        setattr(agent, _MODEL_CONTEXT_MIDDLEWARE_MARKER, True)
     return True
 
 
