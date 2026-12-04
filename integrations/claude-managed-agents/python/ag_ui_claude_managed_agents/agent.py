@@ -16,6 +16,7 @@ from ag_ui.core import (
     StateSnapshotEvent,
 )
 from anthropic import AsyncAnthropic
+from anthropic.types.beta import BetaManagedAgentsAgent
 
 from ._util import get, maybe_await, report_swallowed_failure, schedule_detached
 from .constants import BEST_EFFORT_SEND_TIMEOUT_S, DEFAULT_TURN_TIMEOUT_S
@@ -814,11 +815,13 @@ class ManagedAgentsAgent:
 
     async def _base_tools(self) -> list[Any]:
         """The tools defined on the managed agent itself, fetched fresh so console edits apply."""
-        if self.agent_version is not None:
-            agent = await self.client.beta.agents.retrieve(
-                self.managed_agent_id, version=self.agent_version
-            )
-        else:
-            agent = await self.client.beta.agents.retrieve(self.managed_agent_id)
+        agent = await self._retrieve_managed_agent()
         # The read shape is structurally compatible with the params shape.
         return list(getattr(agent, "tools", None) or [])
+
+    async def _retrieve_managed_agent(self) -> BetaManagedAgentsAgent:
+        if self.agent_version is not None:
+            return await self.client.beta.agents.retrieve(
+                self.managed_agent_id, version=self.agent_version
+            )
+        return await self.client.beta.agents.retrieve(self.managed_agent_id)

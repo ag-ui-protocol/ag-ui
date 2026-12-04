@@ -89,6 +89,7 @@ class FakeClient:
         *,
         streams: list[list[Any]] | None = None,
         agent_tools: list[Any] | None = None,
+        agent_model: str | None = None,
         session_id: str = "sesn_1",
         send_failures: dict[int, BaseException] | None = None,
         create_gate: asyncio.Event | None = None,
@@ -103,6 +104,7 @@ class FakeClient:
             ]
         )
         self.session_id = session_id
+        self.agent_model = agent_model
         self.send_failures = dict(send_failures or {})
         self.send_attempts = 0
         self.create_gate = create_gate
@@ -164,7 +166,7 @@ class FakeClient:
 
     async def _retrieve(self, agent_id: str, **kwargs: Any) -> SimpleNamespace:
         self.retrieve_calls.append((agent_id, kwargs))
-        return SimpleNamespace(tools=self.agent_tools)
+        return SimpleNamespace(tools=self.agent_tools, model={"id": self.agent_model})
 
     async def _session_retrieve(self, session_id):
         return SimpleNamespace(agent={"id": "agent_1", "tools": self.agent_tools})
