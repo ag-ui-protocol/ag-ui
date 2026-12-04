@@ -505,8 +505,17 @@ async def test_a_disconnect_tears_the_run_down_before_the_thread_is_free():
         try:
             await _pump_to_content(abandoned)
             core = adapter._agents_by_thread["t"]
-            # Mid-model-call: the context splice is standing right now.
-            assert _context_hits(core.messages, "ctx-block") == 1
+            # Mid-model-call. The hook splices the context into the shared
+            # message list and takes it back out at teardown. With model-call
+            # middleware (Strands >= 1.62.0) it goes into this call's own copy
+            # instead, so the shared list never carries it.
+            via_middleware = getattr(
+                core, agent_module._MODEL_CONTEXT_MIDDLEWARE_MARKER, False
+            )
+            assert _context_hits(core.messages, "ctx-block") == (
+                0 if via_middleware else 1
+            )
+            assert _context_hits(model.seen[0], "ctx-block") == 1
         finally:
             await abandoned.aclose()
 
