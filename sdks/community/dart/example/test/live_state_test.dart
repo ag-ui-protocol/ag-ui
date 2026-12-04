@@ -121,6 +121,88 @@ void main() {
     },
   );
 
+  test(
+    'delta before the first snapshot reports an error and permits a retry',
+    () async {
+      final synchronized = {
+        'steps': [
+          {'description': 'Synchronized step', 'status': 'completed'},
+        ],
+      };
+      final service = StateService([
+        Stream.fromIterable([
+          patch([
+            {'op': 'add', 'path': '/steps', 'value': <dynamic>[]},
+          ]),
+          StateSnapshotEvent(snapshot: synchronized),
+          finished,
+        ]),
+        Stream.fromIterable([
+          StateSnapshotEvent(snapshot: synchronized),
+          finished,
+        ]),
+      ]);
+      final state = LiveStatePageState(
+        endpoint: endpoint('agentic_generative_ui'),
+        service: service,
+      );
+      addTearDown(state.dispose);
+      expect(state.doc, isNull);
+
+      await state.sendMessage('delta without a baseline');
+
+      expect(state.doc, isNull);
+      expect(
+        state.lastSummary,
+        contains('Patch target parent is not an object or array'),
+      );
+      expect(state.busy, isFalse);
+
+      await state.sendMessage('retry with a snapshot');
+
+      expect(state.doc, synchronized);
+      expect(state.lastSummary, isNull);
+      expect(state.busy, isFalse);
+      expect(service.states, hasLength(2));
+    },
+  );
+
+  test('whole-document delta initializes state before any snapshot', () async {
+    final service = StateService([
+      Stream.fromIterable([
+        patch([
+          {
+            'op': 'add',
+            'path': '',
+            'value': {
+              'steps': [
+                {'description': 'First step', 'status': 'pending'},
+              ],
+            },
+          },
+          {'op': 'replace', 'path': '/steps/0/status', 'value': 'completed'},
+        ]),
+        finished,
+      ]),
+    ]);
+    final state = LiveStatePageState(
+      endpoint: endpoint('agentic_generative_ui'),
+      service: service,
+    );
+    addTearDown(state.dispose);
+    expect(state.doc, isNull);
+
+    await state.sendMessage('initialize through a root patch');
+
+    expect(state.doc, {
+      'steps': [
+        {'description': 'First step', 'status': 'completed'},
+      ],
+    });
+    expect(state.lastSummary, isNull);
+    expect(state.busy, isFalse);
+  });
+
   for (final ending in ['success', 'provider-error', 'disconnect']) {
     test(
       'prediction cleans up on $ending while committed steps remain',
