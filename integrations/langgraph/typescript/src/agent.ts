@@ -1,3 +1,4 @@
+import { recoverA2UIHistory, preserveCompletedA2UIResults } from "./a2ui-history";
 import { Observable, Subscriber } from "rxjs";
 import {
   Client as LangGraphClient,
@@ -63,6 +64,7 @@ import {
   ReasoningMessageEndEvent,
   ReasoningEndEvent,
   ReasoningEncryptedValueEvent,
+  PROTOCOL_VERSION,
 } from "@ag-ui/client";
 import {
   langGraphInterruptsToAGUI,
@@ -193,11 +195,96 @@ export interface LangGraphAgentConfig extends AgentConfig {
    * typed AG-UI events. AG-UI event metadata is preserved. Defaults to true.
    */
   emitRawEvents?: boolean;
+  /**
+   * The run's checkpoint durability (`runs.stream` `durability`). Unset, the
+   * LangGraph server's default applies (`"async"`). The adapter reads
+   * checkpoints by this value, so it must be the one the run uses. A client
+   * cannot set it: `forwardedProps.durability` is dropped.
+   */
+  durability?: Durability;
 }
 
 const ROOT_SUBGRAPH_NAME = "root";
 const ASYNC_BOUNDARY_CHECKPOINT_ATTEMPTS = 3;
 const ASYNC_BOUNDARY_CHECKPOINT_RETRY_DELAY_MS = 25;
+
+/**
+ * The `forwardedProps` keys a client may pass through to `runs.stream`. It is
+ * an option the adapter reads itself while it handles the stream, so the run
+ * must use the same value. `streamMode` is also client-chosen, but the
+ * adapter sets it on the payload itself, and `command` is rebuilt from
+ * `command.resume` only. Everything else in a LangGraph run payload (config,
+ * context, checkpoint, durability, webhook, interrupts, multitask and
+ * completion options, metadata) is the operator's: set it with
+ * `assistantConfig`, the `durability` option, or in a subclass.
+ */
+const CLIENT_RUN_PROPS = ["streamSubgraphs"] as const;
+
+/** LangGraph run options a client may not set. Named only for the warning. */
+const LANGGRAPH_RUN_OPTIONS = [
+  "config",
+  "durability",
+  "context",
+  "checkpoint",
+  "checkpointId",
+  "checkpointDuring",
+  "metadata",
+  "webhook",
+  "interruptBefore",
+  "interruptAfter",
+  "multitaskStrategy",
+  "onCompletion",
+  "onDisconnect",
+  "afterSeconds",
+  "ifNotExists",
+  "streamResumable",
+  "feedbackKeys",
+] as const;
+
+/**
+ * A JSON form of `value` with object keys in a fixed order, so that two
+ * values that differ only in key order compare equal. `undefined` when the
+ * value cannot be serialized (a BigInt, a cycle).
+ */
+function stableJson(value: unknown): string | undefined {
+  try {
+    return JSON.stringify(value, (_key, item: unknown) =>
+      item && typeof item === "object" && !Array.isArray(item)
+        ? Object.fromEntries(
+            Object.entries(item as Record<string, unknown>).sort(([a], [b]) =>
+              a < b ? -1 : a > b ? 1 : 0,
+            ),
+          )
+        : item,
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The keys of `update` that would change the thread's values `current`.
+ * Messages are added to the thread, so any message is a change. A value
+ * that cannot be compared counts as changed.
+ */
+function changedInputKeys(
+  update: Record<string, unknown>,
+  current: Record<string, unknown> = {},
+): string[] {
+  const isEmpty = (value: unknown) =>
+    value === undefined ||
+    value === null ||
+    (Array.isArray(value) && value.length === 0) ||
+    (typeof value === "object" &&
+      !Array.isArray(value) &&
+      Object.keys(value as object).length === 0);
+  return Object.entries(update).flatMap(([key, value]) => {
+    if (key === "messages") return isEmpty(value) ? [] : [key];
+    if (!(key in current)) return isEmpty(value) ? [] : [key];
+    const stored = stableJson(current[key]);
+    return stored !== undefined && stored === stableJson(value) ? [] : [key];
+  });
+}
 
 export class LangGraphAgent extends AbstractAgent {
   client: LangGraphClient;
@@ -210,6 +297,10 @@ export class LangGraphAgent extends AbstractAgent {
   assistant?: Assistant;
   messagesInProcess: MessagesInProgressRecord;
   emittedToolCallStartIds: Set<string> = new Set();
+  // The assistant message that made each tool call, recorded at OnChatModelEnd
+  // and keyed tool_call_id -> message id. OnToolEnd names it as the parent when
+  // it announces a call that never streamed. Reset per run, like the Set above.
+  toolCallOwners: Map<string, string> = new Map();
   reasoningProcess: null | ReasoningInProgress;
   // Canonical reasoning id (e.g. OpenAI `rs_…`) stashed from a text-less id
   // carrier chunk, consumed when the first text delta opens the reasoning
@@ -222,6 +313,10 @@ export class LangGraphAgent extends AbstractAgent {
   // Stop control flags
   private cancelRequested: boolean = false;
   private cancelSent: boolean = false;
+  // A stop that arrived after the run began but before runAgentStream opened
+  // the LangGraph stream. runAgentStream clears the per-run flags on entry, so
+  // without this the stop would be thrown away and the run would complete.
+  private abortBeforeStreamOpen: boolean = false;
   // Guards against double-streaming in the messages-tuple fallback path.
   // Set to true when events-mode (on_chat_model_stream) begins; thereafter
   // handleMessagesTupleEvent is skipped. Appears unused because it is only
@@ -235,6 +330,8 @@ export class LangGraphAgent extends AbstractAgent {
   enableLegacyOnInterruptEvent: boolean;
   emitInterruptOutcome: boolean;
   emitRawEvents: boolean;
+  /** The operator's run durability; see `LangGraphAgentConfig.durability`. */
+  durability?: Durability;
 
   constructor(config: LangGraphAgentConfig) {
     super(config);
@@ -243,6 +340,7 @@ export class LangGraphAgent extends AbstractAgent {
       config.enableLegacyOnInterruptEvent ?? true;
     this.emitInterruptOutcome = config.emitInterruptOutcome ?? false;
     this.emitRawEvents = config.emitRawEvents ?? true;
+    this.durability = config.durability;
     this.messagesInProcess = {};
     this.agentName = config.agentName;
     this.graphId = config.graphId;
@@ -300,11 +398,17 @@ export class LangGraphAgent extends AbstractAgent {
       enableLegacyOnInterruptEvent: this.enableLegacyOnInterruptEvent,
       emitInterruptOutcome: this.emitInterruptOutcome,
       emitRawEvents: this.emitRawEvents,
+      durability: this.durability,
 
       assistant: this.assistant,
       activeRun: this.activeRun ? structuredClone(this.activeRun) : undefined,
       cancelRequested: this.cancelRequested,
       cancelSent: this.cancelSent,
+      // Deliberately not copied. A pending pre-stream stop belongs to the run
+      // the original agent is in the middle of. runAgentStream turns it into
+      // cancelRequested on entry, so carrying it over would make the clone's
+      // first run cancel itself even though nobody stopped that run.
+      abortBeforeStreamOpen: false,
       subgraphs: this.subgraphs ? new Set(this.subgraphs) : new Set(),
       currentSubgraph: ROOT_SUBGRAPH_NAME,
     });
@@ -423,13 +527,49 @@ export class LangGraphAgent extends AbstractAgent {
 
   run(input: RunAgentInput) {
     return new Observable<ProcessedEvents>((subscriber) => {
-      this.runAgentStream(input, subscriber).catch((err) => {
-        console.error(`[LangGraph] runAgentStream error:`, err);
-        if (!subscriber.closed) {
-          subscriber.error(err);
+      let started = false;
+      let terminal = false;
+      const start = () => {
+        if (!started) {
+          started = true;
+          subscriber.next({
+            type: EventType.RUN_STARTED,
+            threadId: input.threadId,
+            runId: input.runId,
+            protocolVersion: PROTOCOL_VERSION,
+          });
         }
+      };
+      // Keep transport/provider errors in the public event stream. A separate
+      // subscriber preserves RxJS teardown and leaves consumer errors to RxJS.
+      const boundary = new Subscriber<ProcessedEvents>({
+        next: (event: ProcessedEvents) => {
+          if (subscriber.closed || terminal) return;
+          if (event.type === EventType.RUN_ERROR) start();
+          started ||= event.type === EventType.RUN_STARTED;
+          terminal =
+            event.type === EventType.RUN_ERROR ||
+            event.type === EventType.RUN_FINISHED;
+          subscriber.next(event);
+        },
+        error: (err: unknown) => {
+          if (subscriber.closed) return;
+          if (!terminal) {
+            console.error(`[LangGraph] runAgentStream error:`, err);
+            start();
+            subscriber.next({
+              type: EventType.RUN_ERROR,
+              message:
+                err instanceof Error ? err.message || err.name : String(err),
+            });
+          }
+          subscriber.complete();
+        },
+        complete: () => subscriber.complete(),
       });
-      return () => {};
+      subscriber.add(boundary);
+      this.runAgentStream(input, boundary).catch((err) => boundary.error(err));
+      return () => boundary.unsubscribe();
     });
   }
 
@@ -445,8 +585,10 @@ export class LangGraphAgent extends AbstractAgent {
       usage: [],
     };
     this.pendingReasoningId = undefined;
-    // Reset per-run flags
-    this.cancelRequested = false;
+    // Reset per-run flags. A stop that landed between runAgent() and this
+    // point belongs to this run, so it survives the reset.
+    this.cancelRequested = this.abortBeforeStreamOpen;
+    this.abortBeforeStreamOpen = false;
     this.cancelSent = false;
     this.eventsStreamActive = false;
     this.subscriber = subscriber;
@@ -552,6 +694,81 @@ export class LangGraphAgent extends AbstractAgent {
     };
   }
 
+  /**
+   * Split the client-supplied `forwardedProps` into what may reach the run.
+   *
+   * Only the keys in `CLIENT_RUN_PROPS` pass through to `runs.stream`. The run
+   * config, context, checkpoint and every other run option are the
+   * operator's (`assistantConfig`, or a subclass). A client may resume an
+   * interrupt (`command.resume`), but may not steer the graph (`goto`) or
+   * write its state (`update`). Dropped LangGraph run options are logged;
+   * other keys (the adapter's own `nodeName`, `threadMetadata`, app data) are
+   * not run options and are dropped without a warning.
+   */
+  private clientRunProps(
+    forwardedProps: RunAgentExtendedInput["forwardedProps"],
+  ) {
+    const props: Record<string, unknown> = forwardedProps ?? {};
+    const restProps: Record<string, unknown> = {};
+    for (const key of CLIENT_RUN_PROPS) {
+      if (props[key] !== undefined) restProps[key] = props[key];
+    }
+    const droppedRunOptions = LANGGRAPH_RUN_OPTIONS.filter(
+      (key) => props[key] !== undefined,
+    );
+    if (droppedRunOptions.length > 0) {
+      console.warn(
+        `[@ag-ui/langgraph] ignoring forwardedProps run options: ${droppedRunOptions.join(", ")}; the run config comes from the agent's assistantConfig.`,
+      );
+    }
+    const { resume, ...droppedCommandFields } = forwardedProps?.command ?? {};
+    const dropped = Object.keys(droppedCommandFields);
+    if (dropped.length > 0) {
+      console.warn(
+        `[@ag-ui/langgraph] ignoring forwardedProps.command fields: ${dropped.join(", ")}; only "resume" is accepted.`,
+      );
+    }
+    const command: { resume?: unknown } | undefined =
+      resume !== undefined ? { resume } : undefined;
+    return { command, restProps };
+  }
+
+  /**
+   * Whether the thread's history backs a continue after `nodeName`. The
+   * checkpoint before the latest lists, in `next`, the nodes the latest step
+   * ran. A thread with no such pair (a new thread), or whose latest
+   * checkpoint was written by `updateState` rather than by a step, has no
+   * node to continue from. A node still in the latest `next` has not
+   * finished (it failed, or it waits to run again).
+   *
+   * This is a sanity check, not the guard: with `durability: "exit"` the two
+   * latest checkpoints can come from different runs, so the "previous"
+   * `next` does not prove the node ran. A continue only resumes the thread's
+   * own pending tasks, so a wrong answer here starts a new run or resumes
+   * those tasks; it never skips a node.
+   */
+  private async ranInLatestStep(
+    threadId: string,
+    nodeName: string,
+  ): Promise<boolean> {
+    let history: ThreadState<State>[];
+    try {
+      history = await this.client.threads.getHistory(threadId, { limit: 2 });
+    } catch (error) {
+      console.warn(
+        `[@ag-ui/langgraph] could not read the thread's history to check the node name: ${(error as Error)?.message ?? error}`,
+      );
+      return false;
+    }
+    if (!history || history.length < 2) return false;
+    const [latest, previous] = history;
+    if (latest.metadata?.source !== "loop") {
+      return false;
+    }
+    if ((latest.next ?? []).includes(nodeName)) return false;
+    return (previous.next ?? []).includes(nodeName);
+  }
+
   async prepareRegenerateStream(
     input: RegenerateInput,
     streamMode: StreamMode | StreamMode[],
@@ -581,10 +798,9 @@ export class LangGraphAgent extends AbstractAgent {
     });
 
     let payloadConfig: LangGraphConfig | undefined;
-    const configsToMerge = [
-      this.assistantConfig,
-      forwardedProps?.config,
-    ].filter(Boolean) as LangGraphConfig[];
+    const configsToMerge = [this.assistantConfig].filter(
+      Boolean,
+    ) as LangGraphConfig[];
     if (configsToMerge.length) {
       payloadConfig = await this.mergeConfigs({
         configs: configsToMerge,
@@ -597,7 +813,8 @@ export class LangGraphAgent extends AbstractAgent {
       this.shapePayloadConfig(payloadConfig);
 
     const payload = {
-      ...(input.forwardedProps ?? {}),
+      ...this.clientRunProps(forwardedProps).restProps,
+      ...(this.durability ? { durability: this.durability } : {}),
       input: this.langGraphDefaultMergeState(
         timeTravelCheckpoint.values,
         [messageCheckpoint],
@@ -669,7 +886,10 @@ export class LangGraphAgent extends AbstractAgent {
       (await this.client.threads.getState(thread.thread_id)) ??
       ({ values: {} } as ThreadState<State>);
     const agentStateMessages = agentState.values.messages ?? [];
-    const inputMessagesToLangchain = aguiMessagesToLangChain(messages);
+    const a2uiToolName = typeof forwardedProps?.injectA2UITool === "string" ? forwardedProps.injectA2UITool : "render_a2ui";
+    const inputMessagesToLangchain = preserveCompletedA2UIResults(
+      agentStateMessages, aguiMessagesToLangChain(messages), a2uiToolName,
+    );
     const stateValuesDiff = this.langGraphDefaultMergeState(
       { ...inputState, messages: agentStateMessages },
       inputMessagesToLangchain,
@@ -765,23 +985,84 @@ export class LangGraphAgent extends AbstractAgent {
       this.assistant.assistant_id,
     );
 
-    const mode =
+    let continueFromNode =
       !hasResume &&
       threadId &&
       this.activeRun!.nodeName != "__end__" &&
       this.activeRun!.nodeName
-        ? "continue"
-        : "start";
+        ? this.activeRun!.nodeName
+        : undefined;
 
-    if (mode === "continue") {
-      const nodeBefore = this.activeRun!.graphInfo.edges.find(
-        (e) => e.target === this.activeRun!.nodeName,
-      );
-      await this.client.threads.updateState(threadId, {
-        values: inputState,
-        asNode: nodeBefore?.source,
-      });
+    // A thread paused at an interrupt has nowhere to continue from: the
+    // request ends on that interrupt below (same order as the Python
+    // adapter, which checks interrupts first).
+    if (
+      continueFromNode &&
+      (agentState.tasks ?? []).some((task) => task.interrupts?.length)
+    ) {
+      continueFromNode = undefined;
     }
+
+    // The node name is a claim about where the thread stands. A continue does
+    // not act on that claim: it resumes only the nodes the thread itself has
+    // waiting (see below). The claim only decides between a continue and a
+    // new run, so a claim the thread's history does not back starts a new
+    // run (same rule as the Python adapter).
+    if (
+      continueFromNode &&
+      !(await this.ranInLatestStep(threadId, continueFromNode))
+    ) {
+      console.warn(
+        `[@ag-ui/langgraph] ignoring node name "${continueFromNode}": the thread's latest step did not run that node; starting a new run instead.`,
+      );
+      continueFromNode = undefined;
+    }
+
+    // A continue compares the client's state with the thread's on the
+    // channels of the graph's input schema, the same channels a new run would
+    // write (`getStreamPayloadInput`). With the schema unavailable there is
+    // nothing to compare against, so there is no continue either.
+    const inputKeys = this.activeRun!.schemaKeys?.input;
+    if (continueFromNode && !inputKeys) {
+      console.warn(
+        `[@ag-ui/langgraph] ignoring node name "${continueFromNode}": the graph's input schema is unavailable; starting a new run instead.`,
+      );
+      continueFromNode = undefined;
+    }
+    if (continueFromNode && inputKeys) {
+      const continueValues = filterObjectBySchemaKeys(inputState ?? {}, [
+        ...DEFAULT_SCHEMA_KEYS,
+        ...inputKeys,
+      ]);
+      // The nodes that ran before may have checked the input (a permission
+      // gate, say). Their decision holds only for the input they saw. If the
+      // request changes it (a new message, a changed channel), the run starts
+      // from START instead, so those nodes check the new input (same rule as
+      // the Python adapter).
+      const changedKeys = changedInputKeys(continueValues, agentState.values);
+      if (
+        stateValuesDiff.messages?.length &&
+        !changedKeys.includes("messages")
+      ) {
+        changedKeys.push("messages");
+      }
+      if (changedKeys.length > 0) {
+        console.warn(
+          `[@ag-ui/langgraph] ignoring node name "${continueFromNode}": the request changes ${changedKeys.join(", ")}, which the nodes before it have not seen; starting a new run instead.`,
+        );
+        continueFromNode = undefined;
+      }
+    }
+
+    // A continue resumes the thread as it stands: the run input is `null`
+    // (`getStreamPayloadInput`) and nothing is written first, so LangGraph
+    // runs only the tasks in the latest checkpoint's `next`. It cannot skip a
+    // node. (An `updateState` with `asNode` would mark the named node as
+    // finished and run its successors instead; with `durability: "exit"` the
+    // history check cannot tell whether that node really finished, so that
+    // write let a client run the nodes after a gate that had refused, or
+    // after a node that never ran.)
+    const mode = continueFromNode ? "continue" : "start";
 
     const payloadInput = getStreamPayloadInput({
       mode,
@@ -789,11 +1070,22 @@ export class LangGraphAgent extends AbstractAgent {
       schemaKeys: this.activeRun!.schemaKeys,
     });
 
+    // A late A2UI result must precede already-persisted user turns. Appending
+    // it through the messages reducer leaves the checkpoint invalid forever.
+    // Overwrite is atomic and retains every saved message, ID and result.
+    if (payloadInput && !hasResume && !(agentState.tasks ?? []).some((task) => task.interrupts?.length)) {
+      const repaired = recoverA2UIHistory(
+        agentStateMessages,
+        inputMessagesToLangchain,
+        a2uiToolName,
+      );
+      if (repaired) payloadInput.messages = { __overwrite__: repaired };
+    }
+
     let payloadConfig: LangGraphConfig | undefined;
-    const configsToMerge = [
-      this.assistantConfig,
-      forwardedProps?.config,
-    ].filter(Boolean) as LangGraphConfig[];
+    const configsToMerge = [this.assistantConfig].filter(
+      Boolean,
+    ) as LangGraphConfig[];
     if (configsToMerge.length) {
       payloadConfig = await this.mergeConfigs({
         configs: configsToMerge,
@@ -804,7 +1096,7 @@ export class LangGraphAgent extends AbstractAgent {
     // forwardedProps is optional on the input; the SSE-drop recovery now reaches
     // this continuation path (instead of returning early via regenerate), so guard
     // against an undefined value here rather than throwing on destructure.
-    const { command, ...restProps } = forwardedProps ?? {};
+    const { command, restProps } = this.clientRunProps(forwardedProps);
 
     // Collect interrupts from ALL tasks, not just tasks[0] (fixes #1409).
     // The SDK doesn't export a Task type, so we use `any` here.
@@ -837,6 +1129,7 @@ export class LangGraphAgent extends AbstractAgent {
 
     const payload: Record<string, unknown> = {
       ...restProps,
+      ...(this.durability ? { durability: this.durability } : {}),
       command: effectiveCommand,
       streamMode,
       input: payloadInput,
@@ -850,6 +1143,7 @@ export class LangGraphAgent extends AbstractAgent {
         type: EventType.RUN_STARTED,
         threadId,
         runId: input.runId,
+        protocolVersion: PROTOCOL_VERSION,
       });
       this.handleNodeChange(nodeNameInput);
 
@@ -890,6 +1184,7 @@ export class LangGraphAgent extends AbstractAgent {
     if (!stream) return;
     // Reset per-run tracking of emitted tool call IDs
     this.emittedToolCallStartIds = new Set<string>();
+    this.toolCallOwners = new Map<string, string>();
 
     let { streamResponse, state } = stream;
 
@@ -899,6 +1194,9 @@ export class LangGraphAgent extends AbstractAgent {
     // chunk, including a first subgraph event that arrives before values mode.
     let latestRootStateValues = state.values;
     let hasOrderedRootStateValues = true;
+    let rootValuesCanAdvanceBoundary = false;
+    let hasReturnedFromSubgraph = false;
+    const pendingSubgraphBoundarySteps = new Map<string, number>();
     let updatedState = state;
 
     try {
@@ -906,33 +1204,43 @@ export class LangGraphAgent extends AbstractAgent {
         type: EventType.RUN_STARTED,
         threadId,
         runId: this.activeRun!.id,
+        protocolVersion: PROTOCOL_VERSION,
       });
       this.handleNodeChange(nodeNameInput);
 
       for await (let streamResponseChunk of streamResponse) {
         // If a cancel was requested and we haven't sent it yet, try now.
-        if (
-          this.cancelRequested &&
-          !this.cancelSent &&
-          this.activeRun?.threadId &&
-          this.activeRun?.id
-        ) {
-          try {
-            await this.client.runs.cancel(
-              this.activeRun.threadId,
-              this.activeRun.id,
-            );
-          } catch (_) {
-            // Ignore cancellation errors
-          } finally {
-            this.cancelSent = true;
+        if (this.cancelRequested) {
+          // Only retry once LangGraph's own run id is in hand. Until the stream
+          // reports metadata.run_id, activeRun.id is the client-generated id,
+          // which LangGraph does not know: retrying it here would fire one
+          // guaranteed-404 request per chunk. The cancel for this run is sent
+          // at the metadata.run_id site below; this is its retry.
+          if (
+            !this.cancelSent &&
+            this.activeRun?.serverRunIdKnown &&
+            this.activeRun?.threadId &&
+            this.activeRun?.id
+          ) {
+            try {
+              await this.client.runs.cancel(
+                this.activeRun.threadId,
+                this.activeRun.id,
+              );
+              this.cancelSent = true;
+            } catch (_) {
+              // Leave cancelSent false rather than reporting a stop that never
+              // reached LangGraph. The next chunk retries.
+            }
           }
-          // Best-effort: ask iterator to close early
-          try {
-            // Many async iterables used for streaming implement return()
-            await (streamResponse as any)?.return?.();
-          } catch (_) {}
-          break;
+          if (this.cancelSent) {
+            // Best-effort: ask iterator to close early
+            try {
+              // Many async iterables used for streaming implement return()
+              await (streamResponse as any)?.return?.();
+            } catch (_) {}
+            break;
+          }
         }
 
         const subgraphsStreamEnabled =
@@ -978,7 +1286,8 @@ export class LangGraphAgent extends AbstractAgent {
             message: streamResponseChunk.data.message,
             rawEvent: streamResponseChunk,
           });
-          break;
+          this.activeRun = undefined;
+          return subscriber.complete();
         }
 
         if (streamResponseChunk.event === "updates") {
@@ -990,8 +1299,26 @@ export class LangGraphAgent extends AbstractAgent {
             ...latestStateValues,
             ...chunk.data,
           };
-          latestRootStateValues = chunk.data;
-          hasOrderedRootStateValues = true;
+          const preservesRootBoundaryShape = Object.keys(
+            latestRootStateValues ?? {},
+          ).every((key) =>
+            Object.prototype.hasOwnProperty.call(chunk.data, key),
+          );
+          // Before events-mode model streaming begins, `values` is the only
+          // ordered root boundary available. Once events-mode is active,
+          // multiplexed `values` can race ahead of the event currently being
+          // processed. A chain completion makes the next root `values` pulse a
+          // candidate, but subgraph multiplexing can still surface an empty or
+          // partial pulse. Only let a candidate replace the ordered boundary
+          // when it preserves every state channel already present there.
+          if (
+            !this.eventsStreamActive ||
+            (rootValuesCanAdvanceBoundary && preservesRootBoundaryShape)
+          ) {
+            latestRootStateValues = chunk.data;
+            hasOrderedRootStateValues = true;
+          }
+          rootValuesCanAdvanceBoundary = false;
           continue;
         } else if (
           subgraphsStreamEnabled &&
@@ -1028,28 +1355,61 @@ export class LangGraphAgent extends AbstractAgent {
         // ns format: "" | "node:uuid" | "node:uuid|inner:uuid"
         const ns: string = metadata.langgraph_checkpoint_ns ?? "";
         const nsRoot = ns.split("|")[0].split(":")[0];
+        if (
+          nsRoot &&
+          !ns.includes("|") &&
+          typeof metadata.langgraph_step === "number"
+        ) {
+          pendingSubgraphBoundarySteps.set(nsRoot, metadata.langgraph_step - 1);
+        }
         if (ns.includes("|") && nsRoot) this.subgraphs.add(nsRoot);
         const currentSubgraph =
           nsRoot && this.subgraphs.has(nsRoot) ? nsRoot : ROOT_SUBGRAPH_NAME;
 
         if (currentSubgraph !== this.currentSubgraph) {
           this.currentSubgraph = currentSubgraph;
-          const boundaryCheckpointStep =
-            currentSubgraph === ROOT_SUBGRAPH_NAME &&
-            typeof metadata.langgraph_step === "number"
+          const enteringSubgraph = currentSubgraph !== ROOT_SUBGRAPH_NAME;
+          const boundaryCheckpointStep = enteringSubgraph
+            ? pendingSubgraphBoundarySteps.get(currentSubgraph)
+            : typeof metadata.langgraph_step === "number"
               ? metadata.langgraph_step - 1
               : undefined;
+          // The run's durability, which decides when its checkpoints are
+          // saved. It is the operator's: the run never gets a client
+          // `forwardedProps.durability`, so the adapter must not read one.
+          const durability = this.durability ?? "async";
+          // Root values and event callbacks are multiplexed independently. A
+          // future values pulse can therefore arrive before the first nested
+          // callback reveals that an outer node is a subgraph. When the outer
+          // root step is known, its checkpoint is the causal pre-entry state;
+          // prefer it over an arrival-ordered values cache. Exit durability has
+          // no mid-run checkpoint, so it keeps using the ordered cache.
+          const shouldReadEntryCheckpoint =
+            enteringSubgraph &&
+            boundaryCheckpointStep !== undefined &&
+            durability !== "exit";
           latestStateValues = await this.getStateAndMessagesSnapshots(
             threadId,
             latestRootStateValues,
-            hasOrderedRootStateValues,
+            shouldReadEntryCheckpoint ? false : hasOrderedRootStateValues,
             boundaryCheckpointStep,
-            input.forwardedProps?.durability ?? "async",
+            durability,
           );
-          // A root values snapshot describes the boundary that follows it. Do
-          // not reuse it after crossing that boundary: a subgraph may commit
-          // newer state before the next root values event arrives.
-          hasOrderedRootStateValues = false;
+          if (enteringSubgraph) {
+            pendingSubgraphBoundarySteps.delete(currentSubgraph);
+          }
+          if (currentSubgraph === ROOT_SUBGRAPH_NAME) {
+            // A checkpoint-selected root boundary is ordered by construction
+            // and can seed the next subgraph even when no root node runs in
+            // between.
+            latestRootStateValues = latestStateValues;
+            hasOrderedRootStateValues = true;
+            hasReturnedFromSubgraph = true;
+          } else {
+            // Do not reuse a root boundary after entering a subgraph. The next
+            // root boundary or root on_chain_end output will advance it.
+            hasOrderedRootStateValues = false;
+          }
         }
 
         // Set server-assigned run id as soon as available
@@ -1067,10 +1427,11 @@ export class LangGraphAgent extends AbstractAgent {
                 this.activeRun.threadId!,
                 this.activeRun.id,
               );
-            } catch (_) {
-              // Ignore cancellation errors
-            } finally {
               this.cancelSent = true;
+            } catch (_) {
+              // Leave cancelSent false so the check at the top of the stream
+              // loop retries on the next chunk rather than reporting a stop
+              // that never reached LangGraph.
             }
           }
         }
@@ -1090,9 +1451,10 @@ export class LangGraphAgent extends AbstractAgent {
         // LangGraph JS doesn't emit `values` chunks with the latest state between
         // tool execution and run end, so without this update, intermediate
         // STATE_SNAPSHOTs go stale after a tool Command updates state.
-        // A root on_chain_end also advances the ordered root cache: when values
-        // mode is omitted, the next subgraph boundary snapshots straight from
-        // that cache, so it must carry the same merged output.
+        // Preserve legacy first-entry seeding before model streaming begins.
+        // After a subgraph returns, only reduced values or a checkpoint may
+        // advance its root boundary; callback outputs remain provisional even
+        // when the graph never emits a model-stream callback.
         if (
           eventType === LangGraphEventTypes.OnChainEnd &&
           chunkData.data?.output != null
@@ -1116,13 +1478,35 @@ export class LangGraphAgent extends AbstractAgent {
           }
           if (outputUpdate) {
             latestStateValues = { ...latestStateValues, ...outputUpdate };
-            if (currentSubgraph === ROOT_SUBGRAPH_NAME) {
+            if (
+              currentSubgraph === ROOT_SUBGRAPH_NAME &&
+              !this.eventsStreamActive &&
+              !hasReturnedFromSubgraph
+            ) {
               latestRootStateValues = {
                 ...latestRootStateValues,
                 ...outputUpdate,
               };
+              hasOrderedRootStateValues = true;
             }
           }
+        }
+        if (eventType === LangGraphEventTypes.OnChainEnd) {
+          if (
+            currentSubgraph === ROOT_SUBGRAPH_NAME &&
+            (this.eventsStreamActive || hasReturnedFromSubgraph)
+          ) {
+            // The root step has advanced, but after model streaming or a prior
+            // subgraph return its callback output is only an update. Until
+            // reduced values arrive, force the next subgraph boundary to read
+            // committed state instead of treating that update as a snapshot.
+            hasOrderedRootStateValues = false;
+          }
+          // `values` carries the fully reduced root state for a completed graph
+          // step. Before a chain completes it may race ahead of events-mode,
+          // but after completion it is the authoritative boundary and must
+          // replace provisional node-output updates.
+          rootValuesCanAdvanceBoundary = true;
         }
 
         if (
@@ -1325,6 +1709,35 @@ export class LangGraphAgent extends AbstractAgent {
     );
   }
 
+  /**
+   * Remember which assistant message made each of `output`'s tool calls.
+   *
+   * OnChatModelEnd is the one point every model call passes through, whether or
+   * not it streamed. OnToolEnd reads the owner back to name the parent of a
+   * call it has to announce itself; before this it named the tool result's id,
+   * which a ToolMessage usually lacks, so clients hung the call on a stand-in
+   * message no snapshot recognises. The output arrives either as a plain
+   * message dict or LangChain-serialized (`{ lc, kwargs }`). A call id seen
+   * twice in a run belongs to the later message.
+   */
+  private recordToolCallOwners(output: any): void {
+    const message = output?.lc && output?.kwargs ? output.kwargs : output;
+    const messageId = message?.id;
+    const toolCalls = message?.tool_calls;
+    if (
+      typeof messageId !== "string" ||
+      !messageId ||
+      !Array.isArray(toolCalls)
+    ) {
+      return;
+    }
+    for (const toolCall of toolCalls) {
+      if (toolCall?.id) {
+        this.toolCallOwners.set(toolCall.id, messageId);
+      }
+    }
+  }
+
   handleSingleEvent(event: any): void {
     // messages-tuple data arrives as [AIMessageChunk, metadata] arrays,
     // not objects with an .event property like events-mode data.
@@ -1372,7 +1785,12 @@ export class LangGraphAgent extends AbstractAgent {
             predictStateTool.tool === toolCallData?.name,
         );
 
-        const isToolCallStartEvent = !hasCurrentStream && toolCallData?.name;
+        let isToolCallStartEvent =
+          toolCallData?.name &&
+          (!hasCurrentStream ||
+            (currentStream?.toolCallId &&
+              toolCallData.id &&
+              toolCallData.id !== currentStream.toolCallId));
         const isToolCallArgsEvent =
           hasCurrentStream && currentStream?.toolCallId && toolCallData?.args;
         const isToolCallEndEvent =
@@ -1461,10 +1879,27 @@ export class LangGraphAgent extends AbstractAgent {
           if (resolved) {
             this.messagesInProcess[this.activeRun!.id] = null;
           }
-          break;
+          // The chunk that ends streamed text can also open a tool call: Anthropic
+          // streams the `tool_use` block of a message right after its text block.
+          // Fall through to the tool-call start below instead of dropping the call
+          // and every argument chunk that follows it (the Python adapter already
+          // handles this transition).
+          if (!toolCallData?.name) break;
+          isToolCallStartEvent = true;
+          this.activeRun!.hasFunctionStreaming = true;
         }
 
         if (isToolCallStartEvent && shouldEmitToolCalls) {
+          if (currentStream?.toolCallId) {
+            const resolved = this.dispatchEvent({
+              type: EventType.TOOL_CALL_END,
+              toolCallId: currentStream.toolCallId,
+              rawEvent: event,
+            });
+            if (resolved) {
+              this.messagesInProcess[this.activeRun!.id] = null;
+            }
+          }
           const resolved = this.dispatchEvent({
             type: EventType.TOOL_CALL_START,
             toolCallId: toolCallData.id,
@@ -1479,6 +1914,14 @@ export class LangGraphAgent extends AbstractAgent {
               toolCallId: toolCallData.id,
               toolCallName: toolCallData.name,
             });
+            if (toolCallData.args) {
+              this.dispatchEvent({
+                type: EventType.TOOL_CALL_ARGS,
+                toolCallId: toolCallData.id,
+                delta: toolCallData.args,
+                rawEvent: event,
+              });
+            }
           }
           break;
         }
@@ -1524,6 +1967,7 @@ export class LangGraphAgent extends AbstractAgent {
 
         break;
       case LangGraphEventTypes.OnChatModelEnd:
+        this.recordToolCallOwners(event.data?.output);
         if (this.getMessageInProgress(this.activeRun!.id)?.toolCallId) {
           const resolved = this.dispatchEvent({
             type: EventType.TOOL_CALL_END,
@@ -1612,6 +2056,12 @@ export class LangGraphAgent extends AbstractAgent {
         break;
       case LangGraphEventTypes.OnToolEnd:
         let toolCallOutput = event.data?.output;
+        // Like the chat-model outputs recordToolCallOwners reads, a tool's
+        // ToolMessage can arrive LangChain-serialized; its fields are under
+        // `kwargs`, so `tool_call_id` would otherwise look missing.
+        if (toolCallOutput?.lc && toolCallOutput?.kwargs) {
+          toolCallOutput = toolCallOutput.kwargs;
+        }
 
         // Command from within a tool. We need to grab result from the tool result message
         if (
@@ -1643,7 +2093,9 @@ export class LangGraphAgent extends AbstractAgent {
                   type: EventType.TOOL_CALL_START,
                   toolCallId: message.tool_call_id,
                   toolCallName: message.name ?? "",
-                  parentMessageId: message.id,
+                  parentMessageId: this.toolCallOwners.get(
+                    message.tool_call_id,
+                  ),
                   rawEvent: event,
                 });
                 this.dispatchEvent({
@@ -1673,6 +2125,24 @@ export class LangGraphAgent extends AbstractAgent {
           break;
         }
 
+        // Only a ToolMessage-shaped output names the tool call it answers.
+        // A tool invoked outside ToolNode can end with undefined, a string or
+        // a list; reading `tool_call_id` off those either threw (undefined)
+        // or emitted tool events with no id. Skip them, as the Python
+        // integration does (#1072).
+        if (
+          typeof toolCallOutput !== "object" ||
+          toolCallOutput === null ||
+          typeof toolCallOutput.tool_call_id !== "string"
+        ) {
+          console.warn(
+            `[LangGraphAgent] Skipping on_tool_end output without a tool_call_id for tool "${event.name}".`,
+          );
+          this.activeRun!.modelMadeToolCall = false;
+          this.activeRun!.hasFunctionStreaming = false;
+          break;
+        }
+
         // Emit TOOL_CALL_START + ARGS + END for tool calls that were not
         // already handled by the streaming path. Uses emittedToolCallStartIds
         // to avoid duplicates from parallel tool calls, and the durable
@@ -1686,7 +2156,9 @@ export class LangGraphAgent extends AbstractAgent {
             type: EventType.TOOL_CALL_START,
             toolCallId: toolCallOutput.tool_call_id,
             toolCallName: toolCallOutput.name,
-            parentMessageId: toolCallOutput.id,
+            parentMessageId: this.toolCallOwners.get(
+              toolCallOutput.tool_call_id,
+            ),
             rawEvent: event,
           });
           this.dispatchEvent({
@@ -1747,8 +2219,25 @@ export class LangGraphAgent extends AbstractAgent {
   private handleMessagesTupleEvent(data: any[]) {
     const chunk = data[0];
 
-    // Skip non-AI chunks (e.g., tool result messages, human messages)
-    if (chunk.type && chunk.type !== "AIMessageChunk") return;
+    // Skip non-AI chunks (e.g., tool result messages, human messages).
+    //
+    // The two runtimes spell an assistant chunk differently and a graph served
+    // by either one reaches this handler, so both spellings have to pass.
+    // Python declares `type: Literal["AIMessageChunk"]` on AIMessageChunk while
+    // its parent AIMessage declares "ai"; JavaScript keeps "ai" on the chunk
+    // class too and exposes "AIMessageChunk" only through lc_name(). Matching
+    // one spelling alone drops every tuple produced by the other runtime.
+    // "generic" passes for the same reason langchainMessagesToAgui folds it
+    // into the assistant branch: LangGraph emits it for non-chat models that
+    // set no more specific type.
+    if (
+      chunk.type &&
+      chunk.type !== "ai" &&
+      chunk.type !== "AIMessageChunk" &&
+      chunk.type !== "generic"
+    ) {
+      return;
+    }
 
     const content =
       typeof chunk.content === "string"
@@ -1757,7 +2246,25 @@ export class LangGraphAgent extends AbstractAgent {
           ? chunk.content.find((c: any) => c.type === "text")?.text
           : null;
     const toolCallChunks = chunk.tool_call_chunks;
-    const isFinished = chunk.response_metadata?.finish_reason === "stop";
+    // A turn is over when the provider says so, and the providers disagree on
+    // both the name and the place. OpenAI reports finish_reason in
+    // response_metadata. Anthropic reports stop_reason instead, and puts it in
+    // response_metadata through the Python integration but in
+    // additional_kwargs through the JavaScript one, whose message_delta branch
+    // spreads the whole delta there and builds response_metadata by hand
+    // without it.
+    //
+    // The value is not examined: "stop", "tool_calls" and "tool_use" all end
+    // the turn. Reading one field alone left a tool-call turn sitting in
+    // messagesInProcess, so its TOOL_CALL_END was never emitted and the text
+    // of the following turn streamed against a message that had never been
+    // started. The events-mode path reads its own field the same way, on
+    // presence rather than value.
+    const isFinished = Boolean(
+      chunk.response_metadata?.finish_reason ??
+        chunk.response_metadata?.stop_reason ??
+        chunk.additional_kwargs?.stop_reason,
+    );
     const currentStream = this.getMessageInProgress(this.activeRun!.id);
 
     // Handle tool call chunks
@@ -1853,9 +2360,40 @@ export class LangGraphAgent extends AbstractAgent {
     return buildLgCommandResumeFromAgui(entries);
   }
 
+  public async runAgent(
+    ...args: Parameters<AbstractAgent["runAgent"]>
+  ): ReturnType<AbstractAgent["runAgent"]> {
+    try {
+      return await super.runAgent(...args);
+    } finally {
+      // runAgentStream consumes a pre-stream stop, but it is only reached once
+      // the run gets that far. A run that fails earlier (a throwing
+      // onInitialize or middleware) would otherwise leave the flag set and
+      // cancel the next run.
+      this.abortBeforeStreamOpen = false;
+    }
+  }
+
+  public async connectAgent(
+    ...args: Parameters<AbstractAgent["connectAgent"]>
+  ): ReturnType<AbstractAgent["connectAgent"]> {
+    try {
+      return await super.connectAgent(...args);
+    } finally {
+      this.abortBeforeStreamOpen = false;
+    }
+  }
+
   // Request cancellation of the current run via LangGraph Platform SDK
   public abortRun() {
     this.cancelRequested = true;
+    if (this.isRunning && !this.activeRun) {
+      // The run has begun but its LangGraph stream has not opened yet, so
+      // there is nothing to cancel and no loop to observe cancelRequested.
+      // Hand the stop to runAgentStream. Guarded on isRunning so a stop that
+      // arrives after a run has already finished cannot kill the next one.
+      this.abortBeforeStreamOpen = true;
+    }
     const threadId = this.activeRun?.threadId;
     const runId = this.activeRun?.id;
     if (threadId && runId && !this.cancelSent) {
@@ -2137,10 +2675,10 @@ export class LangGraphAgent extends AbstractAgent {
       const outputSchema = Object.keys(graphSchema.output_schema.properties);
 
       return {
-        input:
-          inputSchema && inputSchema.length
-            ? [...inputSchema, ...this.constantSchemaKeys]
-            : null,
+        // An empty input schema is an empty allowlist (only the adapter's
+        // constant keys), not an unavailable one: `null` would let every
+        // client key through.
+        input: [...inputSchema, ...this.constantSchemaKeys],
         output:
           outputSchema && outputSchema.length
             ? [...outputSchema, ...this.constantSchemaKeys]

@@ -13,6 +13,8 @@ import '../sse/sse_message.dart';
 import '../types/types.dart';
 import 'config.dart';
 import 'errors.dart';
+import 'stream_adapter_boundary.dart';
+import 'subagent_sequence.dart';
 import 'validators.dart';
 
 /// Main client for interacting with AG-UI servers.
@@ -45,6 +47,12 @@ class AgUiClient {
   final Map<String, SseClient> _activeStreams = {};
   final Map<String, CancelToken> _requestTokens = {};
 
+  /// Creates a client with optional transport and codec overrides.
+  ///
+  /// An injected [streamAdapter] receives each decoded JSON event object
+  /// separately, including entries in SSE batches. It must return exactly one
+  /// event for each object. The client preserves batch order and validates each
+  /// returned event against its corresponding wire object before delivery.
   AgUiClient({
     required this.config,
     http.Client? httpClient,
@@ -54,7 +62,8 @@ class AgUiClient {
   })  : _httpClient = httpClient ?? http.Client(),
         _encoder = encoder ?? const codec.Encoder(),
         _decoder = decoder ?? const codec.Decoder(),
-        _streamAdapter = streamAdapter ?? EventStreamAdapter();
+        _streamAdapter =
+            bindClientStreamAdapter(streamAdapter ?? EventStreamAdapter());
 
   /// Run an agent with the given input and stream the response events.
   ///
@@ -79,21 +88,27 @@ class AgUiClient {
     SimpleRunAgentInput input, {
     CancelToken? cancelToken,
   }) {
-    // Validate inputs
-    Validators.validateUrl(config.baseUrl, 'baseUrl');
-    Validators.requireNonEmpty(endpoint, 'endpoint');
+    return _runAgentInternal(
+      _resolveEndpoint(endpoint),
+      input,
+      cancelToken: cancelToken,
+    );
+  }
 
-    // Tighten the scheme test: `startsWith('http')` would accept httpfoo://
-    // and also skips the Validators.validateUrl defense-in-depth applied to
-    // config.baseUrl above. Run the same check for caller-supplied full URLs.
-    final isAbsolute =
-        endpoint.startsWith('http://') || endpoint.startsWith('https://');
-    if (isAbsolute) {
-      Validators.validateUrl(endpoint, 'endpoint');
-    }
-    final fullEndpoint = isAbsolute ? endpoint : '${config.baseUrl}/$endpoint';
-
-    return _runAgentInternal(fullEndpoint, input, cancelToken: cancelToken);
+  /// Run an agent with a canonical [RunAgentInput].
+  ///
+  /// Preserves arbitrary JSON shapes for `state` and `forwardedProps`, uses
+  /// the caller's identifiers, and carries typed interrupt responses.
+  Stream<BaseEvent> runAgentInput(
+    String endpoint,
+    RunAgentInput input, {
+    CancelToken? cancelToken,
+  }) {
+    return _runCanonicalAgentInternal(
+      _resolveEndpoint(endpoint),
+      input,
+      cancelToken: cancelToken,
+    );
   }
 
   /// Run the agentic chat agent.
@@ -165,18 +180,43 @@ class AgUiClient {
     CancelToken? cancelToken,
   }) async* {
     final runId = input.runId ?? _generateRunId();
+    _validateRunAgentInput(input);
+    yield* _runEncodedAgent(
+      endpoint,
+      runId,
+      () => _encoder.encodeRunAgentInput(input),
+      cancelToken: cancelToken,
+    );
+  }
+
+  Stream<BaseEvent> _runCanonicalAgentInternal(
+    String endpoint,
+    RunAgentInput input, {
+    CancelToken? cancelToken,
+  }) async* {
+    _validateCanonicalRunAgentInput(input);
+    yield* _runEncodedAgent(
+      endpoint,
+      input.runId,
+      () => _encoder.encodeCanonicalRunAgentInput(input),
+      cancelToken: cancelToken,
+    );
+  }
+
+  /// Shared HTTP/SSE lifecycle for already selected input encoders.
+  Stream<BaseEvent> _runEncodedAgent(
+    String endpoint,
+    String runId,
+    Map<String, dynamic> Function() encodeInput, {
+    CancelToken? cancelToken,
+  }) async* {
     cancelToken ??= CancelToken();
 
-    // Validate BEFORE registering in _requestTokens so a caller-supplied
-    // bad runId (empty, over-length, control chars) never enters the map.
-    _validateRunAgentInput(input);
-
     // Reject a caller-supplied runId that collides with an in-flight run.
-    // `putIfAbsent` collapses the check-then-insert into a single map
-    // operation, eliminating the cross-tick race window that would exist
-    // between a `containsKey` check and the subsequent `[]=` assignment.
-    final existing = _requestTokens.putIfAbsent(runId, () => cancelToken!);
-    if (!identical(existing, cancelToken)) {
+    // This code runs synchronously until the first await, so checking and
+    // registering cannot interleave with another stream subscription. Reject
+    // every existing ID, including callers that reuse the same token object.
+    if (_requestTokens.containsKey(runId)) {
       throw ValidationError(
         'Duplicate runId "$runId": another run with the same id is in flight',
         field: 'runId',
@@ -184,6 +224,7 @@ class AgUiClient {
         value: runId,
       );
     }
+    _requestTokens[runId] = cancelToken;
 
     try {
       // Send POST request with RunAgentInput
@@ -191,10 +232,15 @@ class AgUiClient {
       headers['Content-Type'] = 'application/json';
       headers.putIfAbsent('Accept', () => 'text/event-stream');
 
+      // Custom encoders may translate an explicit wire ID. Keep cancellation
+      // keyed by the caller's local ID, but correlate terminals with the body.
+      final body = <String, dynamic>{'runId': runId, ...encodeInput()};
+      final encodedRunId = body['runId'];
+      final expectedRunId = encodedRunId is String ? encodedRunId : runId;
       final uri = Uri.parse(endpoint);
       final request = http.Request('POST', uri)
         ..headers.addAll(headers)
-        ..body = json.encode(_encoder.encodeRunAgentInput(input));
+        ..body = json.encode(body);
 
       // Send with timeout and cancellation support
       final streamedResponse = await _sendWithCancellation(
@@ -222,14 +268,27 @@ class AgUiClient {
       );
       _activeStreams[runId] = sseClient;
 
-      // Parse SSE from response stream
+      final requestedTerminal = Completer<void>();
       final sseStream = sseClient.parseStream(
-        streamedResponse.stream,
+        _readResponseBytes(
+          streamedResponse.stream,
+          cancelToken,
+          endpoint,
+          requestedTerminal.future,
+        ),
         headers: streamedResponse.headers,
       );
-
-      // Transform to AG-UI events
-      yield* _transformSseStream(sseStream, runId);
+      yield* _transformSseStream(
+        sseStream,
+        expectedRunId,
+        cancelToken,
+        endpoint,
+        () {
+          if (!requestedTerminal.isCompleted) {
+            requestedTerminal.complete();
+          }
+        },
+      );
     } on AgUiError {
       rethrow;
     } on TimeoutException {
@@ -255,13 +314,10 @@ class AgUiClient {
 
   /// Send request with cancellation support.
   ///
-  /// **Known limitation**: cancellation only drops the response at the
-  /// Dart completer level — the underlying HTTP connection is NOT aborted.
-  /// The `http.Client` interface does not expose per-request abort; closing
-  /// the shared `_httpClient` would affect all concurrent requests. In
-  /// practice the OS/server timeout eventually cleans up the socket. A
-  /// future refactor to per-request `IOClient` instances could add true
-  /// abort support.
+  /// This cancels the header wait, not dispatch: send starts before the token
+  /// listener, so an already-cancelled token can still initiate a POST.
+  /// SSE response reading observes cancellation separately. HTTP error-body
+  /// collection happens before that token-aware subscription.
   ///
   /// Late-arriving responses or errors from the HTTP future after
   /// cancellation are silently swallowed by the `onError` handler below
@@ -323,6 +379,79 @@ class AgUiClient {
     return completer.future;
   }
 
+  /// Own SSE response cancellation and the absolute post-terminal drain bound.
+  /// Normal transport EOF completes immediately. Heartbeats do not reset the
+  /// configured bound once the requested run has delivered its terminal event.
+  Stream<List<int>> _readResponseBytes(
+    Stream<List<int>> source,
+    CancelToken token,
+    String endpoint,
+    Future<void> requestedTerminal,
+  ) {
+    late final StreamController<List<int>> controller;
+    StreamSubscription<List<int>>? subscription;
+    Timer? drainTimer;
+    var stopped = false;
+
+    Future<void> stop([Object? error]) async {
+      if (stopped) {
+        return;
+      }
+      stopped = true;
+      drainTimer?.cancel();
+      if (error != null) {
+        controller.addError(error);
+      }
+      await subscription?.cancel();
+      await controller.close();
+    }
+
+    controller = StreamController<List<int>>(
+      onListen: () {
+        subscription = source.listen(
+          (bytes) {
+            if (!stopped && !token.isCancelled) {
+              controller.add(bytes);
+            }
+          },
+          onError: (Object error, StackTrace stack) {
+            if (!stopped && !token.isCancelled) {
+              controller.addError(error, stack);
+            }
+          },
+          onDone: () {
+            if (!stopped && !token.isCancelled) {
+              stopped = true;
+              drainTimer?.cancel();
+              unawaited(controller.close());
+            }
+          },
+        );
+        unawaited(
+          token.onCancel.then((_) => stop(
+                CancellationError('Request was cancelled', operation: endpoint),
+              )),
+        );
+        unawaited(
+          requestedTerminal.then((_) {
+            if (!stopped) {
+              drainTimer =
+                  Timer(config.connectionTimeout, () => unawaited(stop()));
+            }
+          }),
+        );
+      },
+      onPause: () => subscription?.pause(),
+      onResume: () => subscription?.resume(),
+      onCancel: () async {
+        stopped = true;
+        drainTimer?.cancel();
+        await subscription?.cancel();
+      },
+    );
+    return controller.stream;
+  }
+
   /// Cancel an active agent run
   Future<void> cancelRun(String runId) async {
     // Cancel the request token if it exists
@@ -337,14 +466,19 @@ class AgUiClient {
 
   /// Transform SSE messages to typed AG-UI events.
   ///
-  /// Lifecycle note: `_runAgentInternal` owns the `runId`/`SseClient` pair
+  /// Lifecycle note: `_runEncodedAgent` owns the `runId`/`SseClient` pair
   /// and calls `_closeStream` in its own `finally` block. This method does
   /// NOT clean up — do not add a `finally` here to avoid a redundant second
   /// `_closeStream` call.
   Stream<BaseEvent> _transformSseStream(
     Stream<SseMessage> sseStream,
-    String runId,
+    String expectedRunId,
+    CancelToken cancelToken,
+    String endpoint,
+    void Function() onRequestedTerminal,
   ) async* {
+    String? activeRunId;
+    final subagents = SubagentSequence();
     await for (final message in sseStream) {
       if (message.data == null || message.data!.isEmpty) {
         continue;
@@ -364,26 +498,42 @@ class AgUiClient {
         // Use the stream adapter to convert to typed events
         final events = _streamAdapter.adaptJsonToEvents(jsonData);
 
-        for (final event in events) {
+        for (var index = 0; index < events.length; index++) {
+          final event = events[index];
+          // A byte chunk can already contain several events when cancelled.
+          if (cancelToken.isCancelled) {
+            throw CancellationError(
+              'Request was cancelled',
+              operation: endpoint,
+            );
+          }
+          final wire = jsonData is List ? jsonData[index] : jsonData;
+          subagents.validate(event, wire as Map<String, dynamic>);
+          if (event is RunStartedEvent) {
+            activeRunId = event.runId;
+          }
+          if ((event is RunFinishedEvent && event.runId == expectedRunId) ||
+              (event is RunErrorEvent && activeRunId == expectedRunId)) {
+            onRequestedTerminal();
+          }
+          // Keep the last started ID after RUN_FINISHED: an allowed late
+          // RUN_ERROR belongs to that run until another RUN_STARTED arrives.
           yield event;
         }
-      } on AGUIError catch (e) {
-        // Re-throw any AG-UI error (AGUIValidationError, EncoderError,
-        // AgUiError, …) unchanged so field info is preserved. The former
-        // `on AgUiError` clause silently wrapped AGUIValidationError (which
-        // extends AGUIError but not AgUiError) as a generic DecodingError,
-        // discarding the structured field path.
-        yield* Stream.error(e);
+      } on AGUIError {
+        // Throwing terminates the run even when a listener handles errors.
+        // Preserve the decoder's indexed, cipher-safe diagnostic unchanged.
+        rethrow;
       } catch (e) {
         // Wrap other errors
-        yield* Stream.error(DecodingError(
+        throw DecodingError(
           'Failed to decode SSE message',
           field: 'message.data',
           expectedType: 'BaseEvent',
           // Avoid forwarding the raw payload — may contain encryptedValue.
           actualValue: '<${message.data?.length ?? 0} chars>',
           cause: e,
-        ));
+        );
       }
     }
   }
@@ -516,66 +666,90 @@ class AgUiClient {
     }
 
     if (input.parentRunId != null) {
-      Validators.requireNonEmpty(input.parentRunId!, 'parentRunId');
+      Validators.requireNonEmpty(input.parentRunId, 'parentRunId');
     }
 
     // Validate messages using an exhaustive sealed switch so every concrete
     // subtype is explicitly covered. A partial `is UserMessage` check implied
     // validation coverage that didn't exist — this makes the boundary clear.
     if (input.messages != null) {
-      final seenMessageIds = <String>{};
-      for (final message in input.messages!) {
-        // `Message.id` is declared nullable (to accommodate inbound
-        // MESSAGES_SNAPSHOT payloads where the server may omit the field),
-        // but outbound messages MUST carry a non-empty id: the server uses
-        // it as the stable identity key for conversation history.
-        // `requireNonEmpty` rejects both null and empty-string.
-        Validators.requireNonEmpty(message.id, 'message.id');
-        if (!seenMessageIds.add(message.id!)) {
-          throw ValidationError(
-            'Duplicate message.id "${message.id}"',
-            field: 'message.id',
-            constraint: 'unique-id',
-            value: message.id,
-          );
-        }
-        switch (message) {
-          case UserMessage():
-            Validators.validateUserMessageContent(message.messageContent);
-          case AssistantMessage(:final content, :final toolCalls):
-            // content is String? on AssistantMessage (all other subtypes have
-            // non-nullable content) — guard avoids passing null to
-            // validateMessageContent on valid assistant messages that omit it.
-            if (content != null) Validators.validateMessageContent(content);
-            if (toolCalls != null) {
-              final seenToolCallIds = <String>{};
-              for (final tc in toolCalls) {
-                if (!seenToolCallIds.add(tc.id)) {
-                  throw ValidationError(
-                    'Duplicate toolCall.id "${tc.id}" within AssistantMessage',
-                    field: 'toolCall.id',
-                    constraint: 'unique-within-message',
-                    value: tc.id,
-                  );
-                }
+      _validateMessages(input.messages!);
+    }
+  }
+
+  void _validateCanonicalRunAgentInput(RunAgentInput input) {
+    Validators.validateThreadId(input.threadId);
+    Validators.validateRunId(input.runId);
+    if (input.parentRunId != null) {
+      Validators.requireNonEmpty(input.parentRunId, 'parentRunId');
+    }
+    _validateMessages(input.messages);
+  }
+
+  void _validateMessages(Iterable<Message> messages) {
+    final seenMessageIds = <String>{};
+    for (final message in messages) {
+      // `Message.id` is declared nullable (to accommodate inbound
+      // MESSAGES_SNAPSHOT payloads where the server may omit the field),
+      // but outbound messages MUST carry a non-empty id: the server uses
+      // it as the stable identity key for conversation history.
+      // `requireNonEmpty` rejects both null and empty-string.
+      Validators.requireNonEmpty(message.id, 'message.id');
+      if (!seenMessageIds.add(message.id!)) {
+        throw ValidationError(
+          'Duplicate message.id "${message.id}"',
+          field: 'message.id',
+          constraint: 'unique-id',
+          value: message.id,
+        );
+      }
+      switch (message) {
+        case UserMessage():
+          Validators.validateUserMessageContent(message.messageContent);
+        case AssistantMessage(:final content, :final toolCalls):
+          // content is String? on AssistantMessage (all other subtypes have
+          // non-nullable content) — guard avoids passing null to
+          // validateMessageContent on valid assistant messages that omit it.
+          if (content != null) Validators.validateMessageContent(content);
+          if (toolCalls != null) {
+            final seenToolCallIds = <String>{};
+            for (final tc in toolCalls) {
+              if (!seenToolCallIds.add(tc.id)) {
+                throw ValidationError(
+                  'Duplicate toolCall.id "${tc.id}" within AssistantMessage',
+                  field: 'toolCall.id',
+                  constraint: 'unique-within-message',
+                  value: tc.id,
+                );
               }
             }
-          case DeveloperMessage(:final content):
-            Validators.validateMessageContent(content);
-          case SystemMessage(:final content):
-            Validators.validateMessageContent(content);
-          case ToolMessage(:final content):
-            Validators.validateMessageContent(content);
-          case ReasoningMessage(:final content):
-            // content is String? on ReasoningMessage (optional reasoning text)
-            if (content != null) Validators.validateMessageContent(content);
-          case ActivityMessage():
-            // ActivityMessage carries structured activityContent (Map), not
-            // a string content field — nothing to validate here.
-            break;
-        }
+          }
+        case DeveloperMessage(:final content):
+          Validators.validateMessageContent(content);
+        case SystemMessage(:final content):
+          Validators.validateMessageContent(content);
+        case ToolMessage(:final content):
+          Validators.validateMessageContent(content);
+        case ReasoningMessage(:final content):
+          // content is String? on ReasoningMessage (optional reasoning text)
+          if (content != null) Validators.validateMessageContent(content);
+        case ActivityMessage():
+          // ActivityMessage carries structured activityContent (Map), not
+          // a string content field — nothing to validate here.
+          break;
       }
     }
+  }
+
+  String _resolveEndpoint(String endpoint) {
+    Validators.validateUrl(config.baseUrl, 'baseUrl');
+    Validators.requireNonEmpty(endpoint, 'endpoint');
+    final isAbsolute =
+        endpoint.startsWith('http://') || endpoint.startsWith('https://');
+    if (isAbsolute) {
+      Validators.validateUrl(endpoint, 'endpoint');
+    }
+    return isAbsolute ? endpoint : '${config.baseUrl}/$endpoint';
   }
 
   /// Lazily initialized secure RNG, shared across all `_generateRunId`
@@ -644,14 +818,13 @@ class AgUiClient {
 /// **One-shot contract**: a [CancelToken] must be used with exactly ONE
 /// request. Once [cancel] is called the token is permanently cancelled —
 /// passing the same token to a second [AgUiClient.runAgent] call will
-/// cause that call to see [isCancelled] as `true` immediately and
-/// complete with a [CancellationError] before the HTTP request is sent.
+/// completes that call with a [CancellationError]. It can still initiate the
+/// POST before cancellation is observed; check [isCancelled] before calling
+/// if dispatch itself must be avoided.
 ///
-/// **Listener accumulation**: [_sendWithCancellation] attaches a single
-/// `.then` handler to [onCancel] per request via [unawaited]. Because
-/// [CancelToken] is one-shot (one request, one cancel), the handler is
-/// never re-attached across multiple calls, so no listener accumulation
-/// occurs as long as the one-shot contract is honored.
+/// The client observes [onCancel] once while awaiting headers and once while
+/// reading response bytes. It does not attach listeners per event. A finished
+/// response ignores later cancellation of its one-shot token.
 class CancelToken {
   final _completer = Completer<void>();
   bool _isCancelled = false;
@@ -681,6 +854,7 @@ class SimpleRunAgentInput {
   final Map<String, dynamic>? config;
   final Map<String, dynamic>? metadata;
   final dynamic forwardedProps;
+  final List<ResumeEntry>? resume;
 
   const SimpleRunAgentInput({
     this.threadId,
@@ -693,6 +867,7 @@ class SimpleRunAgentInput {
     this.config,
     this.metadata,
     this.forwardedProps,
+    this.resume,
   });
 
   Map<String, dynamic> toJson() {
@@ -701,7 +876,7 @@ class SimpleRunAgentInput {
     // and the Python pydantic model. Always emit them — falling back to empty
     // containers when null — so strict servers (pydantic BaseModel with
     // required fields) do not reject the payload with 422. Optional fields
-    // (`threadId`, `runId`, `parentRunId`, `config`, `metadata`) are only
+    // (`threadId`, `runId`, `parentRunId`, `config`, `metadata`, `resume`) are only
     // emitted when set; the server treats their absence as "not provided".
     assert(
       state == null || state is Map<String, dynamic>,
@@ -718,12 +893,17 @@ class SimpleRunAgentInput {
       if (runId != null) 'runId': runId,
       if (parentRunId != null) 'parentRunId': parentRunId,
       'state': state ?? const <String, dynamic>{},
-      'messages': messages?.map((m) => m.toJson()).toList() ?? const <Map<String, dynamic>>[],
-      'tools': tools?.map((t) => t.toJson()).toList() ?? const <Map<String, dynamic>>[],
-      'context': context?.map((c) => c.toJson()).toList() ?? const <Map<String, dynamic>>[],
+      'messages': messages?.map((m) => m.toJson()).toList() ??
+          const <Map<String, dynamic>>[],
+      'tools': tools?.map((t) => t.toJson()).toList() ??
+          const <Map<String, dynamic>>[],
+      'context': context?.map((c) => c.toJson()).toList() ??
+          const <Map<String, dynamic>>[],
       'forwardedProps': forwardedProps ?? const <String, dynamic>{},
       if (config != null) 'config': config,
       if (metadata != null) 'metadata': metadata,
+      if (resume != null)
+        'resume': resume!.map((entry) => entry.toJson()).toList(),
     };
   }
 }

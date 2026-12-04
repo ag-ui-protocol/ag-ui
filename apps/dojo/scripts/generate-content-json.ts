@@ -100,6 +100,20 @@ async function getFeatureFrontendFiles(featureId: string) {
 const integrationsFolderPath = "../../../integrations";
 const middlewaresFolderPath = "../../../middlewares";
 const sdksFolderPath = "../../../sdks";
+function getLangGraphPythonAgentFiles(agentId: string) {
+  const agentDir = path.join(
+    __dirname,
+    integrationsFolderPath,
+    "/langgraph/python/examples/agents",
+    agentId,
+  );
+  const files = [path.join(agentDir, "agent.py")];
+  if (agentId === "agentic_chat") {
+    files.push(path.join(agentDir, "fastapi.py"));
+  }
+  return files;
+}
+
 const agentFilesMapper: Record<
   string,
   (agentKeys: string[]) => Record<string, string[]>
@@ -159,6 +173,16 @@ const agentFilesMapper: Record<
         integrationsFolderPath,
         `/mastra/typescript/examples/src/mastra/agents/agentic-chat.ts`,
       ),
+      path.join(
+        __dirname,
+        integrationsFolderPath,
+        "/mastra/typescript/examples/src/mastra/index.ts",
+      ),
+      path.join(
+        __dirname,
+        integrationsFolderPath,
+        "/mastra/typescript/examples/src/mastra/run-guidance.ts",
+      ),
     ],
     backend_tool_rendering: [
       path.join(
@@ -214,6 +238,18 @@ const agentFilesMapper: Record<
         `/mastra/typescript/examples/src/mastra/agents/a2ui-fixed.ts`,
       ),
     ],
+    tool_approval: [
+      path.join(
+        __dirname,
+        integrationsFolderPath,
+        `/mastra/typescript/examples/src/mastra/agents/tool-approval.ts`,
+      ),
+      path.join(
+        __dirname,
+        integrationsFolderPath,
+        `/mastra/typescript/examples/src/mastra/tools/record-expense-tool.ts`,
+      ),
+    ],
   }),
 
   "mastra-agent-local": () => ({
@@ -241,6 +277,10 @@ const agentFilesMapper: Record<
     a2ui_fixed_schema: [
       path.join(__dirname, "../src/mastra/agents/a2ui-fixed.ts"),
     ],
+    tool_approval: [
+      path.join(__dirname, "../src/mastra/agents/tool-approval.ts"),
+      path.join(__dirname, "../src/mastra/tools.ts"),
+    ],
   }),
 
   "vercel-ai-sdk": () => ({
@@ -258,11 +298,7 @@ const agentFilesMapper: Record<
       (acc, agentId) => ({
         ...acc,
         [agentId]: [
-          path.join(
-            __dirname,
-            integrationsFolderPath,
-            `/langgraph/python/examples/agents/${agentId}/agent.py`,
-          ),
+          ...getLangGraphPythonAgentFiles(agentId),
           path.join(
             __dirname,
             integrationsFolderPath,
@@ -278,11 +314,7 @@ const agentFilesMapper: Record<
       (acc, agentId) => ({
         ...acc,
         [agentId]: [
-          path.join(
-            __dirname,
-            integrationsFolderPath,
-            `/langgraph/python/examples/agents/${agentId}/agent.py`,
-          ),
+          ...getLangGraphPythonAgentFiles(agentId),
           path.join(
             __dirname,
             integrationsFolderPath,
@@ -297,13 +329,7 @@ const agentFilesMapper: Record<
     return agentKeys.reduce(
       (acc, agentId) => ({
         ...acc,
-        [agentId]: [
-          path.join(
-            __dirname,
-            integrationsFolderPath,
-            `/langgraph/python/examples/agents/${agentId}/agent.py`,
-          ),
-        ],
+        [agentId]: getLangGraphPythonAgentFiles(agentId),
       }),
       {},
     );
@@ -404,6 +430,56 @@ const agentFilesMapper: Record<
             __dirname,
             integrationsFolderPath,
             `/adk-middleware/python/examples/server/api/${agentId}.py`,
+          ),
+        ],
+      }),
+      {},
+    );
+  },
+  antigravity: (agentKeys: string[]) => {
+    return agentKeys.reduce(
+      (acc, agentId) => ({
+        ...acc,
+        [agentId]: [
+          path.join(
+            __dirname,
+            integrationsFolderPath,
+            `/antigravity/python/examples/server/api/${agentId}.py`,
+          ),
+          // Each demo file is a thin delegation; the model, workspace and
+          // capability config it calls into all live in _common.py.
+          path.join(
+            __dirname,
+            integrationsFolderPath,
+            "/antigravity/python/examples/server/api/_common.py",
+          ),
+          path.join(
+            __dirname,
+            integrationsFolderPath,
+            "/antigravity/python/examples/server/__init__.py",
+          ),
+        ],
+      }),
+      {},
+    );
+  },
+  "adk-js": (agentKeys: string[]) => {
+    const fileNames: Record<string, string> = {
+      agentic_chat: "agentic-chat.ts",
+      backend_tool_rendering: "backend-tool-rendering.ts",
+      tool_based_generative_ui: "tool-based-generative-ui.ts",
+      shared_state: "shared-state.ts",
+      interrupt: "interrupt.ts",
+      multi_agent: "multi-agent.ts",
+    };
+    return agentKeys.reduce(
+      (acc, agentId) => ({
+        ...acc,
+        [agentId]: [
+          path.join(
+            __dirname,
+            integrationsFolderPath,
+            `/adk-middleware/js/examples/src/${fileNames[agentId] ?? "index.ts"}`,
           ),
         ],
       }),
@@ -567,6 +643,21 @@ const agentFilesMapper: Record<
       {},
     );
   },
+  "openai-agents-python": (agentKeys: string[]) => {
+    return agentKeys.reduce(
+      (acc, agentId) => ({
+        ...acc,
+        [agentId]: [
+          path.join(
+            __dirname,
+            integrationsFolderPath,
+            `/openai-agents/python/examples/agents_examples/${agentId}.py`,
+          ),
+        ],
+      }),
+      {},
+    );
+  },
   // claude-managed-agents serves every feature from one server per language,
   // driven by the shared agent specs.
   "claude-managed-agents-dotnet": (agentKeys: string[]) => {
@@ -634,6 +725,17 @@ const agentFilesMapper: Record<
       {},
     );
   },
+  // langchain runs one in-process LangChainAgent (defined in src/agents.ts) for
+  // every feature — no per-feature server files
+  langchain: () => ({
+    agentic_chat: [
+      path.join(
+        __dirname,
+        integrationsFolderPath,
+        `/langchain/typescript/src/agent.ts`,
+      ),
+    ],
+  }),
   // watsonx uses a single TS agent for all features — no per-feature server files
   watsonx: () => ({
     agentic_chat: [
@@ -644,6 +746,40 @@ const agentFilesMapper: Record<
       ),
     ],
   }),
+  "cloudflare-agents": (agentKeys: string[]) =>
+    agentKeys.reduce(
+      (acc, agentId) => ({
+        ...acc,
+        [agentId]: [
+          path.join(
+            __dirname,
+            integrationsFolderPath,
+            `/community/cloudflare-agents/typescript/examples/src/index.ts`,
+          ),
+          path.join(
+            __dirname,
+            integrationsFolderPath,
+            `/community/cloudflare-agents/typescript/examples/src/agents.ts`,
+          ),
+        ],
+      }),
+      {},
+    ),
+  // omnara runs one in-process OmnaraAgent per feature (defined in src/agents.ts)
+  // — no per-feature server files
+  omnara: (agentKeys: string[]) =>
+    Object.fromEntries(
+      agentKeys.map((agentId) => [
+        agentId,
+        [
+          path.join(
+            __dirname,
+            integrationsFolderPath,
+            `/community/omnara/typescript/src/agent.ts`,
+          ),
+        ],
+      ]),
+    ),
   langroid: (agentKeys: string[]) => {
     return agentKeys.reduce(
       (acc, agentId) => ({
