@@ -25,7 +25,6 @@ import os
 import json
 import uuid
 import logging
-import traceback
 from contextvars import ContextVar
 from typing import Any, Dict, List
 from json_repair import repair_json
@@ -37,7 +36,9 @@ from ag_ui.core.events import (
     RunStartedEvent,
     StepFinishedEvent,
     StepStartedEvent,
-    TextMessageChunkEvent,
+    TextMessageContentEvent,
+    TextMessageEndEvent,
+    TextMessageStartEvent,
     ToolCallResultEvent,
     ToolCallChunkEvent,
 )
@@ -80,15 +81,29 @@ class AgUiSpanProcessor(SpanProcessor):
     Emission strategy:
     - Run lifecycle: RUN_STARTED on startup, RUN_FINISHED on shutdown
     - Node spans: STEP_STARTED on start, STEP_FINISHED on end
-    - LLM text streaming: on first chunk, mark started; emit TEXT_MESSAGE_CHUNK
-    - LLM response: if no chunks, emit a single TEXT_MESSAGE_CHUNK; mark ended
+    - LLM text streaming: open with TEXT_MESSAGE_START on the first chunk, then
+      one TEXT_MESSAGE_CONTENT per chunk; the message closes with
+      TEXT_MESSAGE_END when the LLM response (or the span) completes
+    - LLM response with no streamed chunks: emit the whole completion text as a
+      START / CONTENT / END triad
+
+    Text is emitted in the explicit open-content-close form rather than as
+    TEXT_MESSAGE_CHUNK. The chunk form is legal for a producer only where the
+    consumer expands it (``spec/1.0/basic/patterns/streaming.mdx``), and no
+    Python consumer in this repository expands chunks, so a chunk-only stream
+    leaves clients with no rendered message. ``integrations/crew-ai`` emits the
+    same triad form by default for the same reason. A producer that knows where
+    its message begins - which this span processor does, from the completion id
+    - has no cause to use the shorthand.
     """
 
     def __init__(self, runtime: str) -> None:
         self._run = {"thread_id": str(uuid.uuid4()), "run_id": str(uuid.uuid4())}
         self._debug = os.getenv("AGUI_DEBUG", "").lower() in ("1", "true", "yes", "on")
-        # Track if any text chunk has been emitted for a given LLM span
-        self._llm_chunks_seen: Dict[str, bool] = {}
+        # Track which text message id, if any, is currently open per LLM span.
+        # The value is the AG-UI message_id whose TEXT_MESSAGE_START has been
+        # emitted and whose TEXT_MESSAGE_END has not.
+        self._open_text_message: Dict[str, str] = {}
         # Track tool-call lifecycles seen via streaming to avoid double-emitting
         self._started_tool_calls: Dict[str, Any] = {}
         self._runtime = runtime
@@ -174,7 +189,7 @@ class AgUiSpanProcessor(SpanProcessor):
     def _gather_start_events(self, span: Span) -> List[Any]:
         events: List[Any] = []
         if isinstance(span, LlmGenerationSpan):
-            self._llm_chunks_seen[span.id] = False
+            self._open_text_message.pop(span.id, None)
         elif isinstance(span, NodeExecutionSpan):
             events.append(StepStartedEvent(step_name=span.node.name))
         return events
@@ -182,7 +197,15 @@ class AgUiSpanProcessor(SpanProcessor):
     def _gather_end_events(self, span: Span) -> List[Any]:
         events: List[Any] = []
         if isinstance(span, LlmGenerationSpan):
-            self._llm_chunks_seen.pop(span.id, None)
+            # Defensive close: the normal path closes the message when
+            # LlmGenerationResponse arrives, but a span that ends without one
+            # must not strand an open message - the streaming pattern makes a
+            # message left open at run end a violation.
+            open_id = self._open_text_message.pop(span.id, None)
+            if open_id is not None:
+                events.append(
+                    TextMessageEndEvent(message_id=open_id)
+                )
         elif isinstance(span, NodeExecutionSpan):
             events.append(StepFinishedEvent(step_name=span.node.name))
         return events
@@ -196,14 +219,9 @@ class AgUiSpanProcessor(SpanProcessor):
                 if not message_id:
                     raise ValueError("Expected assistant message id for text chunk")
                 if event.content:
-                    events.append(
-                        TextMessageChunkEvent(
-                            message_id=message_id,
-                            role="assistant",
-                            delta=_escape_html(event.content),
-                        )
+                    events.extend(
+                        self._text_events_for(span, message_id, event.content)
                     )
-                    self._llm_chunks_seen[span.id] = True
                 if event.tool_calls:
                     if len(event.tool_calls) != 1:
                         raise ValueError("expected exactly one tool call chunk")
@@ -226,18 +244,28 @@ class AgUiSpanProcessor(SpanProcessor):
                 message_id = event.completion_id
                 if not message_id:
                     raise ValueError("Expected assistant message id in LLM response")
-                # If no text chunks were streamed in this span, emit the full completion text as a single content event
-                if not self._llm_chunks_seen.get(span.id, False):
+                # Whether text was streamed is "is a message open for this
+                # span", not "do the ids agree". They legitimately differ:
+                # WayFlow streamed chunks carry no completion_id, so they are
+                # keyed by the span id, while the response reports the
+                # message's own id (wayflowcore/agentspec/tracing.py). Testing
+                # equality against the response id would treat a fully
+                # streamed message as absent, re-emit the whole completion
+                # under a second id, and strand the streamed one open.
+                open_id = self._open_text_message.get(span.id)
+                streamed = open_id is not None
+                if not streamed:
                     completion_text = event.content
                     if completion_text:
-                        events.append(
-                            TextMessageChunkEvent(
-                                message_id=message_id,
-                                role="assistant",
-                                delta=_escape_html(completion_text),
-                            )
+                        # Nothing was streamed for this span: emit the whole
+                        # completion as a complete message.
+                        events.extend(
+                            self._whole_text_events(message_id, completion_text)
                         )
-                    self._llm_chunks_seen[span.id] = True
+                # Tool calls announced on this response belong to the message
+                # the client actually saw, which is the streamed one when
+                # there is one.
+                tool_parent_id = open_id if streamed else message_id
                 # if a tool_call was not streamed, emit a single ToolCallChunkEvent
                 # Normalize arguments to a JSON string so frontends can JSON.parse() reliably
                 for tool_call in event.tool_calls:
@@ -250,12 +278,21 @@ class AgUiSpanProcessor(SpanProcessor):
                         events.append(
                             ToolCallChunkEvent(
                                 tool_call_id=tool_call.call_id,
-                                parent_message_id=message_id,
+                                parent_message_id=tool_parent_id,
                                 tool_call_name=tool_call.tool_name,
                                 delta=tool_call.arguments,
                             )
                         )
-                        self._started_tool_calls[tool_call.call_id] = {"message_id": message_id}
+                        self._started_tool_calls[tool_call.call_id] = {"message_id": tool_parent_id}
+                # The response is the last thing the span produces for this
+                # message, so an open streamed message closes here. Placed after
+                # the tool-call handling so a tool call announced on the same
+                # response follows its parent message rather than splitting it.
+                if streamed:
+                    self._open_text_message.pop(span.id, None)
+                    events.append(
+                        TextMessageEndEvent(message_id=open_id)
+                    )
             case ToolExecutionRequest():
                 if self._runtime != "langgraph" and event.request_id not in self._started_tool_calls:
                     events.append(
@@ -314,14 +351,64 @@ class AgUiSpanProcessor(SpanProcessor):
                     )
                 )
             case ExceptionRaised():
-                raise RuntimeError(
-                    "[AG-UI SpanProcessor] ExceptionRaised occurred during agent execution:"
-                    + event.exception_message
-                    + f"\n\nStacktrace: {traceback.format_exc()}"
-                )
+                # A span that raises never reaches end_async: this event is
+                # delivered from Span.__aexit__ *before* the span ends, and
+                # raising here skips that call entirely. Close any message the
+                # span left open first, otherwise START/CONTENT reach the
+                # consumer with no END before RUN_FINISHED.
+                #
+                # The failure itself still propagates out of the Trace, so the
+                # endpoint forwards it as a RunErrorEvent. Emitting one here as
+                # well would double-report the error.
+                open_id = self._open_text_message.pop(span.id, None)
+                if open_id is not None:
+                    events.append(TextMessageEndEvent(message_id=open_id))
+                return events
             case _:
                 return events
         return events
+
+    def _text_events_for(self, span: Span, message_id: str, text: str) -> List[Any]:
+        """Translate one streamed piece of LLM text into an AG-UI event.
+
+        The first piece for a span opens the message with TEXT_MESSAGE_START;
+        every piece, including the first, carries its own TEXT_MESSAGE_CONTENT.
+        The closing TEXT_MESSAGE_END is emitted by the LlmGenerationResponse
+        case (or defensively when the span ends), never here, so the message
+        stays open across the chunks that belong to it.
+        """
+        events: List[Any] = []
+        open_id = self._open_text_message.get(span.id)
+        if open_id != message_id:
+            # A different message id (or none yet) opens a new message. A
+            # previous message on this span is closed first: the state map
+            # remembers one id per span, so leaving it open would strand it -
+            # nothing later in the run can match its id to close it.
+            if open_id is not None:
+                events.append(TextMessageEndEvent(message_id=open_id))
+            events.append(
+                TextMessageStartEvent(message_id=message_id, role="assistant")
+            )
+            self._open_text_message[span.id] = message_id
+        events.append(
+            TextMessageContentEvent(
+                message_id=message_id,
+                delta=_escape_html(text),
+            )
+        )
+        return events
+
+    @staticmethod
+    def _whole_text_events(message_id: str, text: str) -> List[Any]:
+        """Emit an already-complete message as a START / CONTENT / END triad."""
+        return [
+            TextMessageStartEvent(message_id=message_id, role="assistant"),
+            TextMessageContentEvent(
+                message_id=message_id,
+                delta=_escape_html(text),
+            ),
+            TextMessageEndEvent(message_id=message_id),
+        ]
 
 
 def repair_a2ui_json(a2ui_json: Any) -> str:
