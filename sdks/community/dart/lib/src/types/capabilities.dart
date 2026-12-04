@@ -12,6 +12,47 @@ import 'tool.dart';
 T? _copyNullable<T>(Object? value, T? current) =>
     identical(value, kUnsetSentinel) ? current : value as T?;
 
+List<T>? _copyList<T>(Object? value, List<T>? current, String field) {
+  if (identical(value, kUnsetSentinel)) {
+    return current;
+  }
+  if (value == null) {
+    return null;
+  }
+  if (value is! List) {
+    throw _invalid(field, value);
+  }
+  return [
+    for (var index = 0; index < value.length; index++)
+      if (value[index] is T)
+        value[index] as T
+      else
+        throw _invalid('$field[$index]', value[index]),
+  ];
+}
+
+Map<String, dynamic>? _copyMap(
+  Object? value,
+  Map<String, dynamic>? current,
+  String field,
+) {
+  if (identical(value, kUnsetSentinel)) {
+    return current;
+  }
+  if (value == null) {
+    return null;
+  }
+  return _jsonMapValue(value, field);
+}
+
+String _requiredString(Map<String, dynamic> json, String field) {
+  final value = json[field];
+  if (value is! String) {
+    throw _invalid(field, value);
+  }
+  return value;
+}
+
 Object? _value(Map<String, dynamic> json, String camel, [String? snake]) =>
     json.containsKey(camel) ? json[camel] : json[snake ?? camel];
 
@@ -36,7 +77,7 @@ Map<String, dynamic> _typedMap(Object? value, String field) {
 String _childField(String field, String child) =>
     field.isEmpty ? child : '$field.$child';
 
-Object? _jsonValue(Object? value, String field) {
+Object? _jsonValue(Object? value, String field, [Set<Object>? ancestors]) {
   if (value == null || value is String || value is bool) {
     return value;
   }
@@ -46,29 +87,39 @@ Object? _jsonValue(Object? value, String field) {
     }
     return value;
   }
-  if (value is List) {
-    return [
-      for (var index = 0; index < value.length; index++)
-        _jsonValue(value[index], '$field[$index]'),
-    ];
-  }
-  if (value is Map) {
-    final result = <String, dynamic>{};
-    for (final entry in value.entries) {
-      if (entry.key is! String) {
-        throw _invalid(field, entry.key);
-      }
-      final key = entry.key as String;
-      result[key] = _jsonValue(entry.value, _childField(field, key));
+  if (value is List || value is Map) {
+    final path = ancestors ?? Set<Object>.identity();
+    if (!path.add(value)) {
+      throw _invalid(field, value);
     }
-    return result;
+    try {
+      if (value is List) {
+        return [
+          for (var index = 0; index < value.length; index++)
+            _jsonValue(value[index], '$field[$index]', path),
+        ];
+      }
+      final result = <String, dynamic>{};
+      for (final entry in (value as Map).entries) {
+        if (entry.key is! String) {
+          throw _invalid(field, entry.key);
+        }
+        final key = entry.key as String;
+        result[key] = _jsonValue(entry.value, _childField(field, key), path);
+      }
+      return result;
+    } finally {
+      path.remove(value);
+    }
   }
   throw _invalid(field, value);
 }
 
 Map<String, dynamic> _jsonMapValue(Object? value, String field) {
-  final typed = _typedMap(value, field);
-  return _jsonValue(typed, field)! as Map<String, dynamic>;
+  if (value is! Map) {
+    throw _invalid(field, value);
+  }
+  return _jsonValue(value, field)! as Map<String, dynamic>;
 }
 
 T? _scalar<T>(Map<String, dynamic> json, String camel, [String? snake]) {
@@ -167,7 +218,7 @@ final class SubagentInfo extends AGUIModel {
   const SubagentInfo({required this.name, this.description});
 
   factory SubagentInfo.fromJson(Map<String, dynamic> json) => SubagentInfo(
-        name: JsonDecoder.requireField<String>(json, 'name'),
+        name: _requiredString(json, 'name'),
         description: _scalar<String>(json, 'description'),
       );
 
@@ -254,7 +305,7 @@ final class IdentityCapabilities extends AGUIModel {
           documentationUrl,
           this.documentationUrl,
         ),
-        metadata: _copyNullable(metadata, this.metadata),
+        metadata: _copyMap(metadata, this.metadata, 'metadata'),
       );
 }
 
@@ -329,9 +380,13 @@ final class ToolsCapabilities extends AGUIModel {
       ToolsCapabilities(
         supported: _scalar<bool>(json, 'supported'),
         items: _list<Tool>(json, 'items', (value, index) {
-          final tool = Tool.fromJson(_typedMap(value, ''));
-          _jsonMapValue(tool.toJson(), '');
-          return tool;
+          final json = _typedMap(value, '');
+          return Tool(
+            name: _requiredString(json, 'name'),
+            description: _requiredString(json, 'description'),
+            parameters: _jsonValue(json['parameters'], 'parameters'),
+            metadata: _map(json, 'metadata'),
+          );
         }),
         parallelCalls: _scalar<bool>(json, 'parallelCalls', 'parallel_calls'),
         clientProvided: _scalar<bool>(
@@ -367,7 +422,7 @@ final class ToolsCapabilities extends AGUIModel {
   }) =>
       ToolsCapabilities(
         supported: _copyNullable(supported, this.supported),
-        items: _copyNullable(items, this.items),
+        items: _copyList<Tool>(items, this.items, 'items'),
         parallelCalls: _copyNullable(parallelCalls, this.parallelCalls),
         clientProvided: _copyNullable(clientProvided, this.clientProvided),
       );
@@ -417,9 +472,10 @@ final class OutputCapabilities extends AGUIModel {
           structuredOutput,
           this.structuredOutput,
         ),
-        supportedMimeTypes: _copyNullable(
+        supportedMimeTypes: _copyList<String>(
           supportedMimeTypes,
           this.supportedMimeTypes,
+          'supportedMimeTypes',
         ),
       );
 }
@@ -521,7 +577,8 @@ final class MultiAgentCapabilities extends AGUIModel {
         supported: _copyNullable(supported, this.supported),
         delegation: _copyNullable(delegation, this.delegation),
         handoffs: _copyNullable(handoffs, this.handoffs),
-        subagents: _copyNullable(subagents, this.subagents),
+        subagents:
+            _copyList<SubagentInfo>(subagents, this.subagents, 'subagents'),
       );
 }
 
@@ -900,6 +957,6 @@ final class AgentCapabilities extends AGUIModel {
         multimodal: _copyNullable(multimodal, this.multimodal),
         execution: _copyNullable(execution, this.execution),
         humanInTheLoop: _copyNullable(humanInTheLoop, this.humanInTheLoop),
-        custom: _copyNullable(custom, this.custom),
+        custom: _copyMap(custom, this.custom, 'custom'),
       );
 }

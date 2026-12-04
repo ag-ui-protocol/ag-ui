@@ -3,10 +3,27 @@ import 'dart:convert';
 import 'package:ag_ui/ag_ui.dart';
 import 'package:test/test.dart';
 
+const _rejectedMarker = 'CAPABILITY_REJECTED_SECRET_MARKER';
+
+final class _RejectedValue {
+  @override
+  String toString() => _rejectedMarker;
+}
+
 Matcher _fieldError(String field) => isA<AGUIValidationError>()
     .having((error) => error.field, 'field', field)
     .having((error) => error.json, 'json', isNull)
-    .having((error) => error.cause, 'cause', isNull);
+    .having((error) => error.cause, 'cause', isNull)
+    .having(
+      (error) => error.value.toString(),
+      'value',
+      isNot(contains(_rejectedMarker)),
+    )
+    .having(
+      (error) => error.toString(),
+      'rendered error',
+      isNot(contains(_rejectedMarker)),
+    );
 
 Map<String, dynamic> _completeCapabilities() => {
       'identity': {
@@ -413,15 +430,177 @@ void main() {
         () {
       const raw = '{"custom":{"value":9007199254740993}}';
       final decoded = jsonDecode(raw) as Map<String, dynamic>;
-      const expected = bool.fromEnvironment('dart.library.js_interop')
-          ? '9007199254740992'
-          : '9007199254740993';
-
-      // JavaScript rounding happens in jsonDecode, before model construction.
-      expect((decoded['custom'] as Map)['value'].toString(), expected);
       final capabilities = AgentCapabilities.fromJson(decoded);
       expect(capabilities.toJson(), decoded);
-      expect(capabilities.toJsonString(), '{"custom":{"value":$expected}}');
+      expect(capabilities.toJsonString(), jsonEncode(decoded));
+    });
+
+    test(
+      'VM decoding retains the adjacent odd integer before model input',
+      () {
+        final decoded = jsonDecode('{"custom":{"value":9007199254740993}}')
+            as Map<String, dynamic>;
+        expect(
+          (decoded['custom'] as Map)['value'].toString(),
+          '9007199254740993',
+        );
+        expect(
+          AgentCapabilities.fromJson(decoded).toJsonString(),
+          jsonEncode(decoded),
+        );
+      },
+      testOn: 'vm',
+    );
+
+    test(
+      'JavaScript decoding rounds the adjacent odd integer before model input',
+      () {
+        final decoded = jsonDecode('{"custom":{"value":9007199254740993}}')
+            as Map<String, dynamic>;
+        expect(
+          (decoded['custom'] as Map)['value'].toString(),
+          '9007199254740992',
+        );
+        expect(
+          AgentCapabilities.fromJson(decoded).toJsonString(),
+          jsonEncode(decoded),
+        );
+      },
+      testOn: 'js',
+    );
+
+    test('copyWith accepts empty literals for each collection field', () {
+      final value = AgentCapabilities.fromJson(_completeCapabilities());
+      expect(
+        value.identity!.copyWith(metadata: {}).toJson()['metadata'],
+        isEmpty,
+      );
+      expect(value.copyWith(custom: {}).toJson()['custom'], isEmpty);
+      expect(value.tools!.copyWith(items: []).toJson()['items'], isEmpty);
+      expect(
+        value.output!
+            .copyWith(supportedMimeTypes: []).toJson()['supportedMimeTypes'],
+        isEmpty,
+      );
+      expect(
+        value.multiAgent!.copyWith(subagents: []).toJson()['subagents'],
+        isEmpty,
+      );
+    });
+
+    test('copyWith rejects incorrect collection elements at their field paths',
+        () {
+      expect(
+        () => const OutputCapabilities().copyWith(supportedMimeTypes: [1]),
+        throwsA(_fieldError('supportedMimeTypes[0]')),
+      );
+      expect(
+        () => const ToolsCapabilities().copyWith(items: ['wrong']),
+        throwsA(_fieldError('items[0]')),
+      );
+      expect(
+        () => const MultiAgentCapabilities().copyWith(subagents: [false]),
+        throwsA(_fieldError('subagents[0]')),
+      );
+      expect(
+        () => const AgentCapabilities()
+            .copyWith(custom: <Object?, Object?>{1: 'wrong'}),
+        throwsA(_fieldError('custom')),
+      );
+    });
+
+    test('cyclic open JSON is rejected in decoding and encoding', () {
+      final map = <String, dynamic>{};
+      map['self'] = map;
+      final list = <dynamic>[];
+      list.add(list);
+      for (final entry in <String, Object>{'map': map, 'list': list}.entries) {
+        final expectedPath =
+            entry.key == 'map' ? 'custom.value.self' : 'custom.value[0]';
+        expect(
+          () => AgentCapabilities.fromJson({
+            'custom': {'value': entry.value},
+          }),
+          throwsA(_fieldError(expectedPath)),
+        );
+        expect(
+          () => AgentCapabilities(custom: {'value': entry.value}).toJson(),
+          throwsA(_fieldError(expectedPath)),
+        );
+      }
+    });
+
+    test('shared acyclic open JSON children remain valid', () {
+      final child = {
+        'nested': [null, false, 9007199254740992],
+      };
+      final input = {
+        'custom': {'left': child, 'right': child},
+      };
+      expect(AgentCapabilities.fromJson(input).toJson(), input);
+      expect(AgentCapabilities(custom: input['custom']).toJson(), input);
+    });
+
+    test('tool metadata accepts string keys regardless of Dart map parameters',
+        () {
+      final value = ToolsCapabilities.fromJson({
+        'items': [
+          {
+            'name': 'x',
+            'description': 'x',
+            'metadata': <Object?, Object?>{'visible': false},
+          }
+        ],
+      });
+      expect(value.items!.single.metadata, {'visible': false});
+    });
+
+    test('decoded tools retain normalized copies of nested open JSON', () {
+      final parameters = {
+        'nested': {'mode': 'read'},
+      };
+      final metadata = {
+        'nested': [false],
+      };
+      final value = ToolsCapabilities.fromJson({
+        'items': [
+          {
+            'name': 'x',
+            'description': 'x',
+            'parameters': parameters,
+            'metadata': metadata,
+          }
+        ],
+      });
+      parameters['nested']!['mode'] = 'write';
+      metadata['nested']![0] = true;
+      expect(value.toJson(), {
+        'items': [
+          {
+            'name': 'x',
+            'description': 'x',
+            'parameters': {
+              'nested': {'mode': 'read'},
+            },
+            'metadata': {
+              'nested': [false],
+            },
+          }
+        ],
+      });
+    });
+
+    test('standalone subagent name errors do not retain rejected input', () {
+      expect(
+        () => SubagentInfo.fromJson({'description': _rejectedMarker}),
+        throwsA(_fieldError('name')),
+      );
+      expect(
+        () => SubagentInfo.fromJson(
+          {'name': _RejectedValue(), 'description': _rejectedMarker},
+        ),
+        throwsA(_fieldError('name')),
+      );
     });
 
     test('optional null containers normalize to absent, nested null survives',
@@ -455,7 +634,11 @@ void main() {
     });
 
     test('non-JSON values are rejected without including their contents', () {
-      for (final value in <Object>[double.nan, double.infinity, Object()]) {
+      for (final value in <Object>[
+        double.nan,
+        double.infinity,
+        _RejectedValue(),
+      ]) {
         expect(
           () => AgentCapabilities.fromJson({
             'custom': {'secret': value},
