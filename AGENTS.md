@@ -33,6 +33,7 @@ the module's `go` directive in `go.mod`. These modules have no Nx project defini
 run their Go checks directly and continue using Nx for projects with targets.
 
 Run `go mod tidy -diff` before dependency downloads or other module commands.
+Treat it as a read-only check. Fail the run if it reports a diff.
 Earlier commands can repair missing checksums and hide an incomplete
 `go.sum`. Record failures and their baseline evidence when a check fails.
 
