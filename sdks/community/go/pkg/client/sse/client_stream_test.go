@@ -708,6 +708,7 @@ func BenchmarkStream(b *testing.B) {
 			Payload: newTestRunAgentInput(),
 		})
 		if err != nil {
+			cancel()
 			b.Fatal(err)
 		}
 
@@ -719,6 +720,7 @@ func BenchmarkStream(b *testing.B) {
 				break
 			}
 		}
+		cancel()
 	}
 }
 
@@ -748,5 +750,6 @@ func BenchmarkReadStream(b *testing.B) {
 				break
 			}
 		}
+		cancel()
 	}
 }
