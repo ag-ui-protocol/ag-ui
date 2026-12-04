@@ -10,6 +10,8 @@ pnpm add @ag-ui/langchain
 yarn add @ag-ui/langchain
 ```
 
+Peer dependencies: `@langchain/core` `>=0.3.0 <2.0.0` and `zod` `^3.25.67 || ^4.0.0`.
+
 ## Usage
 
 ```ts
