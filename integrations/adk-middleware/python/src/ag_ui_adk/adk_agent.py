@@ -4,8 +4,20 @@
 from ag_ui_adk.agui_toolset import AGUIToolset
 
 import copy
+from collections.abc import Mapping
 from contextlib import aclosing
+
 from typing import Optional, Dict, Callable, Any, AsyncGenerator, Awaitable, List, Iterable, Set, TYPE_CHECKING, Tuple, Union
+
+from anyio import CancelScope
+
+from .run_guidance import (
+    CAPABILITY as RUN_GUIDANCE_CAPABILITY,
+    attach_run_guidance,
+    current_guidance,
+    prepare_run_guidance,
+    without_reserved_context,
+)
 
 if TYPE_CHECKING:
     from google.adk.apps import App
@@ -25,6 +37,7 @@ from ag_ui.core import (
     AssistantMessage, ToolMessage, UserMessage, ToolCall, FunctionCall,
     TextInputContent,
 )
+from ag_ui.core import StateSnapshotEvent
 
 from google.adk import Runner
 from google.adk.agents import BaseAgent, LlmAgent, RunConfig as ADKRunConfig
@@ -46,6 +59,22 @@ from google.adk.agents import BaseAgent, LlmAgent, RunConfig as ADKRunConfig
 # pre-appended to the session as its own event, and new_message becomes a
 # minimal placeholder that short-circuits _resolve_invocation_id.
 _ADK_OVERRIDES_INVOCATION_ID = hasattr(Runner, "_resolve_invocation_id")
+
+# Feature detect ADK's guard for plugins a Runner does not own.
+#
+# PluginManager.set_skip_closing_plugins() was added in google-adk 2.2.0 and is
+# absent on 1.x. Without it a per-request Runner closes the caller's App-owned
+# plugins on every request; with it that half of Runner.close() is skipped,
+# leaving toolset cleanup and the session flush intact. ADK itself uses it for
+# the nested Runner in tools/agent_tool.py.
+try:  # pragma: no cover - import shape varies across ADK versions
+    from google.adk.plugins.plugin_manager import PluginManager as _PluginManager
+
+    _ADK_SKIPS_CLOSING_PLUGINS = hasattr(
+        _PluginManager, "set_skip_closing_plugins"
+    )
+except Exception:  # pragma: no cover - defensive
+    _ADK_SKIPS_CLOSING_PLUGINS = False
 from google.adk.agents.run_config import StreamingMode
 from google.adk.agents.llm_agent import InstructionProvider, ToolUnion
 from google.adk.sessions import BaseSessionService, InMemorySessionService
@@ -83,6 +112,10 @@ _INTERNAL_STATE_KEYS = frozenset({
     PENDING_CONFIRM_CHANGES_STATE_KEY,
 })
 
+# ADK routes state keys carrying these prefixes to app-wide and user-wide
+# scope instead of to the session.
+_SCOPED_STATE_PREFIXES = (_ADKState.APP_PREFIX, _ADKState.USER_PREFIX)
+
 # Function calls a client-supplied history must not carry into a new session:
 # ADK's own protocol calls (the set ADK's API server rejects in session
 # initialization events) and the middleware's synthetic confirm_changes, which
@@ -101,7 +134,12 @@ _HISTORY_SEED_NAMESPACE = uuid.UUID("5d0a7f0e-6c2b-4f4e-9a55-3b1f0c8e2a91")
 _HISTORY_SEED_TIMESTAMP_STEP = 0.001
 from .execution_state import ExecutionState
 from .client_proxy_toolset import ClientProxyToolset
-from .a2ui_tool import A2UISubAgentTool, plan_a2ui_injection
+from .a2ui_tool import (
+    A2UISubAgentTool,
+    plan_a2ui_injection,
+    run_inference_format,
+    validate_inference_format,
+)
 from .config import PredictStateMapping
 from .request_state_service import RequestStateSessionService
 from .utils.converters import convert_message_content_to_parts
@@ -345,6 +383,7 @@ class ADKAgent:
         delete_session_on_cleanup: bool = True,
         save_session_to_memory_on_cleanup: bool = True,
         hitl_max_wait_seconds: Optional[int] = None,    # No limit by default
+        track_sessions: bool = True,
 
         # Predictive state configuration
         predict_state: Optional[Iterable[PredictStateMapping]] = None,
@@ -357,6 +396,7 @@ class ADKAgent:
 
         # Session identity
         use_thread_id_as_session_id: bool = False,
+        allow_scoped_state_keys: bool = False,
 
         capabilities: Optional[Dict[str, Any]] = None,
 
@@ -368,6 +408,8 @@ class ADKAgent:
 
         # First-run history
         seed_first_run_history: bool = True,
+        *,
+        enable_run_guidance: bool = False,
     ):
         """Initialize the ADKAgent.
 
@@ -394,6 +436,8 @@ class ADKAgent:
             execution_timeout_seconds: Timeout for entire execution
             tool_timeout_seconds: Timeout for individual tool calls
             max_concurrent_executions: Maximum concurrent background executions
+            session_timeout_seconds: Session inactivity timeout in seconds. None means
+                sessions never expire and the cleanup task is never started.
             cleanup_interval_seconds: Interval for session cleanup
             max_sessions_per_user: Maximum concurrent sessions per user (None = unlimited)
             delete_session_on_cleanup: Whether to delete sessions from the adk SessionService on session cache cleanup
@@ -402,6 +446,11 @@ class ADKAgent:
                 that have pending HITL tool calls before force-deleting them. None (default)
                 means no limit — sessions with pending tool calls are preserved indefinitely.
                 Set this to automatically clean up abandoned HITL sessions.
+            track_sessions: When False, the SessionManager keeps no in-memory session
+                index and never starts the cleanup task, so it does not poll the session
+                service; sessions stay there until deleted externally. Useful with a
+                persistent session service. Cannot be combined with
+                ``max_sessions_per_user``.
             predict_state: Configuration for predictive state updates. When provided,
                 the agent will emit PredictState CustomEvents for matching tool calls,
                 enabling the UI to show state changes in real-time as tool arguments
@@ -419,6 +468,13 @@ class ADKAgent:
                 partial arguments, allowing the UI to show progressive updates.
                 Requires google-adk >= 1.24.0 and stream_function_call_arguments=True
                 in the model's GenerateContentConfig. Defaults to False.
+            allow_scoped_state_keys: When True, ``app:``/``user:``-prefixed keys in
+                ``RunAgentInput.state`` are persisted to ADK's app-wide and
+                user-wide scope. Defaults to False, so state arriving on a run is
+                scoped to the session. ``add_adk_fastapi_endpoint`` removes these
+                keys from client-supplied state before the request extractor
+                merges its own, so a server that supplies app- or user-scoped
+                keys from ``extract_state_from_request`` turns this on.
             use_thread_id_as_session_id: When True, use the AG-UI thread_id directly
                 as the ADK session_id instead of letting the backend generate one.
                 A cold lookup of a session this mode created is one get_session
@@ -430,6 +486,8 @@ class ADKAgent:
                 clients to discover agent features before initiating a run. Use the
                 "custom" key for application-specific feature flags (e.g.,
                 {"custom": {"predictiveChips": True, "suggestedQuestions": True}}).
+            enable_run_guidance: Deliver OpenBot guidance at the model boundary
+                and declare the capability for a standalone LlmAgent. Defaults to False.
             a2ui: A2UI auto-injection config — everything A2UI-related in one place
                 (mirrors ``StrandsAgentConfig.a2ui``). When the CopilotKit runtime
                 forwards ``injectA2UITool`` (or ``a2ui["inject_a2ui_tool"]`` opts in
@@ -450,6 +508,11 @@ class ADKAgent:
                   (otherwise resolved from the run's schema context / session state).
                 - ``recovery`` — recovery loop config (camelCase keys per the shared
                   toolkit contract, e.g. ``{"maxAttempts": 5}``).
+                - ``inference_format`` — ``"direct_json"`` (the default forced
+                  function call) or ``"express"`` (text compiled by the A2UI SDK).
+                  A run can override this using
+                  ``forwarded_props.a2ui.inferenceFormat``; owned tools and
+                  auto-injected tools both receive isolated per-run selections.
             emit_interrupt_outcome: When True, a run that pauses for a human
                 decision (an ADK tool confirmation or a predictive-state
                 ``confirm_changes`` review) ends with ``RUN_FINISHED.outcome`` of
@@ -496,12 +559,20 @@ class ADKAgent:
             except (TypeError, ValueError) as e:
                 raise ValueError(f"capabilities must be JSON-serializable: {e}") from e
 
+        if enable_run_guidance and (
+            not isinstance(adk_agent, LlmAgent) or adk_agent.sub_agents
+        ):
+            raise ValueError("Run guidance requires a standalone LlmAgent")
+
         self._adk_agent = adk_agent
+        self._enable_run_guidance = enable_run_guidance
         self._static_app_name = app_name
         self._app_name_extractor = app_name_extractor
         self._static_user_id = user_id
         self._user_id_extractor = user_id_extractor
+        self._has_custom_run_config = run_config_factory is not None
         self._run_config_factory = run_config_factory or self._default_run_config
+        self._allow_scoped_state_keys = allow_scoped_state_keys
         
         # Initialize services with intelligent defaults
         if use_in_memory_services:
@@ -550,6 +621,7 @@ class ADKAgent:
                 save_session_to_memory_on_cleanup=save_session_to_memory_on_cleanup,
                 use_thread_id_as_session_id=use_thread_id_as_session_id,
                 hitl_max_wait_seconds=hitl_max_wait_seconds,
+                track_sessions=track_sessions,
             )
         else:
             self._session_manager = SessionManager.get_default(
@@ -561,6 +633,7 @@ class ADKAgent:
                 save_session_to_memory_on_cleanup=save_session_to_memory_on_cleanup,
                 use_thread_id_as_session_id=use_thread_id_as_session_id,
                 hitl_max_wait_seconds=hitl_max_wait_seconds,
+                track_sessions=track_sessions,
             )
 
         # The shared default and externally-supplied managers may not yet have
@@ -602,6 +675,8 @@ class ADKAgent:
         # A2UI auto-injection config (mirrors StrandsAgentConfig.a2ui). None
         # disables auto-injection unless the runtime forwards injectA2UITool.
         self._a2ui_config = a2ui
+        if a2ui is not None and "inference_format" in a2ui:
+            validate_inference_format(a2ui["inference_format"])
         # Opt-in structured interrupt outcome on RUN_FINISHED (see docstring).
         self._emit_interrupt_outcome = emit_interrupt_outcome
         # Seed a new session with the client's earlier messages (see docstring).
@@ -789,18 +864,22 @@ class ADKAgent:
         max_sessions_per_user: Optional[int] = None,    # No limit by default
         delete_session_on_cleanup: bool = True,
         save_session_to_memory_on_cleanup: bool = True,
+        track_sessions: bool = True,
         # AG-UI specific
         predict_state: Optional[Iterable[PredictStateMapping]] = None,
         emit_messages_snapshot: bool = False,
         streaming_function_call_arguments: bool = False,
         # Session identity
         use_thread_id_as_session_id: bool = False,
+        allow_scoped_state_keys: bool = False,
         # Agent capabilities
         capabilities: Optional[Dict[str, Any]] = None,
         # Interrupt reporting
         emit_interrupt_outcome: bool = False,
         # First-run history
         seed_first_run_history: bool = True,
+        *,
+        enable_run_guidance: bool = False,
     ) -> "ADKAgent":
         """Create ADKAgent from an ADK App instance.
 
@@ -832,16 +911,24 @@ class ADKAgent:
             execution_timeout_seconds: Timeout for entire execution
             tool_timeout_seconds: Timeout for individual tool calls
             max_concurrent_executions: Maximum concurrent background executions
-            session_timeout_seconds: Session timeout in seconds
+            session_timeout_seconds: Session timeout in seconds (None = never expire)
             cleanup_interval_seconds: Interval for session cleanup
+            track_sessions: Whether the SessionManager tracks sessions and runs the
+                cleanup task. See ADKAgent.__init__ for details.
             predict_state: Configuration for predictive state updates
             emit_messages_snapshot: Whether to emit MessagesSnapshotEvent at end of runs
             streaming_function_call_arguments: Whether to enable streaming of function
                 call arguments from Gemini 3+ models. Requires google-adk >= 1.24.0.
+            allow_scoped_state_keys: When True, ``app:``/``user:``-prefixed keys in
+                ``RunAgentInput.state`` are persisted to ADK's app-wide and
+                user-wide scope. Defaults to False, so state arriving on a run
+                is scoped to the session.
             use_thread_id_as_session_id: When True, use the AG-UI thread_id directly
                 as the ADK session_id. See ADKAgent.__init__ for details.
             capabilities: Optional dictionary of agent capabilities conforming to
                 the AG-UI AgentCapabilities schema. See ADKAgent.__init__ for details.
+            enable_run_guidance: Deliver OpenBot guidance at the model boundary
+                for a standalone LlmAgent. The App must have context caching disabled.
             emit_interrupt_outcome: Report human-decision pauses as a
                 ``RUN_FINISHED`` interrupt outcome. Defaults to False; see
                 ADKAgent.__init__ for why and when to turn it on.
@@ -868,6 +955,8 @@ class ADKAgent:
 
         if not isinstance(app, AppClass):
             raise TypeError(f"Expected App instance, got {type(app).__name__}")
+        if enable_run_guidance and app.context_cache_config is not None:
+            raise ValueError("Run guidance requires an App without context caching")
 
         instance = cls(
             adk_agent=app.root_agent,
@@ -889,11 +978,14 @@ class ADKAgent:
             max_sessions_per_user=max_sessions_per_user,
             delete_session_on_cleanup=delete_session_on_cleanup,
             save_session_to_memory_on_cleanup=save_session_to_memory_on_cleanup,
+            track_sessions=track_sessions,
             predict_state=predict_state,
             emit_messages_snapshot=emit_messages_snapshot,
             streaming_function_call_arguments=streaming_function_call_arguments,
             use_thread_id_as_session_id=use_thread_id_as_session_id,
+            allow_scoped_state_keys=allow_scoped_state_keys,
             capabilities=capabilities,
+            enable_run_guidance=enable_run_guidance,
             emit_interrupt_outcome=emit_interrupt_outcome,
             seed_first_run_history=seed_first_run_history,
         )
@@ -907,10 +999,15 @@ class ADKAgent:
 
         These capabilities conform to the AG-UI AgentCapabilities schema and are
         served by the GET /capabilities endpoint when using add_adk_fastapi_endpoint().
+        A custom run config factory can enable CFC per request, so its host
+        must declare run guidance support explicitly in ``capabilities``.
         """
-        if self._capabilities is None:
-            return None
-        return copy.deepcopy(self._capabilities)
+        capabilities = copy.deepcopy(self._capabilities)
+        if self._enable_run_guidance and not self._has_custom_run_config:
+            capabilities = capabilities or {}
+            custom = capabilities.get("custom") or {}
+            capabilities["custom"] = {**custom, RUN_GUIDANCE_CAPABILITY: {"version": 1}}
+        return capabilities
 
     def _get_session_metadata(self, thread_id: str, user_id: str, *, app_name: str) -> Optional[Tuple[str, str, str]]:
         """Get session metadata within an explicit app/user scope.
@@ -1367,6 +1464,31 @@ class ADKAgent:
         return ADKRunConfig(**config_kwargs)
 
     @staticmethod
+    def _mark_plugins_externally_owned(runner: Runner) -> None:
+        """Stop a per-request Runner from closing plugins the caller owns.
+
+        ``Runner.close()`` closes every registered plugin. Plugins reached
+        through a caller-supplied ``App`` are the caller's own instances and
+        hold process-lifetime state -- clients, pools, background batch
+        writers -- so closing one per request forces a full re-initialization
+        on the next one.
+
+        ``set_skip_closing_plugins`` is ADK's guard for exactly this; ADK
+        (>= 2.2) uses it itself for the nested runner in
+        ``google/adk/tools/agent_tool.py``. It was added in google-adk 2.2.0
+        and is absent on 1.x, where this is a no-op and the previous
+        per-request close behaviour stands.
+        """
+        if not _ADK_SKIPS_CLOSING_PLUGINS:
+            return
+        plugin_manager = getattr(runner, 'plugin_manager', None)
+        # The module flag says the ADK we imported has the API; this says the
+        # object in hand does. Both, so an unexpected manager degrades to the
+        # old behaviour instead of raising inside a request.
+        if hasattr(plugin_manager, 'set_skip_closing_plugins'):
+            plugin_manager.set_skip_closing_plugins(True)
+
+    @staticmethod
     def _adk_supports_streaming_fc_args() -> bool:
         """Check if google-adk supports reliable streaming function call arguments.
 
@@ -1412,7 +1534,11 @@ class ADKAgent:
         if self._app is not None:
             # Create per-request App copy with modified agent (preserves all App configs)
             request_app = self._app.model_copy(update={'root_agent': adk_agent})
-            return Runner(app=request_app, **service_kwargs)
+            runner = Runner(app=request_app, **service_kwargs)
+            # model_copy is shallow: request_app.plugins holds the caller's own
+            # objects, and this runner is closed at the end of the request.
+            self._mark_plugins_externally_owned(runner)
+            return runner
         else:
             # Old style: component-based (no plugins support - use from_app() for that)
             return Runner(
@@ -1421,19 +1547,38 @@ class ADKAgent:
                 **service_kwargs,
             )
     
-    async def run(self, input: RunAgentInput) -> AsyncGenerator[BaseEvent, None]:
+    async def run(
+        self, input: RunAgentInput, *, trusted_guidance: bool = False
+    ) -> AsyncGenerator[BaseEvent, None]:
         """Expose one run lifecycle across all dispatched message batches.
 
         Cold/imported history can dispatch more than one batch. Their internal
         starts and finishes are not separate client runs: all carry the same
         requested run id. Hold the finish until every batch has completed, and
         stop dispatching immediately when a batch fails.
+
+        ``trusted_guidance`` is set by the host after authorizing the caller.
         """
+        guidance = None
+        if self._enable_run_guidance:
+            input, guidance = prepare_run_guidance(
+                input, trusted=trusted_guidance is True
+            )
         started = False
         finished = None
         events = self._run_message_batches(input)
         try:
-            async for event in events:
+            while True:
+                # All batches of this request, including tool hand-backs and
+                # native resume, use the same snapshot. Keep the stream
+                # consumer outside its scope while it processes yielded events.
+                token = current_guidance.set(guidance)
+                try:
+                    event = await anext(events)
+                except StopAsyncIteration:
+                    break
+                finally:
+                    current_guidance.reset(token)
                 if event.type == EventType.RUN_STARTED:
                     if started:
                         continue
@@ -1441,6 +1586,20 @@ class ADKAgent:
                 elif event.type == EventType.RUN_FINISHED:
                     finished = event
                     continue
+                if self._enable_run_guidance and isinstance(event, StateSnapshotEvent):
+                    snapshot = event.snapshot
+                    if isinstance(snapshot, Mapping) and CONTEXT_STATE_KEY in snapshot:
+                        context = snapshot[CONTEXT_STATE_KEY]
+                        ordinary_context = without_reserved_context(context)
+                        if ordinary_context != context:
+                            event = event.model_copy(
+                                update={
+                                    "snapshot": {
+                                        **snapshot,
+                                        CONTEXT_STATE_KEY: ordinary_context,
+                                    }
+                                }
+                            )
                 yield event
                 if event.type == EventType.RUN_ERROR:
                     return
@@ -3098,61 +3257,68 @@ class ADKAgent:
         event_count = 0
         timeout_count = 0
         
-        while True:
-            try:
-                logger.debug(f"Waiting for event from queue (thread {execution.thread_id}, queue size: {execution.event_queue.qsize()})")
+        try:
+            while True:
+                try:
+                    logger.debug(f"Waiting for event from queue (thread {execution.thread_id}, queue size: {execution.event_queue.qsize()})")
                 
-                # Wait for event with timeout
-                event = await asyncio.wait_for(
-                    execution.event_queue.get(),
-                    timeout=1.0  # Check every second
-                )
-                
-                event_count += 1
-                logger.debug(f"Got event #{event_count} from queue: {type(event).__name__ if event else 'None'} (thread {execution.thread_id})")
-
-                if event is None:
-                    # Execution complete
-                    execution.is_complete = True
-                    logger.debug(f"Execution complete for thread {execution.thread_id} after {event_count} events")
-                    break
-                
-                logger.debug(f"Streaming event #{event_count}: {type(event).__name__} (thread {execution.thread_id})")
-                yield event
-                
-            except asyncio.TimeoutError:
-                timeout_count += 1
-                logger.debug(f"Timeout #{timeout_count} waiting for events (thread {execution.thread_id}, task done: {execution.task.done()}, queue size: {execution.event_queue.qsize()})")
-                
-                # Check if execution is stale
-                if execution.is_stale(self._execution_timeout):
-                    logger.error(f"Execution timed out for thread {execution.thread_id}")
-                    yield RunErrorEvent(
-                        type=EventType.RUN_ERROR,
-                        message="Execution timed out",
-                        code="EXECUTION_TIMEOUT"
+                    # Wait for event with timeout
+                    event = await asyncio.wait_for(
+                        execution.event_queue.get(),
+                        timeout=1.0  # Check every second
                     )
-                    break
                 
-                # Check if task is done
-                if execution.task.done():
-                    # Task completed but didn't send None
-                    execution.is_complete = True
-                    try:
-                        task_result = execution.task.result()
-                        logger.debug(f"Task completed with result: {task_result} (thread {execution.thread_id})")
-                    except Exception as e:
-                        logger.debug(f"Task completed with exception: {e} (thread {execution.thread_id})")
+                    event_count += 1
+                    logger.debug(f"Got event #{event_count} from queue: {type(event).__name__ if event else 'None'} (thread {execution.thread_id})")
+
+                    if event is None:
+                        # Execution complete
+                        execution.is_complete = True
+                        logger.debug(f"Execution complete for thread {execution.thread_id} after {event_count} events")
+                        break
+                
+                    logger.debug(f"Streaming event #{event_count}: {type(event).__name__} (thread {execution.thread_id})")
+                    yield event
+                
+                except asyncio.TimeoutError:
+                    timeout_count += 1
+                    logger.debug(f"Timeout #{timeout_count} waiting for events (thread {execution.thread_id}, task done: {execution.task.done()}, queue size: {execution.event_queue.qsize()})")
+                
+                    # Check if execution is stale
+                    if execution.is_stale(self._execution_timeout):
+                        logger.error(f"Execution timed out for thread {execution.thread_id}")
+                        yield RunErrorEvent(
+                            type=EventType.RUN_ERROR,
+                            message="Execution timed out",
+                            code="EXECUTION_TIMEOUT"
+                        )
+                        break
+                
+                    # Check if task is done
+                    if execution.task.done():
+                        # Task completed but didn't send None
+                        execution.is_complete = True
+                        try:
+                            task_result = execution.task.result()
+                            logger.debug(f"Task completed with result: {task_result} (thread {execution.thread_id})")
+                        except Exception as e:
+                            logger.debug(f"Task completed with exception: {e} (thread {execution.thread_id})")
                     
-                    # Wait a bit more in case there are events still coming
-                    logger.debug(f"Task done but no None signal - checking queue one more time (thread {execution.thread_id}, queue size: {execution.event_queue.qsize()})")
-                    if execution.event_queue.qsize() > 0:
-                        logger.debug(f"Found {execution.event_queue.qsize()} events in queue after task completion, continuing...")
-                        continue
+                        # Wait a bit more in case there are events still coming
+                        logger.debug(f"Task done but no None signal - checking queue one more time (thread {execution.thread_id}, queue size: {execution.event_queue.qsize()})")
+                        if execution.event_queue.qsize() > 0:
+                            logger.debug(f"Found {execution.event_queue.qsize()} events in queue after task completion, continuing...")
+                            continue
                     
-                    logger.debug(f"Task completed without sending None signal (thread {execution.thread_id})")
-                    break
-    
+                        logger.debug(f"Task completed without sending None signal (thread {execution.thread_id})")
+                        break
+        finally:
+            if not execution.is_complete:
+                # A closed HTTP/async-generator consumer owns cancellation of
+                # this producer. Shield cleanup from the response cancel scope.
+                with CancelScope(shield=True):
+                    await execution.cancel()
+
     async def _start_new_execution(
         self,
         input: RunAgentInput,
@@ -3187,6 +3353,7 @@ class ADKAgent:
         app_name = self._get_app_name(input)
         exec_key = (input.thread_id, user_id, app_name)
         session_cache_token = self._session_manager.start_session_read_cache()
+        execution: Optional[ExecutionState] = None
 
         try:
             # Emit RUN_STARTED
@@ -3246,31 +3413,32 @@ class ADKAgent:
             # terminal event per run, and @ag-ui/client's state machine rejects
             # a RUN_FINISHED that follows a RUN_ERROR. See issue #1892.
             run_errored = False
-            async for event in self._stream_events(execution):
-                # HITL pending_tool_calls persistence happens on the producer
-                # side via _HitlDeferringQueue: HITL TOOL_CALL_END events are
-                # buffered until the producer's persistence write completes
-                # after runner.run_async exits. By the time the consumer
-                # observes a ToolCallEndEvent here, the corresponding
-                # pending_tool_calls entry is already in session.state (or
-                # the event was a non-HITL TCE that doesn't need persistence
-                # at all). See issues #1581, #1652, #1732, and #1755.
+            async with aclosing(self._stream_events(execution)) as events:
+                async for event in events:
+                    # HITL pending_tool_calls persistence happens on the producer
+                    # side via _HitlDeferringQueue: HITL TOOL_CALL_END events are
+                    # buffered until the producer's persistence write completes
+                    # after runner.run_async exits. By the time the consumer
+                    # observes a ToolCallEndEvent here, the corresponding
+                    # pending_tool_calls entry is already in session.state (or
+                    # the event was a non-HITL TCE that doesn't need persistence
+                    # at all). See issues #1581, #1652, #1732, and #1755.
 
-                # Always mark tool_call_id as processed when its result is
-                # observed, so replay logic skips it on resumption (fixes #437
-                # replay bug). This is in-memory bookkeeping; it does NOT
-                # touch session.state or any DB marker.
-                if isinstance(event, ToolCallResultEvent):
-                    logger.info(f"Detected ToolCallResultEvent with id: {event.tool_call_id}")
-                    self._session_manager.mark_messages_processed(
-                        app_name, execution.thread_id, [event.tool_call_id], user_id=user_id
-                    )
+                    # Always mark tool_call_id as processed when its result is
+                    # observed, so replay logic skips it on resumption (fixes #437
+                    # replay bug). This is in-memory bookkeeping; it does NOT
+                    # touch session.state or any DB marker.
+                    if isinstance(event, ToolCallResultEvent):
+                        logger.info(f"Detected ToolCallResultEvent with id: {event.tool_call_id}")
+                        self._session_manager.mark_messages_processed(
+                            app_name, execution.thread_id, [event.tool_call_id], user_id=user_id
+                        )
 
-                if isinstance(event, RunErrorEvent):
-                    run_errored = True
+                    if isinstance(event, RunErrorEvent):
+                        run_errored = True
 
-                logger.debug(f"Yielding event: {type(event).__name__}")
-                yield event
+                    logger.debug(f"Yielding event: {type(event).__name__}")
+                    yield event
 
             logger.debug(f"Finished iterating over _stream_events for execution {execution.thread_id}")
             logger.debug(f"Finished streaming events for execution {execution.thread_id}")
@@ -3312,23 +3480,27 @@ class ADKAgent:
                 code="EXECUTION_ERROR"
             )
         finally:
-            try:
-                # The ADK runner can mutate session state without going
-                # through SessionManager, so the parent context's pre-run read
-                # cache is stale by the time this cleanup guard runs.
-                self._session_manager.disable_session_read_cache()
-                # Clean up execution if complete and no pending tool calls (HITL scenarios)
-                async with self._execution_lock:
-                    if exec_key in self._active_executions:
-                        execution = self._active_executions[exec_key]
-                        execution.is_complete = True
+            # Stop the owned producer before marking/removing its tracking entry.
+            # Do not cancel a completed HITL pause or an older concurrent run.
+            with CancelScope(shield=True):
+                try:
+                    if execution is not None and not execution.is_complete:
+                        await execution.cancel()
+                    # The ADK runner can mutate session state without going
+                    # through SessionManager, so the parent context's pre-run read
+                    # cache is stale by the time this cleanup guard runs.
+                    self._session_manager.disable_session_read_cache()
+                    # Clean up execution if complete and no pending tool calls (HITL scenarios)
+                    async with self._execution_lock:
+                        if execution is not None and self._active_executions.get(exec_key) is execution:
+                            execution.is_complete = True
 
-                        # Check if session has pending tool calls before cleanup
-                        has_pending = await self._has_pending_tool_calls(input.thread_id, user_id, app_name=app_name)
-                        if not has_pending:
-                            del self._active_executions[exec_key]
-            finally:
-                self._session_manager.stop_session_read_cache(session_cache_token)
+                            # Check if session has pending tool calls before cleanup
+                            has_pending = await self._has_pending_tool_calls(input.thread_id, user_id, app_name=app_name)
+                            if not has_pending:
+                                del self._active_executions[exec_key]
+                finally:
+                    self._session_manager.stop_session_read_cache(session_cache_token)
     
     def _record_open_interrupts(
         self, key: Tuple[str, str, str], interrupts: List[Interrupt]
@@ -3426,6 +3598,10 @@ class ADKAgent:
         Returns:
             ExecutionState tracking the background execution
         """
+        # Invalid runtime choices must be visible to the caller, outside the
+        # best-effort auto-injection fallback. The same selection binds owned
+        # tools and auto-injected tools to their isolated per-run clones.
+        inference_format = run_inference_format(input, self._a2ui_config)
         # Shared set of HITL (long-running) tool call IDs. Populated by the
         # producer side (EventTranslator's LRO branch in
         # _run_adk_in_background and ClientProxyTool) BEFORE TOOL_CALL_END is
@@ -3449,6 +3625,9 @@ class ADKAgent:
         # shared by reference (not deep-copied) to avoid errors with
         # non-picklable tools such as ADK McpToolset.
         adk_agent = self._shallow_copy_agent_tree(self._adk_agent)
+        guidance = current_guidance.get()
+        if guidance is not None and isinstance(adk_agent, LlmAgent):
+            attach_run_guidance(adk_agent, guidance)
 
         # Handle SystemMessage if it's the first message - append to agent instructions
         if input.messages and isinstance(input.messages[0], SystemMessage):
@@ -3619,7 +3798,7 @@ class ADKAgent:
                         # tool-call stream onto THIS run's stream — without mutating
                         # the shared construction-time instance (concurrency-safe,
                         # mirrors the ClientProxyToolset replacement above).
-                        tool = tool.for_run(event_queue)
+                        tool = tool.for_run(event_queue, inference_format=inference_format)
                     new_tools.append(tool)
 
                 # Auto-inject the A2UI ``generate_a2ui`` tool onto the ROOT
@@ -3629,7 +3808,9 @@ class ADKAgent:
                 # the plan None), so this never double-adds. Bind this run's
                 # event_queue via ``for_run`` exactly like the dev-wired branch.
                 if a2ui_plan is not None and agent is adk_agent:
-                    new_tools.append(a2ui_plan["tool"].for_run(event_queue))
+                    new_tools.append(
+                        a2ui_plan["tool"].for_run(event_queue, inference_format=inference_format)
+                    )
                     logger.info(
                         f"[TOOL_SETUP] Agent {agent.name}: auto-injected "
                         f"'{a2ui_plan['tool_name']}' (dropped frontend "
@@ -3757,13 +3938,33 @@ class ADKAgent:
                 app_name=app_name
             )
 
-            # Create RunConfig
             run_config = self._run_config_factory(input)
+            if self._enable_run_guidance and getattr(run_config, "support_cfc", False):
+                # ADK's CFC live path builds its own model request and bypasses
+                # the before-model callbacks on that request.
+                raise ValueError("Run guidance requires support_cfc=False")
 
+            # Only a mapping (a JSON object) maps onto session state.
+            # ``RunAgentInput.state`` is typed ``Any``, and ``dict()`` would
+            # turn an array of ``[key, value]`` pairs back into keys,
+            # including ``app:``/``user:`` keys the endpoint's object-only
+            # scope check never saw. The endpoint rejects such state with a
+            # 422; this guards direct ``run()`` callers. Any ``Mapping`` (for
+            # example a ``MappingProxyType``) is kept and copied into a dict.
+            state_is_mapping = isinstance(input.state, Mapping)
+            if input.state is not None and not state_is_mapping:
+                logger.warning(
+                    "Ignoring run state of type %s for thread %s; "
+                    "state must be a JSON object.",
+                    type(input.state).__name__,
+                    input.thread_id,
+                )
             # Prepare state with context included
             # Context from RunAgentInput is stored under _ag_ui_context key,
             # making it accessible via tool_context.state['_ag_ui_context']
-            state_with_context = dict(input.state) if input.state else {}
+            state_with_context = (
+                dict(input.state) if state_is_mapping else {}
+            )
             # Strip backend-managed keys so stale frontend state cannot
             # overwrite internal metadata (e.g. lro_tool_call_id_remap).
             # See: https://github.com/ag-ui-protocol/ag-ui/issues/1168
@@ -3782,11 +3983,30 @@ class ADKAgent:
             # See: https://github.com/ag-ui-protocol/ag-ui/issues/1571
             temp_state: Dict[str, Any] = {}
             persistent_state: Dict[str, Any] = {}
+            dropped_scoped_keys = 0
             for k, v in state_with_context.items():
                 if isinstance(k, str) and k.startswith(_ADKState.TEMP_PREFIX):
                     temp_state[k] = v
+                elif (
+                    not self._allow_scoped_state_keys
+                    and isinstance(k, str)
+                    and k.startswith(_SCOPED_STATE_PREFIXES)
+                ):
+                    # State arriving on a run is scoped to the session unless
+                    # the embedder opted in. `add_adk_fastapi_endpoint` already
+                    # removes these keys from client-supplied state; this covers
+                    # callers that drive `run()` themselves.
+                    dropped_scoped_keys += 1
                 else:
                     persistent_state[k] = v
+            if dropped_scoped_keys:
+                logger.warning(
+                    "Dropped %d app/user scoped key(s) from run state; state "
+                    "sent with a run is scoped to the session. Pass "
+                    "allow_scoped_state_keys=True to persist them to app or "
+                    "user scope.",
+                    dropped_scoped_keys,
+                )
             if input.context:
                 persistent_state[CONTEXT_STATE_KEY] = [
                     {"description": ctx.description, "value": ctx.value}
@@ -3797,9 +4017,35 @@ class ADKAgent:
             session, backend_session_id = await self._ensure_session_exists(
                 app_name, user_id, input.thread_id, persistent_state
             )
+            if self._enable_run_guidance:
+                stored_context = session.state.get(CONTEXT_STATE_KEY)
+                ordinary_context = without_reserved_context(stored_context)
+                if ordinary_context != stored_context:
+                    # Clear legacy guidance before acknowledging a tool result.
+                    # Ordinary context from this request still replaces the old list.
+                    context = persistent_state.pop(CONTEXT_STATE_KEY, ordinary_context)
+                    cleaned = await self._session_manager.update_session_state(
+                        backend_session_id,
+                        app_name,
+                        user_id,
+                        {CONTEXT_STATE_KEY: context},
+                    )
+                    if not cleaned:
+                        await event_queue.put(
+                            RunErrorEvent(
+                                type=EventType.RUN_ERROR,
+                                code="SESSION_STATE_UPDATE_ERROR",
+                                message=(
+                                    "Failed to clear stored run guidance. "
+                                    "Retry the run."
+                                ),
+                            )
+                        )
+                        await event_queue.put(None)
+                        return
 
-            # Consume the answer only now that the session was read, so a
-            # failed lookup leaves it intact for the retry.
+            # A failed session read or guidance cleanup leaves the answer
+            # intact for a retry.
             if on_accepted is not None:
                 await on_accepted()
 

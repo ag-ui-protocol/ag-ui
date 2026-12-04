@@ -229,6 +229,63 @@ for (const eviction of ["clear", "ttl", "capacity"] as const)
     }
   });
 
+it("resumes the session of the adapter it was cloned from", async () => {
+  const resumes: (string | undefined)[] = [];
+  sdk.query.mockImplementation(({ options }) =>
+    (async function* () {
+      resumes.push(options.resume);
+      const sessionId = options.resume ?? "session-1";
+      yield { type: "system", subtype: "init", session_id: sessionId };
+      yield {
+        type: "result",
+        subtype: "success",
+        session_id: sessionId,
+        is_error: false,
+      };
+    })(),
+  );
+  const adapter = new ClaudeAgentAdapter();
+  const initial = { ...request(), state: null };
+
+  await collect(adapter.clone(), initial);
+  const events = await collect(adapter.clone(), initial);
+
+  expect(events[events.length - 1]).toMatchObject({ type: "RUN_FINISHED" });
+  expect(resumes).toEqual([undefined, "session-1"]);
+});
+
+it("refuses a run on a clone while the same thread runs on another clone", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  sdk.query.mockImplementation(() =>
+    (async function* () {
+      yield { type: "system", subtype: "init", session_id: "session-1" };
+      await held;
+      yield {
+        type: "result",
+        subtype: "success",
+        session_id: "session-1",
+        is_error: false,
+      };
+    })(),
+  );
+  const adapter = new ClaudeAgentAdapter();
+  const initial = { ...request(), state: null };
+
+  const first = collect(adapter.clone(), initial);
+  await vi.waitFor(() => expect(sdk.query).toHaveBeenCalled());
+  const second = await collect(adapter.clone(), initial);
+  release();
+  await first;
+
+  expect(second).toEqual([
+    expect.objectContaining({
+      type: "RUN_ERROR",
+      message: "A run is already active for this thread.",
+    }),
+  ]);
+});
+
 for (const isError of [false, true])
   for (const fullHistory of [false, true])
     it(`reconciles frontend snapshot echo: error=${isError}, history=${fullHistory}`, async () => {
@@ -680,76 +737,317 @@ for (const cancelled of [false, true])
     expect(sdk.query).toHaveBeenCalledOnce();
   });
 
-for (const ending of ["success", "sdk-error", "exception"] as const)
-  it(`does not retain completed batch calls after ${ending}`, async () => {
+for (const childOrder of ["none", "first", "last"] as const)
+  for (const ending of ["success", "sdk-error", "exception"] as const)
+    it(`does not retain completed batch calls after ${ending} (child=${childOrder})`, async () => {
+      let saved: string | undefined;
+      const calls = [0, 1].map((n) => ({ ...pending, id: `completed-${n}` }));
+      const child = {
+        id: "completed-child",
+        name: "Read",
+        input: { file_path: "example.txt" },
+      };
+      const childResult = {
+        type: "user",
+        session_id: "original-session",
+        parent_tool_use_id: "parent-agent",
+        message: {
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: child.id,
+              content: "Child completed",
+              is_error: false,
+            },
+          ],
+        },
+      };
+      sdk.query.mockImplementation(({ options }) =>
+        (async function* () {
+          yield {
+            type: "system",
+            subtype: "init",
+            session_id: "original-session",
+          };
+          if (sdk.query.mock.calls.length === 1) {
+            for (const call of calls)
+              await options.hooks.PreToolUse.at(-1).hooks[0]({
+                hook_event_name: "PreToolUse",
+                session_id: "original-session",
+                tool_use_id: call.id,
+                tool_name: call.name,
+                tool_input: call.input,
+              });
+            if (childOrder !== "none")
+              yield {
+                type: "assistant",
+                session_id: "original-session",
+                parent_tool_use_id: "parent-agent",
+                message: {
+                  id: "child-message",
+                  content: [{ type: "tool_use", ...child }],
+                },
+              };
+            if (childOrder === "first") yield childResult;
+            yield {
+              type: "user",
+              session_id: "original-session",
+              message: {
+                role: "user",
+                content: calls.map((call) => ({
+                  type: "tool_result",
+                  tool_use_id: call.id,
+                  content: "Actually completed",
+                  is_error: false,
+                })),
+              },
+            };
+            if (childOrder === "last") yield childResult;
+            if (ending === "exception")
+              throw new Error("transport disconnected after completion");
+          }
+          yield {
+            type: "result",
+            subtype: "success",
+            session_id: "original-session",
+            is_error:
+              sdk.query.mock.calls.length === 1 && ending === "sdk-error",
+          };
+        })(),
+      );
+      const config = {
+        sessionRecovery: {
+          profile: "original",
+          deferTools: ["Bash"],
+          resolveProfile: async () => ({}),
+          store: {
+            load: async () =>
+              saved ? (JSON.parse(saved) as SessionBinding) : undefined,
+            save: async (_id: string, value: SessionBinding) => {
+              saved = JSON.stringify(value);
+            },
+          },
+        },
+      };
+      const input = {
+        ...request(),
+        state: null,
+        messages: [{ id: "start", role: "user" as const, content: "start" }],
+      };
+      await collect(new ClaudeAgentAdapter(config), input);
+      expect(saved).toBeDefined();
+      const restored = JSON.parse(saved!) as SessionBinding;
+      expect(restored.pending).toBeUndefined();
+      const events = await collect(new ClaudeAgentAdapter(config), {
+        ...input,
+        runId: "fresh",
+        messages: [{ id: "next", role: "user", content: "new user turn" }],
+      });
+      expect(events.at(-1)?.type).toBe("RUN_FINISHED");
+      expect(sdk.query).toHaveBeenCalledTimes(2);
+      expect(restored.unsupportedPendingTools).toBeUndefined();
+    });
+
+it.each([false, true])(
+  "waits for each queued recovery turn before sending the next (error=%s)",
+  async (isError) => {
+    const received: unknown[] = [];
+    let beforeFirstResult: unknown[] = [];
+    let incoming: Promise<void> | undefined;
+    let firstReceived!: () => void;
+    const first = new Promise<void>((resolve) => {
+      firstReceived = resolve;
+    });
+    sdk.query.mockImplementation(({ options, prompt }) =>
+      (async function* () {
+        incoming = (async () => {
+          for await (const message of prompt) {
+            received.push(message.message.content);
+            firstReceived();
+          }
+        })();
+        await options.hooks.PreToolUse.at(-1).hooks[0]({
+          hook_event_name: "PreToolUse",
+          tool_use_id: pending.id,
+          tool_name: pending.name,
+          tool_input: pending.input,
+        });
+        const result = {
+          type: "result",
+          subtype: "success",
+          session_id: "original-session",
+          is_error: false,
+        };
+        yield result;
+        await first;
+        // Let the SDK prompt consumer request its next item before completing turn one.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        beforeFirstResult = [...received];
+        yield { ...result, is_error: isError };
+        if (!isError) {
+          await incoming;
+          yield result;
+        }
+      })(),
+    );
+    const adapter = new ClaudeAgentAdapter({
+      sessionRecovery: {
+        profile: "profile",
+        resolveProfile: async () => ({}),
+        store: {
+          load: async () => ({
+            sessionId: "original-session",
+            profile: "profile",
+            pending: structuredClone(pending),
+          }),
+          save: async () => {},
+        },
+      },
+    });
+    const events = await collect(adapter, {
+      ...request("allow"),
+      messages: [
+        { id: "first", role: "user", content: "First queued message" },
+        { id: "second", role: "user", content: "Second queued message" },
+      ],
+    });
+    await incoming;
+    expect(beforeFirstResult).toEqual(["First queued message"]);
+    expect(received).toEqual(
+      isError
+        ? ["First queued message"]
+        : ["First queued message", "Second queued message"],
+    );
+    expect(events.at(-1)?.type).toBe(isError ? "RUN_ERROR" : "RUN_FINISHED");
+    expect(sdk.query).toHaveBeenCalledOnce();
+  },
+);
+
+it.each([false, true])(
+  "persists child diagnostics before rejecting parent completion (resolved=%s)",
+  async (resolved) => {
     let saved: SessionBinding | undefined;
-    const calls = [0, 1].map((n) => ({ ...pending, id: `completed-${n}` }));
-    sdk.query.mockImplementation(({ options }) =>
+    const child = {
+      id: "child-read",
+      name: "Read",
+      input: { file_path: "/fixture" },
+    };
+    sdk.query.mockImplementation(() =>
       (async function* () {
         yield {
           type: "system",
           subtype: "init",
           session_id: "original-session",
         };
-        if (sdk.query.mock.calls.length === 1) {
-          for (const call of calls)
-            await options.hooks.PreToolUse.at(-1).hooks[0]({
-              hook_event_name: "PreToolUse",
-              session_id: "original-session",
-              tool_use_id: call.id,
-              tool_name: call.name,
-              tool_input: call.input,
-            });
+        yield {
+          type: "assistant",
+          uuid: "child-message",
+          parent_tool_use_id: "parent-agent",
+          message: {
+            id: "child-message",
+            content: [{ type: "tool_use", ...child }],
+          },
+        };
+        yield {
+          type: "user",
+          parent_tool_use_id: null,
+          message: {
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "parent-agent",
+                content: "Agent launched",
+              },
+            ],
+          },
+        };
+        yield {
+          type: "system",
+          subtype: "task_notification",
+          status: "completed",
+          tool_use_id: "parent-agent",
+        };
+        if (resolved)
           yield {
             type: "user",
-            session_id: "original-session",
+            parent_tool_use_id: "parent-agent",
             message: {
-              role: "user",
-              content: calls.map((call) => ({
-                type: "tool_result",
-                tool_use_id: call.id,
-                content: "Actually completed",
-                is_error: false,
-              })),
+              content: [
+                {
+                  type: "tool_result",
+                  tool_use_id: child.id,
+                  content: "actual result",
+                },
+              ],
             },
           };
-          if (ending === "exception")
-            throw new Error("transport disconnected after completion");
-        }
         yield {
           type: "result",
-          subtype: "success",
           session_id: "original-session",
-          is_error: sdk.query.mock.calls.length === 1 && ending === "sdk-error",
+          is_error: false,
         };
       })(),
     );
     const config = {
       sessionRecovery: {
-        profile: "original",
-        deferTools: ["Bash"],
-        resolveProfile: async () => ({}),
         store: {
           load: async () => structuredClone(saved),
-          save: async (_id: string, value: SessionBinding) => {
-            saved = structuredClone(value);
+          save: async (_id: string, binding: SessionBinding) => {
+            saved = structuredClone(binding);
           },
         },
+        profile: "test",
+        resolveProfile: async () => ({ cwd: "/original" }),
       },
     };
-    const input = {
-      ...request(),
-      state: null,
-      messages: [{ id: "start", role: "user" as const, content: "start" }],
-    };
-    await collect(new ClaudeAgentAdapter(config), input);
-    expect(saved?.pending).toBeUndefined();
-    expect(saved?.unsupportedPendingTools).toBeUndefined();
-    const events = await collect(new ClaudeAgentAdapter(config), {
-      ...input,
-      runId: "fresh",
-      messages: [{ id: "next", role: "user", content: "new user turn" }],
-    });
-    expect(events.at(-1)?.type).toBe("RUN_FINISHED");
-    expect(sdk.query).toHaveBeenCalledTimes(2);
-  });
+    const events = await collect(new ClaudeAgentAdapter(config), request());
+    expect(events.at(-1)?.type).toBe(resolved ? "RUN_FINISHED" : "RUN_ERROR");
+    if (!resolved) {
+      expect(saved?.unsupportedPendingTools).toEqual([
+        { ...child, parentToolUseId: "parent-agent" },
+      ]);
+      const restarted = await collect(
+        new ClaudeAgentAdapter(config),
+        request(),
+      );
+      expect(restarted.at(-1)?.type).toBe("RUN_ERROR");
+      expect(sdk.query).toHaveBeenCalledTimes(1);
+    }
+  },
+);
+
+it.each([[], ["FINAL"], ["OTHER"], ["FINAL", "FINAL"]])(
+  "reuses only the latest matching unstreamed assistant for result fallback: %j",
+  async (...texts: string[]) => {
+    sdk.query.mockImplementation(() =>
+      (async function* () {
+        for (const [i, text] of texts.entries())
+          yield {
+            type: "assistant",
+            uuid: `row-${i}`,
+            message: {
+              id: `canonical-${i}`,
+              role: "assistant",
+              content: [{ type: "text", text }],
+            },
+          };
+        yield {
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          result: "FINAL",
+          session_id: "original-session",
+        };
+      })(),
+    );
+    const events: any[] = await collect(new ClaudeAgentAdapter(), request());
+    const assistants = events
+      .find((e) => e.type === "MESSAGES_SNAPSHOT")
+      .messages.filter((m: { role: string }) => m.role === "assistant");
+    const matches = texts.length && texts.at(-1) === "FINAL";
+    expect(assistants).toHaveLength(texts.length + (matches ? 0 : 1));
+    const start = events.find((e) => e.type === "TEXT_MESSAGE_START");
+    expect(start.messageId).toBe(assistants.at(-1).id);
+    if (matches) expect(start.messageId).toBe(`canonical-${texts.length - 1}`);
+  },
+);

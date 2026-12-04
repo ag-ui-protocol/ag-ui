@@ -1,3 +1,4 @@
+import { NativeChildRecovery } from "./native-recovery";
 import { startLoopbackMcp } from "./loopback-mcp";
 import {
   RecoveryRun,
@@ -97,7 +98,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
   private config: ClaudeAgentAdapterConfig;
   private bindings = new Map<string, SessionBinding>();
   private admitted = new Set<string>();
-  private activeQueries = new Map<string, Query>();
+  private activeQueries = new Map<string, Pick<Query, "close" | "interrupt">>();
   private sessions = new Map<
     string,
     { sessionId: string; lastUsed: number; active: boolean }
@@ -142,8 +143,19 @@ export class ClaudeAgentAdapter extends AbstractAgent {
     this.bindings.delete(threadId);
   }
 
+  /**
+   * `AbstractAgent.clone()` skips field initializers, so the per-thread maps
+   * must be set here. Clones share them with the original: a host such as the
+   * CopilotKit runtime clones the agent for each request, and the follow-up
+   * run must find the session and the paused tool call of the earlier run, and
+   * be refused while another run of the same thread is active.
+   */
   public clone(): ClaudeAgentAdapter {
     const cloned = super.clone() as ClaudeAgentAdapter;
+    cloned.bindings = this.bindings;
+    cloned.admitted = this.admitted;
+    cloned.activeQueries = this.activeQueries;
+    cloned.sessions = this.sessions;
     cloned.config = { ...this.config };
     if (this.headers) {
       cloned.headers = { ...this.headers };
@@ -250,8 +262,97 @@ export class ClaudeAgentAdapter extends AbstractAgent {
               : input.tools,
         },
         profileOptions,
-        (name, args) => recovery.resolveFrontendResult(name, args),
+        (name, args) => {
+          if (this.config.nativeChildRecovery)
+            throw new Error(
+              "Frontend tool must be suspended before execution in native recovery mode",
+            );
+          return recovery.resolveFrontendResult(name, args);
+        },
       );
+      if (this.config.nativeChildRecovery) {
+        const proxy = options.mcpServers?.[AG_UI_MCP_SERVER_NAME];
+        const native = new NativeChildRecovery(
+          this.config.nativeChildRecovery,
+          {
+            [STATE_MANAGEMENT_TOOL_FULL_NAME]: async (call) => {
+              const result = await createStateManagementTool().handler(
+                call.input,
+              );
+              return {
+                content: result.content
+                  .map((b: { text: string }) => b.text)
+                  .join("\n"),
+                is_error: !!result.isError,
+              };
+            },
+          },
+          proxy && typeof proxy === "object" && proxy.type === "sdk"
+            ? async (workerOptions) => {
+                const endpoint = await startLoopbackMcp(proxy);
+                return {
+                  options: {
+                    ...workerOptions,
+                    mcpServers: {
+                      ...workerOptions.mcpServers,
+                      [AG_UI_MCP_SERVER_NAME]: endpoint.config,
+                    },
+                  },
+                  close: () => endpoint.close(),
+                };
+              }
+            : undefined,
+        );
+        options.resume = binding?.sessionId ?? options.resume;
+        options.sessionId = options.resume
+          ? undefined
+          : (options.sessionId ?? randomUUID());
+        if (this.config.queryTimeoutMs)
+          timeoutHandle = setTimeout(
+            () =>
+              native.abort("SDK query timed out; parent remains unresolved"),
+            this.config.queryTimeoutMs,
+          );
+        if (hasState(input.state))
+          subscriber.next({
+            type: EventType.STATE_SNAPSHOT,
+            snapshot: input.state,
+          });
+        const sdkStream = native.run(
+          input,
+          options,
+          processMessages(input).userMessage,
+        );
+        this.activeQueries.set(queryKey, {
+          close: () => native.abort("SDK run cancelled"),
+          interrupt: async () => {
+            native.abort("SDK run interrupted");
+            return undefined;
+          },
+        });
+        await this.streamMessages(
+          sdkStream,
+          threadId,
+          runId,
+          input,
+          new Set(extractToolNames(input.tools)),
+          subscriber,
+          runCtx,
+        );
+        if (native.sessionId) {
+          const saved = { sessionId: native.sessionId, profile };
+          this.bindings.set(threadId, saved);
+          if (recoveryConfig) await recoveryConfig.store.save(threadId, saved);
+        }
+        subscriber.next({
+          type: EventType.RUN_FINISHED,
+          threadId,
+          runId,
+          ...(native.outcome ? { outcome: native.outcome } : {}),
+        });
+        subscriber.complete();
+        return;
+      }
       let nativeHistory:
         | Awaited<ReturnType<typeof getSessionMessages>>
         | undefined;
@@ -371,7 +472,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       };
       // Keep the SDK control channel alive for hook answers without enqueueing
       // an empty user turn after the CLI automatically replays the deferral.
-      const resumeGate = new Promise<void>((resolve) => {
+      let resumeGate = new Promise<void>((resolve) => {
         releaseResumeInput = resolve;
       });
       const newMessages = recovery.resuming
@@ -380,8 +481,14 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       const prompt = recovery.resuming
         ? (async function* (): AsyncIterable<SDKUserMessage> {
             await resumeGate;
-            if (subscriber.closed) return;
             for (const message of newMessages) {
+              await resumeGate;
+              if (subscriber.closed) return;
+              // Arm before yielding: the SDK can consume the prompt immediately.
+              // Only a validated successful result unlocks the following turn.
+              resumeGate = new Promise<void>((resolve) => {
+                releaseResumeInput = resolve;
+              });
               const converted = processMessages({
                 ...input,
                 messages: [message],
@@ -509,11 +616,27 @@ export class ClaudeAgentAdapter extends AbstractAgent {
     saveBinding: () => Promise<void>,
   ): AsyncIterable<SDKMessage> {
     for await (const message of stream) {
+      if (message.type === "assistant" && message.parent_tool_use_id) {
+        for (const block of message.message.content) {
+          if (block.type === "tool_use")
+            recovery.observeChildTool(
+              {
+                id: block.id,
+                name: block.name,
+                input: block.input as Record<string, unknown>,
+              },
+              message.parent_tool_use_id,
+            );
+        }
+      }
       if (message.type === "user" && Array.isArray(message.message.content)) {
         for (const block of message.message.content) {
           if (
             block.type === "tool_result" &&
-            recovery.observeToolResult(block.tool_use_id) &&
+            recovery.observeToolResult(
+              block.tool_use_id,
+              message.parent_tool_use_id,
+            ) &&
             recovery.binding
           ) {
             await saveBinding();
@@ -571,6 +694,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       initialState: _state,
       debug: _debug,
       sessionRecovery: _recovery,
+      nativeChildRecovery: _nativeChildRecovery,
       maxSessions: _maxSessions,
       sessionTtlMs: _sessionTtlMs,
       queryTimeoutMs: _queryTimeoutMs,
@@ -1163,7 +1287,14 @@ export class ClaudeAgentAdapter extends AbstractAgent {
 
           const resultText = (resultMsg as { result?: string }).result;
           if (!hasStreamedText && resultText) {
-            const resultMsgId = randomUUID();
+            // With partial streaming disabled, ResultMessage repeats the last
+            // complete assistant message. Preserve its canonical identity.
+            const lastAssistant = runMessages
+              .filter((m) => m.role === "assistant")
+              .at(-1);
+            const matchingAssistant =
+              lastAssistant?.content === resultText ? lastAssistant : undefined;
+            const resultMsgId = matchingAssistant?.id ?? randomUUID();
             subscriber.next({
               type: EventType.TEXT_MESSAGE_START,
               threadId,
@@ -1185,11 +1316,13 @@ export class ClaudeAgentAdapter extends AbstractAgent {
               messageId: resultMsgId,
             });
 
-            upsertMessage({
-              id: resultMsgId,
-              role: "assistant" as const,
-              content: resultText,
-            });
+            upsertMessage(
+              matchingAssistant ?? {
+                id: resultMsgId,
+                role: "assistant" as const,
+                content: resultText,
+              },
+            );
           }
         }
       }

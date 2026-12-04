@@ -1,3 +1,4 @@
+import type { MastraRunGuidanceOptions } from "./run-guidance";
 import type { Message, PartSource, TextPart } from "@ag-ui/client";
 import { AbstractAgent, contentToText } from "@ag-ui/client";
 import { MastraClient } from "@mastra/client-js";
@@ -5,7 +6,12 @@ import type { Mastra } from "@mastra/core";
 import type { CoreMessage } from "@mastra/core/llm";
 import { Agent as LocalMastraAgent } from "@mastra/core/agent";
 import { RequestContext } from "@mastra/core/request-context";
-import { MastraAgent, MastraTracingOptions } from "./mastra";
+import {
+  MastraAgent,
+  type MastraSubagentToolResults,
+  type MastraSubagentVisibility,
+  MastraTracingOptions,
+} from "./mastra";
 import {
   canOwnReasoning,
   decodeReasoningArtifact,
@@ -520,6 +526,8 @@ export function convertAGUIMessagesToMastra(
 export interface GetRemoteAgentsOptions {
   mastraClient: MastraClient;
   resourceId: string;
+  /** Pass false to skip native run guidance capability discovery. */
+  runGuidance?: false;
   /**
    * Surface Mastra Observational Memory (OM) background work as AG-UI activity
    * events (activityType `mastra-observational-memory`). `true` enables it for
@@ -531,13 +539,20 @@ export interface GetRemoteAgentsOptions {
   observationalMemory?: boolean | string[];
   /** Mastra tracing options forwarded to each run. See MastraAgentConfig.tracingOptions. */
   tracingOptions?: MastraTracingOptions;
+  /** How delegated sub-agents reach the stream. See MastraAgentConfig.subagentVisibility. */
+  subagentVisibility?: MastraSubagentVisibility;
+  /** What attributed sub-agents' tool results carry. See MastraAgentConfig.subagentToolResults. */
+  subagentToolResults?: MastraSubagentToolResults;
 }
 
 export async function getRemoteAgents({
   mastraClient,
   resourceId,
+  runGuidance,
   observationalMemory,
   tracingOptions,
+  subagentVisibility,
+  subagentToolResults,
 }: GetRemoteAgentsOptions): Promise<Record<string, AbstractAgent>> {
   const agents = await mastraClient.listAgents();
 
@@ -557,10 +572,13 @@ export async function getRemoteAgents({
         // Enables syncing input.state into the remote server's working memory
         // (client -> agent shared state), mirroring the local path.
         remoteClient: mastraClient,
+        runGuidance,
         observationalMemory: wantsObservationalMemory(agentId)
           ? true
           : undefined,
         tracingOptions,
+        subagentVisibility,
+        subagentToolResults,
       });
 
       return acc;
@@ -573,6 +591,8 @@ export interface GetLocalAgentsOptions {
   mastra: Mastra;
   resourceId: string;
   requestContext?: RequestContext;
+  /** Authorize run guidance or disable the default local receiver. */
+  runGuidance?: false | MastraRunGuidanceOptions;
   /**
    * Enable Mastra's `untilIdle` run mode (background-task lifecycle piped into
    * the run's fullStream). `true` enables it for every agent; pass an array of
@@ -588,15 +608,22 @@ export interface GetLocalAgentsOptions {
   observationalMemory?: boolean | string[];
   /** Mastra tracing options forwarded to each run. See MastraAgentConfig.tracingOptions. */
   tracingOptions?: MastraTracingOptions;
+  /** How delegated sub-agents reach the stream. See MastraAgentConfig.subagentVisibility. */
+  subagentVisibility?: MastraSubagentVisibility;
+  /** What attributed sub-agents' tool results carry. See MastraAgentConfig.subagentToolResults. */
+  subagentToolResults?: MastraSubagentToolResults;
 }
 
 export function getLocalAgents({
   mastra,
   resourceId,
   requestContext,
+  runGuidance,
   untilIdle,
   observationalMemory,
   tracingOptions,
+  subagentVisibility,
+  subagentToolResults,
 }: GetLocalAgentsOptions): Record<string, AbstractAgent> {
   const agents = mastra.listAgents() || {};
 
@@ -616,11 +643,14 @@ export function getLocalAgents({
         agent,
         resourceId,
         requestContext,
+        runGuidance,
         untilIdle: wantsUntilIdle(agentId) ? true : undefined,
         observationalMemory: wantsObservationalMemory(agentId)
           ? true
           : undefined,
         tracingOptions,
+        subagentVisibility,
+        subagentToolResults,
       });
       return acc;
     },
@@ -635,8 +665,14 @@ export interface GetLocalAgentOptions {
   agentId: string;
   resourceId: string;
   requestContext?: RequestContext;
+  /** Authorize run guidance or disable the default local receiver. */
+  runGuidance?: false | MastraRunGuidanceOptions;
   /** Mastra tracing options forwarded to the run. See MastraAgentConfig.tracingOptions. */
   tracingOptions?: MastraTracingOptions;
+  /** How delegated sub-agents reach the stream. See MastraAgentConfig.subagentVisibility. */
+  subagentVisibility?: MastraSubagentVisibility;
+  /** What attributed sub-agents' tool results carry. See MastraAgentConfig.subagentToolResults. */
+  subagentToolResults?: MastraSubagentToolResults;
 }
 
 export function getLocalAgent({
@@ -644,7 +680,10 @@ export function getLocalAgent({
   agentId,
   resourceId,
   requestContext,
+  runGuidance,
   tracingOptions,
+  subagentVisibility,
+  subagentToolResults,
 }: GetLocalAgentOptions) {
   const agent = mastra.getAgent(agentId);
   if (!agent) {
@@ -655,7 +694,10 @@ export function getLocalAgent({
     agent,
     resourceId,
     requestContext,
+    runGuidance,
     tracingOptions,
+    subagentVisibility,
+    subagentToolResults,
   }) as AbstractAgent;
 }
 
@@ -664,8 +706,14 @@ export interface GetNetworkOptions {
   networkId: string;
   resourceId: string;
   requestContext?: RequestContext;
+  /** Authorize run guidance or disable the default local receiver. */
+  runGuidance?: false | MastraRunGuidanceOptions;
   /** Mastra tracing options forwarded to the run. See MastraAgentConfig.tracingOptions. */
   tracingOptions?: MastraTracingOptions;
+  /** How delegated sub-agents reach the stream. See MastraAgentConfig.subagentVisibility. */
+  subagentVisibility?: MastraSubagentVisibility;
+  /** What attributed sub-agents' tool results carry. See MastraAgentConfig.subagentToolResults. */
+  subagentToolResults?: MastraSubagentToolResults;
 }
 
 export function getNetwork({
@@ -673,7 +721,10 @@ export function getNetwork({
   networkId,
   resourceId,
   requestContext,
+  runGuidance,
   tracingOptions,
+  subagentVisibility,
+  subagentToolResults,
 }: GetNetworkOptions) {
   const network = mastra.getAgent(networkId);
   if (!network) {
@@ -684,6 +735,9 @@ export function getNetwork({
     agent: network as unknown as LocalMastraAgent,
     resourceId,
     requestContext,
+    runGuidance,
     tracingOptions,
+    subagentVisibility,
+    subagentToolResults,
   }) as AbstractAgent;
 }

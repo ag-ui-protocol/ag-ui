@@ -68,7 +68,8 @@ def test_callback_history_and_parallel_approvals_are_not_recoverable():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('behavior', ['allow', 'deny'])
-async def test_adapter_restart_restores_profile_original_uuid_and_decision(monkeypatch, behavior):
+@pytest.mark.parametrize('run_guidance', [False, True])
+async def test_adapter_restart_restores_profile_original_uuid_and_decision(monkeypatch, behavior, run_guidance):
     from ag_ui.core import RunAgentInput
     from claude_agent_sdk import ResultMessage, SystemMessage
     from ag_ui_claude_sdk import ClaudeAgentAdapter
@@ -105,22 +106,31 @@ async def test_adapter_restart_restores_profile_original_uuid_and_decision(monke
     profiles = []
     async def resolve(profile):
         profiles.append(profile)
-        return {'cwd': '/original-project', 'permission_mode': 'default'}
+        return {'cwd': '/original-project', 'permission_mode': 'default', 'system_prompt': 'Profile prompt'}
     def adapter():
-        return ClaudeAgentAdapter('test', session_binding_store=store, resolve_profile=resolve, execution_profile='original-profile')
+        return ClaudeAgentAdapter('test', session_binding_store=store, resolve_profile=resolve,
+                                  execution_profile='original-profile', run_guidance=run_guidance)
     def run_input(resume=None):
-        return RunAgentInput(thread_id='public-thread', run_id='run', messages=[], tools=[], context=[], state={}, forwarded_props={}, resume=resume)
+        context = [{'description': 'OpenBot standing role', 'value': 'Resumed role' if resume else 'Initial role'}] if run_guidance else []
+        return RunAgentInput(thread_id='public-thread', run_id='run', messages=[], tools=[], context=context, state={}, forwarded_props={}, resume=resume)
     first = adapter()
-    events = [e async for e in first.run(run_input())]
+    events = [e async for e in first.run(run_input(), trusted_guidance=run_guidance)]
     assert events[-1].outcome.type == 'interrupt'
     assert events[-1].outcome.interrupts[0].id == PENDING['id']
     await first.shutdown()
     second = adapter()
-    events = [e async for e in second.run(run_input([{'interruptId': PENDING['id'], 'status': 'resolved', 'payload': {'behavior': behavior}}]))]
+    resumed = run_input([{'interruptId': PENDING['id'], 'status': 'resolved', 'payload': {'behavior': behavior}}])
+    events = [e async for e in second.run(resumed, trusted_guidance=run_guidance)]
     assert events[-1].type == 'RUN_FINISHED'
     assert options_seen[1].resume == 'native-uuid'
     assert options_seen[1].fork_session is False
     assert options_seen[1].cwd == '/original-project'
+    if run_guidance:
+        prompt = options_seen[1].system_prompt
+        assert prompt['snapshot'] is False
+        assert prompt['prompt'].startswith('Profile prompt')
+        assert prompt['prompt'].count('Resumed role') == 1
+        assert 'Initial role' not in prompt['prompt']
     assert decisions == [behavior]
     assert store.value.pending is None
     assert profiles == ['original-profile', 'original-profile']
@@ -197,6 +207,82 @@ async def test_local_frontend_bindings_are_bounded(eviction):
     assert len(adapter._memory_bindings) <= 1
     await adapter.shutdown()
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_input", [False, True])
+async def test_new_user_input_survives_recovery_once_in_order(monkeypatch, make_input, new_input):
+    from claude_agent_sdk import ResultMessage
+    from ag_ui_claude_sdk import ClaudeAgentAdapter
+    import ag_ui_claude_sdk.adapter as module
+    import claude_agent_sdk
+    calls = []
+    class Store:
+        async def load(self, thread): return SessionBinding("native-uuid", "profile", deepcopy(PENDING))
+        async def save(self, thread, binding): pass
+    class Worker:
+        def __init__(self, thread, options): self.options = options
+        async def start(self): pass
+        async def stop(self): pass
+        def is_alive(self): return True
+        async def query(self, prompt, session_id):
+            calls.append(prompt)
+            if len(calls) == 1:
+                assert prompt is None
+                await self.options.hooks["PreToolUse"][-1].hooks[0](hook_input(), PENDING["id"], {})
+            yield ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1, session_id="native-uuid")
+    monkeypatch.setattr(module, "SessionWorker", Worker)
+    monkeypatch.setattr(claude_agent_sdk, "get_session_info", lambda *a, **kw: SimpleNamespace(session_id="native-uuid"))
+    async def profile_options(profile): return {}
+    adapter = ClaudeAgentAdapter("test", session_binding_store=Store(), resolve_profile=profile_options, execution_profile="profile")
+    messages = [{"id": "old", "role": "user", "content": "Old instruction"},
+                {"id": "call", "role": "assistant", "toolCalls": [{"id": PENDING["id"], "type": "function", "function": {"name": "Bash", "arguments": "{}"}}]}]
+    if new_input: messages.append({"id": "new", "role": "user", "content": "New instruction"})
+    inp = make_input(messages=messages)
+    from ag_ui.core import RunAgentInput
+    inp = RunAgentInput.model_validate({**inp.model_dump(), "resume": [dict(interruptId=PENDING["id"], status="resolved", payload={"behavior": "allow"})]})
+    events = [e async for e in adapter.run(inp)]
+    assert events[-1].type == "RUN_FINISHED"
+    assert calls == ([None, "New instruction"] if new_input else [None])
+    await adapter.shutdown()
+
+def test_recovery_preserves_users_before_and_after_tool_result(make_input):
+    from ag_ui_claude_sdk.utils import recovery_user_messages
+    inp = make_input(messages=[
+        {"id": "old", "role": "user", "content": "Old"},
+        {"id": "call", "role": "assistant", "toolCalls": [{"id": "native", "type": "function", "function": {"name": "render", "arguments": "{}"}}]},
+        {"id": "new-1", "role": "user", "content": "First"},
+        {"id": "result", "role": "tool", "toolCallId": "native", "content": "Rendered"},
+        {"id": "new-2", "role": "user", "content": [{"type": "text", "text": "Second"}]},
+    ])
+    assert [message.id for message in recovery_user_messages(inp, "native")] == ["new-1", "new-2"]
+
+@pytest.mark.asyncio
+async def test_failed_queued_user_turn_stops_later_prompts():
+    from ag_ui_claude_sdk import ClaudeAgentAdapter
+    from claude_agent_sdk import ResultMessage
+    adapter = ClaudeAgentAdapter("test")
+    recovery = RecoveryRun(None, request())
+    calls = []
+    def result(error=False):
+        return ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=error, num_turns=1, session_id="native")
+    async def initial(): yield result()
+    class Worker:
+        async def query(self, prompt, session_id):
+            calls.append(prompt)
+            yield result(True)
+    events = [e async for e in adapter._resume_with_user_input(Worker(), initial(), recovery, "thread", "profile", ["First", "Second"])]
+    assert calls == ["First"]
+    assert events[-1].is_error
+    await adapter.shutdown()
+
+@pytest.mark.asyncio
+async def test_middleware_error_metadata_survives_restart(make_input):
+    pending = {"id": "mcp-call", "name": "mcp__ag_ui__draw", "input": {}}
+    inp = make_input(messages=[{"id": "result", "role": "tool", "toolCallId": pending["id"], "content": "original MCP error", "metadata": {"ag-ui:tool-result": {"error": ""}}}])
+    run = RecoveryRun(SessionBinding("native", "profile", pending), inp)
+    await run.hook({"hook_event_name": "PreToolUse", "tool_use_id": pending["id"], "tool_name": pending["name"], "tool_input": {}}, pending["id"], {})
+    assert run.resolve_frontend_result("draw", {}) == {"content": "original MCP error", "error": ""}
+    with pytest.raises(ValueError, match="no matching resumed result"):
+        run.resolve_frontend_result("draw", {})
 
 def mixed_request(behavior=None):
     result = SimpleNamespace(id='state-call-result', role='tool', tool_call_id='state-call',
@@ -566,18 +652,24 @@ async def test_interrupted_batch_survives_fresh_adapter(monkeypatch, cancelled):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('ending', ['success', 'sdk-error', 'exception'])
-async def test_completed_batch_does_not_block_next_turn(monkeypatch, ending):
+@pytest.mark.parametrize('child_order', ['none', 'first', 'last'])
+async def test_completed_batch_does_not_block_next_turn(monkeypatch, ending, child_order):
+    import json
+    from dataclasses import asdict
     from ag_ui.core import RunAgentInput
-    from claude_agent_sdk import ResultMessage, SystemMessage, UserMessage, ToolResultBlock
+    from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage, UserMessage, ToolResultBlock, ToolUseBlock
     from ag_ui_claude_sdk import ClaudeAgentAdapter
     import ag_ui_claude_sdk.adapter as module
     import claude_agent_sdk
     calls = [{**PENDING, 'id': f'completed-{i}'} for i in range(2)]
+    child = {'id': 'completed-child', 'name': 'Read', 'input': {'file_path': 'example.txt'}}
+    child_result = UserMessage(content=[ToolResultBlock(tool_use_id=child['id'],
+        content='Child completed', is_error=False)], parent_tool_use_id='parent-agent')
     queries = []
     class Store:
         value = None
-        async def load(self, thread): return deepcopy(self.value)
-        async def save(self, thread, value): self.value = deepcopy(value)
+        async def load(self, thread): return SessionBinding(**json.loads(self.value)) if self.value else None
+        async def save(self, thread, value): self.value = json.dumps(asdict(value))
     store = Store()
     class Worker:
         def __init__(self, thread, options): self.options = options
@@ -591,8 +683,12 @@ async def test_completed_batch_does_not_block_next_turn(monkeypatch, ending):
                 for call in calls:
                     await self.options.hooks['PreToolUse'][-1].hooks[0](
                         hook_input(session_id='original', tool_use_id=call['id']), call['id'], {})
+                if child_order != 'none':
+                    yield AssistantMessage(content=[ToolUseBlock(**child)], model='synthetic', parent_tool_use_id='parent-agent')
+                if child_order == 'first': yield child_result
                 yield UserMessage(content=[ToolResultBlock(tool_use_id=call['id'],
                     content='Actually completed', is_error=False) for call in calls])
+                if child_order == 'last': yield child_result
                 if ending == 'exception': raise RuntimeError('transport disconnected after completion')
             yield ResultMessage(subtype='success', duration_ms=1, duration_api_ms=1,
                 is_error=len(queries) == 1 and ending == 'sdk-error',
@@ -607,8 +703,8 @@ async def test_completed_batch_does_not_block_next_turn(monkeypatch, ending):
     first = agent()
     _ = [e async for e in first.run(initial)]
     await first.shutdown()
-    assert store.value.pending is None
-    assert store.value.unsupported_pending_tools is None
+    saved = json.loads(store.value)
+    assert saved['pending'] is None
     second = agent()
     followup = initial.model_copy(update={'run_id':'fresh', 'messages':[
         type(initial.messages[0]).model_validate({'id':'next','role':'user','content':'new user turn'})]})
@@ -616,3 +712,67 @@ async def test_completed_batch_does_not_block_next_turn(monkeypatch, ending):
     await second.shutdown()
     assert events[-1].type == 'RUN_FINISHED'
     assert len(queries) == 2
+    assert saved['unsupported_pending_tools'] is None
+
+
+
+@pytest.mark.parametrize('parent_deferred', [False, True])
+def test_unresolved_child_survives_parent_completion_and_restart(parent_deferred):
+    import json
+    from dataclasses import asdict
+    run = RecoveryRun(None, request())
+    run.observe_child_tool(PENDING, 'parent-agent')
+    run.observe_tool_result('parent-agent')
+    run.observe_tool_result(PENDING['id'], 'wrong-parent')
+    run.observe('native', 'profile', event('tool_deferred', {**PENDING, 'id': 'parent-read'}) if parent_deferred else event())
+    assert {**PENDING, 'parentToolUseId': 'parent-agent'} in run.binding.unsupported_pending_tools
+    with pytest.raises(ValueError, match='child deferral recovery is unsupported'):
+        run.assert_supported()
+    with pytest.raises(ValueError, match='child deferral recovery is unsupported'):
+        RecoveryRun(SessionBinding(**json.loads(json.dumps(asdict(run.binding)))), request('allow'))
+
+
+def test_correlated_child_result_allows_parent_completion():
+    run = RecoveryRun(None, request())
+    run.observe_child_tool(PENDING, 'parent-agent')
+    run.observe_tool_result(PENDING['id'], 'parent-agent')
+    run.observe('native', 'profile', event())
+    run.assert_supported()
+    assert run.binding.unsupported_pending_tools is None
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('resolved', [False, True])
+async def test_adapter_persists_child_diagnostics_before_parent_completion(resolved):
+    from ag_ui_claude_sdk.adapter import ClaudeAgentAdapter
+    from claude_agent_sdk import AssistantMessage, UserMessage, ToolUseBlock, ToolResultBlock, SystemMessage, ResultMessage
+    saved = []
+    class Store:
+        async def save(self, thread_id, binding):
+            saved.append(deepcopy(binding))
+    adapter = ClaudeAgentAdapter(name="test", session_binding_store=Store(), resolve_profile=lambda _: {})
+    run = RecoveryRun(None, request())
+    async def stream():
+        yield SystemMessage(subtype='init', data={'session_id': 'native'})
+        yield AssistantMessage(content=[ToolUseBlock(**PENDING)], model='synthetic', parent_tool_use_id='parent-agent')
+        yield UserMessage(content=[ToolResultBlock(tool_use_id='parent-agent', content='Agent launched')])
+        yield SystemMessage(subtype='task_notification', data={'status': 'completed', 'tool_use_id': 'parent-agent'})
+        if resolved:
+            yield UserMessage(content=[ToolResultBlock(tool_use_id=PENDING['id'], content='actual result')], parent_tool_use_id='parent-agent')
+        yield ResultMessage(subtype='success', duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1, session_id='native')
+    if resolved:
+        assert len([m async for m in adapter._observe_recovery(stream(), run, 'public', 'profile')]) == 6
+        assert saved[-1].unsupported_pending_tools is None
+    else:
+        with pytest.raises(ValueError, match='child deferral recovery is unsupported'):
+            [m async for m in adapter._observe_recovery(stream(), run, 'public', 'profile')]
+        assert saved[-1].unsupported_pending_tools == [{**PENDING, 'parentToolUseId': 'parent-agent'}]
+
+
+def test_child_deferral_is_not_promoted_to_parent_approval():
+    run = RecoveryRun(None, request())
+    run.observe_child_tool(PENDING, 'parent-agent')
+    run.observe('native', 'profile', event('tool_deferred', deepcopy(PENDING)))
+    assert run.binding.pending is None
+    assert run.binding.unsupported_pending_tools == [{**PENDING, 'parentToolUseId': 'parent-agent'}]
+    with pytest.raises(ValueError, match='child deferral recovery is unsupported'):
+        run.assert_supported()

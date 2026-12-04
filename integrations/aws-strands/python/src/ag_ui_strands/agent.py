@@ -35,9 +35,22 @@ from typing import (
 
 from strands import Agent as StrandsAgentCore
 from strands.agent.conversation_manager import ConversationManager
-from strands.hooks import AfterModelCallEvent, BeforeModelCallEvent
+from strands.hooks import (
+    AfterInvocationEvent,
+    AfterModelCallEvent,
+    BeforeModelCallEvent,
+    HookOrder,
+)
 from strands.session import SessionManager
+from strands.types.content import SystemContentBlock
 from strands.types.interrupt import InterruptResponseContent
+
+from .run_guidance import (
+    CAPABILITY,
+    STATEFUL_MODEL_ERROR,
+    RunGuidance,
+    prepare_run_guidance,
+)
 
 # Params handled explicitly by StrandsAgent — excluded from auto-forwarding.
 # "messages" is excluded: per-thread agents start with no history;
@@ -495,8 +508,8 @@ _TOOL_CALL_MAP_MAX = 512
 # Request-scoped model context. A ContextVar keeps concurrent runs isolated;
 # the hook below injects it only for the model call and restores the durable
 # conversation immediately afterward.
-_MODEL_CONTEXT_BLOCK: ContextVar[str] = ContextVar(
-    "ag_ui_strands_model_context_block", default=""
+_MODEL_CONTEXT: ContextVar[tuple[str, RunGuidance]] = ContextVar(
+    "ag_ui_strands_model_context", default=("", RunGuidance())
 )
 _MODEL_CONTEXT_HOOK_MARKER = "_ag_ui_transient_model_context_hook"
 _MODEL_CONTEXT_MUTATION_MARKER = "_ag_ui_transient_model_context_mutation"
@@ -565,15 +578,16 @@ def _terminal_error_code(exc: BaseException) -> str:
 
 
 async def _stream_with_model_context(
-    stream: AsyncIterator[Any], context_block: str
+    stream: AsyncIterator[Any], context_block: str, *, guidance: RunGuidance = RunGuidance()
 ) -> AsyncIterator[Any]:
     """Scope request context to one model-stream pull at a time.
 
-    The FastAPI endpoint deliberately runs every ``__anext__`` call in a fresh
-    task so disconnect cancellation cannot interrupt agent cleanup. A
-    ContextVar token therefore cannot be held across an adapter yield: the
-    later reset may run in a different task context. Set and restore around
-    each pull instead, before yielding the resulting event to the endpoint.
+    A consumer of ``run`` may pull successive events from different tasks,
+    and so from different contextvars Contexts. The FastAPI endpoint keeps a
+    run in one task, but other consumers need not. A ContextVar token
+    therefore cannot be held across an adapter yield: the later reset may run
+    in a different Context. Set and restore around each pull instead, before
+    yielding the resulting event to the consumer.
 
     This is also the one place both run loops pull the Strands stream through,
     which makes it the boundary between this adapter's code and everything the
@@ -585,7 +599,7 @@ async def _stream_with_model_context(
     """
     iterator = stream.__aiter__()
     while True:
-        token = _MODEL_CONTEXT_BLOCK.set(context_block)
+        token = _MODEL_CONTEXT.set((context_block, guidance))
         try:
             event = await iterator.__anext__()
         except StopAsyncIteration:
@@ -593,7 +607,7 @@ async def _stream_with_model_context(
         except Exception as exc:
             raise _ForeignFault(exc) from exc
         finally:
-            _MODEL_CONTEXT_BLOCK.reset(token)
+            _MODEL_CONTEXT.reset(token)
         yield event
 
 
@@ -1553,6 +1567,11 @@ from .session_reconcile import (
     reconcile_snapshot_tool_results,
     session_reconciliation_kind,
 )
+from .subagents import (
+    INNER_TOOL_ID_SEP as _INNER_TOOL_ID_SEP,
+    SubagentRuns,
+    strip_subagent_messages,
+)
 from .config import (
     StrandsAgentConfig,
     ToolCallContext,
@@ -1863,14 +1882,6 @@ def _coerce_text(content: Any) -> str:
 def _coerce_id(value: Any) -> str:
     """Return ``value`` if it is a non-empty string, else a fresh UUID."""
     return value if isinstance(value, str) and value else str(uuid.uuid4())
-
-
-# Separator for namespacing a sub-agent's tool call ids under the parent tool
-# call that owns them. Two agents mint toolUseIds independently, so an inner id
-# can be byte-identical to a parent one; without a namespace the inner result
-# would resolve the PARENT's tool card (and vice versa). "::" is not produced by
-# any Strands/Bedrock id generator, so the prefix is unambiguous.
-_INNER_TOOL_ID_SEP = "::"
 
 
 # Keys Strands' event loop injects into the *payload* of any event carrying a
@@ -2208,7 +2219,30 @@ def _carried_metadata(msg: Any) -> "Dict[str, Any] | None":
     return carried
 
 
-def _build_snapshot_messages(input_messages: List[Any]) -> List[Any]:
+def _carried_subagent_run_id(msg: Any) -> "str | None":
+    """The message's subagent attribution, kept on the snapshot echo.
+
+    A snapshot replaces what the client assembled, so dropping the tag here
+    would ungroup every earlier turn's sub-agent work the moment a new turn
+    starts.
+    """
+    value = getattr(msg, "subagent_run_id", None)
+    return value if isinstance(value, str) and value else None
+
+
+def _tool_description(strands_agent: Any, tool_name: str) -> "str | None":
+    """The registered tool's description, used to describe a subagent."""
+    try:
+        spec = strands_agent.tool_registry.registry[tool_name].tool_spec
+    except (AttributeError, KeyError, TypeError):
+        return None
+    description = spec.get("description") if isinstance(spec, dict) else None
+    return description if isinstance(description, str) and description else None
+
+
+def _build_snapshot_messages(
+    input_messages: List[Any], *, carry_subagent_run_id: bool = False
+) -> List[Any]:
     """Convert ``RunAgentInput.messages`` to AG-UI message objects.
 
     Used to seed the running ``MessagesSnapshotEvent`` payload so each
@@ -2231,6 +2265,9 @@ def _build_snapshot_messages(input_messages: List[Any]) -> List[Any]:
                     role="user",
                     content=content,
                     metadata=_carried_metadata(msg),
+                    subagent_run_id=(
+                        _carried_subagent_run_id(msg) if carry_subagent_run_id else None
+                    ),
                 )
             )
         elif role == "assistant":
@@ -2269,6 +2306,9 @@ def _build_snapshot_messages(input_messages: List[Any]) -> List[Any]:
                     # client assembled. Dropping metadata here erases the
                     # previous turn's citations the moment turn two starts.
                     metadata=_carried_metadata(msg),
+                    subagent_run_id=(
+                        _carried_subagent_run_id(msg) if carry_subagent_run_id else None
+                    ),
                 )
             )
         elif role == "tool":
@@ -2287,6 +2327,9 @@ def _build_snapshot_messages(input_messages: List[Any]) -> List[Any]:
                     error=getattr(msg, "error", None),
                     encrypted_value=getattr(msg, "encrypted_value", None),
                     metadata=_carried_metadata(msg),
+                    subagent_run_id=(
+                        _carried_subagent_run_id(msg) if carry_subagent_run_id else None
+                    ),
                 )
             )
     return out
@@ -3615,28 +3658,56 @@ def _place_user_text(
     return ("insert", messages, index, added)
 
 
+def _system_prompt(agent: Any) -> str | list[SystemContentBlock] | None:
+    blocks = getattr(agent, "system_prompt_content", None)
+    return blocks if isinstance(blocks, list) else agent.system_prompt
+
+
 class _TransientModelContextHook:
-    """Expose request context to the model without persisting it as history."""
+    """Apply request context and instructions for the current model call."""
 
     def register_hooks(self, registry: Any, **kwargs: Any) -> None:
         registry.add_callback(BeforeModelCallEvent, self._before_model_call)
-        registry.add_callback(AfterModelCallEvent, self._after_model_call)
+        registry.add_callback(AfterModelCallEvent, self._restore_model_context)
+        # Closing a model stream can skip AfterModelCallEvent. Restore before
+        # the invocation hooks capture the agent's session snapshot.
+        registry.add_callback(
+            AfterInvocationEvent, self._restore_model_context, order=HookOrder.SDK_FIRST
+        )
 
     def _before_model_call(self, event: Any) -> None:
-        context_block = _MODEL_CONTEXT_BLOCK.get()
-        if not context_block:
+        context_block, guidance = _MODEL_CONTEXT.get()
+        if not (context_block or guidance.user_text or guidance.instructions):
             return
-        if event.agent.__dict__.get(_MODEL_CONTEXT_MUTATION_MARKER) is not None:
+        agent = event.agent
+        if (guidance.user_text or guidance.instructions) and agent.model.stateful:
+            # A provider-managed conversation can retain even transient user
+            # messages through a response ID and reintroduce them next run.
+            raise ValueError(STATEFUL_MODEL_ERROR)
+        if agent.__dict__.get(_MODEL_CONTEXT_MUTATION_MARKER) is not None:
             raise RuntimeError("Transient AG-UI model context was not restored")
 
-        # The placement is ``_place_user_text``, so the block lands where no
-        # provider formatter refuses it, and it is undone afterwards so the
-        # durable conversation is untouched.
-        mutation = _place_user_text(event.agent.messages, context_block, "prepend")
-        if mutation is not None:
-            setattr(event.agent, _MODEL_CONTEXT_MUTATION_MARKER, [mutation])
+        mutations = []
+        setattr(agent, _MODEL_CONTEXT_MUTATION_MARKER, mutations)
+        if guidance.user_text:
+            context_block = "\n\n".join(
+                text for text in (context_block, guidance.user_text) if text
+            )
+        if context_block:
+            mutation = _place_user_text(agent.messages, context_block, "prepend")
+            if mutation is not None:
+                mutations.append(mutation)
+        if guidance.instructions:
+            original = _system_prompt(agent)
+            mutations.append(("prompt", agent, original))
+            if isinstance(original, list):
+                agent.system_prompt = [*original, {"text": guidance.instructions}]
+            else:
+                agent.system_prompt = "\n\n".join(
+                    text for text in (original, guidance.instructions) if text
+                )
 
-    def _after_model_call(self, event: Any) -> None:
+    def _restore_model_context(self, event: Any) -> None:
         _restore_transient_model_context(event.agent)
 
 
@@ -3654,7 +3725,10 @@ def _restore_transient_model_context(agent: Any) -> None:
 
 def _undo_one(mutation: Tuple[Any, ...]) -> None:
     kind = mutation[0]
-    if kind == "replace":
+    if kind == "prompt":
+        _, agent, original = mutation
+        agent.system_prompt = original
+    elif kind == "replace":
         _, content, index, original, inserted = mutation
         if index < len(content) and content[index] is inserted:
             content[index] = original
@@ -3763,6 +3837,11 @@ class StrandsAgent:
         else:
             self._orchestrator = agent if _is_orchestrator(agent) else None
 
+        self.config = config or StrandsAgentConfig()
+        self._run_guidance_enabled = self.config.run_guidance is True
+        if self._run_guidance_enabled and self._orchestrator is not None:
+            raise ValueError("Run guidance requires a single Strands Agent.")
+
         # A shared instance is reused across runs, so its node conversations
         # are snapshotted and restored around each one. Warn when that is not
         # possible rather than letting one run's history reach the next.
@@ -3784,7 +3863,13 @@ class StrandsAgent:
         # Orchestrators are invoked directly, so there is no template to clone.
         if self._orchestrator is None:
             self._model = agent.model
-            self._system_prompt = agent.system_prompt
+            if self._run_guidance_enabled and self._model.stateful:
+                raise ValueError(STATEFUL_MODEL_ERROR)
+            self._system_prompt = (
+                deepcopy(_system_prompt(agent))
+                if self._run_guidance_enabled
+                else agent.system_prompt
+            )
             # A plugin's tool can retain a callback bound to the template's
             # manager even when that manager is excluded from the kwargs.
             self._tools = [
@@ -3891,8 +3976,6 @@ class StrandsAgent:
 
         self.name = name
         self.description = description
-        self.config = config or StrandsAgentConfig()
-
         # Auto-register StrandsInterruptHook when any tool has interrupt_on_call=True.
         # Prepend so it fires before any caller-supplied hooks.
         interrupt_tools = {
@@ -4455,11 +4538,18 @@ class StrandsAgent:
                 route,
             )
 
+    def get_capabilities(self) -> dict[str, Any] | None:
+        """Return the adapter's run guidance declaration when enabled."""
+        if self._run_guidance_enabled:
+            return {"custom": {CAPABILITY: {"version": 1}}}
+        return None
+
     async def run(
         self,
         input_data: RunAgentInput,
         *,
         invocation_state: dict[str, Any] | None = None,
+        trusted_guidance: bool = False,
     ) -> AsyncIterator[Any]:
         """Run the Strands agent and yield AG-UI events.
 
@@ -4469,6 +4559,8 @@ class StrandsAgent:
                 forwarded to the underlying Strands invocation. The state is
                 available to hooks and tools but is not added to the model
                 context.
+            trusted_guidance: Set by the host after authorizing this request
+                for instruction-channel guidance.
         """
         # Neither a per-thread cached agent nor an orchestrator can be
         # multiplexed across invocations, so overlapping runs on one thread
@@ -4495,11 +4587,33 @@ class StrandsAgent:
             )
             return
 
+        guidance = RunGuidance()
+        if self._run_guidance_enabled:
+            input_data, guidance = prepare_run_guidance(
+                input_data, trusted=trusted_guidance
+            )
+
         self._active_runs_by_thread.add(thread_id)
+        # With attributed sub-agents, the sub-agent messages a client sends
+        # back never reach Strands, which persists only the parent
+        # conversation; the snapshot still echoes the client's full history,
+        # so the client keeps them.
+        snapshot_seed = input_data.messages
+        if self.config.subagent_visibility == "attributed":
+            parent_messages = strip_subagent_messages(snapshot_seed or [])
+            if parent_messages != list(snapshot_seed or []):
+                input_data = input_data.model_copy(
+                    update={"messages": parent_messages}
+                )
         # Close the delegate explicitly: an abandoned consumer would otherwise
         # leave the inner generator suspended until GC, so its teardown would
         # not have run by the time the slot is released.
-        events = self._run_raw(input_data, invocation_state=invocation_state)
+        events = self._run_raw(
+            input_data,
+            invocation_state=invocation_state,
+            snapshot_seed=snapshot_seed,
+            guidance=guidance,
+        )
         try:
             async for event in events:
                 yield event
@@ -4514,8 +4628,13 @@ class StrandsAgent:
         input_data: RunAgentInput,
         *,
         invocation_state: dict[str, Any] | None = None,
+        snapshot_seed: List[Any] | None = None,
+        guidance: RunGuidance = RunGuidance(),
     ) -> AsyncIterator[Any]:
         """Body of :meth:`run`, without the same-thread concurrency guard."""
+        subagents = SubagentRuns(
+            self.config.subagent_visibility, _forward_inner_agent_events
+        )
 
         run_invocation_state = (
             dict(invocation_state) if invocation_state is not None else None
@@ -4739,7 +4858,11 @@ class StrandsAgent:
                         core_kwargs.pop(owned, None)
                     self._agents_by_thread[thread_id] = StrandsAgentCore(
                         model=self._model,
-                        system_prompt=self._system_prompt,
+                        system_prompt=(
+                            deepcopy(self._system_prompt)
+                            if isinstance(self._system_prompt, list)
+                            else self._system_prompt
+                        ),
                         tools=self._tools,
                         session_manager=session_manager,
                         **core_kwargs,
@@ -5342,7 +5465,11 @@ class StrandsAgent:
             session_msgs = getattr(strands_agent, "messages", None) or []
             is_delta_payload = (
                 bool(session_msgs)
-                and len(session_msgs) > len(input_data.messages or [])
+                and len(session_msgs)
+                > len(
+                    (input_data.messages if snapshot_seed is None else snapshot_seed)
+                    or []
+                )
             )
             emit_snapshots = (
                 self.config.emit_messages_snapshot and not is_delta_payload
@@ -5352,7 +5479,10 @@ class StrandsAgent:
             # full conversation history sent by the client. Each emitted
             # snapshot then carries prior turns + whatever this turn adds.
             snapshot_messages: List[Any] = (
-                _build_snapshot_messages(input_data.messages)
+                _build_snapshot_messages(
+                    input_data.messages if snapshot_seed is None else snapshot_seed,
+                    carry_subagent_run_id=subagents.attributed,
+                )
                 if emit_snapshots
                 else []
             )
@@ -6003,7 +6133,10 @@ class StrandsAgent:
             # has to. Filled in by whichever branch below settles it.
             uncarried_result_ids: list[str] = []
             context_block = _format_agui_context(model_context)
-            if context_block and not _ensure_transient_context_hook(strands_agent):
+            if (
+                (context_block or guidance.user_text or guidance.instructions)
+                and not _ensure_transient_context_hook(strands_agent)
+            ):
                 raise RuntimeError(
                     "Strands agent does not expose a hook registry for transient context"
                 )
@@ -6309,7 +6442,7 @@ class StrandsAgent:
             agent_stream = strands_agent.stream_async(resume_prompt, **stream_kwargs)
             try:
                 async for event in _stream_with_model_context(
-                    agent_stream, context_block
+                    agent_stream, context_block, guidance=guidance
                 ):
                     # Capture the terminal ``AgentResult`` (always emitted last
                     # by ``stream_async``) so a native interrupt pause can be
@@ -6586,6 +6719,15 @@ class StrandsAgent:
                         _tse_tool_use = tool_stream.get("tool_use", {})
                         _tse_tool_name = _tse_tool_use.get("name", "")
                         _tse_tool_use_id = _tse_tool_use.get("toolUseId")
+                        _tse_behavior = self.config.tool_behaviors.get(_tse_tool_name) if _tse_tool_name else None
+
+                        # ``subagent_visibility="hidden"`` covers all a
+                        # sub-agent's wrapper yields, on every path below.
+                        # Only an explicit handler still claims its payloads.
+                        if subagents.conceals(_tse_tool_use, stream_data) and not (
+                            _tse_behavior and _tse_behavior.tool_stream_event_handler
+                        ):
+                            pass
 
                         # A2UI sub-agent streaming: re-emit the
                         # generate_a2ui tool's inner render_a2ui progress as
@@ -6596,7 +6738,7 @@ class StrandsAgent:
                         # This path is keyed off A2UI_STREAM_KEY in the
                         # payload, not the tool's toolUseId, so it must run
                         # even when toolUseId is absent.
-                        if (
+                        elif (
                             isinstance(stream_data, dict)
                             and isinstance(stream_data.get(A2UI_STREAM_KEY), dict)
                         ):
@@ -6627,8 +6769,6 @@ class StrandsAgent:
                                 "tool_stream_event missing toolUseId — skipping handler dispatch"
                             )
                         else:
-                            _tse_behavior = self.config.tool_behaviors.get(_tse_tool_name) if _tse_tool_name else None
-
                             if _tse_behavior and _tse_behavior.tool_stream_event_handler:
                                 _tse_ctx = ToolStreamEventContext(
                                     tool_use_id=_tse_tool_use_id,
@@ -6672,10 +6812,15 @@ class StrandsAgent:
                                 # sub-agent isn't an opaque black box (issue #2304).
                                 # Reached only when no explicit handler claimed the
                                 # payload and it is not a state snapshot.
-                                async for inner_agui_event in _forward_inner_agent_events(
+                                # How much of it reaches the client is
+                                # ``subagent_visibility``'s call.
+                                async for inner_agui_event in subagents.forward(
                                     stream_data,
                                     tool_stream.get("tool_use") or {},
                                     inner_tool_calls_seen,
+                                    description=_tool_description(
+                                        strands_agent, _tse_tool_name
+                                    ),
                                 ):
                                     yield inner_agui_event
 
@@ -6780,6 +6925,23 @@ class StrandsAgent:
                             tool_result_content = _serialize_tool_result_data(
                                 result_data
                             )
+
+                            # A sub-agent this call spawned ends with its
+                            # result, and its messages precede that result in
+                            # the snapshot.
+                            for _subagent_event in subagents.finish(
+                                result_tool_id,
+                                str(tool_result.get("status") or ""),
+                                tool_result_content,
+                            ):
+                                yield _subagent_event
+                            _subagent_messages = subagents.take_snapshot_messages(
+                                result_tool_id
+                            )
+                            if emit_snapshots and not (
+                                behavior and behavior.skip_messages_snapshot
+                            ):
+                                snapshot_messages.extend(_subagent_messages)
                             # A native resume re-emits the entire parked batch,
                             # including backend results completed before the
                             # interrupt. Keep the client's existing message (and
@@ -7831,6 +7993,30 @@ class StrandsAgent:
                     f"Strands interrupt detected: thread_id={input_data.thread_id}, "
                     "interrupt_ids="
                     f"{[i.id for i in pending_interrupt_outcome.interrupts]}"
+                )
+
+            # Every started subagent is closed before RUN_FINISHED. One still
+            # open here was never answered by its spawning call: the run paused
+            # on an interrupt, or the tool gave no result. No result will carry
+            # such a call's messages into the snapshot either, so they go now,
+            # each under its own spawning tool's policy.
+            for _subagent_event in subagents.close_all(
+                suspended=pending_interrupt_outcome is not None
+            ):
+                yield _subagent_event
+            _subagent_messages_published = False
+            for _spawning_tool, _subagent_messages in (
+                subagents.take_remaining_snapshot_messages()
+            ):
+                if self._will_emit_tool_snapshot(
+                    self.config.tool_behaviors.get(_spawning_tool), emit_snapshots
+                ):
+                    snapshot_messages.extend(_subagent_messages)
+                    _subagent_messages_published = True
+            if _subagent_messages_published:
+                yield MessagesSnapshotEvent(
+                    type=EventType.MESSAGES_SNAPSHOT,
+                    messages=list(snapshot_messages),
                 )
 
             # Always finish the run - frontend handles keeping action executing

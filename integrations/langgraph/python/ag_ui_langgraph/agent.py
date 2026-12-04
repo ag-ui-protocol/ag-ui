@@ -4,6 +4,7 @@ import uuid
 import json
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Optional, List, Any, Union, AsyncGenerator, Generator, Literal, Dict, TypedDict
 from typing_extensions import NotRequired, Self
 import inspect
@@ -19,7 +20,9 @@ except ImportError:
 from langchain_core.runnables import RunnableConfig, ensure_config
 from langchain_core.runnables.config import merge_configs
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
+from pydantic_core import to_jsonable_python
 
 from .types import (
     State,
@@ -167,6 +170,69 @@ def _command_update_tool_messages(messages: Any) -> List[ToolMessage]:
                                              tool_call_id=entry["tool_call_id"],
                                              name=entry.get("name"), id=entry.get("id")))
     return tool_messages
+
+
+@lru_cache(maxsize=1)
+def _internal_call_marker() -> Optional[tuple]:
+    """The ``(key, token)`` LangChain puts on a middleware-internal model call.
+
+    From langchain 1.4.0, middleware such as ``SummarizationMiddleware`` and
+    ``LLMToolSelectorMiddleware`` tags its own model calls with
+    ``internal_call_metadata()``, and ``InternalCallTransformer`` keeps them out
+    of the v3 stream. That transformer matches the value against a token made
+    once per process, not the key alone, so metadata a caller sets cannot hide
+    a real model call; this check does the same. ``None`` on older langchain,
+    which tags nothing.
+    """
+    try:
+        from langchain.agents.middleware.internal_call_transformer import (
+            INTERNAL_CALL_METADATA_KEY,
+            internal_call_metadata,
+        )
+    except ImportError:
+        return None
+    return (
+        INTERNAL_CALL_METADATA_KEY,
+        internal_call_metadata()[INTERNAL_CALL_METADATA_KEY],
+    )
+
+
+def _is_internal_model_call(event: Any) -> bool:
+    """Whether a chat-model event belongs to a middleware-internal call."""
+    marker = _internal_call_marker()
+    if marker is None:
+        return False
+    key, token = marker
+    return (event.get("metadata") or {}).get(key) == token
+
+
+def _node_output_tool_messages(output: Any) -> List[ToolMessage]:
+    """Extract ToolMessages from node outputs, including Command updates."""
+    if isinstance(output, Command):
+        update = output.update
+        return _command_update_tool_messages(
+            update.get("messages") if isinstance(update, dict) else update
+        )
+    if isinstance(output, ToolMessage):
+        return [output]
+    if isinstance(output, dict):
+        return _node_output_tool_messages(output.get("messages"))
+    if isinstance(output, (list, tuple)):
+        return [message for item in output for message in _node_output_tool_messages(item)]
+    return []
+
+
+def _tool_invocation_key(tool_event: Any, tool_call_id: Any) -> Optional[tuple]:
+    """Key a tool call by the run that executed the tool and its raw tool_call_id.
+
+    The tool's parent run is the node (e.g. ToolNode) whose on_chain_end
+    returns the call's result. A raw tool_call_id alone can repeat across
+    turns and across concurrent graphs.
+    """
+    parent_ids = (tool_event or {}).get("parent_ids") or []
+    if not parent_ids or not isinstance(tool_call_id, str):
+        return None
+    return (parent_ids[-1], tool_call_id)
 
 
 # Lane key for root/supervisor-level streaming state (events with no subagent).
@@ -452,6 +518,43 @@ def _is_deepagents_task_call(tool_call) -> bool:
         tool_call.get("args") if isinstance(tool_call, dict) else getattr(tool_call, "args", None)
     )
     return isinstance(args, dict) and "subagent_type" in args
+
+
+def _same_input_value(stored, sent) -> bool:
+    """Whether the client's ``sent`` value is the stored value echoed back.
+
+    The client holds the state as JSON (the adapter's ``STATE_SNAPSHOT``, which
+    the event encoder serializes with pydantic), so a stored ``datetime``,
+    ``set`` or Pydantic model comes back in its JSON form. Compare both values
+    in that form. A value that cannot be converted or compared (numpy or pandas
+    state, say) counts as changed: the run then starts from START.
+    """
+    try:
+        return bool(to_jsonable_python(stored) == to_jsonable_python(sent))
+    except Exception:  # pylint: disable=broad-except
+        return False
+
+
+def _changed_input_keys(update, current, channels=None) -> List[str]:
+    """The keys of ``update`` that would change the thread's state ``current``.
+
+    ``update["messages"]`` holds only the messages the request adds, so any
+    message is a change. A key that is not a channel of the graph (when the
+    channels are known) changes nothing: LangGraph does not store it.
+    """
+    changed = []
+    for key, value in (update or {}).items():
+        if channels is not None and key not in channels:
+            continue
+        if key == "messages":
+            if value:
+                changed.append(key)
+        elif key in current:
+            if not _same_input_value(current[key], value):
+                changed.append(key)
+        elif value not in (None, [], {}):
+            changed.append(key)
+    return changed
 
 
 def _pending_tool_calls_are_all_task(messages) -> bool:
@@ -1644,6 +1747,10 @@ class LangGraphAgent:
             # tool message by (streamed in TOOL_CALL_RESULT, or echoed back in
             # the input). See _present_streamed_tool_message_ids.
             "tool_message_ids_by_call": {},
+            # (parent run id, raw tool_call_id) -> its on_tool_error event, for
+            # calls whose tool raised and that have no TOOL_CALL_RESULT yet. See
+            # _tool_invocation_key and OnChainEnd in _handle_single_event.
+            "failed_tool_calls": {},
             "model_made_tool_call": False,
             "state_reliable": True,
             "active_subagents": {},
@@ -1722,6 +1829,24 @@ class LangGraphAgent:
             # was dead code. Resolve to None directly to make the intent
             # explicit.
             node_name_for_mode = node_name_input if (node_name_input and node_name_input != "__end__") else None
+
+            # ``node_name`` is the client's claim about where the thread stands.
+            # A continue does not act on that claim: it resumes only the nodes
+            # the thread itself has waiting (see ``prepare_stream``). The
+            # claim only decides between a continue and a new run, so a claim
+            # the thread's history does not back starts a new run.
+            if (
+                node_name_for_mode
+                and not has_resume_input
+                and thread_id
+                and not await self._ran_in_latest_step(config, node_name_for_mode)
+            ):
+                logger.warning(
+                    "ignoring forwardedProps.node_name=%r: the thread's latest step did "
+                    "not run that node; starting a new run instead (thread_id=%r, run_id=%r)",
+                    node_name_for_mode, thread_id, self.active_run.get("id"),
+                )
+                node_name_for_mode = None
 
             if not has_resume_input and thread_id and node_name_for_mode:
                 self.active_run["mode"] = "continue"
@@ -2237,6 +2362,7 @@ class LangGraphAgent:
         langchain_messages = agui_messages_to_langchain(messages)
         self._seed_tool_message_ids_from_input(langchain_messages, state_input["messages"])
         state = self.langgraph_default_merge_state(state_input, langchain_messages, input)
+        langchain_messages = self._filter_reserved_input_messages(langchain_messages)
         config["configurable"]["thread_id"] = thread_id
         interrupts = self._collect_interrupts(agent_state.tasks)
         has_active_interrupts = len(interrupts) > 0
@@ -2386,7 +2512,37 @@ class LangGraphAgent:
             }
 
         if self.active_run["mode"] == "continue":
-            await self.graph.aupdate_state(config, state, as_node=self.active_run.get("node_name"))
+            # A continue resumes the thread as it stands: the stream input is
+            # ``None`` and nothing is written first, so LangGraph runs only
+            # the tasks in the latest checkpoint's ``next``. It cannot skip a
+            # node. (An ``update_state(..., as_node=node_name)`` would mark the
+            # named node as finished and run its successors instead; under
+            # ``durability="exit"`` the history check cannot tell whether that
+            # node really finished, so that write let a client run the nodes
+            # after a gate that had refused, or after a node that never ran.)
+            #
+            # The nodes that ran before may have checked the input (a
+            # permission gate, say). Their decision holds only for the input
+            # they saw. If the request changes it (a new message, a changed
+            # channel of the input schema), the run starts from START instead,
+            # so those nodes check the new input.
+            input_keys = (self.active_run.get("schema_keys") or {}).get("input") or []
+            continue_state = filter_object_by_schema_keys(state, [*DEFAULT_SCHEMA_KEYS, *input_keys])
+            changed_keys = _changed_input_keys(
+                continue_state,
+                agent_state.values or {},
+                getattr(self.graph, "channels", None),
+            )
+            if changed_keys:
+                logger.warning(
+                    "ignoring forwardedProps.node_name=%r: the request changes %s, which the "
+                    "nodes before it have not seen; starting a new run instead "
+                    "(thread_id=%r, run_id=%r)",
+                    self.active_run.get("node_name"), ", ".join(changed_keys),
+                    thread_id, self.active_run.get("id"),
+                )
+                self.active_run["mode"] = "start"
+                self.active_run["node_name"] = None
 
         if has_resume_input:
             if agui_resume is not None:
@@ -2493,7 +2649,15 @@ class LangGraphAgent:
         # everything else is preserved.  Fixes #1749.
         merged_config = merge_configs(config, fork)
 
-        stream_input = self.langgraph_default_merge_state(time_travel_checkpoint.values, [message_checkpoint], input)
+        # The fork point predates the edited message, so a tool call it ends
+        # on may have been answered by a result that arrived with that
+        # message. Only ``message_checkpoint`` reaches the merge here, so the
+        # cancelled-call repair cannot see that result and must stay off.
+        self._skip_cancelled_tool_repair = True
+        try:
+            stream_input = self.langgraph_default_merge_state(time_travel_checkpoint.values, [message_checkpoint], input)
+        finally:
+            self._skip_cancelled_tool_repair = False
         subgraphs_stream_enabled = input.forwarded_props.get('stream_subgraphs', True) if input.forwarded_props else True
 
         kwargs = self.get_stream_kwargs(
@@ -2651,9 +2815,13 @@ class LangGraphAgent:
                 "context": [],
             }
 
+    def _filter_reserved_input_messages(self, messages: List[BaseMessage]) -> List[BaseMessage]:
+        return messages
+
     def langgraph_default_merge_state(self, state: State, messages: List[BaseMessage], input: RunAgentInput) -> State:
         if messages and isinstance(messages[0], SystemMessage):
             messages = messages[1:]
+        messages = self._filter_reserved_input_messages(messages)
 
         # At runtime ``state["messages"]`` holds LangChain BaseMessage subclasses
         # (HumanMessage / AIMessage / ToolMessage / SystemMessage) — not the
@@ -2746,23 +2914,41 @@ class LangGraphAgent:
         # A different result for an answered call is kept, as before.
         stored_tool_messages = self._stored_tool_messages_by_call(existing_messages)
 
+        incoming_messages = [
+            msg for msg in messages
+            if msg.id not in existing_message_ids
+            and not (
+                isinstance(msg, ToolMessage)
+                and hasattr(msg, 'tool_call_id')
+                and (
+                    msg.tool_call_id in replaced_tool_call_ids
+                    or self._is_tool_result_echo(
+                        msg, stored_tool_messages.get(msg.tool_call_id)
+                    )
+                )
+            )
+        ]
+
+        # A run cancelled while a tool was still executing leaves the AIMessage
+        # that carries the tool_calls in the checkpoint with no ToolMessage
+        # answering them. Appending this turn's input after it hands the model
+        # an unanswered tool call, which OpenAI and Azure OpenAI reject with a
+        # 400, and the thread stays wedged until someone clears it (#2871).
+        # Answer each unanswered call with a cancelled ToolMessage instead of
+        # stripping the tool_calls off the AIMessage, so the transcript still
+        # records that the call was made. langgraph-api's
+        # patch_orphan_tool_calls does the same thing, but it only exists on
+        # langgraph-api — a self-hosted OSS graph gets no repair at all.
+        cancelled_tool_messages = self._cancelled_tool_messages_for_dangling_calls(
+            existing_messages,
+            incoming_messages,
+        )
+
         new_messages = [
             *repaired_ai_messages,
             *repaired_tool_messages,
-            *[
-                msg for msg in messages
-                if msg.id not in existing_message_ids
-                and not (
-                    isinstance(msg, ToolMessage)
-                    and hasattr(msg, 'tool_call_id')
-                    and (
-                        msg.tool_call_id in replaced_tool_call_ids
-                        or self._is_tool_result_echo(
-                            msg, stored_tool_messages.get(msg.tool_call_id)
-                        )
-                    )
-                )
-            ],
+            *cancelled_tool_messages,
+            *incoming_messages,
         ]
 
         tools = input.tools or []
@@ -2839,6 +3025,83 @@ class LangGraphAgent:
     _ORPHAN_TOOL_MSG_RE = re.compile(
         r"^Tool call '.+' with id '.+' was interrupted before completion\.$"
     )
+
+    @staticmethod
+    def _cancelled_tool_message_content(tool_name: str, tool_call_id: str) -> str:
+        return (
+            f"Tool call '{tool_name}' with id '{tool_call_id}' "
+            f"was cancelled before completion."
+        )
+
+    def _cancelled_tool_messages_for_dangling_calls(
+            self,
+            existing_messages: List[BaseMessage],
+            incoming_messages: List[BaseMessage],
+    ) -> List[ToolMessage]:
+        """Answer tool calls the checkpoint left dangling after a cancelled run.
+
+        Only the trailing AIMessage is repaired. Its unanswered calls are the
+        ones this turn's input is about to be appended after, so they are the
+        ones that break the provider's "every tool_call_id must be answered"
+        rule. A dangling call further back sits mid-history, where an append
+        cannot place an answer next to it, and is left alone.
+
+        Nothing is synthesized while the dangling calls are still live: if the
+        frontend is sending the result this turn, or if nothing new follows the
+        AIMessage (a resume, where the graph is about to run the tool node),
+        the call is not orphaned and a cancelled answer would be a lie.
+        """
+        if getattr(self, "_skip_cancelled_tool_repair", False):
+            return []
+
+        last_non_tool: Optional[BaseMessage] = None
+        answered_ids = set()
+        for msg in reversed(existing_messages):
+            if isinstance(msg, ToolMessage):
+                if getattr(msg, 'tool_call_id', None):
+                    answered_ids.add(msg.tool_call_id)
+                continue
+            last_non_tool = msg
+            break
+
+        if not isinstance(last_non_tool, AIMessage):
+            return []
+        tool_calls = getattr(last_non_tool, 'tool_calls', None) or []
+        if not tool_calls:
+            return []
+
+        # The frontend may be returning the results this turn.
+        answered_ids.update(
+            msg.tool_call_id
+            for msg in incoming_messages
+            if isinstance(msg, ToolMessage) and getattr(msg, 'tool_call_id', None)
+        )
+        dangling = [
+            tc for tc in tool_calls
+            if tc.get('id') and tc.get('id') not in answered_ids
+        ]
+        if not dangling:
+            return []
+
+        # Nothing new follows the dangling calls, so nothing is broken yet.
+        if not any(not isinstance(msg, ToolMessage) for msg in incoming_messages):
+            return []
+
+        return [
+            ToolMessage(
+                # Deterministic, so merging the same checkpoint twice replaces
+                # the synthesized answer rather than appending a second one.
+                # The AIMessage id is part of it because providers reuse tool
+                # call ids like ``call_0`` across turns.
+                id=f"cancelled-{last_non_tool.id}-{tc['id']}",
+                tool_call_id=tc['id'],
+                name=tc.get('name'),
+                content=self._cancelled_tool_message_content(
+                    tc.get('name') or 'unknown', tc['id']
+                ),
+            )
+            for tc in dangling
+        ]
 
     def _filter_orphan_tool_messages(self, messages: list) -> list:
         """Remove fake ToolMessages injected by patch_orphan_tool_calls,
@@ -3243,6 +3506,15 @@ class LangGraphAgent:
                 event, _chunk_get(chunk_raw, "usage_metadata", None), streamed=True
             )
 
+            # A middleware-internal model call (a summary, a tool selection) is
+            # the middleware's own work, not the agent's answer. LangChain drops
+            # it from the v3 stream; this v2 path drops it here, after its
+            # tokens are counted. Returning before any slot logic matters: an
+            # internal tool-call chunk must not close a real message that is
+            # still streaming, and its reasoning must not reach the client either.
+            if _is_internal_model_call(event):
+                return
+
             if response_metadata.get('finish_reason', None):
                 return
 
@@ -3593,6 +3865,10 @@ class LangGraphAgent:
                 ),
                 streamed=False,
             )
+            # Same rule as the stream branch: an internal call is counted, not
+            # shown, and the message in progress is not its to close.
+            if _is_internal_model_call(event):
+                return
             self._record_tool_call_owners(output_message)
 
             if self.get_message_in_progress(self.active_run["id"]) and self.get_message_in_progress(self.active_run["id"]).get("tool_call_id"):
@@ -3711,60 +3987,9 @@ class LangGraphAgent:
                             type(m).__name__,
                         )
 
-                # Process each tool message. Re-emit Start/Args/End only for
-                # tool_call_ids that did NOT already stream them through
-                # OnChatModelStream — checked per-id so nested tool execution
-                # (deepagents ``task`` -> subagent) doesn't cause the outer
-                # tool's Args to be emitted twice when the inner tool's
-                # OnToolEnd fires first.
                 for tool_msg in tool_messages:
-                    # Same lane as the streamed call, so the resolve returns the
-                    # public id its START carried (or the raw id when this call
-                    # was never streamed and is being emitted here first).
-                    public_call_id = self._resolve_public_tool_call_id(tool_msg.tool_call_id)
-                    already_streamed = self._streamed_call_key(public_call_id) in self.active_run["streamed_tool_call_ids"]
-                    if not already_streamed:
-                        yield self._dispatch_event(
-                            ToolCallStartEvent(
-                                type=EventType.TOOL_CALL_START,
-                                tool_call_id=public_call_id,
-                                tool_call_name=tool_msg.name or event.get("name", ""),
-                                parent_message_id=self._tool_call_owner(tool_msg.tool_call_id),
-                                raw_event=event,
-                            )
-                        )
-                        yield self._dispatch_event(
-                            ToolCallArgsEvent(
-                                type=EventType.TOOL_CALL_ARGS,
-                                tool_call_id=public_call_id,
-                                delta=dump_json_safe(event["data"].get("input", {})),
-                                raw_event=event
-                            )
-                        )
-                        yield self._dispatch_event(
-                            ToolCallEndEvent(
-                                type=EventType.TOOL_CALL_END,
-                                tool_call_id=public_call_id,
-                                raw_event=event
-                            )
-                        )
-                    self.active_run["streamed_tool_call_ids"].discard(self._streamed_call_key(public_call_id))
-
-                    # The tool's objects are never written to (it may reuse them),
-                    # so an id-less message streams under its tool_call_id and
-                    # the snapshot presents the stored copy under that id.
-                    result_message_id = str(tool_msg.id or tool_msg.tool_call_id)
-                    self._record_streamed_tool_message_id(event, tool_msg.tool_call_id, result_message_id)
-                    yield self._dispatch_event(
-                        ToolCallResultEvent(
-                            type=EventType.TOOL_CALL_RESULT,
-                            tool_call_id=public_call_id,
-                            # Resolved through the same lane map as the START above.
-                            message_id=self._resolve_public_message_id(result_message_id),
-                            content=normalize_tool_content(tool_msg.content),
-                            role="tool"
-                        )
-                    )
+                    for result_event in self._tool_result_events(tool_msg, event):
+                        yield result_event
                 self.active_run["model_made_tool_call"] = False
                 self.active_run["state_reliable"] = True
                 self.active_run["has_function_streaming"] = False
@@ -3781,53 +4006,8 @@ class LangGraphAgent:
                 )
                 return
 
-            # Same lane as the streamed call, so the resolve returns the public
-            # id its START carried (or the raw id when this call was never
-            # streamed and is being emitted here first).
-            public_call_id = self._resolve_public_tool_call_id(tool_call_output.tool_call_id)
-            already_streamed = self._streamed_call_key(public_call_id) in self.active_run["streamed_tool_call_ids"]
-            if not already_streamed:
-                yield self._dispatch_event(
-                    ToolCallStartEvent(
-                        type=EventType.TOOL_CALL_START,
-                        tool_call_id=public_call_id,
-                        tool_call_name=tool_call_output.name or event.get("name", ""),
-                        parent_message_id=self._tool_call_owner(tool_call_output.tool_call_id),
-                        raw_event=event,
-                    )
-                )
-                yield self._dispatch_event(
-                    ToolCallArgsEvent(
-                        type=EventType.TOOL_CALL_ARGS,
-                        tool_call_id=public_call_id,
-                        delta=dump_json_safe(event["data"]["input"]),
-                        raw_event=event
-                    )
-                )
-                yield self._dispatch_event(
-                    ToolCallEndEvent(
-                        type=EventType.TOOL_CALL_END,
-                        tool_call_id=public_call_id,
-                        raw_event=event
-                    )
-                )
-            self.active_run["streamed_tool_call_ids"].discard(self._streamed_call_key(public_call_id))
-
-            # Same as the Command branch: add_messages stores an id-less
-            # message under a uuid of its own, and the snapshot presents it
-            # under the id streamed here.
-            result_message_id = str(tool_call_output.id or tool_call_output.tool_call_id)
-            self._record_streamed_tool_message_id(event, tool_call_output.tool_call_id, result_message_id)
-            yield self._dispatch_event(
-                ToolCallResultEvent(
-                    type=EventType.TOOL_CALL_RESULT,
-                    tool_call_id=public_call_id,
-                    # Resolved through the same lane map as the START above.
-                    message_id=self._resolve_public_message_id(result_message_id),
-                    content=normalize_tool_content(tool_call_output.content),
-                    role="tool"
-                )
-            )
+            for result_event in self._tool_result_events(tool_call_output, event):
+                yield result_event
 
             self.active_run["model_made_tool_call"] = False
             self.active_run["state_reliable"] = True
@@ -3843,6 +4023,99 @@ class LangGraphAgent:
             self.active_run["model_made_tool_call"] = False
             self.active_run["state_reliable"] = True
             self.active_run["has_function_streaming"] = False
+            # OnToolEnd never fires for this call. When ToolNode handles the
+            # error it returns an error ToolMessage instead, which OnChainEnd
+            # below streams as the call's result. A GraphBubbleUp (an
+            # interrupt, or a Command for the parent graph) is control flow,
+            # not a failure: ToolNode re-raises it and the call has no result,
+            # so it is not recorded.
+            data = event.get("data") or {}
+            key = _tool_invocation_key(event, data.get("tool_call_id"))
+            if key is not None and not isinstance(data.get("error"), GraphBubbleUp):
+                self.active_run.setdefault("failed_tool_calls", {})[key] = event
+
+        elif event_type == LangGraphEventTypes.OnChainEnd:
+            # Stream a failed call's error ToolMessage like a successful
+            # result, with the content ToolNode produced rather than the raw
+            # exception. A failure matches only the output of the run that
+            # executed its tool, so the root graph's final output, which
+            # repeats every tool message on the thread, never matches, and
+            # concurrent graphs that reuse a raw tool_call_id stay apart.
+            failed_tool_calls = self.active_run.get("failed_tool_calls")
+            if failed_tool_calls:
+                output = (event.get("data") or {}).get("output")
+                for tool_msg in _node_output_tool_messages(output):
+                    key = (event.get("run_id"), tool_msg.tool_call_id)
+                    error_event = failed_tool_calls.pop(key, None)
+                    if error_event is not None:
+                        for result_event in self._tool_result_events(tool_msg, error_event):
+                            yield result_event
+
+    def _tool_result_events(self, tool_msg: ToolMessage, event: Any) -> Generator[ProcessedEvents, None, None]:
+        """TOOL_CALL_RESULT for ``tool_msg``, announcing the call first if it never streamed.
+
+        ``event`` is the tool's own on_tool_end or on_tool_error event: it
+        supplies the tool name and input for the announcement, and the
+        namespace the streamed message id is recorded under.
+
+        Start/Args/End are re-emitted only for tool_call_ids that did NOT
+        already stream them through OnChatModelStream. The check is per id so
+        nested tool execution (deepagents ``task`` -> subagent) doesn't cause
+        the outer tool's Args to be emitted twice when the inner tool's
+        OnToolEnd fires first.
+        """
+        # Same lane as the streamed call, so the resolve returns the public id
+        # its START carried (or the raw id when this call was never streamed
+        # and is being emitted here first).
+        public_call_id = self._resolve_public_tool_call_id(tool_msg.tool_call_id)
+        already_streamed = self._streamed_call_key(public_call_id) in self.active_run["streamed_tool_call_ids"]
+        if not already_streamed:
+            yield self._dispatch_event(
+                ToolCallStartEvent(
+                    type=EventType.TOOL_CALL_START,
+                    tool_call_id=public_call_id,
+                    tool_call_name=tool_msg.name or event.get("name", ""),
+                    parent_message_id=self._tool_call_owner(tool_msg.tool_call_id),
+                    raw_event=event,
+                )
+            )
+            yield self._dispatch_event(
+                ToolCallArgsEvent(
+                    type=EventType.TOOL_CALL_ARGS,
+                    tool_call_id=public_call_id,
+                    delta=dump_json_safe(event["data"].get("input", {})),
+                    raw_event=event
+                )
+            )
+            yield self._dispatch_event(
+                ToolCallEndEvent(
+                    type=EventType.TOOL_CALL_END,
+                    tool_call_id=public_call_id,
+                    raw_event=event
+                )
+            )
+        self.active_run["streamed_tool_call_ids"].discard(self._streamed_call_key(public_call_id))
+        # The call has its result now. If an earlier attempt failed and a
+        # retry succeeded, the node's output must not stream it again.
+        (self.active_run.get("failed_tool_calls") or {}).pop(
+            _tool_invocation_key(event, tool_msg.tool_call_id), None)
+
+        # The tool's objects are never written to (it may reuse them), so an
+        # id-less message streams under its tool_call_id: add_messages stores
+        # it under a uuid of its own, and the snapshot presents the stored copy
+        # under the id streamed here.
+        result_message_id = str(tool_msg.id or tool_msg.tool_call_id)
+        self._record_streamed_tool_message_id(event, tool_msg.tool_call_id, result_message_id)
+        yield self._dispatch_event(
+            ToolCallResultEvent(
+                type=EventType.TOOL_CALL_RESULT,
+                tool_call_id=public_call_id,
+                # Resolved through the same lane map as the START above.
+                message_id=self._resolve_public_message_id(result_message_id),
+                content=normalize_tool_content(tool_msg.content),
+                role="tool"
+            )
+        )
 
     def handle_reasoning_event(self, reasoning_data: LangGraphReasoning) -> Generator[ProcessedEvents, Any, None]:
         # Invariant: reasoning events are dispatched from _handle_single_event,
@@ -3950,6 +4223,37 @@ class LangGraphAgent:
                     delta=reasoning_data["text"]
                 )
             )
+
+    async def _ran_in_latest_step(self, config: RunnableConfig, node_name: str) -> bool:
+        """Whether the thread's history backs a continue after ``node_name``.
+
+        The checkpoint before the latest one lists, in ``next``, the nodes the
+        latest step ran. A thread with no such pair (a new thread), or whose
+        latest checkpoint was written by ``update_state`` rather than by a
+        step, has no node to continue from. A node still in the latest
+        ``next`` has not finished (it failed, or it waits to run again).
+
+        This is a sanity check, not the guard: under ``durability="exit"``
+        the two latest checkpoints can come from different runs, so the
+        "previous" ``next`` does not prove the node ran. A continue only
+        resumes the thread's own pending tasks, so a wrong answer here starts
+        a new run or resumes those tasks; it never skips a node.
+        """
+        snapshots = []
+        try:
+            async for snapshot in self.graph.aget_state_history(config, limit=2):
+                snapshots.append(snapshot)
+        except Exception as exc:
+            logger.warning("could not read the thread's history to check node_name: %s", exc)
+            return False
+        if len(snapshots) < 2:
+            return False
+        latest, previous = snapshots[0], snapshots[1]
+        if (latest.metadata or {}).get("source") != "loop":
+            return False
+        if node_name in (latest.next or ()):
+            return False
+        return node_name in (previous.next or ())
 
     async def get_checkpoint_before_message(self, message_id: str, thread_id: str, config: Optional[RunnableConfig] = None) -> Any:
         if not thread_id:

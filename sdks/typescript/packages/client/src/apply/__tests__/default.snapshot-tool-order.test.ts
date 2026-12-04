@@ -1,5 +1,5 @@
 import { firstValueFrom, from, toArray } from "rxjs";
-import { BaseEvent, EventType, Message, RunAgentInput } from "@ag-ui/core";
+import { BaseEvent, EventType, Message, RunAgentInput, ToolMessage } from "@ag-ui/core";
 import { defaultApplyEvents, keepToolResultsWithCalls } from "../default";
 import { AbstractAgent } from "@/agent";
 
@@ -42,7 +42,7 @@ const call = (id: string, ...callIds: string[]): Message => ({
     function: { name: "lookup", arguments: "{}" },
   })),
 });
-const result = (id: string, toolCallId: string): Message => ({
+const result = (id: string, toolCallId: string): ToolMessage => ({
   id,
   role: "tool",
   toolCallId,
@@ -156,6 +156,30 @@ describe("MESSAGES_SNAPSHOT keeps tool results next to their calls", () => {
     expect(ids(keepToolResultsWithCalls([history[0], history[1], history[3], history[2]]))).toEqual(
       ["a1", "t2", "t1", "x"],
     );
+  });
+
+  it("moves a large batch of detached results without overflowing the call stack", () => {
+    const n = 150_000;
+    const callIds = Array.from({ length: n }, (_, i) => `c${i}`);
+    const results = callIds.map((id, i) => result(`t${i}`, id));
+    // Built directly: call("a1", ...callIds) would itself spread n arguments.
+    const issuer: Message = {
+      ...call("a1"),
+      toolCalls: callIds.map((id) => ({
+        id,
+        type: "function",
+        function: { name: "lookup", arguments: "{}" },
+      })),
+    } as Message;
+    const history = [issuer, text("x"), ...results];
+
+    const repaired = keepToolResultsWithCalls(history);
+
+    expect(repaired).toHaveLength(history.length);
+    expect(repaired[0].id).toBe("a1");
+    expect(repaired[1].id).toBe("t0");
+    expect(repaired[n].id).toBe(`t${n - 1}`);
+    expect(repaired[n + 1].id).toBe("x");
   });
 
   it("leaves a result whose call is not in the history where it is", async () => {
@@ -387,8 +411,9 @@ describe("MESSAGES_SNAPSHOT keeps tool results next to their calls", () => {
     expect(ids(await afterSnapshot(snapshot))).toEqual(["u1", "a1", "a2", "t1"]);
   });
 
-  it("moves a result before reasoning that separates it from its call", async () => {
-    // Reasoning is sent back to the backend, so it breaks the pairing.
+  it("leaves a result behind reasoning stored between it and its call", async () => {
+    // Reasoning there is the next step's; moving the result in front of it
+    // leaves it trailing, and Mastra drops it.
     const snapshot = [
       text("u1", "user"),
       call("a1", "c1"),
@@ -397,7 +422,62 @@ describe("MESSAGES_SNAPSHOT keeps tool results next to their calls", () => {
       text("a2"),
     ];
 
-    expect(ids(await afterSnapshot(snapshot))).toEqual(["u1", "a1", "t1", "r1", "a2"]);
+    expect(ids(await afterSnapshot(snapshot))).toEqual(["u1", "a1", "r1", "t1", "a2"]);
+  });
+
+  it("keeps a multi-step turn's later reasoning ahead of the result appended after it", () => {
+    const history = [
+      text("u1", "user"),
+      reasoning("r1"),
+      call("a1", "c-lookup", "c-chart"),
+      result("t-lookup", "c-lookup"),
+      reasoning("r2"),
+      result("t-chart", "c-chart"),
+    ];
+
+    expect(keepToolResultsWithCalls(history)).toBe(history);
+  });
+
+  it("moves a detached result back in front of reasoning, which stays with the message after it", () => {
+    // Converters give reasoning to the message after it. Landing the result
+    // between r1 and a1t would hand r1 to the result: LangGraph drops it, and
+    // Mastra moves encrypted reasoning onto a1's call.
+    const history = [
+      text("u1", "user"),
+      call("a1", "c1"),
+      reasoning("r1"),
+      text("a1t"),
+      result("t1", "c1"),
+    ];
+
+    expect(ids(keepToolResultsWithCalls(history))).toEqual(["u1", "a1", "t1", "r1", "a1t"]);
+  });
+
+  it("moves a detached result in front of reasoning that follows its call's other results", () => {
+    const history = [
+      text("u1", "user"),
+      call("a1", "c1", "c2"),
+      result("t1", "c1"),
+      reasoning("r2"),
+      text("a1t"),
+      result("t2", "c2"),
+    ];
+
+    expect(ids(keepToolResultsWithCalls(history))).toEqual(["u1", "a1", "t1", "t2", "r2", "a1t"]);
+  });
+
+  it("looks past activity after reasoning when placing a moved result", () => {
+    // Activity is stripped before a run, so `a1 r1 act t1 a1t` would go out as
+    // `a1 r1 t1 a1t`.
+    const history = [
+      call("a1", "c1"),
+      reasoning("r1"),
+      activity("act"),
+      text("a1t"),
+      result("t1", "c1"),
+    ];
+
+    expect(ids(keepToolResultsWithCalls(history))).toEqual(["a1", "t1", "r1", "act", "a1t"]);
   });
 
   it("moves a result before a user message that separates it from its call", async () => {
@@ -430,6 +510,251 @@ describe("MESSAGES_SNAPSHOT keeps tool results next to their calls", () => {
     );
 
     expect(ids(messages)).toEqual(["u", "a1-snapshot", "t", "txt-snapshot"]);
+  });
+
+  it("keeps a re-keyed assistant in its turn when an earlier call used the same id", async () => {
+    const initial = [
+      text("u1", "user"),
+      call("a1", "c"),
+      result("t1", "c"),
+      text("x"),
+      text("u2", "user"),
+      call("a2", "c"),
+      result("t2", "c"),
+      text("y"),
+    ];
+    const snapshot = initial.map((m) => (m.id === "a2" ? { ...m, id: "a2-snapshot" } : m));
+
+    expect(await afterSnapshot(snapshot, initial)).toEqual(snapshot);
+  });
+
+  it("keeps local annotations and snapshot payloads when replacing a parallel caller", async () => {
+    const u = text("u", "user");
+    const thought = reasoning("thought");
+    const progress = activity("progress");
+    const a = call("a", "c1", "c2");
+    const t1 = result("t1", "c1");
+    const t2 = result("t2", "c2");
+    const answer = text("answer");
+    const initial = [u, thought, a, progress, t1, t2, answer];
+    const replacement = { ...a, id: "a-snapshot", subagentRunId: "caller" };
+    const latestResult = { ...t1, content: "updated", subagentRunId: "executor" };
+    const snapshot: Message[] = [u, replacement, latestResult, t2, answer];
+    const savedInitial = structuredClone(initial);
+    const savedSnapshot = structuredClone(snapshot);
+
+    const merged = await afterSnapshot(snapshot, initial);
+
+    expect(merged).toEqual([u, thought, replacement, progress, latestResult, t2, answer]);
+    expect(await afterSnapshot(snapshot, merged)).toEqual(merged);
+    expect(initial).toEqual(savedInitial);
+    expect(snapshot).toEqual(savedSnapshot);
+  });
+
+  it.each(["adds", "drops"] as const)(
+    "keeps a re-keyed caller in place when the snapshot %s a parallel call",
+    async (change) => {
+      const earlier = [call("a1", "c"), result("t1", "c"), text("u2", "user")];
+      const retained = result("t2", "c");
+      const extra = result("extra-result", "extra");
+      const answer = text("answer");
+      const initialBatch =
+        change === "adds"
+          ? [call("a2", "c"), retained]
+          : [call("a2", "c", "extra"), retained, extra];
+      const snapshotBatch =
+        change === "adds"
+          ? [call("a2-snapshot", "c", "extra"), extra, retained]
+          : [call("a2-snapshot", "c"), retained];
+      const initial = [...earlier, ...initialBatch, answer];
+      const snapshot = [...earlier, ...snapshotBatch, answer];
+
+      const merged = await afterSnapshot(snapshot, initial);
+      expect(merged).toEqual(snapshot);
+      expect(await afterSnapshot(snapshot, merged)).toEqual(snapshot);
+    },
+  );
+
+  it("keeps snapshot reasoning before its re-keyed caller on repeated snapshots", async () => {
+    const u = text("u", "user");
+    const t = result("t", "c");
+    const answer = text("answer");
+    const initial = [u, reasoning("old-thought"), call("a", "c"), t, answer];
+    const snapshot = [u, reasoning("new-thought"), call("new-a", "c"), t, answer];
+
+    const merged = await afterSnapshot(snapshot, initial);
+
+    expect(merged).toEqual(snapshot);
+    expect(await afterSnapshot(snapshot, merged)).toEqual(snapshot);
+  });
+
+  it.each([
+    ["reversed results", ["t2", "t1"], ["t1", "thought", "t2"]],
+    ["re-keyed first result", ["new-t1", "t2"], ["new-t1", "thought", "t2"]],
+    ["re-keyed first result and reversal", ["t2", "new-t1"], ["new-t1", "thought", "t2"]],
+    ["re-keyed second result", ["new-t2", "t1"], ["t1", "thought", "new-t2"]],
+    [
+      "re-keyed results in both steps",
+      ["new-t2", "t3", "new-t1"],
+      ["new-t1", "thought", "new-t2", "t3"],
+      ["t3"],
+    ],
+    [
+      "re-keyed reasoning and first result",
+      ["new-thought", "t2", "new-t1"],
+      ["new-t1", "new-thought", "t2"],
+    ],
+    ["added parallel result", ["t2", "t4", "new-t1"], ["new-t1", "thought", "t2", "t4"]],
+    ["dropped parallel result", ["new-t1", "t2"], ["new-t1", "thought", "t2"], ["t3"]],
+    ["no reasoning", ["t2", "new-t1"], ["t2", "new-t1"], [], false],
+    ["no stable result", ["new-t1", "new-t2"], ["thought", "answer", "new-a", "new-t1", "new-t2"]],
+  ] as const)(
+    "reconciles a tool turn with %s",
+    async (_, delivered, expected, oldExtra = [], withReasoning: boolean = true) => {
+      const earlier = [call("earlier", "c1"), result("earlier-result", "c1"), text("u", "user")];
+      const answer = text("answer");
+      const message = (id: string) =>
+        id.endsWith("thought") ? reasoning(id) : result(id, `c${id.at(-1)}`);
+      const callIds = (resultIds: readonly string[]) =>
+        resultIds
+          .filter((id) => !id.endsWith("thought"))
+          .map((id) => `c${id.at(-1)}`)
+          .sort();
+      const oldBatch = ["t1", ...(withReasoning ? ["thought"] : []), "t2", ...oldExtra];
+      const initial = [
+        ...earlier,
+        call("a", ...callIds(oldBatch)),
+        ...oldBatch.map(message),
+        answer,
+      ];
+      const replacement = call("new-a", ...callIds(delivered));
+      const snapshot = [...earlier, replacement, ...delivered.map(message), answer];
+      const expectedTurn = expected.some((id) => id === "new-a")
+        ? expected.map((id) =>
+            id === "new-a" ? replacement : id === "answer" ? answer : message(id),
+          )
+        : [replacement, ...expected.map(message), answer];
+      const savedInitial = structuredClone(initial);
+      const savedSnapshot = structuredClone(snapshot);
+
+      const merged = await afterSnapshot(snapshot, initial);
+
+      expect(merged).toEqual([...earlier, ...expectedTurn]);
+      expect(await afterSnapshot(snapshot, merged)).toEqual(merged);
+      expect(initial).toEqual(savedInitial);
+      expect(snapshot).toEqual(savedSnapshot);
+    },
+  );
+
+  it("keeps snapshot order for parallel results before retained step reasoning", async () => {
+    const u = text("u", "user");
+    const t1 = result("t1", "c1");
+    const t2 = result("t2", "c2");
+    const t3 = result("t3", "c3");
+    const thought = reasoning("second-step");
+    const answer = text("answer");
+    const initial = [u, call("a", "c1", "c2", "c3"), t1, t2, thought, t3, answer];
+    const replacement = call("new-a", "c1", "c2", "c3");
+    const snapshot = [u, replacement, t3, t2, t1, answer];
+
+    expect(await afterSnapshot(snapshot, initial)).toEqual([
+      u,
+      replacement,
+      t2,
+      t1,
+      thought,
+      t3,
+      answer,
+    ]);
+  });
+
+  it("does not infer a re-key when a second snapshot caller shares the old caller's results", async () => {
+    const initial = [
+      call("a1", "c"),
+      result("t1", "c"),
+      text("u2", "user"),
+      call("a2", "c", "extra"),
+      result("t2", "c"),
+      result("extra-result", "extra"),
+      text("answer"),
+    ];
+    const snapshot = [
+      ...initial.slice(0, 3),
+      call("a2-snapshot", "c"),
+      initial[4],
+      call("split", "extra"),
+      initial[5],
+      initial[6],
+    ];
+
+    expect(ids(await afterSnapshot(snapshot, initial))).toEqual([
+      "a1",
+      "t1",
+      "u2",
+      "t2",
+      "answer",
+      "a2-snapshot",
+      "split",
+      "extra-result",
+    ]);
+  });
+
+  it("does not infer a replacement for an assistant that repeats a call id within the same message", async () => {
+    const initial = [
+      call("a1", "c"),
+      result("t1", "c"),
+      text("u2", "user"),
+      call("a2", "c", "c"),
+      result("t2", "c"),
+      text("answer"),
+    ];
+    const snapshot = initial.map((m) => (m.id === "a2" ? { ...m, id: "a2-snapshot" } : m));
+
+    expect(ids(await afterSnapshot(snapshot, initial))).toEqual([
+      "a1",
+      "t1",
+      "u2",
+      "t2",
+      "answer",
+      "a2-snapshot",
+    ]);
+  });
+
+  it("does not use a stale result to re-key a pending call that reuses its id", async () => {
+    const earlier = [text("u1", "user"), call("a1", "c"), result("t1", "c"), text("x")];
+    const u2 = text("u2", "user");
+    const stale = result("stale", "c");
+    const initial = [...earlier, u2, stale, call("a2", "c")];
+    const snapshot = [...earlier, u2, stale, call("a2-snapshot", "c")];
+
+    expect(await afterSnapshot(snapshot, initial)).toEqual(snapshot);
+  });
+
+  it("does not infer a replacement from a result id repeated in the snapshot", async () => {
+    const initial = [
+      call("a1", "c"),
+      result("t1", "c"),
+      text("u", "user"),
+      call("a2", "c"),
+      result("t2", "c"),
+      text("answer"),
+    ];
+    const snapshot = [
+      ...initial.slice(0, 3),
+      call("a2-snapshot", "c"),
+      initial[4],
+      initial[5],
+      initial[4],
+    ];
+
+    expect(ids(await afterSnapshot(snapshot, initial))).toEqual([
+      "a1",
+      "t1",
+      "u",
+      "t2",
+      "answer",
+      "a2-snapshot",
+    ]);
   });
 
   it("keeps reasoning before its call when a result moves forward past both", async () => {
@@ -903,7 +1228,11 @@ describe("keepToolResultsWithCalls properties", () => {
   const isTool = (m: unknown) => roleOf(m) === "tool";
   // Null and non-object entries are transparent: they never separate.
   const separates = (m: unknown) =>
-    typeof m === "object" && m !== null && !isTool(m) && roleOf(m) !== "activity";
+    typeof m === "object" &&
+    m !== null &&
+    !isTool(m) &&
+    roleOf(m) !== "activity" &&
+    roleOf(m) !== "reasoning";
   const runOf = (m: unknown) => {
     const run = (m as { subagentRunId?: unknown } | null)?.subagentRunId;
     return typeof run === "string" ? run : "";
@@ -1056,6 +1385,18 @@ describe("keepToolResultsWithCalls properties", () => {
       }
       movedCases++;
       expect(repaired, where).not.toBe(history);
+      // A moved result never lands right after reasoning, looking past
+      // activity, null and non-object entries: reasoning keeps the message
+      // after it.
+      sources.forEach((source, at) => {
+        if (!moved.has(source)) return;
+        for (let before = at - 1; before >= 0; before--) {
+          const entry = repaired[before];
+          if (typeof entry !== "object" || entry === null || roleOf(entry) === "activity") continue;
+          expect(roleOf(entry), where).not.toBe("reasoning");
+          break;
+        }
+      });
       const movedIds = [...moved].map((i) => (history[i] as { toolCallId?: unknown }).toolCallId);
       if (new Set(movedIds).size < movedIds.length) sharedIdMoves++;
 
