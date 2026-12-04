@@ -15,14 +15,21 @@ from ag_ui.core import (
     RunStartedEvent,
     StateSnapshotEvent,
 )
-from anthropic import AsyncAnthropic
+from anthropic import APIError, AsyncAnthropic
+from anthropic.types.beta import BetaManagedAgentsAgent
 
 from ._util import get, maybe_await, report_swallowed_failure, schedule_detached
 from .constants import BEST_EFFORT_SEND_TIMEOUT_S, DEFAULT_TURN_TIMEOUT_S
 from .content import user_content, plain
 from .sessions import InMemorySessionStore
 from .tools import custom_tool_from, normalize_tool_name, tools_fingerprint
-from .context import attach_context, ContextDeliveryError
+from .context import (
+    ContextDeliveryError,
+    attach_context,
+    primary_model_id,
+    strip_openbot_guidance,
+    supports_system_messages,
+)
 from . import state as shared
 from .turn import Emit, run_turn
 from .types import (
@@ -395,6 +402,9 @@ class ManagedAgentsAgent:
                 )
             )
             return
+        ordinary_input = strip_openbot_guidance(input)
+        if ordinary_input is not input and not await self._session_accepts_guidance(record):
+            input = ordinary_input
         if state.resumed:
             from .recovery import recover_turn
 
@@ -734,7 +744,27 @@ class ManagedAgentsAgent:
             session_id=session.id,
             tool_names=[tool["name"] for tool in custom_tools],
             tool_definitions_fingerprint=tools_fingerprint(registered),
+            primary_model_id=primary_model_id(get(session, "agent")),
         )
+
+    async def _session_accepts_guidance(self, record: SessionRecord) -> bool:
+        if record.session_thread_id:
+            return False
+        if record.primary_model_id is None:
+            # Old records and adopted sessions have no cached model. Read the
+            # session itself so version pins and model overrides are honored.
+            try:
+                session = await asyncio.wait_for(
+                    self.client.beta.sessions.retrieve(record.session_id),
+                    BEST_EFFORT_SEND_TIMEOUT_S,
+                )
+            except (APIError, asyncio.TimeoutError) as exc:
+                await self._report(
+                    "run_guidance_session_lookup", exc, session_id=record.session_id
+                )
+                return False
+            record.primary_model_id = primary_model_id(get(session, "agent"))
+        return supports_system_messages(record.primary_model_id)
 
     def _validate_reserved_tools(self, client_tools: Sequence[Any]) -> None:
         if shared.NAME in self.backend_tools or any(
@@ -814,11 +844,13 @@ class ManagedAgentsAgent:
 
     async def _base_tools(self) -> list[Any]:
         """The tools defined on the managed agent itself, fetched fresh so console edits apply."""
-        if self.agent_version is not None:
-            agent = await self.client.beta.agents.retrieve(
-                self.managed_agent_id, version=self.agent_version
-            )
-        else:
-            agent = await self.client.beta.agents.retrieve(self.managed_agent_id)
+        agent = await self._retrieve_managed_agent()
         # The read shape is structurally compatible with the params shape.
         return list(getattr(agent, "tools", None) or [])
+
+    async def _retrieve_managed_agent(self) -> BetaManagedAgentsAgent:
+        if self.agent_version is not None:
+            return await self.client.beta.agents.retrieve(
+                self.managed_agent_id, version=self.agent_version
+            )
+        return await self.client.beta.agents.retrieve(self.managed_agent_id)
