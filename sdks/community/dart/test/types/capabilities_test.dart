@@ -409,6 +409,21 @@ void main() {
       );
     });
 
+    test('raw open JSON preserves the runtime-decoded adjacent odd integer',
+        () {
+      const raw = '{"custom":{"value":9007199254740993}}';
+      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      const expected = bool.fromEnvironment('dart.library.js_interop')
+          ? '9007199254740992'
+          : '9007199254740993';
+
+      // JavaScript rounding happens in jsonDecode, before model construction.
+      expect((decoded['custom'] as Map)['value'].toString(), expected);
+      final capabilities = AgentCapabilities.fromJson(decoded);
+      expect(capabilities.toJson(), decoded);
+      expect(capabilities.toJsonString(), '{"custom":{"value":$expected}}');
+    });
+
     test('optional null containers normalize to absent, nested null survives',
         () {
       final decoded = AgentCapabilities.fromJson({

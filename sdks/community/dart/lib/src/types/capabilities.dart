@@ -1,4 +1,9 @@
 /// Typed capability declarations shared by AG-UI implementations.
+///
+/// Open JSON fields preserve values already decoded by the target runtime.
+/// Standard JSON decoding can round integers outside JavaScript's safe range
+/// before these models receive them. Execution counts have separate schema
+/// bounds and must be non-negative safe integers.
 library;
 
 import 'base.dart';
