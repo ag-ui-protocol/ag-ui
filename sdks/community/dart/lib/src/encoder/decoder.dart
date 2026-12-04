@@ -441,6 +441,11 @@ class EventDecoder {
         validateTokenUsageList(event.usage);
         Validators.validateThreadId(event.threadId);
         Validators.validateRunId(event.runId);
+      case SubagentStartedEvent():
+      case SubagentFinishedEvent():
+      case SubagentErrorEvent():
+        // Canonical identifiers, names, and messages permit empty strings.
+        break;
       case RunErrorEvent():
         validateTokenUsageList(event.usage);
         Validators.requireNonEmpty(event.message, 'message');

@@ -531,6 +531,93 @@ void main() {
       });
     });
 
+    test(
+      'child terminals keep the open HTTP stream alive for the parent',
+      () async {
+        final body = StreamController<List<int>>();
+        var bodyCancelled = false;
+        body.onCancel = () {
+          bodyCancelled = true;
+        };
+        final observed = <BaseEvent>[];
+        final next = <Completer<void>>[
+          for (var i = 0; i < 6; i++) Completer<void>(),
+        ];
+        mockHttpClient = MockStreamingClient(
+          (request) async => http.StreamedResponse(
+            body.stream,
+            200,
+            headers: {'content-type': 'text/event-stream'},
+          ),
+        );
+        client = AgUiClient(
+          config: AgUiClientConfig(
+            baseUrl: 'http://localhost:8000',
+            maxRetries: 0,
+          ),
+          httpClient: mockHttpClient,
+        );
+        final done = client
+            .runAgent(
+              'subagents',
+              const SimpleRunAgentInput(threadId: 't', runId: 'r', messages: []),
+            )
+            .listen((event) {
+              observed.add(event);
+              next[observed.length - 1].complete();
+            })
+            .asFuture<void>();
+        final frames = <Map<String, dynamic>>[
+          {
+            'type': 'SUBAGENT_STARTED',
+            'subagentRunId': 'child',
+            'name': 'worker',
+          },
+          {
+            'type': 'SUBAGENT_STARTED',
+            'subagentRunId': 'sibling',
+            'name': 'other-worker',
+          },
+          {
+            'type': 'SUBAGENT_ERROR',
+            'subagentRunId': 'sibling',
+            'message': 'failed',
+          },
+          {
+            'type': 'SUBAGENT_FINISHED',
+            'subagentRunId': 'child',
+            'outcome': {'type': 'suspended', 'interruptIds': <String>[]},
+          },
+          {
+            'type': 'TEXT_MESSAGE_CONTENT',
+            'messageId': 'parent-message',
+            'delta': 'parent continues',
+          },
+          {'type': 'RUN_FINISHED', 'threadId': 't', 'runId': 'r'},
+        ];
+        try {
+          for (var index = 0; index < frames.length; index++) {
+            body.add(utf8.encode('data: ${jsonEncode(frames[index])}\n\n'));
+            await next[index].future.timeout(const Duration(seconds: 5));
+            if (index < 5) {
+              expect(bodyCancelled, isFalse);
+            }
+          }
+        } finally {
+          await body.close();
+        }
+        await done;
+        expect(observed.map((event) => event.runtimeType), [
+          SubagentStartedEvent,
+          SubagentStartedEvent,
+          SubagentErrorEvent,
+          SubagentFinishedEvent,
+          TextMessageContentEvent,
+          RunFinishedEvent,
+        ]);
+      },
+    );
+
     group('specific agent endpoints', () {
       setUp(() {
         mockHttpClient = MockStreamingClient((request) async {

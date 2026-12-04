@@ -350,12 +350,17 @@ final class _SseByteSession {
   Stream<SseMessage> get stream => _output.stream;
 
   void _listen() {
-    _subscription = _source.listen(
-      _acceptChunk,
-      onError: _sourceError,
-      onDone: _sourceDone,
-      cancelOnError: false,
-    );
+    try {
+      _subscription = _source.listen(
+        _acceptChunk,
+        onError: _sourceError,
+        onDone: _sourceDone,
+        cancelOnError: false,
+      );
+    } on Object catch (error, stackTrace) {
+      // A sync output controller must not emit from its onListen callback.
+      scheduleMicrotask(() => _fail(error, stackTrace));
+    }
   }
 
   void _acceptChunk(List<int> chunk) {

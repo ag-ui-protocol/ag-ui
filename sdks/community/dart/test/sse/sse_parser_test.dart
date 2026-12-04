@@ -425,6 +425,29 @@ void main() {
         expect(messages.map((message) => message.data), ['one', 'two']);
       });
 
+      test('reports a reused source subscription failure through the stream',
+          () async {
+        final source = StreamController<List<int>>();
+        await source.stream.listen((_) {}).cancel();
+        try {
+          await _expectSourceListenFailure(source.stream);
+        } finally {
+          await source.close();
+        }
+      });
+
+      test('defers source listen failure with its original error and stack',
+          () async {
+        final error = StateError('source subscription failed');
+        final stackTrace =
+            StackTrace.fromString('original source listen stack');
+        await _expectSourceListenFailure(
+          _ThrowingListenStream(error, stackTrace),
+          expectedError: error,
+          expectedStack: stackTrace,
+        );
+      });
+
       test('resume completes a stream paused at the EOF finishing boundary',
           () async {
         final done = Completer<void>();
@@ -862,4 +885,84 @@ void main() {
       });
     });
   });
+}
+
+Future<void> _expectSourceListenFailure(
+  Stream<List<int>> source, {
+  Object? expectedError,
+  StackTrace? expectedStack,
+}) async {
+  final uncaught = <Object>[];
+  final messages = <SseMessage>[];
+  final errors = <Object>[];
+  final stacks = <StackTrace>[];
+  final settled = Completer<void>();
+  Object? completionFailure;
+  StackTrace? completionStack;
+  var deliveredDuringListen = false;
+  var listenReturned = false;
+  StreamSubscription<SseMessage>? subscription;
+
+  unawaited(
+    runZonedGuarded(
+      () async {
+        try {
+          final done = Completer<void>();
+          subscription = SseParser().parseBytes(source).listen(
+            messages.add,
+            onError: (Object error, StackTrace stack) {
+              deliveredDuringListen |= !listenReturned;
+              errors.add(error);
+              stacks.add(stack);
+            },
+            onDone: () {
+              deliveredDuringListen |= !listenReturned;
+              done.complete();
+            },
+          );
+          listenReturned = true;
+          await done.future.timeout(const Duration(seconds: 1));
+        } on Object catch (error, stack) {
+          completionFailure = error;
+          completionStack = stack;
+        } finally {
+          await subscription?.cancel();
+          settled.complete();
+        }
+      },
+      (error, _) => uncaught.add(error),
+    ),
+  );
+
+  await settled.future.timeout(const Duration(seconds: 2));
+  expect(uncaught, isEmpty);
+  if (completionFailure != null) {
+    Error.throwWithStackTrace(completionFailure!, completionStack!);
+  }
+  expect(deliveredDuringListen, isFalse);
+  expect(messages, isEmpty);
+  expect(errors, hasLength(1));
+  expect(
+    errors.single,
+    expectedError == null ? isA<StateError>() : same(expectedError),
+  );
+  if (expectedStack != null) {
+    expect(stacks.single.toString(), expectedStack.toString());
+  }
+}
+
+final class _ThrowingListenStream extends Stream<List<int>> {
+  _ThrowingListenStream(this.error, this.stackTrace);
+
+  final Object error;
+  final StackTrace stackTrace;
+
+  @override
+  StreamSubscription<List<int>> listen(
+    void Function(List<int>)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) =>
+      Error.throwWithStackTrace(error, stackTrace);
 }
