@@ -65,6 +65,7 @@ class _StandIn:
             tools=list(self._tools),
             hooks=options.get("hooks"),
             session_manager=options.get("session_manager"),
+            messages=options.get("messages"),
             callback_handler=None,
         )
         self.built.append(agent)
@@ -407,6 +408,116 @@ async def test_shutdown_waits_for_a_run_in_flight_and_lets_no_run_in_meanwhile()
     assert again[-1].type == EventType.RUN_FINISHED
     assert len(create.built) == 2
     await adapter.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_overlapping_shutdowns_share_one_drain_that_a_cancelled_caller_does_not_end():
+    create = _StandIn()
+    adapter = StrandsHarnessAgent("h", create_harness=create)
+    running = adapter.run(run_input("a"))
+    async for event in running:
+        if event.type == EventType.TEXT_MESSAGE_START:
+            break
+    (agent,) = create.built
+    shut: list[Agent] = []
+
+    async def shutdown_async():
+        shut.append(agent)
+
+    agent.shutdown_async = shutdown_async  # type: ignore[attr-defined]
+
+    first = asyncio.ensure_future(adapter.shutdown())
+    second = asyncio.ensure_future(adapter.shutdown())
+    await asyncio.sleep(0.01)
+    first.cancel()
+    await asyncio.gather(first, return_exceptions=True)
+
+    # The other caller is still draining, so no run is let in behind it.
+    assert not second.done()
+    refused = await collect(adapter, run_input("b"))
+    assert_contract_error(refused[-1], "SHUTTING_DOWN")
+    assert len(create.built) == 1
+
+    _ = [event async for event in running]
+    await second
+    assert shut == [agent]
+    assert adapter._agents_by_thread == {}
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_shutdown_still_finishes_and_refuses_runs_until_it_has():
+    create = _StandIn()
+    adapter = StrandsHarnessAgent("h", create_harness=create)
+    running = adapter.run(run_input("a"))
+    async for event in running:
+        if event.type == EventType.TEXT_MESSAGE_START:
+            break
+
+    only = asyncio.ensure_future(adapter.shutdown())
+    await asyncio.sleep(0.01)
+    only.cancel()
+    await asyncio.gather(only, return_exceptions=True)
+
+    refused = await collect(adapter, run_input("b"))
+    assert_contract_error(refused[-1], "SHUTTING_DOWN")
+
+    _ = [event async for event in running]
+    await adapter.shutdown()
+    assert adapter._agents_by_thread == {}
+    again = await collect(adapter, run_input("b", "r2"))
+    assert again[-1].type == EventType.RUN_FINISHED
+    await adapter.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_agents_in_a_map_the_caller_handed_in_are_not_this_wrappers_to_close():
+    """Another wrapper may be running on an agent in that map, and this one
+    cannot see its runs."""
+    shared: dict[str, Any] = {}
+    adapter = StrandsHarnessAgent("h", create_harness=_StandIn(), agents_by_thread=shared)
+    await collect(adapter, run_input("a"))
+
+    with pytest.raises(RuntimeError, match="agents_by_thread"):
+        await adapter.shutdown()
+    assert set(shared) == {"a"}
+
+    with pytest.raises(ValueError, match="agents_by_thread"):
+        StrandsHarnessAgent(
+            "h",
+            create_harness=_StandIn(),
+            agents_by_thread=shared,
+            config=StrandsAgentConfig(thread_idle_timeout=60),
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_fixed_starting_history_is_each_threads_own():
+    """Fixed options are the same objects for every thread, and the SDK appends
+    to the list it is given: shared, one thread's conversation would be what
+    the next thread starts from."""
+    seed = [{"role": "user", "content": [{"text": "seeded"}]}]
+    create = _StandIn()
+    adapter = StrandsHarnessAgent(
+        "h",
+        {"messages": seed},
+        create_harness=create,
+        config=StrandsAgentConfig(replay_history_into_strands=False),
+    )
+
+    await collect(adapter, run_input("a"))
+    one, = create.built
+    said_on_a = len(one.messages)
+    assert said_on_a > 1
+    await collect(adapter, run_input("b"))
+    two = create.built[1]
+
+    assert create.calls[0]["messages"] is not seed
+    assert create.calls[0]["messages"] is not create.calls[1]["messages"]
+    assert seed == [{"role": "user", "content": [{"text": "seeded"}]}]
+    # Thread b started from the seed, not from what thread a went on to say.
+    assert two.messages[0]["content"] == seed[0]["content"]
+    assert len(two.messages) == said_on_a
+    assert one.messages is not two.messages
 
 
 # --- the real harness -------------------------------------------------------

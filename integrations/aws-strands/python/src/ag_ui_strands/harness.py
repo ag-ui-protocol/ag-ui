@@ -29,6 +29,7 @@ package's own floor.
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 from typing import Any, Awaitable, Callable, Dict, Mapping, Optional, Union
 
 from ag_ui.core import RunAgentInput
@@ -260,6 +261,11 @@ class StrandsHarnessAgent(StrandsAgent):
                     f"{type(options).__name__}"
                 )
             options = dict(options or {})
+            if not callable(self._harness_options) and options.get("messages") is not None:
+                # Fixed options are the same objects for every thread, and
+                # the SDK appends to the list it is given: without a copy,
+                # one thread's conversation is another's starting history.
+                options["messages"] = deepcopy(options["messages"])
         except Exception as e:  # noqa: BLE001 - surfaced as RUN_ERROR
             logger.error("harness options failed: %s", e, exc_info=True)
             raise _ThreadAgentBuildError(

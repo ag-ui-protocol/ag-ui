@@ -343,3 +343,59 @@ async def test_an_approved_client_tool_is_handed_to_the_client():
     assert model.calls == 1
     assert not [e for e in events if e.type == EventType.TEXT_MESSAGE_CONTENT]
     assert not [e for e in events if e.type == EventType.TOOL_CALL_RESULT]
+
+
+@pytest.mark.asyncio
+async def test_a_tool_of_the_agents_own_stays_its_own_when_a_client_declares_the_name():
+    """A client may declare a tool under a name the agent already holds. The
+    registry keeps the agent's, so the call runs here: approved, it has to run
+    to its result and let the model go on, not end the run for a client that
+    has nothing to execute."""
+    from ag_ui.core import Tool
+
+    adapter = _adapter()
+    same_name = Tool(name="delete_file", description="Delete a file", parameters={"type": "object"})
+
+    paused = await collect(adapter, run_input(tools=[same_name]))
+    (interrupt,) = paused[-1].outcome.interrupts
+
+    events = await collect(
+        adapter,
+        run_input(
+            run_id="r2",
+            tools=[same_name],
+            resume=[
+                ResumeEntry(interrupt_id=interrupt.id, status="resolved", payload={"approved": True})
+            ],
+        ),
+    )
+
+    assert RAN == ["/tmp/a"]
+    assert "deleted /tmp/a" in _result_of(events, interrupt.tool_call_id)
+    text = "".join(e.delta for e in events if e.type == EventType.TEXT_MESSAGE_CONTENT)
+    assert text.startswith("done: ") and "deleted /tmp/a" in text
+    assert events[-1].outcome.type == "success"
+
+
+@pytest.mark.asyncio
+async def test_an_ungated_tool_of_the_agents_own_keeps_its_result_under_a_declared_name():
+    from ag_ui.core import Tool
+
+    def script(_model, messages):
+        if has_tool_result(messages):
+            return "done: " + last_tool_result_text(messages)
+        return ("delete_file", {"path": "/tmp/a"})
+
+    RAN.clear()
+    adapter = StrandsAgent(
+        agent=Agent(model=ScriptedModel(script), tools=[delete_file], callback_handler=None),
+        name="plain",
+    )
+    same_name = Tool(name="delete_file", description="Delete a file", parameters={"type": "object"})
+
+    events = await collect(adapter, run_input(tools=[same_name]))
+
+    (result,) = [e for e in events if e.type == EventType.TOOL_CALL_RESULT]
+    assert "deleted /tmp/a" in result.content
+    text = "".join(e.delta for e in events if e.type == EventType.TEXT_MESSAGE_CONTENT)
+    assert text.startswith("done: ") and "deleted /tmp/a" in text

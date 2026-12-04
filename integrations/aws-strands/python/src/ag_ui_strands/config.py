@@ -370,7 +370,7 @@ class StrandsAgentConfig:
     history never holds audio its model would reject on every later turn.
     Audio also needs strands-agents 1.53.0+, whatever this says.
     """
-    thread_idle_timeout: Optional[float] = None
+    thread_idle_timeout: Optional[float] = field(default=None, kw_only=True)
     """Seconds a thread may go without a run before its agent is let go.
 
     Each thread's agent is kept in memory between runs, so a process that
@@ -387,7 +387,11 @@ class StrandsAgentConfig:
     whose interrupt is never answered is kept, as every thread is without a
     timeout.
 
-    Work the agent still had in the background when it is let go is stopped.
+    On eviction, the adapter calls the SDK's shutdown method when available.
+    Background work can continue if that method does not cancel it.
+
+    Not for a wrapper given its own ``agents_by_thread``: another wrapper
+    may be using an agent in that map, so the two are refused together.
 
     ``None``, the default, keeps every thread for the life of the process.
     """

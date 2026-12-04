@@ -4339,6 +4339,20 @@ class StrandsAgent:
 
         # Dictionary to store agent instances per thread
         self._agents_by_thread: Dict[str, StrandsAgentCore] = agents_by_thread if agents_by_thread is not None else {}
+        # A map the caller handed in may be in use by another wrapper, whose
+        # runs this one cannot see: closing an agent in it could close one
+        # under a run. So only a map of this wrapper's own is ever cleaned up.
+        self._owns_agents_by_thread = agents_by_thread is None
+        if (
+            not self._owns_agents_by_thread
+            and self.config.thread_idle_timeout is not None
+        ):
+            raise ValueError(
+                "thread_idle_timeout cannot be used with agents_by_thread: "
+                "another wrapper may be running on an agent in that map, and "
+                "this one cannot tell. Let go of idle threads where the map "
+                "is owned."
+            )
         # Track proxy tool names registered per thread
         self._proxy_tool_names_by_thread: Dict[str, set] = {}
         # AG-UI interrupt metadata per thread: the answer shape advertised to
@@ -4378,6 +4392,8 @@ class StrandsAgent:
         self._no_runs_in_flight.set()
         # True while ``_shut_down_threads`` is at work: no run is let in.
         self._shutting_down = False
+        # The one drain every caller of ``_shut_down_threads`` waits on.
+        self._draining: "asyncio.Future | None" = None
 
     def _forget_thread(self, thread_id: str) -> Any:
         """Drop everything kept for a thread. Returns its agent, if it had one."""
@@ -4443,8 +4459,23 @@ class StrandsAgent:
         set up, and for agents an idle sweep is still closing. There is no
         giving up on a run: one let in keeps its agent until it ends, so an
         agent it is still building cannot appear after the others are closed.
+
+        Every caller waits on the same drain, which is a task of its own:
+        cancelling a caller stops its wait, never the drain, and runs stay
+        refused until the drain is done whoever is still waiting on it.
         """
-        self._shutting_down = True
+        if not self._owns_agents_by_thread:
+            raise RuntimeError(
+                "This agent was given its agents_by_thread, so it cannot shut "
+                "the agents in it down: another wrapper may be running on one. "
+                "Shut them down where the map is owned."
+            )
+        if self._draining is None:
+            self._shutting_down = True
+            self._draining = asyncio.ensure_future(self._drain_threads())
+        await asyncio.shield(self._draining)
+
+    async def _drain_threads(self) -> None:
         try:
             await self._no_runs_in_flight.wait()
             threads = list(self._agents_by_thread)
@@ -4452,11 +4483,10 @@ class StrandsAgent:
                 [self._forget_thread(thread_id) for thread_id in threads]
             )
             if self._closing_agents:
-                await asyncio.shield(
-                    asyncio.gather(*self._closing_agents, return_exceptions=True)
-                )
+                await asyncio.gather(*self._closing_agents, return_exceptions=True)
         finally:
             self._shutting_down = False
+            self._draining = None
 
     def _will_emit_tool_snapshot(self, behavior: Any, emit_snapshots: bool) -> bool:
         # ``emit_snapshots`` is the per-run gate (config flag AND not a
@@ -6007,6 +6037,16 @@ class StrandsAgent:
             # the registry rather than this thread's bookkeeping, which is
             # per-process and empty on a recreated wrapper.
             frontend_tool_names |= registered_proxies
+            # A name the registry holds as a tool of the agent's own is that
+            # tool, whatever the client declared under it: no proxy was
+            # registered for it, so the model's call runs here. Filed as a
+            # client tool it would lose its result, and an approved call to
+            # it would end the run for a client that has nothing to execute.
+            frontend_tool_names -= {
+                name
+                for name in strands_agent.tool_registry.registry
+                if name not in registered_proxies
+            }
 
             # Collect tool_call_ids that already have results in the message history
             # so we suppress duplicate TOOL_CALL_START events only for those specific calls

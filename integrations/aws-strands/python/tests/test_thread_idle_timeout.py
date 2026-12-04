@@ -212,3 +212,22 @@ async def test_a_cancelled_run_does_not_leave_idle_agents_open():
 def test_a_negative_timeout_is_refused():
     with pytest.raises(ValueError, match="thread_idle_timeout"):
         StrandsAgentConfig(thread_idle_timeout=-1)
+
+
+def test_the_timeout_is_keyword_only_so_earlier_positions_keep_their_meaning():
+    from dataclasses import fields
+
+    (field,) = [f for f in fields(StrandsAgentConfig) if f.name == "thread_idle_timeout"]
+    assert field.kw_only
+    assert StrandsAgentConfig(thread_idle_timeout=5).thread_idle_timeout == 5
+
+
+def test_idle_eviction_is_refused_on_a_map_the_caller_handed_in():
+    template = Agent(model=ScriptedModel(lambda *_: "hello"), callback_handler=None)
+    with pytest.raises(ValueError, match="agents_by_thread"):
+        StrandsAgent(
+            agent=template,
+            name="a",
+            config=StrandsAgentConfig(thread_idle_timeout=60),
+            agents_by_thread={},
+        )

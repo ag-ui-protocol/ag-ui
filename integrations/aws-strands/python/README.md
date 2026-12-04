@@ -215,12 +215,14 @@ there is no timer.
 
 A thread is never let go while a run is in progress on it, nor while it waits on
 an answer to an interrupt or on a frontend tool's result, because the wait lives
-on that agent. Work the
-agent still had in the background when it is let go is stopped, on Strands
-releases whose agent can be shut down (`shutdown_async()` or `shutdown()`); on
-older ones the agent is only dropped. The same setting
-applies to `StrandsHarnessAgent`, where it matters more: a whole harness is kept
+on that agent. On eviction, the adapter calls the SDK's shutdown method when one
+is available. Background work can continue if that method does not cancel it.
+The same setting applies to `StrandsHarnessAgent`, which keeps a whole harness
 per thread.
+
+It cannot be combined with `agents_by_thread`: a map handed in may be in use by
+another wrapper, whose runs this one cannot see, so the constructor refuses the
+pair. Let go of idle threads where the map is owned.
 
 ## Strands harness
 
@@ -281,7 +283,7 @@ def options(input_data):
     }
 
 agent = StrandsHarnessAgent(name="harness", harness=options)
-add_strands_fastapi_endpoint(app, agent, "/", auth=authenticate)
+app = create_strands_app(agent, path="/", origins=["http://localhost:3000"], auth=authenticate)
 ```
 
 `authenticate` has to be `async`, so that what it sets is still set where
@@ -322,7 +324,12 @@ not written yet, MCP connections), and this shuts every thread's agent down. It
 waits for the runs in flight first, so no harness is closed under a run, and a
 run that arrives meanwhile ends with `RUN_ERROR` code `SHUTTING_DOWN`. It does
 not give up on a run that is still going, so end the runs first; a server does,
-when it closes their connections before its lifespan ends.
+when it closes their connections before its lifespan ends. Calls that overlap
+share one drain: cancelling one stops its wait, and runs stay refused until the
+drain is done. What is closed is what the SDK's shutdown method closes, so
+background work it does not cancel can continue. An agent given its own
+`agents_by_thread` raises instead, for the reason idle eviction is refused with
+one.
 
 What a client sees of the harness's own features:
 
