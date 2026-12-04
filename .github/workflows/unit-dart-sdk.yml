@@ -62,3 +62,6 @@ jobs:
 
       - name: Test terminal codecs in JavaScript
         run: dart test -p node test/types/token_usage_test.dart test/encoder/batch_redaction_test.dart test/encoder/terminal_combined_codec_test.dart
+
+      - name: Test capability models in JavaScript
+        run: dart test -p node test/types/capabilities_test.dart
