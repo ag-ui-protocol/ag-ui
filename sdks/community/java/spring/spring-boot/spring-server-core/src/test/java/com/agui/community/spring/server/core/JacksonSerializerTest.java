@@ -1,12 +1,16 @@
 package com.agui.community.spring.server.core;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.agui.community.core.agent.RunAgentInput;
 import com.agui.community.core.event.Event;
+import com.agui.community.core.event.JsonPatchOperation;
+import com.agui.community.core.event.StateDeltaEvent;
+import com.agui.community.core.event.StateSnapshotEvent;
 import com.agui.community.core.event.EventType;
 import com.agui.community.core.event.ReasoningEndEvent;
 import com.agui.community.core.event.ReasoningMessageContentEvent;
@@ -26,12 +30,33 @@ import com.agui.community.core.message.Role;
 import com.agui.community.core.message.UserMessage;
 import com.agui.community.core.serialization.SerializationException;
 import com.agui.community.core.tool.Tool;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 class JacksonSerializerTest {
 
     private final JacksonSerializer serializer = new JacksonSerializer();
+
+    @Test
+    void preservesExplicitNullMapEntriesInSnapshotsAndPatchValues() {
+        Map<String, Object> state = new LinkedHashMap<>();
+        state.put("selected", null);
+        state.put("nested", new LinkedHashMap<>(state));
+        StateSnapshotEvent snapshot = new StateSnapshotEvent(state);
+        StateDeltaEvent delta = new StateDeltaEvent(List.of(
+                new JsonPatchOperation("replace", "/state", state)));
+
+        for (Event original : List.of(snapshot, delta)) {
+            String json = serializer.serialize(original);
+            assertEquals(original, serializer.deserialize(json, Event.class), json);
+            assertTrue(json.contains("\"selected\":null"), json);
+            // Optional protocol envelope properties must remain omitted.
+            assertFalse(json.contains("\"timestamp\""), json);
+            assertFalse(json.contains("\"rawEvent\""), json);
+        }
+    }
 
     @Test
     void roundTripsEventViaTypeDiscriminator() {

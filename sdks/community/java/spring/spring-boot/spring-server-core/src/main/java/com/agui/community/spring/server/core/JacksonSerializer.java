@@ -72,7 +72,10 @@ public final class JacksonSerializer implements Serializer {
      */
     public static ObjectMapper configure(ObjectMapper mapper) {
         mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
-        mapper.setSerializationInclusion(JsonInclude.Include.NON_NULL);
+        // Omit optional envelope properties, but preserve explicit null values in JSON maps.
+        // Removing a state key changes JSON Patch replace/test semantics on the client.
+        mapper.setDefaultPropertyInclusion(JsonInclude.Value.construct(
+                JsonInclude.Include.NON_NULL, JsonInclude.Include.ALWAYS));
         mapper.addMixIn(Event.class, EventMixin.class);
         mapper.addMixIn(Message.class, MessageMixin.class);
         mapper.addMixIn(RunOutcome.class, RunOutcomeMixin.class);
