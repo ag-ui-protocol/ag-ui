@@ -30,6 +30,7 @@ import com.agui.community.core.message.Role;
 import com.agui.community.core.message.UserMessage;
 import com.agui.community.core.serialization.SerializationException;
 import com.agui.community.core.tool.Tool;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -44,14 +45,20 @@ class JacksonSerializerTest {
         Map<String, Object> state = new LinkedHashMap<>();
         state.put("selected", null);
         state.put("nested", new LinkedHashMap<>(state));
+        List<String> items = Arrays.asList("before", null, "after");
+        state.put("items", items);
+        state.put("rows", Arrays.asList(null, new LinkedHashMap<>(state)));
         StateSnapshotEvent snapshot = new StateSnapshotEvent(state);
         StateDeltaEvent delta = new StateDeltaEvent(List.of(
-                new JsonPatchOperation("replace", "/state", state)));
+                new JsonPatchOperation("replace", "/state", state),
+                new JsonPatchOperation("replace", "/items", items)));
 
         for (Event original : List.of(snapshot, delta)) {
             String json = serializer.serialize(original);
             assertEquals(original, serializer.deserialize(json, Event.class), json);
             assertTrue(json.contains("\"selected\":null"), json);
+            // Preserve list positions, including null elements, as before the map fix.
+            assertTrue(json.contains("\"items\":[\"before\",null,\"after\"]"), json);
             // Optional protocol envelope properties must remain omitted.
             assertFalse(json.contains("\"timestamp\""), json);
             assertFalse(json.contains("\"rawEvent\""), json);
