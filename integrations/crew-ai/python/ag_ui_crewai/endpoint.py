@@ -1748,7 +1748,10 @@ def add_crewai_flow_fastapi_endpoint(
     ``authorize_guidance`` checks POSTs and capability discovery. Return True for
     instruction authority, False for user-level role guidance, or raise an
     HTTPException to reject the request. Without a callback, ``trusted_ingress``
-    grants authority only when set explicitly for restricted ingress.
+    grants authority only when set explicitly for restricted ingress. On a
+    conversational Flow, a request with instruction authority keeps its system
+    and developer messages in the turn's history, each in its place; any other
+    request's are dropped.
 
     ``**kwargs`` are forwarded to ``app.post`` (``name``, ``tags``,
     ``operation_id``, ``dependencies``, ``include_in_schema``, ...).
@@ -1803,7 +1806,9 @@ def add_crewai_flow_fastapi_endpoint(
         timeout = _flow_timeout_seconds()
         trusted = (
             await guidance_is_trusted(request)
-            if enable_run_guidance or authorize_guidance is not None
+            if enable_run_guidance
+            or authorize_guidance is not None
+            or (conversational and trusted_ingress)
             else False
         )
         guidance = None
@@ -1867,7 +1872,7 @@ def add_crewai_flow_fastapi_endpoint(
 
         checkpoint_kwargs = build_checkpoint_kwargs(flow_copy, input_data)
         conversational_turn = (
-            prepare_conversational_turn(input_data.messages)
+            prepare_conversational_turn(input_data.messages, keep_instructions=trusted)
             if conversational
             else None
         )

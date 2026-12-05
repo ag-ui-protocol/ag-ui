@@ -12,6 +12,7 @@ from ag_ui.core import (
     AssistantMessage,
     ImageInputContent,
     InputContentUrlSource,
+    DeveloperMessage,
     SystemMessage,
     TextInputContent,
     ToolCall,
@@ -130,6 +131,32 @@ def test_prepare_conversational_turn_splits_history_from_latest_user_text():
     ]
     assert turn.current_media == []
     assert messages[-1].content == "second"
+
+
+def test_prepare_conversational_turn_keeps_instructions_in_place_only_when_trusted():
+    from ag_ui_crewai._conversation import prepare_conversational_turn
+
+    messages = [
+        SystemMessage(id="s1", role="system", content="role"),
+        UserMessage(id="u1", role="user", content="first"),
+        DeveloperMessage(id="d1", role="developer", content="note"),
+        AssistantMessage(id="a1", role="assistant", content="answer"),
+        UserMessage(id="u2", role="user", content="second"),
+    ]
+
+    def roles(turn):
+        return [(message["id"], message["role"]) for message in turn.history]
+
+    assert roles(prepare_conversational_turn(messages)) == [
+        ("u1", "user"),
+        ("a1", "assistant"),
+    ]
+    assert roles(prepare_conversational_turn(messages, keep_instructions=True)) == [
+        ("s1", "system"),
+        ("u1", "user"),
+        ("d1", "system"),
+        ("a1", "assistant"),
+    ]
 
 
 def test_prepare_conversational_turn_keeps_media_out_of_text_argument():

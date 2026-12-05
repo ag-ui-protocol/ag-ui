@@ -547,20 +547,40 @@ class ConversationalTurn:
     current_media: list[dict[str, Any]]
 
 
-def prepare_conversational_turn(messages: Sequence[Any]) -> ConversationalTurn:
-    """Prepare one public ``stream_turn`` invocation from AG-UI history."""
+_INSTRUCTION_ROLES = frozenset({"system", "developer"})
+
+
+def _instructions_kept(
+    messages: Sequence[dict[str, Any]], keep_instructions: bool
+) -> list[dict[str, Any]]:
+    if not keep_instructions:
+        return [m for m in messages if m.get("role") not in _INSTRUCTION_ROLES]
+    # CrewAI's conversation messages have no developer role.
+    return [
+        {**m, "role": "system"} if m.get("role") == "developer" else m
+        for m in messages
+    ]
+
+
+def prepare_conversational_turn(
+    messages: Sequence[Any], *, keep_instructions: bool = False
+) -> ConversationalTurn:
+    """Prepare one public ``stream_turn`` invocation from AG-UI history.
+
+    System and developer messages stay in the history, each in its place, only
+    with ``keep_instructions``: for a request the endpoint trusts with
+    instructions. Otherwise they are dropped.
+    """
     dumped = [dump_agui_message(message) for message in messages]
     current_index = (
         len(dumped) - 1 if dumped and dumped[-1].get("role") == "user" else None
     )
 
     if current_index is None:
-        history = [message for message in dumped if message.get("role") != "system"]
+        history = _instructions_kept(dumped, keep_instructions)
         return ConversationalTurn(message="", history=history, current_media=[])
 
-    history = [
-        message for message in dumped[:current_index] if message.get("role") != "system"
-    ]
+    history = _instructions_kept(dumped[:current_index], keep_instructions)
     content = dumped[current_index].get("content")
     if isinstance(content, str):
         return ConversationalTurn(
