@@ -118,9 +118,13 @@ The payload protocol is the one the catalog declares (see "Catalog protocol
 selection"): `version: "1.0"` messages with the 1.0 catalog id, where
 `createSurface.metadata` accepts `extensions` only (`additionalProperties:
 false` in the 1.0 schema), or `v0.9` messages with the v0.9 binding syntax. A
-version the renderer cannot read renders nothing; do not emit one.
+version the renderer cannot read renders nothing; do not emit one. If a direct
+producer cannot determine the catalog's declared protocol, it must not emit
+either — do not fall back to the v0.9 default that "Catalog protocol selection"
+describes for catalogs without a declaration.
 
 `replace: false` is not a delta mechanism: an explicit false asks consumers to
 leave the activity's existing content as-is — it does not merge — and the
-middleware keeps its painted-activity entry unchanged in that case. Emit
-snapshots with `replace: true`.
+middleware leaves an existing painted-activity entry unchanged (a first
+recognizable snapshot for a `messageId` is stored either way). Emit snapshots
+with `replace: true`.
