@@ -19,9 +19,16 @@ input key in both its declared and normalized form.
 """
 
 import unittest
-from unittest.mock import MagicMock
+from typing import Annotated
+from unittest.mock import MagicMock, patch
 
-from ag_ui_langgraph import LangGraphAgent
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
+from typing_extensions import TypedDict
+
+from ag_ui_langgraph import LangGraphAgent, add_langgraph_fastapi_endpoint
 from ag_ui_langgraph.utils import (
     filter_forwarded_props,
     validate_forwarded_props_for_unresolved_schema,
@@ -29,6 +36,38 @@ from ag_ui_langgraph.utils import (
 
 
 CONSTANT_KEYS = ["messages", "tools"]
+
+
+class GateState(TypedDict, total=False):
+    messages: Annotated[list, "merge"]
+    approved: bool
+    result: str
+
+
+class GateInput(TypedDict, total=False):
+    messages: Annotated[list, "merge"]
+
+
+def _endpoint_client(graph):
+    app = FastAPI()
+    add_langgraph_fastapi_endpoint(app, LangGraphAgent(name="gate", graph=graph), "/agent")
+    return TestClient(app)
+
+
+def _continue_body(thread_id, run_id, state, forwarded_props, messages=None):
+    return {
+        "threadId": thread_id,
+        "runId": run_id,
+        "state": state,
+        "tools": [],
+        "context": [],
+        "messages": (
+            [{"id": f"m-{run_id}", "role": "user", "content": "go"}]
+            if messages is None
+            else messages
+        ),
+        "forwardedProps": forwarded_props,
+    }
 
 
 class TestAliasAwareFilter(unittest.TestCase):
@@ -162,6 +201,94 @@ class TestContextSchemaAttributeGuard(unittest.TestCase):
         self.assertEqual(keys["context"], [])
         self.assertIs(keys["input_resolved"], True)
         self.assertIn("ValueError", "\n".join(log_ctx.output))
+
+
+class TestContinueRunSkipsForwardedPropsValidation(unittest.TestCase):
+    """Review regression: a continue run streams no input, so forwardedProps
+    never reach the graph — validating them against an unresolved input
+    schema failed runs that do not use forwardedProps at all. Validation
+    must apply to start runs only; a continue promoted to "start" by changed
+    input keys keeps it.
+
+    These tests drive the real endpoint with the input-schema introspection
+    forced to fail (``input_resolved=False``), the exact condition under
+    which the guard raises.
+    """
+
+    UNRESOLVED = {
+        "input": ["messages", "tools"],
+        "output": ["messages", "tools"],
+        "input_resolved": False,
+    }
+
+    def _client(self, ran):
+        builder = StateGraph(GateState, input_schema=GateInput)
+
+        def check_permission(state):
+            ran.append("check_permission")
+            return {"approved": False}
+
+        def route(state):
+            return "sensitive_action" if state.get("approved") else END
+
+        def sensitive_action(state):
+            ran.append("sensitive_action")
+            return {"result": "secret released"}
+
+        builder.add_node("check_permission", check_permission)
+        builder.add_node("sensitive_action", sensitive_action)
+        builder.add_conditional_edges(
+            "check_permission", route, ["sensitive_action", END]
+        )
+        builder.add_edge(START, "check_permission")
+        builder.add_edge("sensitive_action", END)
+        return _endpoint_client(builder.compile(checkpointer=MemorySaver()))
+
+    def test_continue_with_unresolved_schema_and_client_props_does_not_error(self):
+        """A continue run with non-reserved forwardedProps under an
+        unresolved input schema must run, not raise RUN_ERROR."""
+        ran: list[str] = []
+        client = self._client(ran)
+        first = client.post("/agent", json=_continue_body("t", "r1", {}, {}))
+        assert first.status_code == 200
+        assert ran == ["check_permission"]
+
+        ran.clear()
+        with patch.object(LangGraphAgent, "get_schema_keys", return_value=dict(self.UNRESOLVED)):
+            second = client.post(
+                "/agent",
+                json=_continue_body(
+                    "t",
+                    "r2",
+                    {},
+                    {"node_name": "check_permission", "displayPreference": "dark"},
+                    messages=[],
+                ),
+            )
+        self.assertEqual(second.status_code, 200)
+        self.assertNotIn("RUN_ERROR", second.text)
+        self.assertNotIn("Cannot validate forwardedProps", second.text)
+
+    def test_continue_promoted_to_start_still_validates(self):
+        """When the continue changes input-schema keys it is promoted to a
+        start run — the unresolved-schema guard must still raise."""
+        ran: list[str] = []
+        client = self._client(ran)
+        first = client.post("/agent", json=_continue_body("t", "r1", {}, {}))
+        assert first.status_code == 200
+
+        ran.clear()
+        with patch.object(LangGraphAgent, "get_schema_keys", return_value=dict(self.UNRESOLVED)):
+            second = client.post(
+                "/agent",
+                json=_continue_body(
+                    "t",
+                    "r2",
+                    {"messages": ["changed"]},
+                    {"node_name": "check_permission", "displayPreference": "dark"},
+                ),
+            )
+        self.assertIn("Cannot validate forwardedProps", second.text)
 
 
 if __name__ == "__main__":

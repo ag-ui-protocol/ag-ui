@@ -2586,11 +2586,21 @@ class LangGraphAgent:
             # instead. Runs without client forwardedProps keep the fallback
             # behavior.
             run_schema_keys = self.active_run.get("schema_keys") or {}
-            validate_forwarded_props_for_unresolved_schema(forwarded_props, run_schema_keys)
-            filtered_forwarded_props = filter_forwarded_props(
-                forwarded_props, run_schema_keys
-            )
-            stream_input = {**filtered_forwarded_props, **payload_input} if payload_input else None
+            if self.active_run["mode"] == "start":
+                validate_forwarded_props_for_unresolved_schema(forwarded_props, run_schema_keys)
+                filtered_forwarded_props = filter_forwarded_props(
+                    forwarded_props, run_schema_keys
+                )
+                stream_input = {**filtered_forwarded_props, **payload_input} if payload_input else None
+            else:
+                # A continue run streams no input (``payload_input`` is None
+                # and forwardedProps never reach the graph), so there is
+                # nothing to validate or filter here — raising on an
+                # unresolved input schema would fail runs that do not use
+                # forwardedProps at all (review regression). A continue
+                # promoted to "start" by changed input keys is validated on
+                # the start path above.
+                stream_input = None
 
 
         subgraphs_stream_enabled = input.forwarded_props.get('stream_subgraphs', True) if input.forwarded_props else True
