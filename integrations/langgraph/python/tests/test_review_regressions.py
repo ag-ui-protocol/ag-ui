@@ -206,9 +206,9 @@ class TestContextSchemaAttributeGuard(unittest.TestCase):
 class TestContinueRunSkipsForwardedPropsValidation(unittest.TestCase):
     """Review regression: a continue run streams no input, so forwardedProps
     never reach the graph — validating them against an unresolved input
-    schema failed runs that do not use forwardedProps at all. Validation
-    must apply to start runs only; a continue promoted to "start" by changed
-    input keys keeps it.
+    schema failed continue runs whose forwardedProps could not reach the
+    graph anyway. Validation must apply to start runs only; a continue
+    promoted to "start" by changed input keys keeps it.
 
     These tests drive the real endpoint with the input-schema introspection
     forced to fail (``input_resolved=False``), the exact condition under

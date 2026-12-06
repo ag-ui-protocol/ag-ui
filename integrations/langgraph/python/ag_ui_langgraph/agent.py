@@ -2596,10 +2596,10 @@ class LangGraphAgent:
                 # A continue run streams no input (``payload_input`` is None
                 # and forwardedProps never reach the graph), so there is
                 # nothing to validate or filter here — raising on an
-                # unresolved input schema would fail runs that do not use
-                # forwardedProps at all (review regression). A continue
-                # promoted to "start" by changed input keys is validated on
-                # the start path above.
+                # unresolved input schema would fail continue runs whose
+                # forwardedProps could not reach the graph anyway (review
+                # regression). A continue promoted to "start" by changed
+                # input keys is validated on the start path above.
                 stream_input = None
 
 
