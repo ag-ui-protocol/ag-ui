@@ -561,21 +561,24 @@ def _changed_input_keys(update, current, channels=None) -> List[str]:
     return changed
 
 
-def _resolve_input_schema_properties(schema: Any) -> Optional[List[str]]:
-    """Extract the declared property names from an input JSON schema.
+def _resolve_schema_properties(schema: Any) -> Optional[List[str]]:
+    """Extract the declared property names from a JSON schema.
 
-    A recursive Pydantic input model can put its fields behind a top-level
+    A recursive Pydantic model can put its fields behind a top-level
     ``$ref`` (``{"$ref": "#/$defs/Model", "$defs": {...}}``) instead of
     top-level ``properties``. Reading only top-level ``properties`` there
-    yields an empty declared-key list, and the forwardedProps filter would
-    then silently drop declared inputs (regression reported in review).
+    yields an empty declared-key list — for the input schema the
+    forwardedProps filter would then silently drop declared inputs, and for
+    the output schema the state-snapshot filter would silently skip
+    filtering and leak internal state (regressions reported in review).
     This resolves the reference into the schema's shared definitions and
     reads the referenced model's properties.
 
     Returns ``None`` when the shape cannot be resolved — no properties, a
-    dangling or non-local ``$ref`` — so the caller treats the introspection
-    as failed and the existing clear schema error surfaces instead of a
-    silent drop.
+    dangling or non-local ``$ref`` — so each caller decides its own
+    fallback: the input path treats the introspection as failed and the
+    existing clear schema error surfaces instead of a silent drop, while
+    the output path keeps its pre-existing unfiltered fallback.
     """
     if not isinstance(schema, dict):
         # Preserve the pre-existing contract: an unexpected schema shape is
@@ -2844,7 +2847,7 @@ class LangGraphAgent:
         input_failed = False
         try:
             input_schema = self.graph.get_input_jsonschema(config)
-            resolved_keys = _resolve_input_schema_properties(input_schema)
+            resolved_keys = _resolve_schema_properties(input_schema)
             if resolved_keys is None:
                 # A recursive Pydantic input model hides its fields behind a
                 # top-level ``$ref``; reading only top-level ``properties``
@@ -2881,7 +2884,21 @@ class LangGraphAgent:
         output_schema_keys: List[str] = []
         try:
             output_schema = self.graph.get_output_jsonschema(config)
-            output_schema_keys = list(output_schema["properties"].keys()) if "properties" in output_schema else []
+            resolved_output_keys = _resolve_schema_properties(output_schema)
+            if resolved_output_keys is not None:
+                output_schema_keys = resolved_output_keys
+            else:
+                # A recursive Pydantic output model hides its fields behind a
+                # top-level ``$ref``; an empty key list here would make the
+                # state-snapshot filter skip filtering entirely and leak
+                # internal state (regression reported in review). Keep the
+                # pre-existing unfiltered fallback for shapes that still
+                # cannot be resolved, but say so in the log.
+                logger.warning(
+                    "get_schema_keys: output schema has no resolvable "
+                    "properties (top-level $ref could not be resolved); "
+                    "keeping state snapshots unfiltered"
+                )
         except introspection_errors as out_exc:
             logger.warning(
                 "get_schema_keys: output schema introspection failed (%s: %s); "
@@ -2896,7 +2913,8 @@ class LangGraphAgent:
                 config_schema = self.graph.get_config_jsonschema()
             else:
                 config_schema = self.graph.config_schema().schema()
-            config_schema_keys = list(config_schema["properties"].keys()) if "properties" in config_schema else []
+            resolved_config_keys = _resolve_schema_properties(config_schema)
+            config_schema_keys = resolved_config_keys if resolved_config_keys is not None else []
         except introspection_errors as cfg_exc:
             logger.warning(
                 "get_schema_keys: config schema introspection failed (%s: %s); "
@@ -2921,7 +2939,8 @@ class LangGraphAgent:
                 else:
                     context_schema = graph_context_schema().schema()
                 if context_schema is not None:
-                    context_schema_keys = list(context_schema["properties"].keys()) if "properties" in context_schema else []
+                    resolved_context_keys = _resolve_schema_properties(context_schema)
+                    context_schema_keys = resolved_context_keys if resolved_context_keys is not None else []
         except introspection_errors as ctx_exc:
                 logger.warning(
                     "get_schema_keys: context_schema introspection failed (%s: %s); "

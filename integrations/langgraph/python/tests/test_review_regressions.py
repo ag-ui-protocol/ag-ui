@@ -219,6 +219,61 @@ class TestRecursiveRefInputSchema(unittest.TestCase):
         self.assertIs(keys["input_resolved"], False)
 
 
+class _RecursiveOutput(BaseModel):
+    """Output model that references itself, so its JSON schema hides the
+    declared fields behind a top-level ``$ref``."""
+
+    messages: List[Any]
+    display_preference: bool = True
+    child: Optional["_RecursiveOutput"] = None
+
+
+class TestRecursiveRefOutputSchema(unittest.TestCase):
+    """Regression: a recursive Pydantic output model hid its declared fields
+    behind a top-level ``$ref``; the state-snapshot filter read an empty
+    output key list, treated it as "nothing to filter" and leaked internal
+    state to the client."""
+
+    def _agent_with_recursive_output_schema(self):
+        graph = MagicMock()
+        graph.config_specs = []
+        graph.get_input_jsonschema.return_value = {"properties": {"messages": {}}}
+        graph.get_output_jsonschema.return_value = _RecursiveOutput.model_json_schema()
+        return LangGraphAgent(name="test", graph=graph)
+
+    def test_recursive_ref_output_keys_are_resolved(self):
+        """Declared output keys are read from the referenced schema."""
+        agent = self._agent_with_recursive_output_schema()
+        keys = agent.get_schema_keys({"configurable": {"thread_id": "t1"}})
+        self.assertIn("display_preference", keys["output"])
+        self.assertIn("child", keys["output"])
+
+    def test_state_snapshot_filters_internal_state_again(self):
+        """The state snapshot drops keys the output schema never declares."""
+        agent = self._agent_with_recursive_output_schema()
+        agent.active_run = {"id": "r1", "mode": "start", "schema_keys": agent.get_schema_keys({"configurable": {"thread_id": "t1"}})}
+        snapshot = agent.get_state_snapshot(
+            {"messages": [], "display_preference": True, "internal_flag": "secret"}
+        )
+        self.assertNotIn("internal_flag", snapshot)
+        self.assertIn("messages", snapshot)
+        self.assertIn("display_preference", snapshot)
+
+    def test_dangling_output_ref_keeps_unfiltered_fallback(self):
+        """An unresolvable output ``$ref`` keeps the pre-existing unfiltered
+        fallback instead of filtering against an empty key list."""
+        graph = MagicMock()
+        graph.config_specs = []
+        graph.get_input_jsonschema.return_value = {"properties": {"messages": {}}}
+        graph.get_output_jsonschema.return_value = {"$ref": "#/$defs/Missing"}
+        agent = LangGraphAgent(name="test", graph=graph)
+        with self.assertLogs("ag_ui_langgraph.agent", level="WARNING"):
+            keys = agent.get_schema_keys({"configurable": {"thread_id": "t1"}})
+        # Only the integration's constant keys survive; no declared output
+        # keys were fabricated from the dangling reference.
+        self.assertEqual(keys["output"], CONSTANT_KEYS)
+
+
 class _ContextRaisingGraph:
     """Graph whose ``context_schema`` property getter raises ValueError."""
 
