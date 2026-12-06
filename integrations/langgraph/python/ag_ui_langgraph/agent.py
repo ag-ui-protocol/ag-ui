@@ -49,6 +49,7 @@ from .utils import (
     json_safe_stringify,
     make_json_safe,
     normalize_tool_content,
+    tool_message_metadata,
     validate_forwarded_props_for_unresolved_schema
 )
 
@@ -170,7 +171,8 @@ def _command_update_tool_messages(messages: Any) -> List[ToolMessage]:
               and (entry.get("type") == "tool" or entry.get("role") == "tool")):
             tool_messages.append(ToolMessage(content=entry.get("content") or "",
                                              tool_call_id=entry["tool_call_id"],
-                                             name=entry.get("name"), id=entry.get("id")))
+                                             name=entry.get("name"), id=entry.get("id"),
+                                             artifact=entry.get("artifact")))
     return tool_messages
 
 
@@ -1670,6 +1672,9 @@ class LangGraphAgent:
                 "content": event.content or "",
                 "tool_call_id": event.tool_call_id,
                 "subagent_run_id": event.subagent_run_id,
+                # The tool's artifact. The snapshot rebuilds this message from
+                # the entry, so without it the streamed artifact would vanish.
+                "metadata": getattr(event, "metadata", None),
             }
 
     async def run(self, input: RunAgentInput) -> AsyncGenerator[ProcessedEvents, None]:
@@ -4179,7 +4184,8 @@ class LangGraphAgent:
                 # Resolved through the same lane map as the START above.
                 message_id=self._resolve_public_message_id(result_message_id),
                 content=normalize_tool_content(tool_msg.content),
-                role="tool"
+                role="tool",
+                metadata=tool_message_metadata(tool_msg)
             )
         )
 
@@ -5095,6 +5101,7 @@ class LangGraphAgent:
                         content=entry["content"],
                         tool_call_id=entry["tool_call_id"],
                         subagent_run_id=entry["subagent_run_id"],
+                        metadata=entry.get("metadata"),
                     )
                 )
                 existing_ids.add(entry["id"])
