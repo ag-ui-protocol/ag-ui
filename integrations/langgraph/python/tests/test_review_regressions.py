@@ -19,7 +19,7 @@ input key in both its declared and normalized form.
 """
 
 import unittest
-from typing import Annotated
+from typing import Annotated, Any, List, Optional
 from unittest.mock import MagicMock, patch
 
 from fastapi import FastAPI
@@ -27,6 +27,8 @@ from fastapi.testclient import TestClient
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from typing_extensions import TypedDict
+
+from pydantic import BaseModel
 
 from ag_ui_langgraph import LangGraphAgent, add_langgraph_fastapi_endpoint
 from ag_ui_langgraph.utils import (
@@ -160,6 +162,61 @@ class TestUnresolvedInputSchema(unittest.TestCase):
             {"display_preference": "dark"},
             {"input": ["messages"], "input_resolved": True},
         )
+
+
+class _RecursiveInput(BaseModel):
+    """Input model that references itself.
+
+    A self-referencing Pydantic model makes LangGraph surface the input
+    schema as ``{"$ref": "#/$defs/...", "$defs": {...}}`` — the declared
+    fields live behind the top-level ``$ref``, not in top-level
+    ``properties``.
+    """
+
+    messages: List[Any]
+    display_preference: bool = True
+    child: Optional["_RecursiveInput"] = None
+
+
+class TestRecursiveRefInputSchema(unittest.TestCase):
+    """Regression: a recursive Pydantic input model hid its declared fields
+    behind a top-level ``$ref``; the lookup treated that schema as resolved
+    with no application keys, so the filter silently dropped declared
+    inputs."""
+
+    def _agent_with_recursive_schema(self):
+        graph = MagicMock()
+        graph.config_specs = []
+        graph.get_input_jsonschema.return_value = _RecursiveInput.model_json_schema()
+        graph.get_output_jsonschema.return_value = {"properties": {"messages": {}}}
+        return LangGraphAgent(name="test", graph=graph)
+
+    def test_recursive_ref_schema_keys_are_resolved(self):
+        """Declared keys are read from the referenced schema, not lost."""
+        agent = self._agent_with_recursive_schema()
+        keys = agent.get_schema_keys({"configurable": {"thread_id": "t1"}})
+        self.assertIs(keys["input_resolved"], True)
+        self.assertIn("display_preference", keys["input"])
+        self.assertIn("child", keys["input"])
+
+    def test_explicit_declared_value_survives_the_filter(self):
+        """An explicit declared setting passes the forwardedProps filter."""
+        agent = self._agent_with_recursive_schema()
+        keys = agent.get_schema_keys({"configurable": {"thread_id": "t1"}})
+        filtered = filter_forwarded_props({"display_preference": False}, keys)
+        self.assertEqual(filtered, {"display_preference": False})
+
+    def test_dangling_ref_marks_input_unresolved(self):
+        """A ``$ref`` that cannot be resolved falls back to the clear
+        schema error instead of filtering against an empty key list."""
+        graph = MagicMock()
+        graph.config_specs = []
+        graph.get_input_jsonschema.return_value = {"$ref": "#/$defs/Missing"}
+        graph.get_output_jsonschema.return_value = {"properties": {"messages": {}}}
+        agent = LangGraphAgent(name="test", graph=graph)
+        with self.assertLogs("ag_ui_langgraph.agent", level="WARNING"):
+            keys = agent.get_schema_keys({"configurable": {"thread_id": "t1"}})
+        self.assertIs(keys["input_resolved"], False)
 
 
 class _ContextRaisingGraph:

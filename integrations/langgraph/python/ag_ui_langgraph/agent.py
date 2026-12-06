@@ -561,6 +561,42 @@ def _changed_input_keys(update, current, channels=None) -> List[str]:
     return changed
 
 
+def _resolve_input_schema_properties(schema: Any) -> Optional[List[str]]:
+    """Extract the declared property names from an input JSON schema.
+
+    A recursive Pydantic input model can put its fields behind a top-level
+    ``$ref`` (``{"$ref": "#/$defs/Model", "$defs": {...}}``) instead of
+    top-level ``properties``. Reading only top-level ``properties`` there
+    yields an empty declared-key list, and the forwardedProps filter would
+    then silently drop declared inputs (regression reported in review).
+    This resolves the reference into the schema's shared definitions and
+    reads the referenced model's properties.
+
+    Returns ``None`` when the shape cannot be resolved — no properties, a
+    dangling or non-local ``$ref`` — so the caller treats the introspection
+    as failed and the existing clear schema error surfaces instead of a
+    silent drop.
+    """
+    if not isinstance(schema, dict):
+        # Preserve the pre-existing contract: an unexpected schema shape is
+        # an introspection error (TypeError), handled by the caller.
+        raise TypeError(f"unexpected input schema shape: {type(schema).__name__}")
+    if "properties" in schema:
+        return list(schema["properties"].keys())
+    ref = schema.get("$ref")
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return None
+    node: Any = schema
+    for raw_part in ref[2:].split("/"):
+        part = raw_part.replace("~1", "/").replace("~0", "~")
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    if isinstance(node, dict) and "properties" in node:
+        return list(node["properties"].keys())
+    return None
+
+
 def _pending_tool_calls_are_all_task(messages) -> bool:
     """True when the checkpoint's pending tool calls are all `task` delegations.
 
@@ -2808,7 +2844,22 @@ class LangGraphAgent:
         input_failed = False
         try:
             input_schema = self.graph.get_input_jsonschema(config)
-            input_schema_keys = list(input_schema["properties"].keys()) if "properties" in input_schema else []
+            resolved_keys = _resolve_input_schema_properties(input_schema)
+            if resolved_keys is None:
+                # A recursive Pydantic input model hides its fields behind a
+                # top-level ``$ref``; reading only top-level ``properties``
+                # there yields an empty declared-key list and the filter
+                # silently drops declared inputs (regression reported in
+                # review). Treat an unresolvable shape like a failed
+                # introspection so the clear schema error surfaces instead.
+                input_failed = True
+                logger.warning(
+                    "get_schema_keys: input schema has no resolvable "
+                    "properties (top-level $ref could not be resolved); "
+                    "falling back to default schema keys"
+                )
+            else:
+                input_schema_keys = resolved_keys
         except introspection_errors as exc:
             input_failed = True
             logger.warning(
