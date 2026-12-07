@@ -578,7 +578,8 @@ def _resolve_schema_properties(schema: Any) -> Optional[List[str]]:
     dangling or non-local ``$ref`` — so each caller decides its own
     fallback: the input path treats the introspection as failed and the
     existing clear schema error surfaces instead of a silent drop, while
-    the output path keeps its pre-existing unfiltered fallback.
+    the output path falls back to the constant keys so state snapshots
+    stay filtered to ``messages``/``tools``.
     """
     if not isinstance(schema, dict):
         # Preserve the pre-existing contract: an unexpected schema shape is
@@ -2889,15 +2890,16 @@ class LangGraphAgent:
                 output_schema_keys = resolved_output_keys
             else:
                 # A recursive Pydantic output model hides its fields behind a
-                # top-level ``$ref``; an empty key list here would make the
+                # top-level ``$ref``. An empty key list here would make the
                 # state-snapshot filter skip filtering entirely and leak
-                # internal state (regression reported in review). Keep the
-                # pre-existing unfiltered fallback for shapes that still
-                # cannot be resolved, but say so in the log.
+                # internal state (regression reported in review), so fall
+                # back to the constant keys only: snapshots are filtered to
+                # ``messages``/``tools`` and no declared output keys are
+                # fabricated from the dangling reference.
                 logger.warning(
                     "get_schema_keys: output schema has no resolvable "
                     "properties (top-level $ref could not be resolved); "
-                    "keeping state snapshots unfiltered"
+                    "filtering state snapshots to the default schema keys"
                 )
         except introspection_errors as out_exc:
             logger.warning(
