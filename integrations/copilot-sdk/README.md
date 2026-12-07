@@ -43,7 +43,7 @@ By default the SDK uses the machine's logged-in Copilot account. Set
 `OPENAI_BASE_URL` (and `OPENAI_API_KEY`) to route inference at any
 OpenAI-compatible endpoint through the SDK's BYOK provider instead — this is how
 the Dojo e2e suites drive both servers against the repository's pinned mock model
-server. `OPENAI_CHAT_MODEL_ID` selects the wire model (default `gpt-4o`).
+server. `OPENAI_CHAT_MODEL_ID`, when set, overrides the configured model.
 
 ## Dojo
 

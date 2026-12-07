@@ -114,6 +114,8 @@ interface Thread {
   paused?: Set<string>;
   /** The one teardown every concurrent dispose of this thread awaits. */
   closing?: Promise<void>;
+  /** Server-side handlers still executing; the browser handoff waits for them. */
+  running: number;
 }
 
 type Attachment = NonNullable<Parameters<CopilotSession["send"]>[0]["attachments"]>[number];
@@ -128,7 +130,7 @@ function byokProvider(): Pick<SessionConfig, "provider" | "model"> | undefined {
   if (!baseUrl) return undefined;
   return {
     provider: { type: "openai", baseUrl, apiKey: process.env.OPENAI_API_KEY },
-    model: process.env.OPENAI_CHAT_MODEL_ID ?? "gpt-4o",
+    ...(process.env.OPENAI_CHAT_MODEL_ID ? { model: process.env.OPENAI_CHAT_MODEL_ID } : {}),
   };
 }
 
@@ -314,6 +316,7 @@ export class CopilotAgent extends AbstractAgent {
       events: [],
       state: undefined,
       busy: false,
+      running: 0,
     };
     this.threads.set(input.threadId, thread);
     if (thread.busy) {
@@ -382,13 +385,16 @@ export class CopilotAgent extends AbstractAgent {
       // A no-op replay dispatches nothing, so it must not dispose a paused session.
       if (signal.aborted && (results.length || newUser)) throw new Error("Run cancelled");
 
-      if (results.length) {
-        await this.withDeadline(
-          Promise.all(results.map((result) => this.resolvePending(thread!, result))),
-          deadline,
-          "Pending tool resolution timed out",
-        );
-      } else if (newUser) {
+      if (!results.length && !newUser) {
+        // Nothing new to do: a replayed transcript with no unresolved work.
+        yield* thread.mapper.finish();
+        yield* thread.mapper.suspend();
+        yield { type: E.RUN_FINISHED, threadId: input.threadId, runId: input.runId, ...this.interruptOutcome(thread) };
+        return;
+      }
+      if (newUser) {
+        // Sent first: the runtime queues it behind the paused turn, so it runs once
+        // that turn's tool calls settle below.
         const { text, attachments } = newUser;
         await this.withDeadline(
           thread.session.send({
@@ -401,12 +407,21 @@ export class CopilotAgent extends AbstractAgent {
         // After the ack, so a failed send stays retryable.
         // ponytail: a timed-out send that did arrive is sent again on retry.
         thread.delivered.add(`u:${lastUser!.id}`);
-      } else {
-        // Nothing new to do: a replayed transcript with no unresolved work.
-        yield* thread.mapper.finish();
-        yield* thread.mapper.suspend();
-        yield { type: E.RUN_FINISHED, threadId: input.threadId, runId: input.runId, ...this.interruptOutcome(thread) };
-        return;
+        // The user moved on: a call left unanswered would block the turn forever.
+        for (const toolCallId of thread.pending.keys()) {
+          if (results.some((result) => result.toolCallId === toolCallId)) continue;
+          results.push({
+            id: `cancel:${toolCallId}`, role: "tool", toolCallId, content: "",
+            error: "The user sent a new message instead of answering",
+          });
+        }
+      }
+      if (results.length) {
+        await this.withDeadline(
+          Promise.all(results.map((result) => this.resolvePending(thread!, result))),
+          deadline,
+          "Pending tool resolution timed out",
+        );
       }
 
       while (true) {
@@ -494,22 +509,27 @@ export class CopilotAgent extends AbstractAgent {
       if (!handler) return { ...tool, skipPermission: true } as Tool;
       return {
         ...tool,
-        handler: (args: unknown, invocation: ToolInvocation) => {
+        handler: async (args: unknown, invocation: ToolInvocation) => {
           // A retained context must not write into a later run's state or stream.
           const run = thread.run;
           const live = () => run !== undefined && thread.run === run;
-          return handler(args, {
-            ...invocation,
-            state: thread.state,
-            emit: (event) => {
-              if (live()) this.enqueue(thread, event, run);
-            },
-            setState: (snapshot) => {
-              if (!live()) return;
-              thread.state = structuredClone(snapshot);
-              this.enqueue(thread, { type: E.STATE_SNAPSHOT, snapshot: structuredClone(thread.state) }, run);
-            },
-          });
+          thread.running++;
+          try {
+            return await handler(args, {
+              ...invocation,
+              state: thread.state,
+              emit: (event) => {
+                if (live()) this.enqueue(thread, event, run);
+              },
+              setState: (snapshot) => {
+                if (!live()) return;
+                thread.state = structuredClone(snapshot);
+                this.enqueue(thread, { type: E.STATE_SNAPSHOT, snapshot: structuredClone(thread.state) }, run);
+              },
+            });
+          } finally {
+            thread.running--;
+          }
         },
       } as Tool;
     });
@@ -587,7 +607,7 @@ export class CopilotAgent extends AbstractAgent {
     const response = await thread.session!.rpc.tools.handlePendingToolCall({
       requestId: call.requestId,
       result: result.error
-        ? { textResultForLlm: text, resultType: "failure", error: result.error }
+        ? { textResultForLlm: text || result.error, resultType: "failure", error: result.error }
         : typeof content === "string"
           ? content
           : JSON.stringify(content),
@@ -621,7 +641,8 @@ export class CopilotAgent extends AbstractAgent {
         thread.wake = wake;
         signal.addEventListener("abort", wake, { once: true });
       });
-      if (quiet && thread.pending.size) return undefined;
+      // Quiet hands off only once no server tool can still emit into this run.
+      if (quiet && thread.pending.size && !thread.running) return undefined;
       if (quiet && Date.now() >= deadline) return undefined;
     }
     // Checked even with events queued: a turn consumed after the deadline must not report success.

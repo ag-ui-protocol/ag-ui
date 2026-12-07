@@ -157,6 +157,67 @@ describe("CopilotAgent", () => {
     });
   });
 
+  it("cancels an unanswered pending call when a new user message arrives", async () => {
+    const client = new FakeClient(FRONTEND_TOOL_TURN);
+    const agent = new CopilotAgent({ client, runTimeoutMs: 5_000 });
+    await run(agent, makeInput({ tools: TOOLS }));
+    Object.assign(client.session!, { script: TEXT_TURN });
+    const events = await run(agent, makeInput({
+      runId: "r2", tools: TOOLS,
+      messages: [{ id: "u1", role: "user", content: "Say hello." }, { id: "u2", role: "user", content: "Never mind." }],
+    }));
+    expect(events.at(-1)).toEqual({ type: "RUN_FINISHED", threadId: "t1", runId: "r2" });
+    expect(client.session!.prompts.at(-1)).toMatch(/Never mind\.$/);
+    expect(client.session!.resolved).toEqual(["req-1"]);
+    expect(client.session!.lastResult).toMatchObject({ resultType: "failure", textResultForLlm: "The user sent a new message instead of answering" });
+  });
+
+  it("sends a user message that arrives together with a tool result", async () => {
+    const client = new FakeClient(FRONTEND_TOOL_TURN);
+    const agent = new CopilotAgent({ client, runTimeoutMs: 5_000 });
+    await run(agent, makeInput({ tools: TOOLS }));
+    Object.assign(client.session!, { script: TEXT_TURN });
+    await run(agent, makeInput({
+      runId: "r2", tools: TOOLS,
+      messages: [
+        { id: "u1", role: "user", content: "Say hello." },
+        { id: "t-1", role: "tool", toolCallId: "call-1", content: "ok" },
+        { id: "u2", role: "user", content: "Now blue." },
+      ],
+    }));
+    expect(client.session!.lastResult).toBe("ok");
+    expect(client.session!.prompts.at(-1)).toMatch(/Now blue\.$/);
+  });
+
+  it("waits for a slower server tool before handing off a frontend tool", async () => {
+    const client = new FakeClient(FRONTEND_TOOL_TURN);
+    const create = client.createSession.bind(client);
+    client.createSession = async (config) => {
+      const session = await create(config);
+      const send = session.send.bind(session);
+      const slow = config.tools!.find((tool) => tool.name === "slow")!;
+      session.send = async (options) => {
+        void slow.handler!({}, { sessionId: session.sessionId, toolCallId: "b-1", toolName: "slow", arguments: {} });
+        return send(options);
+      };
+      return session;
+    };
+    const agent = new CopilotAgent({
+      client, runTimeoutMs: 5_000,
+      tools: [{
+        name: "slow", description: "Slow",
+        handler: async (_args, context) => {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          context.setState({ done: true });
+          return "ok";
+        },
+      }],
+    });
+    const events = await run(agent, makeInput({ tools: TOOLS }));
+    expect(events.at(-1)!.type).toBe("RUN_FINISHED");
+    expect(events).toContainEqual({ type: "STATE_SNAPSHOT", snapshot: { done: true } });
+  });
+
   it("pauses a handler-less configured tool and resolves it on the next run", async () => {
     const client = new FakeClient(FRONTEND_TOOL_TURN);
     const agent = new CopilotAgent({

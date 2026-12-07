@@ -93,6 +93,8 @@ class _Thread:
     paused: set[str] = field(default_factory=set)
     #: The one teardown every concurrent dispose of this thread awaits.
     closing: asyncio.Task | None = None
+    #: Server-side handlers still executing; the browser handoff waits for them.
+    running: int = 0
 
 
 def _byok_provider() -> dict[str, Any]:
@@ -100,13 +102,14 @@ def _byok_provider() -> dict[str, Any]:
     base_url = os.getenv("OPENAI_BASE_URL")
     if not base_url:
         return {}
+    model = os.getenv("OPENAI_CHAT_MODEL_ID")
     return {
         "provider": {
             "type": "openai",
             "base_url": base_url,
             "api_key": os.getenv("OPENAI_API_KEY", ""),
         },
-        "model": os.getenv("OPENAI_CHAT_MODEL_ID", "gpt-4o"),
+        **({"model": model} if model else {}),
     }
 
 
@@ -285,9 +288,13 @@ class CopilotAgent:
                 emit=emit,
                 set_state=set_state,
             )
-            result = tool.handler(invocation.arguments or {}, context)
-            if asyncio.iscoroutine(result):
-                result = await result
+            thread.running += 1
+            try:
+                result = tool.handler(invocation.arguments or {}, context)
+                if asyncio.iscoroutine(result):
+                    result = await result
+            finally:
+                thread.running -= 1
             if isinstance(result, ToolResult):
                 return result
             return ToolResult(
@@ -422,14 +429,16 @@ class CopilotAgent:
 
     async def _next_event(self, thread: _Thread, deadline: float) -> dict[str, Any] | None:
         """Next native event, or ``None`` once the stream goes quiet or the run expires."""
-        remaining = deadline - asyncio.get_running_loop().time()
-        if remaining <= 0:
-            return None
-        wait = min(HANDOFF_DELAY, remaining) if thread.pending else remaining
-        try:
-            return await asyncio.wait_for(thread.queue.get(), wait)
-        except TimeoutError:
-            return None
+        loop = asyncio.get_running_loop()
+        while (remaining := deadline - loop.time()) > 0:
+            wait = min(HANDOFF_DELAY, remaining) if thread.pending else remaining
+            try:
+                return await asyncio.wait_for(thread.queue.get(), wait)
+            except TimeoutError:
+                # Quiet hands off only once no server tool can still emit into this run.
+                if not thread.running:
+                    return None
+        return None
 
     async def run(self, input_data: RunAgentInput) -> AsyncIterator[BaseEvent]:
         loop = asyncio.get_running_loop()
@@ -562,18 +571,22 @@ class CopilotAgent:
                     max(deadline - loop.time(), 0),
                 )
 
-            if results:
-                # Settle every resolver before raising, so none outlives the teardown.
-                outcomes = await asyncio.wait_for(
-                    asyncio.gather(
-                        *(self._resolve_pending(thread, r) for r in results),
-                        return_exceptions=True,
-                    ),
-                    max(deadline - loop.time(), 0),
+            if not (results or new_user):
+                # Nothing new to do: a replayed transcript with no unresolved work.
+                for event in thread.mapper.finish():
+                    yield event
+                for event in thread.mapper.suspend():
+                    yield event
+                finished = True
+                yield RunFinishedEvent(
+                    thread_id=input_data.thread_id,
+                    run_id=input_data.run_id,
+                    outcome=self._interrupt_outcome(thread),
                 )
-                if error := next((o for o in outcomes if isinstance(o, BaseException)), None):
-                    raise error
-            elif new_user:
+                return
+            if new_user:
+                # Sent first: the runtime queues it behind the paused turn, so it runs once
+                # that turn's tool calls settle below.
                 text, attachments = new_user
                 await asyncio.wait_for(
                     thread.session.send(
@@ -588,19 +601,29 @@ class CopilotAgent:
                 # After the ack, so a failed send stays retryable.
                 # ponytail: a timed-out send that did arrive is sent again on retry.
                 thread.delivered.add(f"u:{last_user.id}")
-            else:
-                # Nothing new to do: a replayed transcript with no unresolved work.
-                for event in thread.mapper.finish():
-                    yield event
-                for event in thread.mapper.suspend():
-                    yield event
-                finished = True
-                yield RunFinishedEvent(
-                    thread_id=input_data.thread_id,
-                    run_id=input_data.run_id,
-                    outcome=self._interrupt_outcome(thread),
+                # The user moved on: a call left unanswered would block the turn forever.
+                answered = {r.tool_call_id for r in results}
+                results += [
+                    ToolMessage(
+                        id=f"cancel:{call_id}",
+                        tool_call_id=call_id,
+                        content="",
+                        error="The user sent a new message instead of answering",
+                    )
+                    for call_id in thread.pending
+                    if call_id not in answered
+                ]
+            if results:
+                # Settle every resolver before raising, so none outlives the teardown.
+                outcomes = await asyncio.wait_for(
+                    asyncio.gather(
+                        *(self._resolve_pending(thread, r) for r in results),
+                        return_exceptions=True,
+                    ),
+                    max(deadline - loop.time(), 0),
                 )
-                return
+                if error := next((o for o in outcomes if isinstance(o, BaseException)), None):
+                    raise error
 
             while True:
                 raw = await self._next_event(thread, deadline)

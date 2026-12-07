@@ -543,6 +543,91 @@ async def test_inline_media_parts_are_sent_as_blobs(with_text):
     assert events[-1].type == "RUN_FINISHED"
 
 
+FRONTEND_TOOLS = [
+    {
+        "name": "change_background",
+        "description": "change it",
+        "parameters": {"type": "object", "properties": {}},
+    }
+]
+
+
+async def test_a_new_user_message_cancels_an_unanswered_pending_call():
+    client = FakeClient(FRONTEND_TOOL_TURN)
+    agent = CopilotAgent(client, run_timeout=5)
+    await collect(agent, make_input(tools=FRONTEND_TOOLS))
+    client.session._script = TEXT_TURN
+    events = await collect(
+        agent,
+        make_input(
+            runId="r2",
+            tools=FRONTEND_TOOLS,
+            messages=[
+                {"id": "u1", "role": "user", "content": "Say hello."},
+                {"id": "u2", "role": "user", "content": "Never mind."},
+            ],
+        ),
+    )
+    assert events[-1].type == "RUN_FINISHED" and events[-1].outcome is None
+    assert client.session.prompts[-1].endswith("Never mind.")
+    [request] = client.session.resolved
+    assert request.result.result_type == "failure"
+    assert not agent._threads["t1"].pending
+
+
+async def test_a_user_message_sent_with_a_tool_result_reaches_the_session():
+    client = FakeClient(FRONTEND_TOOL_TURN)
+    agent = CopilotAgent(client, run_timeout=5)
+    await collect(agent, make_input(tools=FRONTEND_TOOLS))
+    client.session._script = TEXT_TURN
+    await collect(
+        agent,
+        make_input(
+            runId="r2",
+            tools=FRONTEND_TOOLS,
+            messages=[
+                {"id": "u1", "role": "user", "content": "Say hello."},
+                {"id": "t-1", "role": "tool", "toolCallId": "call-1", "content": "ok"},
+                {"id": "u2", "role": "user", "content": "Now blue."},
+            ],
+        ),
+    )
+    assert [r.result for r in client.session.resolved] == ["ok"]
+    assert client.session.prompts[-1].endswith("Now blue.")
+
+
+async def test_handoff_waits_for_a_slower_server_tool_in_the_same_turn():
+    client = FakeClient(FRONTEND_TOOL_TURN)
+    create = client.create_session
+
+    async def create_with_backend(**options):
+        session = await create(**options)
+        send = session.send
+        [slow] = [tool for tool in options["tools"] if tool.name == "slow"]
+
+        async def send_with_backend(prompt, **kwargs):
+            invocation = ToolInvocation(
+                session_id=session.session_id, tool_call_id="b-1", tool_name="slow", arguments={}
+            )
+            asyncio.get_running_loop().create_task(slow.handler(invocation))
+            await asyncio.sleep(0)  # The runtime starts the server tool first.
+            await send(prompt, **kwargs)
+
+        session.send = send_with_backend
+        return session
+
+    async def slow_tool(_args, context):
+        await asyncio.sleep(0.2)
+        context.set_state({"done": True})
+        return "ok"
+
+    client.create_session = create_with_backend
+    agent = CopilotAgent(client, run_timeout=5, tools=[AGUITool("slow", "Slow", None, slow_tool)])
+    events = await collect(agent, make_input(tools=FRONTEND_TOOLS))
+    assert events[-1].type == "RUN_FINISHED"
+    assert any(e.type == "STATE_SNAPSHOT" and e.snapshot == {"done": True} for e in events)
+
+
 async def test_a_retained_handler_context_is_ignored_once_its_run_ended():
     kept = []
     client = FakeClient([{"id": "idle", "type": "session.idle", "data": {}}])
