@@ -214,6 +214,41 @@ describe("convertMastraMessagesToAGUI", () => {
     expect(tool.content).toBe("19C and sunny");
   });
 
+  it.each([
+    ["an explicit null", null, "null"],
+    ["an empty string", "", ""],
+    ["no result", undefined, ""],
+  ])(
+    "restores %s tool result as the live bridge sends it",
+    (_label, value, expected) => {
+      const result = convertMastraMessagesToAGUI([
+        storedMessage("a1", "assistant", [
+          toolInvocationPart({ result: value }),
+        ]),
+      ]);
+
+      const tool = result.find((m) => m.role === "tool") as ToolMessage;
+      expect(tool.content).toBe(expected);
+    },
+  );
+
+  it("keeps reasoning that follows the last tool result when no answer follows", () => {
+    const result = convertMastraMessagesToAGUI([
+      storedMessage("a1", "assistant", [
+        toolInvocationPart(),
+        { type: "reasoning", reasoning: "nothing more to say", details: [] },
+      ]),
+    ]);
+
+    // Below the result, and no empty assistant message for the missing answer.
+    expect(result.map((m) => [m.role, m.id])).toEqual([
+      ["assistant", "a1"],
+      ["tool", toolResultMessageId("call_1")],
+      ["reasoning", "a1-reasoning-1"],
+    ]);
+    expect(result[2]!.content).toBe("nothing more to say");
+  });
+
   it("converts a user file part to AG-UI input content", () => {
     const result = convertMastraMessagesToAGUI([
       storedMessage("u1", "user", [

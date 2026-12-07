@@ -826,7 +826,9 @@ export function convertMastraMessagesToAGUI(
             id: toolResultMessageId(invocation.toolCallId),
             role: "tool",
             toolCallId: invocation.toolCallId,
-            content: storedToolResultContent(part, invocation.result ?? ""),
+            // Passed as stored: an explicit `null` serializes to "null" like
+            // the live bridge's result, and only `undefined` becomes "".
+            content: storedToolResultContent(part, invocation.result),
             ...(failed
               ? {
                   error:
@@ -867,6 +869,10 @@ export function convertMastraMessagesToAGUI(
       }
     }
     flush();
+    // Reasoning that followed the last tool result with no answer after it:
+    // flush() moved it into `reasoning` for a segment that never comes. Emit it
+    // after the result, without an empty assistant message.
+    result.push(...reasoning);
   }
 
   return result;
