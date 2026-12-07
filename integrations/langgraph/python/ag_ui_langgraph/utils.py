@@ -6,7 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, model_validator
 from pydantic.alias_generators import to_camel
-from pydantic_core import PydanticSerializationError
+from pydantic_core import PydanticSerializationError, to_jsonable_python
 from typing import TYPE_CHECKING, List, Any, Dict, Literal, NamedTuple, Optional, Union
 from collections.abc import Mapping
 from dataclasses import is_dataclass, asdict, fields
@@ -771,6 +771,50 @@ def _agui_reasoning_message_to_block(message: AGUIReasoningMessage) -> Dict[str,
     return block
 
 
+def tool_message_metadata(message: Any) -> Optional[Dict[str, Any]]:
+    """AG-UI metadata for a LangChain tool message: ``{"langgraph": {"artifact": ...}}``.
+
+    Only ``artifact`` is exposed; ``additional_kwargs`` and ``response_metadata``
+    can carry provider internals and are never forwarded. Used by both the
+    TOOL_CALL_RESULT event and the snapshot conversion so a later snapshot does
+    not drop metadata that arrived while streaming.
+    """
+    artifact = getattr(message, "artifact", None)
+    if artifact is None:
+        return None
+    return {"langgraph": {"artifact": _artifact_to_json(artifact)}}
+
+
+def _artifact_to_json(artifact: Any) -> Any:
+    """A JSON-compatible copy of a tool artifact that keeps every key.
+
+    ``make_json_safe`` drops ``config`` and ``runtime`` keys at any depth because
+    LangGraph injects objects under those names into tool calls. An artifact is
+    application data, so it is serialized with pydantic instead and keeps them,
+    as the TypeScript adapter does. Bytes become URL-safe base64, since they
+    need not be valid UTF-8, and a value pydantic cannot serialize becomes its
+    ``repr``. If serialization still fails (a reference cycle, say), the
+    artifact goes through ``make_json_safe`` so the tool result is still emitted.
+    """
+    try:
+        return to_jsonable_python(artifact, fallback=_repr_unknown, bytes_mode="base64")
+    except Exception as exc:
+        logger.warning(
+            "Tool artifact of type %s could not be serialized as is (%s); "
+            "falling back to make_json_safe, which drops 'config' and 'runtime' keys",
+            type(artifact).__name__, exc,
+        )
+        return make_json_safe(artifact)
+
+
+def _repr_unknown(value: Any) -> str:
+    """``to_jsonable_python`` fallback for a value pydantic cannot serialize."""
+    try:
+        return repr(value)
+    except Exception:
+        return f"<unserializable {type(value).__name__}>"
+
+
 def langchain_messages_to_agui(messages: List[BaseMessage]) -> List[AGUIMessage]:
     agui_messages: List[AGUIMessage] = []
     for message in messages:
@@ -849,6 +893,7 @@ def langchain_messages_to_agui(messages: List[BaseMessage]) -> List[AGUIMessage]
                 # round trip; the value is a fixed sentinel (#2305) because the
                 # original text is not recoverable from the flag alone.
                 error="error" if message.status == "error" else None,
+                metadata=tool_message_metadata(message),
             ))
         else:
             raise TypeError(f"Unsupported message type: {type(message)}")

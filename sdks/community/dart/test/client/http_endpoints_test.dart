@@ -8,6 +8,7 @@ import 'package:ag_ui/src/client/client.dart';
 import 'package:ag_ui/src/client/config.dart';
 import 'package:ag_ui/src/client/errors.dart';
 import 'package:ag_ui/src/encoder/client_codec.dart' as codec;
+import 'package:ag_ui/src/encoder/stream_adapter.dart';
 import 'package:ag_ui/src/events/events.dart';
 import 'package:ag_ui/src/types/types.dart';
 import 'package:ag_ui/src/sse/backoff_strategy.dart';
@@ -70,6 +71,66 @@ void main() {
     });
 
     group('runAgent', () {
+      test('byte line limit cancels response and releases run ID', () async {
+        var requests = 0;
+        var cancellations = 0;
+        const canary = 'SYNTHETIC_CANARY';
+        final firstResponse = StreamController<List<int>>(
+          onCancel: () {
+            cancellations++;
+          },
+        );
+        mockHttpClient = MockStreamingClient((request) async {
+          requests++;
+          if (requests == 1) {
+            return http.StreamedResponse(firstResponse.stream, 200);
+          }
+          return http.StreamedResponse(
+            Stream.value(utf8.encode(
+              'data: {"type":"RUN_ERROR","message":"recovered"}\n\n',
+            )),
+            200,
+          );
+        });
+        await client.close();
+        client = AgUiClient(
+          config: AgUiClientConfig(
+            baseUrl: 'http://synthetic.invalid',
+            maxRetries: 0,
+          ),
+          httpClient: mockHttpClient,
+          streamAdapter: EventStreamAdapter(maxDataCodeUnits: 64),
+        );
+        const input = SimpleRunAgentInput(
+          threadId: 'thread',
+          runId: 'reusable-run',
+          messages: [],
+        );
+
+        try {
+          final failed = client.runAgent('stream', input).drain<void>();
+          firstResponse.add(utf8.encode('data: ${canary * 5}'));
+          Object? failure;
+          try {
+            await failed;
+          } catch (error) {
+            failure = error;
+          }
+          expect(failure, isA<FormatException>());
+          final formatError = failure! as FormatException;
+          expect(formatError.source, isNull);
+          expect(formatError.offset, isNull);
+          expect(failure.toString(), isNot(contains(canary)));
+          expect(cancellations, 1);
+
+          final recovered = await client.runAgent('stream', input).toList();
+          expect(recovered.single, isA<RunErrorEvent>());
+          expect(requests, 2);
+        } finally {
+          await firstResponse.close();
+        }
+      });
+
       test('sends correct POST request with SimpleRunAgentInput', () async {
         // Arrange
         final input = SimpleRunAgentInput(
@@ -469,6 +530,93 @@ void main() {
         await expectLater(first, throwsA(isA<CancellationError>()));
       });
     });
+
+    test(
+      'child terminals keep the open HTTP stream alive for the parent',
+      () async {
+        final body = StreamController<List<int>>();
+        var bodyCancelled = false;
+        body.onCancel = () {
+          bodyCancelled = true;
+        };
+        final observed = <BaseEvent>[];
+        final next = <Completer<void>>[
+          for (var i = 0; i < 6; i++) Completer<void>(),
+        ];
+        mockHttpClient = MockStreamingClient(
+          (request) async => http.StreamedResponse(
+            body.stream,
+            200,
+            headers: {'content-type': 'text/event-stream'},
+          ),
+        );
+        client = AgUiClient(
+          config: AgUiClientConfig(
+            baseUrl: 'http://localhost:8000',
+            maxRetries: 0,
+          ),
+          httpClient: mockHttpClient,
+        );
+        final done = client
+            .runAgent(
+              'subagents',
+              const SimpleRunAgentInput(threadId: 't', runId: 'r', messages: []),
+            )
+            .listen((event) {
+              observed.add(event);
+              next[observed.length - 1].complete();
+            })
+            .asFuture<void>();
+        final frames = <Map<String, dynamic>>[
+          {
+            'type': 'SUBAGENT_STARTED',
+            'subagentRunId': 'child',
+            'name': 'worker',
+          },
+          {
+            'type': 'SUBAGENT_STARTED',
+            'subagentRunId': 'sibling',
+            'name': 'other-worker',
+          },
+          {
+            'type': 'SUBAGENT_ERROR',
+            'subagentRunId': 'sibling',
+            'message': 'failed',
+          },
+          {
+            'type': 'SUBAGENT_FINISHED',
+            'subagentRunId': 'child',
+            'outcome': {'type': 'suspended', 'interruptIds': <String>[]},
+          },
+          {
+            'type': 'TEXT_MESSAGE_CONTENT',
+            'messageId': 'parent-message',
+            'delta': 'parent continues',
+          },
+          {'type': 'RUN_FINISHED', 'threadId': 't', 'runId': 'r'},
+        ];
+        try {
+          for (var index = 0; index < frames.length; index++) {
+            body.add(utf8.encode('data: ${jsonEncode(frames[index])}\n\n'));
+            await next[index].future.timeout(const Duration(seconds: 5));
+            if (index < 5) {
+              expect(bodyCancelled, isFalse);
+            }
+          }
+        } finally {
+          await body.close();
+        }
+        await done;
+        expect(observed.map((event) => event.runtimeType), [
+          SubagentStartedEvent,
+          SubagentStartedEvent,
+          SubagentErrorEvent,
+          SubagentFinishedEvent,
+          TextMessageContentEvent,
+          RunFinishedEvent,
+        ]);
+      },
+    );
 
     group('specific agent endpoints', () {
       setUp(() {

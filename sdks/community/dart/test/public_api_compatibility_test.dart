@@ -42,6 +42,9 @@ String _eventTypeName(EventType type) => switch (type) {
       EventType.reasoningMessageChunk => 'ReasoningMessageChunkEvent',
       EventType.reasoningEnd => 'ReasoningEndEvent',
       EventType.reasoningEncryptedValue => 'ReasoningEncryptedValueEvent',
+      EventType.subagentStarted => 'SubagentStartedEvent',
+      EventType.subagentFinished => 'SubagentFinishedEvent',
+      EventType.subagentError => 'SubagentErrorEvent',
     };
 
 String _baseEventName(BaseEvent event) => switch (event) {
@@ -79,6 +82,9 @@ String _baseEventName(BaseEvent event) => switch (event) {
       ReasoningMessageChunkEvent() => 'ReasoningMessageChunkEvent',
       ReasoningEndEvent() => 'ReasoningEndEvent',
       ReasoningEncryptedValueEvent() => 'ReasoningEncryptedValueEvent',
+      SubagentStartedEvent() => 'SubagentStartedEvent',
+      SubagentFinishedEvent() => 'SubagentFinishedEvent',
+      SubagentErrorEvent() => 'SubagentErrorEvent',
     };
 
 String? _messageId(Message message) => message.id;
@@ -333,6 +339,9 @@ void main() {
         'REASONING_MESSAGE_CHUNK',
         'REASONING_END',
         'REASONING_ENCRYPTED_VALUE',
+        'SUBAGENT_STARTED',
+        'SUBAGENT_FINISHED',
+        'SUBAGENT_ERROR',
       ]);
       expect(EventType.values.map(_eventTypeName), everyElement(isNotEmpty));
       expect(
