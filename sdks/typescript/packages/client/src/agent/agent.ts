@@ -304,9 +304,21 @@ export abstract class AbstractAgent {
     }
   }
 
+  /**
+   * Binds the public methods to this instance, so they keep working when
+   * destructured (`const { runAgent } = agent`) or passed as callbacks. Each
+   * lookup resolves through the prototype chain first, so a subclass override
+   * (for example HttpAgent.abortRun) is the one bound. clone() skips the
+   * constructor, so it calls this again for the clone.
+   */
   private bindPublicMethods() {
     this.subscribe = this.subscribe.bind(this);
     this.use = this.use.bind(this);
+    this.runAgent = this.runAgent.bind(this);
+    this.connectAgent = this.connectAgent.bind(this);
+    this.abortRun = this.abortRun.bind(this);
+    this.detachActiveRun = this.detachActiveRun.bind(this);
+    this.clone = this.clone.bind(this);
     this.addMessage = this.addMessage.bind(this);
     this.addMessages = this.addMessages.bind(this);
     this.setMessages = this.setMessages.bind(this);
