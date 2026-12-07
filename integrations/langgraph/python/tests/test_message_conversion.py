@@ -2,6 +2,7 @@
 import unittest
 import json
 import pytest
+from datetime import datetime
 
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage, ToolMessage
 
@@ -14,9 +15,11 @@ from ag_ui.core import (
     DeveloperMessage as AGUIDeveloperMessage,
     ToolCall as AGUIToolCall,
     FunctionCall as AGUIFunctionCall,
-    TextInputContent,
-    BinaryInputContent,
 )
+# 1.0's part vocabulary, bound to whichever name the installed SDK exports — see
+# THE CONTENT-PART NAMES in `_helpers`.
+from tests._helpers import TextPart
+from ag_ui_langgraph.utils import BinaryInputContent
 from ag_ui_langgraph.utils import (
     agui_messages_to_langchain,
     langchain_messages_to_agui,
@@ -68,6 +71,40 @@ class TestAguiMessagesToLangchain(unittest.TestCase):
         assert ai.tool_calls[0]["name"] == "search"
         assert ai.tool_calls[0]["args"] == {"query": "weather"}
 
+    def test_assistant_message_with_corrupted_tool_call_arguments(self):
+        """A tool call's `arguments` string is the client's own locally-
+        accumulated buffer of streamed TOOL_CALL_ARGS deltas from a prior
+        run — it can arrive here corrupted for reasons outside this
+        function's control (e.g. a parallel-tool-call stream whose deltas
+        got merged under the wrong tool_call_id, or a run stopped mid-
+        stream leaving a truncated JSON string). Since `messages` is the
+        client's full history replayed on every future run, this must not
+        raise: raising here crashes not just the run that produced the bad
+        arguments but every subsequent run in the same conversation."""
+        msg = AGUIAssistantMessage(
+            id="a3",
+            role="assistant",
+            content="",
+            tool_calls=[
+                AGUIToolCall(
+                    id="tc2",
+                    type="function",
+                    function=AGUIFunctionCall(
+                        name="write_file",
+                        arguments='{"path": "a.txt" "content": "x"}',
+                    ),
+                )
+            ],
+        )
+        result = agui_messages_to_langchain([msg])
+        assert len(result) == 1
+        ai = result[0]
+        assert isinstance(ai, AIMessage)
+        assert len(ai.tool_calls) == 1
+        assert ai.tool_calls[0]["id"] == "tc2"
+        assert ai.tool_calls[0]["name"] == "write_file"
+        assert ai.tool_calls[0]["args"] == {}
+
     def test_system_message(self):
         msg = AGUISystemMessage(id="s1", role="system", content="You are helpful")
         result = agui_messages_to_langchain([msg])
@@ -100,11 +137,11 @@ class TestAguiMessagesToLangchain(unittest.TestCase):
         assert result[0].status == "error"
 
     def test_multimodal_with_url(self):
-        msg = AGUIUserMessage(
+        msg = AGUIUserMessage.model_construct(
             id="m1",
             role="user",
             content=[
-                TextInputContent(type="text", text="What is this?"),
+                TextPart(type="text", text="What is this?"),
                 BinaryInputContent(type="binary", mime_type="image/png", url="https://example.com/img.png"),
             ],
         )
@@ -117,7 +154,7 @@ class TestAguiMessagesToLangchain(unittest.TestCase):
         assert content[1]["image_url"]["url"] == "https://example.com/img.png"
 
     def test_multimodal_with_base64(self):
-        msg = AGUIUserMessage(
+        msg = AGUIUserMessage.model_construct(
             id="m2",
             role="user",
             content=[
@@ -247,6 +284,63 @@ class TestLangchainMessagesToAgui(unittest.TestCase):
         result = langchain_messages_to_agui([msg])
         assert result[0].role == "tool"
         assert result[0].error == "error"
+
+    def test_tool_message_artifact_maps_to_metadata(self):
+        msg = ToolMessage(
+            id="t1",
+            content="2 rows",
+            tool_call_id="tc1",
+            artifact={"rows": [1, 2]},
+            additional_kwargs={"secret": "x"},
+        )
+        result = langchain_messages_to_agui([msg])
+        assert result[0].metadata == {"langgraph": {"artifact": {"rows": [1, 2]}}}
+
+    def test_tool_message_artifact_keeps_config_and_runtime_keys(self):
+        # make_json_safe drops "config" and "runtime" keys at any depth (it strips
+        # LangGraph-injected objects); an artifact is application data, so they stay.
+        artifact = {
+            "chart": {"type": "bar", "config": {"axis": "y"}},
+            "runtime": {"ms": 12},
+            "series": [{"config": {"color": "red"}}],
+        }
+        msg = ToolMessage(id="t1", content="chart", tool_call_id="tc1", artifact=artifact)
+        result = langchain_messages_to_agui([msg])
+        assert result[0].metadata == {"langgraph": {"artifact": artifact}}
+
+    def test_tool_message_artifact_with_unserializable_values_still_converts(self):
+        class Opaque:
+            __slots__ = ()
+
+            def __repr__(self):
+                return "<opaque>"
+
+        class BrokenRepr:
+            __slots__ = ()
+
+            def __repr__(self):
+                raise RuntimeError("no repr")
+
+        cyclic: dict = {"name": "loop"}
+        cyclic["self"] = cyclic
+        cases = [
+            ({"when": datetime(2026, 1, 2, 3, 4, 5), "tags": {"a"}},
+             {"when": "2026-01-02T03:04:05", "tags": ["a"]}),
+            ({"raw": b"\xff\xfe", "config": {"k": 1}}, {"raw": "__4=", "config": {"k": 1}}),
+            ({"handle": Opaque()}, {"handle": "<opaque>"}),
+            ({"handle": BrokenRepr()}, {"handle": "<unserializable BrokenRepr>"}),
+            (cyclic, {"name": "loop", "self": "<recursive>"}),
+        ]
+        for artifact, expected in cases:
+            msg = ToolMessage(id="t1", content="x", tool_call_id="tc1", artifact=artifact)
+            result = langchain_messages_to_agui([msg])
+            assert result[0].metadata == {"langgraph": {"artifact": expected}}
+            json.dumps(result[0].metadata)
+
+    def test_tool_message_without_artifact_has_no_metadata(self):
+        msg = ToolMessage(id="t1", content="result", tool_call_id="tc1")
+        result = langchain_messages_to_agui([msg])
+        assert "metadata" not in result[0].model_dump(by_alias=True, exclude_none=True)
 
     def test_multimodal_human_message(self):
         msg = HumanMessage(
