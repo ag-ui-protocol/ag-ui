@@ -47,7 +47,8 @@ from .utils import (
     camel_to_snake,
     json_safe_stringify,
     make_json_safe,
-    normalize_tool_content
+    normalize_tool_content,
+    tool_message_metadata
 )
 
 from ag_ui.core import (
@@ -168,7 +169,8 @@ def _command_update_tool_messages(messages: Any) -> List[ToolMessage]:
               and (entry.get("type") == "tool" or entry.get("role") == "tool")):
             tool_messages.append(ToolMessage(content=entry.get("content") or "",
                                              tool_call_id=entry["tool_call_id"],
-                                             name=entry.get("name"), id=entry.get("id")))
+                                             name=entry.get("name"), id=entry.get("id"),
+                                             artifact=entry.get("artifact")))
     return tool_messages
 
 
@@ -1668,6 +1670,9 @@ class LangGraphAgent:
                 "content": event.content or "",
                 "tool_call_id": event.tool_call_id,
                 "subagent_run_id": event.subagent_run_id,
+                # The tool's artifact. The snapshot rebuilds this message from
+                # the entry, so without it the streamed artifact would vanish.
+                "metadata": getattr(event, "metadata", None),
             }
 
     async def run(self, input: RunAgentInput) -> AsyncGenerator[ProcessedEvents, None]:
@@ -2362,6 +2367,7 @@ class LangGraphAgent:
         langchain_messages = agui_messages_to_langchain(messages)
         self._seed_tool_message_ids_from_input(langchain_messages, state_input["messages"])
         state = self.langgraph_default_merge_state(state_input, langchain_messages, input)
+        langchain_messages = self._filter_reserved_input_messages(langchain_messages)
         config["configurable"]["thread_id"] = thread_id
         interrupts = self._collect_interrupts(agent_state.tasks)
         has_active_interrupts = len(interrupts) > 0
@@ -2814,9 +2820,13 @@ class LangGraphAgent:
                 "context": [],
             }
 
+    def _filter_reserved_input_messages(self, messages: List[BaseMessage]) -> List[BaseMessage]:
+        return messages
+
     def langgraph_default_merge_state(self, state: State, messages: List[BaseMessage], input: RunAgentInput) -> State:
         if messages and isinstance(messages[0], SystemMessage):
             messages = messages[1:]
+        messages = self._filter_reserved_input_messages(messages)
 
         # At runtime ``state["messages"]`` holds LangChain BaseMessage subclasses
         # (HumanMessage / AIMessage / ToolMessage / SystemMessage) — not the
@@ -4108,7 +4118,8 @@ class LangGraphAgent:
                 # Resolved through the same lane map as the START above.
                 message_id=self._resolve_public_message_id(result_message_id),
                 content=normalize_tool_content(tool_msg.content),
-                role="tool"
+                role="tool",
+                metadata=tool_message_metadata(tool_msg)
             )
         )
 
@@ -5024,6 +5035,7 @@ class LangGraphAgent:
                         content=entry["content"],
                         tool_call_id=entry["tool_call_id"],
                         subagent_run_id=entry["subagent_run_id"],
+                        metadata=entry.get("metadata"),
                     )
                 )
                 existing_ids.add(entry["id"])
