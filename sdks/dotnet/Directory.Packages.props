@@ -16,6 +16,7 @@
     <PackageVersion Include="GitHub.Copilot.SDK" Version="1.0.0" />
     <PackageVersion Include="Google.Protobuf" Version="3.35.1" />
     <PackageVersion Include="Grpc.Tools" Version="2.81.1" />
+    <PackageVersion Include="System.Diagnostics.DiagnosticSource" Version="10.0.11" />
     <PackageVersion Include="System.Text.Json" Version="10.0.11" />
     <PackageVersion Include="System.Net.Http.Json" Version="10.0.8" />
     <PackageVersion Include="System.Net.ServerSentEvents" Version="10.0.8" />

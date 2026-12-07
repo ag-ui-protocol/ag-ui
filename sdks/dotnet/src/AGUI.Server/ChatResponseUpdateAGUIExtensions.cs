@@ -445,8 +445,9 @@ public static class ChatResponseUpdateAGUIExtensions
                         // per-call state: providers restart tool-call indexes at 0 each turn,
                         // so a stale entry would absorb a later round's fragments into this
                         // finished call.
-                        if (streamToolArgs && rawToolCallIndexById.Remove(fcc.CallId, out var closedIndex))
+                        if (streamToolArgs && rawToolCallIndexById.TryGetValue(fcc.CallId, out var closedIndex))
                         {
+                            rawToolCallIndexById.Remove(fcc.CallId);
                             rawToolCallIdsByIndex.Remove(closedIndex);
 
                             if (messageTracker.Close(raw) is { } rawFccEndEvt)
