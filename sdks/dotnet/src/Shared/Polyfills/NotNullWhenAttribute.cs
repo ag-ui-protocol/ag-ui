@@ -1,5 +1,4 @@
 // Supplies nullable flow analysis on target frameworks that lack the BCL attribute.
-#if NETSTANDARD2_0 || NET472
 namespace System.Diagnostics.CodeAnalysis
 {
     [System.AttributeUsage(System.AttributeTargets.Parameter, Inherited = false)]
@@ -13,4 +12,3 @@ namespace System.Diagnostics.CodeAnalysis
         public bool ReturnValue { get; }
     }
 }
-#endif
