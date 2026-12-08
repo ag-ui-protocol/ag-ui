@@ -11,6 +11,7 @@ import '../events/events.dart';
 import '../sse/sse_client.dart';
 import '../sse/sse_message.dart';
 import '../types/types.dart';
+import 'chunk_expansion.dart';
 import 'config.dart';
 import 'errors.dart';
 import 'stream_adapter_boundary.dart';
@@ -479,6 +480,7 @@ class AgUiClient {
   ) async* {
     String? activeRunId;
     final subagents = SubagentSequence();
+    final chunks = ChunkExpansion();
     await for (final message in sseStream) {
       if (message.data == null || message.data!.isEmpty) {
         continue;
@@ -508,17 +510,29 @@ class AgUiClient {
             );
           }
           final wire = jsonData is List ? jsonData[index] : jsonData;
-          subagents.validate(event, wire as Map<String, dynamic>);
-          if (event is RunStartedEvent) {
-            activeRunId = event.runId;
+          for (final expanded in chunks.expand(
+            event,
+            wire as Map<String, dynamic>,
+          )) {
+            final event = expanded.event;
+            if (cancelToken.isCancelled) {
+              throw CancellationError(
+                'Request was cancelled',
+                operation: endpoint,
+              );
+            }
+            subagents.validate(event, expanded.wire);
+            if (event is RunStartedEvent) {
+              activeRunId = event.runId;
+            }
+            if ((event is RunFinishedEvent && event.runId == expectedRunId) ||
+                (event is RunErrorEvent && activeRunId == expectedRunId)) {
+              onRequestedTerminal();
+            }
+            // Keep the last started ID after RUN_FINISHED: an allowed late
+            // RUN_ERROR belongs to that run until another RUN_STARTED arrives.
+            yield event;
           }
-          if ((event is RunFinishedEvent && event.runId == expectedRunId) ||
-              (event is RunErrorEvent && activeRunId == expectedRunId)) {
-            onRequestedTerminal();
-          }
-          // Keep the last started ID after RUN_FINISHED: an allowed late
-          // RUN_ERROR belongs to that run until another RUN_STARTED arrives.
-          yield event;
         }
       } on AGUIError {
         // Throwing terminates the run even when a listener handles errors.
