@@ -4,6 +4,7 @@ library;
 import '../encoder/decoder.dart';
 import '../events/events.dart';
 import 'errors.dart';
+import 'subagent_sequence.dart';
 
 enum _Kind { text, tool, reasoning }
 
@@ -69,6 +70,9 @@ typedef ExpandedEvent = ({BaseEvent event, Map<String, dynamic> wire});
 /// State belongs to one HTTP stream and is discarded on cancellation/error/EOF.
 /// EOF itself never fabricates a successful stream end.
 class ChunkExpansion {
+  ChunkExpansion(this._subagents);
+
+  final SubagentSequence _subagents;
   final Map<String?, _Pending> _lanes = {};
 
   List<ExpandedEvent> expand(BaseEvent event, Map<String, dynamic> wire) {
@@ -89,13 +93,19 @@ class ChunkExpansion {
           output,
         );
       case ToolCallChunkEvent():
+        final lane = _subagents.toolLane(
+          event.toolCallId,
+          event.parentMessageId,
+          event.subagentRunId,
+        );
         _chunk(
           event,
           event.toolCallId,
-          event.subagentRunId,
+          lane.owner,
           event.delta,
           _Kind.tool,
           output,
+          ownerBound: lane.bound,
         );
       case ReasoningMessageChunkEvent():
         _chunk(
@@ -134,12 +144,7 @@ class ChunkExpansion {
           case EventType.reasoningEnd:
           case EventType.subagentFinished:
           case EventType.subagentError:
-            _close(
-              (wire.containsKey('subagentRunId')
-                  ? wire['subagentRunId']
-                  : wire['subagent_run_id']) as String?,
-              output,
-            );
+            _close(_subagents.laneForExplicit(event, wire), output);
           default:
             break;
         }
@@ -181,11 +186,11 @@ class ChunkExpansion {
         constraint: 'chunk-sequence',
       );
 
-  String? _resolve(_Kind kind, String? id, String? owner) {
+  String? _resolve(_Kind kind, String? id, String? owner, bool ownerBound) {
     if (id != null) {
       for (final pending in _lanes.values) {
         if (pending.kind == kind && pending.id == id) {
-          if (owner != null && owner != pending.owner) {
+          if ((ownerBound || owner != null) && owner != pending.owner) {
             _invalid('subagentRunId', 'Chunk owner differs from its opener');
           }
           return pending.owner;
@@ -193,7 +198,7 @@ class ChunkExpansion {
       }
       return owner;
     }
-    if (owner != null || _lanes[null]?.kind == kind) {
+    if (ownerBound || owner != null || _lanes[null]?.kind == kind) {
       return owner;
     }
     final candidates = _lanes.values.where((lane) => lane.kind == kind);
@@ -215,9 +220,10 @@ class ChunkExpansion {
     String? owner,
     String? delta,
     _Kind kind,
-    List<ExpandedEvent> output,
-  ) {
-    final lane = _resolve(kind, id, owner);
+    List<ExpandedEvent> output, {
+    bool ownerBound = false,
+  }) {
+    final lane = _resolve(kind, id, owner, ownerBound);
     var pending = _lanes[lane];
     final continuation = pending != null &&
         pending.kind == kind &&
@@ -242,15 +248,15 @@ class ChunkExpansion {
       }
       pending = switch (chunk) {
         TextMessageChunkEvent() =>
-          _Text(id, owner, chunk.role ?? TextMessageRole.assistant, chunk.name),
+          _Text(id, lane, chunk.role ?? TextMessageRole.assistant, chunk.name),
         ToolCallChunkEvent() => _Tool(
             id,
-            owner,
+            lane,
             chunk.toolCallName ??
                 _invalid('toolCallName', 'First tool chunk must name its tool'),
             chunk.parentMessageId,
           ),
-        ReasoningMessageChunkEvent() => _Reasoning(id, owner),
+        ReasoningMessageChunkEvent() => _Reasoning(id, lane),
         _ => throw StateError('Not a compact event'),
       };
       _close(lane, output);

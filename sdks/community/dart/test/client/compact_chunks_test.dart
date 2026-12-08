@@ -330,6 +330,91 @@ void main() {
     ]);
   });
 
+  test('untagged child content closes its own lane, not parent text', () async {
+    final result = await consumeChunks([
+      runStart,
+      start('s'),
+      {
+        'type': 'TEXT_MESSAGE_START',
+        'messageId': 'explicit-child',
+        'role': 'assistant',
+        'subagentRunId': 's',
+      },
+      chunk('REASONING_MESSAGE', 'child-reasoning', 's'),
+      chunk('TEXT_MESSAGE', 'parent', null),
+      {
+        'type': 'TEXT_MESSAGE_CONTENT',
+        'messageId': 'explicit-child',
+        'delta': 'explicit content',
+      },
+      chunk('TEXT_MESSAGE', null, null, delta: 'parent continues'),
+      {'type': 'TEXT_MESSAGE_END', 'messageId': 'explicit-child'},
+      finish('s'),
+      runFinish,
+    ]);
+    expect(result.errors, isEmpty);
+    final events = result.events;
+    final reasoningEnd =
+        events.indexWhere((e) => e is ReasoningMessageEndEvent);
+    final explicitContent = events.indexWhere(
+      (e) => e is TextMessageContentEvent && e.messageId == 'explicit-child',
+    );
+    expect(reasoningEnd, explicitContent - 1);
+    expect(events[reasoningEnd].toJson()['subagentRunId'], 's');
+    expect(events[explicitContent].toJson()['subagentRunId'], isNull);
+    expect(
+      events.whereType<TextMessageContentEvent>().last.messageId,
+      'parent',
+    );
+    expect(
+      events.whereType<TextMessageContentEvent>().last.delta,
+      'parent continues',
+    );
+    expect(events[events.length - 2].toJson()['messageId'], 'parent');
+  });
+
+  for (final error in [false, true]) {
+    test('a tool inherits its child message lane (error=$error)', () async {
+      final result = await consumeChunks(
+        [
+          runStart,
+          start('s'),
+          chunk('TEXT_MESSAGE', 'child', 's'),
+          chunk('TEXT_MESSAGE', 'parent', null),
+          chunk(
+            'TOOL_CALL',
+            'tool',
+            null,
+            fields: {'toolCallName': 'lookup', 'parentMessageId': 'child'},
+          ),
+          chunk('TOOL_CALL', 'tool', null, delta: 'arguments continue'),
+          finish('s', error: error),
+          chunk('TEXT_MESSAGE', null, null, delta: 'parent continues'),
+          runFinish,
+        ],
+        batch: true,
+      );
+      expect(result.errors, isEmpty);
+      final events = result.events;
+      final toolEnd = events.whereType<ToolCallEndEvent>().single;
+      final terminal = events.indexWhere(
+        (e) => e is SubagentFinishedEvent || e is SubagentErrorEvent,
+      );
+      expect(events[terminal - 1], same(toolEnd));
+      expect(toolEnd.subagentRunId, 's');
+      expect(events.whereType<ToolCallStartEvent>().single.subagentRunId, 's');
+      expect(
+        events.whereType<ToolCallArgsEvent>().last.delta,
+        'arguments continue',
+      );
+      expect(
+        events.whereType<TextMessageContentEvent>().last.delta,
+        'parent continues',
+      );
+      expect(events[events.length - 2].toJson()['messageId'], 'parent');
+    });
+  }
+
   for (final fail in [false, true]) {
     test('source ${fail ? 'error' : 'EOF'} never fabricates END', () async {
       final result = await consumeChunks(

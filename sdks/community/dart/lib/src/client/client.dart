@@ -480,7 +480,7 @@ class AgUiClient {
   ) async* {
     String? activeRunId;
     final subagents = SubagentSequence();
-    final chunks = ChunkExpansion();
+    final chunks = ChunkExpansion(subagents);
     await for (final message in sseStream) {
       if (message.data == null || message.data!.isEmpty) {
         continue;
