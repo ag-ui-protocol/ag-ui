@@ -244,8 +244,41 @@ void main() {
     expect(wire[3], {'type': 'TEXT_MESSAGE_END', 'messageId': 'a'});
     expect(wire[4]['metadata'], {'b': 2});
     expect(wire[5]['delta'], '');
-    expect(wire[6]['rawEvent'], false);
+    expect(wire[5]['rawEvent'], false);
   });
+
+  for (final kind in ['TEXT_MESSAGE', 'TOOL_CALL', 'REASONING_MESSAGE']) {
+    test('$kind metadata opener needs no extra content carrier', () async {
+      final result = await consumeChunks([
+        runStart,
+        chunk(
+          kind,
+          'm',
+          null,
+          delta: null,
+          fields: {
+            if (kind == 'TOOL_CALL') 'toolCallName': 'lookup',
+            'metadata': {'phase': 'open'},
+          },
+        ),
+        chunk(kind, null, null, delta: null, fields: {
+          'metadata': {'phase': 'continue'}
+        }),
+        runFinish,
+      ]);
+      expect(result.errors, isEmpty);
+      expect(types(result.events), [
+        'RUN_STARTED',
+        '${kind}_START',
+        if (kind == 'TOOL_CALL') 'TOOL_CALL_ARGS' else '${kind}_CONTENT',
+        '${kind}_END',
+        'RUN_FINISHED',
+      ]);
+      expect(result.events[1].metadata, {'phase': 'open'});
+      expect(result.events[2].metadata, {'phase': 'continue'});
+      expect(result.events[2].toJson()['delta'], '');
+    });
+  }
 
   test('snapshot boundary closes all lanes before replay', () async {
     final result = await consumeChunks([

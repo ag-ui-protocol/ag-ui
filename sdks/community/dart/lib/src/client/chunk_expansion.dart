@@ -266,7 +266,9 @@ class ChunkExpansion {
     }
     // The provider payload has exactly one carrier. Metadata-only chunks also
     // need a content event so a continuation cannot silently lose metadata.
-    if (delta != null || chunk.rawEvent != null || chunk.metadata != null) {
+    if (delta != null ||
+        chunk.rawEvent != null ||
+        (continuation && chunk.metadata != null)) {
       _emit(
         {
           ...pending.event(kind == _Kind.tool ? 'ARGS' : 'CONTENT'),
