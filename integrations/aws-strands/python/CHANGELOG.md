@@ -25,6 +25,24 @@
 - Count delivered audio in `MediaDropped.delivered`.
 - Keep the client's original attachment filenames (`metadata.filename` or `metadata.fileName`) in native persistence: the user message records each named image, document, video and delivered audio block under `metadata.custom["ag-ui"]["attachments"]`, which Strands stores with the message and keeps out of provider requests. The model-visible document name stays neutral.
 
+## 1.2.0 — 2026-12-08
+
+- Added `StrandsHarnessAgent`, which builds one harness per thread via `create_harness` and serves it over AG-UI.
+- Harness approval gate is exposed as a `tool_call` interrupt answered with `{approved}`; background task results are delivered.
+- Context, state, and history replay work as for a plain agent.
+- Interventions now gate only the harness's own tools; client-side tools are approved in the client.
+- Tools the registry holds as the agent's own run server-side for the whole run, regardless of client declaration.
+- Harness options now give each thread its own copy of messages.
+- `shutdown()` waits for all in-flight runs without timeout, refusing new runs with `SHUTTING_DOWN`.
+- Overlapping shutdown calls share one drain; a cancelled caller neither ends nor reopens admission.
+- Threads whose frontend tool waits on the native checkpoint are not released by `thread_idle_timeout`.
+- Idle agents close in their own task so a cancelled request does not leave others open.
+- Refused client tool calls are answered correctly.
+
+### Breaking changes
+
+- `gate_client_tools` option removed; harness interventions now always decide only about the harness's own tools, and client tools are approved in the client.
+
 ## 1.1.0 — 2026-12-01
 
 - Enable OpenBot run guidance v1 by default in the stock Python chat. Set `AG_UI_RUN_GUIDANCE=false` to opt out. Custom adapters can opt in with `StrandsAgentConfig(run_guidance=True)`.
