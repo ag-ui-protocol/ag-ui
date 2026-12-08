@@ -107,7 +107,12 @@ import { version as ADAPTER_VERSION } from "../package.json";
 
 const { compare } = jsonpatch;
 
-type RemoteMastraAgent = ReturnType<MastraClient["getAgent"]>;
+// Without the optional @mastra/client-js peer, MastraClient is unresolved and acts as `any`,
+// so `agent` would accept anything: fall back to local agents. Not `0 extends 1 & T`:
+// it misses unresolved imports (covered by __tests__/packed-peer-types.test.ts).
+type RemoteMastraAgent = unknown extends MastraClient
+  ? never
+  : ReturnType<MastraClient["getAgent"]>;
 
 /**
  * AG-UI `activityType` used for Mastra Background Tasks. Background work
