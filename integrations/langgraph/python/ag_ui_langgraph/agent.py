@@ -2899,7 +2899,7 @@ class LangGraphAgent:
                 logger.warning(
                     "get_schema_keys: output schema has no resolvable "
                     "properties (top-level $ref could not be resolved); "
-                    "filtering state snapshots to the default schema keys"
+                    "filtering state snapshots to ``messages`` and ``tools``"
                 )
         except introspection_errors as out_exc:
             logger.warning(

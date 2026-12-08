@@ -260,9 +260,9 @@ class TestRecursiveRefOutputSchema(unittest.TestCase):
         self.assertIn("display_preference", snapshot)
 
     def test_dangling_output_ref_falls_back_to_constant_keys(self):
-        """An unresolvable output ``$ref`` falls back to the constant keys
-        (so state snapshots stay filtered) instead of filtering against an
-        empty key list."""
+        """An unresolvable output ``$ref`` falls back to the two constant
+        keys ``messages`` and ``tools`` (so state snapshots stay filtered
+        to those keys) instead of filtering against an empty key list."""
         graph = MagicMock()
         graph.config_specs = []
         graph.get_input_jsonschema.return_value = {"properties": {"messages": {}}}
