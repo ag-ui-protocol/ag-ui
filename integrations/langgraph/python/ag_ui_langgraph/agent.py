@@ -3,7 +3,7 @@ import re
 import uuid
 import json
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Optional, List, Any, Union, AsyncGenerator, Generator, Literal, Dict, TypedDict
 from typing_extensions import NotRequired, Self
@@ -2613,6 +2613,7 @@ class LangGraphAgent:
                             raw_resume[:200],
                         )
                 stream_input = Command(resume=resume_payload)
+            stream_input = self._with_request_state(stream_input, state)
         else:
             payload_input = get_stream_payload_input(
                 mode=self.active_run["mode"],
@@ -3550,6 +3551,37 @@ class LangGraphAgent:
             run_id=run_id,
             usage=self._collect_run_usage(),
         )
+
+    # The state keys a request derives from its tools and context.
+    _REQUEST_STATE_KEYS = ("tools", "ag-ui", "copilotkit")
+
+    def _with_request_state(self, command: Command, state: State) -> Command:
+        """Write the request's tools and context with a resume ``Command``.
+
+        A start run streams the merged state, so the graph reads this request's
+        tools and context. A resume streams a ``Command`` instead, and without an
+        update the resumed nodes keep the tools and context of the run that
+        paused: a frontend that moved on while it waited (another page, other
+        tools, a new readable) is not seen by anything that runs after the
+        interrupt.
+
+        Only the keys built from the request's ``tools`` and ``context`` are
+        written, filtered by the graph's input schema the way a start run's input
+        is, and only those the graph has a channel for (LangGraph warns about an
+        update to any other and drops it). Messages stay out: the resumed node
+        answers the tool calls of the paused step, and messages written before
+        its results would separate them from their calls. A ``Command`` that
+        already carries an update (from a subclass) is left as it is.
+        """
+        if command.update is not None:
+            return command
+        update = {key: state[key] for key in self._REQUEST_STATE_KEYS if key in state}
+        input_keys = (self.active_run.get("schema_keys") or {}).get("input") or []
+        update = filter_object_by_schema_keys(update, [*DEFAULT_SCHEMA_KEYS, *input_keys])
+        channels = getattr(self.graph, "channels", None)
+        if channels is not None:
+            update = {key: value for key, value in update.items() if key in channels}
+        return replace(command, update=update) if update else command
 
     def _build_command_from_agui_resume(
         self,
