@@ -39,10 +39,6 @@
 - Idle agents close in their own task so a cancelled request does not leave others open.
 - Refused client tool calls are answered correctly.
 
-### Breaking changes
-
-- `gate_client_tools` option removed; harness interventions now always decide only about the harness's own tools, and client tools are approved in the client.
-
 ## 1.1.0 — 2026-12-01
 
 - Enable OpenBot run guidance v1 by default in the stock Python chat. Set `AG_UI_RUN_GUIDANCE=false` to opt out. Custom adapters can opt in with `StrandsAgentConfig(run_guidance=True)`.
