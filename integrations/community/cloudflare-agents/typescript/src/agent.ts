@@ -2,7 +2,7 @@ import { EventType, type BaseEvent, type RunAgentInput } from "@ag-ui/client";
 import { eventStreamResponse, isAGUIRequest, parseRunAgentInput } from "./http";
 import type { PendingApproval } from "./messages";
 import { ABORT_FRAME, EVENT_FRAME, RUN_FRAME, parseFrame, type EventFrame } from "./protocol";
-import { runAGUI, type AGUIRun, type ApprovalStore, type StateStore } from "./run";
+import { runAGUI, type AGUIRun, type ApprovalStore, type ApprovalValues, type StateStore } from "./run";
 import type { StreamTextLike } from "./translate";
 
 /** A WebSocket connection as the Agents SDK hands it to `onMessage`. */
@@ -44,6 +44,8 @@ interface Internals {
   socketRuns: Map<string, SocketRun>;
   /** Stands in for Durable Object storage when the agent has none (tests). */
   memory: Map<string, unknown>;
+  /** One store for all runs, so their claims take turns. */
+  approvals?: ApprovalStore;
 }
 
 const internalsByAgent = new WeakMap<object, Internals>();
@@ -100,6 +102,13 @@ export function withAGUI<TBase extends AgentClass>(Base: TBase) {
   type State = InstanceType<TBase>["state"];
 
   abstract class AGUIAgent extends Base {
+    /**
+     * The tools whose approval carries a value, with the value's schema: the
+     * approval interrupt advertises it, and a resume has to approve with a
+     * value it accepts. The tool reads it with `run.approvalValue()`.
+     */
+    approvalValues?: ApprovalValues;
+
     /** Runs one AG-UI request. Return the result of `streamText`. */
     abstract onAGUIRun(run: AGUIRun<State>): StreamTextLike | Promise<StreamTextLike>;
 
@@ -192,6 +201,7 @@ export function withAGUI<TBase extends AgentClass>(Base: TBase) {
           state: agentStateStore<State>(this),
           approvals: agentApprovalStore(this),
           request,
+          approvalValues: this.approvalValues,
         });
       } finally {
         release?.();
@@ -245,10 +255,10 @@ function agentStateStore<State>(agent: AgentLike<State>): StateStore<State> {
 
 function agentApprovalStore(agent: object): ApprovalStore {
   const storage = storageOf(agent);
-  return {
+  return (internals(agent).approvals ??= {
     load: async () => (await storage.get<PendingApproval[]>(PENDING_APPROVALS_KEY)) ?? [],
     save: (approvals) => storage.put(PENDING_APPROVALS_KEY, approvals),
-  };
+  });
 }
 
 function runErrorEvent(error: unknown, code: string): BaseEvent {

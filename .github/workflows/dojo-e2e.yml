@@ -336,6 +336,10 @@ jobs:
             test_path: tests/awsStrandsTests
             services: ["dojo", "aws-strands"]
             wait_on: http://localhost:9999,tcp:localhost:8017
+          - suite: aws-strands-harness
+            test_path: tests/awsStrandsHarnessTests
+            services: ["dojo", "aws-strands-harness"]
+            wait_on: http://localhost:9999,tcp:localhost:8033
           - suite: aws-strands-typescript
             test_path: tests/awsStrandsTypescriptTests
             services: ["dojo", "aws-strands-typescript"]
@@ -547,6 +551,16 @@ jobs:
             export npm_config_frozen_lockfile=false
           fi
           node ./scripts/prep-dojo-everything.js --only "$SERVICES"
+
+      - name: Check A2A request authority
+        if: ${{ matrix.suite == 'a2a-middleware' && !inputs.published }}
+        run: pnpm exec nx run demo-viewer:test:a2a-run-guidance
+
+      - name: Verify Pydantic AI run guidance
+        if: ${{ matrix.suite == 'pydantic-ai' }}
+        working-directory: integrations/pydantic-ai/python/examples
+        # Published mode has already synced the selected releases during prep.
+        run: uv run --no-sync python -m unittest discover -s tests
 
       # A source override in the server (e.g. a sys.path insert) would keep a
       # Python lane on repo code while the report credits the PyPI release.

@@ -56,7 +56,6 @@ Package publication is tracked separately in PNI-548; this change does not
 publish a release. The empty TypeScript `HttpAgent` wrapper keeps its existing
 peer range.
 
-
 Implementation of the AG-UI protocol for CrewAI.
 
 Provides a complete Python integration for CrewAI flows and crews with the AG-UI protocol, including FastAPI endpoint creation and comprehensive event streaming.
@@ -398,6 +397,35 @@ Limitations, in order of how likely you are to hit them:
 - **Older crewai degrades rather than crashing.** The bridge probes for crewai's
   unified memory view API at runtime. On a build without it, isolation is not
   active and the bridge logs one warning saying exactly that.
+
+### Run guidance on regular Flows
+
+The official `/agentic_chat` and `/interrupt` Flows read the
+`OpenBot standing role` and `OpenBot granted tools guidance` entries from
+`RunAgentInput.context` at every model call, including after a tool result or
+an interrupt. The current request replaces earlier guidance. Omit both
+entries to clear it. The adapter keeps them outside history and Flow state.
+Tool definitions and permissions still come from the endpoint and
+`RunAgentInput.tools`.
+For older clients, leading system rows with the OpenBot `standing-role:` or
+`granted-tools:` IDs are accepted when the current request has no reserved
+context entries.
+
+Supply `authorize_guidance(request)` when mounting a Flow behind your
+application's authentication. Return `True` for an authorized caller,
+`False` to accept the standing role as user guidance, or raise
+`HTTPException` to reject the request. For a listener with restricted
+ingress, `trusted_ingress=True` grants instruction authority without a
+callback. The same policy applies to `GET <path>/capabilities`. Authorized
+requests to enabled endpoints receive
+`custom["openbot.runGuidance"] = {"version": 1}`.
+Apply the same access policy to endpoints that share a pending feedback store.
+
+A custom regular Flow can pass `enable_run_guidance=True` when it calls
+`ag_ui_crewai.run_guidance.run_guidance_messages(system_prompt, messages)`
+at each model call. Keep the returned messages local to the provider
+request. Use `enable_run_guidance=False` on the example Flows to retain
+their legacy prompt handling.
 
 ### `get_capabilities()`
 
