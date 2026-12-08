@@ -55,6 +55,10 @@ class EventStreamAdapter {
   /// Returns a list of events parsed from the JSON data.
   /// If the JSON is a single event, returns a list with one event.
   /// If the JSON is an array of events, returns all events.
+  ///
+  /// When injected into `AgUiClient`, this method is called with each event
+  /// object separately and must return exactly one event for that object. The
+  /// client handles batch iteration so event ownership retains its wire order.
   List<BaseEvent> adaptJsonToEvents(dynamic jsonData) {
     try {
       if (jsonData is Map<String, dynamic>) {
@@ -93,11 +97,15 @@ class EventStreamAdapter {
             final composedField = innerField != null
                 ? 'events[$i].$innerField'
                 : 'events[$i]';
+            // A decoder that omitted its input must not have that payload
+            // restored by this indexing wrapper.
+            final suppressed = e is DecodingError && e.actualValue == null ||
+                e is AGUIValidationError && e.json == null;
             throw DecodingError(
               'Failed to decode event at index $i',
               field: composedField,
               expectedType: 'BaseEvent',
-              actualValue: element,
+              actualValue: suppressed ? null : element,
               cause: e,
             );
           }
