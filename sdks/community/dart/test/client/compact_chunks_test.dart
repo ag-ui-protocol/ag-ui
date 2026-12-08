@@ -261,9 +261,15 @@ void main() {
             'metadata': {'phase': 'open'},
           },
         ),
-        chunk(kind, null, null, delta: null, fields: {
-          'metadata': {'phase': 'continue'}
-        }),
+        chunk(
+          kind,
+          null,
+          null,
+          delta: null,
+          fields: {
+            'metadata': {'phase': 'continue'},
+          },
+        ),
         runFinish,
       ]);
       expect(result.errors, isEmpty);
