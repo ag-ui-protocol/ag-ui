@@ -22,6 +22,7 @@ from langchain_core.runnables.config import merge_configs
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
+from pydantic import PydanticUserError
 from pydantic_core import to_jsonable_python
 
 from .types import (
@@ -2750,6 +2751,24 @@ class LangGraphAgent:
         lanes = self.messages_in_process.get(run_id) or {}
         return any(bool(v) for v in lanes.values())
 
+    def _schema_keys_from_builder(self, which: Literal["input", "output"]) -> Optional[List[str]]:
+        """State keys read off the graph builder, for when JSON schema generation fails.
+
+        The builder records the channels of each schema it was given, which is
+        the same set the JSON schema would have described. Reading them needs no
+        Pydantic, so a graph whose state Pydantic cannot render into JSON schema
+        still gets its own keys rather than the constant two.
+        """
+        builder = getattr(self.graph, "builder", None)
+        schema = getattr(builder, f"{which}_schema", None)
+        schemas = getattr(builder, "schemas", None)
+        if schema is None or not isinstance(schemas, dict):
+            return None
+        channels = schemas.get(schema)
+        if not isinstance(channels, dict):
+            return None
+        return list(channels.keys())
+
     def get_schema_keys(self, config: RunnableConfig) -> SchemaKeys:
         try:
             input_schema = self.graph.get_input_jsonschema(config)
@@ -2779,7 +2798,7 @@ class LangGraphAgent:
                         context_schema = self.graph.context_schema().schema()
                     if context_schema is not None:
                         context_schema_keys = list(context_schema["properties"].keys()) if "properties" in context_schema else []
-                except (AttributeError, TypeError, KeyError, ValueError, NotImplementedError) as ctx_exc:
+                except (AttributeError, TypeError, KeyError, ValueError, NotImplementedError, PydanticUserError) as ctx_exc:
                     logger.warning(
                         "get_schema_keys: context_schema introspection failed (%s: %s); "
                         "falling back to empty context keys while keeping input/output/config",
@@ -2792,7 +2811,7 @@ class LangGraphAgent:
                 "config": config_schema_keys,
                 "context": context_schema_keys,
             }
-        except (AttributeError, TypeError, KeyError, ValueError, NotImplementedError) as exc:
+        except (AttributeError, TypeError, KeyError, ValueError, NotImplementedError, PydanticUserError) as exc:
             # Legitimate fallback cases:
             #   AttributeError      — graph doesn't implement schema introspection
             #     (older LangGraph versions, custom graph classes, or Pydantic v1/v2
@@ -2800,10 +2819,15 @@ class LangGraphAgent:
             #   TypeError           — a schema call returned an unexpected shape
             #     (e.g. not a mapping, so `"properties" in ...` / `.keys()` blows up).
             #   KeyError            — expected keys missing from an otherwise-dict schema.
-            #   ValueError          — Pydantic v2 raises this (via PydanticUserError/
-            #     PydanticSchemaGenerationError, both ValueError subclasses) when
-            #     `.schema()` / `.model_json_schema()` can't be generated for a
-            #     given config or context schema.
+            #   ValueError          — Pydantic raises this (via
+            #     PydanticSchemaGenerationError) when `.schema()` /
+            #     `.model_json_schema()` can't be generated for a given config
+            #     or context schema.
+            #   PydanticUserError   — caught by name because its base class moves
+            #     between Pydantic releases: TypeError through 2.12, RuntimeError
+            #     from 2.14. A graph whose state holds a `typing.TypedDict` hits
+            #     it on Python < 3.12, where Pydantic asks for
+            #     `typing_extensions.TypedDict` instead (#3576).
             #   NotImplementedError — custom graph classes sometimes advertise a
             #     schema API but raise from the stub implementation.
             # Other exceptions (RuntimeError, I/O, asyncio, etc.) indicate real bugs
@@ -2813,9 +2837,15 @@ class LangGraphAgent:
                 type(exc).__name__,
                 exc,
             )
+            # The graph's own channels are still readable without Pydantic, so
+            # a schema that would not render keeps its keys. Falling straight
+            # back to the constant two drops every other state key from the
+            # filtering that uses them, which loses state the caller sent.
+            builder_input = self._schema_keys_from_builder("input")
+            builder_output = self._schema_keys_from_builder("output")
             return {
-                "input": self.constant_schema_keys,
-                "output": self.constant_schema_keys,
+                "input": [*builder_input, *self.constant_schema_keys] if builder_input else self.constant_schema_keys,
+                "output": [*builder_output, *self.constant_schema_keys] if builder_output else self.constant_schema_keys,
                 "config": [],
                 "context": [],
             }
