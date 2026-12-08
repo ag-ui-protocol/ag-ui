@@ -340,6 +340,7 @@ class TestForwardedConfigRunPath(unittest.IsolatedAsyncioTestCase):
             observed["thread_id"] = configurable.get("thread_id")
             observed["checkpoint_id"] = configurable.get("checkpoint_id")
             observed["recursion_limit"] = config.get("recursion_limit")
+            observed["tags"] = config.get("tags")
             observed["checkpointer"] = configurable.get("__pregel_checkpointer")
             return {"messages": [HumanMessage(content="ok")]}
 
@@ -410,6 +411,17 @@ class TestForwardedConfigRunPath(unittest.IsolatedAsyncioTestCase):
             {"recursion_limit": "50", "configurable": {"authToken": "tok-123"}}
         )
         self.assertEqual(observed["recursion_limit"], 25)
+        self.assertEqual(observed["authToken"], "tok-123")
+
+    async def test_run_path_normalizes_tuple_tags_to_list(self):
+        # A JSON frontend always sends a list, but a Python caller can forward
+        # a tuple. Both are accepted; the merged config must expose a list so
+        # a node (or stream metadata) sees one shape.
+        observed = await self._run_with_forwarded(
+            {"tags": ("alpha", "beta"), "configurable": {"authToken": "tok-123"}}
+        )
+        self.assertEqual(observed["tags"], ["alpha", "beta"])
+        self.assertIsInstance(observed["tags"], list)
         self.assertEqual(observed["authToken"], "tok-123")
 
 

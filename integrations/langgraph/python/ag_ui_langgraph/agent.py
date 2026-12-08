@@ -4849,6 +4849,11 @@ class LangGraphAgent:
                 continue
             if not self._is_valid_forwarded_top_level_value(k, v):
                 continue
+            # LangGraph carries ``tags`` as a list (it seeds stream metadata
+            # with them); an accepted tuple is normalized so the merged config
+            # has one shape regardless of what the frontend sent.
+            if k == "tags" and isinstance(v, tuple):
+                v = list(v)
             config[k] = v
 
     def get_stream_kwargs(
