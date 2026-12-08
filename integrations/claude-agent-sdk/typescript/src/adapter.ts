@@ -62,6 +62,7 @@ import {
   isStateManagementTool,
 } from "./utils";
 import { handleToolUseBlock } from "./handlers";
+import type { AgentCapabilities } from "@ag-ui/core";
 
 /**
  * AG-UI adapter for the Anthropic Claude Agent SDK.
@@ -82,6 +83,16 @@ import { handleToolUseBlock } from "./handlers";
  * at that point.
  */
 export class ClaudeAgentAdapter extends AbstractAgent {
+  /**
+   * Declares this agent's framework. A host reads `identity.type` to tell
+   * which framework an agent runs on; a bundler can rename the class, so the
+   * class name cannot tell it. Other capabilities stay undeclared, which AG-UI
+   * reads as unknown, not as unsupported.
+   */
+  override async getCapabilities(): Promise<AgentCapabilities> {
+    return { identity: { type: "claude-agent-sdk" } };
+  }
+
   private static readonly DEFAULT_MAX_SESSIONS = 1000;
   private static readonly DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000;
 
