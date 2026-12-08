@@ -1,3 +1,5 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import pkg from "../../package.json";
 
 /**
@@ -78,5 +80,39 @@ describe("peer dependency floors (#2418)", () => {
     expect(pkg.peerDependenciesMeta["@copilotkit/runtime"]).toEqual({
       optional: true,
     });
+  });
+
+  it("declares @mastra/client-js as an optional peer for remote agents", () => {
+    expect(pkg.peerDependenciesMeta["@mastra/client-js"]).toEqual({
+      optional: true,
+    });
+  });
+
+  it("imports @mastra/client-js for types only, except on demand in mastra.ts, so local agents load without it", () => {
+    const srcDir = join(__dirname, "..");
+    const sourceFiles = (dir: string): string[] =>
+      readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+        const path = join(dir, entry.name);
+        if (entry.isDirectory())
+          return entry.name === "__tests__" ? [] : sourceFiles(path);
+        return entry.name.endsWith(".ts") ? [path] : [];
+      });
+    // Value imports and re-exports, bare side-effect imports and require().
+    const valueImport =
+      /(?:import|export)\s+(?!type\s)[^;]*?from\s+["']@mastra\/client-js["']|import\s*["']@mastra\/client-js["']|require\(\s*["']@mastra\/client-js["']\s*\)/;
+    // The remote capability probe in mastra.ts loads MastraClient on demand. It
+    // only runs for remote agents, which already need @mastra/client-js.
+    const dynamicImport = /import\(\s*["']@mastra\/client-js["']\s*\)/;
+    const probeFile = join(srcDir, "mastra.ts");
+
+    const offenders = sourceFiles(srcDir).filter((file) => {
+      const source = readFileSync(file, "utf8");
+      return (
+        valueImport.test(source) ||
+        (file !== probeFile && dynamicImport.test(source))
+      );
+    });
+
+    expect(offenders).toEqual([]);
   });
 });
