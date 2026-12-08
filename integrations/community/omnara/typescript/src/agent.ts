@@ -1,5 +1,5 @@
 import { AbstractAgent } from "@ag-ui/client";
-import type { BaseEvent, RunAgentInput } from "@ag-ui/core";
+import type { AgentCapabilities, BaseEvent, RunAgentInput } from "@ag-ui/core";
 import { Observable } from "rxjs";
 import { createOmnaraApi, type OmnaraApi } from "./api";
 import { OmnaraRun } from "./run";
@@ -15,6 +15,16 @@ import type {
  * Omnara's log is the truth; each run restates the chat from it.
  */
 export class OmnaraAgent extends AbstractAgent {
+  /**
+   * Declares this agent's framework. A host reads `identity.type` to tell
+   * which framework an agent runs on; a bundler can rename the class, so the
+   * class name cannot tell it. Other capabilities stay undeclared, which AG-UI
+   * reads as unknown, not as unsupported.
+   */
+  override async getCapabilities(): Promise<AgentCapabilities> {
+    return { identity: { type: "omnara" } };
+  }
+
   private config: OmnaraAgentConfig;
   private api: OmnaraApi;
   private backendTools: Map<string, BackendTool>;

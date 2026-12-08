@@ -56,6 +56,14 @@ export class ADKAgent extends HttpAgent {
         `Invalid capabilities response from ${url}: ${result.error.message}`,
       );
     }
-    return result.data;
+    // The server's capabilities win, but a server that leaves the type out
+    // (the Python endpoint can return `{}`) is still an ADK agent. Fill in
+    // only the missing type, and keep everything else the server declared.
+    const capabilities = result.data;
+    if (capabilities.identity?.type) return capabilities;
+    return {
+      ...capabilities,
+      identity: { ...capabilities.identity, type: "adk" },
+    };
   }
 }
