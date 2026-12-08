@@ -1,0 +1,444 @@
+---
+title: BytePlus Managed Agents
+description:
+  "Connect an AG-UI application to BytePlus ModelArk Managed Agents through a
+  server-side TypeScript adapter."
+---
+
+**`@ag-ui/byteplus-managed-agents` is a proposed upstream integration**, not a
+claim of maintainer acceptance, vendor endorsement, npm publication, or public
+Dojo deployment. It translates BytePlus's native Session REST/SSE events into
+AG-UI on your application server.
+
+The current adapter, tests, and server example define the implemented scope.
+
+## Architecture
+
+**Your application owns identity, session storage, and credentials.** The
+frontend connects to your AG-UI endpoint using
+[HttpAgent](/sdk/js/client/http-agent), not directly to BytePlus.
+
+```mermaid
+flowchart LR
+    Client["AG-UI client"] -->|"Run input"| Endpoint["Authenticated endpoint"]
+    Endpoint --> Adapter["BytePlus adapter"]
+    Adapter <--> Store["Session store and lease"]
+    Adapter <--> Transport["REST / SSE transport"]
+    Transport <-->|"Native events"| Native["BytePlus sessions"]
+    Adapter -->|"AG-UI events"| Endpoint
+    Endpoint -->|"AG-UI SSE"| Client
+```
+
+The flow follows `src/agent.ts`, `src/transport.ts`, and `examples/server.ts`
+under `integrations/byteplus-managed-agents/typescript`. It describes software
+boundaries, not a deployed infrastructure topology.
+
+## Prerequisites
+
+**Use existing authorized resources; the adapter does not provision them.**
+
+- Node.js **20.3+**, with `@ag-ui/client` and `@ag-ui/core` **1.x**.
+- An activated BytePlus Managed Agent, its environment, and a server-only
+  `ARK_API_KEY` authorized for those resources. Verify the intended
+  account/project and any agent-version pin.
+- An authenticated application endpoint. Resolve `principalScope` from verified
+  server identity, never `forwardedProps`, request JSON, or a client-supplied
+  thread ID.
+- Persistent application storage and distributed leases for production or
+  multiple replicas.
+
+The default provider URL is `https://ark.ap-southeast.bytepluses.com/api/v3`.
+Configure custom endpoints only on the server; do not infer project scoping from
+a URL or invent a Session API project header.
+
+In the contribution checkout, use the repository's pinned dependencies and build
+from the repository root:
+
+```bash
+pnpm install --frozen-lockfile
+pnpm exec nx run @ag-ui/byteplus-managed-agents:build
+```
+
+Do not assume the proposed npm package is published. The package README and
+executable example are in `integrations/byteplus-managed-agents/typescript`.
+
+## Server Configuration
+
+**Create shared services once; bind each agent to an authenticated caller.**
+This minimal configuration uses single-process development storage:
+
+```typescript
+import {
+  BytePlusManagedAgent,
+  BytePlusRestTransport,
+  InMemorySessionStore,
+  createLocalSessionLease,
+} from "@ag-ui/byteplus-managed-agents"
+
+const transport = new BytePlusRestTransport() // Server-only ARK_API_KEY.
+const sessionStore = new InMemorySessionStore()
+const withSessionLease = createLocalSessionLease()
+
+export function agentForPrincipal(authenticatedPrincipal: string) {
+  return new BytePlusManagedAgent({
+    managedAgentId: process.env.BYTEPLUS_MANAGED_AGENT_ID!,
+    environmentId: process.env.BYTEPLUS_ENVIRONMENT_ID!,
+    principalScope: authenticatedPrincipal,
+    transport,
+    sessionStore,
+    withSessionLease,
+    nativeTools: [
+      {
+        type: "agent_toolset_20260916",
+        default_config: {
+          enabled: false,
+          permission_policy: { type: "always_ask" },
+        },
+      },
+    ],
+  })
+}
+```
+
+Validate configuration at startup. Pass validated
+[RunAgentInput](/spec/1.0/basic/run-input) to `agent.run(input)` and encode its
+observable events as AG-UI SSE. `@ag-ui/encoder` is a separate server
+dependency. Never import this adapter into a browser bundle.
+
+**An empty native tool list is not a safe disable-all policy.** BytePlus's
+[tool defaults](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/tools#tool-defaults-and-boundaries)
+warn that a main agent without an explicit basic toolset can enable all basic
+tools with `always_allow`. The example above explicitly disables that toolset.
+
+When installing frontend/backend/state custom tools, supply an explicit
+`nativeTools` policy. Session overrides replace the native catalog, so include
+intended MCP/built-in definitions yourself. The adapter's generated custom
+catalog allows at most **eight tools**, including two reserved state tools. Its
+names start with a letter, use ASCII letters/digits/underscores/hyphens, and are
+at most 64 characters. Check collisions with your native catalog and allowlist
+frontend tools at the endpoint.
+
+**Backend and frontend custom-tool descriptions must be strings of 1-10,000
+characters containing at least one non-whitespace character.** Empty,
+whitespace-only, non-string, or oversized descriptions fail with
+`INVALID_TOOL_DESCRIPTION` before native session creation.
+
+## Behavior And Validation
+
+**Deterministic suites cover the adapter and server/Dojo bridge without
+provider credentials.** Fake browser regressions verify failed Stop, explicit
+Retry Stop, original-stream cancellation, conversation reuse, and concurrent
+capability owners.
+
+**Opt-in hosted suites exercise actual Managed Agent behavior.** Text/reasoning,
+tools, explicit permission denial, shared state, cancellation, child history,
+application artifacts, recovery and safe handler failures have dedicated checks.
+The exact-command allow test requires separate operator authorization and is
+skipped by default. Reproducible commands and validation limits appear below;
+these checks are not provider-wide conformance certification.
+
+| Surface               | Implemented Scope                                                                                                                                                                                                                                                       |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Text and history      | Native previews, authoritative complete messages, stable IDs, and `MESSAGES_SNAPSHOT` reconciliation across runs.                                                                                                                                                       |
+| Reasoning             | Real native text only; `discloseReasoning: true` opts in. No fabricated/encrypted reasoning.                                                                                                                                                                            |
+| Built-in/MCP tools    | Native calls and text results are visible; the configured native runtime executes them.                                                                                                                                                                                 |
+| Backend custom tools  | Server registry with `validate` and `execute`; results use native `user.custom_tool_result`. Safe failure and accepted-result lost-receipt recovery live-validated. Enforce side-effect idempotency with the stable `toolCallId` before opting into `idempotent: true`. |
+| Frontend custom tools | AG-UI success with `pendingToolCallIds`; matching client tool-result messages continue the parked native session. UI rendering belongs to the application.                                                                                                              |
+| Native approvals      | Interrupt/resume with explicit allow/deny. The live allow case authorized only exact `printf AGUI_APPROVAL_PROBE` and verified its native result, not blanket permissions.                                                                                              |
+| Application state     | Opt-in validated full replacements and revisions through `ag_ui_read_state` / `ag_ui_commit_state`; `STATE_SNAPSHOT`, not state deltas or sandbox state.                                                                                                                |
+| Reconnect             | Open native SSE, await `: ready`, then paginate history and deduplicate IDs. Historical tool handlers are not replayed.                                                                                                                                                 |
+| Cancellation          | Explicit native interruption and idle acknowledgement; the live case also reused the interrupted session.                                                                                                                                                               |
+| Subagents             | Session-layer lifecycle and attributed recovered child history, not separate live child streams.                                                                                                                                                                        |
+| Artifacts             | Read-only application resolver returning metadata from native events; metadata persists and is included in snapshots/recovery. No automatic native file download.                                                                                                       |
+
+**Canonical text/reasoning history is authoritative.** Late preview starts and
+deltas for an already complete event ID are suppressed, so they cannot reopen
+or overwrite its recovered message. Branching/Fork is not advertised and no
+public branch API is exported.
+
+### Continuation And Approvals
+
+**Keep the same thread, current message snapshot, and unchanged tool
+definitions.** Answer frontend calls with `role: "tool"` messages using the
+original `toolCallId`. The adapter stores result identity/content for
+reconciliation; conflicting results fail.
+
+**At most one unseen user message is accepted per run**, including initial
+creation. `MULTIPLE_NEW_USER_MESSAGES` rejects before native work, persistence
+writes, state updates, or continuation-result mutation. Submit extra prompts in
+separate runs; accepted history is not new input.
+
+**Matching frontend results and that next user prompt may share a request.**
+Results are posted/checkpointed first; the native continuation drains to
+`end_turn` before the prompt is posted. Further unanswered actions return
+`CONTINUATION_REQUIRES_ACTION` without submitting the prompt; resolve them first.
+Accepted results are not resent with the follow-up. A prompt alone cannot bypass
+native work or unanswered requests.
+
+Native permissions use [interrupt/resume](/concepts/interrupts), not a frontend
+result:
+
+```typescript
+import type { RunAgentInput } from "@ag-ui/core"
+
+const continuation: Partial<RunAgentInput> = {
+  resume: [
+    {
+      interruptId: pendingNativeCallId,
+      status: "resolved",
+      payload: { allow: false, denyMessage: "Denied explicitly by the user." },
+    },
+  ],
+}
+```
+
+`allow: true` explicitly allows; `status: "cancelled"` denies the request.
+Authorize decisions server-side. No automatic confirmation handler is supplied.
+
+**The adapter delivers results/confirmations serially and non-atomically:** it
+sends a singleton event per native request and saves the delivered prefix after
+its receipt. This compatibility strategy is not a universal provider batching
+restriction. On uncertainty, only the attempted approval is fenced; the untouched
+suffix stays pending. Identical explicit resumes are deduplicated, and
+custom-result retries reuse the stable outbox ID/content.
+
+Backend-handler exceptions produce a generic application-tool result with native
+`is_error: true`, not private exception text. Recovered snapshots preserve a
+safe `ToolMessage.error`. The live lost-receipt check recovered a result already
+accepted by BytePlus without replaying the handler or user input; it does not
+guarantee exactly-once arbitrary application side effects.
+
+State requires `sharedState: { validate, initial? }`. A read returns
+`{ state, revision }`; a commit supplies `{ state, revision }` using that
+current revision. The host validates the complete replacement and atomically
+stores state with its result outbox. Do not register the two reserved tool names
+yourself.
+
+### Subagents And Artifacts
+
+**The hosted subagent check covered one real Self child and its attributed
+recovered reply.** Session-layer child status maps to `SUBAGENT_STARTED`,
+`SUBAGENT_FINISHED` (success/suspended), or `SUBAGENT_ERROR`. Child history is
+queried separately on connect/reconnect and normal completion, attributed with
+`subagentRunId` where native turn identity is available, and restored through
+snapshots. `CUSTOM` named
+`byteplus.subagents` preserves known thread status. Recovered running children
+are announced once in the current AG-UI stream before attributed live events or
+terminal lifecycle events, with parents announced first. Completed historical
+invocations are not replayed as new lifecycles.
+
+Child text/reasoning/results are not guaranteed live: the adapter does not
+subscribe to child streams. `CHILD_THREADS_STILL_ACTIVE` rejects normal success
+while a known child remains running/rescheduling; it does not stop that child.
+See BytePlus's
+[multithreaded event scope](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/session-event-stream#event-scope-for-multithreaded-sessions).
+
+**Artifacts are application-owned metadata, not automatic native sandbox
+downloads.** Configure
+`resolveArtifacts(event, { sessionId, principalScope }): Promise<Artifact[]>` as
+a **read-only, authorization-scoped resolver**. It runs on `agent.message`,
+`agent.tool_result`, and `user.custom_tool_result`, including history. Return
+`{ id, name?, mimeType?, size?, url? }`, using authorized application-owned
+HTTPS URLs when needed.
+
+The adapter persists metadata by ID in `record.artifacts` and emits `CUSTOM`
+named `byteplus.artifacts` during delivery and snapshots/recovery. The resolver
+must be safe to repeat and must not create files or mutate resources during
+replay. File generation/storage belongs to application tools/services. Native
+file lookup/download, byte persistence, signed-link handling, sanitization, and
+rendering are outside this adapter.
+
+## Production Boundaries
+
+**Default services are not a production storage or identity system.**
+`InMemorySessionStore` loses bindings on restart. `FileSessionStore(directory)`
+schema-validates records on read/write, caps each serialized record at **32 MiB**,
+and atomically replaces files. Invalid/oversized records fail explicitly.
+
+File-store handles for the same physical directory share `withSessionLease`
+within one process, including path aliases; the adapter uses it unless explicitly
+overridden. This is **not cross-process locking or multi-replica coordination**.
+Reuse store/lease instances and namespace both by feature/configuration when
+several features share an agent ID.
+
+- **Authenticate and authorize** every run, thread lookup, continuation,
+  approval, cancellation, state update, tool execution, and artifact access.
+- **Persist the full SessionRecord atomically**, including messages/state,
+  pending results, delivery ambiguity, recovery progress, and artifact metadata.
+  Add encryption, retention, backups, and quotas; never store platform
+  credentials in it.
+- **Hold a distributed lease for the full turn**, renew it, and fence expired
+  owners across replicas. The included local lease coordinates only one process.
+- **Keep secrets server-side:** use environment variables or a secret manager
+  for `ARK_API_KEY`; keep application signing secrets separate. Configure native
+  tool/MCP credentials through authorized provider setup.
+- **Bound and protect the endpoint:** enforce body/media/tool limits, rate
+  limits, safe logging, trusted URLs, and SSE proxy settings. Reasoning and tool
+  output may themselves contain sensitive data.
+
+**Retry only definitely unattempted work.** A pending creation is retryable only
+with persisted `creationAttempted: false`; `true` or a missing legacy flag
+returns `SESSION_CREATION_AMBIGUOUS`. Only a newly inserted prompt whose
+transport was never invoked is rolled back. Actual uncertain user delivery
+remains fenced by `USER_MESSAGE_DELIVERY_AMBIGUOUS`, blocking prompts, state
+changes, and action deliveries until native history confirms the write.
+
+Failed creation/user rollback or checkpoint persistence returns
+**`PERSISTENCE_CHECKPOINT_FAILED`, never a falsely cancelled outcome**. Stored
+pending/ambiguous fences remain conservative: fix storage and reconcile
+application records before continuing, never blindly retry or automatically
+replace the conversation. Terminated bindings and unsupported configuration
+changes also fail explicitly. The default turn timeout is **180 seconds**,
+cancellation timeout **15 seconds**, reconnect limit **three**, and tracked
+history limit **20,000 events**; plan for long-lived thread retention.
+
+### Stop Versus Disconnect
+
+**Disconnect is not permission to stop remote work.** `abortRun()` explicitly
+sends native interruption and requires idle acknowledgement before a cancelled
+outcome for submitted native work. Definitely unattempted work can be cancelled
+before submission only when required rollback/checkpoints succeed.
+Unsubscription detaches local delivery; the example keeps draining after HTTP
+disconnect.
+
+Stopping while a native write is awaiting its receipt returns
+`CANCELLATION_DURING_DELIVERY`, not a cancelled outcome. Reconcile the existing
+session before continuing; acceptance and remote termination are not proven.
+
+The example's authenticated `POST /<feature>/cancel` accepts
+`{ threadId, runId }`. **202 means requested, not confirmed**; the attached SSE
+stream reports the terminal outcome. Its active-run registry is process-local,
+so multi-replica hosts must route cancellation to the owner or supply a
+distributed service. Cancellation does not delete sessions, undo side effects,
+or guarantee stopping a handler that ignores its signal. Timeouts remain errors.
+
+**Dojo Stop is asynchronous and keeps the original stream attached.** Failed
+submissions or lost responses surface **Retry Stop** for the same thread/run,
+without automatic retry, resubmitting native actions, or invented cancellation.
+The UI waits for native acknowledgement and the original stream's terminal
+outcome.
+
+## Example And Checks
+
+**The executable example is a local demonstration, not a production login.** Its
+`createExampleServer` accepts `authenticate(req)` and injects verified identity
+into the adapter. The supplied Dojo HMAC capability identity must be replaced
+with your production identity provider.
+
+Immutable, uniquely named HttpOnly, SameSite=Strict capability-cookie slots
+preserve both owners during concurrent cookie-less responses. Requests accept
+at most **eight capability cookies**; invalid/expired slots are cleared.
+Capabilities expire after **one hour** without automatic renewal, and cached
+handlers expire with them. Thread-owner selection requires a verified
+capability, never a cookie name or thread ID. A shared **process-local** runner
+retains ownership across handler recreation; expired credentials do not regain
+retained threads. This is neither production login nor distributed storage.
+
+Live example configuration requires server-side `ARK_API_KEY`,
+`BYTEPLUS_ENVIRONMENT_ID`, `BYTEPLUS_MANAGED_AGENT_IDS` (a JSON feature-to-agent
+map), and `BYTEPLUS_DOJO_AUTH_SECRET` (at least 32 random characters shared only
+between application servers). `BYTEPLUS_ENABLE_SHARED_STATE=1` opts into the
+state demo. Optional executable `BYTEPLUS_AGENT_VERSION` must be a **positive safe
+integer**; omission leaves the native version unpinned. The server respects
+`HOST`/`PORT` and defaults to `127.0.0.1:8032`. Use programmatic options for
+persistent storage/distributed leases. For a file store, pass both
+`sessionStore: store` and `withSessionLease: store.withSessionLease`, since
+`createExampleServer` otherwise supplies its own lease.
+
+The package's `examples/README.md` contains native HTTP fake and local
+Dojo/browser commands. Run deterministic package checks from the repository
+root:
+
+```bash
+pnpm exec nx run @ag-ui/byteplus-managed-agents:typecheck
+pnpm exec nx run @ag-ui/byteplus-managed-agents:test
+pnpm exec nx run @ag-ui/byteplus-managed-agents:test:exports
+```
+
+Scoped Dojo checks use `demo-viewer:test:byteplus-dojo`,
+`demo-viewer:check:byteplus-dojo-types`, and `demo-viewer:lint:byteplus-dojo`.
+The example README includes commands for these and the separate native
+fake/launcher checks.
+
+**Hosted tests are opt-in and potentially billable.** After explicit
+authorization, load the server-only API key and verified
+`BYTEPLUS_MANAGED_AGENT_ID`, `BYTEPLUS_ENVIRONMENT_ID`, and
+`BYTEPLUS_AGENT_VERSION`, then run (the package harness defaults to version 1,
+unlike the executable):
+
+```bash
+BYTEPLUS_PROJECT=your-project BYTEPLUS_LIVE_TESTS=1 \
+  pnpm exec nx run @ag-ui/byteplus-managed-agents:test:live --skip-nx-cache
+```
+
+`BYTEPLUS_PROJECT` is a required declaration of the test's intended scope; it
+does not select a native API project. Verify that the supplied key, agent and
+environment belong to the authorized account/project first. The current suite caps
+session creation at twelve per invocation and logs session IDs; inspect its
+budget and redact private logs. It does not provision agents/environments or
+delete resources.
+
+The exact-command allow test is separately gated by `BYTEPLUS_APPROVE_PROBE=1`;
+set it only after separate user authorization. It checks the native `bash`
+request for exactly `printf AGUI_APPROVAL_PROBE` before allowing. Default
+deterministic tests exclude hosted calls, and external-PR CI must not require
+production secrets.
+
+**The five-feature live Playwright lane is separate and potentially billable.**
+It covers chat, frontend haiku UI (an actual first haiku and a second with changed poem text),
+deterministic application weather, explicit native denial, and revision-checked
+recipe state. After explicit authorization, load the example's API key, environment,
+feature-to-agent map, and shared application signing secret; install the
+existing e2e dependencies/Chromium, then run:
+
+```bash
+BYTEPLUS_BROWSER_LIVE_TESTS=1 BYTEPLUS_PROJECT=your-project \
+  BYTEPLUS_ENABLE_SHARED_STATE=1 NX_TASK_TARGET_PROJECT=demo-viewer \
+  pnpm exec nx exec -- node "$PWD/apps/dojo/scripts/test-byteplus-managed-agents.js"
+```
+
+Without `BYTEPLUS_BROWSER_LIVE_TESTS=1`, this launcher selects the local fake
+lane. Ports 9999, 8032, and the aimock port (default 5555) must be free; it
+stops only its own processes. This lane does not authorize the separately gated
+native allow probe.
+
+The general `run-dojo-everything.js` all-services invocation skips unconfigured
+BytePlus and continues other services. Explicit `--only` / `--include` selection
+fails before any services launch if BytePlus configuration is missing or
+invalid. Fake service configuration requires `BYTEPLUS_MANAGED_AGENTS_FAKE=1`;
+it is not an implicit fallback for missing live settings.
+
+## Limits And Enrollment
+
+**Unsupported adapter workflows are not statements about the provider's entire
+product.** No sandbox-state synchronization, audio bridge, native sandbox
+artifact downloader, conversation edit/import, Session import/branch/Fork,
+A2UI/MCP Apps renderer, provisioning, Work API worker, skill/MCP/Vault
+administration, or exact per-run usage accounting is supplied.
+Image/video/document source conversion exists, but end-to-end multimodal support
+is not advertised from these live checks.
+
+New bindings accept user messages only, not imported
+assistant/tool/system/developer history. Configure instructions on the existing
+Managed Agent; system/developer messages are not per-run overrides.
+`RunAgentInput.context` is a labelled user-data preamble bounded to **16 KiB**,
+not a new system prompt.
+
+**This page and its discovery entries are proposed documentation enrollment
+only.** Follow the repository's
+[contribution process](https://github.com/ag-ui-protocol/ag-ui/blob/main/CONTRIBUTING.md):
+maintainer alignment and issue assignment, agreed naming/ownership/scope,
+feature-specific Dojo/browser coverage, and review. Release allowlists/scope
+dropdowns, configuration allowlisting, and generated example content remain
+implementation-owner checks.
+
+**The checkout's no-provider-secret fake browser job is enrolled in source CI
+only**, skipped in published mode by `.github/workflows/dojo-e2e.yml`.
+It builds/checks exports, runs package tests/typecheck, scoped Dojo
+typecheck/lint, identity/Stop regressions, launcher/published-mode/protocol-lock
+checks, native HTTP fake tests, and the deterministic browser lane.
+`apps/dojo/scripts/published-mode.js` maps this integration for explicit use with
+`publishedCI: false`: the example imports the adapter from source while its
+`@ag-ui/*` dependencies resolve to published releases. This is not published-package
+browser verification or a claim that CI passed. Upstream acceptance, publication,
+and vendor support must not be inferred from enrollment.

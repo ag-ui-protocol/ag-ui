@@ -865,6 +865,22 @@ export const agentsIntegrations = {
       },
     ),
 
+  // The route supplies signed per-browser identity and a scoped runner. No Ark
+  // credentials or adapter implementation are imported into the Dojo.
+  "byteplus-managed-agents-typescript": async () =>
+    mapAgents(
+      (path) => new HttpAgent({
+        url: `${envVars.byteplusManagedAgentsTypescriptUrl}/${path}`,
+      }),
+      {
+        agentic_chat: "agentic_chat",
+        backend_tool_rendering: "backend_tool_rendering",
+        human_in_the_loop: "human_in_the_loop",
+        tool_based_generative_ui: "tool_based_generative_ui",
+        shared_state: "shared_state",
+      },
+    ),
+
   langroid: async () =>
     mapAgents(
       (path) =>

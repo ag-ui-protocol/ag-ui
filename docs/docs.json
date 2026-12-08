@@ -59,7 +59,11 @@
           },
           {
             "group": "Integrations",
-            "pages": ["integrations", "integrations/google-adk-js"]
+            "pages": [
+              "integrations",
+              "integrations/google-adk-js",
+              "integrations/byteplus-managed-agents"
+            ]
           },
           {
             "group": "Proposals",

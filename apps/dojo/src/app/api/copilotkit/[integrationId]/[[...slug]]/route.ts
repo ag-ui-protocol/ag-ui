@@ -1,6 +1,7 @@
 import {
   CopilotRuntime,
   InMemoryAgentRunner,
+  createCopilotEndpoint,
   createCopilotEndpointSingleRoute,
 } from "@copilotkit/runtime/v2";
 import { handle } from "hono/vercel";
@@ -17,6 +18,13 @@ import { IntegrationId } from "@/menu";
 import { getPostHogClient } from "@/lib/posthog-server";
 import { ensureSseUtf8 } from "@/lib/ensure-sse-utf8";
 import { a2aAgentsForRequest } from "@/lib/a2a-run-guidance";
+import {
+  BytePlusIdentityError,
+  bytePlusIdentity,
+  bytePlusRequestThreadId,
+  createBytePlusDojoRuntime,
+} from "@/lib/byteplus-managed-agents";
+import getEnvVars from "@/env";
 
 type RouteParams = {
   params: Promise<{
@@ -26,9 +34,25 @@ type RouteParams = {
 };
 
 const handlerCache = new Map<string, ReturnType<typeof handle>>();
+const byteplusHandlers = new Map<
+  string,
+  { handler: ReturnType<typeof handle>; expires: number }
+>();
 
-async function getHandler(integrationId: string) {
-  const cached = handlerCache.get(integrationId);
+async function getHandler(
+  integrationId: string,
+  identity?: { principal: string; token: string; expires: number },
+) {
+  const isBytePlus = integrationId === "byteplus-managed-agents-typescript";
+  if (isBytePlus) {
+    for (const [key, entry] of byteplusHandlers) {
+      if (entry.expires <= Date.now()) byteplusHandlers.delete(key);
+    }
+  }
+  const cached =
+    isBytePlus && identity
+      ? byteplusHandlers.get(identity.principal)?.handler
+      : handlerCache.get(integrationId);
   if (cached) {
     return cached;
   }
@@ -38,7 +62,10 @@ async function getHandler(integrationId: string) {
     return null;
   }
 
-  const agents = (await getAgents()) as Record<string, AbstractAgent>;
+  const agents = (isBytePlus ? {} : await getAgents()) as Record<
+    string,
+    AbstractAgent
+  >;
 
   // The LangGraph a2ui demos rely on the runtime forwarding `injectA2UITool`
   // integration-wide (their tools are defined in-backend but the dojo demos
@@ -86,46 +113,101 @@ async function getHandler(integrationId: string) {
       !(integrationId === "langgraph-typescript" && id === "a2ui_recovery"),
   );
 
-  const runtime = new CopilotRuntime({
-    agents:
-      integrationId === "a2a"
-        ? ({ request }) => a2aAgentsForRequest(agents, request)
-        : agents,
-    runner: new InMemoryAgentRunner(),
-    // The generative UI tool demo gets the render_ui tool; the markdown demo
-    // needs none (the agent writes ```a2ui fences).
-    generativeUI: { agents: ["generative_ui_tool"] },
-    a2ui: {
-      agents: a2uiAgents,
-      // Catalog used when creating a surface from a STREAMED render_a2ui call.
-      // Only the dynamic (subagent) agents stream; fixed_schema uses direct
-      // tools that carry their own catalog in the result envelope, so a single
-      // catalog id here is correct for every streaming agent.
-      defaultCatalogId: "https://a2ui.org/demos/dojo/dynamic_catalog.json",
-      ...(injectsA2UITool ? { injectA2UITool: true } : {}),
-      // Antigravity's harness parks every client-side tool until a later run
-      // answers it, so an injected render_a2ui would never resolve. Its A2UI
-      // demos render from a backend generate_a2ui tool instead. Explicit,
-      // because a page that provides a catalog turns injection on by default.
-      ...(integrationId === "antigravity" ? { injectA2UITool: false } : {}),
-    },
-  });
+  const runtime =
+    isBytePlus && identity
+      ? createBytePlusDojoRuntime(
+          getEnvVars().byteplusManagedAgentsTypescriptUrl,
+          identity,
+        )
+      : new CopilotRuntime({
+          agents:
+            integrationId === "a2a"
+              ? ({ request }) => a2aAgentsForRequest(agents, request)
+              : agents,
+          runner: new InMemoryAgentRunner(),
+          // The generative UI tool demo gets the render_ui tool; the markdown demo
+          // needs none (the agent writes ```a2ui fences).
+          generativeUI: { agents: ["generative_ui_tool"] },
+          a2ui: {
+            agents: a2uiAgents,
+            // Catalog used when creating a surface from a STREAMED render_a2ui call.
+            // Only the dynamic (subagent) agents stream; fixed_schema uses direct
+            // tools that carry their own catalog in the result envelope, so a single
+            // catalog id here is correct for every streaming agent.
+            defaultCatalogId:
+              "https://a2ui.org/demos/dojo/dynamic_catalog.json",
+            ...(injectsA2UITool ? { injectA2UITool: true } : {}),
+            // Antigravity's harness parks every client-side tool until a later run
+            // answers it, so an injected render_a2ui would never resolve. Its A2UI
+            // demos render from a backend generate_a2ui tool instead. Explicit,
+            // because a page that provides a catalog turns injection on by default.
+            ...(integrationId === "antigravity"
+              ? { injectA2UITool: false }
+              : {}),
+          },
+        });
 
   const app = createCopilotEndpointSingleRoute({
     runtime,
     basePath: `/api/copilotkit/${integrationId}`,
   });
 
-  const handler = handle(app);
-  handlerCache.set(integrationId, handler);
+  const singleHandler = handle(app);
+  const multiHandler = isBytePlus
+    ? handle(
+        createCopilotEndpoint({
+          runtime,
+          basePath: `/api/copilotkit/${integrationId}`,
+        }),
+      )
+    : undefined;
+  // V1 pages post envelopes to the root; V2 pages negotiate resource URLs.
+  const handler: ReturnType<typeof handle> = multiHandler
+    ? (request, ...args) =>
+        new URL(request.url).pathname.replace(/\/$/, "") ===
+        `/api/copilotkit/${integrationId}`
+          ? singleHandler(request, ...args)
+          : multiHandler(request, ...args)
+    : singleHandler;
+  if (isBytePlus && identity) {
+    if (byteplusHandlers.size >= 128) return null;
+    // Cache signed agents per caller, independently of runner thread ownership.
+    byteplusHandlers.set(identity.principal, {
+      handler,
+      expires: identity.expires,
+    });
+  } else {
+    handlerCache.set(integrationId, handler);
+  }
   return handler;
 }
 
 export async function POST(request: NextRequest, context: RouteParams) {
   const { integrationId } = await context.params;
-  const handler = await getHandler(integrationId);
+  let identity: ReturnType<typeof bytePlusIdentity> | undefined;
+  if (integrationId === "byteplus-managed-agents-typescript") {
+    const origin = request.headers.get("origin");
+    if (origin && origin !== new URL(request.url).origin)
+      return new Response("Origin not allowed", { status: 403 });
+    try {
+      identity = bytePlusIdentity(
+        request,
+        await bytePlusRequestThreadId(request),
+      );
+    } catch (error) {
+      if (error instanceof BytePlusIdentityError)
+        return new Response(error.message, { status: error.status });
+      return new Response(
+        "BytePlus application authentication is not configured",
+        { status: 503 },
+      );
+    }
+  }
+  const handler = await getHandler(integrationId, identity);
   if (!handler) {
-    return new Response("Integration not found", { status: 404 });
+    return integrationId === "byteplus-managed-agents-typescript"
+      ? new Response("BytePlus handler capacity reached", { status: 503 })
+      : new Response("Integration not found", { status: 404 });
   }
   const distinctId =
     request.headers.get("x-posthog-distinct-id") || "anonymous";
@@ -137,5 +219,20 @@ export async function POST(request: NextRequest, context: RouteParams) {
       integration_id: integrationId,
     },
   });
-  return ensureSseUtf8(await handler(request));
+  const response = ensureSseUtf8(await handler(request));
+  if (identity) {
+    response.headers.set("Cache-Control", "no-store");
+    for (const cookie of identity.clearCookies)
+      response.headers.append("Set-Cookie", cookie);
+  }
+  if (identity?.setCookie)
+    response.headers.append("Set-Cookie", identity.setCookie);
+  return response;
+}
+
+export async function GET(request: NextRequest, context: RouteParams) {
+  const { integrationId } = await context.params;
+  if (integrationId !== "byteplus-managed-agents-typescript")
+    return new Response("Method not allowed", { status: 405 });
+  return POST(request, context);
 }

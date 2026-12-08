@@ -1,0 +1,944 @@
+import { describe, expect, it, vi } from "vitest";
+import { lastValueFrom, toArray } from "rxjs";
+import { EventType, type BaseEvent, type Message, type RunAgentInput, type RunFinishedEvent, type Tool } from "@ag-ui/core";
+import { EventSchemas } from "@ag-ui/core/schemas";
+import { BytePlusManagedAgent, InMemorySessionStore, type ManagedAgentsTransport, type NativeEvent, type NativeStream } from "../index";
+import { AdapterError, fingerprint } from "../validation";
+import { EventQueue } from "../transport";
+
+const user = (id = "user-1", content = "Hello"): Message => ({ id, role: "user", content });
+const input = (messages: Message[] = [user()], tools: Tool[] = []): RunAgentInput => ({
+  threadId: "thread-1", runId: "run-1", messages, tools, context: [],
+});
+const collect = (agent: BytePlusManagedAgent, request = input()) => lastValueFrom(agent.run(request).pipe(toArray()));
+const finished = (events: BaseEvent[]) => events.findLast((event) => event.type === EventType.RUN_FINISHED) as RunFinishedEvent | undefined;
+const snapshot = (events: BaseEvent[]) => events.findLast((event) => event.type === EventType.MESSAGES_SNAPSHOT)?.messages as Message[];
+const deferred = () => {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+};
+
+class FakeSession implements ManagedAgentsTransport {
+  creates = 0;
+  opens = 0;
+  sends: NativeEvent[][] = [];
+  history: NativeEvent[] = [];
+  queue?: EventQueue;
+  status = "idle";
+  sequence = 0;
+  onSend: (events: NativeEvent[]) => void = () => {
+    this.emit({ type: "session.status_running" });
+    this.emit({ type: "agent.message", content: [{ type: "text", text: "Hello from BytePlus" }] });
+    this.idle();
+  };
+
+  emit(event: NativeEvent, live = true) {
+    event = { id: `native-${++this.sequence}`, created_at: "2026-12-08T00:00:00Z", ...event };
+    if (!event.type.startsWith("event_")) this.history.push(event);
+    if (event.type === "session.status_running") this.status = "running";
+    if (event.type === "session.status_idle") this.status = "idle";
+    if (live) this.queue?.push(event);
+    return event;
+  }
+
+  idle(reason = "end_turn", ids: string[] = []) {
+    this.emit({ type: "session.status_idle", stop_reason: { type: reason, ...(ids.length ? { event_ids: ids } : {}) } });
+  }
+
+  async createSession() { this.creates += 1; return { id: "sesn-test", status: "idle" }; }
+  async getSession() { return { id: "sesn-test", status: this.status }; }
+  async listEvents() { return { data: structuredClone(this.history) }; }
+  async openEvents(_id: string, options: { signal: AbortSignal }): Promise<NativeStream> {
+    this.opens += 1;
+    this.queue = new EventQueue();
+    const queue = this.queue;
+    const aborted = () => queue.end(options.signal.reason);
+    options.signal.addEventListener("abort", aborted, { once: true });
+    return {
+      ready: Promise.resolve(), events: queue,
+      close: async () => { options.signal.removeEventListener("abort", aborted); queue.end(); },
+    };
+  }
+  async sendEvents(_id: string, events: NativeEvent[]) {
+    expect(events).toHaveLength(1);
+    this.sends.push(structuredClone(events));
+    const accepted = events.map((event) => this.emit(event));
+    this.onSend(events);
+    return accepted;
+  }
+}
+
+const agentFor = (native: FakeSession, config: Partial<ConstructorParameters<typeof BytePlusManagedAgent>[0]> = {}) =>
+  new BytePlusManagedAgent({
+    managedAgentId: "agent-test", agentVersion: 1, environmentId: "env-test",
+    principalScope: "authenticated-user", transport: native, turnTimeoutMs: 2_000,
+    sessionStore: new InMemorySessionStore(), ...config,
+  });
+
+describe("BytePlus Managed Agents public behavior", () => {
+  it("reuses one session for multiple runs and emits valid AG-UI events", async () => {
+    const native = new FakeSession();
+    const agent = agentFor(native);
+    const first = await collect(agent);
+    const second = await collect(agent.clone(), { ...input([...snapshot(first), user("user-2", "Continue")]), runId: "run-2" });
+    expect(native.creates).toBe(1);
+    expect(native.sends.flat().filter((event) => event.type === "user.message")).toHaveLength(2);
+    expect(finished(second)?.outcome).toEqual({ type: "success" });
+    for (const event of [...first, ...second]) expect(EventSchemas.safeParse(event).success).toBe(true);
+  });
+
+  it("correlates preview deltas with the canonical ID and repairs mismatched text in place", async () => {
+    const native = new FakeSession();
+    native.onSend = () => {
+      native.emit({ type: "session.status_running" });
+      native.emit({ type: "event_start", id: "preview-frame", event: { type: "agent.message", id: "message-id" } });
+      native.emit({ type: "event_delta", event_id: "message-id", delta: { type: "content_delta", index: 0, content: { type: "text", text: "Provisional" } } });
+      native.emit({ type: "agent.message", id: "message-id", content: [{ type: "text", text: "Canonical" }] });
+      native.idle();
+    };
+    const events = await collect(agentFor(native));
+    expect(events.filter((event) => event.type === EventType.TEXT_MESSAGE_START)).toHaveLength(1);
+    expect(snapshot(events).filter((message) => message.role === "assistant")).toEqual([
+      { id: "byteplus:message-id", role: "assistant", content: "Canonical" },
+    ]);
+  });
+
+  it.each(["agent.message", "agent.thinking"])("ignores queued %s previews after canonical reconnect recovery", async (type) => {
+    const native = new FakeSession();
+    const open = native.openEvents.bind(native);
+    native.openEvents = async (id, options) => {
+      const stream = await open(id, options);
+      if (native.opens === 2) {
+        native.queue!.push({ type: "event_start", event: { type, id: "recovered" } });
+        native.queue!.push({ type: "event_delta", event_id: "recovered",
+          delta: { type: "content_delta", index: 0, content: { type: "text", text: "Stale preview" } } });
+        native.queue!.push({ type, id: "recovered", content: [{ type: "text", text: "Canonical" }] });
+        native.queue!.push({ type: "session.status_idle", id: "later-idle", stop_reason: { type: "end_turn" } });
+      }
+      return stream;
+    };
+    native.onSend = () => {
+      native.emit({ type: "session.status_running" });
+      native.emit({ type, id: "recovered", content: [{ type: "text", text: "Canonical" }] }, false);
+      native.queue!.end(new AdapterError("STREAM_DISCONNECTED"));
+    };
+    const events = await collect(agentFor(native, { discloseReasoning: true }));
+    expect(finished(events)?.outcome).toEqual({ type: "success" });
+    expect(snapshot(events).find((message) => message.id === "byteplus:recovered")?.content).toBe("Canonical");
+    expect(events.some((event) => event.delta === "Stale preview")).toBe(false);
+    expect(events.some((event) => [EventType.TEXT_MESSAGE_START, EventType.REASONING_START].includes(event.type))).toBe(false);
+    expect(native.sends).toHaveLength(1);
+  });
+
+  it("discloses real reasoning only when explicitly enabled", async () => {
+    const run = async (enabled: boolean) => {
+      const native = new FakeSession();
+      native.onSend = () => {
+        native.emit({ type: "session.status_running" });
+        native.emit({ type: "agent.thinking", content: [{ type: "text", text: "Reasoning from provider" }] });
+        native.emit({ type: "agent.message", content: [{ type: "text", text: "Answer" }] });
+        native.idle();
+      };
+      return collect(agentFor(native, { discloseReasoning: enabled }));
+    };
+    expect((await run(false)).some((event) => event.type === EventType.REASONING_MESSAGE_CONTENT)).toBe(false);
+    const disclosed = await run(true);
+    expect(disclosed.some((event) => event.type === EventType.REASONING_MESSAGE_CONTENT && event.delta === "Reasoning from provider")).toBe(true);
+    for (const event of disclosed) expect(EventSchemas.safeParse(event).success).toBe(true);
+  });
+
+  it("leaves frontend execution to the consumer and continues with its matching result", async () => {
+    const native = new FakeSession();
+    const tools: Tool[] = [{ name: "show_card", description: "Show a card", parameters: { type: "object" } }];
+    native.onSend = (events) => {
+      native.emit({ type: "session.status_running" });
+      if (events[0]?.type === "user.message") {
+        native.emit({ type: "agent.custom_tool_use", id: "call-1", name: "show_card", input: { title: "Real card" } });
+        native.idle("requires_action", ["call-1"]);
+      } else {
+        native.emit({ type: "agent.message", content: [{ type: "text", text: "Card result accepted" }] });
+        native.idle();
+      }
+    };
+    const agent = agentFor(native, { nativeTools: [] });
+    const first = await collect(agent, input([user()], tools));
+    expect(finished(first)?.outcome).toEqual({ type: "success", pendingToolCallIds: ["call-1"] });
+    expect(native.sends.flat().filter((event) => event.type === "user.custom_tool_result")).toHaveLength(0);
+    const second = await collect(agent, { ...input([...snapshot(first), { id: "frontend-result", role: "tool", toolCallId: "call-1", content: '{"rendered":true}' }], tools), runId: "run-2" });
+    expect(finished(second)?.outcome).toEqual({ type: "success" });
+    expect(native.sends.flat().filter((event) => event.type === "user.custom_tool_result")).toHaveLength(1);
+  });
+
+  it("drains a frontend continuation before submitting the next prompt in the same request", async () => {
+    const native = new FakeSession();
+    const tools: Tool[] = [{ name: "show_card", description: "Show a card", parameters: { type: "object" } }];
+    let continuationIdle = false;
+    native.onSend = (events) => {
+      if (events[0]?.type === "user.custom_tool_result") {
+        native.emit({ type: "session.status_running" });
+        native.emit({ type: "agent.message", content: [{ type: "text", text: "Card accepted" }] });
+        native.idle();
+        continuationIdle = true;
+      } else if (native.sends.flat().filter((event) => event.type === "user.message").length === 1) {
+        native.emit({ type: "session.status_running" });
+        native.emit({ type: "agent.custom_tool_use", id: "call-1", name: "show_card", input: {} });
+        native.idle("requires_action", ["call-1"]);
+      } else {
+        expect(continuationIdle).toBe(true);
+        native.emit({ type: "session.status_running" });
+        native.emit({ type: "agent.message", content: [{ type: "text", text: "Next prompt answered" }] });
+        native.idle();
+      }
+    };
+    const agent = agentFor(native, { nativeTools: [] });
+    const first = await collect(agent, input([user()], tools));
+    const second = await collect(agent, {
+      ...input([
+        ...snapshot(first),
+        { id: "result-1", role: "tool", toolCallId: "call-1", content: '{"rendered":true}' },
+        user("user-2", "Next prompt"),
+      ], tools),
+      runId: "run-2",
+    });
+    expect(finished(second)?.outcome).toEqual({ type: "success" });
+    expect(native.sends.flat().filter((event) => event.type === "user.custom_tool_result")).toHaveLength(1);
+    expect(native.sends.flat().filter((event) => event.type === "user.message")).toHaveLength(2);
+    expect(snapshot(second).filter((message) => message.role === "assistant" && message.content).map((message) => message.content))
+      .toEqual(["Card accepted", "Next prompt answered"]);
+  });
+
+  it("retains failed frontend results in later history without resubmitting them", async () => {
+    const native = new FakeSession();
+    const tools: Tool[] = [{ name: "show_card", description: "Show a card", parameters: { type: "object" } }];
+    native.onSend = (events) => {
+      native.emit({ type: "session.status_running" });
+      if (native.sends.length === 1) {
+        native.emit({ type: "agent.custom_tool_use", id: "call-1", name: "show_card", input: {} });
+        native.idle("requires_action", ["call-1"]);
+      } else {
+        native.emit({ type: "agent.message", content: [{ type: "text", text: events[0]?.type === "user.message" ? "Continued" : "Failure acknowledged" }] });
+        native.idle();
+      }
+    };
+    const agent = agentFor(native, { nativeTools: [] });
+    const first = await collect(agent, input([user()], tools));
+    const second = await collect(agent, input([
+      ...snapshot(first),
+      { id: "failed-result", role: "tool", toolCallId: "call-1", content: "Not rendered", error: "Renderer unavailable" },
+    ], tools));
+    const third = await collect(agent, input([...snapshot(second), user("user-2", "Continue")], tools));
+    expect(finished(third)?.outcome).toEqual({ type: "success" });
+    const results = native.sends.flat().filter((event) => event.type === "user.custom_tool_result");
+    expect(results).toHaveLength(1);
+    expect(results[0]?.is_error).toBe(true);
+    expect(snapshot(third).find((message) => message.role === "tool")?.error).toBe("The native tool reported failure.");
+  });
+
+  it("rejects duplicate message IDs before creating or submitting native work", async () => {
+    const native = new FakeSession();
+    const events = await collect(agentFor(native), input([user(), user()]));
+    expect(events.at(-1)?.code).toBe("DUPLICATE_MESSAGE_ID");
+    expect(native.creates).toBe(0);
+    expect(native.sends).toHaveLength(0);
+  });
+
+  it("rejects multiple unseen prompts before session creation or initial state validation", async () => {
+    const native = new FakeSession();
+    const store = new InMemorySessionStore();
+    const writes = vi.spyOn(store, "set");
+    const validate = vi.fn((value) => value as { counter: number });
+    const events = await collect(agentFor(native, {
+      sessionStore: store, nativeTools: [], sharedState: { initial: { counter: 0 }, validate },
+    }), input([user(), user("user-2", "Second")]));
+    expect(events.at(-1)?.code).toBe("MULTIPLE_NEW_USER_MESSAGES");
+    expect(native.creates).toBe(0);
+    expect(native.sends).toHaveLength(0);
+    expect(writes).not.toHaveBeenCalled();
+    expect(validate).not.toHaveBeenCalled();
+  });
+
+  it("rejects multiple unseen prompts before mutating state, frontend results or approval resumes", async () => {
+    const native = new FakeSession();
+    const store = new InMemorySessionStore();
+    const writes = vi.spyOn(store, "set");
+    const validate = vi.fn((value) => value as { counter: number });
+    const tools: Tool[] = [{ name: "show_card", description: "Show a card", parameters: { type: "object" } }];
+    native.onSend = () => {
+      native.emit({ type: "agent.custom_tool_use", id: "frontend", name: "show_card", input: {} });
+      native.emit({ type: "agent.tool_use", id: "approval", name: "bash", input: {}, evaluated_permission: "ask" });
+      native.idle("requires_action", ["frontend", "approval"]);
+    };
+    const agent = agentFor(native, {
+      sessionStore: store, nativeTools: [], sharedState: { initial: { counter: 0 }, validate },
+    });
+    const first = await collect(agent, input([user()], tools));
+    const key = writes.mock.calls[0]![0];
+    const before = await store.get(key);
+    const writeCount = writes.mock.calls.length;
+    const validationCount = validate.mock.calls.length;
+    const events = await collect(agent.clone(), {
+      ...input([...snapshot(first),
+        { id: "result", role: "tool", toolCallId: "frontend", content: "Rendered" },
+        user("user-2", "Second"), user("user-3", "Third"),
+      ], tools),
+      state: { counter: 9 },
+      resume: [{ interruptId: "approval", status: "resolved", payload: { allow: false } }],
+    });
+    expect(events.at(-1)?.code).toBe("MULTIPLE_NEW_USER_MESSAGES");
+    expect(native.creates).toBe(1);
+    expect(native.sends).toHaveLength(1);
+    expect(writes).toHaveBeenCalledTimes(writeCount);
+    expect(validate).toHaveBeenCalledTimes(validationCount);
+    expect(await store.get(key)).toEqual(before);
+  });
+
+  it("rejects an empty frontend tool description before native session creation", async () => {
+    const native = new FakeSession();
+    const events = await collect(agentFor(native, { nativeTools: [] }), input([user()], [{
+      name: "generate_haiku", description: "", parameters: { type: "object", properties: {} },
+    }]));
+    expect(events.at(-1)?.code).toBe("INVALID_TOOL_DESCRIPTION");
+    expect(native.creates).toBe(0);
+    expect(native.sends).toHaveLength(0);
+  });
+
+  it("interrupts on native approvals and never implicitly approves them", async () => {
+    const native = new FakeSession();
+    native.onSend = (events) => {
+      native.emit({ type: "session.status_running" });
+      if (events[0]?.type === "user.message") {
+        native.emit({ type: "agent.tool_use", id: "approval-call", name: "bash", input: { command: "echo test" }, evaluated_permission: "ask" });
+        native.idle("requires_action", ["approval-call"]);
+      } else {
+        native.emit({ type: "agent.message", content: [{ type: "text", text: "Permission denied" }] });
+        native.idle();
+      }
+    };
+    const agent = agentFor(native);
+    const first = await collect(agent);
+    expect(finished(first)?.outcome?.type).toBe("interrupt");
+    expect(native.sends.flat().some((event) => event.type === "user.tool_confirmation")).toBe(false);
+    const second = await collect(agent, { ...input(snapshot(first)), runId: "run-2", resume: [{ interruptId: "approval-call", status: "resolved", payload: { allow: false, denyMessage: "Denied by user" } }] });
+    expect(finished(second)?.outcome?.type).toBe("success");
+    expect(native.sends.flat().find((event) => event.type === "user.tool_confirmation")?.result).toBe("deny");
+    for (const event of [...first, ...second]) expect(EventSchemas.safeParse(event).success).toBe(true);
+  });
+
+  it("does not execute server tools again when accepted results are recovered after a lost receipt", async () => {
+    const native = new FakeSession();
+    const execute = vi.fn(async () => ({ value: 42 }));
+    native.onSend = (events) => {
+      native.emit({ type: "session.status_running" });
+      if (events[0]?.type === "user.message") {
+        native.emit({ type: "agent.custom_tool_use", id: "backend-call", name: "lookup", input: {} });
+        native.idle("requires_action", ["backend-call"]);
+      } else {
+        native.emit({ type: "agent.message", content: [{ type: "text", text: "42" }] });
+        native.idle();
+      }
+    };
+    const original = native.sendEvents.bind(native);
+    native.sendEvents = async (id, events) => {
+      const accepted = await original(id, events);
+      if (events[0]?.type === "user.custom_tool_result") throw new Error("lost receipt");
+      return accepted;
+    };
+    const agent = agentFor(native, { nativeTools: [], backendTools: [{
+      name: "lookup", description: "Read value", parameters: { type: "object" }, validate: (value) => value, execute,
+    }] });
+    expect((await collect(agent)).at(-1)?.type).toBe(EventType.RUN_ERROR);
+    expect(finished(await collect(agent))?.outcome?.type).toBe("success");
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves accepted backend results and cached work across a partial serial delivery failure", async () => {
+    const native = new FakeSession();
+    const execute = vi.fn(async () => ({ value: 42 }));
+    const store = new InMemorySessionStore();
+    const writes = vi.spyOn(store, "set");
+    native.onSend = (events) => {
+      native.emit({ type: "session.status_running" });
+      if (events[0]?.type === "user.message") {
+        for (const id of ["call-1", "call-2", "call-3"]) {
+          native.emit({ type: "agent.custom_tool_use", id, name: "lookup", input: {} });
+        }
+        native.idle("requires_action", ["call-1", "call-2", "call-3"]);
+      } else {
+        const remaining = ["call-1", "call-2", "call-3"].filter((id) =>
+          !native.history.some((event) => event.custom_tool_use_id === id));
+        if (remaining.length) native.idle("requires_action", remaining);
+        else {
+          native.emit({ type: "agent.message", content: [{ type: "text", text: "All three results received" }] });
+          native.idle();
+        }
+      }
+    };
+    const send = native.sendEvents.bind(native);
+    let failedResult: NativeEvent | undefined;
+    native.sendEvents = async (id, events) => {
+      if (events[0]?.custom_tool_use_id === "call-2" && !failedResult) {
+        failedResult = structuredClone(events[0]);
+        throw new Error("Second receipt unavailable");
+      }
+      return send(id, events);
+    };
+    const agent = agentFor(native, { sessionStore: store, nativeTools: [], backendTools: [{
+      name: "lookup", description: "Read value", parameters: { type: "object" }, validate: (value) => value, execute,
+    }] });
+    expect((await collect(agent)).at(-1)?.type).toBe(EventType.RUN_ERROR);
+    const saved = await store.get(writes.mock.calls.at(-1)![0]);
+    expect(saved?.pendingActions["call-1"]?.delivered).toBe(true);
+    expect(saved?.pendingActions["call-2"]?.delivered).not.toBe(true);
+    expect(saved?.pendingActions["call-3"]?.delivered).not.toBe(true);
+    expect(native.sends.flat().some((event) => event.custom_tool_use_id === "call-3")).toBe(false);
+    expect(finished(await collect(agent.clone()))?.outcome).toEqual({ type: "success" });
+    expect(execute).toHaveBeenCalledTimes(3);
+    const results = native.sends.flat().filter((event) => event.type === "user.custom_tool_result");
+    expect(results.map((event) => event.custom_tool_use_id)).toEqual(["call-1", "call-2", "call-3"]);
+    expect(results[1]).toMatchObject(failedResult!);
+  });
+
+  it("fences only the attempted approval after mixed delivery fails and deduplicates explicit resumes", async () => {
+    const native = new FakeSession();
+    const store = new InMemorySessionStore();
+    const writes = vi.spyOn(store, "set");
+    const tools: Tool[] = [{ name: "show_card", description: "Show a card", parameters: { type: "object" } }];
+    native.onSend = (events) => {
+      native.emit({ type: "session.status_running" });
+      if (events[0]?.type === "user.message") {
+        native.emit({ type: "agent.custom_tool_use", id: "front-1", name: "show_card", input: {} });
+        for (const id of ["approval-2", "approval-3"]) {
+          native.emit({ type: "agent.tool_use", id, name: "bash", input: { command: "echo test" }, evaluated_permission: "ask" });
+        }
+        native.idle("requires_action", ["front-1", "approval-2", "approval-3"]);
+      } else if (events[0]?.tool_use_id === "approval-3") {
+        native.emit({ type: "agent.message", content: [{ type: "text", text: "Both denied" }] });
+        native.idle();
+      } else native.idle("requires_action", ["approval-2", "approval-3"]);
+    };
+    const send = native.sendEvents.bind(native);
+    const attempts: NativeEvent[] = [];
+    native.sendEvents = async (id, events) => {
+      attempts.push(...structuredClone(events));
+      if (events[0]?.tool_use_id === "approval-2") throw new Error("Approval receipt unavailable");
+      return send(id, events);
+    };
+    const agent = agentFor(native, { sessionStore: store, nativeTools: [] });
+    const first = await collect(agent, input([user()], tools));
+    const continuation = {
+      ...input([...snapshot(first), { id: "front-result", role: "tool" as const, toolCallId: "front-1", content: "Rendered" }], tools),
+      resume: ["approval-2", "approval-3", "approval-3"].map((id) => ({
+        interruptId: id, status: "resolved" as const, payload: { allow: false },
+      })),
+    };
+    expect((await collect(agent, continuation)).at(-1)?.type).toBe(EventType.RUN_ERROR);
+    const saved = await store.get(writes.mock.calls.at(-1)![0]);
+    expect(saved?.pendingActions["front-1"]?.delivered).toBe(true);
+    expect(saved?.pendingActions["approval-2"]?.deliveryAmbiguous).toBe(true);
+    expect(saved?.pendingActions["approval-3"]?.deliveryAmbiguous).not.toBe(true);
+    expect(attempts.some((event) => event.tool_use_id === "approval-3")).toBe(false);
+    expect((await collect(agent.clone(), continuation)).at(-1)?.code).toBe("APPROVAL_DELIVERY_AMBIGUOUS");
+    // A late canonical echo resolves the uncertain receipt without another decision write.
+    native.emit(saved!.pendingActions["approval-2"]!.result!, false);
+    native.emit({ type: "session.status_idle", stop_reason: { type: "requires_action", event_ids: ["approval-3"] } }, false);
+    expect(finished(await collect(agent.clone(), continuation))?.outcome).toEqual({ type: "success" });
+    expect(attempts.filter((event) => event.type === "user.tool_confirmation").map((event) => event.tool_use_id))
+      .toEqual(["approval-2", "approval-3"]);
+    expect(attempts.filter((event) => event.type === "user.tool_confirmation").every((event) => event.result === "deny")).toBe(true);
+  });
+
+  it.each(["empty", "wrong-call", "duplicate"])("rejects a %s injected tool receipt instead of finishing delivery", async (kind) => {
+    const native = new FakeSession();
+    const tools: Tool[] = [{ name: "show_card", description: "Show a card", parameters: { type: "object" } }];
+    native.onSend = () => {
+      native.emit({ type: "agent.custom_tool_use", id: "call-1", name: "show_card", input: {} });
+      native.idle("requires_action", ["call-1"]);
+    };
+    const agent = agentFor(native, { nativeTools: [] });
+    const first = await collect(agent, input([user()], tools));
+    native.sendEvents = async (_id, events) => kind === "empty" ? [] :
+      kind === "duplicate" ? [events[0]!, events[0]!] : [{ ...events[0]!, custom_tool_use_id: "another-call" }];
+    const events = await collect(agent, input([
+      ...snapshot(first), { id: "result-1", role: "tool", toolCallId: "call-1", content: "Rendered" },
+    ], tools));
+    expect(events.at(-1)?.code).toBe("INVALID_ACCEPTANCE_RECEIPT");
+    expect(finished(events)).toBeUndefined();
+  });
+
+  it("recovers dropped SSE with stream-first history and no duplicate input submission", async () => {
+    const native = new FakeSession();
+    native.onSend = () => {
+      native.emit({ type: "session.status_running" });
+      native.emit({ type: "agent.message", content: [{ type: "text", text: "Recovered answer" }] }, false);
+      native.emit({ type: "session.status_idle", stop_reason: { type: "end_turn" } }, false);
+      native.queue!.end(new AdapterError("STREAM_DISCONNECTED"));
+    };
+    const events = await collect(agentFor(native));
+    expect(native.opens).toBe(2);
+    expect(native.sends.flat().filter((event) => event.type === "user.message")).toHaveLength(1);
+    expect(finished(events)?.outcome?.type).toBe("success");
+    expect(snapshot(events).filter((message) => message.role === "assistant")).toHaveLength(1);
+  });
+
+  it("emits cancellation only after native interruption is accepted and idle is observed", async () => {
+    const native = new FakeSession();
+    native.onSend = (events) => {
+      if (events[0]?.type === "user.interrupt") native.idle();
+      else native.emit({ type: "session.status_running" });
+    };
+    const agent = agentFor(native);
+    const events: BaseEvent[] = [];
+    await new Promise<void>((resolve) => {
+      agent.run(input()).subscribe({
+        next: (event) => {
+          events.push(event);
+          if (event.type === EventType.MESSAGES_SNAPSHOT && native.status === "running") agent.abortRun();
+        },
+        complete: resolve,
+      });
+      void vi.waitFor(() => expect(native.status).toBe("running")).then(() => agent.abortRun());
+    });
+    expect(native.sends.flat().some((event) => event.type === "user.interrupt")).toBe(true);
+    expect(finished(events)?.outcome?.type).toBe("cancelled");
+  });
+
+  it("rejects edited user history and preserves the existing session", async () => {
+    const native = new FakeSession();
+    const agent = agentFor(native);
+    await collect(agent);
+    const events = await collect(agent, input([user("user-1", "Changed history")]));
+    expect(events.at(-1)?.code).toBe("HISTORY_EDIT_UNSUPPORTED");
+    expect(native.creates).toBe(1);
+    expect(native.sends).toHaveLength(1);
+  });
+
+  it("rejects unknown terminal reasons instead of reporting success", async () => {
+    const native = new FakeSession();
+    native.onSend = () => { native.emit({ type: "session.status_running" }); native.idle("unknown_reason"); };
+    const events = await collect(agentFor(native));
+    expect(events.at(-1)?.code).toBe("UNKNOWN_STOP_REASON");
+    expect(finished(events)).toBeUndefined();
+  });
+
+  it("does not lose a fatal historical event after a failed reconciliation", async () => {
+    const native = new FakeSession();
+    native.onSend = () => {
+      native.emit({ type: "session.error", error: { message: "native failure" } }, false);
+      native.queue!.end(new AdapterError("STREAM_DISCONNECTED"));
+    };
+    const agent = agentFor(native);
+    expect((await collect(agent)).at(-1)?.code).toBe("PROVIDER_TURN_ERROR");
+    expect((await collect(agent)).at(-1)?.code).toBe("PROVIDER_TURN_ERROR");
+    expect(native.sends).toHaveLength(1);
+  });
+
+  it("keeps child history attributed to its native invocation", async () => {
+    const native = new FakeSession();
+    const original = native.listEvents.bind(native);
+    native.listEvents = async (...args: unknown[]) => {
+      const scope = args[1] as { threadId?: string } | undefined;
+      return scope?.threadId ? { data: [{
+        type: "agent.message", id: "child-message", session_thread_id: "child",
+        turn_id: "child-turn", content: [{ type: "text", text: "Child answer" }],
+      }] } : original();
+    };
+    native.onSend = () => {
+      native.emit({ type: "session.thread_created", session_thread_id: "main", agent_name: "main" });
+      native.emit({ type: "session.thread_created", session_thread_id: "child", parent_thread_id: "main", agent_name: "Self" });
+      native.emit({ type: "session.thread_status_running", session_thread_id: "child", turn_id: "child-turn", agent_name: "Self" });
+      native.emit({ type: "session.thread_status_idle", session_thread_id: "child", stop_reason: { type: "end_turn" } });
+      native.idle();
+    };
+    const events = await collect(agentFor(native));
+    expect(finished(events)?.outcome?.type).toBe("success");
+    expect(snapshot(events).find((message) => message.id === "byteplus:child-message")?.subagentRunId).toBe("byteplus-child:child:child-turn");
+    for (const event of events) expect(EventSchemas.safeParse(event).success).toBe(true);
+  });
+
+  it("commits validated state and rejects stale revisions without altering state", async () => {
+    const native = new FakeSession();
+    const store = new InMemorySessionStore();
+    const writes: unknown[] = [];
+    const original = store.set.bind(store);
+    store.set = async (key, record) => { writes.push(structuredClone(record.state)); await original(key, record); };
+    native.onSend = (events) => {
+      native.emit({ type: "session.status_running" });
+      if (events[0]?.type === "user.message") {
+        native.emit({ type: "agent.custom_tool_use", id: "commit", name: "ag_ui_commit_state", input: { state: { counter: 7 }, revision: 0 } });
+        native.idle("requires_action", ["commit"]);
+      } else {
+        native.emit({ type: "agent.custom_tool_use", id: "stale", name: "ag_ui_commit_state", input: { state: { counter: 9 }, revision: 0 } });
+        native.idle("requires_action", ["stale"]);
+      }
+    };
+    const events = await collect(agentFor(native, { nativeTools: [], sessionStore: store, sharedState: {
+      initial: { counter: 1 }, validate: (value) => value as { counter: number },
+    } }));
+    expect(events.at(-1)?.code).toBe("STATE_REVISION_CONFLICT");
+    expect(writes.at(-1)).toEqual({ counter: 7 });
+    expect(events.findLast((event) => event.type === EventType.STATE_SNAPSHOT)?.snapshot).toEqual({ counter: 7 });
+  });
+
+  it("recovers artifact metadata after a local reader disconnect", async () => {
+    const native = new FakeSession();
+    native.onSend = () => {
+      native.emit({ type: "agent.message", id: "report", content: [{ type: "text", text: "Report created" }] }, false);
+      native.emit({ type: "session.status_idle", stop_reason: { type: "end_turn" } }, false);
+      native.queue!.end(new AdapterError("STREAM_DISCONNECTED"));
+    };
+    const events = await collect(agentFor(native, { resolveArtifacts: async (event) => event.id === "report" ?
+      [{ id: "artifact", url: "/artifacts/report" }] : [] }));
+    expect(finished(events)?.outcome?.type).toBe("success");
+    expect(events.findLast((event) => event.type === EventType.CUSTOM && event.name === "byteplus.artifacts")?.value)
+      .toEqual({ artifacts: [{ id: "artifact", url: "/artifacts/report" }] });
+  });
+
+  it("interrupts native work while aborting an uncooperative backend handler", async () => {
+    const native = new FakeSession();
+    let executeStarted!: () => void;
+    const started = new Promise<void>((resolve) => { executeStarted = resolve; });
+    native.onSend = (events) => {
+      if (events[0]?.type === "user.interrupt") { native.idle(); return; }
+      native.emit({ type: "agent.custom_tool_use", id: "waiting", name: "wait", input: {} });
+      native.idle("requires_action", ["waiting"]);
+    };
+    const agent = agentFor(native, { nativeTools: [], backendTools: [{
+      name: "wait", description: "Wait", parameters: { type: "object" }, validate: (input) => input,
+      execute: () => { executeStarted(); return new Promise(() => {}); },
+    }] });
+    const running = collect(agent);
+    await started;
+    agent.abortRun();
+    const events = await running;
+    expect(finished(events)?.outcome?.type).toBe("cancelled");
+    expect(native.sends.flat().some((event) => event.type === "user.custom_tool_result")).toBe(false);
+  });
+
+  it("does not report cancellation when a user write has no receipt yet", async () => {
+    const native = new FakeSession();
+    native.onSend = () => native.emit({ type: "session.status_running" });
+    let submitted!: () => void;
+    let receipt!: () => void;
+    const pending = new Promise<void>((resolve) => { submitted = resolve; });
+    const released = new Promise<void>((resolve) => { receipt = resolve; });
+    const original = native.sendEvents.bind(native);
+    native.sendEvents = async (id, events) => {
+      const accepted = await original(id, events);
+      submitted();
+      await released;
+      return accepted;
+    };
+    const agent = agentFor(native);
+    const running = collect(agent);
+    await pending;
+    agent.abortRun();
+    receipt();
+    const events = await running;
+    expect(events.at(-1)?.code).toBe("CANCELLATION_DURING_DELIVERY");
+    expect(finished(events)).toBeUndefined();
+    expect(native.sends).toHaveLength(1);
+  });
+
+  it.each(["before-commit", "after-commit"])(
+    "rolls back an unattempted prompt when stopped during its pending save %s",
+    async (phase) => {
+      const native = new FakeSession();
+      const store = new InMemorySessionStore();
+      const agent = agentFor(native, { sessionStore: store });
+      const first = await collect(agent);
+      const key = fingerprint(["authenticated-user", "agent-test", "thread-1"]);
+      const before = (await store.get(key))!;
+      const reached = deferred();
+      const release = deferred();
+      const set = store.set.bind(store);
+      let pause = true;
+      store.set = async (key, record) => {
+        if (pause && record.messageLedger["user-2"]?.status === "pending") {
+          pause = false;
+          if (phase === "after-commit") await set(key, record);
+          reached.resolve();
+          await release.promise;
+        }
+        await set(key, record);
+      };
+      const retry = { ...input([...snapshot(first), user("user-2", "Continue")]), runId: "run-2" };
+      const running = collect(agent, retry);
+      await reached.promise;
+      agent.abortRun();
+      release.resolve();
+      const events = await running;
+      expect(finished(events)?.outcome).toEqual({ type: "cancelled" });
+      expect(native.creates).toBe(1);
+      expect(native.sends).toHaveLength(1);
+      const rolledBack = (await store.get(key))!;
+      expect(rolledBack.sessionId).toBe(before.sessionId);
+      expect(rolledBack.messageLedger).toEqual(before.messageLedger);
+      expect(rolledBack.messages).toEqual(before.messages);
+      expect(rolledBack.active).toBe(before.active);
+      expect(rolledBack.lastIdle).toEqual(before.lastIdle);
+
+      const retried = await collect(agent.clone(), retry);
+      expect(finished(retried)?.outcome).toEqual({ type: "success" });
+      expect(snapshot(retried).filter((message) => message.id === "user-2")).toEqual([user("user-2", "Continue")]);
+      expect(finished(await collect(agent.clone(), retry))?.outcome).toEqual({ type: "success" });
+      expect(native.creates).toBe(1);
+      expect(native.sends.flat().map((event) => event.content)).toEqual([
+        [{ type: "text", text: "Hello" }], [{ type: "text", text: "Continue" }],
+      ]);
+      expect((await store.get(key))?.messageLedger["user-2"]?.status).toBe("accepted");
+    },
+  );
+
+  it("keeps an uncertain prompt fenced when Stop follows an actual sendEvents invocation", async () => {
+    const native = new FakeSession();
+    const store = new InMemorySessionStore();
+    const agent = agentFor(native, { sessionStore: store });
+    const first = await collect(agent);
+    const submitted = deferred();
+    const release = deferred();
+    const send = vi.spyOn(native, "sendEvents").mockImplementationOnce(async () => {
+      submitted.resolve();
+      await release.promise;
+      throw new Error("User-message receipt unavailable");
+    });
+    const retry = { ...input([...snapshot(first), user("user-2", "Continue")]), runId: "run-2" };
+    const running = collect(agent, retry);
+    await submitted.promise;
+    agent.abortRun();
+    release.resolve();
+    const events = await running;
+    expect(events.at(-1)?.code).toBe("CANCELLATION_DURING_DELIVERY");
+    expect(finished(events)).toBeUndefined();
+    const record = (await store.get(fingerprint(["authenticated-user", "agent-test", "thread-1"])))!;
+    expect(record.sessionId).toBe("sesn-test");
+    expect(record.messageLedger["user-2"]?.status).toBe("ambiguous");
+    expect(record.messages.filter((message) => message.id === "user-2")).toEqual([user("user-2", "Continue")]);
+    expect((await collect(agent.clone(), retry)).at(-1)?.code).toBe("USER_MESSAGE_DELIVERY_AMBIGUOUS");
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[1]?.[0]?.type).toBe("user.message");
+    expect(native.creates).toBe(1);
+  });
+
+  it.each(["creation", "prompt"])(
+    "reports failed %s rollback persistence instead of claiming cancellation",
+    async (phase) => {
+      const native = new FakeSession();
+      const store = new InMemorySessionStore();
+      const agent = agentFor(native, { sessionStore: store });
+      const first = phase === "prompt" ? await collect(agent) : [];
+      const key = fingerprint(["authenticated-user", "agent-test", "thread-1"]);
+      const reached = deferred();
+      const release = deferred();
+      const set = store.set.bind(store);
+      let fenced = false;
+      store.set = async (key, record) => {
+        const pending = phase === "creation" ? record.creationAttempted === true :
+          record.messageLedger["user-2"]?.status === "pending";
+        if (!fenced && pending) {
+          fenced = true;
+          await set(key, record);
+          reached.resolve();
+          await release.promise;
+          return;
+        }
+        if (fenced) throw new Error("Private storage failure");
+        await set(key, record);
+      };
+      const request = phase === "prompt" ?
+        input([...snapshot(first), user("user-2", "Continue")]) : input();
+      const running = collect(agent, request);
+      await reached.promise;
+      agent.abortRun();
+      release.resolve();
+      const events = await running;
+      expect(events.at(-1)?.code).toBe("PERSISTENCE_CHECKPOINT_FAILED");
+      expect(JSON.stringify(events)).not.toContain("Private storage failure");
+      expect(finished(events)).toBeUndefined();
+      expect(native.sends).toHaveLength(phase === "prompt" ? 1 : 0);
+      expect(native.creates).toBe(phase === "prompt" ? 1 : 0);
+      store.set = set;
+      const persisted = (await store.get(key))!;
+      expect(phase === "creation" ? persisted.creationAttempted :
+        persisted.messageLedger["user-2"]?.status).toBe(phase === "creation" ? true : "pending");
+      expect((await collect(agent.clone(), request)).at(-1)?.code).toBe(phase === "creation" ?
+        "SESSION_CREATION_AMBIGUOUS" : "USER_MESSAGE_DELIVERY_AMBIGUOUS");
+      expect(native.sends).toHaveLength(phase === "prompt" ? 1 : 0);
+    },
+  );
+
+  it("does not create another session after an ambiguous creation response", async () => {
+    const native = new FakeSession();
+    native.createSession = async () => {
+      native.creates += 1;
+      throw new Error("Receipt lost after native creation");
+    };
+    const agent = agentFor(native);
+    expect((await collect(agent)).at(-1)?.type).toBe(EventType.RUN_ERROR);
+    expect((await collect(agent)).at(-1)?.code).toBe("SESSION_CREATION_AMBIGUOUS");
+    expect(native.creates).toBe(1);
+    expect(native.sends).toHaveLength(0);
+  });
+
+  it.each(["started", "store-get", "store-set-before-commit", "store-set-after-commit"])(
+    "allows retry without a creation ambiguity fence when cancelled during %s",
+    async (phase) => {
+      const native = new FakeSession();
+      const store = new InMemorySessionStore();
+      const reached = deferred();
+      const release = deferred();
+      const get = store.get.bind(store);
+      const set = store.set.bind(store);
+      let pause = true;
+      if (phase === "store-get") {
+        store.get = async (key) => {
+          if (pause) { pause = false; reached.resolve(); await release.promise; }
+          return get(key);
+        };
+      } else if (phase.startsWith("store-set")) {
+        store.set = async (key, record) => {
+          if (pause) {
+            pause = false;
+            if (phase === "store-set-after-commit") await set(key, record);
+            reached.resolve();
+            await release.promise;
+          }
+          await set(key, record);
+        };
+      }
+      const agent = agentFor(native, { sessionStore: store });
+      const events: BaseEvent[] = [];
+      const running = new Promise<void>((resolve) => {
+        agent.run(input()).subscribe({
+          next: (event) => {
+            events.push(event);
+            if (phase === "started" && event.type === EventType.RUN_STARTED) { agent.abortRun(); reached.resolve(); }
+          },
+          complete: resolve,
+        });
+      });
+      await reached.promise;
+      agent.abortRun();
+      release.resolve();
+      await running;
+      expect(finished(events)?.outcome).toEqual({ type: "cancelled" });
+      expect(native.creates).toBe(0);
+      expect(native.sends).toHaveLength(0);
+      const key = fingerprint(["authenticated-user", "agent-test", "thread-1"]);
+      const pending = await get(key);
+      if (phase.startsWith("store-set")) expect(pending).toMatchObject({ creationPending: true, creationAttempted: false });
+      else expect(pending).toBeUndefined();
+      expect(finished(await collect(agent.clone()))?.outcome).toEqual({ type: "success" });
+      expect(native.creates).toBe(1);
+      expect(native.sends).toHaveLength(1);
+    },
+  );
+
+  it("keeps legacy pending creation records fenced without an attempted flag", async () => {
+    const native = new FakeSession();
+    const store = new InMemorySessionStore();
+    native.createSession = async () => { native.creates += 1; throw new Error("Lost receipt"); };
+    const agent = agentFor(native, { sessionStore: store });
+    await collect(agent);
+    const key = fingerprint(["authenticated-user", "agent-test", "thread-1"]);
+    const record = (await store.get(key))!;
+    delete record.creationAttempted;
+    await store.set(key, record);
+    expect((await collect(agent.clone())).at(-1)?.code).toBe("SESSION_CREATION_AMBIGUOUS");
+    expect(native.creates).toBe(1);
+  });
+
+  it("preserves the creation ambiguity fence when cancellation follows an actual transport invocation", async () => {
+    const native = new FakeSession();
+    const store = new InMemorySessionStore();
+    const submitted = deferred();
+    const release = deferred();
+    native.createSession = async () => {
+      native.creates += 1;
+      submitted.resolve();
+      await release.promise;
+      throw new Error("Creation receipt unavailable");
+    };
+    const agent = agentFor(native, { sessionStore: store });
+    const running = collect(agent);
+    await submitted.promise;
+    agent.abortRun();
+    release.resolve();
+    const events = await running;
+    expect(events.at(-1)?.code).toBe("CANCELLATION_DURING_DELIVERY");
+    expect(finished(events)).toBeUndefined();
+    const record = await store.get(fingerprint(["authenticated-user", "agent-test", "thread-1"]));
+    expect(record).toMatchObject({ sessionId: "", creationPending: true, creationAttempted: true });
+    expect((await collect(agent.clone())).at(-1)?.code).toBe("SESSION_CREATION_AMBIGUOUS");
+    expect(native.creates).toBe(1);
+    expect(native.sends).toHaveLength(0);
+  });
+
+  it("clears stale idle on a recovered uncertain user echo and waits for its later terminal", async () => {
+    const native = new FakeSession();
+    const store = new InMemorySessionStore();
+    const agent = agentFor(native, { sessionStore: store });
+    const first = await collect(agent);
+    const send = native.sendEvents.bind(native);
+    let uncertain: NativeEvent | undefined;
+    native.sendEvents = async (id, events) => {
+      uncertain = native.emit(events[0]!, false);
+      native.sends.push(structuredClone(events));
+      throw new Error("Receipt unavailable before status_running");
+    };
+    const retry = input([...snapshot(first), user("user-2", "Continue")]);
+    expect((await collect(agent.clone(), retry)).at(-1)?.type).toBe(EventType.RUN_ERROR);
+    // Recovery must not submit another prompt using the previous turn's idle.
+    expect((await collect(agent.clone(), input([...retry.messages, user("user-3", "Too soon")]))).at(-1)?.code)
+      .toBe("SESSION_REQUIRES_CONTINUATION");
+    native.sendEvents = send;
+    const recovered = deferred();
+    const events: BaseEvent[] = [];
+    let completed = false;
+    const running = new Promise<void>((resolve) => {
+      agent.clone().run(retry).subscribe({
+        next: (event) => { events.push(event); if (event.type === EventType.MESSAGES_SNAPSHOT) recovered.resolve(); },
+        complete: () => { completed = true; resolve(); },
+      });
+    });
+    await recovered.promise;
+    const record = await store.get(fingerprint(["authenticated-user", "agent-test", "thread-1"]));
+    expect(record?.messageLedger["user-2"]).toMatchObject({ status: "accepted", event: { id: uncertain!.id } });
+    expect(record?.active).toBe(true);
+    expect(record?.lastIdle).toBeUndefined();
+    expect(completed).toBe(false);
+    expect(finished(events)).toBeUndefined();
+    native.emit({ type: "agent.message", content: [{ type: "text", text: "Later answer" }] });
+    native.idle();
+    await running;
+    expect(finished(events)?.outcome).toEqual({ type: "success" });
+    expect(native.sends).toHaveLength(2);
+    expect(snapshot(events).find((message) => message.content === "Later answer")).toBeDefined();
+  });
+
+  it("blocks new work until history confirms an uncertain user-message write", async () => {
+    const native = new FakeSession();
+    const send = native.sendEvents.bind(native);
+    let uncertain: NativeEvent | undefined;
+    native.sendEvents = async (id, events) => {
+      if (!uncertain) {
+        uncertain = structuredClone(events[0]);
+        throw new Error("User-message acceptance unknown");
+      }
+      return send(id, events);
+    };
+    const agent = agentFor(native);
+    expect((await collect(agent)).at(-1)?.type).toBe(EventType.RUN_ERROR);
+    const next = input([user(), user("user-2", "Continue")]);
+    expect((await collect(agent.clone(), next)).at(-1)?.code).toBe("USER_MESSAGE_DELIVERY_AMBIGUOUS");
+    expect(native.creates).toBe(1);
+    expect(native.sends).toHaveLength(0);
+
+    // A late persisted echo confirms the original write, without resubmission.
+    native.emit(uncertain!, false);
+    native.emit({ type: "session.status_idle", stop_reason: { type: "end_turn" } }, false);
+    expect(finished(await collect(agent.clone(), next))?.outcome).toEqual({ type: "success" });
+    expect(native.sends.flat().filter((event) => event.type === "user.message")).toHaveLength(1);
+    expect(native.sends[0]?.[0]?.content).toEqual([{ type: "text", text: "Continue" }]);
+  });
+});

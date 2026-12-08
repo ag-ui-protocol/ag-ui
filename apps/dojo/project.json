@@ -1,0 +1,35 @@
+{
+  "name": "demo-viewer",
+  "targets": {
+    "test:byteplus-dojo": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": [
+        { "projects": ["@ag-ui/byteplus-managed-agents"], "target": "build" }
+      ],
+      "options": {
+        "cwd": "apps/dojo",
+        "env": {
+          "COPILOTKIT_TELEMETRY_DISABLED": "true"
+        },
+        "command": "pnpm exec tsx --tsconfig e2e/tsconfig.byteplus-managed-agents.json --test e2e/byteplus-managed-agents-dojo.test.ts"
+      }
+    },
+    "check:byteplus-dojo-types": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "options": {
+        "cwd": "apps/dojo",
+        "command": "pnpm exec tsc -p e2e/tsconfig.byteplus-managed-agents.json"
+      }
+    },
+    "lint:byteplus-dojo": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "options": {
+        "cwd": "apps/dojo",
+        "command": "pnpm exec eslint src/lib/byteplus-managed-agents.ts src/lib/byteplus-stop.ts src/components/byteplus-chat.tsx src/components/byteplus-approval.tsx e2e/byteplus-managed-agents-dojo.test.ts e2e/byteplus-managed-agents-fake.ts e2e/test-isolation-helper.ts e2e/tests/byteplusManagedAgentsTypescriptTests/features.spec.ts e2e/tests/byteplusManagedAgentsTypescriptTests/features.live.spec.ts 'src/app/api/copilotkit/[integrationId]/[[...slug]]/route.ts' 'src/app/[integrationId]/feature/(v2)/agentic_chat/page.tsx' 'src/app/[integrationId]/feature/(v2)/backend_tool_rendering/page.tsx' 'src/app/[integrationId]/feature/(v2)/tool_based_generative_ui/page.tsx' 'src/app/[integrationId]/feature/(v2)/shared_state/page.tsx'"
+      }
+    }
+  }
+}

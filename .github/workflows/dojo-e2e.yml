@@ -227,6 +227,84 @@ jobs:
         working-directory: apps/dojo/e2e
         run: pnpm check:adk-js-e2e-types
 
+  byteplus-managed-agents-fake:
+    name: dojo / byteplus-managed-agents-fake
+    # Source-only CI; published-mode mapping does not enroll this job.
+    if: ${{ !inputs.published }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NX_DAEMON: "false"
+      NX_TASK_TARGET_PROJECT: demo-viewer
+      COPILOTKIT_TELEMETRY_DISABLED: "true"
+      BYTEPLUS_MANAGED_AGENTS_FAKE: "1"
+      BYTEPLUS_BROWSER_LIVE_TESTS: "0"
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: ".node-version"
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          version: 10.33.4
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Install browser test dependencies
+        working-directory: apps/dojo/e2e
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Build BytePlus Managed Agents integration
+        run: pnpm exec nx run @ag-ui/byteplus-managed-agents:build
+
+      - name: Validate BytePlus package exports
+        run: pnpm exec nx run @ag-ui/byteplus-managed-agents:test:exports
+
+      - name: Run BytePlus package regressions and typecheck
+        run: pnpm exec nx run-many -p @ag-ui/byteplus-managed-agents -t test,typecheck
+
+      - name: Type-check BytePlus Dojo and native HTTP fake tests
+        run: pnpm exec nx run demo-viewer:check:byteplus-dojo-types
+
+      - name: Lint BytePlus Dojo changes
+        run: pnpm exec nx run demo-viewer:lint:byteplus-dojo
+
+      - name: Run BytePlus identity and Stop regressions
+        run: pnpm exec nx run demo-viewer:test:byteplus-dojo
+
+      - name: Run launcher and published-mode regressions
+        run: pnpm exec nx run demo-viewer:test:published-mode -- scripts/launchers.test.js scripts/check-protocol-locks.test.js
+
+      - name: Run BytePlus native HTTP fake tests
+        run: pnpm exec nx exec -- pnpm --dir "$PWD/apps/dojo" exec tsx --tsconfig e2e/tsconfig.byteplus-managed-agents.json --test e2e/byteplus-managed-agents-fake.test.ts
+
+      - name: Install Chromium
+        working-directory: apps/dojo/e2e
+        run: pnpm exec playwright install chromium
+
+      # The default launcher selects features.spec.ts, never *.live.spec.ts,
+      # and owns startup and cleanup of its local fake services.
+      - name: Run BytePlus deterministic browser tests
+        run: pnpm exec nx exec -- node "$PWD/apps/dojo/scripts/test-byteplus-managed-agents.js"
+
+      - name: Upload BytePlus browser traces
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: byteplus-managed-agents-fake-playwright-traces
+          path: |
+            apps/dojo/e2e/test-results/**/*
+            apps/dojo/e2e/playwright-report/**/*
+          retention-days: 7
+
   dojo:
     name: dojo / ${{ matrix.suite }}
     needs: check-generated-files

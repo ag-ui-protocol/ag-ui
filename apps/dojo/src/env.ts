@@ -30,6 +30,7 @@ type envVars = {
   claudeManagedAgentsDotnetUrl: string;
   claudeManagedAgentsPythonUrl: string;
   claudeManagedAgentsTypescriptUrl: string;
+  byteplusManagedAgentsTypescriptUrl: string;
   langroidUrl: string;
   cloudflareAgentsUrl: string;
   watsonxRegion: string;
@@ -107,6 +108,9 @@ export default function getEnvVars(): envVars {
     claudeManagedAgentsTypescriptUrl:
       process.env.CLAUDE_MANAGED_AGENTS_TYPESCRIPT_URL ||
       "http://localhost:8024",
+    byteplusManagedAgentsTypescriptUrl:
+      process.env.BYTEPLUS_MANAGED_AGENTS_TYPESCRIPT_URL ||
+      "http://localhost:8032",
     langroidUrl: process.env.LANGROID_URL || "http://localhost:8021",
     cloudflareAgentsUrl:
       process.env.CLOUDFLARE_AGENTS_URL || "http://localhost:8030",

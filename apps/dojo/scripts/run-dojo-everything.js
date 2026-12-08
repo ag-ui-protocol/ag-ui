@@ -3,6 +3,7 @@
 const { execSync } = require("child_process");
 const path = require("path");
 const concurrently = require("concurrently");
+const { randomBytes } = require("node:crypto");
 
 // 1.2.3: the in-memory dev server provisions persistence itself, so graphs no
 // longer need to compile their own checkpointer for threads.getState (1.1.13
@@ -35,7 +36,7 @@ Usage: node run-dojo-everything.js [options]
 
 Options:
   --dry-run       Show what would be started without actually running
-  --only list     Comma-separated services to include (defaults to all)
+  --only list     Comma-separated services to include (defaults to configured services)
   --exclude list  Comma-separated services to exclude
   --help, -h      Show this help message
 
@@ -58,6 +59,39 @@ const middlewaresRoot = path.join(gitRoot, "middlewares");
 // sync with apps/dojo/e2e/aimock-setup.ts, which reads the same env var) so
 // parallel worktrees / runs don't collide on one aimock port.
 const AIMOCK_PORT = Number(process.env.AIMOCK_PORT) || 5555;
+const byteplusFake = process.env.BYTEPLUS_MANAGED_AGENTS_FAKE === "1";
+const byteplusAuthSecret = process.env.BYTEPLUS_DOJO_AUTH_SECRET ||
+  (byteplusFake ? randomBytes(32).toString("base64url") : undefined);
+const byteplusAuthEnv = byteplusAuthSecret ? { BYTEPLUS_DOJO_AUTH_SECRET: byteplusAuthSecret } : {};
+const byteplusFakeIds = Object.fromEntries([
+  "agentic_chat", "tool_based_generative_ui", "backend_tool_rendering", "human_in_the_loop", "shared_state",
+].map((feature) => [feature, `agent_byteplus_fake_${feature}`]));
+
+function byteplusConfigurationProblems() {
+  const problems = [];
+  if (!byteplusAuthSecret || byteplusAuthSecret.length < 32)
+    problems.push("BYTEPLUS_DOJO_AUTH_SECRET (at least 32 characters)");
+  if (byteplusFake) return problems;
+  for (const key of ["ARK_API_KEY", "BYTEPLUS_ENVIRONMENT_ID"]) {
+    if (!process.env[key]?.trim()) problems.push(key);
+  }
+  let ids;
+  try {
+    ids = JSON.parse(process.env.BYTEPLUS_MANAGED_AGENT_IDS || "{}");
+  } catch {
+    // JSON parser errors can include the supplied configuration; report names only.
+  }
+  const features = Object.keys(byteplusFakeIds).filter(
+    (feature) => feature !== "shared_state" || process.env.BYTEPLUS_ENABLE_SHARED_STATE === "1",
+  );
+  if (!ids || typeof ids !== "object" || Array.isArray(ids) ||
+      !features.some((feature) => typeof ids[feature] === "string" && ids[feature]) ||
+      features.some((feature) => ids[feature] !== undefined &&
+        (typeof ids[feature] !== "string" || !ids[feature]))) {
+    problems.push("BYTEPLUS_MANAGED_AGENT_IDS (enabled feature IDs)");
+  }
+  return problems;
+}
 
 // Claude Managed Agents example servers. With ANTHROPIC_API_KEY set they
 // provision real managed agents (setup) and talk to the real API. Keyless —
@@ -397,6 +431,24 @@ const ALL_SERVICES = {
       },
     },
   ],
+  "byteplus-managed-agents-typescript": [
+    {
+      command: "pnpm exec tsx examples/server.ts",
+      name: "BytePlus Managed Agents (TypeScript)",
+      cwd: path.join(integrationsRoot, "byteplus-managed-agents/typescript"),
+      env: {
+        HOST: "127.0.0.1", PORT: 8032,
+        ...byteplusAuthEnv,
+        ...(byteplusFake ? {
+          ARK_API_KEY: "byteplus-local-session-fake",
+          BYTEPLUS_MANAGED_AGENTS_BASE_URL: `http://localhost:${AIMOCK_PORT}/byteplus/api/v3`,
+          BYTEPLUS_MANAGED_AGENT_IDS: JSON.stringify(byteplusFakeIds),
+          BYTEPLUS_ENVIRONMENT_ID: "env_byteplus_fake",
+          BYTEPLUS_ENABLE_SHARED_STATE: "1",
+        } : {}),
+      },
+    },
+  ],
   "cloudflare-agents": [
     {
       // wrangler dev runs the Worker on a local workerd with a local Durable
@@ -484,6 +536,8 @@ const ALL_SERVICES = {
         CLAUDE_MANAGED_AGENTS_DOTNET_URL: "http://localhost:8026",
         CLAUDE_MANAGED_AGENTS_PYTHON_URL: "http://localhost:8025",
         CLAUDE_MANAGED_AGENTS_TYPESCRIPT_URL: "http://localhost:8024",
+        BYTEPLUS_MANAGED_AGENTS_TYPESCRIPT_URL: "http://localhost:8032",
+        ...byteplusAuthEnv,
         LANGROID_URL: "http://localhost:8021",
         SPRING_AI_URL: "http://localhost:8028",
         CLOUDFLARE_AGENTS_URL: "http://localhost:8030",
@@ -497,7 +551,9 @@ const ALL_SERVICES = {
   ],
   "dojo-dev": [
     {
-      command: "pnpm run dev --filter=demo-viewer...",
+      command: byteplusFake || process.env.BYTEPLUS_BROWSER_LIVE_TESTS === "1"
+        ? "pnpm exec nx run demo-viewer:dev"
+        : "pnpm run dev --filter=demo-viewer...",
       name: "Dojo (dev)",
       cwd: gitRoot,
       env: {
@@ -529,6 +585,8 @@ const ALL_SERVICES = {
         CLAUDE_MANAGED_AGENTS_DOTNET_URL: "http://localhost:8026",
         CLAUDE_MANAGED_AGENTS_PYTHON_URL: "http://localhost:8025",
         CLAUDE_MANAGED_AGENTS_TYPESCRIPT_URL: "http://localhost:8024",
+        BYTEPLUS_MANAGED_AGENTS_TYPESCRIPT_URL: "http://localhost:8032",
+        ...byteplusAuthEnv,
         LANGROID_URL: "http://localhost:8021",
         SPRING_AI_URL: "http://localhost:8028",
         CLOUDFLARE_AGENTS_URL: "http://localhost:8030",
@@ -550,7 +608,7 @@ function printDryRunServices(procs) {
     console.log(`    Environment variables:`);
     if (proc.env) {
       Object.entries(proc.env).forEach(([key, value]) => {
-        console.log(`      ${key}: ${value}`);
+        console.log(`      ${key}: ${/(SECRET|TOKEN|API_KEY)/.test(key) ? "<redacted>" : value}`);
       });
     } else {
       console.log("      No environment variables specified.");
@@ -572,6 +630,26 @@ async function main() {
 
   if (selectedKeys.includes("dojo") && selectedKeys.includes("dojo-dev")) {
     selectedKeys = selectedKeys.filter((x) => x != "dojo-dev");
+  }
+
+  const byteplusKey = "byteplus-managed-agents-typescript";
+  if (selectedKeys.includes(byteplusKey)) {
+    if (byteplusFake && process.env.BYTEPLUS_BROWSER_LIVE_TESTS === "1") {
+      console.error("Conflicting BytePlus modes: disable fake mode before opting into live browser tests.");
+      process.exitCode = 1;
+      return;
+    }
+    const problems = byteplusConfigurationProblems();
+    if (problems.length) {
+      const message = `BytePlus requires: ${problems.join(", ")}`;
+      if (onlyList?.includes(byteplusKey)) {
+        console.error(message);
+        process.exitCode = 1;
+        return;
+      }
+      console.warn(`Skipping unconfigured ${byteplusKey}. ${message}`);
+      selectedKeys = selectedKeys.filter((key) => key !== byteplusKey);
+    }
   }
 
   // LLMock: inject OPENAI_BASE_URL, OPENAI_API_BASE, and OPENAI_API_KEY
@@ -611,6 +689,7 @@ async function main() {
 
   if (dryRun) {
     printDryRunServices(procs);
+    return;
   }
 
   console.log("Starting services: ", procs.map((p) => p.name).join(", "));
@@ -619,12 +698,20 @@ async function main() {
     killOthersOn: ["failure", "success"],
   });
 
-  result
+  await result
     .then(() => process.exit(0))
-    .catch((err) => {
-      console.error(err);
+    .catch(() => {
+      // concurrently's rejection contains command objects, including their env.
+      console.error("One or more Dojo services failed; see service output above.");
       process.exit(1);
     });
 }
 
-main();
+if (require.main === module) {
+  main().catch(() => {
+    console.error("Unable to start Dojo services; check configuration and service selection.");
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { main };
