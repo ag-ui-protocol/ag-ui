@@ -41,7 +41,7 @@ import jsonpatch from "fast-json-patch";
 // https://github.com/ag-ui-protocol/ag-ui/issues/2874.
 import { parsePartialJson } from "./utils/ai-sdk-v4";
 import { Observable, type Subscriber } from "rxjs";
-import { MastraClient } from "@mastra/client-js";
+import type { MastraClient } from "@mastra/client-js";
 import {
   convertAGUIMessagesToMastra,
   GetLocalAgentsOptions,
@@ -107,7 +107,12 @@ import { version as ADAPTER_VERSION } from "../package.json";
 
 const { compare } = jsonpatch;
 
-type RemoteMastraAgent = ReturnType<MastraClient["getAgent"]>;
+// Without the optional @mastra/client-js peer, MastraClient is unresolved and acts as `any`,
+// so `agent` would accept anything: fall back to local agents. Not `0 extends 1 & T`:
+// it misses unresolved imports (covered by __tests__/packed-peer-types.test.ts).
+type RemoteMastraAgent = unknown extends MastraClient
+  ? never
+  : ReturnType<MastraClient["getAgent"]>;
 
 /**
  * AG-UI `activityType` used for Mastra Background Tasks. Background work
@@ -1860,6 +1865,8 @@ export class MastraAgent extends AbstractAgent {
       const endpoint = `${options.baseUrl.replace(/\/$/, "")}${path}`;
       const dial = options.fetch ?? fetch;
       const timeout = AbortSignal.timeout(2_000);
+      // Loaded on demand, so apps with only local agents don't need @mastra/client-js.
+      const { MastraClient } = await import("@mastra/client-js");
       const client = new MastraClient({
         ...options,
         // Mastra reserves its built-in API prefix, so this is a custom route
