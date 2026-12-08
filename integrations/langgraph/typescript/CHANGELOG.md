@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.48 — 2026-12-08
+
+- Adapter now declares `identity.type`, so hosts can detect the LangGraph framework via `getCapabilities()`.
+- `TOOL_CALL_RESULT` events and LangChain-to-AG-UI snapshot conversion now set `metadata.langgraph.artifact` when a tool message has a non-null artifact.
+- Only `artifact` is forwarded; `additional_kwargs` and `response_metadata` are not exposed.
+
+### Breaking changes
+
+None.
+
 ## 0.0.47 — 2026-11-21
 
 - Added a `durability` agent option; the adapter sends it with runs and uses it to read boundary checkpoints instead of a client-controlled `forwardedProps.durability`.
