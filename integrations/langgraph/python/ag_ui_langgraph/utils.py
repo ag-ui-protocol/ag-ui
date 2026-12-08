@@ -104,10 +104,73 @@ AGUIContentItem = Union[
 
 DEFAULT_SCHEMA_KEYS = ["tools"]
 
+# forwardedProps keys consumed by the integration itself (after camelCase →
+# snake_case conversion). They are read from ``input.forwarded_props`` /
+# the converted dict elsewhere (node steering, resume commands, subgraph
+# streaming, A2UI tool injection) and must survive the input-schema filter
+# in ``filter_forwarded_props``.
+RESERVED_FORWARDED_PROPS_KEYS = frozenset(
+    {"node_name", "command", "stream_subgraphs", "inject_a2_u_i_tool"}
+)
+
 def filter_object_by_schema_keys(obj: Dict[str, Any], schema_keys: List[str]) -> Dict[str, Any]:
     if not obj:
         return {}
     return {k: v for k, v in obj.items() if k in schema_keys}
+
+def filter_forwarded_props(forwarded_props: Dict[str, Any], schema_keys: SchemaKeys) -> Dict[str, Any]:
+    """Filter forwardedProps against the graph's input schema before they are
+    merged into the LangGraph stream input.
+
+    ``RunAgentInput.state`` is filtered by ``filter_object_by_schema_keys`` so
+    clients can only write channels the graph's input schema declares.
+    ``forwardedProps`` went through unfiltered, letting a client write any
+    state channel — including internal flags and tool intermediates the input
+    schema never declares. This applies the same trust boundary: only keys in
+    the input schema (plus the integration's own reserved keys) pass through.
+
+    Matching is alias-aware: client keys are normalized to snake_case before
+    reaching this filter, while the graph's input schema may expose Pydantic
+    field aliases in their original camelCase form (LangGraph surfaces aliases
+    in its JSON schema). Each declared input key is therefore accepted both in
+    its declared form and in its snake_case normalization, so alias-declared
+    inputs survive the filter without widening the boundary to undeclared
+    properties.
+    """
+    if not forwarded_props:
+        return {}
+    input_keys = schema_keys.get("input") or []
+    allowed = RESERVED_FORWARDED_PROPS_KEYS | set(input_keys) | {camel_to_snake(k) for k in input_keys}
+    return {k: v for k, v in forwarded_props.items() if k in allowed}
+
+
+def validate_forwarded_props_for_unresolved_schema(
+    forwarded_props: Dict[str, Any],
+    schema_keys: SchemaKeys,
+) -> None:
+    """Raise a clear error when forwardedProps cannot be validated.
+
+    When the graph's input schema could not be introspected there is no
+    declared key list to filter against; silently filtering would drop
+    client-supplied settings the graph would otherwise receive. Reserved
+    integration keys are exempt — the integration consumes them itself, so
+    they never needed the graph's input schema to be resolvable.
+    """
+    if schema_keys.get("input_resolved") is not False:
+        return
+    non_reserved = {
+        k: v for k, v in forwarded_props.items()
+        if k not in RESERVED_FORWARDED_PROPS_KEYS
+    }
+    if non_reserved:
+        raise ValueError(
+            "Cannot validate forwardedProps keys "
+            f"{sorted(non_reserved)}: the graph's input schema could not be "
+            "introspected, so there is no declared input list to filter "
+            "against. Declare these properties in the graph's input schema "
+            "or remove them from forwardedProps."
+        )
+
 
 def get_stream_payload_input(
     *,
