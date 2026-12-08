@@ -107,10 +107,31 @@ export function bytePlusIdentity(
 function threadFromPath(pathname: string): string | undefined {
   if (/^\/threads\/(?:clear|subscribe)\/?$/.test(pathname)) return undefined;
   const match =
-    /^\/(?:threads\/([^/]+)(?:\/|$)|agent\/[^/]+\/stop\/([^/]+)\/?$)/.exec(pathname);
+    /^\/(?:threads\/([^/]+)(?:\/|$)|agent\/[^/]+\/stop\/([^/]+)\/?$)/.exec(
+      pathname,
+    );
   if (!match) return undefined;
   const threadId = decodeURIComponent(match[1] ?? match[2]!);
   return threadId.length <= 128 ? threadId : undefined;
+}
+
+function routingBody(
+  value: unknown,
+  serialized = true,
+): Record<string, unknown> {
+  // The installed single-route runtime passes string bodies through as JSON.
+  // Decode exactly once; never chase recursively serialized payloads.
+  if (typeof value === "string" && serialized) {
+    if (Buffer.byteLength(value) > 1024 * 1024)
+      throw new BytePlusIdentityError(
+        413,
+        "BytePlus request body limit exceeded",
+      );
+    value = JSON.parse(value);
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new BytePlusIdentityError(400, "Invalid BytePlus routing body");
+  return value as Record<string, unknown>;
 }
 
 /** Extract only the routing hint; ownership still requires a verified cookie. */
@@ -141,13 +162,22 @@ export async function bytePlusRequestThreadId(
         );
       chunks.push(value);
     }
-    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const body = routingBody(
+      JSON.parse(Buffer.concat(chunks).toString("utf8")),
+      false,
+    );
     if (!pathname || pathname === "/") {
+      const params =
+        body.params &&
+        typeof body.params === "object" &&
+        !Array.isArray(body.params)
+          ? (body.params as Record<string, unknown>)
+          : undefined;
       if (
         body.method === "resource/request" &&
-        typeof body.params?.path === "string"
+        typeof params?.path === "string"
       ) {
-        const path = body.params.path;
+        const path = params.path;
         if (!path.startsWith("/") || path.startsWith("//")) return undefined;
         const resource = new URL(path, "http://copilotkit.resource");
         if (resource.origin !== "http://copilotkit.resource") return undefined;
@@ -155,8 +185,10 @@ export async function bytePlusRequestThreadId(
       }
       const hint =
         body.method === "agent/stop"
-          ? body.params?.threadId
-          : body.body?.threadId;
+          ? params?.threadId
+          : body.method === "agent/run" || body.method === "agent/connect"
+            ? routingBody(body.body).threadId
+            : undefined;
       return typeof hint === "string" && hint.length <= 128 ? hint : undefined;
     }
     return typeof body.threadId === "string" && body.threadId.length <= 128
@@ -164,7 +196,7 @@ export async function bytePlusRequestThreadId(
       : undefined;
   } catch (error) {
     if (error instanceof BytePlusIdentityError) throw error;
-    return undefined; // The runtime handles malformed JSON and routing inputs.
+    throw new BytePlusIdentityError(400, "Invalid BytePlus routing body");
   } finally {
     void reader.cancel();
     reader.releaseLock();

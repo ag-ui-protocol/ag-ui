@@ -15,6 +15,8 @@ The orchestrator creates an ephemeral application signing secret shared by Dojo 
 
 Visit `/byteplus-managed-agents-typescript/feature/agentic_chat`. The fake implements native readiness comments, sessions, paginated history, pending tools, approval decisions and explicit interruption. It does not establish hosted-provider compatibility.
 
+**The fake enforces only the demo's supported native policy subset.** It requires an explicit disabled-default basic toolset and permits only an optional `bash` override with `always_ask`. Disabled bash cannot emit a permission request; inherited tools, automatic approval and unsupported policies fail session creation. This is not full provider policy conformance.
+
 Browser suite:
 
 ```bash
@@ -81,7 +83,9 @@ File persistence does **not** coordinate separate processes. Production deployme
 
 `POST /<feature>/cancel` accepts `{ "threadId": "...", "runId": "..." }` under the same application identity. **202 means cancellation requested, not confirmed.** For submitted native work, the attached SSE run reports `outcome.type: "cancelled"` only after native idle acknowledgement; unconfirmed cancellation is an error. Definitely unattempted work can be cancelled before submission only when required rollback/checkpoints succeed.
 
-**Dojo Stop is asynchronous and keeps the original run stream attached.** Chat/sidebar UI waits for native acknowledgement; failed submissions or lost responses show **Retry Stop** for the same thread/run, without automatic retry or fabricated cancellation. Concurrent submissions coalesce, foreign/stale scope is rejected, and Stop scope survives UI remounts. Retrying Stop does not resubmit a prompt, tool result, or approval.
+**Dojo Stop is asynchronous and does not detach the original run stream.** Chat/sidebar UI waits for native acknowledgement; failed submissions or lost responses show **Retry Stop** for the same thread/run, without automatic retry or fabricated cancellation. Concurrent submissions coalesce and foreign/stale scope is rejected. If delivery disconnects without a terminal event, **Stop disconnected run** retains the remote scope across UI remounts on the same agent instance, not a full-page reload. Retrying Stop does not resubmit a prompt, tool result, or approval; disconnected delivery cannot confirm native completion.
+
+Turn/Stop deadlines include startup binding lookup. Submitted cancellation requires the accepted interrupt's echo followed by current `end_turn` idle; later running/rescheduled status invalidates that acknowledgement. Unknown binding state is never treated as definitely unsubmitted merely because lookup stalls.
 
 **At most one unseen user message is accepted per run**, including initial creation. `MULTIPLE_NEW_USER_MESSAGES` rejects before native work, persistence writes, state updates, or continuation-result mutation; submit extra prompts separately.
 
@@ -94,6 +98,8 @@ resume: [{
   payload: { allow: false, denyMessage: "Denied explicitly by the user." },
 }]
 ```
+
+**Failed approval submissions remain visible even when CopilotKit fulfills its promise.** The same agent instance retains attempted decision IDs and prevents remounted stale interrupts from resending them. **Reconnect to runtime history** explicitly replays the application runtime without resubmission; a started run lacking a terminal event makes replay fail. Complete replay still does not confirm native acceptance. Check the existing native session before recovery. Attempt memory is not preserved by full-page reload.
 
 Shared state is **off by default** and uses strict recipe validation and revision-checked native tools, not fabricated provider state. The fake orchestrator explicitly enables it for the browser lane.
 

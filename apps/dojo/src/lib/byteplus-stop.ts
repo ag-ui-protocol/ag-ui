@@ -2,28 +2,74 @@ import type { AbstractAgent } from "@ag-ui/client";
 
 export type BytePlusStopScope = { threadId: string; runId: string };
 
+type RunSnapshot = {
+  current?: BytePlusStopScope;
+  disconnected: boolean;
+};
+
 const observedRuns = new WeakMap<
   AbstractAgent,
-  { current?: BytePlusStopScope }
+  ReturnType<typeof createRunObserver>
 >();
+
+function createRunObserver(agent: AbstractAgent) {
+  let snapshot: RunSnapshot = { disconnected: false };
+  let activeInput: BytePlusStopScope | undefined;
+  const listeners = new Set<() => void>();
+  const update = (next: RunSnapshot) => {
+    snapshot = next;
+    for (const listener of listeners) listener();
+  };
+  const matches = (scope: BytePlusStopScope) =>
+    snapshot.current?.threadId === scope.threadId &&
+    snapshot.current?.runId === scope.runId;
+  const disconnect = (scope: BytePlusStopScope) => {
+    // A connect request can replay a native run with a different runId.
+    if (
+      snapshot.current?.threadId === scope.threadId &&
+      activeInput?.threadId === scope.threadId &&
+      activeInput?.runId === scope.runId
+    )
+      update({ ...snapshot, disconnected: true });
+  };
+  agent.subscribe({
+    onRunInitialized: ({ input }) => {
+      activeInput = { threadId: input.threadId, runId: input.runId };
+    },
+    onRunStartedEvent: ({ event }) => {
+      update({
+        current: { threadId: event.threadId, runId: event.runId },
+        disconnected: false,
+      });
+    },
+    onRunFinishedEvent: ({ event }) => {
+      if (matches(event)) update({ disconnected: false });
+    },
+    onRunErrorEvent: ({ input }) => disconnect(input),
+    onRunFailed: ({ input }) => disconnect(input),
+    // Local teardown does not prove that the server's draining run has ended.
+    onRunFinalized: ({ input }) => disconnect(input),
+  });
+  return {
+    get current() {
+      return snapshot.current;
+    },
+    getSnapshot: () => snapshot,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
 
 /** One observer per agent keeps its scope through chat/sidebar remounts. */
 export function observeBytePlusRun(agent: AbstractAgent) {
   const existing = observedRuns.get(agent);
   if (existing) return existing;
-  const scope: { current?: BytePlusStopScope } = {};
+  const scope = createRunObserver(agent);
   observedRuns.set(agent, scope);
-  agent.subscribe({
-    onRunStartedEvent: ({ event }) => {
-      scope.current = { threadId: event.threadId, runId: event.runId };
-    },
-    onRunFinishedEvent: ({ event }) => {
-      if (scope.current?.runId === event.runId) scope.current = undefined;
-    },
-    onRunFinalized: ({ input }) => {
-      if (scope.current?.runId === input.runId) scope.current = undefined;
-    },
-  });
   return scope;
 }
 

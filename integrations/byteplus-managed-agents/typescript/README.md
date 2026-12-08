@@ -174,6 +174,8 @@ const continuation: Partial<RunAgentInput> = {
 
 **The adapter delivers results/confirmations serially and non-atomically:** it sends a singleton event per native request and saves the delivered prefix after its receipt. This compatibility strategy is not a universal provider batching restriction. On uncertainty, only the attempted approval is fenced; the untouched suffix stays pending. Identical explicit resumes are deduplicated, and custom-result retries reuse the stable outbox ID/content.
 
+**Dojo retains each attempted decision for the lifetime of its agent instance.** Lifecycle failures are surfaced even when CopilotKit fulfills the request promise. Remounting a retained interrupt cannot resend that decision. **Reconnect to runtime history** explicitly replays the application runtime; incomplete replay fails, and even complete replay does not prove native acceptance. Check the existing native session before recovery. This memory is not preserved across full-page reloads.
+
 ### Application State
 
 **State is application-owned, not sandbox state.** Configure `sharedState: { validate, initial? }` to enable `ag_ui_read_state` and `ag_ui_commit_state`. Reads return `{ state, revision }`; commits require `{ state, revision }` with the current revision, validate a complete replacement, and increment the revision. Do not register these reserved names yourself.
@@ -216,13 +218,13 @@ Failed rollback/checkpoint persistence for creation or user delivery returns **`
 
 ### Cancellation
 
-**`abortRun()` requests remote interruption; unsubscription only detaches local reading.** For submitted native work, a cancelled outcome requires idle acknowledgement after interruption, not just POST acceptance. Definitely unattempted work can be cancelled before submission only when required rollback/checkpoints succeed. A turn timeout is an error even if interruption succeeds. The example continues draining after HTTP disconnect so an explicit cancel endpoint can still reach the active adapter.
+**`abortRun()` requests remote interruption; unsubscription only detaches local reading.** For submitted native work, a cancelled outcome requires the accepted interrupt's echo followed by current `end_turn` idle, not just POST acceptance or an earlier idle. Later running/rescheduled status invalidates that acknowledgement. Definitely unattempted work can be cancelled before submission only when required rollback/checkpoints succeed. Turn and Stop deadlines include startup/binding lookup waits; an unresolved binding times out rather than being classified as unsubmitted. A turn timeout is an error even if interruption succeeds. The example continues draining after HTTP disconnect so an explicit cancel endpoint can still reach the active adapter.
 
 Cancellation while a native write is still awaiting its receipt returns `CANCELLATION_DURING_DELIVERY`, not a cancelled outcome. Reconcile the existing session before continuing: that write may have reached BytePlus, and the adapter does not claim remote work stopped or retry it blindly.
 
 `POST /<feature>/cancel` requires the same authenticated caller and `{ threadId, runId }`. HTTP **202** means requested; the attached AG-UI stream reports the final outcome. This does not delete/archive sessions, roll back side effects, or guarantee cancellation of an application handler that ignores its signal. Native cancellation and reuse of the interrupted session were live-validated.
 
-**Dojo Stop is asynchronous and keeps the original stream attached.** Submission failures or lost responses surface a **Retry Stop** control for the same run, without automatic retry or invented cancellation. The stream remains attached for native acknowledgement and the terminal outcome.
+**Dojo Stop is asynchronous and does not detach the original stream.** Submission failures or lost responses surface a **Retry Stop** control for the same run, without automatic retry or invented cancellation. If the stream itself disconnects without a terminal event, the same agent instance retains the remote scope and displays **Stop disconnected run**, including after UI remount. A disconnected stream cannot confirm native completion; full-page reload does not preserve this local scope.
 
 ### Subagents And Artifacts
 
@@ -230,7 +232,7 @@ Cancellation while a native write is still awaiting its receipt returns `CANCELL
 
 `CHILD_THREADS_STILL_ACTIVE` prevents normal success while a known child remains running/rescheduling; it is an explicit error, not a guarantee that child work was stopped. Child text/reasoning/results are not guaranteed to arrive live. See the official [multithreaded event scope](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/session-event-stream#event-scope-for-multithreaded-sessions).
 
-**`resolveArtifacts(event, { sessionId, principalScope }): Promise<Artifact[]>` is a read-only, authorization-scoped application resolver.** It runs on `agent.message`, `agent.tool_result`, and `user.custom_tool_result`, including history recovery, and returns `{ id, name?, mimeType?, size?, url? }` metadata. Results are retained by ID in `record.artifacts` and emitted as `CUSTOM` named `byteplus.artifacts`, including snapshots/recovery; an absent hook emits no artifact metadata.
+**`resolveArtifacts(event, { sessionId, principalScope, signal }): Promise<Artifact[]>` is a read-only, authorization-scoped application resolver.** It runs on `agent.message`, `agent.tool_result`, and `user.custom_tool_result`, including history recovery, and returns `{ id, name?, mimeType?, size?, url? }` metadata. Respect `signal`: reader detach or the cancellation deadline aborts it. The adapter races this wait against abort so a stalled resolver cannot retain the local lease, but cannot forcibly stop external hook work that ignores its signal. Results are retained by ID in `record.artifacts` and emitted as `CUSTOM` named `byteplus.artifacts`, including snapshots/recovery; an absent hook emits no artifact metadata.
 
 Make the resolver safe to repeat: it must not generate files, execute tools, or mutate resources during replay. Validate native references, authorize access using the trusted scope, and supply application-owned HTTPS URLs when needed. File creation/storage belongs to the application tool or service; native sandbox artifact download is **not implemented automatically**. Native file lookup/download, byte persistence, signed-link handling, sanitization, and rendering remain application responsibilities. The live check established application artifact metadata from a real native backend-tool result, not native sandbox-file download.
 

@@ -28,7 +28,7 @@
       "cache": false,
       "options": {
         "cwd": "apps/dojo",
-        "command": "pnpm exec eslint src/lib/byteplus-managed-agents.ts src/lib/byteplus-stop.ts src/components/byteplus-chat.tsx src/components/byteplus-approval.tsx e2e/byteplus-managed-agents-dojo.test.ts e2e/byteplus-managed-agents-fake.ts e2e/test-isolation-helper.ts e2e/tests/byteplusManagedAgentsTypescriptTests/features.spec.ts e2e/tests/byteplusManagedAgentsTypescriptTests/features.live.spec.ts 'src/app/api/copilotkit/[integrationId]/[[...slug]]/route.ts' 'src/app/[integrationId]/feature/(v2)/agentic_chat/page.tsx' 'src/app/[integrationId]/feature/(v2)/backend_tool_rendering/page.tsx' 'src/app/[integrationId]/feature/(v2)/tool_based_generative_ui/page.tsx' 'src/app/[integrationId]/feature/(v2)/shared_state/page.tsx'"
+        "command": "pnpm exec eslint src/lib/byteplus-managed-agents.ts src/lib/byteplus-stop.ts src/lib/byteplus-approval.ts src/components/byteplus-chat.tsx src/components/byteplus-approval.tsx e2e/byteplus-managed-agents-dojo.test.ts e2e/byteplus-managed-agents-fake.ts e2e/test-isolation-helper.ts e2e/tests/byteplusManagedAgentsTypescriptTests/features.spec.ts e2e/tests/byteplusManagedAgentsTypescriptTests/features.live.spec.ts 'src/app/api/copilotkit/[integrationId]/[[...slug]]/route.ts' 'src/app/[integrationId]/feature/(v2)/agentic_chat/page.tsx' 'src/app/[integrationId]/feature/(v2)/backend_tool_rendering/page.tsx' 'src/app/[integrationId]/feature/(v2)/tool_based_generative_ui/page.tsx' 'src/app/[integrationId]/feature/(v2)/shared_state/page.tsx'"
       }
     }
   }

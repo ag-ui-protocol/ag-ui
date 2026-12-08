@@ -761,7 +761,12 @@ const agentFilesMapper: Record<
         ...["agents.ts", "auth.ts", "server.ts", "README.md"].map((file) => path.join(
           __dirname, integrationsFolderPath, "byteplus-managed-agents/typescript/examples", file,
         )),
-        ...(agentId === "human_in_the_loop" ? [path.join(__dirname, "../src/components/byteplus-approval.tsx")] : []),
+        path.join(__dirname, "../src/components/byteplus-chat.tsx"),
+        path.join(__dirname, "../src/lib/byteplus-stop.ts"),
+        ...(agentId === "human_in_the_loop" ? [
+          path.join(__dirname, "../src/components/byteplus-approval.tsx"),
+          path.join(__dirname, "../src/lib/byteplus-approval.ts"),
+        ] : []),
       ],
     ])),
   // langchain runs one in-process LangChainAgent (defined in src/agents.ts) for

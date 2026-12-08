@@ -202,6 +202,14 @@ restriction. On uncertainty, only the attempted approval is fenced; the untouche
 suffix stays pending. Identical explicit resumes are deduplicated, and
 custom-result retries reuse the stable outbox ID/content.
 
+**Dojo retains attempted decisions on the same agent instance**, so a remounted
+stale interrupt cannot resend one. Lifecycle failures remain visible even when
+CopilotKit fulfills the submission promise. **Reconnect to runtime history**
+replays the application runtime without resubmission; an unfinished started run
+makes replay fail. Even complete replay does not prove native acceptance. Check
+the existing native session before recovery. Attempt memory does not survive
+full-page reload.
+
 Backend-handler exceptions produce a generic application-tool result with native
 `is_error: true`, not private exception text. Recovered snapshots preserve a
 safe `ToolMessage.error`. The live lost-receipt check recovered a result already
@@ -235,7 +243,7 @@ See BytePlus's
 
 **Artifacts are application-owned metadata, not automatic native sandbox
 downloads.** Configure
-`resolveArtifacts(event, { sessionId, principalScope }): Promise<Artifact[]>` as
+`resolveArtifacts(event, { sessionId, principalScope, signal }): Promise<Artifact[]>` as
 a **read-only, authorization-scoped resolver**. It runs on `agent.message`,
 `agent.tool_result`, and `user.custom_tool_result`, including history. Return
 `{ id, name?, mimeType?, size?, url? }`, using authorized application-owned
@@ -247,6 +255,10 @@ must be safe to repeat and must not create files or mutate resources during
 replay. File generation/storage belongs to application tools/services. Native
 file lookup/download, byte persistence, signed-link handling, sanitization, and
 rendering are outside this adapter.
+
+Respect the resolver's `signal`, aborted on reader detach or the cancellation
+deadline. The adapter races the wait against abort to release its local lease;
+it cannot forcibly stop external hook work that ignores the signal.
 
 ## Production Boundaries
 
@@ -301,6 +313,11 @@ before submission only when required rollback/checkpoints succeed.
 Unsubscription detaches local delivery; the example keeps draining after HTTP
 disconnect.
 
+Acknowledgement requires the accepted interrupt's echo followed by current
+`end_turn` idle. A later running/rescheduled status invalidates it. Turn and Stop
+deadlines include startup/binding lookup; an unresolved binding times out
+instead of being classified as definitely unsubmitted.
+
 Stopping while a native write is awaiting its receipt returns
 `CANCELLATION_DURING_DELIVERY`, not a cancelled outcome. Reconcile the existing
 session before continuing; acceptance and remote termination are not proven.
@@ -312,11 +329,15 @@ so multi-replica hosts must route cancellation to the owner or supply a
 distributed service. Cancellation does not delete sessions, undo side effects,
 or guarantee stopping a handler that ignores its signal. Timeouts remain errors.
 
-**Dojo Stop is asynchronous and keeps the original stream attached.** Failed
+**Dojo Stop is asynchronous and does not detach the original stream.** Failed
 submissions or lost responses surface **Retry Stop** for the same thread/run,
 without automatic retry, resubmitting native actions, or invented cancellation.
 The UI waits for native acknowledgement and the original stream's terminal
 outcome.
+
+If the stream itself disconnects without a terminal event, **Stop disconnected
+run** retains the remote scope across UI remounts on the same agent instance,
+not a full-page reload. Disconnected delivery cannot confirm native completion.
 
 ## Example And Checks
 

@@ -4,6 +4,7 @@ import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { test } from "node:test";
+import { of } from "rxjs";
 import {
   EventType,
   type BaseEvent,
@@ -34,9 +35,22 @@ const {
   require("../src/lib/byteplus-managed-agents.ts") as typeof import("../src/lib/byteplus-managed-agents");
 const { observeBytePlusRun, requestBytePlusStop } =
   require("../src/lib/byteplus-stop.ts") as typeof import("../src/lib/byteplus-stop");
+const {
+  observeBytePlusApproval,
+  requestBytePlusApproval,
+  reconnectBytePlusApproval,
+} =
+  require("../src/lib/byteplus-approval.ts") as typeof import("../src/lib/byteplus-approval");
+const coreRequire = createRequire(require.resolve("@copilotkit/react-core/v2"));
+const { CopilotKitCore } = coreRequire(
+  "@copilotkit/core",
+) as typeof import("@copilotkit/react-core/v2");
+const { HttpAgent: InstalledHttpAgent } = coreRequire(
+  "@ag-ui/client",
+) as typeof import("@ag-ui/client");
 const { issuePrincipalToken } =
   require("../../../integrations/byteplus-managed-agents/typescript/examples/auth.ts") as typeof import("../../../integrations/byteplus-managed-agents/typescript/examples/auth");
-const { createExampleAgent } =
+const { createExampleAgent, APPROVAL_NATIVE_TOOLS, DISABLED_NATIVE_TOOLS } =
   require("../../../integrations/byteplus-managed-agents/typescript/examples/agents.ts") as typeof import("../../../integrations/byteplus-managed-agents/typescript/examples/agents");
 const {
   CopilotRuntime,
@@ -340,6 +354,383 @@ test("Stop scope survives chat remounts and clears only when the run finishes", 
   assert.equal(remounted.current, undefined);
 });
 
+test("a detached browser retains explicit Stop scope while the server drains until native acknowledgement", async () => {
+  let cancellations = 0;
+  const fixture = runtimeFixture("stop-detached-owner", async () => {
+    cancellations++;
+    return new Response("{}", { status: 202 });
+  });
+  class RuntimeClient extends InstalledHttpAgent {
+    protected connect(input: RunAgentInput) {
+      return new InstalledHttpAgent({
+        url: "http://runtime.invalid/connect",
+        fetch: async () => fixture.invoke("agent/connect", input),
+      }).run(input);
+    }
+  }
+  const input = runInput("stop-detached");
+  const client = new RuntimeClient({
+    url: "http://runtime.invalid/run",
+    agentId: "agentic_chat",
+    threadId: input.threadId,
+    initialMessages: input.messages,
+    fetch: async (_url, init) =>
+      fixture.invoke("agent/run", JSON.parse(String(init?.body))),
+  });
+  const observed = observeBytePlusRun(client);
+  let started!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const subscription = client.subscribe({ onRunStartedEvent: () => started() });
+  const completion = client.runAgent({ runId: input.runId });
+  await ready;
+  await client.detachActiveRun();
+  await completion;
+  subscription.unsubscribe();
+  const remounted = observeBytePlusRun(client);
+  assert.equal(remounted, observed);
+  assert.deepEqual(remounted.getSnapshot(), {
+    current: { threadId: input.threadId, runId: input.runId },
+    disconnected: true,
+  });
+  assert.equal(cancellations, 0, "detach/remount never cancels remote work");
+  assert.equal(fixture.signal.aborted, false);
+  assert.equal(
+    await fixture.runner.isRunning({
+      threadId: input.threadId,
+      ownerId: "stop-detached-owner",
+    }),
+    true,
+  );
+  await requestBytePlusStop(
+    "agentic_chat",
+    remounted.current!,
+    async (_url, init) => {
+      const envelope = JSON.parse(String(init?.body));
+      return fixture.invoke(envelope.method, envelope.body, envelope.params);
+    },
+  );
+  assert.equal(cancellations, 1);
+  assert.ok(remounted.current, "202 acceptance does not clear retained scope");
+  fixture.finish("cancelled");
+  await client.connectAgent({ runId: input.runId });
+  assert.equal(
+    remounted.current,
+    undefined,
+    "native replay completes the recorded run",
+  );
+});
+
+test("a stream ending without RUN_FINISHED retains disconnected Stop scope", async () => {
+  const fixture = runtimeFixture(
+    "stop-truncated-owner",
+    async () => new Response("{}", { status: 202 }),
+  );
+  const observed = observeBytePlusRun(fixture.agent);
+  const input = runInput("stop-truncated");
+  fixture.agent.threadId = input.threadId;
+  let started!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  fixture.agent.subscribe({ onRunStartedEvent: () => started() });
+  const completion = fixture.agent.runAgent(input);
+  await ready;
+  fixture.close();
+  await completion;
+  assert.deepEqual(observeBytePlusRun(fixture.agent).current, {
+    threadId: input.threadId,
+    runId: input.runId,
+  });
+  assert.equal(observed.getSnapshot().disconnected, true);
+});
+
+test("Stop retains native replay scope when the local connect ID differs and completion is missing", async () => {
+  class ReplayAgent extends InstalledHttpAgent {
+    protected connect(input: RunAgentInput) {
+      assert.equal(input.runId, "local-connect-id");
+      return of({
+        type: EventType.RUN_STARTED,
+        threadId: input.threadId,
+        runId: "native-run-id",
+      });
+    }
+  }
+  const agent = new ReplayAgent({
+    url: "http://runtime.invalid",
+    threadId: "stop-replay",
+  });
+  const observed = observeBytePlusRun(agent);
+  await agent.connectAgent({ runId: "local-connect-id" });
+  assert.deepEqual(observeBytePlusRun(agent).getSnapshot(), {
+    current: { threadId: "stop-replay", runId: "native-run-id" },
+    disconnected: true,
+  });
+  assert.equal(observeBytePlusRun(agent), observed);
+});
+
+for (const failure of [
+  "http",
+  "network",
+  "run-error",
+  "before-run",
+  "detached",
+] as const) {
+  test(`approval ${failure} failure is visible even when installed CopilotKit fulfills; remount/replay never retries it`, async () => {
+    let submissions = 0;
+    let replays = 0;
+    const interrupt = {
+      id: "approval-1",
+      reason: "permission",
+      metadata: { byteplus: { input: "stale" } },
+    };
+    class ApprovalAgent extends InstalledHttpAgent {
+      protected connect(input: RunAgentInput) {
+        replays++;
+        return of(
+          {
+            type: EventType.RUN_STARTED,
+            threadId: input.threadId,
+            runId: input.runId,
+          },
+          {
+            type: EventType.RUN_FINISHED,
+            threadId: input.threadId,
+            runId: input.runId,
+            outcome: { type: "interrupt", interrupts: [interrupt] },
+          },
+        );
+      }
+    }
+    const agent = new ApprovalAgent({
+      url: "http://approval.invalid",
+      agentId: "human_in_the_loop",
+      threadId: `approval-${failure}`,
+      fetch: async (_url, init) => {
+        submissions++;
+        const input = JSON.parse(String(init?.body));
+        assert.deepEqual(input.resume, [
+          {
+            interruptId: interrupt.id,
+            status: "resolved",
+            payload: { allow: false },
+          },
+        ]);
+        if (failure === "http")
+          return new Response("Unavailable", { status: 503 });
+        if (failure === "network") throw new Error("Response lost");
+        return new Response(
+          `data: ${JSON.stringify({
+            ...(failure === "detached"
+              ? {
+                  type: EventType.RUN_STARTED,
+                  threadId: input.threadId,
+                  runId: input.runId,
+                }
+              : {
+                  type: EventType.RUN_ERROR,
+                  message: "Native acceptance unknown",
+                  code: "APPROVAL_DELIVERY_AMBIGUOUS",
+                }),
+          })}\n\n`,
+          { headers: { "Content-Type": "text/event-stream" } },
+        );
+      },
+    });
+    const core = new CopilotKitCore({
+      agents__unsafe_dev_only: { human_in_the_loop: agent },
+    });
+    agent.pendingInterrupts = [interrupt];
+    const observer = observeBytePlusApproval(agent);
+    const notifications: string[] = [];
+    const unsubscribe = observer.subscribe(() => {
+      notifications.push(observer.decision(interrupt.id)!);
+    });
+    let fulfilled = false;
+    await assert.rejects(
+      requestBytePlusApproval(agent, core, interrupt.id, async () => {
+        // A missing resume fails initialization before any native request.
+        await core.runAgent({
+          agent,
+          ...(failure === "before-run"
+            ? {}
+            : {
+                resume: [
+                  {
+                    interruptId: interrupt.id,
+                    status: "resolved",
+                    payload: { allow: false },
+                  },
+                ],
+              }),
+        });
+        fulfilled = true;
+      }),
+    );
+    assert.equal(
+      fulfilled,
+      true,
+      "installed runAgent catches/reports and fulfills",
+    );
+    assert.equal(observer.decision(interrupt.id), "failed");
+    assert.ok(
+      notifications.includes("failed"),
+      "visible error survives the disappearing interrupt UI",
+    );
+    unsubscribe();
+    const remounted = observeBytePlusApproval(agent);
+    assert.equal(remounted, observer);
+    let retried = false;
+    await assert.rejects(
+      requestBytePlusApproval(agent, core, interrupt.id, async () => {
+        retried = true;
+      }),
+    );
+    assert.equal(retried, false);
+    await reconnectBytePlusApproval(agent, core);
+    assert.equal(replays, 1);
+    assert.equal(remounted.getSnapshot().recovery, "replayed");
+    assert.equal(
+      remounted.decision(interrupt.id),
+      "failed",
+      "retained metadata is not native confirmation",
+    );
+    assert.equal(
+      agent.pendingInterrupts[0]?.id,
+      interrupt.id,
+      "the stale interrupt may remount",
+    );
+    await assert.rejects(
+      requestBytePlusApproval(agent, core, interrupt.id, async () => {
+        retried = true;
+      }),
+    );
+    assert.equal(retried, false);
+    assert.equal(
+      submissions,
+      failure === "before-run" ? 0 : 1,
+      "no automatic decision retry",
+    );
+  });
+}
+
+for (const allow of [true, false]) {
+  test(`an explicit ${allow ? "allow" : "deny"} remains single-attempt after fulfillment and a new interrupt remains actionable`, async () => {
+    let submissions = 0;
+    const agent = new InstalledHttpAgent({
+      agentId: "human_in_the_loop",
+      threadId: `approval-success-${allow}`,
+      url: "http://approval.invalid",
+      fetch: async (_url, init) => {
+        submissions++;
+        const input = JSON.parse(String(init?.body));
+        assert.deepEqual(input.resume[0].payload, { allow });
+        const events = [
+          {
+            type: EventType.RUN_STARTED,
+            threadId: input.threadId,
+            runId: input.runId,
+          },
+          {
+            type: EventType.RUN_FINISHED,
+            threadId: input.threadId,
+            runId: input.runId,
+            outcome: { type: "success" },
+          },
+        ];
+        return new Response(
+          events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+          {
+            headers: { "Content-Type": "text/event-stream" },
+          },
+        );
+      },
+    });
+    const core = new CopilotKitCore({
+      agents__unsafe_dev_only: { human_in_the_loop: agent },
+    });
+    const submit = (id: string) =>
+      requestBytePlusApproval(agent, core, id, () =>
+        core.runAgent({
+          agent,
+          resume: [{ interruptId: id, status: "resolved", payload: { allow } }],
+        }),
+      );
+    await submit("first");
+    assert.equal(
+      observeBytePlusApproval(agent).decision("first"),
+      "submitted",
+      "fulfillment is not a local confirmed decision",
+    );
+    await assert.rejects(submit("first"));
+    assert.equal(submissions, 1);
+    await submit("next-native-interrupt");
+    assert.equal(submissions, 2);
+  });
+}
+
+test("approval reconnect detects a fulfilled installed lifecycle error without resending a decision", async () => {
+  let submissions = 0;
+  class FailedConnectAgent extends InstalledHttpAgent {
+    protected connect() {
+      return of({ type: EventType.RUN_ERROR, message: "Replay unavailable" });
+    }
+  }
+  const agent = new FailedConnectAgent({
+    url: "http://approval.invalid",
+    agentId: "human_in_the_loop",
+    fetch: async () => {
+      submissions++;
+      throw new Error("Unexpected decision run");
+    },
+  });
+  const core = new CopilotKitCore({
+    agents__unsafe_dev_only: { human_in_the_loop: agent },
+  });
+  await reconnectBytePlusApproval(agent, core);
+  assert.equal(observeBytePlusApproval(agent).getSnapshot().recovery, "failed");
+  assert.equal(submissions, 0);
+});
+
+for (const [nativeRunId, complete] of [
+  ["local-connect-id", false],
+  ["native-replayed-id", false],
+  ["native-replayed-id", true],
+] as const) {
+  test(`approval replay with ${nativeRunId} ${complete ? "completes" : "fails on EOF"} without resending a decision`, async () => {
+    let submissions = 0;
+    class ReplayAgent extends InstalledHttpAgent {
+      protected connect(input: RunAgentInput) {
+        const scope = {
+          threadId: input.threadId,
+          runId: nativeRunId === "local-connect-id" ? input.runId : nativeRunId,
+        };
+        return of(
+          { type: EventType.RUN_STARTED, ...scope },
+          ...(complete
+            ? [{ type: EventType.RUN_FINISHED, ...scope, outcome: { type: "success" as const } }]
+            : []),
+        );
+      }
+    }
+    const agent = new ReplayAgent({
+      url: "http://approval.invalid",
+      agentId: "human_in_the_loop",
+      fetch: async () => {
+        submissions++;
+        throw new Error("Unexpected decision run");
+      },
+    });
+    const core = new CopilotKitCore({
+      agents__unsafe_dev_only: { human_in_the_loop: agent },
+    });
+    await reconnectBytePlusApproval(agent, core);
+    assert.equal(observeBytePlusApproval(agent).getSnapshot().recovery, complete ? "replayed" : "failed");
+    assert.equal(submissions, 0);
+  });
+}
+
 test("concurrent cookie-less bootstraps retain both owners across discovery and single/multi-route thread requests", async (t) => {
   const previous = process.env.BYTEPLUS_DOJO_AUTH_SECRET;
   process.env.BYTEPLUS_DOJO_AUTH_SECRET = secret;
@@ -391,12 +782,24 @@ test("concurrent cookie-less bootstraps retain both owners across discovery and 
         }),
         request("", cookie, { method: "agent/run", body: run.input }),
         request("", cookie, {
+          method: "agent/run",
+          body: JSON.stringify(run.input),
+        }),
+        request("", cookie, {
+          method: "agent/connect",
+          params: { agentId: "agentic_chat" },
+          body: JSON.stringify(run.input),
+        }),
+        request("", cookie, {
           method: "agent/stop",
           params: { threadId: run.input.threadId },
         }),
         request("", cookie, {
           method: "resource/request",
-          params: { path: `/threads/${run.input.threadId}/messages` },
+          params: {
+            path: `/threads/${run.input.threadId}/messages`,
+            httpMethod: "GET",
+          },
         }),
         request("", cookie, {
           method: "resource/request",
@@ -424,11 +827,31 @@ test("concurrent cookie-less bootstraps retain both owners across discovery and 
         );
         assert.equal(read.status, 200);
         assert.match(await read.text(), /Still running/);
+        if (call.method === "POST") {
+          const envelope = await call.clone().json();
+          if (
+            envelope.method === "agent/connect" ||
+            envelope.params?.path === `/threads/${run.input.threadId}/messages`
+          ) {
+            const single = createCopilotEndpointSingleRoute({
+              runtime,
+              basePath,
+            });
+            const replay = await single.fetch(call);
+            assert.equal(replay.status, 200);
+            assert.match(await replay.text(), /Still running/);
+          }
+        }
       }
     }
+    const strangerCall = request("", index === 0 ? secondCookie : firstCookie, {
+      method: "agent/run",
+      params: { agentId: "agentic_chat" },
+      body: JSON.stringify(run.input),
+    });
     const stranger = bytePlusIdentity(
-      request("", index === 0 ? secondCookie : firstCookie),
-      run.input.threadId,
+      strangerCall,
+      await bytePlusRequestThreadId(strangerCall),
     );
     assert.notEqual(stranger.principal, identity.principal);
     assert.equal(
@@ -436,6 +859,20 @@ test("concurrent cookie-less bootstraps retain both owners across discovery and 
         ownerId: stranger.principal,
       }),
       false,
+    );
+    const foreignRuntime = new CopilotRuntime({
+      agents: { agentic_chat: fixture.agent },
+      runner: fixture.runner,
+      identifyUser: () => ({ id: stranger.principal, name: "Stranger" }),
+    });
+    const foreign = createCopilotEndpointSingleRoute({
+      runtime: foreignRuntime,
+      basePath,
+    });
+    assert.equal(
+      (await foreign.fetch(strangerCall)).status,
+      404,
+      "serialized body never bypasses thread ownership",
     );
   }
 
@@ -451,10 +888,7 @@ test("concurrent cookie-less bootstraps retain both owners across discovery and 
       ]) {
         const hint = await bytePlusRequestThreadId(call);
         assert.equal(hint, undefined);
-        assert.equal(
-          bytePlusIdentity(call, hint).principal,
-          defaultPrincipal,
-        );
+        assert.equal(bytePlusIdentity(call, hint).principal, defaultPrincipal);
       }
     }
   }
@@ -493,6 +927,69 @@ test("concurrent cookie-less bootstraps retain both owners across discovery and 
       request("", "", { padding: "x".repeat(1024 * 1024) }),
     ),
     BytePlusIdentityError,
+  );
+});
+
+test("serialized envelope hints fail closed for malformed, nested, primitive and oversized JSON", async () => {
+  const envelope = (body: unknown) => ({ method: "agent/connect", body });
+  for (const body of [
+    "{",
+    "null",
+    "[]",
+    "42",
+    JSON.stringify(JSON.stringify({ threadId: "t" })),
+    null,
+    [],
+    42,
+  ]) {
+    const request = new Request(`http://dojo.invalid${basePath}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(envelope(body)),
+    });
+    await assert.rejects(
+      bytePlusRequestThreadId(request),
+      (error: unknown) =>
+        error instanceof BytePlusIdentityError && error.status === 400,
+    );
+    assert.deepEqual(
+      await request.json(),
+      envelope(body),
+      "hint extraction never consumes runtime input",
+    );
+  }
+  for (const raw of [
+    "{",
+    "null",
+    "[]",
+    JSON.stringify(JSON.stringify(envelope({ threadId: "t" }))),
+  ]) {
+    await assert.rejects(
+      bytePlusRequestThreadId(
+        new Request(`http://dojo.invalid${basePath}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: raw,
+        }),
+      ),
+      (error: unknown) =>
+        error instanceof BytePlusIdentityError && error.status === 400,
+    );
+  }
+  await assert.rejects(
+    bytePlusRequestThreadId(
+      new Request(`http://dojo.invalid${basePath}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          envelope(
+            JSON.stringify({ threadId: "t", padding: "x".repeat(1024 * 1024) }),
+          ),
+        ),
+      }),
+    ),
+    (error: unknown) =>
+      error instanceof BytePlusIdentityError && error.status === 413,
   );
 });
 
@@ -551,6 +1048,10 @@ for (const feature of ["agentic_chat", "human_in_the_loop"] as const) {
       agent: {
         type: "agent_with_overrides",
         id: BYTEPLUS_FAKE_AGENT_IDS[feature],
+        tools: feature === "human_in_the_loop" ? APPROVAL_NATIVE_TOOLS : [
+          ...DISABLED_NATIVE_TOOLS,
+          { type: "custom", name: "change_background" },
+        ],
       },
       environment_id: "env_fake",
     });
@@ -686,13 +1187,11 @@ test("the real adapter drains fake tool continuation before posting a combined n
   const collect = (input: RunAgentInput) =>
     new Promise<ReturnType<typeof EventSchemas.parse>[]>((resolve, reject) => {
       const collected: ReturnType<typeof EventSchemas.parse>[] = [];
-      agent
-        .run(input)
-        .subscribe({
-          next: (event) => collected.push(EventSchemas.parse(event)),
-          error: reject,
-          complete: () => resolve(collected),
-        });
+      agent.run(input).subscribe({
+        next: (event) => collected.push(EventSchemas.parse(event)),
+        error: reject,
+        complete: () => resolve(collected),
+      });
     });
   const first = await collect({
     ...runInput("fake-combined"),

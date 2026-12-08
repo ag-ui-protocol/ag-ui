@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   CopilotChat,
   CopilotSidebar,
@@ -8,11 +8,7 @@ import {
   type CopilotChatProps,
   type CopilotSidebarProps,
 } from "@copilotkit/react-core/v2";
-import {
-  observeBytePlusRun,
-  requestBytePlusStop,
-  type BytePlusStopScope,
-} from "@/lib/byteplus-stop";
+import { observeBytePlusRun, requestBytePlusStop } from "@/lib/byteplus-stop";
 
 function StopBoundary(
   props: { agentId: string } & (
@@ -22,34 +18,33 @@ function StopBoundary(
 ) {
   const { agentId } = props;
   const { agent } = useAgent({ agentId });
-  const run = useRef<BytePlusStopScope | undefined>(undefined);
+  const observed = observeBytePlusRun(agent);
+  const { current: run, disconnected } = useSyncExternalStore(
+    observed.subscribe,
+    observed.getSnapshot,
+    observed.getSnapshot,
+  );
   const pending = useRef<Promise<void> | undefined>(undefined);
   const [status, setStatus] = useState<"requested" | "failed" | null>(null);
 
   useEffect(() => {
-    run.current = observeBytePlusRun(agent).current;
     pending.current = undefined;
     const subscription = agent.subscribe({
-      onRunStartedEvent: ({ event }) => {
-        run.current = { threadId: event.threadId, runId: event.runId };
+      onRunStartedEvent: () => {
         pending.current = undefined;
         setStatus(null);
       },
-      onRunFinalized: ({ input }) => {
-        if (run.current?.runId !== input.runId) return;
-        run.current = undefined;
+      onRunFinishedEvent: () => {
+        if (observed.current) return;
         pending.current = undefined;
         setStatus(null);
       },
     });
-    return () => {
-      run.current = undefined;
-      subscription.unsubscribe();
-    };
-  }, [agent]);
+    return () => subscription.unsubscribe();
+  }, [agent, observed]);
 
   const stop = () => {
-    const scope = run.current;
+    const scope = observed.current;
     if (pending.current) return;
     if (!scope) {
       setStatus("failed");
@@ -57,10 +52,10 @@ function StopBoundary(
     }
     const submission = requestBytePlusStop(agentId, scope)
       .then(() => {
-        if (run.current === scope) setStatus("requested");
+        if (observed.current === scope) setStatus("requested");
       })
       .catch(() => {
-        if (run.current === scope) setStatus("failed");
+        if (observed.current === scope) setStatus("failed");
       })
       .finally(() => {
         if (pending.current === submission) pending.current = undefined;
@@ -70,11 +65,19 @@ function StopBoundary(
 
   return (
     <>
-      {status && (
+      {run && disconnected && (
+        <div role="status">
+          The run stream is disconnected. Native completion is not confirmed.
+          <button type="button" onClick={stop}>
+            Stop disconnected run
+          </button>
+        </div>
+      )}
+      {run && status && (
         <div role={status === "failed" ? "alert" : "status"}>
           {status === "failed"
-            ? "Stop submission failed or its response was lost. Cancellation is not confirmed; the stream remains attached."
-            : "Cancellation requested. Waiting for native acknowledgement."}
+            ? "Stop submission failed or its response was lost. Cancellation is not confirmed."
+            : "Cancellation requested. Native acknowledgement is not yet confirmed."}
           {status === "failed" && (
             <button type="button" onClick={stop}>
               Retry Stop

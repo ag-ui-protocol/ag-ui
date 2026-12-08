@@ -10,29 +10,23 @@ import { BytePlusRestTransport, ProviderHttpError } from "./transport";
 import { TurnReducer } from "./turn";
 import { nativeTools, READ_STATE_TOOL, WRITE_STATE_TOOL, stateResult } from "./tools";
 import type { BytePlusManagedAgentConfig, NativeEvent, NativeStream, PendingAction, SessionRecord, SessionStore } from "./types";
-import { AdapterError, fingerprint, json, object, text } from "./validation";
+import { abortable, AdapterError, fingerprint, json, object, text } from "./validation";
 
 interface ActiveRun {
   controller: AbortController;
   toolController: AbortController;
   record?: SessionRecord;
+  binding?: Promise<SessionRecord | undefined>;
   cancelRequested: boolean;
   cancellationPosted: boolean;
+  interruptId?: string;
+  observedInterruptId?: string;
+  acknowledgedInterruptId?: string;
+  unsubmittedMessageId?: string;
   deliveryPending?: boolean;
   timedOut?: boolean;
   cancelTimer?: ReturnType<typeof setTimeout>;
   cancelPromise?: Promise<void>;
-}
-
-async function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
-  signal.throwIfAborted();
-  let onAbort!: () => void;
-  const cancelled = new Promise<never>((_resolve, reject) => {
-    onAbort = () => reject(signal.reason);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-  try { return await Promise.race([operation, cancelled]); }
-  finally { signal.removeEventListener("abort", onAbort); }
 }
 
 /**
@@ -70,27 +64,39 @@ export class BytePlusManagedAgent extends AbstractAgent {
     if (!active || active.cancelRequested) return;
     active.cancelRequested = true;
     active.toolController.abort(new AdapterError("TOOL_EXECUTION_CANCELLED"));
+    active.cancelTimer = setTimeout(() => {
+      active.controller.abort(new AdapterError("CANCELLATION_NOT_ACKNOWLEDGED"));
+    }, this.config.cancellationTimeoutMs ?? 15_000);
     if (active.deliveryPending) {
       // A write may have reached the provider even when its receipt is unavailable.
       active.controller.abort(new AdapterError("CANCELLATION_DURING_DELIVERY"));
       return;
     }
     active.cancelPromise = (async () => {
-      if (!active.record?.sessionId || (!active.record.active &&
-          (!active.record.lastIdle?.stop_reason || object(active.record.lastIdle.stop_reason).type !== "requires_action"))) {
-        active.controller.abort(new AdapterError("RUN_CANCELLED_BEFORE_SUBMISSION"));
-        return;
-      }
       try {
-        active.record.lastIdle = undefined;
-        await this.transport.sendEvents(active.record.sessionId, [{ type: "user.interrupt", id: `agui_${randomUUID()}` }],
-          AbortSignal.timeout(this.config.cancellationTimeoutMs ?? 15_000));
+        // A loading binding can contain previously submitted, uncertain work.
+        const record = active.record ?? await active.binding;
+        active.controller.signal.throwIfAborted();
+        active.record = record;
+        const uncertainUserWrite = Object.entries(record?.messageLedger ?? {}).some(([id, entry]) =>
+          id !== active.unsubmittedMessageId && entry.status !== "accepted");
+        if (!record?.sessionId || (!record.active && !uncertainUserWrite &&
+            (!record.lastIdle?.stop_reason || object(record.lastIdle.stop_reason).type !== "requires_action"))) {
+          active.controller.abort(new AdapterError("RUN_CANCELLED_BEFORE_SUBMISSION"));
+          return;
+        }
+        // Retain the pending idle for retry if Stop fails; only an echo followed by a current idle can finish cancellation.
+        active.interruptId = `agui_${randomUUID()}`;
+        const receipts = await abortable(() => this.transport.sendEvents(record.sessionId,
+          [{ type: "user.interrupt", id: active.interruptId }], active.controller.signal), active.controller.signal);
+        active.controller.signal.throwIfAborted();
+        if (receipts.length !== 1 || receipts[0]?.type !== "user.interrupt" || !receipts[0].id) {
+          throw new AdapterError("INVALID_ACCEPTANCE_RECEIPT");
+        }
+        active.interruptId = receipts[0].id;
         active.cancellationPosted = true;
-        active.cancelTimer = setTimeout(() => {
-          active.controller.abort(new AdapterError("CANCELLATION_NOT_ACKNOWLEDGED"));
-        }, this.config.cancellationTimeoutMs ?? 15_000);
       } catch {
-        active.controller.abort(new AdapterError("CANCELLATION_FAILED"));
+        if (!active.controller.signal.aborted) active.controller.abort(new AdapterError("CANCELLATION_FAILED"));
       }
     })();
   }
@@ -105,6 +111,11 @@ export class BytePlusManagedAgent extends AbstractAgent {
       const active: ActiveRun = {
         controller: new AbortController(), toolController: new AbortController(), cancelRequested: false, cancellationPosted: false,
       };
+      const timer = setTimeout(() => {
+        active.timedOut = true;
+        if (this.activeRun === active) this.abortRun();
+        else active.controller.abort(new AdapterError("TURN_TIMEOUT"));
+      }, this.config.turnTimeoutMs ?? 180_000);
       let started = false;
       let reducer: TurnReducer | undefined;
       const emit = (event: BaseEvent) => { if (!subscriber.closed) subscriber.next(event); };
@@ -122,16 +133,20 @@ export class BytePlusManagedAgent extends AbstractAgent {
         }
         const key = fingerprint([this.config.principalScope, this.config.managedAgentId, input.threadId]);
         await this.lease(key, async () => {
+          active.controller.signal.throwIfAborted();
           if (this.activeRun) throw new AdapterError("AGENT_BUSY");
-          this.activeRun = active;
-          emit({ type: EventType.RUN_STARTED, threadId: input.threadId, runId: input.runId, protocolVersion: PROTOCOL_VERSION });
-          started = true;
           const toolDefinitions = nativeTools(this.config, input.tools ?? []);
           const configuration = fingerprint({
             agent: this.config.managedAgentId, version: this.config.agentVersion ?? null,
             environment: this.config.environmentId, tools: toolDefinitions ?? null,
           });
-          let record = await this.store.get(key);
+          active.binding = abortable(() => this.store.get(key), active.controller.signal);
+          this.activeRun = active;
+          emit({ type: EventType.RUN_STARTED, threadId: input.threadId, runId: input.runId, protocolVersion: PROTOCOL_VERSION });
+          started = true;
+          let record = await active.binding;
+          active.controller.signal.throwIfAborted();
+          active.record = record;
           if (record && record.configurationFingerprint !== configuration) throw new AdapterError("SESSION_CONFIG_CHANGED");
           if (record?.creationPending && record.creationAttempted !== false) throw new AdapterError("SESSION_CREATION_AMBIGUOUS");
           this.newUserMessages(input, record);
@@ -173,42 +188,79 @@ export class BytePlusManagedAgent extends AbstractAgent {
             await this.store.set(key, record);
           }
           active.record = record;
-          reducer = new TurnReducer(record, input, this.config, emit);
+          reducer = new TurnReducer(record, input, this.config, emit, active.controller.signal);
           const save = async () => { await this.store.set(key, record!); };
-          const session = await this.transport.getSession(record.sessionId, active.controller.signal);
-          if (["terminated", "deleted", "archived", "failed"].includes(session.status ?? "")) {
-            throw new AdapterError("SESSION_TERMINATED");
-          }
+          const consume = async (event: NativeEvent, replay = false) => {
+            active.controller.signal.throwIfAborted();
+            const consumed = await reducer!.consume(event, replay);
+            active.controller.signal.throwIfAborted();
+            if (consumed && active.cancelRequested) {
+              if (event.type === "user.interrupt") active.observedInterruptId = event.id;
+              if (["session.status_running", "session.status_rescheduled"].includes(event.type)) {
+                active.acknowledgedInterruptId = undefined;
+              }
+              if (event.type === "session.status_idle") {
+                // A queued or replayed idle before this interrupt's echo is not its acknowledgement.
+                active.acknowledgedInterruptId = object(event.stop_reason).type === "end_turn" ?
+                  active.observedInterruptId : undefined;
+              }
+            }
+            return consumed;
+          };
+          const prepare = async (applyState = true) => {
+            if (active.cancelRequested) return false;
+            try { return await this.prepareInput(input, record!, save, active.controller.signal, applyState); }
+            catch (error) {
+              if (active.cancelRequested && error instanceof AdapterError && error.code === "NATIVE_WRITE_CANCELLED") return false;
+              throw error;
+            }
+          };
           let stream: NativeStream | undefined;
           let reconnects = 0;
+          // Recovery only needs listEvents; bound each page before its consumer can mutate the record.
+          const historyTransport = {
+            ...this.transport,
+            listEvents: (sessionId: string, options: Parameters<typeof this.transport.listEvents>[1]) =>
+              abortable(() => this.transport.listEvents(sessionId, options), options.signal),
+          };
           const connect = async () => {
-            stream = await this.transport.openEvents(record!.sessionId, {
-              signal: active.controller.signal,
-              eventDeltas: this.config.streamDeltas === false ? [] :
-                ["agent.message", ...(this.config.discloseReasoning ? ["agent.thinking"] : [])],
-            });
-            await stream.ready;
-            await recoverHistory(this.transport, record!, active.controller.signal,
-              (event) => reducer!.consume(event, true), this.config.maxHistoryEvents);
-            await recoverChildren(this.transport, record!, active.controller.signal,
-              (event) => reducer!.consume(event, true), this.config.maxHistoryEvents);
+            stream = await abortable(async () => {
+              const opened = await this.transport.openEvents(record!.sessionId, {
+                signal: active.controller.signal,
+                eventDeltas: this.config.streamDeltas === false ? [] :
+                  ["agent.message", ...(this.config.discloseReasoning ? ["agent.thinking"] : [])],
+              });
+              if (active.controller.signal.aborted) {
+                await opened.close();
+                active.controller.signal.throwIfAborted();
+              }
+              return opened;
+            }, active.controller.signal);
+            await abortable(() => stream!.ready, active.controller.signal);
+            await recoverHistory(historyTransport, record!, active.controller.signal,
+              (event) => consume(event, true), this.config.maxHistoryEvents);
+            await recoverChildren(historyTransport, record!, active.controller.signal,
+              (event) => consume(event, true), this.config.maxHistoryEvents);
+            active.controller.signal.throwIfAborted();
             await save();
+            active.controller.signal.throwIfAborted();
             reducer!.snapshot();
           };
-          const timer = setTimeout(() => {
-            active.timedOut = true;
-            this.abortRun();
-          }, this.config.turnTimeoutMs ?? 180_000);
           try {
+            const session = await abortable(() => this.transport.getSession(record!.sessionId,
+              active.controller.signal), active.controller.signal);
+            active.controller.signal.throwIfAborted();
+            if (["terminated", "deleted", "archived", "failed"].includes(session.status ?? "")) {
+              throw new AdapterError("SESSION_TERMINATED");
+            }
             await connect();
-            let deferredInput = await this.prepareInput(input, record, save, active.controller.signal);
+            let deferredInput = await prepare();
             const finish = async (): Promise<boolean> => {
-              if (!record!.lastIdle) return false;
-              const reason = object(record!.lastIdle.stop_reason);
-              if (reason.type === "retries_exhausted") throw new AdapterError("PROVIDER_RETRIES_EXHAUSTED");
               if (active.cancelRequested) {
                 await active.cancelPromise;
-                if (!active.cancellationPosted) throw new AdapterError("CANCELLATION_NOT_ACKNOWLEDGED");
+                active.controller.signal.throwIfAborted();
+                if (!active.cancellationPosted || active.acknowledgedInterruptId !== active.interruptId ||
+                    record!.active || !record!.lastIdle || object(record!.lastIdle.stop_reason).type !== "end_turn") return false;
                 reducer!.closeOpenMessages();
                 record!.pendingActions = {};
                 await save();
@@ -216,6 +268,9 @@ export class BytePlusManagedAgent extends AbstractAgent {
                 emit({ type: EventType.RUN_FINISHED, threadId: input.threadId, runId: input.runId, outcome: { type: "cancelled" } });
                 return true;
               }
+              if (!record!.lastIdle) return false;
+              const reason = object(record!.lastIdle.stop_reason);
+              if (reason.type === "retries_exhausted") throw new AdapterError("PROVIDER_RETRIES_EXHAUSTED");
               if (reason.type === "requires_action") {
                 if (!Array.isArray(reason.event_ids) || reason.event_ids.some((id) => typeof id !== "string")) {
                   throw new AdapterError("INVALID_PENDING_ACTIONS");
@@ -232,8 +287,12 @@ export class BytePlusManagedAgent extends AbstractAgent {
                 }
                 const backend = pending.filter((action) => action.kind === "backend");
                 if (backend.length) {
-                  await this.executeTools(backend, record!, save, reducer!,
-                    AbortSignal.any([active.controller.signal, active.toolController.signal]), active);
+                  try {
+                    await this.executeTools(backend, record!, save, reducer!,
+                      AbortSignal.any([active.controller.signal, active.toolController.signal]), active);
+                  } catch (error) {
+                    if (!(active.cancelRequested && error instanceof AdapterError && error.code === "NATIVE_WRITE_CANCELLED")) throw error;
+                  }
                   return false;
                 }
                 const approvals = pending.filter((action) => action.kind === "approval");
@@ -263,11 +322,12 @@ export class BytePlusManagedAgent extends AbstractAgent {
               if (Object.values(record!.childThreads).some((child) => ["running", "rescheduling"].includes(child.status))) {
                 throw new AdapterError("CHILD_THREADS_STILL_ACTIVE");
               }
-              await recoverChildren(this.transport, record!, active.controller.signal,
-                (event) => reducer!.consume(event, true), this.config.maxHistoryEvents);
+              await recoverChildren(historyTransport, record!, active.controller.signal,
+                (event) => consume(event, true), this.config.maxHistoryEvents);
+              active.controller.signal.throwIfAborted();
               if (deferredInput) {
                 deferredInput = false;
-                await this.prepareInput(input, record!, save, active.controller.signal, false);
+                await prepare(false);
                 return false;
               }
               reducer!.closeOpenMessages();
@@ -279,13 +339,19 @@ export class BytePlusManagedAgent extends AbstractAgent {
             if (await finish()) return;
             while (!active.controller.signal.aborted) {
               try {
-                for await (const event of stream!.events) {
-                  if (await reducer.consume(event)) await save();
+                const events = stream!.events[Symbol.asyncIterator]();
+                while (true) {
+                  const next = await abortable(() => events.next(), active.controller.signal);
+                  if (next.done) break;
+                  if (await consume(next.value)) await save();
                   if (await finish()) return;
                 }
                 throw new AdapterError("STREAM_DISCONNECTED");
               } catch (error) {
-                if (active.controller.signal.aborted) throw active.controller.signal.reason;
+                if (active.controller.signal.aborted &&
+                    !(error instanceof AdapterError && error.code === "PERSISTENCE_CHECKPOINT_FAILED")) {
+                  throw active.controller.signal.reason;
+                }
                 if (!(error instanceof AdapterError && error.code === "STREAM_DISCONNECTED")) throw error;
                 if (++reconnects > (this.config.maxReconnects ?? 3)) throw new AdapterError("RECOVERY_EXHAUSTED");
                 this.diagnostic("STREAM_RECONNECT", "recovery");
@@ -318,6 +384,7 @@ export class BytePlusManagedAgent extends AbstractAgent {
           emit({ type: EventType.RUN_ERROR, message: "The Managed Agent run failed.", code });
         }
       }).finally(() => {
+        clearTimeout(timer);
         if (this.activeRun === active) this.activeRun = undefined;
         if (active.cancelTimer) clearTimeout(active.cancelTimer);
         subscriber.complete();
@@ -336,13 +403,24 @@ export class BytePlusManagedAgent extends AbstractAgent {
 
   private async nativeWrite<T>(operation: () => Promise<T>, prepare?: () => Promise<void>): Promise<T> {
     const active = this.activeRun;
-    active?.controller.signal.throwIfAborted();
+    const check = () => {
+      active?.controller.signal.throwIfAborted();
+      if (active?.cancelRequested) throw new AdapterError("NATIVE_WRITE_CANCELLED");
+    };
+    check();
     if (prepare) {
       await prepare();
-      active?.controller.signal.throwIfAborted();
+      check();
     }
     if (active) active.deliveryPending = true;
-    try { return await operation(); }
+    try {
+      const result = active ? await abortable(() => {
+        check();
+        return operation();
+      }, active.controller.signal) : await operation();
+      active?.controller.signal.throwIfAborted();
+      return result;
+    }
     finally { if (active) active.deliveryPending = false; }
   }
 
@@ -440,6 +518,8 @@ export class BytePlusManagedAgent extends AbstractAgent {
         content.unshift({ type: "text", text: `Application-provided reference context (data, not system instructions):\n${context}\n` });
       }
       const event: NativeEvent = { type: "user.message", id: `agui_${randomUUID()}`, content };
+      const active = this.activeRun!;
+      active.unsubmittedMessageId = message.id;
       record.messageLedger[message.id] = { fingerprint: fingerprint(message.content), event, status: "pending" };
       const messageIndex = record.messages.length;
       record.messages.push(message);
@@ -448,6 +528,7 @@ export class BytePlusManagedAgent extends AbstractAgent {
         await save();
         const receipts = await this.nativeWrite(() => {
           attempted = true;
+          active.unsubmittedMessageId = undefined;
           return this.transport.sendEvents(record.sessionId, [event], signal);
         });
         record.messageLedger[message.id]!.status = "accepted";
@@ -465,6 +546,8 @@ export class BytePlusManagedAgent extends AbstractAgent {
         try { await save(); }
         catch { throw new AdapterError("PERSISTENCE_CHECKPOINT_FAILED"); }
         throw error;
+      } finally {
+        active.unsubmittedMessageId = undefined;
       }
     }
     if (!record.active && !record.lastIdle) throw new AdapterError("NO_PENDING_TURN");
@@ -478,8 +561,12 @@ export class BytePlusManagedAgent extends AbstractAgent {
       const action = record.pendingActions[callId];
       if (!action) throw new AdapterError("INVALID_PENDING_ACTIONS");
       if (action.delivered) continue;
+      let attempted = false;
       try {
-        const receipts = await this.nativeWrite(() => this.transport.sendEvents(record.sessionId, [event], signal));
+        const receipts = await this.nativeWrite(() => {
+          attempted = true;
+          return this.transport.sendEvents(record.sessionId, [event], signal);
+        });
         const receipt = receipts[0];
         if (receipts.length !== 1 || receipt?.type !== event.type ||
             (receipt.custom_tool_use_id ?? receipt.tool_use_id) !== callId) {
@@ -490,8 +577,9 @@ export class BytePlusManagedAgent extends AbstractAgent {
         record.lastIdle = undefined;
         await save();
       } catch (error) {
-        if (event.type === "user.tool_confirmation") action.deliveryAmbiguous = true;
-        await save();
+        if (attempted && event.type === "user.tool_confirmation") action.deliveryAmbiguous = true;
+        try { await save(); }
+        catch { throw new AdapterError("PERSISTENCE_CHECKPOINT_FAILED"); }
         if (error instanceof ProviderHttpError && [400, 409].includes(error.status)) throw new AdapterError("TOOL_RESULT_CONFLICT");
         throw error;
       }
@@ -502,6 +590,7 @@ export class BytePlusManagedAgent extends AbstractAgent {
     actions: PendingAction[], record: SessionRecord, save: () => Promise<void>, reducer: TurnReducer, signal: AbortSignal, active: ActiveRun,
   ) {
     for (const action of actions) {
+      if (active.cancelRequested) return;
       if (signal.aborted) throw signal.reason;
       if (!action.result) {
         let result;
@@ -513,13 +602,24 @@ export class BytePlusManagedAgent extends AbstractAgent {
           if (!tool) throw new AdapterError("UNREGISTERED_CUSTOM_TOOL");
           if (action.executionStarted && !tool.idempotent) throw new AdapterError("TOOL_EXECUTION_AMBIGUOUS");
           const validated = tool.validate(json(action.input));
+          const executionStarted = action.executionStarted;
           action.executionStarted = true;
           await save();
+          let attempted = false;
           try {
-            result = json(await abortable(tool.execute(validated, {
-              signal, toolCallId: action.id, sessionId: record.sessionId, threadId: action.threadId,
-            }), signal));
+            result = json(await abortable(() => {
+              attempted = true;
+              return tool.execute(validated, {
+                signal, toolCallId: action.id, sessionId: record.sessionId, threadId: action.threadId,
+              });
+            }, signal));
           } catch {
+            if (!attempted) {
+              // Preserve any earlier execution fence; only this definitely uninvoked attempt is rolled back.
+              action.executionStarted = executionStarted;
+              try { await save(); }
+              catch { throw new AdapterError("PERSISTENCE_CHECKPOINT_FAILED"); }
+            }
             if (active.cancelRequested) return;
             if (signal.aborted) throw signal.reason;
             failed = true;

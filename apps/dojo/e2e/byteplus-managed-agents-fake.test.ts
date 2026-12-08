@@ -20,6 +20,8 @@ const { authenticatePrincipal, issuePrincipalToken, verifyPrincipalToken } =
   require("../../../integrations/byteplus-managed-agents/typescript/examples/auth.ts") as typeof import("../../../integrations/byteplus-managed-agents/typescript/examples/auth");
 const { createExampleServer } =
   require("../../../integrations/byteplus-managed-agents/typescript/examples/server.ts") as typeof import("../../../integrations/byteplus-managed-agents/typescript/examples/server");
+const { APPROVAL_NATIVE_TOOLS, DISABLED_NATIVE_TOOLS } =
+  require("../../../integrations/byteplus-managed-agents/typescript/examples/agents.ts") as typeof import("../../../integrations/byteplus-managed-agents/typescript/examples/agents");
 const { BytePlusDojoHttpAgent, bytePlusIdentity, createBytePlusDojoRuntime } =
   require("../src/lib/byteplus-managed-agents.ts") as typeof import("../src/lib/byteplus-managed-agents");
 const { createCopilotEndpointSingleRoute } =
@@ -101,7 +103,7 @@ async function setup(t: TestContext) {
       },
       body: JSON.stringify(body),
     });
-  return { fake, post, transport, url };
+  return { fake, post, transport, url, native };
 }
 async function events(response: Response) {
   assert.equal(response.status, 200);
@@ -120,6 +122,193 @@ async function events(response: Response) {
   );
   return result;
 }
+
+test("native HTTP fake disables bash unless explicitly enabled with always_ask", async (t) => {
+  const { fake, transport } = await setup(t);
+  const policies = [
+    { tools: DISABLED_NATIVE_TOOLS, enabled: false },
+    {
+      tools: [
+        {
+          ...DISABLED_NATIVE_TOOLS[0],
+          configs: [
+            {
+              name: "bash",
+              enabled: false,
+              permission_policy: { type: "always_ask" },
+            },
+          ],
+        },
+      ],
+      enabled: false,
+    },
+    { tools: APPROVAL_NATIVE_TOOLS, enabled: true },
+  ];
+  for (const { tools, enabled } of policies) {
+    const signal = AbortSignal.timeout(5000);
+    const session = await transport.createSession(
+      {
+        agent: {
+          type: "agent_with_overrides",
+          id: BYTEPLUS_FAKE_AGENT_IDS.human_in_the_loop,
+          tools,
+        },
+        environment_id: "env_fake",
+      },
+      signal,
+    );
+    await transport.sendEvents(
+      session.id,
+      [
+        {
+          id: `prompt-${session.id}`,
+          type: "user.message",
+          content: [
+            {
+              type: "text",
+              text: "Request bash to run exactly: printf AGUI_APPROVAL_PROBE.",
+            },
+          ],
+        },
+      ],
+      signal,
+    );
+    const history: Record<string, unknown>[] = [];
+    let page: string | undefined;
+    do {
+      const response = await transport.listEvents(session.id, { signal, page });
+      history.push(...response.data);
+      page = response.next_page;
+    } while (page);
+    const calls = history.filter((event) =>
+      ["agent.tool_use", "agent.custom_tool_use"].includes(String(event.type)),
+    );
+    assert.equal(calls.length, enabled ? 1 : 0);
+    assert.equal(
+      history.some((event) => event.type === "agent.tool_result"),
+      false,
+    );
+    assert.equal(history.at(-1)?.type, "session.status_idle");
+    if (enabled) {
+      assert.equal(calls[0]!.name, "bash");
+      assert.equal(calls[0]!.evaluated_permission, "ask");
+      assert.deepEqual(history.at(-1)?.stop_reason, {
+        type: "requires_action",
+        event_ids: [calls[0]!.id],
+      });
+    } else {
+      assert.deepEqual(history.at(-1)?.stop_reason, { type: "end_turn" });
+      assert.match(
+        JSON.stringify(history),
+        /Bash is disabled. No command was executed/,
+      );
+    }
+  }
+  assert.equal(fake.sessionsCreated, policies.length);
+  assert.equal(
+    fake.submittedEvents.some((event) => event.type === "user.tool_confirmation"),
+    false,
+    "enabling bash must not fabricate user approval",
+  );
+});
+
+test("native HTTP fake rejects inherited or unsupported builtin policies before creating sessions", async (t) => {
+  const { fake, native } = await setup(t);
+  const disabled = DISABLED_NATIVE_TOOLS[0]!;
+  const unsupported = [
+    { label: "inherited catalog", tools: undefined },
+    { label: "empty catalog", tools: [] },
+    {
+      label: "custom-only catalog",
+      tools: [{ type: "custom", name: "generate_haiku" }],
+    },
+    {
+      label: "enabled default builtins",
+      tools: [
+        {
+          ...disabled,
+          default_config: { ...disabled.default_config, enabled: true },
+        },
+      ],
+    },
+    {
+      label: "missing explicit permission policy",
+      tools: [{ ...disabled, configs: [{ name: "bash", enabled: true }] }],
+    },
+    {
+      label: "automatic bash approval",
+      tools: [
+        {
+          ...disabled,
+          configs: [
+            {
+              name: "bash",
+              enabled: true,
+              permission_policy: { type: "always_allow" },
+            },
+          ],
+        },
+      ],
+    },
+    {
+      label: "unsupported builtin",
+      tools: [
+        {
+          ...disabled,
+          configs: [
+            {
+              name: "web_search",
+              enabled: true,
+              permission_policy: { type: "always_ask" },
+            },
+          ],
+        },
+      ],
+    },
+    {
+      label: "conflicting toolsets",
+      tools: [disabled, ...APPROVAL_NATIVE_TOOLS],
+    },
+    {
+      label: "unsupported native tool type",
+      tools: [disabled, { type: "mcp" }],
+    },
+    {
+      label: "unsupported policy rules",
+      tools: [
+        {
+          ...disabled,
+          default_config: {
+            enabled: false,
+            permission_policy: { type: "always_ask", rules: [] },
+          },
+        },
+      ],
+    },
+  ];
+  for (const { label, tools } of unsupported) {
+    const response = await fetch(`${native}${BYTEPLUS_FAKE_PREFIX}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        agent: {
+          type: "agent_with_overrides",
+          id: BYTEPLUS_FAKE_AGENT_IDS.human_in_the_loop,
+          tools,
+        },
+        environment_id: "env_fake",
+      }),
+    });
+    assert.equal(response.status, 400, label);
+    assert.deepEqual(
+      await response.json(),
+      { error: "Unsupported fake tool policy" },
+      label,
+    );
+    assert.equal(fake.sessionsCreated, 0, label);
+  }
+  assert.deepEqual(fake.submittedEvents, []);
+});
 
 test("native HTTP fake exercises session reuse, inclusive paginated history and browser tool continuation", async (t) => {
   const { fake, post } = await setup(t);

@@ -1,10 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { from, lastValueFrom, toArray } from "rxjs";
 import { verifyEvents } from "@ag-ui/client";
 import { EventType, type BaseEvent, type RunAgentInput } from "@ag-ui/core";
 import { EventSchemas } from "@ag-ui/core/schemas";
 import { TurnReducer } from "../turn";
-import type { BytePlusManagedAgentConfig, NativeEvent, SessionRecord } from "../types";
+import type { Artifact, BytePlusManagedAgentConfig, NativeEvent, SessionRecord } from "../types";
+import { AdapterError } from "../validation";
 
 const input: RunAgentInput = { threadId: "thread", runId: "run", messages: [], tools: [], context: [] };
 const config: BytePlusManagedAgentConfig = {
@@ -87,6 +88,55 @@ describe("canonical event recovery", () => {
     await reducer.consume({ type: "user.message", id: "echo", content: [] }, true);
     expect(record.active).toBe(false);
     expect(record.lastIdle?.id).toBe("valid-idle");
+  });
+});
+
+describe("artifact resolver cancellation", () => {
+  it("propagates ordinary resolver failures and retries the unacknowledged event", async () => {
+    const record = recordFor();
+    const failure = new Error("Resolver unavailable");
+    const resolveArtifacts = vi.fn<NonNullable<BytePlusManagedAgentConfig["resolveArtifacts"]>>()
+      .mockRejectedValueOnce(failure).mockResolvedValue([{ id: "artifact", url: "/artifacts/report" }]);
+    const reducer = new TurnReducer(record, input, { ...config, resolveArtifacts }, () => {});
+    await expect(reducer.consume(childMessage)).rejects.toBe(failure);
+    expect(record.seenEventIds).not.toContain(childMessage.id);
+    await expect(reducer.consume(childMessage)).resolves.toBe(true);
+    expect(record.artifacts).toEqual([{ id: "artifact", url: "/artifacts/report" }]);
+    expect(resolveArtifacts).toHaveBeenCalledTimes(2);
+  });
+
+  it("abandons a pending resolver on abort without committing its late artifacts", async () => {
+    const record = recordFor();
+    const controller = new AbortController();
+    const events: BaseEvent[] = [];
+    let started!: () => void;
+    let resolve!: (artifacts: Artifact[]) => void;
+    const reached = new Promise<void>((done) => { started = done; });
+    const result = new Promise<Artifact[]>((done) => { resolve = done; });
+    const reducer = new TurnReducer(record, input, { ...config, resolveArtifacts: (_event, context) => {
+      expect(context.signal).toBe(controller.signal);
+      started();
+      return result;
+    } }, (event) => events.push(event), controller.signal);
+    const consuming = reducer.consume(childMessage);
+    await reached;
+    const reason = new AdapterError("CANCELLATION_NOT_ACKNOWLEDGED");
+    controller.abort(reason);
+    await expect(consuming).rejects.toBe(reason);
+    resolve([{ id: "late", url: "/artifacts/late" }]);
+    await result;
+    expect(record.seenEventIds).not.toContain(childMessage.id);
+    expect(record.artifacts).toBeUndefined();
+    expect(events.some((event) => event.name === "byteplus.artifacts")).toBe(false);
+  });
+
+  it("does not invoke the resolver with an already aborted signal", async () => {
+    const controller = new AbortController();
+    controller.abort(new AdapterError("CLIENT_DETACHED"));
+    const resolveArtifacts = vi.fn(async () => []);
+    const reducer = new TurnReducer(recordFor(), input, { ...config, resolveArtifacts }, () => {}, controller.signal);
+    await expect(reducer.consume(childMessage)).rejects.toMatchObject({ code: "CLIENT_DETACHED" });
+    expect(resolveArtifacts).not.toHaveBeenCalled();
   });
 });
 

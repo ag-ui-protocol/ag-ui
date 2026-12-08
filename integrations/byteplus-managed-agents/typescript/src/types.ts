@@ -144,6 +144,8 @@ export interface BytePlusManagedAgentConfig extends AgentConfig {
   resolveArtifacts?: (event: NativeEvent, context: {
     sessionId: string;
     principalScope: string;
+    /** Aborted on reader detach or when the run's cancellation deadline expires. */
+    signal: AbortSignal;
   }) => Promise<Artifact[]>;
   onDiagnostic?: (diagnostic: {
     code: string;

@@ -2,7 +2,7 @@ import { EventType, type BaseEvent, type Message, type RunAgentInput } from "@ag
 import type { BytePlusManagedAgentConfig, NativeEvent, SessionRecord } from "./types";
 import { contentText } from "./content";
 import { READ_STATE_TOOL, WRITE_STATE_TOOL } from "./tools";
-import { AdapterError, json, nativeEvent, object, text } from "./validation";
+import { abortable, AdapterError, json, nativeEvent, object, text } from "./validation";
 
 interface Preview {
   reasoning: boolean;
@@ -25,6 +25,7 @@ export class TurnReducer {
     private readonly input: RunAgentInput,
     private readonly config: BytePlusManagedAgentConfig,
     private readonly emit: (event: BaseEvent) => void,
+    private readonly signal: AbortSignal = new AbortController().signal,
   ) {
     this.seen = new Set(record.seenEventIds);
     for (const [thread, child] of Object.entries(record.childThreads)) {
@@ -326,9 +327,9 @@ export class TurnReducer {
         break;
     }
     if (this.config.resolveArtifacts && ["agent.message", "agent.tool_result", "user.custom_tool_result"].includes(event.type)) {
-      const artifacts = await this.config.resolveArtifacts(event, {
-        sessionId: this.record.sessionId, principalScope: this.config.principalScope,
-      });
+      const artifacts = await abortable(() => this.config.resolveArtifacts!(event, {
+        sessionId: this.record.sessionId, principalScope: this.config.principalScope, signal: this.signal,
+      }), this.signal);
       if (artifacts.length) {
         json(artifacts);
         for (const artifact of artifacts) {

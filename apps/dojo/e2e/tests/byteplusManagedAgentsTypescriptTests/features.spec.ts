@@ -6,10 +6,11 @@ import {
 import {
   agenticChatSuite,
   backendToolRenderingSuite,
-  toolBasedGenUISuite,
 } from "../claudeManagedAgentsShared/lane";
 import { AgenticChatPage } from "../../featurePages/AgenticChatPage";
+import { ToolBaseGenUIPage } from "../../featurePages/ToolBaseGenUIPage";
 import type { Page, Request } from "@playwright/test";
+import { PROTOCOL_VERSION } from "@ag-ui/core";
 import { parseEventTraceSse } from "../../lib/event-trace-events";
 
 const lane = {
@@ -18,7 +19,40 @@ const lane = {
 };
 agenticChatSuite(lane);
 backendToolRenderingSuite(lane);
-toolBasedGenUISuite(lane);
+
+test(`[${lane.label}] Haiku generation and display verification`, async ({
+  page,
+}) => {
+  await page.goto(`/${lane.integrationId}/feature/tool_based_generative_ui`);
+  const haiku = new ToolBaseGenUIPage(page);
+  await expect(haiku.haikuAgentIntro).toBeVisible();
+  const initial = await haiku.snapshotHaiku(page);
+  await haiku.generateHaiku('Generate Haiku for "I will always win"');
+  await haiku.checkLaterHaikuArrived(page, initial);
+  await expect
+    .poll(async () => {
+      const content = await haiku.extractMainDisplayHaikuContent(page);
+      return Boolean(content) && !initial.contents.includes(content);
+    })
+    .toBe(true);
+  await haiku.checkGeneratedHaiku();
+  await haiku.checkHaikuDisplay(page);
+});
+
+test(`[${lane.label}] Haiku generation and UI consistency for two different prompts`, async ({
+  page,
+}) => {
+  await page.goto(`/${lane.integrationId}/feature/tool_based_generative_ui`);
+  const haiku = new ToolBaseGenUIPage(page);
+  await expect(haiku.haikuAgentIntro).toBeVisible();
+  await haiku.generateHaiku('Generate Haiku for "I will always win"');
+  await haiku.checkGeneratedHaiku();
+  await haiku.checkHaikuDisplay(page);
+  const afterFirst = await haiku.snapshotHaiku(page);
+  await haiku.generateHaiku('Generate Haiku for "The moon shines bright"');
+  await haiku.checkLaterHaikuArrived(page, afterFirst);
+  await haiku.checkHaikuDisplay(page);
+});
 
 const runtimeUrl = `/api/copilotkit/${lane.integrationId}`;
 type RunScope = { threadId: string; runId: string };
@@ -301,6 +335,90 @@ test("[BytePlus] native permission denial requires an explicit user resume", asy
       .getByText("Permission denied. No command was executed.", { exact: true })
       .last(),
   ).toBeVisible();
+});
+
+test("[BytePlus] failed approval shows recovery and rejects truncated runtime replay without resending", async ({
+  page,
+}) => {
+  await page.goto(`/${lane.integrationId}/feature/human_in_the_loop`);
+  let decisions = 0;
+  let reconnects = 0;
+  await page.route(`**${runtimeUrl}**`, async (route) => {
+    const payload = route.request().postDataJSON();
+    const input = payload?.body ?? payload;
+    if (input?.resume?.length) {
+      decisions++;
+      await route.fulfill({ status: 503, json: { error: "Decision response unavailable" } });
+      return;
+    }
+    if (payload?.method === "agent/connect" ||
+        /\/agent\/[^/]+\/connect\/?$/.test(new URL(route.request().url()).pathname)) {
+      reconnects++;
+      // Deliberately truncate application replay. This does not simulate native acceptance.
+      await route.fulfill({
+        contentType: "text/event-stream",
+        body: `data: ${JSON.stringify({
+          type: "RUN_STARTED", protocolVersion: PROTOCOL_VERSION,
+          threadId: input.threadId, runId: "native-replay-without-terminal",
+        })}\n\n`,
+      });
+      return;
+    }
+    await route.continue();
+  });
+  const chat = new AgenticChatPage(page);
+  await chat.chatInput.fill("Request bash to run exactly: printf AGUI_APPROVAL_PROBE. Ask before execution.");
+  await chat.sendButton.click();
+  const approval = page.getByTestId("byteplus-approval");
+  await expect(approval).toBeVisible();
+  await approval.getByRole("button", { name: "Deny", exact: true }).click();
+  const reconnect = page.getByRole("button", { name: "Reconnect to runtime history", exact: true });
+  await expect(reconnect).toBeVisible();
+  await expect(page.getByText(/Do not retry allow or deny from retained metadata/)).toBeVisible();
+  expect(decisions).toBe(1);
+  await reconnect.click();
+  await expect(page.getByText("Reconnection failed. Native status remains unknown.", { exact: true })).toBeVisible();
+  expect(reconnects).toBe(1);
+  expect(decisions).toBe(1);
+});
+
+test("[BytePlus] EOF without a terminal exposes explicit disconnected Stop without claiming completion", async ({
+  page,
+}) => {
+  await page.goto(`/${lane.integrationId}/feature/agentic_chat`);
+  let scope: RunScope | undefined;
+  const stops: RunScope[] = [];
+  await page.route(`**${runtimeUrl}**`, async (route) => {
+    const inputScope = runScope(route.request());
+    if (inputScope) {
+      scope = inputScope;
+      // Browser-only truncated stream fixture; no native run is submitted.
+      await route.fulfill({
+        contentType: "text/event-stream",
+        body: `data: ${JSON.stringify({ type: "RUN_STARTED", protocolVersion: PROTOCOL_VERSION, ...scope })}\n\n`,
+      });
+      return;
+    }
+    const payload = route.request().postDataJSON();
+    if (payload?.method === "agent/stop") {
+      stops.push({ threadId: payload.params.threadId, runId: payload.body.runId });
+      await route.fulfill({ json: { stopped: true } });
+      return;
+    }
+    await route.continue();
+  });
+  const chat = new AgenticChatPage(page);
+  await chat.chatInput.fill("Exercise a truncated browser stream.");
+  await chat.sendButton.click();
+  const stop = page.getByRole("button", { name: "Stop disconnected run", exact: true });
+  await expect(stop).toBeVisible();
+  await expect(page.getByTestId("copilot-chat")).toHaveAttribute("data-copilot-running", "false");
+  await stop.click();
+  await expect(page.getByText("Cancellation requested. Native acknowledgement is not yet confirmed.", { exact: true })).toBeVisible();
+  await expect(stop).toBeVisible();
+  await expect(page.getByText(/The run stream is disconnected. Native completion is not confirmed/)).toBeVisible();
+  expect(scope).toBeDefined();
+  expect(stops).toEqual([scope]);
 });
 
 test("[BytePlus] opt-in recipe state commits through the native revision contract", async ({

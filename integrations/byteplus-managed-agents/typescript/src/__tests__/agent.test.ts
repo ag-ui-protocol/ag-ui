@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { lastValueFrom, toArray } from "rxjs";
 import { EventType, type BaseEvent, type Message, type RunAgentInput, type RunFinishedEvent, type Tool } from "@ag-ui/core";
 import { EventSchemas } from "@ag-ui/core/schemas";
-import { BytePlusManagedAgent, InMemorySessionStore, type ManagedAgentsTransport, type NativeEvent, type NativeStream } from "../index";
+import { BytePlusManagedAgent, InMemorySessionStore, type Artifact, type ManagedAgentsTransport, type NativeEvent, type NativeStream } from "../index";
 import { AdapterError, fingerprint } from "../validation";
 import { EventQueue } from "../transport";
 
@@ -60,7 +60,7 @@ class FakeSession implements ManagedAgentsTransport {
       close: async () => { options.signal.removeEventListener("abort", aborted); queue.end(); },
     };
   }
-  async sendEvents(_id: string, events: NativeEvent[]) {
+  async sendEvents(_id: string, events: NativeEvent[], _signal?: AbortSignal) {
     expect(events).toHaveLength(1);
     this.sends.push(structuredClone(events));
     const accepted = events.map((event) => this.emit(event));
@@ -613,6 +613,765 @@ describe("BytePlus Managed Agents public behavior", () => {
     const events = await running;
     expect(finished(events)?.outcome?.type).toBe("cancelled");
     expect(native.sends.flat().some((event) => event.type === "user.custom_tool_result")).toBe(false);
+  });
+
+  it.each(["cooperative", "uncooperative"])("does not start a %s tool stopped during its execution checkpoint", async (kind) => {
+    const native = new FakeSession();
+    const store = new InMemorySessionStore();
+    const reached = deferred();
+    const release = deferred();
+    const set = store.set.bind(store);
+    store.set = async (key, record) => {
+      if (record.pendingActions.waiting?.executionStarted) {
+        reached.resolve();
+        await release.promise;
+      }
+      await set(key, record);
+    };
+    const execute = vi.fn(async (_input, { signal }: { signal: AbortSignal }) => {
+      if (kind === "cooperative") signal.throwIfAborted();
+      return { sideEffect: true };
+    });
+    native.onSend = (events) => {
+      if (events[0]?.type === "user.interrupt") { native.idle(); return; }
+      native.emit({ type: "agent.custom_tool_use", id: "waiting", name: "wait", input: {} });
+      native.idle("requires_action", ["waiting"]);
+    };
+    const agent = agentFor(native, { sessionStore: store, nativeTools: [], backendTools: [{
+      name: "wait", description: "Wait", parameters: { type: "object" }, validate: (value) => value, execute,
+    }] });
+    const running = collect(agent);
+    await reached.promise;
+    agent.abortRun();
+    release.resolve();
+    expect(finished(await running)?.outcome).toEqual({ type: "cancelled" });
+    expect(execute).not.toHaveBeenCalled();
+    expect(native.sends.flat().map((event) => event.type)).toEqual(["user.message", "user.interrupt"]);
+  });
+
+  it.each(["failed", "unacknowledged"] as const)(
+    "rolls back an uninvoked backend checkpoint after a %s interrupt and permits safe retry",
+    async (kind) => {
+      const native = new FakeSession();
+      const store = new InMemorySessionStore();
+      const reached = deferred();
+      const release = deferred();
+      const interrupt = deferred();
+      const set = store.set.bind(store);
+      let pause = true;
+      store.set = async (key, record) => {
+        await set(key, record);
+        if (pause && record.pendingActions.waiting?.executionStarted) {
+          pause = false;
+          reached.resolve();
+          await release.promise;
+        }
+      };
+      const execute = vi.fn(async () => ({ sideEffect: true }));
+      native.onSend = (events) => {
+        if (events[0]?.type === "user.interrupt") {
+          native.idle("requires_action", ["waiting"]);
+          interrupt.resolve();
+        } else if (events[0]?.type === "user.custom_tool_result") native.idle();
+        else {
+          native.emit({ type: "agent.custom_tool_use", id: "waiting", name: "wait", input: {} });
+          native.idle("requires_action", ["waiting"]);
+        }
+      };
+      const send = native.sendEvents.bind(native);
+      native.sendEvents = async (id, events) => {
+        if (kind === "failed" && events[0]?.type === "user.interrupt") {
+          interrupt.resolve();
+          throw new Error("Interrupt failed");
+        }
+        return send(id, events);
+      };
+      const agent = agentFor(native, { sessionStore: store, nativeTools: [], cancellationTimeoutMs: 100, backendTools: [{
+        name: "wait", description: "Wait", parameters: { type: "object" }, validate: (value) => value, execute,
+      }] });
+      vi.useFakeTimers();
+      try {
+        const running = collect(agent);
+        await reached.promise;
+        agent.abortRun();
+        await interrupt.promise;
+        release.resolve();
+        await vi.advanceTimersByTimeAsync(101);
+        const events = await running;
+        expect(events.at(-1)?.code).toBe(kind === "failed" ? "CANCELLATION_FAILED" : "CANCELLATION_NOT_ACKNOWLEDGED");
+        expect(finished(events)).toBeUndefined();
+        expect(execute).not.toHaveBeenCalled();
+        const saved = (await store.get(fingerprint(["authenticated-user", "agent-test", "thread-1"])))!;
+        expect(saved.pendingActions.waiting?.executionStarted).not.toBe(true);
+        expect(saved.pendingActions.waiting?.result).toBeUndefined();
+        expect(native.sends.flat().some((event) => event.type === "user.custom_tool_result")).toBe(false);
+        expect(finished(await collect(agent.clone()))?.outcome).toEqual({ type: "success" });
+        expect(execute).toHaveBeenCalledTimes(1);
+        expect(native.sends.flat().filter((event) => event.type === "user.message")).toHaveLength(1);
+        expect(native.sends.flat().filter((event) => event.type === "user.custom_tool_result")).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["failed", "unacknowledged"] as const)(
+    "gives backend rollback persistence failure precedence over a %s interrupt",
+    async (kind) => {
+      const native = new FakeSession();
+      const store = new InMemorySessionStore();
+      const reached = deferred();
+      const release = deferred();
+      const interrupt = deferred();
+      const set = store.set.bind(store);
+      let fenced = false;
+      store.set = async (key, record) => {
+        if (!fenced && record.pendingActions.waiting?.executionStarted) {
+          fenced = true;
+          await set(key, record);
+          reached.resolve();
+          await release.promise;
+          return;
+        }
+        if (fenced && record.pendingActions.waiting?.executionStarted !== true) throw new Error("Private storage failure");
+        await set(key, record);
+      };
+      const execute = vi.fn(async () => ({ sideEffect: true }));
+      native.onSend = (events) => {
+        if (events[0]?.type === "user.interrupt") {
+          native.idle("requires_action", ["waiting"]);
+          interrupt.resolve();
+        } else {
+          native.emit({ type: "agent.custom_tool_use", id: "waiting", name: "wait", input: {} });
+          native.idle("requires_action", ["waiting"]);
+        }
+      };
+      const send = native.sendEvents.bind(native);
+      native.sendEvents = async (id, events) => {
+        if (kind === "failed" && events[0]?.type === "user.interrupt") {
+          interrupt.resolve();
+          throw new Error("Interrupt failed");
+        }
+        return send(id, events);
+      };
+      const agent = agentFor(native, { sessionStore: store, nativeTools: [], cancellationTimeoutMs: 100, backendTools: [{
+        name: "wait", description: "Wait", parameters: { type: "object" }, validate: (value) => value, execute,
+      }] });
+      const running = collect(agent);
+      await reached.promise;
+      agent.abortRun();
+      await interrupt.promise;
+      release.resolve();
+      const events = await running;
+      expect(events.at(-1)?.code).toBe("PERSISTENCE_CHECKPOINT_FAILED");
+      expect(JSON.stringify(events)).not.toContain("Private storage failure");
+      expect(finished(events)).toBeUndefined();
+      expect(execute).not.toHaveBeenCalled();
+      store.set = set;
+      expect((await store.get(fingerprint(["authenticated-user", "agent-test", "thread-1"])))?.pendingActions.waiting?.executionStarted)
+        .toBe(true);
+      expect((await collect(agent.clone())).at(-1)?.code).toBe("TOOL_EXECUTION_AMBIGUOUS");
+      expect(execute).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["throw", "signal"] as const)("keeps actual backend invocation fenced when cancellation causes a %s", async (kind) => {
+    const native = new FakeSession();
+    const store = new InMemorySessionStore();
+    native.onSend = () => {
+      native.emit({ type: "agent.custom_tool_use", id: "waiting", name: "wait", input: {} });
+      native.idle("requires_action", ["waiting"]);
+    };
+    const send = native.sendEvents.bind(native);
+    native.sendEvents = async (id, events) => {
+      if (events[0]?.type === "user.interrupt") throw new Error("Interrupt failed");
+      return send(id, events);
+    };
+    const execute = vi.fn((_input, { signal }: { signal: AbortSignal }): Promise<never> => {
+      agent.abortRun();
+      if (kind === "signal") signal.throwIfAborted();
+      throw new Error("Execution failed after entry");
+    });
+    const agent = agentFor(native, { sessionStore: store, nativeTools: [], backendTools: [{
+      name: "wait", description: "Wait", parameters: { type: "object" }, validate: (value) => value, execute,
+    }] });
+    const events = await collect(agent);
+    expect(events.at(-1)?.code).toBe("CANCELLATION_FAILED");
+    expect(finished(events)).toBeUndefined();
+    const saved = (await store.get(fingerprint(["authenticated-user", "agent-test", "thread-1"])))!;
+    expect(saved.pendingActions.waiting?.executionStarted).toBe(true);
+    expect(saved.pendingActions.waiting?.result).toBeUndefined();
+    expect((await collect(agent.clone())).at(-1)?.code).toBe("TOOL_EXECUTION_AMBIGUOUS");
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(native.sends.flat().some((event) => event.type === "user.custom_tool_result")).toBe(false);
+  });
+
+  it.each(["approval", "frontend"] as const)("keeps an unsent %s retryable when Stop interrupts its outbox checkpoint", async (kind) => {
+    const native = new FakeSession();
+    const store = new InMemorySessionStore();
+    const tools: Tool[] = kind === "frontend" ?
+      [{ name: "show_card", description: "Show a card", parameters: { type: "object" } }] : [];
+    native.onSend = () => {
+      native.emit(kind === "approval" ?
+        { type: "agent.tool_use", id: "call", name: "bash", input: {}, evaluated_permission: "ask" } :
+        { type: "agent.custom_tool_use", id: "call", name: "show_card", input: {} });
+      native.idle("requires_action", ["call"]);
+    };
+    const agent = agentFor(native, { sessionStore: store, nativeTools: [], cancellationTimeoutMs: 100 });
+    const first = await collect(agent, input([user()], tools));
+    const request = kind === "approval" ? {
+      ...input(snapshot(first), tools),
+      resume: [{ interruptId: "call", status: "resolved" as const, payload: { allow: true } }],
+    } : input([...snapshot(first), { id: "result", role: "tool", toolCallId: "call", content: "Rendered" }], tools);
+    const reached = deferred();
+    const release = deferred();
+    const interrupt = deferred();
+    const set = store.set.bind(store);
+    let pause = true;
+    store.set = async (key, record) => {
+      if (pause && record.pendingActions.call?.result) {
+        pause = false;
+        await set(key, record);
+        reached.resolve();
+        await release.promise;
+      }
+      await set(key, record);
+    };
+    native.onSend = (events) => {
+      if (events[0]?.type === "user.interrupt") {
+        native.idle("requires_action", ["call"]); // Not acknowledgement of Stop.
+        interrupt.resolve();
+      } else native.idle();
+    };
+    vi.useFakeTimers();
+    try {
+      const running = collect(agent, request);
+      await reached.promise;
+      agent.abortRun();
+      await interrupt.promise;
+      release.resolve();
+      await vi.advanceTimersByTimeAsync(101);
+      const events = await running;
+      expect(events.at(-1)?.code).toBe("CANCELLATION_NOT_ACKNOWLEDGED");
+      expect(finished(events)).toBeUndefined();
+      expect(native.sends.flat().map((event) => event.type)).toEqual(["user.message", "user.interrupt"]);
+      const saved = (await store.get(fingerprint(["authenticated-user", "agent-test", "thread-1"])))!;
+      expect(saved.pendingActions.call?.result).toBeDefined();
+      expect(saved.pendingActions.call?.delivered).not.toBe(true);
+      expect(saved.pendingActions.call?.deliveryAmbiguous).not.toBe(true);
+      expect(finished(await collect(agent.clone(), request))?.outcome).toEqual({ type: "success" });
+      expect(native.sends.flat().filter((event) => event.type ===
+        (kind === "approval" ? "user.tool_confirmation" : "user.custom_tool_result"))).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fences a deferred prompt when Stop follows acceptance of its frontend continuation", async () => {
+    const native = new FakeSession();
+    const store = new InMemorySessionStore();
+    const tools: Tool[] = [{ name: "show_card", description: "Show a card", parameters: { type: "object" } }];
+    native.onSend = () => {
+      native.emit({ type: "agent.custom_tool_use", id: "call", name: "show_card", input: {} });
+      native.idle("requires_action", ["call"]);
+    };
+    const agent = agentFor(native, { sessionStore: store, nativeTools: [], cancellationTimeoutMs: 100 });
+    const first = await collect(agent, input([user()], tools));
+    const reached = deferred();
+    const release = deferred();
+    const interrupt = deferred();
+    const set = store.set.bind(store);
+    let pause = true;
+    store.set = async (key, record) => {
+      if (pause && record.pendingActions.call?.delivered) {
+        pause = false;
+        await set(key, record);
+        reached.resolve();
+        await release.promise;
+      }
+      await set(key, record);
+    };
+    native.onSend = (events) => {
+      if (events[0]?.type === "user.interrupt") { interrupt.resolve(); return; }
+      native.idle(); // Queued before the interrupt echo, not a Stop acknowledgement.
+    };
+    vi.useFakeTimers();
+    try {
+      let completed = false;
+      const running = collect(agent, input([
+        ...snapshot(first), { id: "result", role: "tool", toolCallId: "call", content: "Rendered" },
+        user("user-2", "Next prompt"),
+      ], tools)).then((events) => { completed = true; return events; });
+      await reached.promise;
+      agent.abortRun();
+      await interrupt.promise;
+      release.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(native.sends.flat().map((event) => event.type)).toEqual([
+        "user.message", "user.custom_tool_result", "user.interrupt",
+      ]);
+      expect(completed).toBe(false);
+      native.idle();
+      expect(finished(await running)?.outcome).toEqual({ type: "cancelled" });
+      expect((await store.get(fingerprint(["authenticated-user", "agent-test", "thread-1"])))?.messageLedger["user-2"])
+        .toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports a failed unsent approval checkpoint instead of claiming cancellation", async () => {
+    const native = new FakeSession();
+    const store = new InMemorySessionStore();
+    native.onSend = () => {
+      native.emit({ type: "agent.tool_use", id: "approval", name: "bash", input: {}, evaluated_permission: "ask" });
+      native.idle("requires_action", ["approval"]);
+    };
+    const agent = agentFor(native, { sessionStore: store });
+    const first = await collect(agent);
+    const reached = deferred();
+    const release = deferred();
+    const set = store.set.bind(store);
+    let fenced = false;
+    store.set = async (key, record) => {
+      if (!fenced && record.pendingActions.approval?.result) {
+        fenced = true;
+        await set(key, record);
+        reached.resolve();
+        await release.promise;
+        return;
+      }
+      if (fenced) throw new Error("Checkpoint failed");
+      await set(key, record);
+    };
+    native.onSend = () => native.idle();
+    const running = collect(agent, {
+      ...input(snapshot(first)), resume: [{ interruptId: "approval", status: "resolved", payload: { allow: true } }],
+    });
+    await reached.promise;
+    agent.abortRun();
+    release.resolve();
+    const events = await running;
+    expect(events.at(-1)?.code).toBe("PERSISTENCE_CHECKPOINT_FAILED");
+    expect(finished(events)).toBeUndefined();
+    expect(native.sends.flat().map((event) => event.type)).toEqual(["user.message", "user.interrupt"]);
+    const saved = (await store.get(fingerprint(["authenticated-user", "agent-test", "thread-1"])))!;
+    expect(saved.pendingActions.approval?.result).toBeDefined();
+    expect(saved.pendingActions.approval?.deliveryAmbiguous).not.toBe(true);
+  });
+
+  it.each(["result", "delivery"])("drains Stop after a backend %s checkpoint without sending the untouched suffix", async (phase) => {
+    const native = new FakeSession();
+    const store = new InMemorySessionStore();
+    const execute = vi.fn(async () => ({ value: 42 }));
+    const reached = deferred();
+    const release = deferred();
+    const set = store.set.bind(store);
+    let pause = true;
+    store.set = async (key, record) => {
+      if (pause && (phase === "delivery" ?
+        record.pendingActions["call-1"]?.delivered : record.pendingActions["call-1"]?.result)) {
+        pause = false;
+        await set(key, record);
+        reached.resolve();
+        await release.promise;
+      }
+      await set(key, record);
+    };
+    native.onSend = (events) => {
+      if (events[0]?.type === "user.interrupt") { native.idle(); return; }
+      if (events[0]?.type === "user.message") {
+        for (const id of ["call-1", "call-2"]) {
+          native.emit({ type: "agent.custom_tool_use", id, name: "lookup", input: {} });
+        }
+        native.idle("requires_action", ["call-1", "call-2"]);
+      }
+    };
+    const agent = agentFor(native, { sessionStore: store, nativeTools: [], backendTools: [{
+      name: "lookup", description: "Read value", parameters: { type: "object" }, validate: (value) => value, execute,
+    }] });
+    const running = collect(agent);
+    await reached.promise;
+    const checkpoint = (await store.get(fingerprint(["authenticated-user", "agent-test", "thread-1"])))!;
+    expect(checkpoint.pendingActions["call-1"]?.result).toBeDefined();
+    if (phase === "delivery") {
+      expect(checkpoint.pendingActions["call-1"]?.delivered).toBe(true);
+      expect(checkpoint.pendingActions["call-2"]?.result).toBeDefined();
+    }
+    expect(checkpoint.pendingActions["call-2"]?.delivered).not.toBe(true);
+    agent.abortRun();
+    release.resolve();
+    expect(finished(await running)?.outcome).toEqual({ type: "cancelled" });
+    expect(native.sends.flat().map((event) => event.type)).toEqual([
+      "user.message", ...(phase === "delivery" ? ["user.custom_tool_result"] : []), "user.interrupt",
+    ]);
+    expect(execute).toHaveBeenCalledTimes(phase === "delivery" ? 2 : 1);
+  });
+
+  it("does not acknowledge Stop from an unrelated idle without the accepted interrupt's echo", async () => {
+    const native = new FakeSession();
+    const submitted = deferred();
+    const interrupt = deferred();
+    native.onSend = () => { native.emit({ type: "session.status_running" }); submitted.resolve(); };
+    const send = native.sendEvents.bind(native);
+    native.sendEvents = async (id, events) => {
+      if (events[0]?.type !== "user.interrupt") return send(id, events);
+      native.sends.push(structuredClone(events));
+      native.idle();
+      interrupt.resolve();
+      return events;
+    };
+    const agent = agentFor(native, { cancellationTimeoutMs: 100 });
+    vi.useFakeTimers();
+    try {
+      const running = collect(agent);
+      await submitted.promise;
+      await vi.advanceTimersByTimeAsync(0);
+      agent.abortRun();
+      await interrupt.promise;
+      await vi.advanceTimersByTimeAsync(101);
+      const events = await running;
+      expect(events.at(-1)?.code).toBe("CANCELLATION_NOT_ACKNOWLEDGED");
+      expect(finished(events)).toBeUndefined();
+      expect(native.sends.flat().map((event) => event.type)).toEqual(["user.message", "user.interrupt"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["session.status_running", "session.status_rescheduled"])(
+    "invalidates a recovered Stop acknowledgement followed by %s",
+    async (type) => {
+      const native = new FakeSession();
+      const store = new InMemorySessionStore();
+      const reached = deferred();
+      const release = deferred();
+      const interrupt = deferred();
+      const listEvents = native.listEvents.bind(native);
+      native.listEvents = async () => {
+        if (native.opens === 2) { reached.resolve(); await release.promise; }
+        return listEvents();
+      };
+      native.onSend = (events) => {
+        if (events[0]?.type === "user.interrupt") {
+          native.idle();
+          native.emit({ type }, false);
+          interrupt.resolve();
+        } else {
+          native.emit({ type: "session.status_running" });
+          native.queue!.end(new AdapterError("STREAM_DISCONNECTED"));
+        }
+      };
+      const agent = agentFor(native, { sessionStore: store, cancellationTimeoutMs: 100 });
+      vi.useFakeTimers();
+      try {
+        let completed = false;
+        const running = collect(agent).then((events) => { completed = true; return events; });
+        await reached.promise;
+        agent.abortRun();
+        await interrupt.promise;
+        release.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        const record = await store.get(fingerprint(["authenticated-user", "agent-test", "thread-1"]));
+        expect(record?.active).toBe(true);
+        expect(completed).toBe(false);
+        native.idle();
+        expect(finished(await running)?.outcome).toEqual({ type: "cancelled" });
+        expect(native.sends.flat().map((event) => event.type)).toEqual(["user.message", "user.interrupt"]);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([
+    ["missing", "stop"], ["existing", "stop"],
+    ["missing", "timeout"], ["existing", "timeout"],
+  ] as const)("releases a stalled %s binding on %s without allowing late mutation", async (binding, cause) => {
+    const native = new FakeSession();
+    const store = new InMemorySessionStore();
+    const agent = agentFor(native, { sessionStore: store, turnTimeoutMs: 100, cancellationTimeoutMs: 100 });
+    const first = binding === "existing" ? await collect(agent) : [];
+    const request = binding === "existing" ? input([...snapshot(first), user("user-2", "Continue")]) : input();
+    const key = fingerprint(["authenticated-user", "agent-test", "thread-1"]);
+    const before = await store.get(key);
+    const reached = deferred();
+    const release = deferred();
+    vi.spyOn(store, "get").mockImplementationOnce(async () => {
+      reached.resolve();
+      await release.promise;
+      return before;
+    });
+    const writes = vi.spyOn(store, "set");
+    const creates = native.creates;
+    const sends = native.sends.length;
+    const opens = native.opens;
+    const retry = agent.clone();
+    vi.useFakeTimers();
+    try {
+      let completed = false;
+      const running = collect(retry, request).then((events) => { completed = true; return events; });
+      await reached.promise;
+      if (cause === "stop") retry.abortRun();
+      await vi.advanceTimersByTimeAsync(cause === "stop" ? 101 : 201);
+      expect(completed).toBe(true);
+      const events = await running;
+      expect(events.at(-1)?.code).toBe("CANCELLATION_NOT_ACKNOWLEDGED");
+      expect(finished(events)).toBeUndefined();
+      expect(writes).not.toHaveBeenCalled();
+      expect(native.creates).toBe(creates);
+      expect(native.sends).toHaveLength(sends);
+      expect(native.opens).toBe(opens);
+      // The same-thread lease is reusable even while the old store promise is unresolved.
+      expect(finished(await collect(retry, request))?.outcome).toEqual({ type: "success" });
+      const after = await store.get(key);
+      const writeCount = writes.mock.calls.length;
+      const createCount = native.creates;
+      const sendCount = native.sends.length;
+      const openCount = native.opens;
+      release.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(writes).toHaveBeenCalledTimes(writeCount);
+      expect(native.creates).toBe(createCount);
+      expect(native.sends).toHaveLength(sendCount);
+      expect(native.opens).toBe(openCount);
+      expect(await store.get(key)).toEqual(after);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["creation", "session", "open", "ready", "history"] as const)(
+    "bounds uncooperative %s startup and prevents persistence after late completion",
+    async (phase) => {
+      const native = new FakeSession();
+      const store = new InMemorySessionStore();
+      const writes = vi.spyOn(store, "set");
+      const reached = deferred();
+      const release = deferred();
+      const closed = vi.fn(async () => {});
+      if (phase === "creation") {
+        vi.spyOn(native, "createSession").mockImplementationOnce(async () => {
+          native.creates += 1;
+          reached.resolve();
+          await release.promise;
+          return { id: "sesn-test", status: "idle" };
+        });
+      } else if (phase === "session") {
+        vi.spyOn(native, "getSession").mockImplementationOnce(async () => {
+          reached.resolve();
+          await release.promise;
+          return { id: "sesn-test", status: "idle" };
+        });
+      } else if (phase === "history") {
+        vi.spyOn(native, "listEvents").mockImplementationOnce(async () => {
+          reached.resolve();
+          await release.promise;
+          return { data: [{ type: "agent.message", id: "late", content: [{ type: "text", text: "Too late" }] }] };
+        });
+      } else {
+        const open = native.openEvents.bind(native);
+        vi.spyOn(native, "openEvents").mockImplementationOnce(async (id, options) => {
+          const stream = await open(id, options);
+          const close = stream.close;
+          stream.close = async () => { await closed(); await close(); };
+          reached.resolve();
+          if (phase === "open") await release.promise;
+          else stream.ready = release.promise;
+          return stream;
+        });
+      }
+      const agent = agentFor(native, { sessionStore: store, turnTimeoutMs: 100, cancellationTimeoutMs: 100 });
+      vi.useFakeTimers();
+      try {
+        let completed = false;
+        const running = collect(agent).then((events) => { completed = true; return events; });
+        await reached.promise;
+        await vi.advanceTimersByTimeAsync(101);
+        expect(completed).toBe(true);
+        const events = await running;
+        expect(events.at(-1)?.code).toBe(phase === "creation" ? "CANCELLATION_DURING_DELIVERY" : "TURN_TIMEOUT");
+        expect(finished(events)).toBeUndefined();
+        expect(native.sends).toHaveLength(0);
+        const key = fingerprint(["authenticated-user", "agent-test", "thread-1"]);
+        const before = await store.get(key);
+        const writeCount = writes.mock.calls.length;
+        release.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(writes).toHaveBeenCalledTimes(writeCount);
+        expect(await store.get(key)).toEqual(before);
+        if (["open", "ready"].includes(phase)) expect(closed).toHaveBeenCalledTimes(1);
+        if (phase === "creation") {
+          expect(before).toMatchObject({ creationPending: true, creationAttempted: true });
+          expect((await collect(agent)).at(-1)?.code).toBe("SESSION_CREATION_AMBIGUOUS");
+        } else expect(finished(await collect(agent))?.outcome).toEqual({ type: "success" });
+        expect(native.creates).toBe(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("shares one Stop deadline across binding lookup and an interrupt that ignores its signal", async () => {
+    const native = new FakeSession();
+    const store = new InMemorySessionStore();
+    const agent = agentFor(native, { sessionStore: store, cancellationTimeoutMs: 100 });
+    const first = await collect(agent);
+    const key = fingerprint(["authenticated-user", "agent-test", "thread-1"]);
+    const record = (await store.get(key))!;
+    record.active = true;
+    record.lastIdle = undefined;
+    await store.set(key, record);
+    const binding = deferred();
+    const releaseBinding = deferred();
+    const interrupt = deferred();
+    const releaseInterrupt = deferred();
+    vi.spyOn(store, "get").mockImplementationOnce(async () => {
+      binding.resolve();
+      await releaseBinding.promise;
+      return record;
+    });
+    const send = vi.spyOn(native, "sendEvents").mockImplementationOnce(async (_id, events) => {
+      interrupt.resolve();
+      await releaseInterrupt.promise;
+      return events;
+    });
+    const writes = vi.spyOn(store, "set");
+    vi.useFakeTimers();
+    try {
+      let completed = false;
+      const running = collect(agent, input(snapshot(first))).then((events) => { completed = true; return events; });
+      await binding.promise;
+      agent.abortRun();
+      await vi.advanceTimersByTimeAsync(60);
+      releaseBinding.resolve();
+      await interrupt.promise;
+      await vi.advanceTimersByTimeAsync(41);
+      expect(completed).toBe(true);
+      const events = await running;
+      expect(events.at(-1)?.code).toBe("CANCELLATION_NOT_ACKNOWLEDGED");
+      expect(finished(events)).toBeUndefined();
+      expect(send.mock.calls[0]?.[1]?.[0]?.type).toBe("user.interrupt");
+      expect(send.mock.calls[0]?.[2]?.aborted).toBe(true);
+      const after = await store.get(key);
+      const writeCount = writes.mock.calls.length;
+      releaseInterrupt.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(writes).toHaveBeenCalledTimes(writeCount);
+      expect(await store.get(key)).toEqual(after);
+      native.emit({ type: "session.status_idle", stop_reason: { type: "end_turn" } }, false);
+      expect(finished(await collect(agent, input(snapshot(first))))?.outcome).toEqual({ type: "success" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["pending", "binding"],
+    ["ambiguous", "binding"],
+    ["pending", "native"],
+    ["ambiguous", "native"],
+  ] as const)("interrupts an inactive %s prompt stopped during %s lookup", async (status, phase) => {
+    const native = new FakeSession();
+    const store = new InMemorySessionStore();
+    const agent = agentFor(native, { sessionStore: store });
+    const first = await collect(agent);
+    const request = input([...snapshot(first), user("user-2", "Continue")]);
+    vi.spyOn(native, "sendEvents").mockRejectedValueOnce(new Error("User-message receipt unavailable"));
+    expect((await collect(agent, request)).at(-1)?.type).toBe(EventType.RUN_ERROR);
+    const key = fingerprint(["authenticated-user", "agent-test", "thread-1"]);
+    const record = (await store.get(key))!;
+    expect(record.active).toBe(false);
+    // A crash can retain the pre-write pending checkpoint instead of the ambiguity update.
+    record.messageLedger["user-2"]!.status = status;
+    await store.set(key, record);
+    native.status = "running";
+    const reached = deferred();
+    const release = deferred();
+    if (phase === "binding") {
+      const get = store.get.bind(store);
+      vi.spyOn(store, "get").mockImplementationOnce(async (key) => {
+        reached.resolve();
+        await release.promise;
+        return get(key);
+      });
+    } else {
+      const getSession = native.getSession.bind(native);
+      native.getSession = async () => { reached.resolve(); await release.promise; return getSession(); };
+    }
+    native.onSend = (events) => {
+      expect(events[0]?.type).toBe("user.interrupt");
+      native.idle();
+    };
+    const retry = agent.clone();
+    const running = collect(retry, request);
+    await reached.promise;
+    retry.abortRun();
+    release.resolve();
+    expect(finished(await running)?.outcome).toEqual({ type: "cancelled" });
+    expect(native.status).toBe("idle");
+    expect(native.sends.flat().map((event) => event.type)).toEqual(["user.message", "user.interrupt"]);
+    expect((await store.get(key))?.messageLedger["user-2"]?.status).toBe(status);
+  });
+
+  it("reports a failed interrupt for an inactive uncertain prompt instead of claiming unsubmitted cancellation", async () => {
+    const native = new FakeSession();
+    const store = new InMemorySessionStore();
+    const agent = agentFor(native, { sessionStore: store });
+    const first = await collect(agent);
+    const request = input([...snapshot(first), user("user-2", "Continue")]);
+    const send = vi.spyOn(native, "sendEvents").mockRejectedValueOnce(new Error("User-message receipt unavailable"));
+    expect((await collect(agent, request)).at(-1)?.type).toBe(EventType.RUN_ERROR);
+    const key = fingerprint(["authenticated-user", "agent-test", "thread-1"]);
+    const reached = deferred();
+    const release = deferred();
+    native.getSession = async () => { reached.resolve(); await release.promise; return { id: "sesn-test", status: "idle" }; };
+    send.mockClear().mockRejectedValue(new Error("Interrupt failed"));
+    const retry = agent.clone();
+    const running = collect(retry, request);
+    await reached.promise;
+    retry.abortRun();
+    release.resolve();
+    const events = await running;
+    expect(events.at(-1)?.code).toBe("CANCELLATION_FAILED");
+    expect(finished(events)).toBeUndefined();
+    expect(send.mock.calls[0]?.[1]?.[0]?.type).toBe("user.interrupt");
+    expect((await store.get(key))?.messageLedger["user-2"]?.status).toBe("ambiguous");
+  });
+
+  it.each(["live", "recovery"] as const)("bounds a pending %s artifact resolver by the Stop deadline and releases the lease", async (source) => {
+    const native = new FakeSession();
+    const store = new InMemorySessionStore();
+    const reached = deferred();
+    const interrupt = deferred();
+    let hookSignal: AbortSignal | undefined;
+    const resolveArtifacts = vi.fn((_event: NativeEvent, context: { signal?: AbortSignal }): Promise<Artifact[]> => {
+      hookSignal = context.signal;
+      reached.resolve();
+      return new Promise<never>(() => {});
+    });
+    native.onSend = (events) => {
+      if (events[0]?.type === "user.interrupt") { native.idle(); interrupt.resolve(); return; }
+      native.emit({ type: "session.status_running" });
+      native.emit({ type: "agent.message", content: [{ type: "text", text: "Artifact" }] }, source === "live");
+      if (source === "recovery") native.queue!.end(new AdapterError("STREAM_DISCONNECTED"));
+    };
+    const agent = agentFor(native, { sessionStore: store, resolveArtifacts, cancellationTimeoutMs: 100 });
+    vi.useFakeTimers();
+    try {
+      const running = collect(agent);
+      await reached.promise;
+      agent.abortRun();
+      await interrupt.promise;
+      await vi.advanceTimersByTimeAsync(101);
+      expect((await running).at(-1)?.code).toBe("CANCELLATION_NOT_ACKNOWLEDGED");
+      expect(hookSignal?.aborted).toBe(true);
+      resolveArtifacts.mockResolvedValue([]);
+      expect(finished(await collect(agent.clone()))?.outcome).toEqual({ type: "success" });
+      expect(native.sends.flat().map((event) => event.type)).toEqual(["user.message", "user.interrupt"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does not report cancellation when a user write has no receipt yet", async () => {

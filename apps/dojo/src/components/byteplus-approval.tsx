@@ -1,11 +1,20 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useState, useSyncExternalStore } from "react";
+import type { AbstractAgent } from "@ag-ui/client";
 import {
   CopilotChatConfigurationProvider,
+  useAgent,
+  useCopilotKit,
   useConfigureSuggestions,
   useInterrupt,
+  type CopilotKitCore,
 } from "@copilotkit/react-core/v2";
+import {
+  observeBytePlusApproval,
+  requestBytePlusApproval,
+  reconnectBytePlusApproval,
+} from "@/lib/byteplus-approval";
 import { DojoCopilotChat } from "./byteplus-chat";
 
 function ApprovalDecision({
@@ -13,23 +22,36 @@ function ApprovalDecision({
   input,
   decide,
   onError,
+  agent,
+  copilotkit,
+  interruptId,
 }: {
   message: string;
   input: unknown;
   decide(payload: { allow: boolean; denyMessage?: string }): Promise<unknown>;
   onError(): void;
+  agent: AbstractAgent;
+  copilotkit: CopilotKitCore;
+  interruptId: string;
 }) {
-  const submitted = useRef(false);
+  const observer = observeBytePlusApproval(agent);
+  useSyncExternalStore(
+    observer.subscribe,
+    observer.getSnapshot,
+    observer.getSnapshot,
+  );
   const [decision, setDecision] = useState<boolean | null>(null);
+  const status = observer.decision(interruptId);
   const send = async (allow: boolean) => {
-    if (submitted.current) return;
-    submitted.current = true;
+    if (observer.decision(interruptId)) return;
     setDecision(allow);
     try {
-      await decide(
-        allow
-          ? { allow: true }
-          : { allow: false, denyMessage: "Denied explicitly by the user." },
+      await requestBytePlusApproval(agent, copilotkit, interruptId, () =>
+        decide(
+          allow
+            ? { allow: true }
+            : { allow: false, denyMessage: "Denied explicitly by the user." },
+        ),
       );
     } catch {
       onError();
@@ -49,7 +71,7 @@ function ApprovalDecision({
       <div className="mt-4 flex gap-3">
         <button
           type="button"
-          disabled={decision !== null}
+          disabled={status !== undefined || decision !== null}
           onClick={() => {
             void send(true);
           }}
@@ -58,7 +80,7 @@ function ApprovalDecision({
         </button>
         <button
           type="button"
-          disabled={decision !== null}
+          disabled={status !== undefined || decision !== null}
           onClick={() => {
             void send(false);
           }}
@@ -66,9 +88,12 @@ function ApprovalDecision({
           Deny
         </button>
       </div>
-      {decision !== null && (
-        <p>
-          {decision ? "Allow decision submitted" : "Deny decision submitted"}
+      {status && (
+        <p role={status === "failed" ? "alert" : "status"}>
+          {status === "failed"
+            ? "Decision submission failed or its response was lost. Native acceptance is unknown."
+            : "Decision attempted. Native acceptance is not confirmed by local metadata."}{" "}
+          This decision will not be sent again from a retained approval.
         </p>
       )}
     </section>
@@ -76,7 +101,21 @@ function ApprovalDecision({
 }
 
 function ApprovalChat() {
+  const { agent } = useAgent({ agentId: "human_in_the_loop" });
+  const { copilotkit } = useCopilotKit();
+  const observer = observeBytePlusApproval(agent);
+  const snapshot = useSyncExternalStore(
+    observer.subscribe,
+    observer.getSnapshot,
+    observer.getSnapshot,
+  );
   const [submissionError, setSubmissionError] = useState(false);
+  const failed =
+    submissionError ||
+    [...snapshot.decisions.entries()].some(
+      ([key, status]) =>
+        status === "failed" && JSON.parse(key)[0] === agent.threadId,
+    );
   useConfigureSuggestions({
     suggestions: [
       {
@@ -99,6 +138,9 @@ function ApprovalChat() {
           return (
             <ApprovalDecision
               key={interrupt.id}
+              agent={agent}
+              copilotkit={copilotkit}
+              interruptId={interrupt.id}
               message={
                 typeof interrupt.message === "string"
                   ? interrupt.message
@@ -115,11 +157,38 @@ function ApprovalChat() {
   });
   return (
     <>
-      {submissionError && (
-        <p role="alert">
-          Decision submission failed. Reconnect to check the pending approval
-          before retrying.
-        </p>
+      {(failed || snapshot.recovery !== "idle") && (
+        <section
+          role={failed || snapshot.recovery === "failed" ? "alert" : "status"}
+        >
+          <p>
+            Decision submission failed or remains unconfirmed. Do not retry
+            allow or deny from retained metadata. Reconnection only replays
+            runtime history; it cannot confirm native acceptance.
+          </p>
+          <button
+            type="button"
+            disabled={snapshot.recovery === "reconnecting"}
+            onClick={() => {
+              void reconnectBytePlusApproval(agent, copilotkit);
+            }}
+          >
+            Reconnect to runtime history
+          </button>
+          {snapshot.recovery === "replayed" && (
+            <p>
+              Runtime history reconnected. The attempted decision was not
+              resent.
+            </p>
+          )}
+          {snapshot.recovery === "failed" && (
+            <p>Reconnection failed. Native status remains unknown.</p>
+          )}
+          <p>
+            Check the native session status before recovering in a new
+            conversation.
+          </p>
+        </section>
       )}
       <DojoCopilotChat
         integrationId="byteplus-managed-agents-typescript"

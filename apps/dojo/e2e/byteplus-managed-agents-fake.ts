@@ -1,6 +1,30 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { z } from "zod";
+
+const builtinConfigSchema = z
+  .object({
+    enabled: z.boolean(),
+    permission_policy: z.object({ type: z.literal("always_ask") }).strict(),
+  })
+  .strict();
+const builtinToolsetSchema = z
+  .object({
+    type: z.literal("agent_toolset_20260916"),
+    default_config: builtinConfigSchema.extend({ enabled: z.literal(false) }),
+    configs: z
+      .array(builtinConfigSchema.extend({ name: z.literal("bash") }))
+      .max(1)
+      .optional(),
+  })
+  .strict();
+const toolsSchema = z.array(
+  z.union([
+    builtinToolsetSchema,
+    z.object({ type: z.literal("custom") }).passthrough(),
+  ]),
+);
 
 type NativeEvent = {
   id: string;
@@ -11,6 +35,7 @@ type NativeEvent = {
 interface Session {
   id: string;
   feature: string;
+  builtinTools: z.infer<typeof builtinToolsetSchema>;
   status: string;
   history: NativeEvent[];
   streams: Set<ServerResponse>;
@@ -152,14 +177,25 @@ export class BytePlusManagedAgentsFake {
           );
           return;
         }
-        case "human_in_the_loop":
-          this.call(
-            session,
-            "bash",
-            { command: "printf AGUI_APPROVAL_PROBE" },
-            true,
-          );
+        case "human_in_the_loop": {
+          const bash =
+            session.builtinTools.configs?.find(
+              (config) => config.name === "bash",
+            ) ?? session.builtinTools.default_config;
+          if (!bash.enabled) {
+            this.message(session, "Bash is disabled. No command was executed.");
+            this.idle(session);
+            return;
+          }
+          if (bash.permission_policy.type === "always_ask")
+            this.call(
+              session,
+              "bash",
+              { command: "printf AGUI_APPROVAL_PROBE" },
+              true,
+            );
           return;
+        }
         case "shared_state":
           this.call(session, "ag_ui_read_state", {});
           return;
@@ -267,7 +303,11 @@ export class BytePlusManagedAgentsFake {
       }
     }
     if (req.method === "POST" && !suffix) {
-      const agent = body.agent as { type?: string; id?: string };
+      const agent = body.agent as {
+        type?: string;
+        id?: string;
+        tools?: unknown;
+      };
       const feature = Object.entries(BYTEPLUS_FAKE_AGENT_IDS).find(
         ([, id]) => id === agent?.id,
       )?.[0];
@@ -277,9 +317,20 @@ export class BytePlusManagedAgentsFake {
         !body.environment_id
       )
         return reply(400, { error: "Invalid fake session" });
+      // Inherited tools, automatic permissions and other built-ins cannot be
+      // modeled by this fake. Reject them instead of fabricating approval.
+      const tools = toolsSchema.safeParse(agent.tools);
+      if (!tools.success)
+        return reply(400, { error: "Unsupported fake tool policy" });
+      const builtinTools = tools.data.filter(
+        (tool) => tool.type === "agent_toolset_20260916",
+      );
+      if (builtinTools.length !== 1)
+        return reply(400, { error: "Unsupported fake tool policy" });
       const session: Session = {
         id: `sesn_byteplus_fake_${this.sessions.size + 1}`,
         feature,
+        builtinTools: builtinTools[0]!,
         status: "idle",
         history: [],
         streams: new Set(),
