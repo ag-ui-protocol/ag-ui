@@ -241,6 +241,43 @@ class TestPrepareStreamMergesForwardedConfig(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(captured["config"]["configurable"], {"thread_id": "t1"})
 
+    async def test_malformed_top_level_values_are_ignored(self):
+        """A string ``recursion_limit`` (or non-list ``tags`` / non-dict
+        ``metadata``) must not be merged: LangGraph compares
+        ``recursion_limit`` to ints at run time and would TypeError."""
+        agent = self._agent()
+
+        state = MagicMock()
+        state.values = {"messages": []}
+        state.tasks = ()
+        agent.graph.aget_state = AsyncMock(return_value=state)
+
+        captured = {}
+
+        def _capture(**kwargs):
+            captured.update(kwargs)
+            return MagicMock()
+
+        agent.graph.astream_events = _capture
+
+        forwarded = {
+            "config": {
+                "recursion_limit": "50",
+                "tags": "not-a-list",
+                "metadata": ["not-a-dict"],
+            }
+        }
+        await agent.prepare_stream(
+            input=_make_input(forwarded_props=forwarded),
+            agent_state=state,
+            config={"configurable": {}},
+        )
+
+        cfg = captured["config"]
+        self.assertIsNone(cfg.get("recursion_limit"))
+        self.assertIsNone(cfg.get("tags"))
+        self.assertIsNone(cfg.get("metadata"))
+
 
 class TestPrepareRegenerateStreamMergesForwardedConfig(unittest.IsolatedAsyncioTestCase):
     """The regeneration (time-travel) path must honor forwardedProps.config too."""
@@ -363,6 +400,16 @@ class TestForwardedConfigRunPath(unittest.IsolatedAsyncioTestCase):
             server_config={"recursion_limit": 7},
         )
         self.assertEqual(observed["recursion_limit"], 7)
+        self.assertEqual(observed["authToken"], "tok-123")
+
+    async def test_run_path_ignores_malformed_recursion_limit(self):
+        # "50" is not an int: accepting it would TypeError inside LangGraph
+        # (recursion step compared against 1). The ensure_config default
+        # of 25 must survive and the run must still reach the node.
+        observed = await self._run_with_forwarded(
+            {"recursion_limit": "50", "configurable": {"authToken": "tok-123"}}
+        )
+        self.assertEqual(observed["recursion_limit"], 25)
         self.assertEqual(observed["authToken"], "tok-123")
 
 

@@ -4748,6 +4748,23 @@ class LangGraphAgent:
     # top level would otherwise bypass every configurable filter below.
     _FORWARDED_TOP_LEVEL_ALLOWED = frozenset({"recursion_limit", "tags", "metadata"})
 
+    @staticmethod
+    def _is_valid_forwarded_top_level_value(key: str, value: Any) -> bool:
+        """Type-check an allowed top-level forwarded value before merging.
+
+        LangGraph compares ``recursion_limit`` against ints at run time, so
+        a forwarded string ``"50"`` would TypeError the whole run. Malformed
+        values are ignored (the ``ensure_config`` default survives), per the
+        guarantee that a malformed forwarded ``config`` changes nothing.
+        """
+        if key == "recursion_limit":
+            return isinstance(value, int) and not isinstance(value, bool) and value > 0
+        if key == "tags":
+            return isinstance(value, (list, tuple)) and all(isinstance(tag, str) for tag in value)
+        if key == "metadata":
+            return isinstance(value, dict)
+        return False
+
     def _merge_forwarded_config(self, config: RunnableConfig, forwarded_props: Dict[str, Any]) -> None:
         """Merge ``forwardedProps.config`` into the run ``config`` in place.
 
@@ -4829,6 +4846,8 @@ class LangGraphAgent:
             # by the frontend — otherwise a forwarded recursion_limit can never
             # take effect (ensure_config already put 25 there).
             if k in explicit_server_keys or (k in config and k not in injected_defaults):
+                continue
+            if not self._is_valid_forwarded_top_level_value(k, v):
                 continue
             config[k] = v
 
