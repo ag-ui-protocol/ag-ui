@@ -116,6 +116,12 @@ const ALL_TARGETS = {
     name: "AWS Strands",
     cwd: path.join(integrationsRoot, "aws-strands/python/examples"),
   },
+  // The same examples project as "aws-strands"; a second server in it.
+  "aws-strands-harness": {
+    command: "poetry install",
+    name: "AWS Strands Harness",
+    cwd: path.join(integrationsRoot, "aws-strands/python/examples"),
+  },
   "aws-strands-typescript": {
     command: "pnpm install",
     name: "AWS Strands (TypeScript)",
@@ -242,12 +248,21 @@ async function main() {
 
   // Build procs list, warning on unknown keys
   const procs = [];
+  // Two services can live in one project ("aws-strands" and
+  // "aws-strands-harness"). The same install in the same directory runs once:
+  // twice at the same time, they write one virtualenv.
+  const installs = new Set();
   for (const key of selectedKeys) {
     const target = ALL_TARGETS[key];
     if (!target) {
       console.warn(`Skipping unknown service: ${key}`);
       continue;
     }
+    const install = `${target.cwd}\n${target.command}`;
+    if (installs.has(install)) {
+      continue;
+    }
+    installs.add(install);
     procs.push(target);
   }
 
