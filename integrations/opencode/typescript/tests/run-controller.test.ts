@@ -88,6 +88,63 @@ it("never completes from idle, another parent, or a tool-call finish", async () 
   expect(test.events.at(-1)?.type).toBe("RUN_ERROR");
   expect(test.transport.abort).toHaveBeenCalledOnce();
 });
+it("waits for the final assistant message after a tool-bearing stop", async () => {
+  let messageReads = 0;
+  const test = setup(
+    (prompt) => [
+      {
+        id: "1",
+        type: "message.updated",
+        properties: {
+          sessionID: "session",
+          info: info("tool", prompt, "stop"),
+        },
+      },
+      {
+        id: "2",
+        type: "message.updated",
+        properties: {
+          sessionID: "session",
+          info: info("final", prompt, "stop"),
+        },
+      },
+    ],
+    {
+      messages: vi.fn(async () => {
+        messageReads++;
+        return messageReads === 1
+          ? [
+              {
+                info: info("tool", "prompt", "stop") as any,
+                parts: [
+                  {
+                    id: "intro",
+                    messageID: "tool",
+                    sessionID: "session",
+                    type: "text",
+                    text: "Checking now",
+                  } as any,
+                  {
+                    id: "part",
+                    messageID: "tool",
+                    sessionID: "session",
+                    type: "tool",
+                    tool: "bash",
+                    callID: "call",
+                    state: { status: "pending", input: {}, raw: "" },
+                  } as any,
+                ],
+              },
+            ]
+          : [];
+      }),
+    },
+  );
+  await test.run();
+  expect(messageReads).toBe(2);
+  expect(test.events.at(-1)?.outcome).toEqual({ type: "success" });
+  expect(test.transport.abort).not.toHaveBeenCalled();
+});
 it("deduplicates event IDs and handles parts preceding assistant identity", async () => {
   const test = setup((prompt) => [
     {

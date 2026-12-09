@@ -81,6 +81,20 @@ export class OpenCodeBridge {
       release = await store.acquire(key);
       record = await store.read(key);
       const resume = input.resume?.length ? input.resume : undefined;
+      if (
+        record?.pending &&
+        Date.parse(record.pending.expiresAt) <= Date.now()
+      ) {
+        ownsActive = true;
+        await transport.abort(record.sessionID);
+        delete record.active;
+        delete record.pending;
+        delete record.mapper;
+        await store.write(key, record);
+        ownsActive = false;
+        if (resume)
+          throw new BridgeError("Interrupt expired; OpenCode run aborted");
+      }
       if (resume && (!record?.pending || resume.length !== 1))
         throw new BridgeError(
           "Exactly one stored interrupt is required to resume",
@@ -167,15 +181,6 @@ export class OpenCodeBridge {
         await synchronize();
         // Persist the uncertainty BEFORE sending a reply, so a crash never retries an approval.
         const pending = record.pending!;
-        if (Date.parse(pending.expiresAt) <= Date.now()) {
-          ownsActive = true;
-          await transport.abort(record.sessionID);
-          delete record.active;
-          delete record.pending;
-          delete record.mapper;
-          await store.write(key, record);
-          throw new BridgeError("Interrupt expired; OpenCode run aborted");
-        }
         // Validation errors keep the interrupt answerable. After sending a reply,
         // failures abort the owned turn; a failed abort retains the recovery marker.
         const denied = await answerInterrupt(
@@ -271,7 +276,23 @@ export class OpenCodeBridge {
             info.finish !== "tool-calls" &&
             info.finish !== "unknown"
           ) {
-            await synchronize();
+            const messages = await synchronize();
+            const current = messages.find(
+              (message) => message.info.id === info.id,
+            );
+            if (current) {
+              let lastTool = -1;
+              current.parts.forEach((part, index) => {
+                if (part.type === "tool") lastTool = index;
+              });
+              if (
+                lastTool >= 0 &&
+                !current.parts
+                  .slice(lastTool + 1)
+                  .some((part) => part.type === "text" && part.text.trim())
+              )
+                continue;
+            }
             mapper.close();
             delete record.active;
             delete record.mapper;

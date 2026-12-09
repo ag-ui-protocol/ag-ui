@@ -45,10 +45,74 @@ export interface TransportOptions {
 export function createSdkTransport(
   options: TransportOptions,
 ): OpenCodeTransport {
+  const headers = (() => {
+    if (!(options.headers instanceof Headers || Array.isArray(options.headers)))
+      return options.headers;
+    const normalized: Record<string, string> = {};
+    new Headers(options.headers).forEach((value, name) => {
+      normalized[name] = value;
+    });
+    return normalized;
+  })();
+  const upstream = new URL(options.baseUrl);
+  if (
+    headers &&
+    Object.values(headers).some((value) => value != null) &&
+    upstream.protocol !== "https:" &&
+    !(
+      upstream.protocol === "http:" &&
+      ["localhost", "127.0.0.1", "[::1]"].includes(upstream.hostname)
+    )
+  )
+    throw new Error("Credentialed OpenCode connections require HTTPS");
+  const safeFetch: typeof fetch = async (request) => {
+    // The SDK sets redirect: follow for REST and SSE requests. Never forward
+    // operator-supplied headers to a redirect destination.
+    const safeRequest = new Request(request, { redirect: "error" });
+    const response = await fetch(safeRequest);
+    if (
+      !response.ok ||
+      !new URL(safeRequest.url).pathname.endsWith("/event") ||
+      !response.body
+    )
+      return response;
+    // The pinned SDK does not catch a rejected reader.cancel() during abort.
+    // Keep its reader healthy even if the upstream SSE body errors; a clean
+    // stream end is reported by the bridge as a failed run.
+    const reader = response.body.getReader();
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) controller.close();
+          else controller.enqueue(value);
+        } catch {
+          try {
+            controller.close();
+          } catch {
+            // The consumer may have cancelled while the read was pending.
+          }
+        }
+      },
+      async cancel() {
+        try {
+          await reader.cancel();
+        } catch {
+          // An already errored upstream body cannot be cancelled again.
+        }
+      },
+    });
+    return new Response(body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  };
   const client = createOpencodeClient({
     baseUrl: options.baseUrl,
     directory: options.directory,
-    headers: options.headers,
+    headers,
+    fetch: safeFetch,
   });
   const directory = options.directory;
   return {

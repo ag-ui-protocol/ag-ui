@@ -241,6 +241,19 @@ describe("SDK HTTP integration", () => {
     ).toMatch(/expired/);
     expect((await store.read(key))?.pending).toBeUndefined();
   });
+  it("recovers an expired interrupt when the client sends a new turn", async () => {
+    await eventsFor(input("[permission]"));
+    const key = sessionKey(context.owner, "thread", context.directory);
+    const record = (await store.read(key))!;
+    record.pending!.expiresAt = new Date(0).toISOString();
+    await store.write(key, record);
+    const next = input("New turn", "thread", "u2");
+    next.messages.unshift(input().messages[0]);
+    expect((await eventsFor(next)).at(-1)?.outcome).toEqual({
+      type: "success",
+    });
+    expect((await store.read(key))?.pending).toBeUndefined();
+  });
   it("rejects unsupported history, client tools, and multimedia before creating a session", async () => {
     for (const request of [
       {
