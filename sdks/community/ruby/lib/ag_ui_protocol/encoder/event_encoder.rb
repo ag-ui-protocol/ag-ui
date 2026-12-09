@@ -52,19 +52,23 @@ module AgUiProtocol
 
       # Creates a new encoder instance.
       #
-      # @param accept [String, nil] Media type of the request
+      # @param accept [String, nil] Media type of the request. Ignored, and kept so
+      #   that existing callers can still pass it: the encoder only produces SSE.
       # @return [void]
       sig { params(accept: T.nilable(String)).void }
       def initialize(accept: nil)
-        @accept = accept
       end
 
       # Returns the content type of the encoder.
       #
+      # Always `text/event-stream`, the format {#encode} produces, whatever the
+      # request's `Accept` header asks for. This matches the Python and Kotlin
+      # encoders, which have no protobuf codec either.
+      #
       # @return [String] The content type of the encoder
       sig { returns(String) }
       def content_type
-        @accept || "text/event-stream"
+        "text/event-stream"
       end
 
       # Encodes an event into a string representation.
