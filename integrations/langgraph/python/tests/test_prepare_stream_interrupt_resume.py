@@ -637,14 +637,13 @@ class TestResumeInputJSONParseLogging(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(stream_input, Command)
         self.assertEqual(stream_input.resume, malformed)
 
-        # Warning surfaced with the malformed payload excerpt.
+        # Warning surfaced with the malformed payload excerpt. The mock graph's input
+        # schema is unresolved, so the resume's own warning about it follows this one.
+        warnings = [c.args[0] % c.args[1:] for c in mock_logger.warning.call_args_list]
         self.assertTrue(
-            mock_logger.warning.called,
-            "expected logger.warning for malformed resume_input JSON",
+            any(malformed in w for w in warnings),
+            f"expected logger.warning for malformed resume_input JSON, got {warnings}",
         )
-        call_args = mock_logger.warning.call_args
-        formatted = call_args[0][0] % call_args[0][1:]
-        self.assertIn(malformed, formatted)
 
 
 class TestInterruptShortCircuitOutcomeLegacyOff(unittest.IsolatedAsyncioTestCase):

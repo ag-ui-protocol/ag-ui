@@ -11,6 +11,7 @@ These tests run a real, minimal, fully offline graph (one node that interrupts,
 """
 import unittest
 from typing import Annotated, List, Optional
+from unittest.mock import patch
 
 from langchain_core.messages import AnyMessage
 from langgraph.checkpoint.memory import MemorySaver
@@ -106,10 +107,25 @@ class TestResumeRequestState(unittest.IsolatedAsyncioTestCase):
             return {"messages": [("ai", f"answer: {interrupt('go on?')}")]}
 
         agent = _agent(MessagesState, ask_plain)
-        with self.assertNoLogs("langgraph", level="WARNING"):
+        # Neither LangGraph nor the adapter: a resolved schema without the keys is not a fault.
+        with self.assertNoLogs("langgraph", level="WARNING"), \
+                self.assertNoLogs("ag_ui_langgraph", level="WARNING"):
             state = await _pause_then_resume(agent)
 
         self.assertEqual(state.values["messages"][-1].content, "answer: yes")
+
+    async def test_an_unresolved_input_schema_names_the_keys_the_resume_drops(self):
+        agent = _agent()
+        with patch.object(agent.graph, "get_input_jsonschema",
+                          side_effect=AttributeError("no schema")), \
+                self.assertLogs("ag_ui_langgraph.agent", level="WARNING") as logs:
+            await _pause_then_resume(agent)
+
+        resume_warnings = [r.getMessage() for r in logs.records
+                           if r.getMessage().startswith("resume did not write")]
+        self.assertEqual(len(resume_warnings), 1)
+        self.assertIn("request's ag-ui, copilotkit:", resume_warnings[0])
+        self.assertIn("run_id='run-2'", resume_warnings[0])
 
     async def test_an_update_a_subclass_sets_is_kept(self):
         class OwnUpdate(LangGraphAgent):

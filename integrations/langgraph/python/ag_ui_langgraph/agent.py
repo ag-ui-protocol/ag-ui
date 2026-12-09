@@ -3572,12 +3572,28 @@ class LangGraphAgent:
         answers the tool calls of the paused step, and messages written before
         its results would separate them from their calls. A ``Command`` that
         already carries an update (from a subclass) is left as it is.
+
+        When the input schema could not be resolved, the fallback keys cannot say
+        whether the graph declares the keys it drops, so a warning names them: the
+        resumed nodes may read the values of the run that paused.
         """
         if command.update is not None:
             return command
-        update = {key: state[key] for key in self._REQUEST_STATE_KEYS if key in state}
-        input_keys = (self.active_run.get("schema_keys") or {}).get("input") or []
-        update = filter_object_by_schema_keys(update, [*DEFAULT_SCHEMA_KEYS, *input_keys])
+        schema_keys = self.active_run.get("schema_keys") or {}
+        request_state = {key: state[key] for key in self._REQUEST_STATE_KEYS if key in state}
+        update = filter_object_by_schema_keys(
+            request_state, [*DEFAULT_SCHEMA_KEYS, *(schema_keys.get("input") or [])]
+        )
+        dropped = [key for key in request_state if key not in update]
+        if dropped and schema_keys.get("input_resolved") is False:
+            logger.warning(
+                "resume did not write the request's %s: the graph's input schema could not be "
+                "resolved, so the resumed nodes keep the values of the run that paused "
+                "(thread_id=%r, run_id=%r)",
+                ", ".join(dropped),
+                self.active_run.get("thread_id"),
+                self.active_run.get("id"),
+            )
         channels = getattr(self.graph, "channels", None)
         if channels is not None:
             update = {key: value for key, value in update.items() if key in channels}
