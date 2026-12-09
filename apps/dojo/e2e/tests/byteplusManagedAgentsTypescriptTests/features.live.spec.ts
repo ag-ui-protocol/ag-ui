@@ -15,6 +15,12 @@ test("live chat retains context through Dojo and the authenticated server", asyn
   await chat.sendMessage("Remember BROWSER-643. Reply briefly. No tools or delegation.");
   await chat.sendMessage("What marker did I give you? Reply only with that marker. No tools or delegation.");
   await chat.assertAgentReplyContains("BROWSER-643");
+  const roles = await page.locator('[data-testid="copilot-user-message"], [data-testid="copilot-assistant-message"]')
+    .evaluateAll((messages) => messages.map((message) => message.getAttribute("data-testid")));
+  expect(roles).toEqual([
+    "copilot-user-message", "copilot-assistant-message",
+    "copilot-user-message", "copilot-assistant-message",
+  ]);
 });
 
 test("live frontend haiku tool renders its actual output", async ({ page }) => {

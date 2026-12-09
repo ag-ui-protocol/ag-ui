@@ -244,7 +244,6 @@ export class BytePlusManagedAgent extends AbstractAgent {
             active.controller.signal.throwIfAborted();
             await save();
             active.controller.signal.throwIfAborted();
-            reducer!.snapshot();
           };
           try {
             const session = await abortable(() => this.transport.getSession(record!.sessionId,
@@ -255,6 +254,9 @@ export class BytePlusManagedAgent extends AbstractAgent {
             }
             await connect();
             let deferredInput = await prepare();
+            // Keep the accepted prompt in the client before its reply starts.
+            // A history-only snapshot drops the optimistic prompt; later merges append it after the reply.
+            reducer.snapshot();
             const finish = async (): Promise<boolean> => {
               if (active.cancelRequested) {
                 await active.cancelPromise;
@@ -328,6 +330,7 @@ export class BytePlusManagedAgent extends AbstractAgent {
               if (deferredInput) {
                 deferredInput = false;
                 await prepare(false);
+                reducer!.snapshot();
                 return false;
               }
               reducer!.closeOpenMessages();
@@ -357,6 +360,7 @@ export class BytePlusManagedAgent extends AbstractAgent {
                 this.diagnostic("STREAM_RECONNECT", "recovery");
                 await stream!.close();
                 await connect();
+                reducer.snapshot();
                 if (await finish()) return;
               }
             }

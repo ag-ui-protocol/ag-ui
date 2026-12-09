@@ -26,6 +26,9 @@ const { BytePlusDojoHttpAgent, bytePlusIdentity, createBytePlusDojoRuntime } =
   require("../src/lib/byteplus-managed-agents.ts") as typeof import("../src/lib/byteplus-managed-agents");
 const { createCopilotEndpointSingleRoute } =
   require("@copilotkit/runtime/v2") as typeof import("@copilotkit/runtime/v2");
+const clientRequire = createRequire(require.resolve("@copilotkit/react-core/v2"));
+const { HttpAgent: InstalledHttpAgent } =
+  clientRequire("@ag-ui/client") as typeof import("@ag-ui/client");
 
 const secret = "byteplus-test-only-application-signing-secret";
 async function listen(t: TestContext, server: http.Server) {
@@ -122,6 +125,49 @@ async function events(response: Response) {
   );
   return result;
 }
+
+test("HTTP snapshots keep each user prompt before its streamed reply across turns", async (t) => {
+  const { url, fake } = await setup(t);
+  const client = new InstalledHttpAgent({
+    url: `${url}/agentic_chat`,
+    threadId: "ordered-chat",
+    initialMessages: [{ id: "first-user", role: "user", content: "Hi, my name is Alex." }],
+    headers: { Authorization: `Bearer ${issuePrincipalToken(secret, "ordered-browser")}` },
+  });
+  await client.runAgent();
+  assert.deepEqual(client.messages.map((message) => message.role), ["user", "assistant"]);
+  client.addMessage({ id: "second-user", role: "user", content: "What is my name?" });
+  await client.runAgent();
+  assert.deepEqual(client.messages.map((message) => message.role), ["user", "assistant", "user", "assistant"]);
+  assert.match(String(client.messages.at(-1)?.content), /Alex/);
+  assert.equal(fake.sessionsCreated, 1);
+});
+
+test("HTTP snapshots place a deferred prompt after tool continuation and before its own reply", async (t) => {
+  const { url, fake } = await setup(t);
+  const client = new InstalledHttpAgent({
+    url: `${url}/agentic_chat`,
+    threadId: "ordered-continuation",
+    initialMessages: [{ id: "first-user", role: "user", content: "Hi, my name is Alex. Change the background." }],
+    headers: { Authorization: `Bearer ${issuePrincipalToken(secret, "ordered-browser")}` },
+  });
+  const tools = [{
+    name: "change_background", description: "Change background",
+    parameters: { type: "object", properties: { background: { type: "string" } }, required: ["background"] },
+  }];
+  await client.runAgent({ tools });
+  const call = client.messages.find((message) => message.role === "assistant")?.toolCalls?.[0];
+  assert.ok(call);
+  client.addMessage({ id: "display-result", role: "tool", toolCallId: call.id, content: "Displayed" });
+  client.addMessage({ id: "second-user", role: "user", content: "What is my name?" });
+  await client.runAgent({ tools });
+  assert.deepEqual(client.messages.map((message) => message.role),
+    ["user", "assistant", "tool", "assistant", "user", "assistant"]);
+  assert.match(String(client.messages[3]?.content), /Frontend result accepted/);
+  assert.match(String(client.messages.at(-1)?.content), /Alex/);
+  assert.equal(fake.submittedEvents.filter((event) => event.type === "user.custom_tool_result").length, 1);
+  assert.equal(fake.sessionsCreated, 1);
+});
 
 test("native HTTP fake disables bash unless explicitly enabled with always_ask", async (t) => {
   const { fake, transport } = await setup(t);
