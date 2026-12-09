@@ -153,21 +153,36 @@ void main() {
         start('q'),
         chunk(kind, 'a', 's', fields: fields),
         chunk(kind, 'b', 'q', fields: fields),
-        chunk(kind, null, null),
+        chunk(kind, null, null, delta: 'disputed'),
+        finish('s'),
+        finish('q'),
         runFinish,
       ]);
       expect(result.errors.single, isA<ValidationError>());
+      expect((result.errors.single as ValidationError).field, 'subagentRunId');
+      expect(
+        result.events.any((event) => event.toJson()['delta'] == 'disputed'),
+        isFalse,
+      );
       expect(types(result.events), isNot(contains('RUN_FINISHED')));
     });
     test('$kind rejects conflicting continuation owner', () async {
       final result = await consumeChunks([
         runStart,
         start('s'),
+        start('q'),
         chunk(kind, 'a', 's', fields: fields),
-        chunk(kind, 'a', 'q'),
+        chunk(kind, 'a', 'q', delta: 'disputed'),
+        finish('s'),
+        finish('q'),
         runFinish,
       ]);
       expect(result.errors.single, isA<ValidationError>());
+      expect((result.errors.single as ValidationError).field, 'subagentRunId');
+      expect(
+        result.events.any((event) => event.toJson()['delta'] == 'disputed'),
+        isFalse,
+      );
     });
     test('$kind rejects continuation without opener', () async {
       final result =
@@ -432,6 +447,8 @@ void main() {
     });
   }
 
+  // JavaScript forwarding may already have buffered content when START reaches
+  // the outer listener. Cancellation must still never fabricate a stream END.
   test('cancellation with an open chunk lane never fabricates END', () async {
     final token = CancelToken();
     final result = await consumeChunks(
@@ -453,6 +470,26 @@ void main() {
     expect(types(result.events), isNot(contains('RUN_FINISHED')));
     expect(result.errors.every((error) => error is CancellationError), isTrue);
   });
+
+  test(
+    'VM cancellation stops within one chunk expansion',
+    () async {
+      final token = CancelToken();
+      final result = await consumeChunks(
+        [runStart, chunk('TEXT_MESSAGE', 'a', null)],
+        batch: true,
+        cancelToken: token,
+        onEvent: (event) {
+          if (event is TextMessageStartEvent) {
+            token.cancel();
+          }
+        },
+      );
+      expect(types(result.events), ['RUN_STARTED', 'TEXT_MESSAGE_START']);
+      expect(result.errors, [isA<CancellationError>()]);
+    },
+    testOn: 'vm',
+  );
 
   test('run error closes lanes before reset and next replayed run', () async {
     final result = await consumeChunks([
