@@ -51,18 +51,25 @@ const input = (
 });
 
 async function setup(t: TestContext) {
+  let mountPath!: string;
   let mounted!: { handleRequest(req: http.IncomingMessage, res: http.ServerResponse, subPath: string): Promise<boolean> };
   const fake = registerBytePlusManagedAgentsFake({
-    mount: (_path, handler) => { mounted = handler; },
+    mount: (path, handler) => { mountPath = path; mounted = handler; },
   });
   const native = await listen(
     t,
     http.createServer((req, res) => {
+      const pathname = new URL(req.url ?? "/", "http://fake.invalid").pathname;
+      if (pathname !== mountPath && !pathname.startsWith(`${mountPath}/`)) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
       void mounted
         .handleRequest(
           req,
           res,
-          new URL(req.url ?? "/", "http://fake.invalid").pathname.slice(BYTEPLUS_FAKE_PREFIX.length) || "/",
+          pathname.slice(mountPath.length) || "/",
         )
         .then((handled) => {
           if (!handled) {
@@ -125,6 +132,222 @@ async function events(response: Response) {
   );
   return result;
 }
+
+async function nativeSession(
+  t: TestContext,
+  feature = "agentic_chat",
+  customNames: string[] = [],
+  builtinTools = DISABLED_NATIVE_TOOLS,
+) {
+  const fixture = await setup(t);
+  const session = await fixture.transport.createSession({
+    agent: {
+      type: "agent_with_overrides",
+      id: BYTEPLUS_FAKE_AGENT_IDS[feature],
+      tools: [
+        ...builtinTools,
+        ...customNames.map((name) => ({
+          type: "custom", name, description: "Demo test tool",
+          input_schema: { type: "object" },
+        })),
+      ],
+    },
+    environment_id: "env_fake",
+  }, AbortSignal.timeout(5000));
+  const submit = (events: unknown) => fetch(
+    `${fixture.native}${BYTEPLUS_FAKE_PREFIX}/${session.id}/events`,
+    {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ events }),
+    },
+  );
+  const history = async () => {
+    const data: Record<string, unknown>[] = [];
+    let page: string | undefined;
+    do {
+      const response = await fixture.transport.listEvents(session.id, {
+        signal: AbortSignal.timeout(5000), page,
+      });
+      data.push(...response.data);
+      page = response.next_page;
+    } while (page);
+    return data;
+  };
+  return { ...fixture, session, submit, history };
+}
+const prompt = (text = "Hello") => ({
+  id: "native-prompt", type: "user.message", content: [{ type: "text", text }],
+});
+
+test("mounted native fake rejects unrelated paths without creating a session", async (t) => {
+  const { native, fake } = await setup(t);
+  for (const path of ["/", "/other/api/v3/sessions", `${BYTEPLUS_FAKE_PREFIX}-other`]) {
+    const response = await fetch(`${native}${path}`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        agent: { type: "agent_with_overrides", id: BYTEPLUS_FAKE_AGENT_IDS.agentic_chat, tools: DISABLED_NATIVE_TOOLS },
+        environment_id: "env_fake",
+      }),
+    });
+    assert.equal(response.status, 404);
+  }
+  assert.equal(fake.sessionsCreated, 0);
+});
+
+test("native fake validates session fields before creating a session", async (t) => {
+  const { native, fake } = await setup(t);
+  const agent = { type: "agent_with_overrides", id: BYTEPLUS_FAKE_AGENT_IDS.agentic_chat, tools: DISABLED_NATIVE_TOOLS };
+  for (const body of [
+    null, [], {}, { agent: null, environment_id: "env_fake" },
+    { agent, environment_id: 1 }, { agent, environment_id: "" },
+    { agent: { ...agent, id: 1 }, environment_id: "env_fake" },
+  ]) {
+    const response = await fetch(`${native}${BYTEPLUS_FAKE_PREFIX}`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    assert.equal(response.status, 400);
+    assert.equal(fake.sessionsCreated, 0);
+  }
+});
+
+test("native fake rejects malformed events and batches before receipts or mutation", async (t) => {
+  const { fake, submit, history } = await nativeSession(t);
+  for (const batch of [
+    undefined, null, {}, [], [null], [1], [{}],
+    [{ ...prompt(), id: 1 }], [{ ...prompt(), id: "" }],
+    [{ ...prompt(), content: null }], [{ ...prompt(), content: [] }],
+    [{ ...prompt(), content: [{ type: "text", text: 42 }] }],
+    [{ ...prompt(), content: [{ type: "image", text: "not text" }] }],
+    [{ ...prompt(), created_at: "forged" }],
+    [prompt(), prompt()],
+    [prompt(), { ...prompt(), content: [] }],
+    [prompt(), { ...prompt("conflict") }],
+  ]) {
+    assert.equal((await submit(batch)).status, 400);
+    assert.deepEqual(await history(), []);
+    assert.deepEqual(fake.submittedEvents, []);
+  }
+  const first = await submit([prompt()]);
+  assert.equal(first.status, 200);
+  const receipt = await first.json();
+  const before = await history();
+  assert.deepEqual(await (await submit([prompt()])).json(), receipt);
+  assert.equal((await submit([prompt("changed")])).status, 409);
+  assert.deepEqual(await history(), before);
+  assert.equal(fake.submittedEvents.length, 1);
+});
+
+test("native fake rejects wrong-kind, malformed and conflicting custom results without consuming the pending call", async (t) => {
+  const { fake, submit, history } = await nativeSession(t, "agentic_chat", ["change_background"]);
+  assert.equal((await submit([prompt("Change the background")])).status, 200);
+  const before = await history();
+  const callId = before.find((event) => event.type === "agent.custom_tool_use")!.id;
+  const result = {
+    id: "result", type: "user.custom_tool_result", custom_tool_use_id: callId,
+    content: [{ type: "text", text: "Displayed" }],
+  };
+  for (const batch of [
+    [{ id: "confirmation", type: "user.tool_confirmation", tool_use_id: callId, result: "allow" }],
+    [{ ...result, custom_tool_use_id: "" }],
+    [{ ...result, custom_tool_use_id: 1 }],
+    [{ ...result, content: [{ text: "Missing type" }] }],
+    [{ ...result, is_error: "false" }],
+    [result, result],
+    [result, { ...result, id: "other" }],
+    [result, { ...result, content: [{ type: "text", text: "Conflict" }] }],
+  ]) {
+    assert.equal((await submit(batch)).status, 400);
+    assert.deepEqual(await history(), before);
+    assert.equal(fake.submittedEvents.length, 1);
+  }
+  const accepted = await submit([result]);
+  assert.equal(accepted.status, 200);
+  const receipt = await accepted.json();
+  const after = await history();
+  assert.deepEqual(await (await submit([result])).json(), receipt);
+  assert.equal((await submit([{ ...result, is_error: true }])).status, 409);
+  assert.equal((await submit([{ ...result, id: "replacement" }])).status, 409);
+  assert.deepEqual(await history(), after);
+  assert.equal(fake.submittedEvents.length, 2);
+  assert.deepEqual(after.at(-1)?.stop_reason, { type: "end_turn" });
+});
+
+test("native fake accepts only explicit permission decisions for builtin calls", async (t) => {
+  const { submit, history } = await nativeSession(t, "human_in_the_loop", [], APPROVAL_NATIVE_TOOLS);
+  assert.equal((await submit([prompt()])).status, 200);
+  const before = await history();
+  const callId = before.find((event) => event.type === "agent.tool_use")!.id;
+  const confirmation = { id: "decision", type: "user.tool_confirmation", tool_use_id: callId, result: "deny" };
+  for (const event of [
+    { id: "wrong", type: "user.custom_tool_result", custom_tool_use_id: callId, content: [{ type: "text", text: "Approved" }] },
+    { ...confirmation, result: true }, { ...confirmation, result: "yes" },
+    { ...confirmation, tool_use_id: null }, { ...confirmation, deny_message: 1 },
+  ]) {
+    assert.equal((await submit([event])).status, 400);
+    assert.deepEqual(await history(), before);
+  }
+  assert.equal((await submit([confirmation])).status, 200);
+  const after = await history();
+  assert.match(JSON.stringify(after), /Permission denied/);
+  assert.equal((await submit([{ ...confirmation, result: "allow" }])).status, 409);
+  assert.deepEqual(await history(), after);
+});
+
+test("native fake validates shared-state result JSON before accepting it", async (t) => {
+  const { submit, history, fake } = await nativeSession(t, "shared_state", ["ag_ui_read_state", "ag_ui_commit_state"]);
+  await submit([prompt()]);
+  const before = await history();
+  const callId = before.find((event) => event.type === "agent.custom_tool_use")!.id;
+  const result = (text: string) => ({
+    id: "state-result", type: "user.custom_tool_result", custom_tool_use_id: callId,
+    content: [{ type: "text", text }],
+  });
+  for (const text of ["not JSON", "null", "[]", "{}", '{"state":null,"revision":0}',
+    '{"state":{"recipe":{}},"revision":-1}', '{"state":{"recipe":{}},"revision":"0"}']) {
+    const response = await submit([result(text)]);
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "Invalid fake state result" });
+    assert.deepEqual(await history(), before);
+    assert.equal(fake.submittedEvents.length, 1);
+  }
+  assert.equal((await submit([result(JSON.stringify({
+    state: { recipe: { title: "User recipe", ingredients: ["Keep me"] } }, revision: 3,
+  }))])).status, 200);
+  const commit = (await history()).find((event) => event.name === "ag_ui_commit_state");
+  assert.deepEqual(commit?.input, {
+    state: { recipe: { title: "BytePlus Garden Pasta", ingredients: ["Keep me"] } }, revision: 3,
+  });
+});
+
+test("native fake accepts a failed state read without fabricating a commit", async (t) => {
+  const { submit, history } = await nativeSession(t, "shared_state", ["ag_ui_read_state", "ag_ui_commit_state"]);
+  await submit([prompt()]);
+  const callId = (await history()).find((event) => event.type === "agent.custom_tool_use")!.id;
+  assert.equal((await submit([{
+    id: "failed-state-read", type: "user.custom_tool_result", custom_tool_use_id: callId,
+    content: [{ type: "text", text: "Application state unavailable" }], is_error: true,
+  }])).status, 200);
+  const after = await history();
+  assert.equal(after.some((event) => event.name === "ag_ui_commit_state"), false);
+  assert.equal(after.some((event) => event.type === "session.error"), false);
+  assert.match(JSON.stringify(after), /The application tool failed/);
+  assert.deepEqual(after.at(-1)?.stop_reason, { type: "end_turn" });
+});
+
+test("native fake refuses unregistered fixture tools and contains deferred failures", async (t) => {
+  for (const feature of ["agentic_chat", "backend_tool_rendering", "tool_based_generative_ui", "shared_state"]) {
+    const { submit, history } = await nativeSession(t, feature, ["unrelated_registered_tool"]);
+    assert.equal((await submit([prompt("Change the background")])).status, 200);
+    const after = await history();
+    assert.equal(after.some((event) => event.type === "agent.custom_tool_use"), false);
+    assert.deepEqual(after.find((event) => event.type === "session.error")?.error, {
+      message: "BytePlus demo fixture failed",
+    });
+    assert.equal(after.at(-1)?.type, "session.status_terminated");
+    assert.equal((await submit([{ ...prompt(), id: "retry" }])).status, 409);
+  }
+});
 
 test("HTTP snapshots keep each user prompt before its streamed reply across turns", async (t) => {
   const { url, fake } = await setup(t);
@@ -267,6 +490,14 @@ test("native HTTP fake rejects inherited or unsupported builtin policies before 
     {
       label: "custom-only catalog",
       tools: [{ type: "custom", name: "generate_haiku" }],
+    },
+    {
+      label: "custom tool without a name",
+      tools: [disabled, { type: "custom", description: "Missing name", input_schema: {} }],
+    },
+    {
+      label: "custom tool without an input schema",
+      tools: [disabled, { type: "custom", name: "generate_haiku", description: "Missing schema" }],
     },
     {
       label: "enabled default builtins",
@@ -476,6 +707,7 @@ test("Dojo Stop sends an explicit cancel request without aborting local transpor
       Authorization: `Bearer ${issuePrincipalToken(secret, "test-browser")}`,
     },
   });
+  let cancellation: Promise<void> | undefined;
   const completion = new Promise<void>((resolve, reject) => {
     agent
       .run(
@@ -485,16 +717,25 @@ test("Dojo Stop sends an explicit cancel request without aborting local transpor
       )
       .subscribe({
         next: (event) => {
-          const parsed = EventSchemas.parse(event);
-          if (parsed.type === EventType.TEXT_MESSAGE_CONTENT) agent.abortRun();
-          if (parsed.type === EventType.RUN_FINISHED)
-            assert.equal(parsed.outcome?.type, "cancelled");
+          try {
+            const parsed = EventSchemas.parse(event);
+            if (parsed.type === EventType.TEXT_MESSAGE_CONTENT) {
+              cancellation ??= agent.abortRun();
+              void cancellation.catch(reject);
+            }
+            if (parsed.type === EventType.RUN_FINISHED)
+              assert.equal(parsed.outcome?.type, "cancelled");
+          } catch (error) {
+            reject(error);
+          }
         },
         error: reject,
         complete: resolve,
       });
   });
   await completion;
+  assert.ok(cancellation);
+  await cancellation;
   assert.equal(agent.abortController.signal.aborted, false);
   assert.equal(
     fake.submittedEvents.filter((event) => event.type === "user.interrupt")

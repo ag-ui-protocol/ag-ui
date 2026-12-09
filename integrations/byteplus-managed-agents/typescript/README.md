@@ -174,6 +174,8 @@ const continuation: Partial<RunAgentInput> = {
 
 **The adapter delivers results/confirmations serially and non-atomically:** it sends a singleton event per native request and saves the delivered prefix after its receipt. This compatibility strategy is not a universal provider batching restriction. On uncertainty, only the attempted approval is fenced; the untouched suffix stays pending. Identical explicit resumes are deduplicated, and custom-result retries reuse the stable outbox ID/content.
 
+The approval ambiguity fence is persisted **before POST**, so a process crash cannot silently authorize a resend. A valid receipt or matching canonical history clears it; only a definitely uninvoked attempt can roll it back.
+
 **Dojo retains each attempted decision for the lifetime of its agent instance.** Lifecycle failures are surfaced even when CopilotKit fulfills the request promise. Remounting a retained interrupt cannot resend that decision. **Reconnect to runtime history** explicitly replays the application runtime; incomplete replay fails, and even complete replay does not prove native acceptance. Check the existing native session before recovery. This memory is not preserved across full-page reloads.
 
 ### Application State
@@ -225,6 +227,10 @@ Cancellation while a native write is still awaiting its receipt returns `CANCELL
 `POST /<feature>/cancel` requires the same authenticated caller and `{ threadId, runId }`. HTTP **202** means requested; the attached AG-UI stream reports the final outcome. This does not delete/archive sessions, roll back side effects, or guarantee cancellation of an application handler that ignores its signal. Native cancellation and reuse of the interrupted session were live-validated.
 
 **Dojo Stop is asynchronous and does not detach the original stream.** Submission failures or lost responses surface a **Retry Stop** control for the same run, without automatic retry or invented cancellation. If the stream itself disconnects without a terminal event, the same agent instance retains the remote scope and displays **Stop disconnected run**, including after UI remount. A disconnected stream cannot confirm native completion; full-page reload does not preserve this local scope.
+
+If the Dojo-to-example connection fails, the runtime retains the owner/thread/run-scoped cancellation target for **one hour**, up to **128 unresolved runs**. New runs cannot replace unresolved targets. Native terminals clear them; HTTP 202 does not. Recover native state before reusing an unresolved thread. The separate 128-entry handler cache uses LRU eviction without releasing thread ownership.
+
+Native stream-close waits are bounded by `cancellationTimeoutMs`, including reconnect and final cleanup. Close failures are diagnostics and cannot append a second terminal event after success. An injected transport remains responsible for disposing resources when its close implementation ignores the deadline.
 
 ### Subagents And Artifacts
 

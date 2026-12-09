@@ -17,10 +17,12 @@ Visit `/byteplus-managed-agents-typescript/feature/agentic_chat`. The fake imple
 
 **The fake enforces only the demo's supported native policy subset.** It requires an explicit disabled-default basic toolset and permits only an optional `bash` override with `always_ask`. Disabled bash cannot emit a permission request; inherited tools, automatic approval and unsupported policies fail session creation. This is not full provider policy conformance.
 
+The fake accepts **one event per POST and text-only user content**, validates payloads before recording receipts, and dispatches a previously accepted event ID at most once. It enforces the session's registered custom tools and distinguishes custom-tool results from native permission decisions. These are intentionally limited demo contracts, not provider batching or multimodal restrictions.
+
 Browser suite:
 
 ```bash
-BASE_URL=http://localhost:9999 pnpm --dir apps/dojo/e2e exec playwright test tests/byteplusManagedAgentsTypescriptTests
+BYTEPLUS_MANAGED_AGENTS_FAKE=1 BASE_URL=http://localhost:9999 pnpm --dir apps/dojo/e2e exec playwright test tests/byteplusManagedAgentsTypescriptTests/features.spec.ts
 ```
 
 **Prerequisite:** separately install the existing `apps/dojo/e2e` package dependencies and Chromium. The browser launcher starts both application services; Playwright global setup starts aimock. It stops only its own processes:
@@ -69,6 +71,8 @@ Built-ins are explicitly disabled for every demo except the approval demo, which
 
 Capabilities expire after **one hour** without automatic renewal; per-principal cached handlers expire with them. Existing threads select their owner only from verified capabilities, with a stable default for unknown threads. A shared **process-local** runner retains ownership across handler recreation; separate runner instances do not isolate process-global storage. Expired credentials do not regain retained threads. The alternate `copilotkitnext` route rejects this integration. This is not production login or distributed storage: replace it with your authenticated identity provider, and never expose the signing secret or mint arbitrary users' tokens for browser callers.
 
+The handler cache retains at most **128 least-recently-used entries**. Eviction permits recreation without releasing thread ownership; cookie-less discovery does not permanently consume all handler slots. This cache bound is not per-caller rate limiting.
+
 Authenticate every run and cancellation. The server namespaces storage and leases by feature, and the adapter scopes sessions by trusted principal, configured agent and thread. Browser-controlled configuration is discarded; frontend tool names are allowlisted; JSON bodies, histories, tool counts and recipe state are bounded. Cross-origin browser calls are rejected by default.
 
 **Default stores and leases are process-local.** `FileSessionStore(directory)` schema-validates records on read/write, caps serialized records at **32 MiB**, and atomically replaces files. Invalid/oversized records fail rather than silently resetting a binding. File-store handles for the same physical directory share a process-local `withSessionLease`, including path aliases. When injecting one into `createExampleServer`, pass both `sessionStore: store` and `withSessionLease: store.withSessionLease`; the server otherwise supplies its own lease.
@@ -85,6 +89,8 @@ File persistence does **not** coordinate separate processes. Production deployme
 
 **Dojo Stop is asynchronous and does not detach the original run stream.** Chat/sidebar UI waits for native acknowledgement; failed submissions or lost responses show **Retry Stop** for the same thread/run, without automatic retry or fabricated cancellation. Concurrent submissions coalesce and foreign/stale scope is rejected. If delivery disconnects without a terminal event, **Stop disconnected run** retains the remote scope across UI remounts on the same agent instance, not a full-page reload. Retrying Stop does not resubmit a prompt, tool result, or approval; disconnected delivery cannot confirm native completion.
 
+After a Dojo-to-example transport failure, the runtime retains the authorized cancellation target for **one hour**, with at most **128 unresolved runs**. New runs cannot overwrite unresolved thread targets or evict them for capacity. A native terminal clears the target; an HTTP 202 does not. Recover native state before reusing an unresolved thread. Stream-close waits are bounded, but an injected transport must still dispose of its own resources.
+
 Turn/Stop deadlines include startup binding lookup. Submitted cancellation requires the accepted interrupt's echo followed by current `end_turn` idle; later running/rescheduled status invalidates that acknowledgement. Unknown binding state is never treated as definitely unsubmitted merely because lookup stalls.
 
 **At most one unseen user message is accepted per run**, including initial creation. `MULTIPLE_NEW_USER_MESSAGES` rejects before native work, persistence writes, state updates, or continuation-result mutation; submit extra prompts separately.
@@ -100,6 +106,8 @@ resume: [{
 ```
 
 **Failed approval submissions remain visible even when CopilotKit fulfills its promise.** The same agent instance retains attempted decision IDs and prevents remounted stale interrupts from resending them. **Reconnect to runtime history** explicitly replays the application runtime without resubmission; a started run lacking a terminal event makes replay fail. Complete replay still does not confirm native acceptance. Check the existing native session before recovery. Attempt memory is not preserved by full-page reload.
+
+The adapter checkpoints approval ambiguity **before sending the confirmation**, including across process restarts. Only a valid acceptance receipt or matching history clears that fence; a definitely uninvoked attempt can roll it back. An uncertain approval is never automatically resent.
 
 Shared state is **off by default** and uses strict recipe validation and revision-checked native tools, not fabricated provider state. The fake orchestrator explicitly enables it for the browser lane.
 

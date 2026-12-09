@@ -16,6 +16,7 @@
     "../src/app/api/copilotkit/[integrationId]/[[...slug]]/route.ts",
     "../src/app/[integrationId]/feature/(v2)/agentic_chat/page.tsx",
     "../src/app/[integrationId]/feature/(v2)/backend_tool_rendering/page.tsx",
+    "../src/app/[integrationId]/feature/(v2)/human_in_the_loop/page.tsx",
     "../src/app/[integrationId]/feature/(v2)/tool_based_generative_ui/page.tsx",
     "../src/app/[integrationId]/feature/(v2)/shared_state/page.tsx"
   ],

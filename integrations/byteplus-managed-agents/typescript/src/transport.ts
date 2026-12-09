@@ -197,7 +197,8 @@ export class BytePlusRestTransport implements ManagedAgentsTransport {
     }, this.config.readyTimeoutMs ?? 30_000);
     const pump = async () => {
       const decoder = new TextDecoder();
-      let buffer = "";
+      let buffer = Buffer.alloc(0);
+      let frameBytes = 0;
       let data: string[] = [];
       const line = (value: string) => {
         if (value.startsWith(":") && value.slice(1).trim() === "ready") {
@@ -216,19 +217,28 @@ export class BytePlusRestTransport implements ManagedAgentsTransport {
         while (true) {
           const chunk = await reader.read();
           if (chunk.done) throw new AdapterError("STREAM_DISCONNECTED");
-          buffer += decoder.decode(chunk.value, { stream: true });
-          if (Buffer.byteLength(buffer) + Buffer.byteLength(data.join("\n")) > 1024 * 1024) {
+          buffer = Buffer.concat([buffer, chunk.value]);
+          let start = 0;
+          // Handle LF, CRLF and CR, including CRLF split across network chunks.
+          for (let position = 0; position < buffer.length; position++) {
+            if (buffer[position] !== 13 && buffer[position] !== 10) continue;
+            if (buffer[position] === 13 && position === buffer.length - 1) break;
+            const width = buffer[position] === 13 && buffer[position + 1] === 10 ? 2 : 1;
+            frameBytes += position - start + width;
+            if (frameBytes > 1024 * 1024) throw new AdapterError("STREAM_FRAME_LIMIT");
+            // Count wire bytes before decoding, including comments and field prefixes.
+            const value = decoder.decode(buffer.subarray(start, position + width), { stream: true });
+            line(value.slice(0, -width));
+            if (position === start) frameBytes = 0;
+            start = position + width;
+            position += width - 1;
+          }
+          const remainder = buffer.subarray(start);
+          if (frameBytes + remainder.byteLength > 1024 * 1024) {
             throw new AdapterError("STREAM_FRAME_LIMIT");
           }
-          // Handle LF, CRLF and CR, including CRLF split across network chunks.
-          let match: RegExpExecArray | null;
-          while ((match = /[\r\n]/.exec(buffer))) {
-            const position = match.index;
-            if (buffer[position] === "\r" && position === buffer.length - 1) break;
-            line(buffer.slice(0, position));
-            const width = buffer.slice(position, position + 2) === "\r\n" ? 2 : 1;
-            buffer = buffer.slice(position + width);
-          }
+          // Do not retain the backing storage of an arbitrarily large coalesced read.
+          buffer = Buffer.from(remainder);
         }
       } catch (error) {
         const failure = error instanceof TypeError && !signal.aborted ? new AdapterError("STREAM_DISCONNECTED") : error;

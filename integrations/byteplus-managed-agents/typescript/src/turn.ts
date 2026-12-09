@@ -248,7 +248,11 @@ export class TurnReducer {
       }
       case "user.tool_confirmation": {
         const callId = text(event.tool_use_id);
-        if (this.record.pendingActions[callId]) this.record.pendingActions[callId]!.delivered = true;
+        const action = this.record.pendingActions[callId];
+        if (action) {
+          action.delivered = true;
+          action.deliveryAmbiguous = false;
+        }
         break;
       }
       case "session.status_running":

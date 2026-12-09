@@ -25,8 +25,12 @@ import {
 const require = createRequire(import.meta.url);
 const {
   BytePlusDojoHttpAgent,
+  BytePlusDojoHandlerCache,
   BytePlusDojoRunner,
   BytePlusIdentityError,
+  BYTEPLUS_HANDLER_LIMIT,
+  BYTEPLUS_CANCELLATION_LIMIT,
+  BYTEPLUS_CANCELLATION_RETENTION_MS,
   BYTEPLUS_IDENTITY_COOKIE,
   BYTEPLUS_IDENTITY_LIMIT,
   bytePlusIdentity,
@@ -150,6 +154,17 @@ function runtimeFixture(
     close() {
       controller.close();
     },
+    fail(error: Error) {
+      controller.error(error);
+    },
+    terminalError() {
+      emit({
+        type: EventType.RUN_ERROR,
+        message: "Native run failed",
+        code: "NATIVE_FAILURE",
+      });
+      controller.close();
+    },
     finish(outcome: "success" | "cancelled") {
       emit({
         type: EventType.RUN_FINISHED,
@@ -165,8 +180,9 @@ function runtimeFixture(
 async function running(
   fixture: ReturnType<typeof runtimeFixture>,
   threadId: string,
+  runId = `${threadId}-run`,
 ) {
-  const input = runInput(threadId);
+  const input = { ...runInput(threadId), runId };
   const response = await fixture.invoke("agent/run", input);
   assert.equal(response.status, 200);
   const reader = response.body!.getReader();
@@ -296,31 +312,323 @@ test("browser Stop reports HTTP and rejected-scope failures without retrying or 
     new Response("Unavailable", { status: 500 }),
     Response.json({ stopped: false }),
     Response.json({}),
+    Response.json({ stopped: true }),
   ]) {
-    let attempts = 0;
-    await assert.rejects(
-      requestBytePlusStop(
-        "agentic_chat",
-        { threadId: "t", runId: "r" },
-        async (url, init) => {
-          attempts++;
-          assert.equal(url, basePath);
-          assert.equal(init?.credentials, "same-origin");
-          assert.deepEqual(JSON.parse(String(init?.body)), {
-            method: "agent/stop",
-            params: { agentId: "agentic_chat", threadId: "t" },
-            body: { runId: "r" },
-          });
-          return response;
-        },
-      ),
+    const succeeds =
+      response.ok && (await response.clone().json()).stopped === true;
+    const requests: { url: Parameters<typeof fetch>[0]; init?: RequestInit }[] =
+      [];
+    const submission = requestBytePlusStop(
+      "agentic_chat",
+      { threadId: "t", runId: "r" },
+      async (url, init) => {
+        requests.push({ url, init });
+        return response;
+      },
     );
-    assert.equal(attempts, 1);
+    if (succeeds) await submission;
+    else
+      await assert.rejects(
+        submission,
+        /Stop (submission failed|was not accepted)/,
+      );
+    // Assertions must not be swallowed by the expected rejection above.
+    assert.equal(requests.length, 1);
+    const { url, init } = requests[0]!;
+    assert.equal(url, basePath);
+    assert.equal(init?.method, "POST");
+    assert.equal(init?.credentials, "same-origin");
+    assert.equal(
+      new Headers(init?.headers).get("Content-Type"),
+      "application/json",
+    );
+    assert.deepEqual(JSON.parse(String(init?.body)), {
+      method: "agent/stop",
+      params: { agentId: "agentic_chat", threadId: "t" },
+      body: { runId: "r" },
+    });
   }
-  await requestBytePlusStop(
-    "agentic_chat",
-    { threadId: "t", runId: "r" },
-    async () => Response.json({ stopped: true }),
+});
+
+for (const failure of ["network", "abort", "eof"] as const) {
+  test(`installed runtime retains an owner-scoped Stop target after upstream ${failure} loss`, async (t) => {
+    let attempts = 0;
+    const fixture = runtimeFixture(`upstream-owner-${failure}`, async () => {
+      attempts++;
+      if (attempts === 1) return new Response("Unavailable", { status: 503 });
+      return new Response("{}", { status: 202 });
+    });
+    const run = await running(fixture, `upstream-loss-${failure}`);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    if (failure === "eof") fixture.close();
+    else
+      fixture.fail(
+        failure === "abort"
+          ? new DOMException("Upstream connection aborted", "AbortError")
+          : new Error("Upstream connection lost"),
+      );
+    const trace = await run.drain();
+    assert.doesNotMatch(trace, /"type":"cancelled"/);
+    assert.equal(
+      await fixture.runner.isRunning({
+        threadId: run.input.threadId,
+        ownerId: `upstream-owner-${failure}`,
+      }),
+      false,
+      "installed runner has finalized local delivery",
+    );
+    for (const scope of [
+      {
+        threadId: run.input.threadId,
+        runId: run.input.runId,
+        ownerId: "foreign",
+      },
+      {
+        threadId: "foreign-thread",
+        runId: run.input.runId,
+        ownerId: `upstream-owner-${failure}`,
+      },
+      {
+        threadId: run.input.threadId,
+        runId: "stale",
+        ownerId: `upstream-owner-${failure}`,
+      },
+    ]) {
+      assert.equal(await fixture.runner.stop(scope), false);
+    }
+    assert.equal(attempts, 0);
+    const stop = () =>
+      fixture.invoke(
+        "agent/stop",
+        { runId: run.input.runId },
+        { threadId: run.input.threadId },
+      );
+    assert.equal((await stop()).status, 500);
+    const accepted = await stop();
+    assert.equal(accepted.status, 200);
+    assert.equal((await accepted.json()).stopped, true);
+    assert.equal(attempts, 2);
+    assert.equal((await (await stop()).json()).stopped, true);
+    assert.equal(attempts, 2, "accepted Stop is not submitted twice");
+    const replay = await fixture.invoke("agent/connect", run.input);
+    assert.doesNotMatch(
+      await replay.text(),
+      /"type":"cancelled"/,
+      "202 never creates a native cancelled outcome",
+    );
+    const replacement = await fixture.invoke("agent/run", {
+      ...run.input,
+      runId: `${run.input.runId}-replacement`,
+    });
+    assert.match(await replacement.text(), /"type":"RUN_ERROR"/);
+    assert.equal(
+      fixture.streams,
+      1,
+      "a new run cannot overwrite an unresolved Stop target",
+    );
+    t.mock.timers.tick(BYTEPLUS_CANCELLATION_RETENTION_MS - 1);
+    assert.equal((await (await stop()).json()).stopped, true);
+    t.mock.timers.tick(1);
+    assert.equal((await (await stop()).json()).stopped, false);
+    assert.equal(
+      attempts,
+      2,
+      "expiry releases scope without submitting cancellation",
+    );
+  });
+}
+
+test("native terminals release cancellation targets and permit the next run", async () => {
+  for (const terminal of ["success", "cancelled", "error"] as const) {
+    let attempts = 0;
+    const fixture = runtimeFixture(`terminal-owner-${terminal}`, async () => {
+      attempts++;
+      return new Response("{}", { status: 202 });
+    });
+    const run = await running(fixture, `terminal-${terminal}`);
+    if (terminal === "error") fixture.terminalError();
+    else fixture.finish(terminal);
+    await run.drain();
+    assert.equal(
+      await fixture.runner.stop({
+        threadId: run.input.threadId,
+        runId: run.input.runId,
+        ownerId: `terminal-owner-${terminal}`,
+      }),
+      false,
+    );
+    const next = await running(
+      fixture,
+      run.input.threadId,
+      `${run.input.runId}-next`,
+    );
+    assert.equal(
+      await fixture.runner.stop({
+        threadId: run.input.threadId,
+        runId: run.input.runId,
+        ownerId: `terminal-owner-${terminal}`,
+      }),
+      false,
+      "a completed run's Stop cannot cancel its successor",
+    );
+    fixture.finish("success");
+    await next.drain();
+    assert.equal(attempts, 0);
+    assert.equal(fixture.streams, 2);
+  }
+});
+
+test("unresolved targets are bounded without evicting another run's Stop scope", async (t) => {
+  const runner = new BytePlusDojoRunner();
+  let attempts = 0;
+  const fixture = runtimeFixture(
+    "bounded-target-owner",
+    async () => {
+      attempts++;
+      return new Response("{}", { status: 202 });
+    },
+    runner,
+  );
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (let index = 0; index < BYTEPLUS_CANCELLATION_LIMIT; index++) {
+    const run = await running(fixture, `bounded-target-${index}`);
+    fixture.close();
+    await run.drain();
+  }
+  const overflow = await fixture.invoke(
+    "agent/run",
+    runInput("bounded-target-overflow"),
+  );
+  assert.match(await overflow.text(), /"type":"RUN_ERROR"/);
+  assert.equal(fixture.streams, BYTEPLUS_CANCELLATION_LIMIT);
+  assert.equal(
+    await runner.stop({
+      ownerId: "bounded-target-owner",
+      threadId: "bounded-target-0",
+      runId: "bounded-target-0-run",
+    }),
+    true,
+  );
+  assert.equal(attempts, 1);
+  t.mock.timers.tick(BYTEPLUS_CANCELLATION_RETENTION_MS);
+  const next = await running(fixture, "bounded-target-after-expiry");
+  fixture.finish("success");
+  await next.drain();
+});
+
+test("discovery cache uses bounded LRU eviction and recreates handlers without losing ownership or Stop", async (t) => {
+  let attempts = 0;
+  const fixture = runtimeFixture("cache-run-owner", async () => {
+    attempts++;
+    return new Response("{}", { status: 202 });
+  });
+  const cache = new BytePlusDojoHandlerCache<
+    ReturnType<typeof createCopilotEndpointSingleRoute>
+  >();
+  const expires = Date.now() + 60_000;
+  let creations = 0;
+  const getHandler = (principal: string) => {
+    const cached = cache.get(principal);
+    if (cached) return cached;
+    creations++;
+    const handler = createCopilotEndpointSingleRoute({
+      basePath,
+      runtime: new CopilotRuntime({
+        agents: { agentic_chat: fixture.agent },
+        runner: fixture.runner,
+        identifyUser: () => ({ id: principal, name: "Test visitor" }),
+      }),
+    });
+    cache.set({ principal, expires }, handler);
+    return handler;
+  };
+  const call = (
+    principal: string,
+    method: string,
+    body?: unknown,
+    params = {},
+  ) =>
+    getHandler(principal).fetch(
+      new Request(`http://dojo.invalid${basePath}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          method,
+          body,
+          params: { agentId: "agentic_chat", ...params },
+        }),
+      }),
+    );
+  const original = getHandler("cache-run-owner");
+  const run = await running(fixture, "cache-owned-thread");
+  for (let index = 0; index < BYTEPLUS_HANDLER_LIMIT; index++) {
+    const discovery = await call(`discovery-${index}`, "info");
+    assert.equal(discovery.status, 200);
+  }
+  assert.equal(creations, BYTEPLUS_HANDLER_LIMIT + 1);
+  assert.equal(cache.get("cache-run-owner"), undefined);
+  assert.equal(cache.get("discovery-0"), getHandler("discovery-0"));
+  assert.notEqual(getHandler("cache-run-owner"), original);
+  assert.equal(
+    cache.get("discovery-1"),
+    undefined,
+    "least recently used handler was evicted",
+  );
+  assert.ok(cache.get("discovery-0"), "recently accessed handler survived");
+  const foreign = await call("cache-foreign-owner", "agent/connect", run.input);
+  assert.equal(foreign.status, 200);
+  assert.equal(
+    await foreign.text(),
+    "",
+    "foreign connect cannot replay owner events",
+  );
+  assert.equal(
+    (await call("cache-foreign-owner", "agent/run", run.input)).status,
+    404,
+  );
+  assert.equal(
+    (
+      await (
+        await call(
+          "cache-foreign-owner",
+          "agent/stop",
+          { runId: run.input.runId },
+          { threadId: run.input.threadId },
+        )
+      ).json()
+    ).stopped,
+    false,
+  );
+  assert.equal(
+    (
+      await (
+        await call(
+          "cache-run-owner",
+          "agent/stop",
+          { runId: run.input.runId },
+          { threadId: run.input.threadId },
+        )
+      ).json()
+    ).stopped,
+    true,
+  );
+  assert.equal(attempts, 1);
+  fixture.finish("cancelled");
+  await run.drain();
+  const replay = await call("cache-run-owner", "agent/connect", run.input);
+  assert.equal(replay.status, 200);
+  assert.match(await replay.text(), /Still running/);
+  t.mock.timers.enable({ apis: ["Date"], now: expires });
+  assert.equal(
+    cache.get("cache-run-owner"),
+    undefined,
+    "signed identity expiry also evicts handlers",
+  );
+  assert.equal(
+    fixture.runner.isThreadAccessible(run.input.threadId, {
+      ownerId: "cache-foreign-owner",
+    }),
+    false,
   );
 });
 
@@ -993,6 +1301,84 @@ test("serialized envelope hints fail closed for malformed, nested, primitive and
   );
 });
 
+test("direct Stop bounds every POST body while keeping the path authoritative and allowing empty bodies", async () => {
+  const threadId = "direct-stop-body";
+  const url = `http://dojo.invalid${basePath}/agent/agentic_chat/stop/${threadId}`;
+  for (const body of [
+    undefined,
+    "",
+    "  ",
+    "{}",
+    JSON.stringify({ runId: "r" }),
+    JSON.stringify({ threadId: "body-must-not-select-owner" }),
+  ]) {
+    const request = new Request(url, { method: "POST", body });
+    assert.equal(await bytePlusRequestThreadId(request), threadId);
+    assert.equal(
+      await request.text(),
+      body ?? "",
+      "runtime body is left intact",
+    );
+  }
+  const withinLimit = " ".repeat(1024 * 1024);
+  assert.equal(
+    await bytePlusRequestThreadId(
+      new Request(url, {
+        method: "POST",
+        body: withinLimit,
+      }),
+    ),
+    threadId,
+  );
+  for (const body of [
+    " ".repeat(1024 * 1024 + 1),
+    JSON.stringify({ runId: "x".repeat(1024 * 1024) }),
+  ]) {
+    await assert.rejects(
+      bytePlusRequestThreadId(
+        new Request(url, {
+          method: "POST",
+          body,
+        }),
+      ),
+      (error: unknown) =>
+        error instanceof BytePlusIdentityError && error.status === 413,
+    );
+  }
+  // Streamed/chunked requests have no trustworthy Content-Length.
+  const streamed = new Request(url, {
+    method: "POST",
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(1024 * 1024));
+        controller.enqueue(new Uint8Array(1));
+        controller.close();
+      },
+    }),
+    duplex: "half",
+  } as RequestInit);
+  await assert.rejects(
+    bytePlusRequestThreadId(streamed),
+    (error: unknown) =>
+      error instanceof BytePlusIdentityError && error.status === 413,
+  );
+  const fixture = runtimeFixture(
+    "direct-stop-owner",
+    async () => new Response("{}", { status: 202 }),
+  );
+  const run = await running(fixture, threadId);
+  const app = createCopilotEndpoint({ runtime: fixture.runtime, basePath });
+  const response = await app.fetch(new Request(url, { method: "POST" }));
+  assert.equal(response.status, 200);
+  assert.equal(
+    (await response.json()).stopped,
+    true,
+    "installed direct Stop accepts an empty body",
+  );
+  fixture.finish("cancelled");
+  await run.drain();
+});
+
 async function nativeRequest(
   fake: BytePlusManagedAgentsFake,
   method: string,
@@ -1048,13 +1434,26 @@ for (const feature of ["agentic_chat", "human_in_the_loop"] as const) {
       agent: {
         type: "agent_with_overrides",
         id: BYTEPLUS_FAKE_AGENT_IDS[feature],
-        tools: feature === "human_in_the_loop" ? APPROVAL_NATIVE_TOOLS : [
-          ...DISABLED_NATIVE_TOOLS,
-          { type: "custom", name: "change_background" },
-        ],
+        tools:
+          feature === "human_in_the_loop"
+            ? APPROVAL_NATIVE_TOOLS
+            : [
+                ...DISABLED_NATIVE_TOOLS,
+                {
+                  type: "custom",
+                  name: "change_background",
+                  description: "Change background",
+                  input_schema: {
+                    type: "object",
+                    properties: { background: { type: "string" } },
+                    required: ["background"],
+                  },
+                },
+              ],
       },
       environment_id: "env_fake",
     });
+    assert.equal(created.status, 200);
     const id = created.body.id as string;
     const post = (events: unknown[]) =>
       nativeRequest(fake, "POST", `/${id}/events`, { events });
@@ -1101,7 +1500,7 @@ for (const feature of ["agentic_chat", "human_in_the_loop"] as const) {
           };
     assert.equal(
       (await post([result, nextPrompt])).status,
-      409,
+      400,
       "results and prompts require separate native turns",
     );
     assert.equal((await post([result])).status, 200);

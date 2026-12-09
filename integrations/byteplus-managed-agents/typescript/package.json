@@ -15,7 +15,7 @@
       "require": { "types": "./dist/index.d.ts", "default": "./dist/index.js" }
     }
   },
-  "files": ["dist", "README.md"],
+  "files": ["dist", "README.md", "LICENSE"],
   "engines": { "node": ">=20.3.0" },
   "scripts": {
     "build": "tsdown",
@@ -24,6 +24,14 @@
     "test:live": "vitest run src/__tests__/agent.live.test.ts",
     "test:exports": "publint --strict && attw --pack",
     "dev": "tsx examples/server.ts"
+  },
+  "nx": {
+    "targets": {
+      "test:live": {
+        "dependsOn": ["build"],
+        "cache": false
+      }
+    }
   },
   "dependencies": { "rxjs": "7.8.1", "zod": "3.25.76" },
   "peerDependencies": {

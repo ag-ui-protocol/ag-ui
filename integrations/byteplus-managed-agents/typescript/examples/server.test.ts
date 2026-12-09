@@ -7,7 +7,7 @@ import { EventSchemas } from "@ag-ui/core/schemas";
 import { ExampleTestSession, FAKE_AGENT_IDS } from "./test-session";
 import { authenticatePrincipal, issuePrincipalToken } from "./auth";
 import { createExampleServer } from "./server";
-import { FEATURES, validateRecipe } from "./agents";
+import { FEATURES, validateRecipe, type ExampleConfig } from "./agents";
 import { InMemorySessionStore, createLocalSessionLease } from "../src";
 
 const secret = "test-only-application-signing-secret-not-a-provider-key";
@@ -28,11 +28,12 @@ async function listen(server: http.Server) {
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
-async function setup() {
+async function setup(options: { config?: Partial<ExampleConfig>; maxBodyBytes?: number } = {}) {
   const fake = new ExampleTestSession();
   const url = await listen(
     createExampleServer({
       authenticate: (req) => authenticatePrincipal(req, secret),
+      maxBodyBytes: options.maxBodyBytes,
       features: Object.fromEntries(
         FEATURES.map((feature) => [
           feature,
@@ -43,6 +44,7 @@ async function setup() {
             turnTimeoutMs: 5000,
             cancellationTimeoutMs: 1000,
             enableSharedState: true,
+            ...options.config,
           },
         ]),
       ),
@@ -128,6 +130,36 @@ describe("secure native Session example", () => {
     });
     expect(tool.status).toBe(400);
     expect(fake.sessionsCreated).toBe(0);
+  });
+
+  it.each(["content-length", "chunked"])("returns 413 before closing an oversized unfinished %s request", async (framing) => {
+    const { url, fake } = await setup({ maxBodyBytes: 1024 });
+    const request = http.request(`${url}/agentic_chat`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${issuePrincipalToken(secret, "alice")}`,
+        "Content-Type": "application/json",
+        ...(framing === "content-length"
+          ? { "Content-Length": "4096" }
+          : { "Transfer-Encoding": "chunked" }),
+      },
+    });
+    request.setTimeout(1000, () => request.destroy(new Error("Response did not arrive before upload completion")));
+    const response = once(request, "response");
+    // Deliberately leave the upload incomplete: the server must reject now.
+    request.write("x".repeat(1025));
+    try {
+      const [incoming] = await response as [http.IncomingMessage];
+      let body = "";
+      for await (const chunk of incoming) body += chunk.toString();
+      expect(incoming.statusCode).toBe(413);
+      expect(incoming.headers.connection).toBe("close");
+      expect(JSON.parse(body)).toEqual({ error: "Request body too large" });
+      expect(request.writableEnded).toBe(false);
+      expect(fake.sessionsCreated).toBe(0);
+    } finally {
+      request.destroy();
+    }
   });
 
   it("keeps the same thread separate for two authenticated callers and retains each caller's history", async () => {
@@ -326,6 +358,50 @@ describe("secure native Session example", () => {
       (await result).findLast((event) => event.type === EventType.RUN_FINISHED)
         ?.outcome?.type,
     ).toBe("cancelled");
+  });
+
+  it.each([false, true])("retains Stop while the lease is pending (HTTP detached: %s)", async (detached) => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const leaseEntered = new Promise<void>((resolve) => { entered = resolve; });
+    let finished!: () => void;
+    const leaseFinished = new Promise<void>((resolve) => { finished = resolve; });
+    const { post, fake } = await setup({
+      config: {
+        withSessionLease: async (_key, operation) => {
+          entered();
+          await held;
+          try { return await operation(); }
+          finally { finished(); }
+        },
+      },
+    });
+    const response = await post("agentic_chat", input());
+    const result = detached ? undefined : events(response);
+    try {
+      await leaseEntered;
+      if (detached) await response.body!.cancel();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const cancelled = await post("agentic_chat/cancel", {
+          threadId: input().threadId,
+          runId: "run-1",
+        });
+        expect(cancelled.status).toBe(202);
+      }
+    } finally {
+      release();
+    }
+    await leaseFinished;
+    if (result) {
+      const received = await result;
+      expect(received[0]?.type).toBe(EventType.RUN_STARTED);
+      expect(received.findLast((event) => event.type === EventType.RUN_FINISHED)?.outcome?.type)
+        .toBe("cancelled");
+      expect(received.some((event) => event.type === EventType.RUN_ERROR)).toBe(false);
+    }
+    expect(fake.sessionsCreated).toBe(0);
+    expect(fake.submittedEvents).toEqual([]);
   });
 
   it("validates opt-in recipe state and commits through the native read/revision tool contract", async () => {

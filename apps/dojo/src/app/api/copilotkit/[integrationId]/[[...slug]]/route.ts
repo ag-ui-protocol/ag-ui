@@ -19,6 +19,7 @@ import { getPostHogClient } from "@/lib/posthog-server";
 import { ensureSseUtf8 } from "@/lib/ensure-sse-utf8";
 import { a2aAgentsForRequest } from "@/lib/a2a-run-guidance";
 import {
+  BytePlusDojoHandlerCache,
   BytePlusIdentityError,
   bytePlusIdentity,
   bytePlusRequestThreadId,
@@ -34,9 +35,8 @@ type RouteParams = {
 };
 
 const handlerCache = new Map<string, ReturnType<typeof handle>>();
-const byteplusHandlers = new Map<
-  string,
-  { handler: ReturnType<typeof handle>; expires: number }
+const byteplusHandlers = new BytePlusDojoHandlerCache<
+  ReturnType<typeof handle>
 >();
 
 async function getHandler(
@@ -44,14 +44,9 @@ async function getHandler(
   identity?: { principal: string; token: string; expires: number },
 ) {
   const isBytePlus = integrationId === "byteplus-managed-agents-typescript";
-  if (isBytePlus) {
-    for (const [key, entry] of byteplusHandlers) {
-      if (entry.expires <= Date.now()) byteplusHandlers.delete(key);
-    }
-  }
   const cached =
     isBytePlus && identity
-      ? byteplusHandlers.get(identity.principal)?.handler
+      ? byteplusHandlers.get(identity.principal)
       : handlerCache.get(integrationId);
   if (cached) {
     return cached;
@@ -170,12 +165,8 @@ async function getHandler(
           : multiHandler(request, ...args)
     : singleHandler;
   if (isBytePlus && identity) {
-    if (byteplusHandlers.size >= 128) return null;
     // Cache signed agents per caller, independently of runner thread ownership.
-    byteplusHandlers.set(identity.principal, {
-      handler,
-      expires: identity.expires,
-    });
+    byteplusHandlers.set(identity, handler);
   } else {
     handlerCache.set(integrationId, handler);
   }
@@ -205,9 +196,7 @@ export async function POST(request: NextRequest, context: RouteParams) {
   }
   const handler = await getHandler(integrationId, identity);
   if (!handler) {
-    return integrationId === "byteplus-managed-agents-typescript"
-      ? new Response("BytePlus handler capacity reached", { status: 503 })
-      : new Response("Integration not found", { status: 404 });
+    return new Response("Integration not found", { status: 404 });
   }
   const distinctId =
     request.headers.get("x-posthog-distinct-id") || "anonymous";

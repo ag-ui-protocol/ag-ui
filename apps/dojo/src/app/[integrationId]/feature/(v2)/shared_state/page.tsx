@@ -260,10 +260,19 @@ function Recipe({ integrationId }: { integrationId: string }) {
   const setAgentState = (s: RecipeAgentState) => agent.setState(s);
   const isLoading = agent.isRunning;
   const isAgentReady = Boolean(copilotkit.getAgent("shared_state"));
+  const [recipe, setRecipe] = useState(INITIAL_STATE.recipe);
+  const localRecipeRef = useRef(recipe);
+
+  useEffect(() => {
+    localRecipeRef.current = recipe;
+  }, [recipe]);
 
   // Set initial state on mount
   useEffect(() => {
-    if (!agentState?.recipe) {
+    if (
+      integrationId !== "byteplus-managed-agents-typescript" &&
+      !agentState?.recipe
+    ) {
       setAgentState(INITIAL_STATE);
     }
     // DEFERRED (PNI-307): mount-only by design — this seeds the agent state
@@ -274,15 +283,15 @@ function Recipe({ integrationId }: { integrationId: string }) {
 
   useEffect(() => {
     // Runtime discovery replaces the placeholder agent used during first render.
+    // Only seed an empty replacement; local edits may predate discovery.
     if (
       integrationId === "byteplus-managed-agents-typescript" &&
       !(agent.state as RecipeAgentState | undefined)?.recipe
     ) {
-      agent.setState(INITIAL_STATE);
+      agent.setState({ ...agent.state, recipe: localRecipeRef.current });
     }
   }, [agent, integrationId]);
 
-  const [recipe, setRecipe] = useState(INITIAL_STATE.recipe);
   const [editingInstructionIndex, setEditingInstructionIndex] = useState<
     number | null
   >(null);

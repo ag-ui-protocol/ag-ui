@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { MessageSchema } from "@ag-ui/core/schemas";
 import { z } from "zod";
 import type { SessionLease, SessionRecord, SessionStore } from "./types";
-import { AdapterError, fingerprint, json } from "./validation";
+import { AdapterError, fingerprint, json, object } from "./validation";
 
 const MAX_RECORD_BYTES = 32 * 1024 * 1024;
 const nativeRecord = z.object({
@@ -59,7 +59,13 @@ const recordSchema = z.object({
 
 function parseRecord(source: string): SessionRecord {
   try {
-    const record = json(JSON.parse(source));
+    const { messageLedger, ...rest } = object(JSON.parse(source));
+    // User message IDs are opaque dictionary keys, including "__proto__".
+    // Validate entry payloads normally and create own data properties safely.
+    const record = {
+      ...object(json(rest)),
+      messageLedger: Object.fromEntries(Object.entries(object(messageLedger)).map(([id, entry]) => [id, json(entry)])),
+    };
     if (!recordSchema.safeParse(record).success) throw new AdapterError("INVALID_SESSION_RECORD");
     const validated = record as unknown as SessionRecord;
     if (!validated.sessionId && !validated.creationPending) throw new AdapterError("INVALID_SESSION_RECORD");

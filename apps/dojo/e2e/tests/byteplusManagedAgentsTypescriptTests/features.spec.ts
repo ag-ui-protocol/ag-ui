@@ -12,6 +12,14 @@ import { ToolBaseGenUIPage } from "../../featurePages/ToolBaseGenUIPage";
 import type { Page, Request } from "@playwright/test";
 import { PROTOCOL_VERSION } from "@ag-ui/core";
 import { parseEventTraceSse } from "../../lib/event-trace-events";
+import { awaitLLMResponseDone } from "../../utils/copilot-actions";
+import { expectNewInlineHaiku, snapshotInlineHaikus } from "./haiku";
+
+test.skip(
+  process.env.BYTEPLUS_MANAGED_AGENTS_FAKE !== "1" ||
+    process.env.BYTEPLUS_BROWSER_LIVE_TESTS === "1",
+  "Explicit BytePlus fake mode required; never run demo fixtures against hosted agents",
+);
 
 const lane = {
   label: "BytePlus Managed Agents TypeScript",
@@ -26,17 +34,9 @@ test(`[${lane.label}] Haiku generation and display verification`, async ({
   await page.goto(`/${lane.integrationId}/feature/tool_based_generative_ui`);
   const haiku = new ToolBaseGenUIPage(page);
   await expect(haiku.haikuAgentIntro).toBeVisible();
-  const initial = await haiku.snapshotHaiku(page);
+  const initial = await snapshotInlineHaikus(page);
   await haiku.generateHaiku('Generate Haiku for "I will always win"');
-  await haiku.checkLaterHaikuArrived(page, initial);
-  await expect
-    .poll(async () => {
-      const content = await haiku.extractMainDisplayHaikuContent(page);
-      return Boolean(content) && !initial.contents.includes(content);
-    })
-    .toBe(true);
-  await haiku.checkGeneratedHaiku();
-  await haiku.checkHaikuDisplay(page);
+  await expectNewInlineHaiku(page, initial);
 });
 
 test(`[${lane.label}] Haiku generation and UI consistency for two different prompts`, async ({
@@ -45,17 +45,23 @@ test(`[${lane.label}] Haiku generation and UI consistency for two different prom
   await page.goto(`/${lane.integrationId}/feature/tool_based_generative_ui`);
   const haiku = new ToolBaseGenUIPage(page);
   await expect(haiku.haikuAgentIntro).toBeVisible();
+  const initial = await snapshotInlineHaikus(page);
   await haiku.generateHaiku('Generate Haiku for "I will always win"');
-  await haiku.checkGeneratedHaiku();
-  await haiku.checkHaikuDisplay(page);
-  const afterFirst = await haiku.snapshotHaiku(page);
+  await expectNewInlineHaiku(page, initial);
+  const afterFirst = await snapshotInlineHaikus(page);
   await haiku.generateHaiku('Generate Haiku for "The moon shines bright"');
-  await haiku.checkLaterHaikuArrived(page, afterFirst);
-  await haiku.checkHaikuDisplay(page);
+  await expectNewInlineHaiku(page, afterFirst);
 });
 
 const runtimeUrl = `/api/copilotkit/${lane.integrationId}`;
 type RunScope = { threadId: string; runId: string };
+
+function isRuntimeInfo(request: Request): boolean {
+  const pathname = new URL(request.url()).pathname;
+  return (request.method() === "GET" && pathname === `${runtimeUrl}/info`) ||
+    (request.method() === "POST" && pathname === runtimeUrl &&
+      request.postDataJSON()?.method === "info");
+}
 
 function runScope(request: Request): RunScope | undefined {
   if (
@@ -72,6 +78,29 @@ function runScope(request: Request): RunScope | undefined {
   const input = payload.body ?? payload;
   return { threadId: input.threadId, runId: input.runId };
 }
+
+test("[BytePlus] each prompt stays before its own streamed reply across turns", async ({ page }) => {
+  const info = page.waitForResponse((response) => isRuntimeInfo(response.request()) && response.ok());
+  await page.goto(`/${lane.integrationId}/feature/agentic_chat`);
+  await info;
+  const chat = new AgenticChatPage(page);
+  await chat.sendMessage("Hi, my name is Alex");
+  await chat.sendMessage("What is my name?");
+  const messages = page.getByTestId("copilot-chat").locator(
+    '[data-testid="copilot-user-message"], [data-testid="copilot-assistant-message"]',
+  );
+  await expect(messages).toHaveCount(4);
+  expect(await messages.evaluateAll((items) =>
+    items.map((item) => item.getAttribute("data-testid")),
+  )).toEqual([
+    "copilot-user-message", "copilot-assistant-message",
+    "copilot-user-message", "copilot-assistant-message",
+  ]);
+  await expect(messages.nth(0)).toContainText("Hi, my name is Alex");
+  await expect(messages.nth(1)).toContainText("Hello from BytePlus");
+  await expect(messages.nth(2)).toContainText("What is my name?");
+  await expect(messages.nth(3)).toContainText("Your name is Alex");
+});
 
 test("[BytePlus] failed UI Stop preserves the stream until explicit Retry Stop and reuses the conversation", async ({
   page,
@@ -433,4 +462,44 @@ test("[BytePlus] opt-in recipe state commits through the native revision contrac
   await expect(page.locator(".recipe-title-input")).toHaveValue(
     "BytePlus Garden Pasta",
   );
+  await awaitLLMResponseDone(page);
+});
+
+test("[BytePlus] delayed runtime discovery preserves the user's recipe edit in the first run", async ({ page }) => {
+  let release!: () => void;
+  const discoveryGate = new Promise<void>((resolve) => { release = resolve; });
+  let discoveryArrived = false;
+  await page.route(`**${runtimeUrl}**`, async (route) => {
+    const request = route.request();
+    if (isRuntimeInfo(request)) {
+      discoveryArrived = true;
+      await discoveryGate;
+    }
+    await route.continue();
+  });
+  try {
+    await page.goto(`/${lane.integrationId}/feature/shared_state`);
+    await expect.poll(() => discoveryArrived).toBe(true);
+    const title = page.locator(".recipe-title-input");
+    const ingredient = page.locator(".ingredient-name-input").first();
+    await title.fill("My edited recipe");
+    await ingredient.fill("User-picked spinach");
+    await expect(page.getByTestId("improve-button")).toBeDisabled();
+    release();
+    await expect(page.getByTestId("recipe-card")).toHaveAttribute("data-agent-ready", "true");
+    await expect(title).toHaveValue("My edited recipe");
+    await expect(ingredient).toHaveValue("User-picked spinach");
+
+    const firstRun = page.waitForRequest((request) => Boolean(runScope(request)));
+    await page.getByTestId("improve-button").click();
+    const payload = (await firstRun).postDataJSON();
+    const state = (payload.body ?? payload).state;
+    expect(state.recipe.title).toBe("My edited recipe");
+    expect(state.recipe.ingredients[0].name).toBe("User-picked spinach");
+    await expect(title).toHaveValue("BytePlus Garden Pasta");
+    await awaitLLMResponseDone(page);
+    await expect(ingredient).toHaveValue("User-picked spinach");
+  } finally {
+    release();
+  }
 });

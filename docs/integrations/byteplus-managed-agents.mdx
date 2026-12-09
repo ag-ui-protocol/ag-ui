@@ -202,6 +202,10 @@ restriction. On uncertainty, only the attempted approval is fenced; the untouche
 suffix stays pending. Identical explicit resumes are deduplicated, and
 custom-result retries reuse the stable outbox ID/content.
 
+The approval ambiguity fence is persisted **before POST**, including across a
+process restart. A valid acceptance receipt or matching canonical history clears
+it; only a definitely uninvoked attempt can roll it back.
+
 **Dojo retains attempted decisions on the same agent instance**, so a remounted
 stale interrupt cannot resend one. Lifecycle failures remain visible even when
 CopilotKit fulfills the submission promise. **Reconnect to runtime history**
@@ -339,6 +343,17 @@ If the stream itself disconnects without a terminal event, **Stop disconnected
 run** retains the remote scope across UI remounts on the same agent instance,
 not a full-page reload. Disconnected delivery cannot confirm native completion.
 
+After a Dojo-to-example transport failure, the runtime retains the authorized
+cancellation target for **one hour**, with at most **128 unresolved runs**.
+New runs cannot replace unresolved thread targets or evict them for capacity.
+A native terminal clears the target; HTTP 202 does not. Recover native state
+before reusing an unresolved thread.
+
+Native stream-close waits, including reconnect and final cleanup, are bounded
+by `cancellationTimeoutMs`. Close failures are diagnostics, not a second terminal
+after success. An injected transport remains responsible for disposing its
+resources when its close implementation ignores the deadline.
+
 ## Example And Checks
 
 **The executable example is a local demonstration, not a production login.** Its
@@ -354,6 +369,10 @@ handlers expire with them. Thread-owner selection requires a verified
 capability, never a cookie name or thread ID. A shared **process-local** runner
 retains ownership across handler recreation; expired credentials do not regain
 retained threads. This is neither production login nor distributed storage.
+
+The handler cache uses **128-entry LRU eviction**. Handlers can be recreated
+without releasing thread ownership, so cookie-less discovery cannot permanently
+fill the cache. This is not per-caller rate limiting.
 
 Live example configuration requires server-side `ARK_API_KEY`,
 `BYTEPLUS_ENVIRONMENT_ID`, `BYTEPLUS_MANAGED_AGENT_IDS` (a JSON feature-to-agent

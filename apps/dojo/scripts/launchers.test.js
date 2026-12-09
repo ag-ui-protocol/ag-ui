@@ -25,7 +25,7 @@ function loadLauncher(file, { env = {}, args = [], mocks = {}, globals = {} } = 
   proc.exit = (code) => { proc.exitCode = code; };
   proc.kill = () => { throw new Error("Unexpected process kill"); };
   const output = [];
-  const module = { exports: {} };
+  const fixtureModule = { exports: {} };
   const dependencies = {
     path,
     "node:path": path,
@@ -39,7 +39,7 @@ function loadLauncher(file, { env = {}, args = [], mocks = {}, globals = {} } = 
   };
   requireMock.resolve = () => "/fixture/playwright-cli.js";
   vm.runInNewContext(readFileSync(path.join(__dirname, file), "utf8"), {
-    module,
+    module: fixtureModule,
     require: requireMock,
     __dirname,
     process: proc,
@@ -49,7 +49,7 @@ function loadLauncher(file, { env = {}, args = [], mocks = {}, globals = {} } = 
     AbortController,
     ...globals,
   }, { filename: file });
-  return { main: module.exports.main, proc, output };
+  return { main: fixtureModule.exports.main, proc, output };
 }
 
 async function runServices({ env, args, fail = false } = {}) {
@@ -307,6 +307,7 @@ test("interruption while tests run cannot be overwritten by their later zero exi
 test("successful fake and explicitly consented live browser lanes keep their selected mode and project", async () => {
   for (const env of [
     {},
+    { BYTEPLUS_MANAGED_AGENTS_FAKE: "1", BYTEPLUS_DOJO_AUTH_SECRET: "" },
     { ...liveEnv, BYTEPLUS_BROWSER_LIVE_TESTS: "1", BYTEPLUS_MANAGED_AGENTS_FAKE: "0" },
     { ...liveEnv, BYTEPLUS_PROJECT: "other-explicit-project", BYTEPLUS_BROWSER_LIVE_TESTS: "1" },
   ]) {
@@ -317,11 +318,31 @@ test("successful fake and explicitly consented live browser lanes keep their sel
     assert.equal(fixture.proc.exitCode, 0);
     const live = env.BYTEPLUS_BROWSER_LIVE_TESTS === "1";
     assert.equal(fixture.spawns[0].options.env.BYTEPLUS_MANAGED_AGENTS_FAKE, live ? "0" : "1");
+    assert.equal(fixture.spawns[1].options.env.BYTEPLUS_MANAGED_AGENTS_FAKE, live ? "0" : "1");
     assert.equal(fixture.spawns[0].options.detached, true);
     assert.ok(fixture.spawns[1].args.some((arg) => arg.endsWith(live ? "features.live.spec.ts" : "features.spec.ts")));
     assert.equal(fixture.spawns[0].options.env.ARK_API_KEY, env.ARK_API_KEY);
     assert.equal(fixture.spawns[0].options.env.BYTEPLUS_PROJECT, env.BYTEPLUS_PROJECT);
     assert.deepEqual(fixture.kills, [[fixture.tests.pid, "SIGTERM"], [-fixture.service.pid, "SIGTERM"]]);
+    fixture.assertClean();
+  }
+});
+
+test("browser launcher reports missing or short auth secrets safely before starting services", async () => {
+  for (const env of [
+    ...[undefined, "", "private-short-secret"].map((secret) => ({
+      ...liveEnv, BYTEPLUS_BROWSER_LIVE_TESTS: "1", BYTEPLUS_DOJO_AUTH_SECRET: secret,
+    })),
+    { BYTEPLUS_MANAGED_AGENTS_FAKE: "1", BYTEPLUS_DOJO_AUTH_SECRET: "private-short-secret" },
+  ]) {
+    const fixture = browserFixture({ env });
+    const error = await fixture.outcome;
+    assert.match(error.message, /BYTEPLUS_DOJO_AUTH_SECRET.*at least 32 characters/);
+    assert.doesNotMatch([error.message, ...fixture.output].join("\n"), /private-short-secret|fixture-credential|fixture-auth/);
+    assert.equal(fixture.proc.exitCode, 1);
+    assert.equal(fixture.spawns.length, 0);
+    assert.equal(fixture.requests.length, 0);
+    assert.deepEqual(fixture.kills, []);
     fixture.assertClean();
   }
 });

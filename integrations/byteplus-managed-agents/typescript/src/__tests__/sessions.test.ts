@@ -55,6 +55,24 @@ describe("durable session recovery", () => {
     }
   });
 
+  it("round-trips opaque prototype-like user ledger keys without changing object prototypes", async () => {
+    const path = await directory();
+    const store = new FileSessionStore(path);
+    const record = fixture();
+    record.messageLedger = Object.fromEntries(Object.getOwnPropertyNames(Object.prototype).map((id) => [id, {
+      fingerprint: "content", event: { type: "user.message", id: `native-${id}` }, status: "accepted",
+    }]));
+    await store.set("thread", record);
+    const restored = (await new FileSessionStore(path).get("thread"))!;
+    expect(restored).toEqual(record);
+    expect(Object.getPrototypeOf(restored.messageLedger)).toBe(Object.prototype);
+    for (const id of Object.keys(record.messageLedger)) expect(Object.hasOwn(restored.messageLedger, id)).toBe(true);
+    // Only ledger IDs get this exception. Entry payloads and other data remain validated.
+    Object.defineProperty(record.messageLedger["__proto__"]!.event, "__proto__", { value: {}, enumerable: true });
+    await expect(store.set("thread", record)).rejects.toMatchObject({ code: "INVALID_SESSION_RECORD" });
+    expect(await store.get("thread")).toEqual(restored);
+  });
+
   it("rejects malformed restored ledgers, actions and checkpoints instead of creating a new binding", async () => {
     const path = await directory();
     const store = new FileSessionStore(path);
@@ -68,6 +86,7 @@ describe("durable session recovery", () => {
       { recoveryCheckpoint: "not-a-timestamp" },
       { creationAttempted: "false" },
       { messageLedger: { message: { fingerprint: "abc", event: { type: "user.message", id: "event" }, status: "unknown" } } },
+      { messageLedger: { ["__proto__"]: { fingerprint: "abc", event: { type: "user.message", id: "event" }, status: "unknown" } } },
       { pendingActions: { call: { id: "other", kind: "frontend", name: "render", input: {}, delivered: "true" } } },
     ]) {
       await writeFile(filename, JSON.stringify({ ...original, ...override }));

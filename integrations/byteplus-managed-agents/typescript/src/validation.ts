@@ -60,6 +60,7 @@ export function nativeEvent(value: unknown): NativeEvent {
   if (item.id !== undefined && (typeof item.id !== "string" || item.id.length > 512)) {
     throw new AdapterError("INVALID_PROVIDER_PAYLOAD");
   }
+  if (item.created_at !== undefined) text(item.created_at);
   if (item.session_thread_id !== undefined) text(item.session_thread_id);
   return item as NativeEvent;
 }

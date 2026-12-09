@@ -55,6 +55,16 @@ async function main() {
     if (fakeSetting !== undefined && fakeSetting !== (live ? "0" : "1")) {
       throw new Error("Conflicting BytePlus modes; explicitly select fake mode or opt into live browser tests");
     }
+    // Child output is intentionally suppressed. Validate this here so a safe,
+    // actionable configuration error is not reduced to "service exited".
+    const authSecret = process.env.BYTEPLUS_DOJO_AUTH_SECRET;
+    if ((live || authSecret) && (!authSecret || authSecret.length < 32)) {
+      throw new Error("BYTEPLUS_DOJO_AUTH_SECRET must contain at least 32 characters");
+    }
+    if (live && (!process.env.BYTEPLUS_PROJECT?.trim() || !process.env.ARK_API_KEY?.trim() ||
+        !process.env.BYTEPLUS_MANAGED_AGENT_IDS?.trim() || !process.env.BYTEPLUS_ENVIRONMENT_ID?.trim())) {
+      throw new Error("Live browser tests require an explicit project, existing resources and server-side credentials");
+    }
     let playwrightCli;
     try {
       playwrightCli = realpathSync.native(require.resolve("@playwright/test/cli", {
@@ -68,10 +78,6 @@ async function main() {
     for (const port of ports) {
       await checkPort(port);
       shutdown.signal.throwIfAborted();
-    }
-    if (live && (!process.env.BYTEPLUS_PROJECT?.trim() || !process.env.ARK_API_KEY ||
-        !process.env.BYTEPLUS_MANAGED_AGENT_IDS || !process.env.BYTEPLUS_ENVIRONMENT_ID)) {
-      throw new Error("Live browser tests require an explicit project, existing resources and server-side credentials");
     }
     service = spawn(
       process.execPath,
@@ -150,7 +156,11 @@ async function main() {
       ],
       {
         cwd: path.join(root, "apps/dojo/e2e"),
-        env: { ...process.env, BASE_URL: "http://localhost:9999" },
+        env: {
+          ...process.env,
+          BYTEPLUS_MANAGED_AGENTS_FAKE: live ? "0" : "1",
+          BASE_URL: "http://localhost:9999",
+        },
         stdio: "inherit",
       },
     );

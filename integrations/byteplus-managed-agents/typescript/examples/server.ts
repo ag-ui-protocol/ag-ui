@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { EventEncoder } from "@ag-ui/encoder";
 import { RunAgentInputSchema } from "@ag-ui/core/schemas";
-import type { RunAgentInput } from "@ag-ui/core";
+import { EventType, type RunAgentInput } from "@ag-ui/core";
 import {
   BytePlusRestTransport,
   InMemorySessionStore,
@@ -50,7 +50,8 @@ function reply(res: ServerResponse, status: number, body: unknown) {
 async function readBody(req: IncomingMessage, limit: number): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
-  for await (const chunk of req) {
+  // Keep the socket writable on early rejection so the caller receives the 413.
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     const bytes = Buffer.from(chunk);
     size += bytes.length;
     if (size > limit) throw new RequestError(413, "Request body too large");
@@ -131,7 +132,7 @@ export function createExampleServer(options: ServerOptions): http.Server {
   ) as ServerOptions["features"];
   const active = new Map<
     string,
-    { agent: BytePlusManagedAgent; runId: string }
+    { agent: BytePlusManagedAgent; runId: string; cancelRequested: boolean }
   >();
   const keyOf = (principal: string, feature: string, threadId: string) =>
     JSON.stringify([principal, feature, threadId]);
@@ -186,6 +187,7 @@ export function createExampleServer(options: ServerOptions): http.Server {
       const running = active.get(keyOf(principal, feature, threadId));
       if (!running || running.runId !== runId)
         throw new RequestError(404, "Active run not found");
+      running.cancelRequested = true;
       running.agent.abortRun();
       // Acceptance is not acknowledgement: the SSE terminal reports the outcome.
       reply(res, 202, { status: "cancellation_requested" });
@@ -197,7 +199,8 @@ export function createExampleServer(options: ServerOptions): http.Server {
     if (active.size >= (options.maxActiveRuns ?? 128))
       throw new RequestError(503, "Example run limit reached");
     const agent = createExampleAgent(config, feature, principal);
-    active.set(key, { agent, runId: input.runId });
+    const running = { agent, runId: input.runId, cancelRequested: false };
+    active.set(key, running);
     const encoder = new EventEncoder({ accept: "text/event-stream" });
     res.writeHead(200, {
       "Content-Type": encoder.getContentType(),
@@ -211,6 +214,10 @@ export function createExampleServer(options: ServerOptions): http.Server {
     });
     agent.run(input).subscribe({
       next: (event) => {
+        // abortRun is not active during lease acquisition. Apply retained Stop
+        // synchronously at RUN_STARTED, even if HTTP delivery has detached.
+        if (event.type === EventType.RUN_STARTED && running.cancelRequested)
+          agent.abortRun();
         if (!attached || res.destroyed) return;
         if (res.writableLength > 1024 * 1024) {
           attached = false;
@@ -237,6 +244,8 @@ export function createExampleServer(options: ServerOptions): http.Server {
         res.destroy();
         return;
       }
+      if (error instanceof RequestError && error.status === 413)
+        res.setHeader("Connection", "close");
       reply(res, error instanceof RequestError ? error.status : 500, {
         error:
           error instanceof RequestError

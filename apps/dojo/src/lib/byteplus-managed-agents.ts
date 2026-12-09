@@ -6,8 +6,13 @@ import {
   type AgentRunnerRunRequest,
   type AgentRunnerStopRequest,
 } from "@copilotkit/runtime/v2";
-import type { RunAgentInput } from "@ag-ui/core";
-import { finalize } from "rxjs";
+import {
+  EventType,
+  type RunAgentInput,
+  type RunFinishedEvent,
+  type RunErrorEvent,
+} from "@ag-ui/core";
+import { tap } from "rxjs";
 import {
   issuePrincipalToken,
   verifyPrincipalToken,
@@ -15,8 +20,43 @@ import {
 
 export const BYTEPLUS_IDENTITY_COOKIE = "byteplus_dojo_identity";
 export const BYTEPLUS_IDENTITY_LIMIT = 8;
+export const BYTEPLUS_HANDLER_LIMIT = 128;
+export const BYTEPLUS_CANCELLATION_LIMIT = 128;
+export const BYTEPLUS_CANCELLATION_RETENTION_MS = 60 * 60 * 1000;
 const cookiePath = "/api/copilotkit/byteplus-managed-agents-typescript";
 const capabilityName = /^byteplus_dojo_identity_[0-9a-f-]{36}$/;
+
+/** Handler eviction never releases the shared runner's thread ownership. */
+export class BytePlusDojoHandlerCache<Handler> {
+  private entries = new Map<string, { handler: Handler; expires: number }>();
+
+  private prune() {
+    for (const [key, entry] of this.entries) {
+      if (entry.expires <= Date.now()) this.entries.delete(key);
+    }
+  }
+
+  get(principal: string): Handler | undefined {
+    this.prune();
+    const entry = this.entries.get(principal);
+    if (!entry) return undefined;
+    this.entries.delete(principal);
+    this.entries.set(principal, entry);
+    return entry.handler;
+  }
+
+  set(identity: { principal: string; expires: number }, handler: Handler) {
+    this.prune();
+    this.entries.delete(identity.principal);
+    while (this.entries.size >= BYTEPLUS_HANDLER_LIMIT) {
+      this.entries.delete(this.entries.keys().next().value!);
+    }
+    this.entries.set(identity.principal, {
+      handler,
+      expires: identity.expires,
+    });
+  }
+}
 
 export class BytePlusIdentityError extends Error {
   constructor(
@@ -139,15 +179,15 @@ export async function bytePlusRequestThreadId(
   request: Request,
 ): Promise<string | undefined> {
   const pathname = new URL(request.url).pathname.slice(cookiePath.length);
+  let pathThreadId: string | undefined;
   try {
-    const threadId = threadFromPath(pathname);
-    if (threadId) return threadId;
+    pathThreadId = threadFromPath(pathname);
   } catch {
     throw new BytePlusIdentityError(400, "Invalid thread path");
   }
-  if (request.method !== "POST") return undefined;
+  if (request.method !== "POST") return pathThreadId;
   const reader = request.clone().body?.getReader();
-  if (!reader) return undefined;
+  if (!reader) return pathThreadId;
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
@@ -162,6 +202,9 @@ export async function bytePlusRequestThreadId(
         );
       chunks.push(value);
     }
+    // Direct routes remain authoritative, but must not bypass the body bound.
+    // The installed Stop handler accepts an empty body and validates its scope.
+    if (pathThreadId) return pathThreadId;
     const body = routingBody(
       JSON.parse(Buffer.concat(chunks).toString("utf8")),
       false,
@@ -209,14 +252,37 @@ export class BytePlusDojoHttpAgent extends HttpAgent {
   private cancellation?: Promise<boolean>;
 
   run(input: RunAgentInput) {
-    this.activeInput = { threadId: input.threadId, runId: input.runId };
+    const scope = { threadId: input.threadId, runId: input.runId };
+    this.activeInput = scope;
     this.cancellation = undefined;
     return super.run(input).pipe(
-      finalize(() => {
-        this.activeInput = undefined;
-        this.cancellation = undefined;
+      tap((event) => {
+        // Observe upstream terminals before the installed runner synthesizes
+        // transport-error finalization. EOF/error alone is not native completion.
+        const finished = event as RunFinishedEvent;
+        const error = event as RunErrorEvent;
+        if (
+          this.activeInput === scope &&
+          ((event.type === EventType.RUN_FINISHED &&
+            finished.threadId === scope.threadId &&
+            finished.runId === scope.runId) ||
+            (event.type === EventType.RUN_ERROR && error.code !== "abort"))
+        )
+          this.releaseCancellationTarget();
       }),
     );
+  }
+
+  hasCancellationTarget(threadId: string, runId: string): boolean {
+    return (
+      this.activeInput?.threadId === threadId &&
+      this.activeInput.runId === runId
+    );
+  }
+
+  releaseCancellationTarget() {
+    this.activeInput = undefined;
+    this.cancellation = undefined;
   }
 
   async abortRun(): Promise<void> {
@@ -265,36 +331,78 @@ export class BytePlusDojoHttpAgent extends HttpAgent {
 
 /** Do not use the native runner's synchronous stopRequested/finalization latch. */
 export class BytePlusDojoRunner extends InMemoryAgentRunner {
-  private active = new Map<string, AgentRunnerRunRequest>();
+  private targets = new Map<
+    string,
+    {
+      agent: BytePlusDojoHttpAgent;
+      ownerId?: string;
+      runId: string;
+      expiry?: ReturnType<typeof setTimeout>;
+    }
+  >();
 
   run(request: AgentRunnerRunRequest) {
     if (!(request.agent instanceof BytePlusDojoHttpAgent))
       throw new Error(
         "BytePlus runner requires its explicit-cancellation HTTP agent",
       );
-    if (this.active.size >= 128)
-      throw new Error("BytePlus active run limit reached");
-    const stream = super.run(request);
-    this.active.set(request.threadId, request);
+    if (request.threadId !== request.input.threadId)
+      throw new Error("BytePlus run thread does not match input");
+    if (this.targets.has(request.threadId))
+      throw new Error("BytePlus thread has an unresolved run");
+    if (this.targets.size >= BYTEPLUS_CANCELLATION_LIMIT)
+      throw new Error("BytePlus unresolved run limit reached");
+    const threadId = request.threadId;
+    const target = {
+      agent: request.agent,
+      ownerId: request.ownerId,
+      runId: request.input.runId,
+      expiry: undefined as ReturnType<typeof setTimeout> | undefined,
+    };
+    this.targets.set(threadId, target);
+    const release = () => {
+      if (this.targets.get(threadId) !== target) return;
+      this.targets.delete(threadId);
+      if (target.expiry) clearTimeout(target.expiry);
+      target.agent.releaseCancellationTarget();
+    };
+    let stream: ReturnType<InMemoryAgentRunner["run"]>;
+    try {
+      stream = super.run(request);
+    } catch (error) {
+      release();
+      throw error;
+    }
     // This subscription outlives HTTP delivery, just like the native runner.
     stream.subscribe({
       complete: () => {
-        if (this.active.get(request.threadId) === request)
-          this.active.delete(request.threadId);
+        if (!target.agent.hasCancellationTarget(threadId, target.runId)) {
+          release();
+          return;
+        }
+        // Retain only the cancellation scope/agent, not the full input or replay.
+        // Detached targets reserve capacity and cannot be overwritten by a new run.
+        target.expiry = setTimeout(release, BYTEPLUS_CANCELLATION_RETENTION_MS);
+        target.expiry.unref();
       },
     });
     return stream;
   }
 
   async stop(request: AgentRunnerStopRequest): Promise<boolean> {
-    const active = this.active.get(request.threadId);
+    const target = this.targets.get(request.threadId);
     if (
-      !active ||
-      active.ownerId !== request.ownerId ||
-      (request.runId !== undefined && request.runId !== active.input.runId)
+      !target ||
+      target.ownerId !== request.ownerId ||
+      (request.ownerId !== undefined &&
+        !this.isThreadAccessible(request.threadId, {
+          ownerId: request.ownerId,
+        })) ||
+      (request.runId !== undefined && request.runId !== target.runId) ||
+      !target.agent.hasCancellationTarget(request.threadId, target.runId)
     )
       return false;
-    return (active.agent as BytePlusDojoHttpAgent).requestCancellation();
+    return target.agent.requestCancellation();
   }
 }
 

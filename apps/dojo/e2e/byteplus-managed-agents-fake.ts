@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 
 const builtinConfigSchema = z
@@ -19,12 +20,43 @@ const builtinToolsetSchema = z
       .optional(),
   })
   .strict();
+const customToolSchema = z.object({
+  type: z.literal("custom"),
+  name: z.string().min(1),
+  description: z.string().min(1),
+  input_schema: z.record(z.unknown()),
+}).passthrough();
 const toolsSchema = z.array(
   z.union([
     builtinToolsetSchema,
-    z.object({ type: z.literal("custom") }).passthrough(),
+    customToolSchema,
   ]),
 );
+const identifierSchema = z.string().min(1);
+const contentSchema = z.array(
+  z.object({ type: z.literal("text"), text: z.string() }).strict(),
+).min(1);
+const userEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    id: identifierSchema, type: z.literal("user.message"), content: contentSchema,
+  }).strict(),
+  z.object({
+    id: identifierSchema, type: z.literal("user.custom_tool_result"),
+    custom_tool_use_id: identifierSchema, content: contentSchema,
+    is_error: z.boolean().optional(),
+  }).strict(),
+  z.object({
+    id: identifierSchema, type: z.literal("user.tool_confirmation"),
+    tool_use_id: identifierSchema, result: z.enum(["allow", "deny"]),
+    deny_message: z.string().optional(),
+  }).strict(),
+  z.object({ id: identifierSchema, type: z.literal("user.interrupt") }).strict(),
+]);
+type UserEvent = z.infer<typeof userEventSchema>;
+const stateResultSchema = z.object({
+  state: z.object({ recipe: z.record(z.unknown()) }).passthrough(),
+  revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+});
 
 type NativeEvent = {
   id: string;
@@ -36,12 +68,17 @@ interface Session {
   id: string;
   feature: string;
   builtinTools: z.infer<typeof builtinToolsetSchema>;
+  customTools: Map<string, z.infer<typeof customToolSchema>>;
   status: string;
   history: NativeEvent[];
   streams: Set<ServerResponse>;
   userTexts: string[];
-  pending: Map<string, string>;
-  results: Map<string, NativeEvent>;
+  pending: Map<string, {
+    name: string;
+    resultType: "user.custom_tool_result" | "user.tool_confirmation";
+  }>;
+  results: Map<string, UserEvent>;
+  receipts: Map<string, { input: UserEvent; receipt: NativeEvent }>;
 }
 interface MountTarget {
   mount(
@@ -70,6 +107,7 @@ export const BYTEPLUS_FAKE_AGENT_IDS = Object.fromEntries(
 /**
  * Native Session HTTP fake, not a model-completion fake. Runs the real REST/SSE
  * transport without a BytePlus account, credentials, sandbox or billable call.
+ * Demo-only: accepts one text event per POST, not the provider's batch API.
  */
 export class BytePlusManagedAgentsFake {
   private sessions = new Map<string, Session>();
@@ -117,6 +155,8 @@ export class BytePlusManagedAgentsFake {
     input: unknown,
     approval = false,
   ) {
+    if (!approval && !session.customTools.has(name))
+      throw new Error("Fixture requested an unregistered custom tool");
     const event = this.event(
       session,
       approval ? "agent.tool_use" : "agent.custom_tool_use",
@@ -126,11 +166,14 @@ export class BytePlusManagedAgentsFake {
         ...(approval ? { evaluated_permission: "ask" } : {}),
       },
     );
-    session.pending.set(event.id, name);
+    session.pending.set(event.id, {
+      name,
+      resultType: approval ? "user.tool_confirmation" : "user.custom_tool_result",
+    });
     this.idle(session, [event.id]);
   }
 
-  private answer(session: Session, event: NativeEvent) {
+  private answer(session: Session, event: UserEvent) {
     if (event.type === "user.interrupt") {
       session.pending.clear();
       this.idle(session);
@@ -138,8 +181,7 @@ export class BytePlusManagedAgentsFake {
     }
     this.event(session, "session.status_running");
     if (event.type === "user.message") {
-      const content = event.content as { text?: string }[];
-      const text = content.map((part) => part.text ?? "").join("\n");
+      const text = event.content.map((part) => part.text).join("\n");
       session.userTexts.push(text);
       if (/keep running until i stop/i.test(text)) {
         this.message(session, "Running until you explicitly stop.");
@@ -219,13 +261,18 @@ export class BytePlusManagedAgentsFake {
           }
       }
     } else {
-      const callId = String(event.custom_tool_use_id ?? event.tool_use_id);
-      const name = session.pending.get(callId);
+      const callId = event.type === "user.custom_tool_result"
+        ? event.custom_tool_use_id : event.tool_use_id;
+      const name = session.pending.get(callId)?.name;
       session.pending.delete(callId);
-      if (name === "ag_ui_read_state") {
-        const content = event.content as { text: string }[];
-        const { state, revision } = JSON.parse(
-          content.map((part) => part.text).join(""),
+      if (event.type === "user.custom_tool_result" && event.is_error) {
+        this.message(session, "The application tool failed.");
+        this.idle(session);
+        return;
+      }
+      if (name === "ag_ui_read_state" && event.type === "user.custom_tool_result") {
+        const { state, revision } = stateResultSchema.parse(
+          JSON.parse(event.content.map((part) => part.text).join("")),
         );
         this.call(session, "ag_ui_commit_state", {
           revision,
@@ -274,7 +321,8 @@ export class BytePlusManagedAgentsFake {
     res: ServerResponse,
     pathname: string,
   ): Promise<boolean> {
-    if (!pathname.startsWith(BYTEPLUS_FAKE_PREFIX)) return false;
+    if (pathname !== BYTEPLUS_FAKE_PREFIX &&
+        !pathname.startsWith(`${BYTEPLUS_FAKE_PREFIX}/`)) return false;
     const suffix = pathname.slice(BYTEPLUS_FAKE_PREFIX.length);
     const reply = (status: number, body: unknown) => {
       res.writeHead(status, { "Content-Type": "application/json" });
@@ -303,19 +351,21 @@ export class BytePlusManagedAgentsFake {
       }
     }
     if (req.method === "POST" && !suffix) {
-      const agent = body.agent as {
-        type?: string;
-        id?: string;
-        tools?: unknown;
-      };
+      const parsed = z.object({
+        agent: z.object({
+          type: z.literal("agent_with_overrides"),
+          id: identifierSchema,
+          tools: z.unknown(),
+        }),
+        environment_id: identifierSchema,
+      }).safeParse(body);
+      if (!parsed.success)
+        return reply(400, { error: "Invalid fake session" });
+      const { agent } = parsed.data;
       const feature = Object.entries(BYTEPLUS_FAKE_AGENT_IDS).find(
         ([, id]) => id === agent?.id,
       )?.[0];
-      if (
-        !feature ||
-        agent.type !== "agent_with_overrides" ||
-        !body.environment_id
-      )
+      if (!feature)
         return reply(400, { error: "Invalid fake session" });
       // Inherited tools, automatic permissions and other built-ins cannot be
       // modeled by this fake. Reject them instead of fabricating approval.
@@ -327,24 +377,32 @@ export class BytePlusManagedAgentsFake {
       );
       if (builtinTools.length !== 1)
         return reply(400, { error: "Unsupported fake tool policy" });
+      const customTools = tools.data.filter((tool) => tool.type === "custom");
+      if (new Set(customTools.map((tool) => tool.name)).size !== customTools.length)
+        return reply(400, { error: "Duplicate fake custom tool" });
       const session: Session = {
         id: `sesn_byteplus_fake_${this.sessions.size + 1}`,
         feature,
         builtinTools: builtinTools[0]!,
+        customTools: new Map(customTools.map((tool) => [tool.name, tool])),
         status: "idle",
         history: [],
         streams: new Set(),
         userTexts: [],
         pending: new Map(),
         results: new Map(),
+        receipts: new Map(),
       };
       this.sessions.set(session.id, session);
       return reply(200, { id: session.id, status: session.status });
     }
     const match = /^\/([^/]+)(\/events(?:\/stream)?)?$/.exec(suffix);
-    const session = match
-      ? this.sessions.get(decodeURIComponent(match[1]!))
-      : undefined;
+    let session: Session | undefined;
+    try {
+      session = match ? this.sessions.get(decodeURIComponent(match[1]!)) : undefined;
+    } catch {
+      return reply(400, { error: "Invalid session path" });
+    }
     if (!session) return reply(404, { error: "Session not found" });
     if (req.method === "GET" && !match?.[2])
       return reply(200, { id: session.id, status: session.status });
@@ -377,69 +435,63 @@ export class BytePlusManagedAgentsFake {
           : {}),
       });
     }
-    if (
-      req.method === "POST" &&
-      match?.[2] === "/events" &&
-      Array.isArray(body.events) &&
-      body.events.length
-    ) {
-      const events = body.events as NativeEvent[];
-      for (const event of events) {
-        if (
-          !event.id ||
-          ![
-            "user.message",
-            "user.custom_tool_result",
-            "user.tool_confirmation",
-            "user.interrupt",
-          ].includes(event.type)
-        ) {
-          return reply(400, { error: "Invalid event" });
-        }
-        if (
-          event.type === "user.message" &&
-          !session.history.some((item) => item.id === event.id) &&
-          (session.pending.size > 0 || session.status === "running")
-        ) {
-          return reply(409, {
-            error: "Resolve pending actions and wait for end_turn before a new prompt",
-          });
-        }
-        if (
-          event.type === "user.custom_tool_result" ||
-          event.type === "user.tool_confirmation"
-        ) {
-          const callId = String(event.custom_tool_use_id ?? event.tool_use_id);
-          const prior = session.results.get(callId);
-          if (prior) {
-            if (
-              JSON.stringify(prior.content ?? prior.result) !==
-              JSON.stringify(event.content ?? event.result)
-            )
-              return reply(400, { error: "Changed result" });
-            if (prior.id !== event.id)
-              return reply(409, { error: "Changed result ID" });
-          } else if (!session.pending.has(callId))
-            return reply(400, { error: "Unknown pending call" });
+    if (req.method === "POST" && match?.[2] === "/events") {
+      // The demo fixtures produce one pending action at a time. Reject whole
+      // batches before mutation rather than simulating provider batch semantics.
+      if (!Array.isArray(body.events) || body.events.length !== 1)
+        return reply(400, { error: "Fake requires exactly one event per POST" });
+      const parsed = userEventSchema.safeParse(body.events[0]);
+      if (!parsed.success) return reply(400, { error: "Invalid event" });
+      const event = parsed.data;
+      const known = session.receipts.get(event.id);
+      if (known) {
+        if (!isDeepStrictEqual(known.input, event))
+          return reply(409, { error: "Changed event" });
+        return reply(200, { data: [known.receipt] });
+      }
+      if (session.status === "terminated")
+        return reply(409, { error: "Fake session terminated" });
+      if (event.type === "user.message" &&
+          (session.pending.size > 0 || session.status === "running"))
+        return reply(409, {
+          error: "Resolve pending actions and wait for end_turn before a new prompt",
+        });
+      let callId: string | undefined;
+      if (event.type === "user.custom_tool_result" || event.type === "user.tool_confirmation") {
+        callId = event.type === "user.custom_tool_result"
+          ? event.custom_tool_use_id : event.tool_use_id;
+        if (session.results.has(callId))
+          return reply(409, { error: "Changed result ID" });
+        const pending = session.pending.get(callId);
+        if (!pending) return reply(400, { error: "Unknown pending call" });
+        if (pending.resultType !== event.type)
+          return reply(400, { error: "Wrong pending result kind" });
+        if (pending.name === "ag_ui_read_state" &&
+            event.type === "user.custom_tool_result" && !event.is_error) {
+          try {
+            stateResultSchema.parse(JSON.parse(event.content.map((part) => part.text).join("")));
+          } catch {
+            return reply(400, { error: "Invalid fake state result" });
+          }
         }
       }
-      const fresh = events.filter(
-        (event) => !session.history.some((item) => item.id === event.id),
-      );
-      const receipts = events.map((event) => {
-        const known = session.history.find((item) => item.id === event.id);
-        if (known) return known;
-        if (event.custom_tool_use_id || event.tool_use_id)
-          session.results.set(
-            String(event.custom_tool_use_id ?? event.tool_use_id),
-            event,
-          );
-        this.submittedEvents.push(structuredClone(event));
-        return this.event(session, event.type, event);
-      });
-      reply(200, { data: receipts });
+      if (callId) session.results.set(callId, event);
+      this.submittedEvents.push(structuredClone(event));
+      const receipt = this.event(session, event.type, event);
+      session.receipts.set(event.id, { input: event, receipt });
+      reply(200, { data: [receipt] });
       queueMicrotask(() => {
-        for (const event of fresh) this.answer(session, event);
+        try {
+          this.answer(session, event);
+        } catch {
+          // Never leak fixture contents or leave a deferred exception unhandled.
+          session.pending.clear();
+          session.status = "terminated";
+          this.event(session, "session.error", {
+            error: { message: "BytePlus demo fixture failed" },
+          });
+          this.event(session, "session.status_terminated");
+        }
       });
       return true;
     }

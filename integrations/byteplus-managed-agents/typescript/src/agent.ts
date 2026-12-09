@@ -24,6 +24,7 @@ interface ActiveRun {
   acknowledgedInterruptId?: string;
   unsubmittedMessageId?: string;
   deliveryPending?: boolean;
+  terminalEmitted?: boolean;
   timedOut?: boolean;
   cancelTimer?: ReturnType<typeof setTimeout>;
   cancelPromise?: Promise<void>;
@@ -61,7 +62,7 @@ export class BytePlusManagedAgent extends AbstractAgent {
   /** Explicit remote cancellation. Unsubscription only detaches the local reader. */
   public abortRun(): void {
     const active = this.activeRun;
-    if (!active || active.cancelRequested) return;
+    if (!active || active.cancelRequested || active.terminalEmitted) return;
     active.cancelRequested = true;
     active.toolController.abort(new AdapterError("TOOL_EXECUTION_CANCELLED"));
     active.cancelTimer = setTimeout(() => {
@@ -118,7 +119,11 @@ export class BytePlusManagedAgent extends AbstractAgent {
       }, this.config.turnTimeoutMs ?? 180_000);
       let started = false;
       let reducer: TurnReducer | undefined;
-      const emit = (event: BaseEvent) => { if (!subscriber.closed) subscriber.next(event); };
+      const emit = (event: BaseEvent) => {
+        if (subscriber.closed || active.terminalEmitted) return;
+        if (event.type === EventType.RUN_FINISHED || event.type === EventType.RUN_ERROR) active.terminalEmitted = true;
+        subscriber.next(event);
+      };
       const worker = async () => {
         const normalized = { ...input };
         if (normalized.forwardedProps === null) delete normalized.forwardedProps;
@@ -231,7 +236,7 @@ export class BytePlusManagedAgent extends AbstractAgent {
                   ["agent.message", ...(this.config.discloseReasoning ? ["agent.thinking"] : [])],
               });
               if (active.controller.signal.aborted) {
-                await opened.close();
+                await this.closeStream(opened);
                 active.controller.signal.throwIfAborted();
               }
               return opened;
@@ -266,6 +271,7 @@ export class BytePlusManagedAgent extends AbstractAgent {
                 reducer!.closeOpenMessages();
                 record!.pendingActions = {};
                 await save();
+                active.controller.signal.throwIfAborted();
                 if (active.timedOut) throw new AdapterError("TURN_TIMEOUT");
                 emit({ type: EventType.RUN_FINISHED, threadId: input.threadId, runId: input.runId, outcome: { type: "cancelled" } });
                 return true;
@@ -302,6 +308,8 @@ export class BytePlusManagedAgent extends AbstractAgent {
                 if (deferredInput) throw new AdapterError("CONTINUATION_REQUIRES_ACTION");
                 reducer!.closeOpenMessages();
                 await save();
+                active.controller.signal.throwIfAborted();
+                if (active.cancelRequested) return false;
                 emit({
                   type: EventType.RUN_FINISHED, threadId: input.threadId, runId: input.runId,
                   outcome: approvals.length ? {
@@ -336,6 +344,8 @@ export class BytePlusManagedAgent extends AbstractAgent {
               reducer!.closeOpenMessages();
               reducer!.snapshot();
               await save();
+              active.controller.signal.throwIfAborted();
+              if (active.cancelRequested) return false;
               emit({ type: EventType.RUN_FINISHED, threadId: input.threadId, runId: input.runId, outcome: { type: "success" } });
               return true;
             };
@@ -358,7 +368,9 @@ export class BytePlusManagedAgent extends AbstractAgent {
                 if (!(error instanceof AdapterError && error.code === "STREAM_DISCONNECTED")) throw error;
                 if (++reconnects > (this.config.maxReconnects ?? 3)) throw new AdapterError("RECOVERY_EXHAUSTED");
                 this.diagnostic("STREAM_RECONNECT", "recovery");
-                await stream!.close();
+                const previous = stream!;
+                stream = undefined;
+                await this.closeStream(previous);
                 await connect();
                 reducer.snapshot();
                 if (await finish()) return;
@@ -368,11 +380,15 @@ export class BytePlusManagedAgent extends AbstractAgent {
           } finally {
             clearTimeout(timer);
             if (active.cancelTimer) clearTimeout(active.cancelTimer);
-            await stream?.close();
+            if (stream) await this.closeStream(stream);
           }
         });
       };
       void worker().catch((error: unknown) => {
+        if (active.terminalEmitted) {
+          this.diagnostic(error instanceof AdapterError ? error.code : "ADAPTER_FAILURE", "cleanup");
+          return;
+        }
         reducer?.closeOpenMessages();
         if (subscriber.closed) return;
         // A failed safety checkpoint takes precedence over cancellation.
@@ -405,6 +421,17 @@ export class BytePlusManagedAgent extends AbstractAgent {
     catch { console.warn("BytePlus Managed Agents diagnostic hook failed."); }
   }
 
+  private async closeStream(stream: NativeStream): Promise<void> {
+    // Cleanup still runs after cancellation, but an injected close must not hold
+    // the lease forever or turn an already emitted terminal into a run failure.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new AdapterError("STREAM_CLOSE_TIMEOUT")),
+      this.config.cancellationTimeoutMs ?? 15_000);
+    try { await abortable(() => stream.close(), controller.signal); }
+    catch { this.diagnostic(controller.signal.aborted ? "STREAM_CLOSE_TIMEOUT" : "STREAM_CLOSE_FAILED", "cleanup"); }
+    finally { clearTimeout(timer); }
+  }
+
   private async nativeWrite<T>(operation: () => Promise<T>, prepare?: () => Promise<void>): Promise<T> {
     const active = this.activeRun;
     const check = () => {
@@ -431,7 +458,7 @@ export class BytePlusManagedAgent extends AbstractAgent {
   private newUserMessages(input: RunAgentInput, record?: SessionRecord) {
     const messages = input.messages.filter((message) => {
       if (message.role !== "user") return false;
-      const known = record?.messageLedger[message.id];
+      const known = record && Object.hasOwn(record.messageLedger, message.id) ? record.messageLedger[message.id] : undefined;
       if (known && known.fingerprint !== fingerprint(message.content)) throw new AdapterError("HISTORY_EDIT_UNSUPPORTED");
       return !known;
     });
@@ -524,7 +551,10 @@ export class BytePlusManagedAgent extends AbstractAgent {
       const event: NativeEvent = { type: "user.message", id: `agui_${randomUUID()}`, content };
       const active = this.activeRun!;
       active.unsubmittedMessageId = message.id;
-      record.messageLedger[message.id] = { fingerprint: fingerprint(message.content), event, status: "pending" };
+      Object.defineProperty(record.messageLedger, message.id, {
+        value: { fingerprint: fingerprint(message.content), event, status: "pending" },
+        enumerable: true, configurable: true, writable: true,
+      });
       const messageIndex = record.messages.length;
       record.messages.push(message);
       let attempted = false;
@@ -535,8 +565,12 @@ export class BytePlusManagedAgent extends AbstractAgent {
           active.unsubmittedMessageId = undefined;
           return this.transport.sendEvents(record.sessionId, [event], signal);
         });
+        if (!Array.isArray(receipts) || receipts.length !== 1 || receipts[0]?.type !== "user.message" ||
+            typeof receipts[0].id !== "string" || !receipts[0].id.trim()) {
+          throw new AdapterError("INVALID_ACCEPTANCE_RECEIPT");
+        }
         record.messageLedger[message.id]!.status = "accepted";
-        record.messageLedger[message.id]!.event.id = receipts[0]!.id ?? event.id;
+        record.messageLedger[message.id]!.event.id = receipts[0].id;
         record.active = true;
         record.lastIdle = undefined;
         await save();
@@ -565,23 +599,32 @@ export class BytePlusManagedAgent extends AbstractAgent {
       const action = record.pendingActions[callId];
       if (!action) throw new AdapterError("INVALID_PENDING_ACTIONS");
       if (action.delivered) continue;
+      const approval = event.type === "user.tool_confirmation";
+      const deliveryAmbiguous = action.deliveryAmbiguous;
+      if (approval && deliveryAmbiguous) throw new AdapterError("APPROVAL_DELIVERY_AMBIGUOUS");
       let attempted = false;
       try {
         const receipts = await this.nativeWrite(() => {
           attempted = true;
           return this.transport.sendEvents(record.sessionId, [event], signal);
-        });
+        }, approval ? async () => {
+          action.deliveryAmbiguous = true;
+          await save();
+        } : undefined);
         const receipt = receipts[0];
         if (receipts.length !== 1 || receipt?.type !== event.type ||
             (receipt.custom_tool_use_id ?? receipt.tool_use_id) !== callId) {
           throw new AdapterError("INVALID_ACCEPTANCE_RECEIPT");
         }
         action.delivered = true;
+        if (approval) action.deliveryAmbiguous = false;
         record.active = true;
         record.lastIdle = undefined;
         await save();
       } catch (error) {
-        if (attempted && event.type === "user.tool_confirmation") action.deliveryAmbiguous = true;
+        // Receipt-confirmed delivery stays confirmed even if its checkpoint fails.
+        // Only a definitely uninvoked attempt may remove the pre-POST fence.
+        if (approval && !attempted) action.deliveryAmbiguous = deliveryAmbiguous;
         try { await save(); }
         catch { throw new AdapterError("PERSISTENCE_CHECKPOINT_FAILED"); }
         if (error instanceof ProviderHttpError && [400, 409].includes(error.status)) throw new AdapterError("TOOL_RESULT_CONFLICT");

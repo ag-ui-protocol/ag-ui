@@ -1,0 +1,26 @@
+# BytePlus Native Tool Approval
+
+## What This Demo Shows
+
+**A native BytePlus permission request pauses execution until you make an explicit decision.** This is not the generic task-planner demo: there are no task checkboxes or "Execute Plan" button.
+
+## How To Interact
+
+1. Ask the agent to run `printf AGUI_APPROVAL_PROBE`.
+2. Review the tool name and arguments in the permission card.
+3. Choose **Deny** to refuse execution, or **Allow once** only when you explicitly authorize the displayed command.
+4. Wait for the agent's continuation. Denial is a valid completed demonstration.
+
+**Nothing is automatically approved.** The example enables only the native `bash` tool with an `always_ask` policy; other built-ins are disabled. Never approve a command merely to make a test pass.
+
+## How It Works
+
+The adapter maps the native permission request to an AG-UI interrupt. The selected decision resumes that interrupt with its matching ID, and the authenticated server submits the native tool confirmation. The browser never receives the provider credential.
+
+## Failed Decisions And Recovery
+
+**A failed or uncertain decision is not permission to submit it again.** Attempted decisions remain blocked on the same agent instance, including UI remounts. The adapter persists an ambiguity fence before sending a native confirmation.
+
+Use **Reconnect to runtime history** to replay application events without resending a prompt or decision. An incomplete replay fails; even a complete application replay does not prove native acceptance. Check the existing native session before recovery. Browser attempt memory is not retained across a full-page reload.
+
+The local fake models explicit decisions without executing a real command. Hosted demonstrations require operator-authorized existing BytePlus resources; automated hosted checks deny and skip Allow unless separately authorized.

@@ -89,6 +89,16 @@ describe("canonical event recovery", () => {
     expect(record.active).toBe(false);
     expect(record.lastIdle?.id).toBe("valid-idle");
   });
+
+  it.each([false, true])("clears an approval delivery fence on canonical confirmation (replay: %s)", async (replay) => {
+    const { record, reducer } = setup();
+    record.pendingActions.approval = {
+      id: "approval", name: "bash", kind: "approval", input: {}, deliveryAmbiguous: true,
+      result: { type: "user.tool_confirmation", id: "confirmation", tool_use_id: "approval", result: "deny" },
+    };
+    await reducer.consume(record.pendingActions.approval.result!, replay);
+    expect(record.pendingActions.approval).toMatchObject({ delivered: true, deliveryAmbiguous: false });
+  });
 });
 
 describe("artifact resolver cancellation", () => {
