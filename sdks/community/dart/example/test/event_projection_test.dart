@@ -327,10 +327,10 @@ void main() {
           ),
           const ToolCallArgsEvent(toolCallId: 'tool-1', delta: '"2+2"}'),
           const ToolCallEndEvent(toolCallId: 'tool-1'),
-          const ToolCallResultEvent(
+          const ToolCallResultEvent.fromContent(
             messageId: 'tool-result-1',
             toolCallId: 'tool-1',
-            content: '{"result":4}',
+            content: TextToolResultContent('{"result":4}'),
           ),
           MessagesSnapshotEvent(
             messages: [

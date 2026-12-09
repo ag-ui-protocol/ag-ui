@@ -255,6 +255,33 @@ class Validators {
     }
   }
 
+  /// Validates tool result content (plain text or multipart parts).
+  ///
+  /// Mirrors [validateUserMessageContent]: plain text is always valid;
+  /// multipart content must have a non-empty list of parts, and each part
+  /// must satisfy its protocol invariants (re-checked here because the
+  /// constructor `assert`s are stripped in release builds). Decode stays
+  /// tolerant of an empty list (canonical TS `z.array` accepts `[]`); the
+  /// non-empty invariant is enforced here, on the send side only.
+  static void validateToolResultContent(ToolResultContent content) {
+    switch (content) {
+      case TextToolResultContent():
+        return;
+      case PartsToolResultContent(:final parts):
+        if (parts.isEmpty) {
+          throw ValidationError(
+            'Tool result content must have at least one part',
+            field: 'content',
+            constraint: 'non-empty',
+            value: parts,
+          );
+        }
+        for (var i = 0; i < parts.length; i++) {
+          _validateInputContentPart(parts[i], i);
+        }
+    }
+  }
+
   // Release-mode defense-in-depth: BinaryInputContent.fromJson and the
   // constructor asserts already enforce these rules on every normal path, but
   // asserts are stripped in release builds where a caller could construct an

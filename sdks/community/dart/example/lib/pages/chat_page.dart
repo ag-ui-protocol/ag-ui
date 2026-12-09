@@ -291,7 +291,11 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
     }
     if (event is ToolCallResultEvent) {
       _rememberToolResult(event);
-      _updateTool(event.toolCallId, result: event.content, isStreaming: false);
+      _updateTool(
+        event.toolCallId,
+        result: ChatMessage.toolResultText(event.content),
+        isStreaming: false,
+      );
     } else if (event is ToolCallStartEvent) {
       _rememberToolStart(event);
       _updateTool(
@@ -564,14 +568,14 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
     if (previous != null && previous is! ToolMessage) return;
     final result = previous is ToolMessage
         ? previous.copyWith(
-            content: event.content,
+            messageContent: event.content,
             toolCallId: event.toolCallId,
             metadata: mergeMetadata(previous.metadata, event.metadata),
             subagentRunId: event.subagentRunId ?? previous.subagentRunId,
           )
-        : ToolMessage(
+        : ToolMessage.fromContent(
             id: event.messageId,
-            content: event.content,
+            messageContent: event.content,
             toolCallId: event.toolCallId,
             metadata: event.metadata,
             subagentRunId: event.subagentRunId,
