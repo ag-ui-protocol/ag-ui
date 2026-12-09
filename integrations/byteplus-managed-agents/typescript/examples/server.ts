@@ -247,6 +247,9 @@ export function createExampleServer(options: ServerOptions): http.Server {
       if (error instanceof RequestError && error.status === 413)
         res.setHeader("Connection", "close");
       reply(res, error instanceof RequestError ? error.status : 500, {
+        // RequestError is raised only before admitting a run or applying Stop.
+        // Dojo must not infer this guarantee from an intermediary's status code.
+        ...(error instanceof RequestError ? { code: "BYTEPLUS_REQUEST_REJECTED" } : {}),
         error:
           error instanceof RequestError
             ? error.message

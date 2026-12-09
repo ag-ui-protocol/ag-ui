@@ -66,6 +66,27 @@ describe("BytePlus REST/SSE transport", () => {
     }
   });
 
+  it("assembles a large UTF-8 line fragmented into small reads without losing following frames", async () => {
+    const content = "\u00e9".repeat(256 * 1024);
+    const bytes = new TextEncoder().encode(
+      (frame("fragmented", content) + frame("following", "ok")).replaceAll("\n", "\r\n"),
+    );
+    const chunks = [];
+    for (let offset = 0; offset < bytes.length; offset += 64) {
+      chunks.push(bytes.subarray(offset, offset + 64));
+    }
+    const stream = await openStream(chunks);
+    try {
+      const events = stream.events[Symbol.asyncIterator]();
+      expect((await events.next()).value).toMatchObject({
+        id: "fragmented", content: [{ type: "text", text: content }],
+      });
+      expect((await events.next()).value?.id).toBe("following");
+    } finally {
+      await stream.close();
+    }
+  });
+
   it.each([
     { name: "complete ASCII", character: "a", complete: true },
     { name: "incomplete ASCII", character: "a", complete: false },

@@ -350,7 +350,73 @@ test("browser Stop reports HTTP and rejected-scope failures without retrying or 
   }
 });
 
-for (const failure of ["network", "abort", "eof"] as const) {
+test("installed runtime releases a definitive pre-start rejection so the same thread can retry", async () => {
+  let stops = 0;
+  const fixture = runtimeFixture("rejected-owner", async () => {
+    stops++;
+    return new Response("{}", { status: 202 });
+  });
+  const fetch = fixture.agent.fetch;
+  let requests = 0;
+  fixture.agent.fetch = async (url, init) => {
+    if (++requests === 1) {
+      return Response.json({
+        code: "BYTEPLUS_REQUEST_REJECTED",
+        error: "Example run limit reached",
+      }, { status: 503 });
+    }
+    return fetch(url, init);
+  };
+  const input = runInput("rejected-thread");
+  const response = await fixture.invoke("agent/run", input);
+  assert.equal(response.status, 200);
+  const trace = await response.text();
+  assert.match(trace, /"type":"RUN_ERROR"/);
+  assert.doesNotMatch(trace, /"type":"RUN_FINISHED"/);
+  assert.equal(await fixture.runner.stop({
+    threadId: input.threadId, runId: input.runId, ownerId: "rejected-owner",
+  }), false);
+  assert.equal(stops, 0);
+  const next = await running(fixture, input.threadId, "accepted-after-rejection");
+  fixture.finish("success");
+  assert.match(await next.drain(), /"type":"success"/);
+  assert.equal(requests, 2);
+  assert.equal(fixture.streams, 1);
+});
+
+for (const failure of ["network", "untagged-503", "gateway-504"] as const) {
+  test(`installed runtime retains Stop when a pre-start ${failure} leaves acceptance unknown`, async (t) => {
+    let stops = 0;
+    const fixture = runtimeFixture(`uncertain-owner-${failure}`, async () => {
+      stops++;
+      return new Response("{}", { status: 202 });
+    });
+    const fetch = fixture.agent.fetch;
+    let requests = 0;
+    fixture.agent.fetch = async (url, init) => {
+      if (String(url).endsWith("/cancel")) return fetch(url, init);
+      requests++;
+      if (failure === "network") throw new Error("Run response lost");
+      return new Response("Gateway unavailable", {
+        status: failure === "untagged-503" ? 503 : 504,
+      });
+    };
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const input = runInput(`uncertain-${failure}`);
+    const response = await fixture.invoke("agent/run", input);
+    assert.match(await response.text(), /"type":"RUN_ERROR"/);
+    const replacement = await fixture.invoke("agent/run", { ...input, runId: "replacement" });
+    assert.match(await replacement.text(), /"type":"RUN_ERROR"/);
+    assert.equal(requests, 1);
+    assert.equal(await fixture.runner.stop({
+      threadId: input.threadId, runId: input.runId, ownerId: `uncertain-owner-${failure}`,
+    }), true);
+    assert.equal(stops, 1);
+    t.mock.timers.tick(BYTEPLUS_CANCELLATION_RETENTION_MS);
+  });
+}
+
+for (const failure of ["network", "abort", "eof", "tagged-error-after-start"] as const) {
   test(`installed runtime retains an owner-scoped Stop target after upstream ${failure} loss`, async (t) => {
     let attempts = 0;
     const fixture = runtimeFixture(`upstream-owner-${failure}`, async () => {
@@ -363,9 +429,10 @@ for (const failure of ["network", "abort", "eof"] as const) {
     if (failure === "eof") fixture.close();
     else
       fixture.fail(
-        failure === "abort"
-          ? new DOMException("Upstream connection aborted", "AbortError")
-          : new Error("Upstream connection lost"),
+        failure === "abort" ? new DOMException("Upstream connection aborted", "AbortError") :
+          failure === "tagged-error-after-start" ? Object.assign(new Error("Stream failed"), {
+            status: 503, payload: { code: "BYTEPLUS_REQUEST_REJECTED" },
+          }) : new Error("Upstream connection lost"),
       );
     const trace = await run.drain();
     assert.doesNotMatch(trace, /"type":"cancelled"/);

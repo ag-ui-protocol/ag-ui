@@ -6,10 +6,12 @@
 
 ## How To Interact
 
-1. Ask "What is the weather in Tokyo?"
+1. In local fake mode, ask "What is the weather in San Francisco?"
 2. Watch the weather card appear while the tool runs.
 3. Read the populated card and the agent's reply.
-4. Ask about another location to exercise another server-side call.
+4. In hosted mode, try "What is the weather in Tokyo?" and then ask about another location to exercise another server-side call.
+
+**Local fake mode always calls `get_weather` with San Francisco**, regardless of the city in your prompt. Asking about Tokyo in fake mode still displays a San Francisco card. Hosted mode lets the Managed Agent select the requested location, but the weather values remain deterministic application example data in both modes.
 
 ## How It Works
 

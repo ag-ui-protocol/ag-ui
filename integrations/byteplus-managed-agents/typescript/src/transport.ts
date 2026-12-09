@@ -197,7 +197,10 @@ export class BytePlusRestTransport implements ManagedAgentsTransport {
     }, this.config.readyTimeoutMs ?? 30_000);
     const pump = async () => {
       const decoder = new TextDecoder();
-      let buffer = Buffer.alloc(0);
+      const frameLimit = 1024 * 1024;
+      let buffer = Buffer.alloc(1024);
+      let length = 0;
+      let pendingCR = false;
       let frameBytes = 0;
       let data: string[] = [];
       const line = (value: string) => {
@@ -213,32 +216,55 @@ export class BytePlusRestTransport implements ManagedAgentsTransport {
           queue.push(nativeEvent(JSON.parse(payload)));
         }
       };
+      const append = (bytes: Uint8Array) => {
+        frameBytes += bytes.byteLength;
+        if (frameBytes > frameLimit) throw new AdapterError("STREAM_FRAME_LIMIT");
+        if (length + bytes.byteLength > buffer.length) {
+          const grown = Buffer.alloc(Math.min(frameLimit, Math.max(length + bytes.byteLength, buffer.length * 2)));
+          grown.set(buffer.subarray(0, length));
+          buffer = grown;
+        }
+        buffer.set(bytes, length);
+        length += bytes.byteLength;
+      };
+      const finishLine = (width: number) => {
+        // Include delimiters when decoding so an incomplete UTF-8 sequence cannot
+        // carry into the next line. Wire-byte bounds include every field/comment.
+        const value = decoder.decode(buffer.subarray(0, length), { stream: true });
+        line(value.slice(0, -width));
+        if (length === width) frameBytes = 0;
+        length = 0;
+      };
       try {
         while (true) {
           const chunk = await reader.read();
           if (chunk.done) throw new AdapterError("STREAM_DISCONNECTED");
-          buffer = Buffer.concat([buffer, chunk.value]);
+          const bytes = chunk.value;
+          if (!bytes.length) continue;
           let start = 0;
-          // Handle LF, CRLF and CR, including CRLF split across network chunks.
-          for (let position = 0; position < buffer.length; position++) {
-            if (buffer[position] !== 13 && buffer[position] !== 10) continue;
-            if (buffer[position] === 13 && position === buffer.length - 1) break;
-            const width = buffer[position] === 13 && buffer[position + 1] === 10 ? 2 : 1;
-            frameBytes += position - start + width;
-            if (frameBytes > 1024 * 1024) throw new AdapterError("STREAM_FRAME_LIMIT");
-            // Count wire bytes before decoding, including comments and field prefixes.
-            const value = decoder.decode(buffer.subarray(start, position + width), { stream: true });
-            line(value.slice(0, -width));
-            if (position === start) frameBytes = 0;
+          if (pendingCR) {
+            if (bytes[0] === 10) {
+              append(bytes.subarray(0, 1));
+              start = 1;
+            }
+            finishLine(start ? 2 : 1);
+            pendingCR = false;
+          }
+          // Scan only new bytes; partial lines use amortized growth, not repeated
+          // prefix copies. A trailing CR waits for the next read's optional LF.
+          for (let position = start; position < bytes.length; position++) {
+            if (bytes[position] !== 13 && bytes[position] !== 10) continue;
+            if (bytes[position] === 13 && position === bytes.length - 1) {
+              pendingCR = true;
+              break;
+            }
+            const width = bytes[position] === 13 && bytes[position + 1] === 10 ? 2 : 1;
+            append(bytes.subarray(start, position + width));
+            finishLine(width);
             start = position + width;
             position += width - 1;
           }
-          const remainder = buffer.subarray(start);
-          if (frameBytes + remainder.byteLength > 1024 * 1024) {
-            throw new AdapterError("STREAM_FRAME_LIMIT");
-          }
-          // Do not retain the backing storage of an arbitrarily large coalesced read.
-          buffer = Buffer.from(remainder);
+          append(bytes.subarray(start));
         }
       } catch (error) {
         const failure = error instanceof TypeError && !signal.aborted ? new AdapterError("STREAM_DISCONNECTED") : error;

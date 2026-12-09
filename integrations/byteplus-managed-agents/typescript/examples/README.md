@@ -91,6 +91,8 @@ File persistence does **not** coordinate separate processes. Production deployme
 
 After a Dojo-to-example transport failure, the runtime retains the authorized cancellation target for **one hour**, with at most **128 unresolved runs**. New runs cannot overwrite unresolved thread targets or evict them for capacity. A native terminal clears the target; an HTTP 202 does not. Recover native state before reusing an unresolved thread. Stream-close waits are bounded, but an injected transport must still dispose of its own resources.
 
+**A definitively rejected request does not reserve an unresolved run.** The example marks known pre-admission HTTP errors with `code: "BYTEPLUS_REQUEST_REJECTED"`, including capacity rejection (503). Before any SSE event arrives, Dojo releases that scope so the same thread can retry. A bare status code, gateway error, lost response, or error after streaming begins does not prove rejection and retains the conservative Stop target. Custom endpoints must emit this code only when the request caused no run admission or native work.
+
 Turn/Stop deadlines include startup binding lookup. Submitted cancellation requires the accepted interrupt's echo followed by current `end_turn` idle; later running/rescheduled status invalidates that acknowledgement. Unknown binding state is never treated as definitely unsubmitted merely because lookup stalls.
 
 **At most one unseen user message is accepted per run**, including initial creation. `MULTIPLE_NEW_USER_MESSAGES` rejects before native work, persistence writes, state updates, or continuation-result mutation; submit extra prompts separately.

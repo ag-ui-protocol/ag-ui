@@ -28,12 +28,15 @@ async function listen(server: http.Server) {
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
-async function setup(options: { config?: Partial<ExampleConfig>; maxBodyBytes?: number } = {}) {
+async function setup(options: {
+  config?: Partial<ExampleConfig>; maxBodyBytes?: number; maxActiveRuns?: number;
+} = {}) {
   const fake = new ExampleTestSession();
   const url = await listen(
     createExampleServer({
       authenticate: (req) => authenticatePrincipal(req, secret),
       maxBodyBytes: options.maxBodyBytes,
+      maxActiveRuns: options.maxActiveRuns,
       features: Object.fromEntries(
         FEATURES.map((feature) => [
           feature,
@@ -132,6 +135,45 @@ describe("secure native Session example", () => {
     expect(fake.sessionsCreated).toBe(0);
   });
 
+  it("marks a capacity rejection before native work and admits the same input after capacity is released", async () => {
+    const { post, fake } = await setup({ maxActiveRuns: 1 });
+    const active = events(await post("agentic_chat", input("Keep running until I stop")));
+    await expect.poll(() => fake.submittedEvents.length).toBe(1);
+    const pending = { ...input(), threadId: "rejected-before-start" };
+    const rejected = await post("agentic_chat", pending);
+    expect(rejected.status).toBe(503);
+    expect(await rejected.json()).toEqual({
+      code: "BYTEPLUS_REQUEST_REJECTED", error: "Example run limit reached",
+    });
+    expect(fake.sessionsCreated).toBe(1);
+    expect(fake.submittedEvents).toHaveLength(1);
+    const noRun = await post("agentic_chat/cancel", {
+      threadId: pending.threadId, runId: pending.runId,
+    });
+    expect(noRun.status).toBe(404);
+    const cancel = await post("agentic_chat/cancel", {
+      threadId: input().threadId, runId: input().runId,
+    });
+    expect(cancel.status).toBe(202);
+    expect((await active).at(-1)).toMatchObject({
+      type: EventType.RUN_FINISHED, outcome: { type: "cancelled" },
+    });
+    expect((await events(await post("agentic_chat", pending))).at(-1)).toMatchObject({
+      type: EventType.RUN_FINISHED, outcome: { type: "success" },
+    });
+    expect(fake.sessionsCreated).toBe(2);
+  });
+
+  it("does not mark an unexpected server failure as a definitive rejection", async () => {
+    const url = await listen(createExampleServer({
+      authenticate: () => { throw new Error("Private authentication failure"); },
+      features: {},
+    }));
+    const response = await fetch(`${url}/agentic_chat`, { method: "POST" });
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: "Example request failed" });
+  });
+
   it.each(["content-length", "chunked"])("returns 413 before closing an oversized unfinished %s request", async (framing) => {
     const { url, fake } = await setup({ maxBodyBytes: 1024 });
     const request = http.request(`${url}/agentic_chat`, {
@@ -154,7 +196,9 @@ describe("secure native Session example", () => {
       for await (const chunk of incoming) body += chunk.toString();
       expect(incoming.statusCode).toBe(413);
       expect(incoming.headers.connection).toBe("close");
-      expect(JSON.parse(body)).toEqual({ error: "Request body too large" });
+      expect(JSON.parse(body)).toEqual({
+        code: "BYTEPLUS_REQUEST_REJECTED", error: "Request body too large",
+      });
       expect(request.writableEnded).toBe(false);
       expect(fake.sessionsCreated).toBe(0);
     } finally {

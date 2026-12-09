@@ -253,22 +253,38 @@ export class BytePlusDojoHttpAgent extends HttpAgent {
 
   run(input: RunAgentInput) {
     const scope = { threadId: input.threadId, runId: input.runId };
+    let receivedEvent = false;
     this.activeInput = scope;
     this.cancellation = undefined;
     return super.run(input).pipe(
-      tap((event) => {
-        // Observe upstream terminals before the installed runner synthesizes
-        // transport-error finalization. EOF/error alone is not native completion.
-        const finished = event as RunFinishedEvent;
-        const error = event as RunErrorEvent;
-        if (
-          this.activeInput === scope &&
-          ((event.type === EventType.RUN_FINISHED &&
-            finished.threadId === scope.threadId &&
-            finished.runId === scope.runId) ||
-            (event.type === EventType.RUN_ERROR && error.code !== "abort"))
-        )
-          this.releaseCancellationTarget();
+      tap({
+        next: (event) => {
+          receivedEvent = true;
+          // Observe upstream terminals before the installed runner synthesizes
+          // transport-error finalization. EOF/error alone is not native completion.
+          const finished = event as RunFinishedEvent;
+          const error = event as RunErrorEvent;
+          if (
+            this.activeInput === scope &&
+            ((event.type === EventType.RUN_FINISHED &&
+              finished.threadId === scope.threadId &&
+              finished.runId === scope.runId) ||
+              (event.type === EventType.RUN_ERROR && error.code !== "abort"))
+          )
+            this.releaseCancellationTarget();
+        },
+        error: (error: unknown) => {
+          // Only the example's explicit pre-admission response proves rejection.
+          // A bare HTTP status (including a proxy's 503) leaves acceptance unknown.
+          const failure = error as { status?: number; payload?: { code?: unknown } } | null;
+          if (
+            this.activeInput === scope && !receivedEvent &&
+            typeof failure?.status === "number" &&
+            failure.status >= 400 && failure.status < 600 &&
+            failure.payload?.code === "BYTEPLUS_REQUEST_REJECTED"
+          )
+            this.releaseCancellationTarget();
+        },
       }),
     );
   }
