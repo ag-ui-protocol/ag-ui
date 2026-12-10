@@ -3,6 +3,8 @@ import {
   langGraphInterruptToAGUI,
   langGraphInterruptsToAGUI,
   buildLgCommandResumeFromAgui,
+  isLanggraphInterruptId,
+  keyLegacyResumeValue,
   DEFAULT_RESUME_SENTINEL_CANCELLED,
   DEFAULT_RESUME_SENTINEL_MAP,
 } from "./interrupts";
@@ -12,7 +14,10 @@ import { LangGraphAgent, LangGraphAgentConfig } from "./agent";
 
 describe("langGraphInterruptToAGUI", () => {
   it("should map string value to message", () => {
-    const result = langGraphInterruptToAGUI({ value: "confirm please", id: "int-1" });
+    const result = langGraphInterruptToAGUI({
+      value: "confirm please",
+      id: "int-1",
+    });
     expect(result.message).toBe("confirm please");
     expect(result.reason).toBe("langgraph:interrupt");
     expect(result.id).toBe("int-1");
@@ -41,7 +46,10 @@ describe("langGraphInterruptToAGUI", () => {
   });
 
   it("should default reason to langgraph:interrupt when not in dict", () => {
-    const result = langGraphInterruptToAGUI({ value: { foo: "bar" }, id: "int-1" });
+    const result = langGraphInterruptToAGUI({
+      value: { foo: "bar" },
+      id: "int-1",
+    });
     expect(result.reason).toBe("langgraph:interrupt");
   });
 
@@ -86,7 +94,10 @@ describe("langGraphInterruptToAGUI", () => {
   });
 
   it("should extract responseSchema from dict (camelCase)", () => {
-    const schema = { type: "object", properties: { approved: { type: "boolean" } } };
+    const schema = {
+      type: "object",
+      properties: { approved: { type: "boolean" } },
+    };
     const result = langGraphInterruptToAGUI({
       value: { responseSchema: schema },
       id: "int-1",
@@ -266,10 +277,11 @@ describe("buildLgCommandResumeFromAgui", () => {
   });
 
   it("should return cancelled sentinel for single cancelled entry", () => {
-    const entries: ResumeEntry[] = [
-      { interruptId: "i1", status: "cancelled" },
-    ];
-    const result = buildLgCommandResumeFromAgui(entries) as Record<string, unknown>;
+    const entries: ResumeEntry[] = [{ interruptId: "i1", status: "cancelled" }];
+    const result = buildLgCommandResumeFromAgui(entries) as Record<
+      string,
+      unknown
+    >;
     expect(result[DEFAULT_RESUME_SENTINEL_CANCELLED]).toBe(true);
     expect(result.interrupt_id).toBe("i1");
   });
@@ -279,17 +291,105 @@ describe("buildLgCommandResumeFromAgui", () => {
       { interruptId: "i1", status: "resolved", payload: { ok: true } },
       { interruptId: "i2", status: "cancelled" },
     ];
-    const result = buildLgCommandResumeFromAgui(entries) as Record<string, unknown>;
+    const result = buildLgCommandResumeFromAgui(entries) as Record<
+      string,
+      unknown
+    >;
     const map = result[DEFAULT_RESUME_SENTINEL_MAP] as Record<string, unknown>;
     expect(map.i1).toEqual({ status: "resolved", payload: { ok: true } });
     expect(map.i2).toEqual({ status: "cancelled", payload: null });
   });
 
   it("should handle null payload as null in resume map", () => {
-    const entries: ResumeEntry[] = [
-      { interruptId: "i1", status: "resolved" },
-    ];
+    const entries: ResumeEntry[] = [{ interruptId: "i1", status: "resolved" }];
     expect(buildLgCommandResumeFromAgui(entries)).toBeUndefined();
+  });
+});
+
+describe("LangGraph interrupt ids", () => {
+  const ID_1 = "3f2a9c1e7b4d8065a1c2e3f4b5d6a7c8";
+  const ID_2 = "0123456789abcdef0123456789abcdef";
+
+  it("recognises only 32 lowercase hex ids", () => {
+    expect(isLanggraphInterruptId(ID_1)).toBe(true);
+    expect(isLanggraphInterruptId("i1")).toBe(false);
+    expect(isLanggraphInterruptId("3F2A9C1E7B4D8065A1C2E3F4B5D6A7C8")).toBe(
+      false,
+    );
+    expect(isLanggraphInterruptId(undefined)).toBe(false);
+  });
+
+  it("keys a single resolved entry by its interrupt id", () => {
+    const entries: ResumeEntry[] = [
+      { interruptId: ID_1, status: "resolved", payload: { approved: true } },
+    ];
+    expect(buildLgCommandResumeFromAgui(entries)).toEqual({
+      [ID_1]: { approved: true },
+    });
+  });
+
+  it("keys a cancelled entry to the cancelled sentinel", () => {
+    const entries: ResumeEntry[] = [{ interruptId: ID_1, status: "cancelled" }];
+    expect(buildLgCommandResumeFromAgui(entries)).toEqual({
+      [ID_1]: {
+        [DEFAULT_RESUME_SENTINEL_CANCELLED]: true,
+        interrupt_id: ID_1,
+      },
+    });
+  });
+
+  it("keys several entries per interrupt instead of the sentinel map", () => {
+    const entries: ResumeEntry[] = [
+      { interruptId: ID_1, status: "resolved", payload: { a: 1 } },
+      { interruptId: ID_2, status: "cancelled" },
+    ];
+    expect(buildLgCommandResumeFromAgui(entries)).toEqual({
+      [ID_1]: { a: 1 },
+      [ID_2]: {
+        [DEFAULT_RESUME_SENTINEL_CANCELLED]: true,
+        interrupt_id: ID_2,
+      },
+    });
+  });
+
+  it("keeps the old shape when an id could not have come from LangGraph", () => {
+    const entries: ResumeEntry[] = [
+      { interruptId: "custom-1", status: "resolved", payload: { a: 1 } },
+      { interruptId: ID_2, status: "resolved", payload: { b: 2 } },
+    ];
+    const result = buildLgCommandResumeFromAgui(entries) as Record<
+      string,
+      unknown
+    >;
+    expect(result[DEFAULT_RESUME_SENTINEL_MAP]).toEqual({
+      "custom-1": { status: "resolved", payload: { a: 1 } },
+      [ID_2]: { status: "resolved", payload: { b: 2 } },
+    });
+  });
+});
+
+describe("keyLegacyResumeValue", () => {
+  const ID = "3f2a9c1e7b4d8065a1c2e3f4b5d6a7c8";
+
+  it("keys a bare value to the one open interrupt", () => {
+    expect(keyLegacyResumeValue({ approved: true }, [ID])).toEqual({
+      [ID]: { approved: true },
+    });
+  });
+
+  it("keeps a value already keyed by LangGraph ids", () => {
+    const keyed = { [ID]: null };
+    expect(keyLegacyResumeValue(keyed, [ID])).toBe(keyed);
+  });
+
+  it("refuses a bare value while several interrupts are open", () => {
+    expect(() =>
+      keyLegacyResumeValue("yes", [ID, "0123456789abcdef0123456789abcdef"]),
+    ).toThrow(/RunAgentInput\.resume\[\]/);
+  });
+
+  it("leaves the value alone when no interrupt is open", () => {
+    expect(keyLegacyResumeValue("yes", [])).toBe("yes");
   });
 });
 
@@ -353,7 +453,10 @@ describe("subclass hooks", () => {
       const result = agent.buildCommandResumeFromAgui(entries, {
         openInterrupts: [],
       }) as Record<string, unknown>;
-      const map = result[DEFAULT_RESUME_SENTINEL_MAP] as Record<string, unknown>;
+      const map = result[DEFAULT_RESUME_SENTINEL_MAP] as Record<
+        string,
+        unknown
+      >;
       expect(map.i1).toEqual({ status: "resolved", payload: { a: 1 } });
       expect(map.i2).toEqual({ status: "cancelled", payload: null });
     });
