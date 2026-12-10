@@ -768,6 +768,52 @@ async def test_adk_agent_no_auto_inject_without_flag():
 
 
 @pytest.mark.asyncio
+async def test_from_app_backend_false_refuses_forwarded_flag():
+    # forwardedProps is client input: an agent built with from_app() and an
+    # explicit backend opt-out must not get generate_a2ui from a forwarded True,
+    # and must not even reach the planner (no model resolution for a refusal).
+    from google.adk.apps import App
+
+    root = LlmAgent(
+        name="root",
+        model=_ScriptedRenderLlm(model="scripted"),
+        instruction="be helpful",
+    )
+    agent = ADKAgent.from_app(
+        App(name="a2ui_app", root_agent=root),
+        user_id="u",
+        a2ui={"inject_a2ui_tool": False},
+    )
+
+    captured: list = []
+
+    async def _noop(self, **kwargs):
+        captured.append(kwargs)
+        return None
+
+    with (
+        patch.object(ADKAgent, "_run_adk_in_background", _noop),
+        patch("ag_ui_adk.adk_agent.plan_a2ui_injection") as planner,
+    ):
+        execution = await agent._start_background_execution(
+            RunAgentInput(
+                thread_id="thread-A",
+                run_id="run_A",
+                messages=[UserMessage(id="m1", role="user", content="hi")],
+                context=[],
+                state={},
+                tools=[],
+                forwarded_props={"injectA2UITool": True},
+            )
+        )
+        await asyncio.gather(execution.task, return_exceptions=True)
+
+    planner.assert_not_called()
+    run_tree = captured[0]["adk_agent"]
+    assert not any(isinstance(t, A2UISubAgentTool) for t in (run_tree.tools or []))
+
+
+@pytest.mark.asyncio
 async def test_adk_agent_user_prevails_over_auto_inject():
     # USER PREVAILS: a dev-wired generate_a2ui beats auto-injection even when
     # the runtime forwards injectA2UITool. Exactly one tool survives — the

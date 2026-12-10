@@ -881,6 +881,7 @@ class ADKAgent:
         seed_first_run_history: bool = True,
         *,
         enable_run_guidance: bool = False,
+        a2ui: Optional[Dict[str, Any]] = None,
     ) -> "ADKAgent":
         """Create ADKAgent from an ADK App instance.
 
@@ -936,6 +937,7 @@ class ADKAgent:
             seed_first_run_history: Write the client's earlier messages into a
                 thread's new session on its first run. Defaults to True; see
                 ADKAgent.__init__.
+            a2ui: A2UI auto-injection config. See ADKAgent.__init__ for details.
 
         Returns:
             ADKAgent instance configured to use the App
@@ -989,6 +991,7 @@ class ADKAgent:
             enable_run_guidance=enable_run_guidance,
             emit_interrupt_outcome=emit_interrupt_outcome,
             seed_first_run_history=seed_first_run_history,
+            a2ui=a2ui,
         )
         # Store App for per-request App creation with modified agents
         instance._app = app
@@ -3684,10 +3687,12 @@ class ADKAgent:
                 if isinstance(input.forwarded_props, dict)
                 else {}
             )
+            a2ui_config = self._a2ui_config or {}
             flag = forwarded.get("injectA2UITool")
-            if flag is None and self._a2ui_config:
-                flag = self._a2ui_config.get("inject_a2ui_tool")
-            if flag:
+            if flag is None:
+                flag = a2ui_config.get("inject_a2ui_tool")
+            # Same rule as plan_a2ui_injection: an explicit backend False wins.
+            if flag and a2ui_config.get("inject_a2ui_tool") is not False:
                 # Resolve the model + existing tool names from the per-run root
                 # only when injection is actually requested — avoids touching the
                 # LLM registry on every unrelated run. A non-LlmAgent root has no
