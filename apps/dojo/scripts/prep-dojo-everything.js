@@ -64,15 +64,22 @@ const ALL_TARGETS = {
     name: "AG2",
     cwd: path.join(integrationsRoot, "ag2/python/examples"),
   },
+  // One example server hosts both Agent Spec runtimes (/langgraph/* and
+  // /wayflow/*), so it needs both extras.
+  "agent-spec": {
+    command: "uv sync --extra langgraph --extra wayflow",
+    name: "Agent Spec",
+    cwd: path.join(integrationsRoot, "agent-spec/python/examples"),
+  },
   agno: {
     command: "uv sync",
     name: "Agno",
     cwd: path.join(integrationsRoot, "agno/python/examples"),
   },
   "crew-ai": {
-    command: "poetry install",
+    command: "uv sync",
     name: "CrewAI",
-    cwd: path.join(integrationsRoot, "crew-ai/python"),
+    cwd: path.join(integrationsRoot, "crew-ai/python/examples"),
   },
   'langroid': {
     command: 'uv sync',
@@ -109,10 +116,26 @@ const ALL_TARGETS = {
     name: "AWS Strands",
     cwd: path.join(integrationsRoot, "aws-strands/python/examples"),
   },
+  // The same examples project as "aws-strands"; a second server in it.
+  "aws-strands-harness": {
+    command: "poetry install",
+    name: "AWS Strands Harness",
+    cwd: path.join(integrationsRoot, "aws-strands/python/examples"),
+  },
+  "aws-strands-typescript": {
+    command: "pnpm install",
+    name: "AWS Strands (TypeScript)",
+    cwd: path.join(integrationsRoot, "aws-strands/typescript/examples"),
+  },
   "adk-middleware": {
     command: "uv sync",
     name: "ADK Middleware",
     cwd: path.join(integrationsRoot, "adk-middleware/python/examples"),
+  },
+  antigravity: {
+    command: "uv sync",
+    name: "Antigravity",
+    cwd: path.join(integrationsRoot, "antigravity/python/examples"),
   },
   "a2a-middleware": {
     command: "uv sync",
@@ -129,6 +152,11 @@ const ALL_TARGETS = {
     name: "Dojo (dev)",
     cwd: gitRoot,
   },
+  "openai-agents-python": {
+    command: "uv sync",
+    name: "OpenAI Agents SDK (Python)",
+    cwd: path.join(integrationsRoot, "openai-agents/python/examples"),
+  },
   "claude-agent-sdk-python": {
     command: "uv sync",
     name: "Claude Agent SDK (Python)",
@@ -139,6 +167,31 @@ const ALL_TARGETS = {
     name: "Claude Agent SDK (TypeScript)",
     cwd: path.join(integrationsRoot, "claude-agent-sdk/typescript"),
   },
+  "claude-managed-agents-dotnet": {
+    command:
+      "dotnet restore AGUIDojoServer/AGUIDojoServer.csproj && dotnet build AGUIDojoServer/AGUIDojoServer.csproj",
+    name: "Claude Managed Agents (.NET)",
+    cwd: path.join(integrationsRoot, "claude-managed-agents/dotnet/examples"),
+  },
+  "claude-managed-agents-python": {
+    command: "uv sync",
+    name: "Claude Managed Agents (Python)",
+    cwd: path.join(integrationsRoot, "claude-managed-agents/python/examples"),
+  },
+  "claude-managed-agents-typescript": {
+    command: "pnpm install",
+    name: "Claude Managed Agents (TypeScript)",
+    cwd: path.join(integrationsRoot, "claude-managed-agents/typescript"),
+  },
+  "cloudflare-agents": {
+    // Standalone install (own lockfile, keeps wrangler/workerd out of the root
+    // lockfile); the linked @ag-ui packages are then built from the repo root.
+    // No --frozen-lockfile flag: CI freezes plain installs by default, and
+    // published mode turns that off after rewriting this example's manifest.
+    command: `pnpm install && pnpm --dir "${gitRoot}" exec nx run @ag-ui/cloudflare-agents:build`,
+    name: "Cloudflare Agents",
+    cwd: path.join(integrationsRoot, "community/cloudflare-agents/typescript/examples"),
+  },
   "microsoft-agent-framework-python": {
     command: "uv sync",
     name: "Microsoft Agent Framework (Python)",
@@ -148,6 +201,19 @@ const ALL_TARGETS = {
     command: "dotnet restore AGUIDojoServer/AGUIDojoServer.csproj && dotnet build AGUIDojoServer/AGUIDojoServer.csproj",
     name: "Microsoft Agent Framework (.NET)",
     cwd: path.join(integrationsRoot, "microsoft-agent-framework/dotnet/examples"),
+  },
+  "ag-ui-dotnet": {
+    command: "dotnet restore AGUIDojoServer/AGUIDojoServer.csproj && dotnet build AGUIDojoServer/AGUIDojoServer.csproj",
+    name: "AG-UI .NET SDK",
+    cwd: path.join(gitRoot, "sdks/dotnet/samples/AGUIClientServer"),
+  },
+  // Installs the in-repo Spring SDK reactor first, so the Dojo server runs
+  // against this checkout's sdks/community/java/spring rather than the copy on
+  // Maven Central. The ag-ui core/server artifacts still come from Central.
+  "spring-ai": {
+    command: `./mvnw -B -q -DskipTests -f "${path.join(gitRoot, "sdks/community/java/spring/pom.xml")}" install && ./mvnw -B -q -DskipTests package`,
+    name: "Spring AI",
+    cwd: path.join(integrationsRoot, "community/spring-ai/java/examples"),
   },
 };
 
@@ -177,12 +243,21 @@ async function main() {
 
   // Build procs list, warning on unknown keys
   const procs = [];
+  // Two services can live in one project ("aws-strands" and
+  // "aws-strands-harness"). The same install in the same directory runs once:
+  // twice at the same time, they write one virtualenv.
+  const installs = new Set();
   for (const key of selectedKeys) {
     const target = ALL_TARGETS[key];
     if (!target) {
       console.warn(`Skipping unknown service: ${key}`);
       continue;
     }
+    const install = `${target.cwd}\n${target.command}`;
+    if (installs.has(install)) {
+      continue;
+    }
+    installs.add(install);
     procs.push(target);
   }
 

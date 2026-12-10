@@ -1,8 +1,9 @@
 """Backend Tool Rendering example for AWS Strands.
 
-This example shows an agent with backend tool rendering capabilities.
-The change_background tool is registered here so the LLM knows about it,
-but the actual execution happens on the frontend via useFrontendTool.
+Backend ``@tool`` functions execute server-side; their results flow
+through Strands' normal tool-result event into the AG-UI message stream.
+The frontend renders the tool call + result for the user via the message
+snapshot — no frontend execution, no agent-side AG-UI event emission.
 """
 import os
 from pathlib import Path
@@ -13,27 +14,17 @@ os.environ["OTEL_SDK_DISABLED"] = "true"
 os.environ["OTEL_PYTHON_DISABLED_INSTRUMENTATIONS"] = "all"
 
 from strands import Agent, tool
-from strands.models.gemini import GeminiModel
 from ag_ui_strands import StrandsAgent, create_strands_app
+from server.model_factory import create_model
+from server.settings import cors_origins
 
 # Load environment variables from .env file
 env_path = Path(__file__).parent.parent.parent / '.env'
 
 load_dotenv(dotenv_path=env_path)
 
-# Use Gemini model
-model = GeminiModel(
-    client_args={
-        "api_key": os.getenv("GOOGLE_API_KEY", "your-api-key-here"),
-    },
-    model_id="gemini-2.5-flash",
-    params={
-        "temperature": 0.7,
-        "max_output_tokens": 2048,
-        "top_p": 0.9,
-        "top_k": 40
-    }
-)
+# Create model from MODEL_PROVIDER env var (default: openai)
+model = create_model()
 
 # Define backend tools for demonstration
 @tool
@@ -66,6 +57,16 @@ def get_weather(location: str) -> dict:
         Weather data with temperature, conditions, humidity, wind speed
     """
     import random
+
+    if os.environ.get("STRANDS_DEMO_FIXED_WEATHER") == "1":
+        # Stable tool input for captured event tests; keep the result fully visible.
+        return {
+            "temperature": 72,
+            "conditions": "sunny",
+            "humidity": 45,
+            "wind_speed": 8,
+            "feels_like": 74,
+        }
     
     # Simulate different weather conditions
     conditions_list = ["sunny", "cloudy", "rainy", "clear", "partly cloudy"]
@@ -90,5 +91,4 @@ agui_agent = StrandsAgent(
     description="AWS Strands agent with backend tool rendering support",
 )
 
-app = create_strands_app(agui_agent, "/")
-
+app = create_strands_app(agui_agent, "/", origins=cors_origins())

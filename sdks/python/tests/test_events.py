@@ -1,8 +1,10 @@
 import unittest
 import json
+import typing
 from datetime import datetime
 from pydantic import ValidationError, TypeAdapter
 
+from ag_ui.core import events as events_module
 from ag_ui.core.types import Message, UserMessage, AssistantMessage, FunctionCall, ToolCall
 from ag_ui.core.events import (
     EventType,
@@ -57,7 +59,9 @@ class TestEvents(unittest.TestCase):
             timestamp=1648214400000
         )
         self.assertEqual(event.message_id, "msg_123")
-        self.assertEqual(event.role, "assistant")
+        # An absent role MEANS assistant — schema prose; the default is
+        # documentation and is not materialised (as in TypeScript).
+        self.assertIsNone(event.role)
         
         # Test serialization
         serialized = event.model_dump(by_alias=True)
@@ -168,7 +172,9 @@ class TestEvents(unittest.TestCase):
             delta=delta,
             timestamp=1648214400000
         )
-        self.assertEqual(event.delta, delta)
+        # Patch entries parse into typed operation models now (recorded
+        # difference: richer attribute access, identical serialization).
+        self.assertEqual([op.model_dump(exclude_none=True) for op in event.delta], delta)
         
         # Test serialization
         serialized = event.model_dump(by_alias=True)
@@ -219,14 +225,18 @@ class TestEvents(unittest.TestCase):
         self.assertEqual(event.message_id, "msg_activity")
         self.assertEqual(event.activity_type, "PLAN")
         self.assertEqual(event.content, content)
-        self.assertTrue(event.replace)
+        # Absent means replace-the-snapshot; the prose default is not
+        # materialised.
+        self.assertIsNone(event.replace)
 
         serialized = event.model_dump(by_alias=True)
         self.assertEqual(serialized["type"], "ACTIVITY_SNAPSHOT")
         self.assertEqual(serialized["messageId"], "msg_activity")
         self.assertEqual(serialized["activityType"], "PLAN")
         self.assertEqual(serialized["content"], content)
-        self.assertTrue(serialized["replace"])
+        # An optional field with no value is left out entirely rather than
+        # written as null, so "absent means replace" is what reaches the wire.
+        self.assertNotIn("replace", serialized)
 
         event_replace_false = ActivitySnapshotEvent(
             message_id="msg_activity",
@@ -250,7 +260,8 @@ class TestEvents(unittest.TestCase):
 
         self.assertEqual(event.message_id, "msg_activity")
         self.assertEqual(event.activity_type, "PLAN")
-        self.assertEqual(event.patch, patch)
+        # As with StateDelta: typed operation models, identical wire form.
+        self.assertEqual([op.model_dump(exclude_none=True) for op in event.patch], patch)
 
         serialized = event.model_dump(by_alias=True)
         self.assertEqual(serialized["type"], "ACTIVITY_DELTA")
@@ -511,13 +522,14 @@ class TestEvents(unittest.TestCase):
             source=None  # Explicit None
         )
         self.assertIsNone(event.source)
-        
-        # Test serialization
+
+        # Test serialization: `source` is optional, so having no value means the
+        # key is left out rather than written as null.
         serialized = event.model_dump(by_alias=True)
         self.assertEqual(serialized["type"], "RAW")
         self.assertEqual(serialized["event"]["data"], "test")
-        self.assertIsNone(serialized["source"])
-        
+        self.assertNotIn("source", serialized)
+
         # Test round-trip
         event_adapter = TypeAdapter(Event)
         json_str = event.model_dump_json(by_alias=True)
@@ -582,7 +594,9 @@ class TestEvents(unittest.TestCase):
             name="research-agent",
         )
         self.assertEqual(event.name, "research-agent")
-        self.assertEqual(event.role, "assistant")
+        # An absent role MEANS assistant — schema prose; the default is
+        # documentation and is not materialised (as in TypeScript).
+        self.assertIsNone(event.role)
 
         serialized = event.model_dump(by_alias=True)
         self.assertEqual(serialized["name"], "research-agent")
@@ -637,6 +651,29 @@ class TestEvents(unittest.TestCase):
         # Verify Unicode and special characters are preserved
         self.assertEqual(deserialized.delta, text)
 
+    def test_all_event_subclasses_in_event_union(self):
+        """Ensure all BaseEvent subclasses are included in the Event union type"""
+        # Get all classes defined in the events module that are subclasses of BaseEvent
+        event_subclasses = set()
+        for name in dir(events_module):
+            obj = getattr(events_module, name)
+            if (
+                isinstance(obj, type)
+                and issubclass(obj, BaseEvent)
+                and obj is not BaseEvent
+            ):
+                event_subclasses.add(obj)
+
+        # Get all types in the Event union
+        union_types = set(typing.get_args(typing.get_args(Event)[0]))
+
+        # Check that all event subclasses are in the union
+        missing_from_union = event_subclasses - union_types
+        self.assertEqual(
+            missing_from_union,
+            set(),
+            f"The following event types are missing from the Event union: {missing_from_union}"
+        )
 
     def test_reasoning_message_start_event_role_is_reasoning(self):
         """Test that ReasoningMessageStartEvent uses role='reasoning' to match TypeScript SDK.
@@ -684,5 +721,6 @@ class TestEvents(unittest.TestCase):
             )
 
 
+        
 if __name__ == "__main__":
     unittest.main()

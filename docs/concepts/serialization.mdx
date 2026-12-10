@@ -57,6 +57,8 @@ Common compaction rules include:
 
 - Message streams – Combine `TEXT_MESSAGE_*` sequences into a single message
   snapshot; concatenate adjacent `TEXT_MESSAGE_CONTENT` for the same message.
+- Reasoning streams – Concatenate `REASONING_MESSAGE_CONTENT` for the same
+  reasoning message the same way.
 - Tool calls – Collapse tool call start/content/end into a compact record.
 - State – Merge consecutive `STATE_DELTA` events into a single final
   `STATE_SNAPSHOT` and discard superseded updates.
@@ -174,6 +176,24 @@ After:
 }
 ```
 
+## Metadata
+
+Events and messages carry an optional [`metadata`](/concepts/metadata) object,
+and it is part of what you are serializing — persist it alongside everything
+else or a replayed stream will be missing token usage, trace ids and anything
+else producers attached.
+
+Two things to know when persisting:
+
+- **Compaction folds it.** Collapsing deltas merges their metadata, last write
+  wins. See [Event Compaction](#event-compaction) and the
+  [compaction reference](/sdk/js/client/compaction) for the ordering caveats.
+- **Binary is narrower than JSON.** Over protobuf, metadata is a
+  `google.protobuf.Struct`, so nulls, arrays and nested objects survive — but
+  numbers are IEEE-754 doubles, so integers beyond 2^53 lose precision, and
+  several event types have no protobuf representation at all. JSON round-trips
+  everything exactly. Prefer JSON for archival storage.
+
 ## Implementation Notes
 
 - Provide SDK helpers for compaction and (de)serialization.
@@ -183,6 +203,7 @@ After:
 
 ## See Also
 
-- Concepts: [Events](/concepts/events), [State Management](/concepts/state)
+- Concepts: [Events](/concepts/events), [Metadata](/concepts/metadata),
+  [State Management](/concepts/state)
 - SDKs: TypeScript encoder and core event types
 

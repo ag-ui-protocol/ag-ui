@@ -1,36 +1,35 @@
+import hmac
 import os
 
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 
 load_dotenv()
 
 os.environ["LANGGRAPH_FAST_API"] = "true"
 
 from ag_ui_langgraph import LangGraphAgent, add_langgraph_fastapi_endpoint
-from copilotkit import LangGraphAGUIAgent
 
-from .agentic_chat.agent import graph as agentic_chat_graph
+from .agentic_chat.fastapi import create_fastapi_agent
 from .agentic_chat_reasoning.agent import graph as agentic_chat_reasoning_graph
+from .agentic_chat_multimodal.agent import graph as agentic_chat_multimodal_graph
 from .agentic_generative_ui.agent import graph as agentic_generative_ui_graph
 from .backend_tool_rendering.agent import graph as backend_tool_rendering_graph
 from .human_in_the_loop.agent import graph as human_in_the_loop_graph
 from .predictive_state_updates.agent import graph as predictive_state_updates_graph
 from .shared_state.agent import graph as shared_state_graph
 from .subgraphs.agent import graph as subgraphs_graph
-from .a2ui_chat.agent import graph as a2ui_chat_graph
 from .tool_based_generative_ui.agent import graph as tool_based_generative_ui_graph
+from .a2ui_fixed_schema.agent import graph as a2ui_fixed_schema_graph
+from .a2ui_dynamic_schema.agent import graph as a2ui_dynamic_schema_graph
+from .deepagents_subagents.agent import graph as deepagents_subagents_graph
 
 app = FastAPI(title="LangGraph Dojo Example Server")
 
 agents = {
     # Register the LangGraph agent using the LangGraphAgent class
-    "agentic_chat": LangGraphAGUIAgent(
-        name="agentic_chat",
-        description="An example for an agentic chat flow using LangGraph.",
-        graph=agentic_chat_graph,
-    ),
+    "agentic_chat": create_fastapi_agent(),
     "backend_tool_rendering": LangGraphAgent(
         name="backend_tool_rendering",
         description="An example for a backend tool rendering flow.",
@@ -66,20 +65,55 @@ agents = {
         description="An example for a reasoning chat.",
         graph=agentic_chat_reasoning_graph,
     ),
+    "agentic_chat_multimodal": LangGraphAgent(
+        name="agentic_chat_multimodal",
+        description="A multimodal agentic chat that can analyze images and other media.",
+        graph=agentic_chat_multimodal_graph,
+    ),
     "subgraphs": LangGraphAgent(
         name="subgraphs",
         description="A demo of LangGraph subgraphs using a Game Character Creator.",
         graph=subgraphs_graph,
     ),
-    "a2ui_chat": LangGraphAgent(
-        name="a2ui_chat",
-        description="An agent that can render A2UI surfaces.",
-        graph=a2ui_chat_graph,
+    "a2ui_fixed_schema": LangGraphAgent(
+        name="a2ui_fixed_schema",
+        description="Fixed-schema A2UI flight search (no streaming).",
+        graph=a2ui_fixed_schema_graph,
+    ),
+    "a2ui_dynamic_schema": LangGraphAgent(
+        name="a2ui_dynamic_schema",
+        description="Dynamic A2UI with LLM-generated UI schema.",
+        graph=a2ui_dynamic_schema_graph,
+    ),
+    "deepagents_subagents": LangGraphAgent(
+        name="deepagents_subagents",
+        description="A deepagents supervisor delegating to a research subagent with in-subagent HITL (subagent attribution demo).",
+        graph=deepagents_subagents_graph,
+        # The whole point of this demo is the subagent surface, so it opts in. The flag
+        # defaults to OFF because a released @ag-ui/client rejects the SUBAGENT_* events
+        # outright -- see subagent_visibility in ag_ui_langgraph/agent.py. The dojo runs
+        # a preview client that understands them.
+        subagent_visibility="attributed",
     ),
 }
 
+guidance_token = os.environ.get("AG_UI_GUIDANCE_TOKEN", "").strip()
+
+
+def authorize_agentic_chat_guidance(request: Request) -> bool:
+    offered = request.headers.get("authorization", "").encode()
+    expected = f"Bearer {guidance_token}".encode()
+    if not hmac.compare_digest(offered, expected):
+        raise HTTPException(status_code=401)
+    return True
+
+
 add_langgraph_fastapi_endpoint(
-    app=app, agent=agents["agentic_chat"], path="/agent/agentic_chat"
+    app=app,
+    agent=agents["agentic_chat"],
+    path="/agent/agentic_chat",
+    authorize_guidance=authorize_agentic_chat_guidance if guidance_token else None,
+    trusted_ingress=os.environ.get("AG_UI_TRUSTED_INGRESS") == "true",
 )
 
 add_langgraph_fastapi_endpoint(
@@ -120,15 +154,32 @@ add_langgraph_fastapi_endpoint(
 )
 
 add_langgraph_fastapi_endpoint(
-    app=app, agent=agents["subgraphs"], path="/agent/subgraphs"
+    app=app,
+    agent=agents["agentic_chat_multimodal"],
+    path="/agent/agentic_chat_multimodal",
 )
 
 add_langgraph_fastapi_endpoint(
-    app=app, agent=agents["a2ui_chat"], path="/agent/a2ui_chat"
+    app=app, agent=agents["subgraphs"], path="/agent/subgraphs"
+)
+
+
+add_langgraph_fastapi_endpoint(
+    app=app, agent=agents["a2ui_fixed_schema"], path="/agent/a2ui_fixed_schema"
+)
+
+add_langgraph_fastapi_endpoint(
+    app=app, agent=agents["a2ui_dynamic_schema"], path="/agent/a2ui_dynamic_schema"
+)
+
+add_langgraph_fastapi_endpoint(
+    app=app,
+    agent=agents["deepagents_subagents"],
+    path="/agent/deepagents_subagents",
 )
 
 
 def main():
     """Run the uvicorn server."""
     port = int(os.getenv("PORT", "8000"))
-    uvicorn.run("agents.dojo:app", host="0.0.0.0", port=port, reload=True)
+    uvicorn.run("agents.dojo:app", host="0.0.0.0", port=port, reload=True, reload_dirs=[".", "../ag_ui_langgraph"])

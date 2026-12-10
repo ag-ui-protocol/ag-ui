@@ -5,9 +5,10 @@ The adapter manages the SDK lifecycle internally — the server just
 calls adapter.run(input_data) and streams the resulting AG-UI events.
 """
 
+import hmac
 import os
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from ag_ui_claude_sdk import add_claude_fastapi_endpoint
@@ -20,13 +21,24 @@ from agents.tool_based_generative_ui import create_tool_based_generative_ui_adap
 
 app = FastAPI(title="Claude Agent SDK Server")
 
+# Allowed CORS origins come from CORS_ALLOW_ORIGINS (comma-separated) and default
+# to the "*" wildcard for local development. Credentials are only enabled for
+# explicit, non-wildcard origins — a wildcard can never be combined with
+# allow_credentials=True (any site could then read authenticated responses).
+_origins = [o.strip() for o in os.getenv("CORS_ALLOW_ORIGINS", "").split(",") if o.strip()]
+cors_origins = _origins or ["*"]
+is_wildcard = "*" in cors_origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=cors_origins,
+    allow_credentials=bool(_origins) and not is_wildcard,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Claude SDK workers inherit the process environment. Keep this server-only
+# credential out of every worker's environment.
+guidance_token = os.environ.pop("AG_UI_GUIDANCE_TOKEN", "").strip()
 
 adapters = {
     "agentic_chat": create_agentic_chat_adapter(),
@@ -36,8 +48,21 @@ adapters = {
     "tool_based_generative_ui": create_tool_based_generative_ui_adapter(),
 }
 
+def authorize_guidance(request: Request) -> bool:
+    scheme, _, credential = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(
+        credential.lstrip(" ").encode(), guidance_token.encode()
+    ):
+        raise HTTPException(status_code=401, detail="Invalid agent credential")
+    return True
+
+
 for name, adapter in adapters.items():
-    add_claude_fastapi_endpoint(app=app, adapter=adapter, path=f"/{name}")
+    add_claude_fastapi_endpoint(
+        app, adapter, path=f"/{name}",
+        authorize_guidance=authorize_guidance if guidance_token else None,
+        trusted_ingress=os.environ.get("AG_UI_TRUSTED_INGRESS") == "true",
+    )
 
 
 @app.get("/health")
@@ -50,7 +75,7 @@ def main():
         print("Error: ANTHROPIC_API_KEY required")
         return 1
 
-    port = int(os.getenv("PORT", "8888"))
+    port = int(os.getenv("PORT", "8019"))
     print(f"Starting server on port {port}")
     uvicorn.run(app, host="0.0.0.0", port=port, log_level="info")
 

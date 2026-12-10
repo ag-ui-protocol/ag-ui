@@ -6,16 +6,19 @@ import asyncio
 import os
 import pytest
 import uuid
-from ag_ui.core import EventType, RunAgentInput, UserMessage, BinaryInputContent, TextInputContent
+from ag_ui.core import EventType, RunAgentInput, UserMessage, TextInputContent
+# The legacy binary part left ag_ui.core in 1.0; the boundary-local type in
+# the converters module is what this middleware still reads.
+from ag_ui_adk.utils.converters import BinaryInputContent
 from ag_ui_adk import ADKAgent
 from ag_ui_adk.session_manager import SessionManager
 from google.adk.apps import App
 from google.adk.agents import LlmAgent
+from tests.constants import LIVE_TEST_MODEL
 
-pytestmark = pytest.mark.skipif(
-    not os.environ.get("GOOGLE_API_KEY"),
-    reason="GOOGLE_API_KEY environment variable not set"
-)
+@pytest.fixture(autouse=True)
+def setup_llmock(llmock_server):
+    """Ensure LLMock is running when no real API key is set."""
 
 
 @pytest.fixture
@@ -23,7 +26,7 @@ def sample_app():
     """Create a simple App for testing."""
     agent = LlmAgent(
         name="test_agent",
-        model="gemini-2.0-flash",
+        model=LIVE_TEST_MODEL,
         instruction="You are a helpful assistant. Keep responses brief.",
     )
     return App(name="test_app", root_agent=agent)
@@ -33,7 +36,7 @@ def sample_app():
 def reset_session_manager():
     """Reset session manager between tests."""
     yield
-    SessionManager._instance = None
+    SessionManager.reset_default()
 
 
 @pytest.mark.asyncio
@@ -122,7 +125,7 @@ async def test_from_app_with_custom_timeout():
     """Test that plugin_close_timeout is stored correctly."""
     agent = LlmAgent(
         name="test_agent",
-        model="gemini-2.0-flash",
+        model=LIVE_TEST_MODEL,
         instruction="You are helpful.",
     )
     app = App(name="test_app", root_agent=agent)
@@ -203,7 +206,7 @@ async def test_from_app_with_valid_mime_type(sample_app):
         thread_id=f"test_thread_{uuid.uuid4().hex[:8]}",
         run_id=f"test_run_{uuid.uuid4().hex[:8]}",
         messages=[
-            UserMessage(
+            UserMessage.model_construct(
                 id="msg1",
                 content=[
                     TextInputContent(text="What color is this? Reply briefly."),
@@ -241,7 +244,7 @@ async def test_from_app_with_unsupported_mime_type(sample_app):
         thread_id=f"test_thread_{uuid.uuid4().hex[:8]}",
         run_id=f"test_run_{uuid.uuid4().hex[:8]}",
         messages=[
-            UserMessage(
+            UserMessage.model_construct(
                 id="msg1",
                 content=[
                     TextInputContent(text="What color is this? Reply briefly."),
@@ -261,23 +264,33 @@ async def test_from_app_with_unsupported_mime_type(sample_app):
     event_types = [e.type for e in events]
     
     # With save_input_blobs_as_artifacts=False, the invalid MIME type blob
-    # reaches the Gemini API directly. The API may reject it with an error
-    # or gracefully ignore it — either outcome is acceptable as long as the
-    # run completes (RUN_FINISHED is emitted).
+    # reaches the Gemini API directly. The API may reject it (-> RUN_ERROR) or
+    # gracefully ignore it (-> RUN_FINISHED) — either outcome is acceptable as
+    # long as the run terminates cleanly with exactly one terminal event. The
+    # AG-UI spec forbids more than one terminal event per run; see issue #1892.
     assert EventType.RUN_STARTED in event_types
-    assert EventType.RUN_FINISHED in event_types
+    terminal_types = [
+        t for t in event_types
+        if t in (EventType.RUN_FINISHED, EventType.RUN_ERROR)
+    ]
+    assert len(terminal_types) == 1, (
+        f"expected exactly one terminal event, got {terminal_types}"
+    )
 
 @pytest.mark.asyncio
-async def test_runner_supports_plugin_close_timeout():
-    """Test that runtime detection of plugin_close_timeout works."""
+async def test_runner_receives_plugin_close_timeout():
+    """Test that the configured plugin timeout reaches Runner."""
     agent = LlmAgent(
         name="test_agent",
-        model="gemini-2.0-flash",
+        model=LIVE_TEST_MODEL,
         instruction="You are helpful.",
     )
     app = App(name="test_app", root_agent=agent)
     adk_agent = ADKAgent.from_app(app, user_id="test_user")
 
-    # This should return True or False based on ADK version
-    result = adk_agent._runner_supports_plugin_close_timeout()
-    assert isinstance(result, bool)
+    from unittest.mock import patch
+
+    adk_agent._plugin_close_timeout = 12.0
+    with patch("ag_ui_adk.adk_agent.Runner") as runner:
+        adk_agent._create_runner(agent, "test_user", "test_app")
+    assert runner.call_args.kwargs["plugin_close_timeout"] == 12.0

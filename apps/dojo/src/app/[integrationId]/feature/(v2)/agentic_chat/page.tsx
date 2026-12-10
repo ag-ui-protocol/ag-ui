@@ -11,6 +11,16 @@ import {
 import { z } from "zod";
 import { CopilotKit } from "@copilotkit/react-core";
 
+/** Shape of the `get_weather` tool result once parsed out of its JSON string. */
+type WeatherResult = {
+  city?: string;
+  temperature?: number;
+  humidity?: number;
+  windSpeed?: number;
+  wind_speed?: number;
+  conditions?: string;
+};
+
 interface AgenticChatProps {
   params: Promise<{
     integrationId: string;
@@ -60,17 +70,32 @@ const Chat = () => {
     parameters: z.object({
       location: z.string(),
     })  ,
-    render: ({ args, result, status }: any) => {
+    render: ({ parameters, result, status }) => {
       if (status !== "complete") {
         return <div data-testid="weather-info-loading">Loading weather...</div>;
       }
+
+      // Some integrations (e.g. LangGraph) deliver tool results as a JSON-encoded
+      // string in the ToolMessage content rather than a parsed object. Normalize
+      // so property access works in either case; otherwise every field reads as
+      // undefined and the card renders empty values.
+      let parsed: unknown = result;
+      if (typeof parsed === "string") {
+        try {
+          parsed = JSON.parse(parsed);
+        } catch {
+          parsed = {};
+        }
+      }
+      const weather = (parsed ?? {}) as WeatherResult;
+
       return (
         <div data-testid="weather-info">
-          <strong>Weather in {result?.city || args.location}</strong>
-          <div>Temperature: {result?.temperature}°C</div>
-          <div>Humidity: {result?.humidity}%</div>
-          <div>Wind Speed: {result?.windSpeed ?? result?.wind_speed} mph</div>
-          <div>Conditions: {result?.conditions}</div>
+          <strong>Weather in {weather.city ?? parameters.location}</strong>
+          <div>Temperature: {weather.temperature}°C</div>
+          <div>Humidity: {weather.humidity}%</div>
+          <div>Wind Speed: {weather.windSpeed ?? weather.wind_speed} mph</div>
+          <div>Conditions: {weather.conditions}</div>
         </div>
       );
     },

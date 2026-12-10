@@ -4,7 +4,13 @@
  */
 
 import { HttpAgent } from "@ag-ui/client";
-import type { BaseEvent, Message, RunAgentInput } from "@ag-ui/core";
+import { contentHasMedia, contentToText } from "@ag-ui/core";
+import type {
+  AgentCapabilities,
+  BaseEvent,
+  Message,
+  RunAgentInput,
+} from "@ag-ui/core";
 import { Observable } from "rxjs";
 
 /**
@@ -23,8 +29,11 @@ import { Observable } from "rxjs";
 function normalizeEmptyToolResults(messages: Message[]): Message[] {
   return messages.map((message: Message): Message => {
     if (message.role === "tool") {
-      const content: string | undefined = message.content;
-      const isEmpty: boolean = (content ?? "").trim().length === 0;
+      // Content is a string or a list of parts; a result that carries media
+      // is not empty however little text it has.
+      const isEmpty: boolean =
+        !contentHasMedia(message.content) &&
+        contentToText(message.content).trim().length === 0;
       if (isEmpty) {
         return { ...message, content: "ok" };
       }
@@ -34,8 +43,14 @@ function normalizeEmptyToolResults(messages: Message[]): Message[] {
 }
 
 export class LlamaIndexAgent extends HttpAgent {
-  public override get maxVersion(): string {
-    return "0.0.39";
+  /**
+   * Declares this agent's framework. A host reads `identity.type` to tell
+   * which framework an agent runs on; a bundler can rename the class, so the
+   * class name cannot tell it. Other capabilities stay undeclared, which AG-UI
+   * reads as unknown, not as unsupported.
+   */
+  override async getCapabilities(): Promise<AgentCapabilities> {
+    return { identity: { type: "llamaindex" } };
   }
 
   public override run(input: RunAgentInput): Observable<BaseEvent> {

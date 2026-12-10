@@ -110,6 +110,52 @@ void main() {
       final result = ToolResult.fromJson(json);
       expect(result.toolCallId, 'call_002');
     });
+
+    group('ToolCall encryptedValue', () {
+      test('round-trips encryptedValue', () {
+        final call = ToolCall(
+          id: 'call_enc',
+          function: FunctionCall(name: 'fn', arguments: '{}'),
+          encryptedValue: 'ENC==',
+        );
+        final json = call.toJson();
+        expect(json['encryptedValue'], 'ENC==');
+
+        final decoded = ToolCall.fromJson(json);
+        expect(decoded.encryptedValue, 'ENC==');
+      });
+
+      test('reads snake_case encrypted_value', () {
+        final call = ToolCall.fromJson({
+          'id': 'call_snake',
+          'type': 'function',
+          'function': {'name': 'fn', 'arguments': '{}'},
+          'encrypted_value': 'SNAKE_ENC',
+        });
+        expect(call.encryptedValue, 'SNAKE_ENC');
+      });
+
+      test('omits encryptedValue from toJson when null', () {
+        final call = ToolCall(
+          id: 'call_no_enc',
+          function: FunctionCall(name: 'fn', arguments: '{}'),
+        );
+        expect(call.toJson().containsKey('encryptedValue'), false);
+      });
+
+      test('copyWith threads encryptedValue', () {
+        final original = ToolCall(
+          id: 'call_1',
+          function: FunctionCall(name: 'fn', arguments: '{}'),
+          encryptedValue: 'ENC',
+        );
+        final copy = original.copyWith(id: 'call_2');
+        expect(copy.encryptedValue, 'ENC');
+
+        final updated = original.copyWith(encryptedValue: 'NEW_ENC');
+        expect(updated.encryptedValue, 'NEW_ENC');
+      });
+    });
   });
 
   group('Context Types', () {
@@ -219,6 +265,108 @@ void main() {
       expect(input.state, isNull);
       expect(input.forwardedProps, isNull);
     });
+
+    test('RunAgentInput decodes, copies, and serializes resume entries', () {
+      final input = RunAgentInput.fromJson({
+        'threadId': 'thread_resume',
+        'runId': 'run_resume',
+        'messages': <Map<String, dynamic>>[],
+        'tools': <Map<String, dynamic>>[],
+        'context': <Map<String, dynamic>>[],
+        'resume': [
+          {
+            'interrupt_id': 'interrupt_1',
+            'status': 'resolved',
+            'payload': false,
+            'metadata': {'signature': 'ok'},
+          },
+        ],
+      });
+
+      expect(input.resume, hasLength(1));
+      expect(input.resume!.single.interruptId, 'interrupt_1');
+      expect(input.toJson()['resume'], [
+        {
+          'interruptId': 'interrupt_1',
+          'status': 'resolved',
+          'payload': false,
+          'metadata': {'signature': 'ok'},
+        },
+      ]);
+      expect(input.copyWith().resume, same(input.resume));
+      expect(input.copyWith(resume: null).resume, isNull);
+      expect(
+        input.copyWith(resume: const <ResumeEntry>[]).toJson()['resume'],
+        isEmpty,
+      );
+    });
+
+    test(
+        'RunAgentInput omits absent resume and rejects null or malformed entries',
+        () {
+      Map<String, dynamic> requiredInput() => {
+            'threadId': 'thread',
+            'runId': 'run',
+            'messages': <Map<String, dynamic>>[],
+            'tools': <Map<String, dynamic>>[],
+            'context': <Map<String, dynamic>>[],
+          };
+
+      expect(RunAgentInput.fromJson(requiredInput()).resume, isNull);
+      expect(
+        () => RunAgentInput.fromJson({...requiredInput(), 'resume': null}),
+        throwsA(isA<AGUIValidationError>()),
+      );
+      expect(
+        RunAgentInput.fromJson({...requiredInput(), 'resume': <Object>[]})
+            .toJson()['resume'],
+        isEmpty,
+      );
+      expect(
+        () => RunAgentInput.fromJson({
+          ...requiredInput(),
+          'resume': [
+            {'interruptId': 'i', 'status': 'future'},
+          ],
+        }),
+        throwsA(
+          isA<AGUIValidationError>().having(
+            (error) => error.field,
+            'field',
+            'resume[0].status',
+          ),
+        ),
+      );
+    });
+
+    test('malformed resume beside cipher-bearing messages is scrubbed', () {
+      const secret = 'run-input-cipher-secret';
+      try {
+        RunAgentInput.fromJson({
+          'threadId': 'thread',
+          'runId': 'run',
+          'messages': [
+            {
+              'id': 'reasoning',
+              'role': 'reasoning',
+              'encryptedValue': secret,
+            },
+          ],
+          'tools': <Map<String, dynamic>>[],
+          'context': <Map<String, dynamic>>[],
+          'resume': [
+            {'interruptId': 'i', 'status': secret},
+          ],
+        });
+        fail('Expected AGUIValidationError');
+      } on AGUIValidationError catch (error) {
+        expect(error.field, 'resume[0].status');
+        expect(error.message, isNot(contains(secret)));
+        expect(error.value?.toString(), isNot(contains(secret)));
+        expect(error.json, isNull);
+        expect(error.cause, isNull);
+      }
+    });
   });
 
   group('Run Type', () {
@@ -281,6 +429,53 @@ void main() {
 
       expect(modified.description, 'original');
       expect(modified.value, 'value2');
+    });
+
+    test(
+        'RunAgentInput.copyWith — sentinel-clear semantics for state and '
+        'forwardedProps (regression for #1018 review)', () {
+      // Before the sentinel sweep these fields used `?? this.field`, so a
+      // caller could not clear them explicitly via `copyWith(state: null)`.
+      // Now the sentinel allows omitted-vs-explicit-null to be distinguished.
+      final original = RunAgentInput(
+        threadId: 'thread_001',
+        runId: 'run_001',
+        state: const {'k': 'v'},
+        messages: const [],
+        tools: const [],
+        context: const [],
+        forwardedProps: const {'fp': 1},
+      );
+
+      // Omitted argument preserves the existing value.
+      final keep = original.copyWith();
+      expect(keep.state, equals(const {'k': 'v'}));
+      expect(keep.forwardedProps, equals(const {'fp': 1}));
+
+      // Explicit null clears each field independently.
+      final clearedState = original.copyWith(state: null);
+      expect(clearedState.state, isNull);
+      expect(clearedState.forwardedProps, equals(const {'fp': 1}));
+
+      final clearedFP = original.copyWith(forwardedProps: null);
+      expect(clearedFP.forwardedProps, isNull);
+      expect(clearedFP.state, equals(const {'k': 'v'}));
+    });
+
+    test(
+        'Run.copyWith(result: null) clears result; omitted preserves it '
+        '(regression for #1018 review)', () {
+      final original = Run(
+        threadId: 't',
+        runId: 'r',
+        result: const {'ok': true},
+      );
+
+      final keep = original.copyWith();
+      expect(keep.result, equals(const {'ok': true}));
+
+      final cleared = original.copyWith(result: null);
+      expect(cleared.result, isNull);
     });
   });
 }

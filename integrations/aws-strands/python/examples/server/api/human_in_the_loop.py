@@ -1,84 +1,41 @@
 """Human in the Loop example for AWS Strands.
 
-This example demonstrates how to create a Strands agent with a generate_task_steps tool
-for human-in-the-loop interactions, where users can review and approve task steps before execution.
+The ``generate_task_steps`` tool is declared on the frontend via
+``useHumanInTheLoop``. The ag_ui_strands adapter auto-registers it as a
+proxy tool when ``RunAgentInput.tools`` arrives, so the backend does not
+register a native ``@tool`` here — Strands invokes the proxy, the
+adapter parks it in a native interrupt while preserving the normal
+frontend tool lifecycle, the user reviews and approves the plan in the
+UI, and the tool result is fed back to the agent on the next turn.
+
+No backend ``@tool`` stub. No agent-side AG-UI event emission.
 """
+
 import os
 from pathlib import Path
-from typing import List, Literal
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field
 
 # Suppress OpenTelemetry context warnings
 os.environ["OTEL_SDK_DISABLED"] = "true"
 os.environ["OTEL_PYTHON_DISABLED_INSTRUMENTATIONS"] = "all"
 
-from strands import Agent, tool
-from strands.models.gemini import GeminiModel
+from strands import Agent
 from ag_ui_strands import StrandsAgent, create_strands_app
+from ag_ui_strands.config import StrandsAgentConfig, ToolBehavior
+from server.model_factory import create_model
+from server.settings import cors_origins
 
 # Load environment variables from .env file
 env_path = Path(__file__).parent.parent.parent / '.env'
 load_dotenv(dotenv_path=env_path)
 
-# Use Gemini model
-model = GeminiModel(
-    client_args={
-        "api_key": os.getenv("GOOGLE_API_KEY", "your-api-key-here"),
-    },
-    model_id="gemini-2.5-flash",
-    params={
-        "temperature": 0.7,
-        "max_output_tokens": 2048,
-        "top_p": 0.9,
-        "top_k": 40
-    }
-)
-
-
-class Step(BaseModel):
-    """A single step in a task plan."""
-
-    description: str = Field(
-        ...,
-        description="A brief description of the step in imperative form",
-        optional=False
-    )
-    status: Literal["enabled", "disabled"] = Field(
-        default="enabled",
-        description="The status of the step",
-        optional=False,
-    )
-
-
-@tool
-def generate_task_steps(
-    steps: List[Step],
-) -> str:
-    """Generate a list of steps for the user to review and approve.
-
-    This tool creates a task plan that will be displayed to the user for review.
-    The user can enable/disable steps before confirming execution.
-    The user can approve or disapprove the plan. That result will come back to you as a json object
-    - when disapproved: `{ accepted: false }`
-    - when approved: `{ accepted: true, steps: [{{steps that are approved}}] }`
-
-    Note that the approved list of steps comes back, it may not be the entire list.
-
-    Args:
-        steps: A list of 10 step objects, each containing a description and status.
-               Each step should be brief (a few words) and in imperative form
-               (e.g., "Dig hole", "Open door", "Mix ingredients").
-
-    Returns:
-        A confirmation message.
-    """
-    return f"Generated {len(steps)} steps for user review"
+# Create model from MODEL_PROVIDER env var (default: openai)
+model = create_model()
 
 
 strands_agent = Agent(
     model=model,
-    tools=[generate_task_steps],
+    tools=[],
     system_prompt="""You are a task planning assistant specialized in creating clear, actionable step-by-step plans.
 
 **Your Primary Role:**
@@ -94,16 +51,21 @@ strands_agent = Agent(
    - Clear and actionable
    - Logically ordered from start to finish
 3. Set all steps to "enabled" status initially
-4. After the user reviews the plan:
-   - If accepted: Briefly confirm the plan (only include the approved steps) and proceed (don't repeat the steps). Do not ask for more clarifying information.
-   - If rejected: Ask what they'd like to change (don't call generate_task_steps again until they provide input)
-5. When the user accepts the plan, "execute" the plan by repeating the approved steps in order as if you have just done them. Then let the user know you have completed the plan.
-    - example: if the user accepts the steps "Dig hole", "Open door", "Mix ingredients", you would respond with "Digging hole... Opening door... Mixing ingredients..."
+4. After the user reviews the plan, the `generate_task_steps` tool result will arrive as JSON. It always
+   carries `"accepted": <bool>`. When accepted it also carries `"steps": [...]`, containing ONLY the steps the
+   user approved - disabled steps are removed entirely. When rejected there is no `steps` key at all.
+5. Treat that `steps` array as the SINGLE SOURCE OF TRUTH for what was approved. Do NOT fall back to the original tool arguments.
+   - If accepted: briefly confirm the plan (only include the approved steps from the tool result) and proceed (don't repeat the full original list). Do not ask for more clarifying information.
+   - If rejected: Ask what they'd like to change (don't call `generate_task_steps` again until they provide input)
+6. When the user accepts the plan, "execute" the plan by repeating ONLY the approved steps (those present in the tool result's `steps` array) in order as if you have just done them. Then let the user know you have completed the plan.
+    - example: if the tool result steps are "Dig hole", "Open door", "Mix ingredients", you would respond with "Digging hole... Opening door... Mixing ingredients..."
 
 **Important:**
 - NEVER call `generate_task_steps` twice in a row without user input
 - NEVER repeat the list of steps in your response after calling the tool
+- NEVER mention or execute steps that are absent from the tool result's `steps` array
 - DO provide a brief, creative summary of how you would execute the approved steps
+- For follow-up questions about a previously executed plan, just answer in plain text - do NOT invoke any tool
 """,
 )
 
@@ -111,6 +73,13 @@ agui_agent = StrandsAgent(
     agent=strands_agent,
     name="human_in_the_loop",
     description="AWS Strands agent with human-in-the-loop task planning",
+    config=StrandsAgentConfig(
+        tool_behaviors={
+            "generate_task_steps": ToolBehavior(
+                continue_after_frontend_call=False
+            )
+        }
+    ),
 )
 
-app = create_strands_app(agui_agent, "/")
+app = create_strands_app(agui_agent, "/", origins=cors_origins())

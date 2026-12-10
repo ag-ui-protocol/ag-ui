@@ -6,6 +6,7 @@ import asyncio
 from pathlib import Path
 from unittest.mock import MagicMock
 import pytest
+from ag_ui_adk.session_manager import SessionManager
 
 from ag_ui.core import RunAgentInput, UserMessage
 from ag_ui_adk import ADKAgent
@@ -13,7 +14,22 @@ from google.adk.agents import Agent
 from google.genai import types
 
 
-async def test_message_events():
+
+@pytest.fixture(autouse=True)
+def _isolate_session_manager():
+    """Reset the SessionManager singleton around every test in this module.
+
+    Several tests here drive the agent on the same `test_app:mock_test` thread with the
+    same message id (`msg_1`). The singleton's processed-id map is not reset between
+    them, so a later test's only message arrives already marked as seen and its run has
+    nothing unseen to dispatch — the test then passes for the wrong reason.
+    """
+    SessionManager.reset_instance()
+    yield
+    SessionManager.reset_instance()
+
+
+async def test_message_events(llmock_server=None):
     """Test that we get proper message events with correct START/CONTENT/END patterns."""
 
     if not os.getenv("GOOGLE_API_KEY"):
@@ -450,14 +466,14 @@ async def test_edge_cases():
 
 
 @pytest.mark.asyncio
-async def test_text_message_events():
+async def test_text_message_events(llmock_server):
     """Test that we get proper message events with correct START/CONTENT/END patterns."""
     result = await test_message_events()
     assert result, "Text message events test failed"
 
 
 @pytest.mark.asyncio
-async def test_text_message_events_from_before_agent_callback():
+async def test_text_message_events_from_before_agent_callback(llmock_server):
     """Test that we get proper message events with correct START/CONTENT/END patterns."""
     result = await test_message_events_from_before_agent_callback()
     assert result, "Text message events for before_agent_callback test failed"

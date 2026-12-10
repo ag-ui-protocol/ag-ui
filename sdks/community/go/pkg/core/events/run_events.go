@@ -3,6 +3,8 @@ package events
 import (
 	"encoding/json"
 	"fmt"
+
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
 )
 
 // RunStartedEvent indicates that an agent run has started
@@ -89,12 +91,63 @@ func (e *RunStartedEvent) ToJSON() ([]byte, error) {
 	return json.Marshal(e)
 }
 
+// RunFinishedOutcomeType discriminates between outcome variants.
+type RunFinishedOutcomeType string
+
+const (
+	// RunFinishedOutcomeTypeSuccess indicates the run completed normally.
+	RunFinishedOutcomeTypeSuccess RunFinishedOutcomeType = "success"
+	// RunFinishedOutcomeTypeInterrupt indicates the run paused on one or more interrupts.
+	RunFinishedOutcomeTypeInterrupt RunFinishedOutcomeType = "interrupt"
+)
+
+// RunFinishedOutcome represents the outcome of a finished run.
+// Type discriminates between success and interrupt variants.
+type RunFinishedOutcome struct {
+	// Type is the outcome discriminator ("success" or "interrupt").
+	Type RunFinishedOutcomeType `json:"type"`
+	// Interrupts is the list of interrupts that caused the run to pause.
+	// Only populated when Type is "interrupt". Must contain at least one entry.
+	Interrupts []types.Interrupt `json:"interrupts,omitempty"`
+	// PendingToolCallIDs names the tool calls the run started and left
+	// unanswered, for the application to answer in the next input. Only
+	// meaningful when Type is "success".
+	PendingToolCallIDs []string `json:"pendingToolCallIds,omitempty"`
+}
+
+// MarshalJSON implements json.Marshaler.
+//
+// Interrupts belongs only to the interrupt variant. TypeScript parses the
+// outcome as a strict discriminated union and Python models each variant as its
+// own type, so a success outcome carrying the key is rejected by both; dropping
+// it here means a caller that sets both cannot put an unparseable event on the
+// wire.
+func (o RunFinishedOutcome) MarshalJSON() ([]byte, error) {
+	// Alias the type so marshalling does not recurse into this method.
+	type outcome RunFinishedOutcome
+
+	if o.Type != RunFinishedOutcomeTypeInterrupt {
+		o.Interrupts = nil
+	}
+	// Likewise pendingToolCallIds exists only on the success variant.
+	if o.Type != RunFinishedOutcomeTypeSuccess {
+		o.PendingToolCallIDs = nil
+	}
+
+	return json.Marshal(outcome(o))
+}
+
 // RunFinishedEvent indicates that an agent run has finished successfully
 type RunFinishedEvent struct {
 	*BaseEvent
-	ThreadIDValue string      `json:"threadId"`
-	RunIDValue    string      `json:"runId"`
-	Result        interface{} `json:"result,omitempty"`
+	ThreadIDValue string              `json:"threadId"`
+	RunIDValue    string              `json:"runId"`
+	Result        interface{}         `json:"result,omitempty"`
+	Outcome       *RunFinishedOutcome `json:"outcome,omitempty"`
+	// Usage is optional per-(provider, model) token usage for the completed run.
+	// A list so runs that invoke multiple models keep them separate for
+	// downstream display; consumers that only need totals sum across entries.
+	Usage []TokenUsage `json:"usage,omitempty"`
 }
 
 // NewRunFinishedEvent creates a new run finished event
@@ -149,6 +202,37 @@ func WithResult(result interface{}) RunFinishedOption {
 	}
 }
 
+// WithOutcome sets the outcome for the run finished event
+func WithOutcome(outcome RunFinishedOutcome) RunFinishedOption {
+	return func(e *RunFinishedEvent) {
+		e.Outcome = &outcome
+	}
+}
+
+// WithUsage sets the token usage for the run finished event
+func WithUsage(usage []TokenUsage) RunFinishedOption {
+	return func(e *RunFinishedEvent) {
+		e.Usage = usage
+	}
+}
+
+// WithSuccessOutcome sets the outcome to success for the run finished event
+func WithSuccessOutcome() RunFinishedOption {
+	return func(e *RunFinishedEvent) {
+		e.Outcome = &RunFinishedOutcome{Type: RunFinishedOutcomeTypeSuccess}
+	}
+}
+
+// WithInterruptOutcome sets the outcome to interrupt with the given interrupts
+func WithInterruptOutcome(interrupts []types.Interrupt) RunFinishedOption {
+	return func(e *RunFinishedEvent) {
+		e.Outcome = &RunFinishedOutcome{
+			Type:       RunFinishedOutcomeTypeInterrupt,
+			Interrupts: interrupts,
+		}
+	}
+}
+
 // Validate validates the run finished event
 func (e *RunFinishedEvent) Validate() error {
 	if err := e.BaseEvent.Validate(); err != nil {
@@ -161,6 +245,18 @@ func (e *RunFinishedEvent) Validate() error {
 
 	if e.RunIDValue == "" {
 		return fmt.Errorf("RunFinishedEvent validation failed: runId field is required")
+	}
+
+	// The peer SDKs require at least one interrupt on this variant: TypeScript
+	// with `.min(1)`, Python with a non-empty validator. Go's `omitempty` would
+	// otherwise drop an empty list and emit a bare {"type": "interrupt"}, which
+	// both reject as missing a required field.
+	if e.Outcome != nil && e.Outcome.Type == RunFinishedOutcomeTypeInterrupt && len(e.Outcome.Interrupts) == 0 {
+		return fmt.Errorf("RunFinishedEvent validation failed: outcome 'interrupt' requires at least one interrupt")
+	}
+
+	if err := validateUsage("RunFinished", e.Usage); err != nil {
+		return err
 	}
 
 	return nil
@@ -187,6 +283,9 @@ type RunErrorEvent struct {
 	Code       *string `json:"code,omitempty"`
 	Message    string  `json:"message"`
 	RunIDValue string  `json:"runId,omitempty"`
+	// Usage is optional partial token usage for a run that failed after one or
+	// more model calls completed. Same numeric-only shape as RUN_FINISHED.
+	Usage []TokenUsage `json:"usage,omitempty"`
 }
 
 // NewRunErrorEvent creates a new run error event
@@ -210,6 +309,13 @@ type RunErrorOption func(*RunErrorEvent)
 func WithErrorCode(code string) RunErrorOption {
 	return func(e *RunErrorEvent) {
 		e.Code = &code
+	}
+}
+
+// WithErrorUsage sets the partial token usage for the run error event
+func WithErrorUsage(usage []TokenUsage) RunErrorOption {
+	return func(e *RunErrorEvent) {
+		e.Usage = usage
 	}
 }
 
@@ -239,6 +345,10 @@ func (e *RunErrorEvent) Validate() error {
 		return fmt.Errorf("RunErrorEvent validation failed: message field is required")
 	}
 
+	if err := validateUsage("RunError", e.Usage); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -256,6 +366,9 @@ func (e *RunErrorEvent) ToJSON() ([]byte, error) {
 type StepStartedEvent struct {
 	*BaseEvent
 	StepName string `json:"stepName"`
+	// SubagentRunID attributes this event to a subagent invocation.
+	// Empty when the event comes from the root agent.
+	SubagentRunID string `json:"subagentRunId,omitempty"`
 }
 
 // NewStepStartedEvent creates a new step started event
@@ -314,6 +427,9 @@ func (e *StepStartedEvent) ToJSON() ([]byte, error) {
 type StepFinishedEvent struct {
 	*BaseEvent
 	StepName string `json:"stepName"`
+	// SubagentRunID attributes this event to a subagent invocation.
+	// Empty when the event comes from the root agent.
+	SubagentRunID string `json:"subagentRunId,omitempty"`
 }
 
 // NewStepFinishedEvent creates a new step finished event

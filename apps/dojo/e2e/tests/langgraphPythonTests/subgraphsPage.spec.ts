@@ -1,9 +1,11 @@
-import { test, expect } from "../../test-isolation-helper";
+import { test, expect } from "../../event-trace-test";
 import { SubgraphsPage } from "../../pages/langGraphPages/SubgraphsPage";
+import { subgraphsPageEventTrace } from "./subgraphsPage.event-trace";
 
 test.describe("Subgraphs Travel Agent Feature", () => {
   test("[LangGraph] should complete full travel planning flow with feature validation", async ({
     page,
+    eventTrace,
   }) => {
     const subgraphsPage = new SubgraphsPage(page);
 
@@ -36,9 +38,6 @@ test.describe("Subgraphs Travel Agent Feature", () => {
 
     await subgraphsPage.verifyStaticFlightData();
 
-    // REGRESSION: record message count before interrupt — messages must not disappear after selection
-    const msgCountBeforeFlight = await subgraphsPage.getAssistantMessageCount();
-
     // Select KLM flight through interrupt
     await subgraphsPage.selectFlight("KLM");
 
@@ -59,13 +58,7 @@ test.describe("Subgraphs Travel Agent Feature", () => {
         );
       });
 
-    // REGRESSION: messages from before the flight interrupt must still be visible
-    await subgraphsPage.assertMessagesNotLost(msgCountBeforeFlight);
-
     await subgraphsPage.verifyStaticHotelData();
-
-    // REGRESSION: record message count before hotel interrupt
-    const msgCountBeforeHotel = await subgraphsPage.getAssistantMessageCount();
 
     // Select Hotel Zoe through interrupt
     await subgraphsPage.selectHotel("Zoe");
@@ -81,9 +74,6 @@ test.describe("Subgraphs Travel Agent Feature", () => {
 
     // FEATURE TEST: Experiences Agent - verify agent indicator becomes active
     await subgraphsPage.waitForExperiencesAgent();
-
-    // REGRESSION: messages from before the hotel interrupt must still be visible
-    await subgraphsPage.assertMessagesNotLost(msgCountBeforeHotel);
     await expect(subgraphsPage.experiencesAgentIndicator)
       .toBeVisible({ timeout: 10000 })
       .catch(() => {
@@ -93,10 +83,14 @@ test.describe("Subgraphs Travel Agent Feature", () => {
       });
 
     await subgraphsPage.verifyStaticExperienceData();
+    await eventTrace.expectJourney(
+      subgraphsPageEventTrace.completeFullTravelPlanningFlowWithFeatureValidation,
+    );
   });
 
   test("[LangGraph] should handle different selections and demonstrate supervisor routing patterns", async ({
     page,
+    eventTrace,
   }) => {
     const subgraphsPage = new SubgraphsPage(page);
 
@@ -130,9 +124,6 @@ test.describe("Subgraphs Travel Agent Feature", () => {
 
     await subgraphsPage.verifyStaticFlightData();
 
-    // REGRESSION: record message count before interrupt
-    const msgCountBeforeFlight = await subgraphsPage.getAssistantMessageCount();
-
     // FEATURE TEST: Test different selection - United instead of KLM
     await subgraphsPage.selectFlight("United");
 
@@ -153,13 +144,7 @@ test.describe("Subgraphs Travel Agent Feature", () => {
         );
       });
 
-    // REGRESSION: messages from before the flight interrupt must still be visible
-    await subgraphsPage.assertMessagesNotLost(msgCountBeforeFlight);
-
     await subgraphsPage.verifyStaticHotelData();
-
-    // REGRESSION: record message count before hotel interrupt
-    const msgCountBeforeHotel = await subgraphsPage.getAssistantMessageCount();
 
     // FEATURE TEST: Test different hotel selection - Ritz-Carlton
     await subgraphsPage.selectHotel("Ritz-Carlton");
@@ -175,9 +160,6 @@ test.describe("Subgraphs Travel Agent Feature", () => {
 
     // FEATURE TEST: Experiences Agent - verify agent indicator becomes active
     await subgraphsPage.waitForExperiencesAgent();
-
-    // REGRESSION: messages from before the hotel interrupt must still be visible
-    await subgraphsPage.assertMessagesNotLost(msgCountBeforeHotel);
     await expect(subgraphsPage.experiencesAgentIndicator)
       .toBeVisible({ timeout: 10000 })
       .catch(() => {
@@ -197,5 +179,8 @@ test.describe("Subgraphs Travel Agent Feature", () => {
     await expect(subgraphsPage.selectedFlight).toContainText("United"); // Flight selection persisted
     await expect(subgraphsPage.selectedHotel).toContainText("Ritz-Carlton"); // Hotel selection persisted
     await subgraphsPage.verifyStaticExperienceData(); // Experiences provided based on selections
+    await eventTrace.expectJourney(
+      subgraphsPageEventTrace.handleDifferentSelectionsAndDemonstrateSupervisorRoutingPatterns,
+    );
   });
 });

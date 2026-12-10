@@ -1,6 +1,10 @@
 {
   "name": "@ag-ui/mastra",
-  "version": "1.0.1",
+  "version": "2.1.1",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ag-ui-protocol/ag-ui.git"
+  },
   "license": "Apache-2.0",
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
@@ -19,16 +23,37 @@
       "require": "./dist/index.js",
       "import": "./dist/index.mjs"
     },
+    "./a2ui": {
+      "require": "./dist/a2ui.js",
+      "import": "./dist/a2ui.mjs"
+    },
     "./copilotkit": {
       "require": "./dist/copilotkit.js",
       "import": "./dist/copilotkit.mjs"
+    },
+    "./copilotkit-2": {
+      "require": "./dist/copilotkit-2.js",
+      "import": "./dist/copilotkit-2.mjs"
+    },
+    "./run-guidance": {
+      "require": "./dist/run-guidance.js",
+      "import": "./dist/run-guidance.mjs"
     },
     "./package.json": "./package.json"
   },
   "typesVersions": {
     "*": {
+      "a2ui": [
+        "dist/a2ui.d.ts"
+      ],
+      "run-guidance": [
+        "dist/run-guidance.d.ts"
+      ],
       "copilotkit": [
         "dist/copilotkit.d.ts"
+      ],
+      "copilotkit-2": [
+        "dist/copilotkit-2.d.ts"
       ]
     }
   },
@@ -45,23 +70,34 @@
     "unlink:global": "pnpm unlink --global"
   },
   "dependencies": {
-    "@ai-sdk/ui-utils": "^1.1.19",
-    "rxjs": "7.8.1"
+    "@ag-ui/a2ui-toolkit": "workspace:*",
+    "fast-json-patch": "^3.1.1",
+    "rxjs": "7.8.1",
+    "zod": "^3.25.76 || ^4.0.0"
   },
   "peerDependencies": {
-    "@ag-ui/core": ">=0.0.44",
-    "@ag-ui/client": ">=0.0.44",
-    "@copilotkit/runtime": "0.0.0-mme-ag-ui-0-0-46-20260227141603",
+    "@ag-ui/core": ">=1.0.0",
+    "@ag-ui/client": ">=1.0.0",
+    "@copilotkit/runtime": "^1.76.0 || >=2.0.0-rc.0 <3.0.0-0",
     "@mastra/client-js": ">=1.0.0-0 <2.0.0-0",
-    "@mastra/core": ">=1.0.0-0 <2.0.0-0"
+    "@mastra/core": ">=1.29.0 <2.0.0-0"
+  },
+  "peerDependenciesMeta": {
+    "@copilotkit/runtime": {
+      "optional": true
+    },
+    "@mastra/client-js": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@ag-ui/core": "workspace:*",
     "@ag-ui/client": "workspace:*",
-    "@copilotkit/runtime": "0.0.0-mme-ag-ui-0-0-46-20260227141603",
-    "@copilotkitnext/shared": "0.0.0-mme-ag-ui-0-0-46-20260227141603",
-    "@mastra/client-js": "^1.0.1",
-    "@mastra/core": "^1.0.4",
+    "@copilotkit/runtime": "1.76.0",
+    "@copilotkit/runtime-2": "npm:@copilotkit/runtime@2.0.0-rc.46",
+    "@copilotkit/shared": "1.76.0",
+    "@mastra/client-js": "^1.28.0",
+    "@mastra/core": "^1.47.0",
     "@types/node": "^20.11.19",
     "@vitest/coverage-istanbul": "^4.0.18",
     "publint": "^0.3.12",

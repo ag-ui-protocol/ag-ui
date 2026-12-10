@@ -1,8 +1,10 @@
-import { test, expect } from "../../test-isolation-helper";
+import { test, expect } from "../../event-trace-test";
 import { AgenticChatPage } from "../../featurePages/AgenticChatPage";
+import { agenticChatPageEventTrace } from "./agenticChatPage.event-trace";
 
 test("[LangGraph FastAPI] Agentic Chat sends and receives a message", async ({
   page,
+  eventTrace,
 }) => {
   await page.goto("/langgraph-fastapi/feature/agentic_chat");
 
@@ -16,10 +18,14 @@ test("[LangGraph FastAPI] Agentic Chat sends and receives a message", async ({
   await chat.assertAgentReplyVisible(
     /Hello|Hi|Hey|Greetings|nice to meet|welcome/i,
   );
+  await eventTrace.expectJourney(
+    agenticChatPageEventTrace.agenticChatSendsAndReceivesAMessage,
+  );
 });
 
 test("[LangGraph FastAPI] Agentic Chat changes background on message and reset", async ({
   page,
+  eventTrace,
 }) => {
   await page.goto("/langgraph-fastapi/feature/agentic_chat");
 
@@ -39,21 +45,30 @@ test("[LangGraph FastAPI] Agentic Chat changes background on message and reset",
   await chat.sendMessage("Hi change the background color to blue");
   await chat.assertUserMessageVisible("Hi change the background color to blue");
 
+  // Wait for the full tool-execution cycle to complete (tool call + follow-up).
+  // awaitLLMResponseDone can return prematurely if data-copilot-running briefly
+  // flips to false between the two agent runs, so also wait for the agent's
+  // text reply and background change which prove the cycle fully finished.
+  await chat.assertAgentReplyVisible(/done|completed|changed|background/i);
   await expect.poll(getBackground).not.toBe(initialBackground);
   const backgroundAfterBlue = await getBackground();
 
   // 2. Change to pink
   await chat.sendMessage("Hi change the background color to pink");
   await chat.assertUserMessageVisible("Hi change the background color to pink");
-
+  await chat.assertAgentReplyVisible(/done|completed|changed|background/i);
   await expect.poll(getBackground).not.toBe(backgroundAfterBlue);
   const backgroundAfterPink = await getBackground();
   // Verify it also differs from initial (not a reset)
   expect(backgroundAfterPink).not.toBe(initialBackground);
+  await eventTrace.expectJourney(
+    agenticChatPageEventTrace.agenticChatChangesBackgroundOnMessageAndReset,
+  );
 });
 
 test("[LangGraph FastAPI] Agentic Chat retains memory of user messages during a conversation", async ({
   page,
+  eventTrace,
 }) => {
   await page.goto("/langgraph-fastapi/feature/agentic_chat");
 
@@ -85,6 +100,9 @@ test("[LangGraph FastAPI] Agentic Chat retains memory of user messages during a 
     "Can you remind me what my favorite fruit is?",
   );
   await chat.assertAgentReplyVisible(new RegExp(favFruit, "i"));
+  await eventTrace.expectJourney(
+    agenticChatPageEventTrace.agenticChatRetainsMemoryOfUserMessagesDuringAConversation,
+  );
 });
 
 // Skip: CopilotChat v2 does not wire up onRegenerate to assistant messages,

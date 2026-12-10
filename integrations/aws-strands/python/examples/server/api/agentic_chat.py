@@ -4,36 +4,28 @@ Simple conversational agent. Frontend tools like change_background are
 forwarded from the client at runtime via RunAgentInput.tools and
 dynamically registered as proxy tools — no server-side @tool definition needed.
 """
+import hmac
 import os
 from pathlib import Path
 from dotenv import load_dotenv
+from fastapi import HTTPException, Request
 
 # Suppress OpenTelemetry context warnings
 os.environ["OTEL_SDK_DISABLED"] = "true"
 os.environ["OTEL_PYTHON_DISABLED_INSTRUMENTATIONS"] = "all"
 
 from strands import Agent
-from strands.models.gemini import GeminiModel
-from ag_ui_strands import StrandsAgent, create_strands_app
+from ag_ui_strands import StrandsAgent, StrandsAgentConfig, create_strands_app
+from server.model_factory import create_model
+from server.settings import cors_origins
 
 # Load environment variables from .env file
 env_path = Path(__file__).parent.parent.parent / '.env'
 
 load_dotenv(dotenv_path=env_path)
 
-# Use Gemini model
-model = GeminiModel(
-    client_args={
-        "api_key": os.getenv("GOOGLE_API_KEY", "your-api-key-here"),
-    },
-    model_id="gemini-2.5-flash",
-    params={
-        "temperature": 0.7,
-        "max_output_tokens": 2048,
-        "top_p": 0.9,
-        "top_k": 40
-    }
-)
+# Create model from MODEL_PROVIDER env var (default: openai)
+model = create_model()
 
 strands_agent = Agent(
     model=model,
@@ -48,6 +40,25 @@ agui_agent = StrandsAgent(
     agent=strands_agent,
     name="agentic_chat",
     description="Conversational Strands agent with AG-UI streaming",
+    config=StrandsAgentConfig(run_guidance=os.getenv("AG_UI_RUN_GUIDANCE") != "false"),
 )
 
-app = create_strands_app(agui_agent, "/")
+guidance_token = os.getenv("AG_UI_GUIDANCE_TOKEN", "").strip()
+
+
+def authorize_guidance(request: Request) -> bool:
+    scheme, _, credential = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(
+        credential.lstrip(" ").encode(), guidance_token.encode()
+    ):
+        raise HTTPException(status_code=401, detail="Invalid agent credential")
+    return True
+
+
+app = create_strands_app(
+    agui_agent,
+    "/",
+    origins=cors_origins(),
+    authorize_guidance=authorize_guidance if guidance_token else None,
+    trusted_ingress=os.getenv("AG_UI_TRUSTED_INGRESS") == "true",
+)

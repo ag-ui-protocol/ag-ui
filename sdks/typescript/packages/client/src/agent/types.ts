@@ -1,4 +1,4 @@
-import { Message, RunAgentInput, State } from "@ag-ui/core";
+import { Message, ResumeEntry, RunAgentInput, State } from "@ag-ui/core";
 
 /** Normalized debug configuration for the AG-UI agent. */
 export interface ResolvedAgentDebugConfig {
@@ -37,13 +37,25 @@ export interface AgentConfig {
   initialMessages?: Message[];
   initialState?: State;
   debug?: AgentDebugConfig;
+  /**
+   * Most container entries (array elements, object and record keys) the
+   * enforcement stage will walk for one event or one outgoing input before
+   * failing the run with an AGUIEnforcementLimitError. Defaults to
+   * DEFAULT_MAX_ENFORCED_ENTRIES (1,000,000); `Infinity` disables the limit.
+   */
+  maxEnforcedEntries?: number;
 }
+
+export type HttpAgentFetchFn = (url: string, requestInit: RequestInit) => Promise<Response>;
 
 export interface HttpAgentConfig extends AgentConfig {
   url: string;
   headers?: Record<string, string>;
+  fetch?: HttpAgentFetchFn;
 }
 
-export type RunAgentParameters = Partial<
-  Pick<RunAgentInput, "runId" | "tools" | "context" | "forwardedProps">
->;
+export interface RunAgentParameters
+  extends Partial<Pick<RunAgentInput, "runId" | "tools" | "context" | "forwardedProps">> {
+  /** Per-interrupt responses addressing every open interrupt from the previous run. */
+  resume?: ResumeEntry[];
+}
