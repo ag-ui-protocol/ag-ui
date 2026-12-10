@@ -11,6 +11,7 @@ We also test ``run()`` error handling by injecting a fake SessionWorker, and
 import asyncio
 import json
 import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -638,6 +639,137 @@ class TestBuildOptions:
         assert "Current Shared State" in opts.system_prompt["append"]
 
 
+def _prompt_dir_files():
+    directory = prompt_files._directory
+    return set(os.listdir(directory)) if directory and os.path.isdir(directory) else set()
+
+
+class TestPromptFileAccess:
+    """Only the identity the CLI runs as can read the adapter's prompt file."""
+
+    def test_private_to_this_user_by_default(self):
+        prompt = prompt_files.materialize("TEXT")
+        try:
+            assert stat.S_IMODE(os.stat(prompt["path"]).st_mode) == 0o600
+            assert os.stat(prompt["path"]).st_uid == os.geteuid()
+        finally:
+            prompt_files.release_prompt(prompt)
+
+    def test_given_to_the_configured_cli_user(self, monkeypatch):
+        other = os.geteuid() + 4242
+        chowned, chmodded = [], []
+        monkeypatch.setattr(prompt_files.os, "fchown", lambda fd, uid, gid: chowned.append((uid, gid)))
+        real_chmod = os.chmod
+        monkeypatch.setattr(prompt_files.os, "chmod",
+                            lambda path, mode: (chmodded.append(mode), real_chmod(path, mode)))
+        prompt = prompt_files.materialize("TEXT", user=other)
+        try:
+            assert chowned == [(other, -1)]
+            # The directory can be passed through but not listed; the file stays 0600.
+            assert chmodded == [0o711]
+            assert stat.S_IMODE(os.stat(prompt["path"]).st_mode) == 0o600
+        finally:
+            prompt_files.release_prompt(prompt)
+            real_chmod(prompt_files._directory, 0o700)
+
+    def test_build_options_passes_the_cli_user(self, tmp_path, monkeypatch, make_input):
+        (tmp_path / "prompt.md").write_text("FROM FILE", encoding="utf-8")
+        seen = []
+        real = prompt_files.materialize
+        monkeypatch.setattr(prompt_files, "materialize", lambda text, user=None: (seen.append(user), real(text))[1])
+        adapter = ClaudeAgentAdapter(name="t", options={
+            "cwd": str(tmp_path), "user": "agent-runner",
+            "system_prompt": {"type": "file", "path": "prompt.md"},
+        })
+        opts = adapter.build_options(make_input(context=[Context(description="Person", value="Ada")]))
+        prompt_files.release(opts)
+        assert seen == ["agent-runner"]
+
+    @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="needs root to launch as another user")
+    def test_another_user_can_read_it(self):
+        import pwd
+        import subprocess
+
+        nobody = pwd.getpwnam("nobody")
+        prompt = prompt_files.materialize("READABLE BY NOBODY", user="nobody")
+        try:
+            result = subprocess.run(["cat", prompt["path"]], user=nobody.pw_uid, capture_output=True, text=True)
+            assert result.stdout == "READABLE BY NOBODY"
+        finally:
+            prompt_files.release_prompt(prompt)
+
+
+class TestPromptFileLeftovers:
+    def test_failed_write_leaves_no_file(self):
+        before = _prompt_dir_files()
+        with pytest.raises(UnicodeEncodeError):
+            prompt_files.materialize("bad \ud800 text")
+        assert _prompt_dir_files() == before
+
+    def test_failed_options_construction_leaves_no_file(self, tmp_path, monkeypatch, make_input):
+        import dataclasses
+
+        import claude_agent_sdk
+
+        @dataclasses.dataclass
+        class Unbuildable(claude_agent_sdk.ClaudeAgentOptions):
+            def __post_init__(self):
+                raise ValueError("options rejected")
+
+        monkeypatch.setattr(claude_agent_sdk, "ClaudeAgentOptions", Unbuildable)
+        (tmp_path / "prompt.md").write_text("FROM FILE", encoding="utf-8")
+        adapter = ClaudeAgentAdapter(name="t", options={
+            "cwd": str(tmp_path), "system_prompt": {"type": "file", "path": "prompt.md"},
+        })
+        before = _prompt_dir_files()
+        with pytest.raises(ValueError, match="options rejected"):
+            adapter.build_options(make_input(context=[Context(description="Person", value="Ada")]))
+        assert _prompt_dir_files() == before
+
+
+class TestRunGuidanceKeepsPromptFiles:
+    def test_guidance_goes_into_a_file_and_refreshes(self, tmp_path):
+        source = tmp_path / "prompt.md"
+        source.write_text("FROM FILE", encoding="utf-8")
+        adapter = ClaudeAgentAdapter(name="t", run_guidance=True, options={
+            "cwd": str(tmp_path), "system_prompt": {"type": "file", "path": "prompt.md"},
+        })
+        opts = adapter.build_options()
+        ClaudeAgentAdapter._apply_run_guidance(opts, "GUIDANCE")
+        try:
+            assert opts.system_prompt["type"] == "file"
+            text = Path(opts.system_prompt["path"]).read_text(encoding="utf-8")
+            assert text.startswith("FROM FILE") and "GUIDANCE" in text
+            assert opts.extra_args["system-prompt-snapshot"] == "off"
+        finally:
+            prompt_files.release(opts)
+        assert source.read_text(encoding="utf-8") == "FROM FILE"
+
+    def test_guidance_supersedes_the_file_build_options_wrote(self, tmp_path, make_input):
+        (tmp_path / "prompt.md").write_text("FROM FILE", encoding="utf-8")
+        adapter = ClaudeAgentAdapter(name="t", run_guidance=True, options={
+            "cwd": str(tmp_path), "system_prompt": {"type": "file", "path": "prompt.md"},
+        })
+        opts = adapter.build_options(make_input(context=[Context(description="Person", value="Ada")]))
+        first = opts.system_prompt["path"]
+        ClaudeAgentAdapter._apply_run_guidance(opts, "GUIDANCE")
+        try:
+            assert not os.path.exists(first)
+            text = Path(opts.system_prompt["path"]).read_text(encoding="utf-8")
+            assert "- Person: Ada" in text and "GUIDANCE" in text
+        finally:
+            prompt_files.release(opts)
+
+    def test_no_guidance_keeps_the_callers_file(self, tmp_path):
+        adapter = ClaudeAgentAdapter(name="t", run_guidance=True, options={
+            "cwd": str(tmp_path), "system_prompt": {"type": "file", "path": "prompt.md"},
+        })
+        opts = adapter.build_options()
+        ClaudeAgentAdapter._apply_run_guidance(opts, "")
+        assert opts.system_prompt == {"type": "file", "path": "prompt.md"}
+        assert opts.extra_args["system-prompt-snapshot"] == "off"
+
+
 class TestPromptFileLifecycle:
     """A prompt file the adapter wrote is removed when the worker that reads it ends."""
 
@@ -750,6 +882,38 @@ class _FakeFailingWorker:
 
     async def stop(self):
         pass
+
+
+class _WorkerThatCannotBeMade:
+    def __init__(self, *args, **kwargs):
+        raise RuntimeError("worker could not be made")
+
+
+class TestRunLockSurvivesPromptCleanup:
+    @pytest.mark.asyncio
+    async def test_failed_prompt_cleanup_still_releases_the_thread(self, make_input, monkeypatch):
+        # The first run builds options it never hands to a worker, so run()
+        # releases them itself; that release fails. The thread's next run must
+        # still get the lock instead of waiting forever.
+        adapter = ClaudeAgentAdapter(name="t")
+        inp = make_input(messages=[{"id": "1", "role": "user", "content": "hi"}])
+
+        def failing_release(options):
+            raise RuntimeError("cleanup failed")
+
+        monkeypatch.setattr("ag_ui_claude_sdk.adapter.SessionWorker", _WorkerThatCannotBeMade)
+        monkeypatch.setattr(prompt_files, "release", failing_release)
+        with pytest.raises(RuntimeError, match="cleanup failed"):
+            [e async for e in adapter.run(inp)]
+
+        monkeypatch.undo()
+        monkeypatch.setattr("ag_ui_claude_sdk.adapter.SessionWorker", _FakeFailingWorker)
+
+        async def second_run():
+            return [e async for e in adapter.run(inp.model_copy(update={"run_id": "run-2"}))]
+
+        events = await asyncio.wait_for(second_run(), timeout=5)
+        assert EventType.RUN_STARTED in _types(events)
 
 
 class TestRunErrorPath:

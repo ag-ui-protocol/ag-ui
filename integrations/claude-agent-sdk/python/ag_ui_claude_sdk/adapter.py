@@ -383,9 +383,7 @@ class ClaudeAgentAdapter:
                 options = self.build_options(input_data, thread_id=thread_id, profile_options=profile_options)
                 built_options = options
                 if self._run_guidance:
-                    options.system_prompt = append_prompt(
-                        options.system_prompt, guidance, cwd=options.cwd, refresh=True,
-                    )
+                    self._apply_run_guidance(options, guidance)
                 options.resume = binding.session_id if binding else (requested or options.resume)
                 options.session_id = None if options.resume else (options.session_id or str(uuid.uuid4()))
                 proxy = options.mcp_servers.get(AG_UI_MCP_SERVER_NAME) if isinstance(options.mcp_servers, dict) else None
@@ -441,9 +439,7 @@ class ClaudeAgentAdapter:
                                              resolve_frontend_result=lambda name, args: recovery.resolve_frontend_result(name, args))
                 built_options = options
                 if self._run_guidance:
-                    options.system_prompt = append_prompt(
-                        options.system_prompt, guidance, cwd=options.cwd, refresh=True,
-                    )
+                    self._apply_run_guidance(options, guidance)
                 native_history = None
                 async def load_native_history():
                     from claude_agent_sdk import get_session_messages, get_session_messages_from_store
@@ -751,11 +747,15 @@ class ClaudeAgentAdapter:
                     finally:
                         await loopback.close()
             finally:
-                if built_options is not None and built_options is not worker_options:
-                    prompt_files.release(built_options)
-                self._per_run_result.pop(result_key, None)
-                run_lock.release()
-                self._evict_memory_bindings()
+                try:
+                    if built_options is not None and built_options is not worker_options:
+                        prompt_files.release(built_options)
+                finally:
+                    # Whatever cleanup above does, the thread's next run must
+                    # not wait forever on this lock.
+                    self._per_run_result.pop(result_key, None)
+                    run_lock.release()
+                    self._evict_memory_bindings()
 
     async def _resume_with_user_input(self, worker, stream, recovery, thread_id, profile, prompts):
         # Drain the original tool's response first. Each subsequent query is a
@@ -800,6 +800,29 @@ class ClaudeAgentAdapter:
                 recovery.assert_supported()
             yield message
 
+    @staticmethod
+    def _apply_run_guidance(options: Any, guidance: str) -> None:
+        """Add this run's guidance to the system prompt, rebuilt on every request.
+
+        A preset, custom or string prompt takes the guidance through
+        ``append_prompt`` with ``snapshot`` off. A prompt file stays a file, so a
+        large one never becomes a single command-line argument: the guidance is
+        written into a file of the adapter's own, and since the SDK carries
+        ``snapshot`` only for preset and custom prompts, the CLI is told directly
+        to rebuild it on every request.
+        """
+        prompt = options.system_prompt
+        if not (isinstance(prompt, dict) and prompt.get("type") == "file"):
+            options.system_prompt = append_prompt(prompt, guidance, cwd=options.cwd, refresh=True)
+            return
+        if guidance:
+            text = append_prompt(prompt, guidance, cwd=options.cwd)["prompt"]
+            written = prompt_files.materialize(text, user=getattr(options, "user", None))
+            # The file build_options wrote, if any, is superseded before any process reads it.
+            prompt_files.release(options)
+            options.system_prompt = written
+        options.extra_args = {**(options.extra_args or {}), "system-prompt-snapshot": "off"}
+
     def build_options(self, input_data: Optional[RunAgentInput] = None, thread_id: Optional[str] = None, profile_options=None, resolve_frontend_result=None) -> "ClaudeAgentOptions":
         """Build ClaudeAgentOptions from base config + RunAgentInput."""
         from claude_agent_sdk import ClaudeAgentOptions, create_sdk_mcp_server
@@ -843,21 +866,21 @@ class ClaudeAgentAdapter:
         if profile_options is not None:
             merged_kwargs.update(profile_options if isinstance(profile_options, dict) else vars(profile_options))
 
+        # Text for a prompt file of the adapter's own, written at the end.
+        prompt_file_text: Optional[str] = None
         # Append state and context to the system prompt (not the user message).
         if input_data:
             addendum = build_state_context_addendum(input_data)
             if addendum:
                 base = merged_kwargs.get("system_prompt")
                 cwd = merged_kwargs.get("cwd")
-                if self._run_guidance:
-                    merged_kwargs["system_prompt"] = append_prompt(base, addendum, cwd=cwd)
-                elif isinstance(base, dict) and base.get("type") == "file":
+                if isinstance(base, dict) and base.get("type") == "file":
                     # Keep a prompt file a file: as one --system-prompt argument
                     # the combined text could pass Linux's 128 KiB limit on a
-                    # single argument and stop the CLI from starting.
-                    combined = append_prompt(base, addendum, cwd=cwd)["prompt"]
-                    merged_kwargs["system_prompt"] = prompt_files.materialize(combined)
-                elif isinstance(base, dict):
+                    # single argument and stop the CLI from starting. It is
+                    # written once the rest of the options are built, below.
+                    prompt_file_text = append_prompt(base, addendum, cwd=cwd)["prompt"]
+                elif self._run_guidance or isinstance(base, dict):
                     # A preset or custom prompt is extended in its own field;
                     # formatting it into a string would send its settings to
                     # Claude as text and drop the preset.
@@ -968,8 +991,16 @@ class ClaudeAgentAdapter:
                 )
                 merged_kwargs.pop(k, None)
 
+        prompt_file = None
+        if prompt_file_text is not None:
+            prompt_file = prompt_files.materialize(prompt_file_text, user=merged_kwargs.get("user"))
+            merged_kwargs["system_prompt"] = prompt_file
         logger.debug(f"Creating ClaudeAgentOptions with merged kwargs: {merged_kwargs}")
-        return ClaudeAgentOptions(**merged_kwargs)
+        try:
+            return ClaudeAgentOptions(**merged_kwargs)
+        except BaseException:
+            prompt_files.release_prompt(prompt_file)
+            raise
 
     async def _stream_claude_sdk(
         self,
