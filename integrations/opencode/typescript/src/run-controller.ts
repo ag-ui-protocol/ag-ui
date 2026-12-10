@@ -82,8 +82,9 @@ export class OpenCodeBridge {
       record = await store.read(key);
       const resume = input.resume?.length ? input.resume : undefined;
       if (
-        record?.pending &&
-        Date.parse(record.pending.expiresAt) <= Date.now()
+        record?.pending?.some(
+          (pending) => Date.parse(pending.expiresAt) <= Date.now(),
+        )
       ) {
         ownsActive = true;
         await transport.abort(record.sessionID);
@@ -95,9 +96,9 @@ export class OpenCodeBridge {
         if (resume)
           throw new BridgeError("Interrupt expired; OpenCode run aborted");
       }
-      if (resume && (!record?.pending || resume.length !== 1))
+      if (resume && (!record?.pending?.length || resume.length !== 1))
         throw new BridgeError(
-          "Exactly one stored interrupt is required to resume",
+          "Exactly one stored interrupt answer is required to resume",
         );
       if (
         resume &&
@@ -108,11 +109,11 @@ export class OpenCodeBridge {
         throw new BridgeError(
           "Do not submit a new user turn with an interrupt answer",
         );
-      if (record?.active && !record.pending)
+      if (record?.active && !record.pending?.length)
         throw new BridgeError(
           "Previous run requires recovery; streaming resume is unsupported",
         );
-      if (record?.pending && !resume)
+      if (record?.pending?.length && !resume)
         throw new BridgeError(
           "Answer the pending interrupt before sending another turn",
         );
@@ -177,10 +178,55 @@ export class OpenCodeBridge {
           }
         return messages;
       };
+      const addPending = (candidate: PendingInterrupt) => {
+        const pending = record!.pending ?? [];
+        if (
+          candidate.request.sessionID === record!.sessionID &&
+          !pending.some(
+            (item) =>
+              item.kind === candidate.kind &&
+              item.request.id === candidate.request.id,
+          )
+        ) {
+          pending.push(candidate);
+          record!.pending = pending;
+        }
+        return record!.pending ?? [];
+      };
+      const expiresAt = () =>
+        new Date(
+          Date.now() + (this.options.interruptTtlMs ?? 300_000),
+        ).toISOString();
+      const collectPending = async () => {
+        const [permissions, questions] = await Promise.all([
+          transport.permissions(signal),
+          transport.questions(signal),
+        ]);
+        for (const request of permissions)
+          addPending({
+            kind: "permission",
+            request,
+            id: randomUUID(),
+            expiresAt: expiresAt(),
+          });
+        for (const request of questions)
+          addPending({
+            kind: "question",
+            request,
+            id: randomUUID(),
+            expiresAt: expiresAt(),
+          });
+        return record!.pending ?? [];
+      };
       if (resume) {
         await synchronize();
+        await collectPending();
         // Persist the uncertainty BEFORE sending a reply, so a crash never retries an approval.
-        const pending = record.pending!;
+        const pending = record.pending!.find(
+          (item) => item.id === resume[0].interruptId,
+        );
+        if (!pending)
+          throw new BridgeError("Unknown or already answered interrupt");
         // Validation errors keep the interrupt answerable. After sending a reply,
         // failures abort the owned turn; a failed abort retains the recovery marker.
         const denied = await answerInterrupt(
@@ -190,7 +236,10 @@ export class OpenCodeBridge {
           record.sessionID,
           signal,
           async () => {
-            delete record!.pending;
+            record!.pending = record!.pending!.filter(
+              (item) => item.id !== pending.id,
+            );
+            if (!record!.pending.length) delete record!.pending;
             await store.write(key!, record!);
             ownsActive = true;
           },
@@ -200,10 +249,24 @@ export class OpenCodeBridge {
           await synchronize();
           mapper.close(true);
           delete record.active;
+          delete record.pending;
           delete record.mapper;
           await store.write(key, record);
           ownsActive = false;
           finish({ type: "cancelled" });
+          return;
+        }
+        const remaining = await collectPending();
+        if (remaining.length) {
+          await synchronize();
+          mapper.close();
+          record.mapper = mapper.state;
+          await store.write(key, record);
+          ownsActive = false;
+          finish({
+            type: "interrupt",
+            interrupts: [toInterrupt(remaining[0])],
+          });
           return;
         }
       } else {
@@ -283,7 +346,8 @@ export class OpenCodeBridge {
             if (current) {
               let lastTool = -1;
               current.parts.forEach((part, index) => {
-                if (part.type === "tool") lastTool = index;
+                if (part.type === "tool" && !part.metadata?.providerExecuted)
+                  lastTool = index;
               });
               if (
                 lastTool >= 0 &&
@@ -311,30 +375,30 @@ export class OpenCodeBridge {
         ) {
           const request = event.properties;
           if (request.tool && !known.has(request.tool.messageID)) continue;
-          const pending: PendingInterrupt =
+          await collectPending();
+          // The event can precede its appearance in the list endpoint.
+          const common = { id: randomUUID(), expiresAt: expiresAt() };
+          const pending =
             event.type === "permission.asked"
-              ? {
+              ? addPending({
+                  ...common,
                   kind: "permission",
                   request: event.properties,
-                  id: randomUUID(),
-                  expiresAt: new Date(
-                    Date.now() + (this.options.interruptTtlMs ?? 300_000),
-                  ).toISOString(),
-                }
-              : {
+                })
+              : addPending({
+                  ...common,
                   kind: "question",
                   request: event.properties,
-                  id: randomUUID(),
-                  expiresAt: new Date(
-                    Date.now() + (this.options.interruptTtlMs ?? 300_000),
-                  ).toISOString(),
-                };
+                });
           mapper.close();
           record.pending = pending;
           record.mapper = mapper.state;
           await store.write(key, record);
           ownsActive = false;
-          finish({ type: "interrupt", interrupts: [toInterrupt(pending)] });
+          finish({
+            type: "interrupt",
+            interrupts: [toInterrupt(pending[0])],
+          });
           return;
         }
       }

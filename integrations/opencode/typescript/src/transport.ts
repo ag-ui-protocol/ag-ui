@@ -124,16 +124,51 @@ export function createSdkTransport(
       return result.data.id;
     },
     async subscribe(signal) {
-      const { stream } = await client.event.subscribe(
-        { directory },
-        { signal, sseMaxRetryAttempts: 1 },
-      );
-      // The SDK stream is lazy: awaiting subscribe alone does NOT establish a subscription.
-      const iterator = stream[Symbol.asyncIterator]();
-      const first = await iterator.next();
-      if (first.done || first.value.type !== "server.connected")
-        throw new Error("OpenCode subscription handshake failed");
-      return { [Symbol.asyncIterator]: () => iterator };
+      const request = new AbortController();
+      const cancel = () => request.abort(signal.reason);
+      signal.addEventListener("abort", cancel, { once: true });
+      if (signal.aborted) cancel();
+      let iterator: AsyncIterator<Event> | undefined;
+      try {
+        const { stream } = await client.event.subscribe(
+          { directory },
+          { signal: request.signal, sseMaxRetryAttempts: 1 },
+        );
+        // The SDK stream is lazy: awaiting subscribe alone does NOT establish a subscription.
+        iterator = stream[Symbol.asyncIterator]();
+        const first = await iterator.next();
+        if (first.done || first.value.type !== "server.connected")
+          throw new Error("OpenCode subscription handshake failed");
+        const activeIterator = iterator;
+        return {
+          async *[Symbol.asyncIterator]() {
+            try {
+              while (true) {
+                const next = await activeIterator.next();
+                if (next.done) return;
+                yield next.value;
+              }
+            } finally {
+              request.abort();
+              signal.removeEventListener("abort", cancel);
+              try {
+                await activeIterator.return?.();
+              } catch {
+                // The request has already been aborted.
+              }
+            }
+          },
+        };
+      } catch (error) {
+        request.abort();
+        signal.removeEventListener("abort", cancel);
+        try {
+          await iterator?.return?.();
+        } catch {
+          // The failed handshake is already being reported.
+        }
+        throw error;
+      }
     },
     async prompt(sessionID, messageID, text, signal, system) {
       await client.session.promptAsync(

@@ -145,6 +145,66 @@ it("waits for the final assistant message after a tool-bearing stop", async () =
   expect(test.events.at(-1)?.outcome).toEqual({ type: "success" });
   expect(test.transport.abort).not.toHaveBeenCalled();
 });
+it("reports a dropped event stream after prompt submission", async () => {
+  const test = setup(() => [], {
+    subscribe: vi.fn(async () => ({
+      [Symbol.asyncIterator]() {
+        return {
+          async next() {
+            throw new Error("upstream stream dropped");
+          },
+        };
+      },
+    })),
+  });
+  await test.run();
+  expect(test.transport.prompt).toHaveBeenCalledOnce();
+  expect(test.events.at(-1)?.type).toBe("RUN_ERROR");
+  expect(test.transport.abort).toHaveBeenCalledOnce();
+});
+it("finishes a stop message containing only provider-executed tools", async () => {
+  const test = setup(
+    (prompt) => [
+      {
+        id: "1",
+        type: "message.updated",
+        properties: {
+          sessionID: "session",
+          info: info("tool", prompt, "stop"),
+        },
+      },
+    ],
+    {
+      messages: vi.fn(async () => [
+        {
+          info: info("tool", "prompt", "stop") as any,
+          parts: [
+            {
+              id: "part",
+              messageID: "tool",
+              sessionID: "session",
+              type: "tool",
+              tool: "provider_tool",
+              callID: "call",
+              metadata: { providerExecuted: true },
+              state: {
+                status: "completed",
+                input: {},
+                output: "done",
+                title: "Done",
+                metadata: {},
+                time: { start: 1, end: 2 },
+              },
+            } as any,
+          ],
+        },
+      ]),
+    },
+  );
+  await test.run();
+  expect(test.events.at(-1)?.outcome).toEqual({ type: "success" });
+  expect(test.transport.abort).not.toHaveBeenCalled();
+});
 it("deduplicates event IDs and handles parts preceding assistant identity", async () => {
   const test = setup((prompt) => [
     {

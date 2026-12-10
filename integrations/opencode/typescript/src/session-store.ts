@@ -9,7 +9,7 @@ export interface SessionRecord {
   sessionID: string;
   consumed: string[];
   active?: { messageID: string; userID: string };
-  pending?: PendingInterrupt;
+  pending?: PendingInterrupt[];
   mapper?: MapperState;
 }
 export interface SessionStore {

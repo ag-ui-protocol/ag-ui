@@ -216,6 +216,51 @@ export async function startFixture() {
         return;
       }
       if (/\[hang\]/.test(text)) return;
+      if (/\[(?:parallel|late)-permissions\]|\[parallel-mixed\]/.test(text)) {
+        const replies: string[] = [];
+        const ask = (index: number, kind: "permission" | "question") => {
+          const requestID = randomUUID();
+          const request =
+            kind === "permission"
+              ? {
+                  id: requestID,
+                  sessionID,
+                  permission: "read",
+                  patterns: [`file-${index}.txt`],
+                  always: [],
+                  metadata: {},
+                  tool: { messageID: id, callID: `approval-${index}` },
+                }
+              : {
+                  id: requestID,
+                  sessionID,
+                  questions: [
+                    {
+                      question: "Which color?",
+                      header: "Color",
+                      options: [{ label: "Blue", description: "Blue" }],
+                      custom: false,
+                    },
+                  ],
+                  tool: { messageID: id, callID: `question-${index}` },
+                };
+          pending.set(requestID, {
+            kind,
+            request,
+            complete: (answer) => {
+              replies.push(answer);
+              if (replies.length === 2) complete(replies.join(", "));
+            },
+          });
+          emit(`${kind}.asked`, request);
+        };
+        ask(1, "permission");
+        if (/\[late-permissions\]/.test(text))
+          setTimeout(() => ask(2, "permission"), 10);
+        else
+          ask(2, /\[parallel-mixed\]/.test(text) ? "question" : "permission");
+        return;
+      }
       const kind = /\[permission\]/.test(text)
         ? "permission"
         : /\[question\]/.test(text)

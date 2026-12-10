@@ -137,6 +137,54 @@ describe("SDK HTTP integration", () => {
       expect((await eventsFor(request)).at(-1)?.type).toBe("RUN_ERROR");
     },
   );
+  it.each(["[parallel-permissions]", "[late-permissions]", "[parallel-mixed]"])(
+    "answers every pending request for %s across restarts",
+    async (content) => {
+      const first = await eventsFor(input(content));
+      const firstInterrupts = (first.at(-1)!.outcome as any).interrupts;
+      expect(firstInterrupts).toHaveLength(1);
+      if (content !== "[late-permissions]")
+        expect(
+          (
+            await store.read(
+              sessionKey(context.owner, "thread", context.directory),
+            )
+          )?.pending,
+        ).toHaveLength(2);
+      if (content === "[late-permissions]")
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      bridge = makeBridge();
+      const second = await eventsFor({
+        ...input(),
+        resume: [
+          {
+            interruptId: firstInterrupts[0].id,
+            status: "resolved",
+            payload: { reply: "once" },
+          },
+        ],
+      });
+      const remaining = (second.at(-1)!.outcome as any).interrupts;
+      expect((second.at(-1)!.outcome as any).type).toBe("interrupt");
+      expect(remaining).toHaveLength(1);
+      expect(remaining[0].id).not.toBe(firstInterrupts[0].id);
+      bridge = makeBridge();
+      const third = await eventsFor({
+        ...input(),
+        resume: [
+          {
+            interruptId: remaining[0].id,
+            status: "resolved",
+            payload:
+              content === "[parallel-mixed]"
+                ? { answers: [["Blue"]] }
+                : { reply: "once" },
+          },
+        ],
+      });
+      expect(third.at(-1)?.outcome).toEqual({ type: "success" });
+    },
+  );
   it("validates question answers separately from permission decisions", async () => {
     const first = await eventsFor(input("[question]"));
     const interruptId = (first.at(-1)!.outcome as any).interrupts[0].id;
@@ -226,7 +274,7 @@ describe("SDK HTTP integration", () => {
     const first = await eventsFor(input("[permission]"));
     const key = sessionKey(context.owner, "thread", context.directory);
     const record = (await store.read(key))!;
-    record.pending!.expiresAt = new Date(0).toISOString();
+    record.pending![0].expiresAt = new Date(0).toISOString();
     await store.write(key, record);
     const interruptId = (first.at(-1)!.outcome as any).interrupts[0].id;
     expect(
@@ -245,7 +293,7 @@ describe("SDK HTTP integration", () => {
     await eventsFor(input("[permission]"));
     const key = sessionKey(context.owner, "thread", context.directory);
     const record = (await store.read(key))!;
-    record.pending!.expiresAt = new Date(0).toISOString();
+    record.pending![0].expiresAt = new Date(0).toISOString();
     await store.write(key, record);
     const next = input("New turn", "thread", "u2");
     next.messages.unshift(input().messages[0]);
