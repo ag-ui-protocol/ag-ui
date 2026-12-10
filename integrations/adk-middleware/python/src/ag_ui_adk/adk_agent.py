@@ -498,7 +498,8 @@ class ADKAgent:
 
                 - ``inject_a2ui_tool`` — opt in without the runtime flag; a string
                   also names the injected render tool to drop from the frontend
-                  tools.
+                  tools. ``False`` turns auto-injection off even when a request
+                  forwards the flag.
                 - ``default_catalog_id`` — catalog id stamped into auto-injected
                   surfaces (must match the host renderer's catalog).
                 - ``guidelines`` — ``{"composition_guide": ...}`` teaches the

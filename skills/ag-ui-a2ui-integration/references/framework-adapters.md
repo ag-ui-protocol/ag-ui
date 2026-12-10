@@ -19,6 +19,13 @@ choosing an implementation path.
   the framework adapter's A2UI tool factory or auto-injection path so the main
   agent calls `generate_a2ui` and a sub-agent streams `render_a2ui`.
 
+Auto-injection follows the `injectA2UITool` flag in `forwardedProps`. When an
+app serves an adapter from its own endpoint and passes the request body to
+`run()`, `forwardedProps` is client input, so any caller can turn the flag on.
+To keep `generate_a2ui` off for an agent, set the adapter's own
+`injectA2UITool` (`inject_a2ui_tool` in Python, `InjectA2UITool` in .NET) to
+`false`: an explicit backend `false` wins over a forwarded `true`.
+
 ## ADK
 
 AG-UI provides Python ADK middleware through `ag_ui_adk`.

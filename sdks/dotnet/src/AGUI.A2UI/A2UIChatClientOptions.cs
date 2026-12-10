@@ -11,8 +11,10 @@ namespace AGUI.A2UI;
 public sealed class A2UIChatClientOptions
 {
     /// <summary>
-    /// Gets whether to inject the <c>generate_a2ui</c> tool. The per-run forwarded
-    /// <c>injectA2UITool</c> flag wins when present; this value is the backend opt-in used only
+    /// Gets whether to inject the <c>generate_a2ui</c> tool. <see langword="false"/> turns
+    /// injection off even when the run forwards the <c>injectA2UITool</c> flag, since the
+    /// forwarded flag is client input when the agent is exposed directly. Otherwise the per-run
+    /// forwarded flag wins when present; <see langword="true"/> is the backend opt-in used only
     /// when the run forwards no flag, so a client-sent <see langword="false"/> still wins.
     /// <see langword="null"/> (the default) means <b>off</b>, matching the "no
     /// <c>injectA2UITool</c>, no injection" contract the sibling adapters share (ADK

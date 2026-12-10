@@ -627,6 +627,18 @@ def test_plan_runtime_false_disables_backend_override():
     assert plan is None
 
 
+def test_plan_backend_false_beats_forwarded_true():
+    # forwardedProps is client input when the agent is exposed directly, so an
+    # explicit backend opt-out wins over a forwarded True.
+    plan = plan_a2ui_injection(
+        model=_STUB_MODEL,
+        input=_plan_input(forwarded_props={"injectA2UITool": True}),
+        existing_tool_names=[],
+        config={"inject_a2ui_tool": False},
+    )
+    assert plan is None
+
+
 def test_plan_user_prevails_no_double_inject():
     # THE "USER PREVAILS" REQUIREMENT: explicit dev wiring wins.
     plan = plan_a2ui_injection(
