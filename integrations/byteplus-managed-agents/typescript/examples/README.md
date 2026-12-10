@@ -89,9 +89,20 @@ File persistence does **not** coordinate separate processes. Production deployme
 
 **Dojo Stop is asynchronous and does not detach the original run stream.** Chat/sidebar UI waits for native acknowledgement; failed submissions or lost responses show **Retry Stop** for the same thread/run, without automatic retry or fabricated cancellation. Concurrent submissions coalesce and foreign/stale scope is rejected. If delivery disconnects without a terminal event, **Stop disconnected run** retains the remote scope across UI remounts on the same agent instance, not a full-page reload. Retrying Stop does not resubmit a prompt, tool result, or approval; disconnected delivery cannot confirm native completion.
 
-After a Dojo-to-example transport failure, the runtime retains the authorized cancellation target for **one hour**, with at most **128 unresolved runs**. New runs cannot overwrite unresolved thread targets or evict them for capacity. A native terminal clears the target; an HTTP 202 does not. Recover native state before reusing an unresolved thread. Stream-close waits are bounded, but an injected transport must still dispose of its own resources.
+After a Dojo-to-example transport failure **without a terminal event**, the runtime retains the authorized cancellation target for **one hour**, with at most **128 unresolved runs**. New runs cannot overwrite unresolved thread targets or evict them for capacity. A matching `RUN_FINISHED` or streamed `RUN_ERROR` whose code is not `"abort"` clears the Dojo target; an HTTP 202 or local transport-error finalization does not. The example removes its active-run entry when the adapter stream completes or errors, not when HTTP delivery disconnects. Recover native state before reusing an unresolved thread. Stream-close waits are bounded, but an injected transport must still dispose of its own resources.
 
-**A definitively rejected request does not reserve an unresolved run.** The example marks known pre-admission HTTP errors with `code: "BYTEPLUS_REQUEST_REJECTED"`, including capacity rejection (503). Before any SSE event arrives, Dojo releases that scope so the same thread can retry. A bare status code, gateway error, lost response, or error after streaming begins does not prove rejection and retains the conservative Stop target. Custom endpoints must emit this code only when the request caused no run admission or native work.
+**A definitively rejected request does not reserve an unresolved run.** The example marks known pre-admission HTTP errors with `code: "BYTEPLUS_REQUEST_REJECTED"`, including capacity rejection (503). Custom endpoints must return this code in a JSON object with **`Content-Type: application/json`** and an HTTP error status (400-599). For example:
+
+```http
+HTTP/1.1 503 Service Unavailable
+Content-Type: application/json
+
+{"code":"BYTEPLUS_REQUEST_REJECTED","error":"Example run limit reached"}
+```
+
+Before any SSE event arrives, Dojo recognizes this rejection and releases the scope so the same thread can retry. The same JSON served as `text/plain` is **not recognized**: the client retains it as a string, so Dojo keeps the Stop target and blocks same-thread retry. Custom endpoints must emit this code only when the request caused no run admission or native work.
+
+Without a terminal event, a bare status code, unrecognized gateway response, lost response, or transport failure after streaming begins leaves acceptance or completion unknown and retains the conservative Stop target. This is distinct from a streamed non-abort `RUN_ERROR`, which clears the target as described above.
 
 Turn/Stop deadlines include startup binding lookup. Submitted cancellation requires the accepted interrupt's echo followed by current `end_turn` idle; later running/rescheduled status invalidates that acknowledgement. Unknown binding state is never treated as definitely unsubmitted merely because lookup stalls.
 
