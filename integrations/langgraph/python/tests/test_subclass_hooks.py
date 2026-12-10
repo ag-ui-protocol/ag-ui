@@ -204,6 +204,62 @@ class TestSubclassFanOut(unittest.TestCase):
         self.assertEqual(len(finished.outcome.interrupts), 2)
 
 
+class TestResumeMetadata(unittest.TestCase):
+    """ResumeEntry.metadata reaches the graph: always on the dict-shaped
+    values, and on a single resolved entry only when opted in."""
+
+    META = {"com.example": {"note": "hello"}}
+
+    def test_single_resolved_stays_bare_payload_by_default(self):
+        agent = make_agent()
+        entries = [ResumeEntry(interrupt_id="i1", status="resolved", payload={"approved": True}, metadata=self.META)]
+
+        cmd = agent._build_command_from_agui_resume(entries)
+        self.assertEqual(cmd.resume, {"approved": True})
+
+    def test_single_resolved_carries_metadata_when_opted_in(self):
+        agent = LangGraphAgent(name="test", graph=MagicMock(), resume_metadata=True)
+        entries = [ResumeEntry(interrupt_id="i1", status="resolved", payload={"approved": True}, metadata=self.META)]
+
+        cmd = agent._build_command_from_agui_resume(entries)
+        self.assertEqual(cmd.resume, {"status": "resolved", "payload": {"approved": True}, "metadata": self.META})
+
+    def test_opted_in_shape_is_stable_without_metadata(self):
+        agent = LangGraphAgent(name="test", graph=MagicMock(), resume_metadata=True)
+        entries = [ResumeEntry(interrupt_id="i1", status="resolved", payload="yes")]
+
+        cmd = agent._build_command_from_agui_resume(entries)
+        self.assertEqual(cmd.resume, {"status": "resolved", "payload": "yes", "metadata": None})
+
+    def test_single_cancelled_carries_metadata_when_sent(self):
+        agent = make_agent()
+        with_meta = agent._build_command_from_agui_resume(
+            [ResumeEntry(interrupt_id="i1", status="cancelled", payload=None, metadata=self.META)]
+        ).resume
+        without = agent._build_command_from_agui_resume(
+            [ResumeEntry(interrupt_id="i1", status="cancelled", payload=None)]
+        ).resume
+
+        self.assertEqual(with_meta, {DEFAULT_RESUME_SENTINEL_CANCELLED: True, "interrupt_id": "i1", "metadata": self.META})
+        self.assertEqual(without, {DEFAULT_RESUME_SENTINEL_CANCELLED: True, "interrupt_id": "i1"})
+
+    def test_resume_map_carries_metadata_per_entry_when_sent(self):
+        agent = make_agent()
+        entries = [
+            ResumeEntry(interrupt_id="i1", status="resolved", payload={"a": 1}, metadata=self.META),
+            ResumeEntry(interrupt_id="i2", status="cancelled", payload=None),
+        ]
+
+        resume_map = agent._build_command_from_agui_resume(entries).resume[DEFAULT_RESUME_SENTINEL_MAP]
+        self.assertEqual(resume_map["i1"], {"status": "resolved", "payload": {"a": 1}, "metadata": self.META})
+        self.assertEqual(resume_map["i2"], {"status": "cancelled", "payload": None})
+
+    def test_clone_keeps_the_flag(self):
+        agent = LangGraphAgent(name="test", graph=MagicMock(), resume_metadata=True)
+        self.assertTrue(agent.clone().resume_metadata)
+        self.assertFalse(make_agent().clone().resume_metadata)
+
+
 class TestSubclassResumeHook(unittest.TestCase):
     """Subclasses can override _build_command_from_agui_resume to produce
     framework-native resume shapes."""
