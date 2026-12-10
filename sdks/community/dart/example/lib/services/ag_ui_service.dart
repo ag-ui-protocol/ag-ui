@@ -59,9 +59,14 @@ class AgUiService {
     late final _ActiveRun active;
     late final StreamController<BaseEvent> output;
 
+    void removeRun() {
+      if (_runs.remove(active) && _runs.isEmpty) {
+        _emitStatus(ConnectionStatus.disconnected);
+      }
+    }
+
     void finish() {
-      _runs.remove(active);
-      _emitStatus(ConnectionStatus.disconnected);
+      removeRun();
       unawaited(output.close());
     }
 
@@ -105,7 +110,7 @@ class AgUiService {
           // explicit service.close() still observes the run's cleanup failure.
           debugPrint('Error stopping AG-UI run: $error');
         } finally {
-          _runs.remove(active);
+          removeRun();
         }
       },
       onPause: () => active.subscription?.pause(),

@@ -100,6 +100,20 @@ async function getFeatureFrontendFiles(featureId: string) {
 const integrationsFolderPath = "../../../integrations";
 const middlewaresFolderPath = "../../../middlewares";
 const sdksFolderPath = "../../../sdks";
+function getLangGraphPythonAgentFiles(agentId: string) {
+  const agentDir = path.join(
+    __dirname,
+    integrationsFolderPath,
+    "/langgraph/python/examples/agents",
+    agentId,
+  );
+  const files = [path.join(agentDir, "agent.py")];
+  if (agentId === "agentic_chat") {
+    files.push(path.join(agentDir, "fastapi.py"));
+  }
+  return files;
+}
+
 const agentFilesMapper: Record<
   string,
   (agentKeys: string[]) => Record<string, string[]>
@@ -184,6 +198,16 @@ const agentFilesMapper: Record<
         __dirname,
         integrationsFolderPath,
         `/mastra/typescript/examples/src/mastra/agents/agentic-chat.ts`,
+      ),
+      path.join(
+        __dirname,
+        integrationsFolderPath,
+        "/mastra/typescript/examples/src/mastra/index.ts",
+      ),
+      path.join(
+        __dirname,
+        integrationsFolderPath,
+        "/mastra/typescript/examples/src/mastra/run-guidance.ts",
       ),
     ],
     backend_tool_rendering: [
@@ -300,11 +324,7 @@ const agentFilesMapper: Record<
       (acc, agentId) => ({
         ...acc,
         [agentId]: [
-          path.join(
-            __dirname,
-            integrationsFolderPath,
-            `/langgraph/python/examples/agents/${agentId}/agent.py`,
-          ),
+          ...getLangGraphPythonAgentFiles(agentId),
           path.join(
             __dirname,
             integrationsFolderPath,
@@ -320,11 +340,7 @@ const agentFilesMapper: Record<
       (acc, agentId) => ({
         ...acc,
         [agentId]: [
-          path.join(
-            __dirname,
-            integrationsFolderPath,
-            `/langgraph/python/examples/agents/${agentId}/agent.py`,
-          ),
+          ...getLangGraphPythonAgentFiles(agentId),
           path.join(
             __dirname,
             integrationsFolderPath,
@@ -339,13 +355,7 @@ const agentFilesMapper: Record<
     return agentKeys.reduce(
       (acc, agentId) => ({
         ...acc,
-        [agentId]: [
-          path.join(
-            __dirname,
-            integrationsFolderPath,
-            `/langgraph/python/examples/agents/${agentId}/agent.py`,
-          ),
-        ],
+        [agentId]: getLangGraphPythonAgentFiles(agentId),
       }),
       {},
     );
@@ -512,6 +522,35 @@ const agentFilesMapper: Record<
             integrationsFolderPath,
             `/aws-strands/python/examples/server/api/${agentId}.py`,
           ),
+        ],
+      }),
+      {},
+    );
+  },
+  // Every harness demo is built in one file, from the plain demo beside it.
+  "aws-strands-harness": (agentKeys: string[]) => {
+    return agentKeys.reduce(
+      (acc, agentId) => ({
+        ...acc,
+        [agentId]: [
+          path.join(
+            __dirname,
+            integrationsFolderPath,
+            "/aws-strands/python/examples/server/harness.py",
+          ),
+          ...(agentId === "tool_approval"
+            ? []
+            : [
+                path.join(
+                  __dirname,
+                  integrationsFolderPath,
+                  `/aws-strands/python/examples/server/api/${
+                    agentId.startsWith("generative_ui_")
+                      ? "agentic_chat"
+                      : agentId
+                  }.py`,
+                ),
+              ]),
         ],
       }),
       {},
