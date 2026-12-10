@@ -31,7 +31,7 @@ defmodule AgUi.MixProject do
     [
       {:jason, "~> 1.4"},
       {:plug, "~> 1.14", optional: true},
-      {:phoenix, "~> 1.7", optional: true},
+      {:phoenix, "~> 1.7.24 or ~> 1.8.9", optional: true},
       {:phoenix_pubsub, "~> 2.1", optional: true},
       {:ex_doc, "~> 0.31", only: :dev, runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false}
