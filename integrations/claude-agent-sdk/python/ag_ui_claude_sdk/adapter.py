@@ -72,6 +72,7 @@ from .loopback_mcp import LoopbackMcpServer
 from .utils import recovery_user_messages
 from .recovery import unresolved_tool_uses, historical_tool_results, SessionBinding, RecoveryRun
 from .run_guidance import append_prompt, prepare_run_guidance
+from . import prompt_files
 
 logger = logging.getLogger(__name__)
 
@@ -355,6 +356,12 @@ class ClaudeAgentAdapter:
         recovery = None
         recovery_prompts = []
         loopback = None
+        # Options this run built, and the ones it handed to a SessionWorker. A
+        # worker removes its own prompt file when it ends; options that never
+        # reached one (an early return, an error, a cancellation, or the native
+        # path, whose process ends with the run) are released in ``finally``.
+        built_options = None
+        worker_options = None
 
         # Task tool calls with an AG-UI activity still open. ``_stream_claude_sdk``
         # fills this and drains it on every path it survives, but a timeout or an
@@ -374,6 +381,7 @@ class ClaudeAgentAdapter:
                 profile = binding.profile if binding else self._execution_profile
                 profile_options = await self._resolve_profile(profile) if self._resolve_profile else {}
                 options = self.build_options(input_data, thread_id=thread_id, profile_options=profile_options)
+                built_options = options
                 if self._run_guidance:
                     options.system_prompt = append_prompt(
                         options.system_prompt, guidance, cwd=options.cwd, refresh=True,
@@ -431,6 +439,7 @@ class ClaudeAgentAdapter:
                 restored_input = input_data.model_copy(update={'tools': [Tool.model_validate(tool) for tool in tools]})
                 options = self.build_options(restored_input, thread_id=thread_id, profile_options=profile_options,
                                              resolve_frontend_result=lambda name, args: recovery.resolve_frontend_result(name, args))
+                built_options = options
                 if self._run_guidance:
                     options.system_prompt = append_prompt(
                         options.system_prompt, guidance, cwd=options.cwd, refresh=True,
@@ -554,7 +563,9 @@ class ClaudeAgentAdapter:
             if entry is None:
                 if recovery is None:
                     options = self.build_options(input_data, thread_id=thread_id)
+                    built_options = options
                 worker = SessionWorker(thread_id, options)
+                worker_options = options
                 await worker.start()
                 # ``active_runs`` is a refcount of in-flight run() invocations
                 # sharing this worker. A plain ``active`` bool wedged on
@@ -740,6 +751,8 @@ class ClaudeAgentAdapter:
                     finally:
                         await loopback.close()
             finally:
+                if built_options is not None and built_options is not worker_options:
+                    prompt_files.release(built_options)
                 self._per_run_result.pop(result_key, None)
                 run_lock.release()
                 self._evict_memory_bindings()
@@ -835,11 +848,20 @@ class ClaudeAgentAdapter:
             addendum = build_state_context_addendum(input_data)
             if addendum:
                 base = merged_kwargs.get("system_prompt")
-                # A dict prompt (preset, custom or file) is extended in its own
-                # field; formatting it into a string would send its settings
-                # to Claude as text and drop the preset.
-                if self._run_guidance or isinstance(base, dict):
-                    merged_kwargs["system_prompt"] = append_prompt(base, addendum, cwd=merged_kwargs.get("cwd"))
+                cwd = merged_kwargs.get("cwd")
+                if self._run_guidance:
+                    merged_kwargs["system_prompt"] = append_prompt(base, addendum, cwd=cwd)
+                elif isinstance(base, dict) and base.get("type") == "file":
+                    # Keep a prompt file a file: as one --system-prompt argument
+                    # the combined text could pass Linux's 128 KiB limit on a
+                    # single argument and stop the CLI from starting.
+                    combined = append_prompt(base, addendum, cwd=cwd)["prompt"]
+                    merged_kwargs["system_prompt"] = prompt_files.materialize(combined)
+                elif isinstance(base, dict):
+                    # A preset or custom prompt is extended in its own field;
+                    # formatting it into a string would send its settings to
+                    # Claude as text and drop the preset.
+                    merged_kwargs["system_prompt"] = append_prompt(base, addendum, cwd=cwd)
                 else:
                     merged_kwargs["system_prompt"] = f"{base}\n\n{addendum}" if base else addendum
                 logger.debug(f"Appended state/context ({len(addendum)} chars) to system_prompt")

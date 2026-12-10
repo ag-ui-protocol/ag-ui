@@ -8,11 +8,16 @@ We also test ``run()`` error handling by injecting a fake SessionWorker, and
 ``build_options`` merging behavior.
 """
 
+import asyncio
 import json
+import os
+from pathlib import Path
 
 import pytest
 
-from ag_ui.core import PROTOCOL_VERSION, Context, EventType
+from ag_ui.core import PROTOCOL_VERSION, Context, EventType, RunAgentInput
+from ag_ui_claude_sdk import prompt_files
+from ag_ui_claude_sdk.session import SessionWorker
 from ag_ui_claude_sdk.adapter import ClaudeAgentAdapter
 from ag_ui_claude_sdk.config import STATE_MANAGEMENT_TOOL_FULL_NAME, AG_UI_MCP_SERVER_NAME
 
@@ -600,9 +605,113 @@ class TestBuildOptions:
         )
         inp = make_input(context=[Context(description="Person", value="Ada")])
         opts = adapter.build_options(inp)
-        assert opts.system_prompt["prompt"].startswith("FROM FILE")
-        assert "- Person: Ada" in opts.system_prompt["prompt"]
-        assert "'type'" not in opts.system_prompt["prompt"]
+        # Still a file, so a long prompt never becomes one command-line argument.
+        assert opts.system_prompt["type"] == "file"
+        written = opts.system_prompt["path"]
+        assert os.path.isabs(written)
+        assert written != str(tmp_path / "prompt.md")
+        text = Path(written).read_text(encoding="utf-8")
+        assert text.startswith("FROM FILE")
+        assert "- Person: Ada" in text
+        assert "'type'" not in text
+        assert (tmp_path / "prompt.md").read_text(encoding="utf-8") == "FROM FILE"
+        prompt_files.release(opts)
+        assert not os.path.exists(written)
+
+    def test_caller_prompt_file_is_never_released(self, tmp_path):
+        source = tmp_path / "prompt.md"
+        source.write_text("MINE", encoding="utf-8")
+        adapter = ClaudeAgentAdapter(name="t", options={"system_prompt": {"type": "file", "path": str(source)}})
+        opts = adapter.build_options()
+        prompt_files.release(opts)
+        assert source.read_text(encoding="utf-8") == "MINE"
+
+    def test_state_appended_to_preset_keeps_callers_append(self, make_input):
+        adapter = ClaudeAgentAdapter(
+            name="t",
+            options={"system_prompt": {"type": "preset", "preset": "claude_code", "append": "CALLER TEXT"}},
+        )
+        opts = adapter.build_options(make_input(state={"count": 1}))
+        assert opts.system_prompt["type"] == "preset"
+        assert opts.system_prompt["preset"] == "claude_code"
+        assert opts.system_prompt["append"].startswith("CALLER TEXT")
+        assert "Current Shared State" in opts.system_prompt["append"]
+
+
+class TestPromptFileLifecycle:
+    """A prompt file the adapter wrote is removed when the worker that reads it ends."""
+
+    @staticmethod
+    def _written(tmp_path):
+        (tmp_path / "prompt.md").write_text("FROM FILE", encoding="utf-8")
+        adapter = ClaudeAgentAdapter(
+            name="t",
+            options={"cwd": str(tmp_path), "system_prompt": {"type": "file", "path": "prompt.md"}},
+        )
+        inp = RunAgentInput(thread_id="t", run_id="r", messages=[], tools=[], state=None,
+                            context=[Context(description="Person", value="Ada")], forwarded_props={})
+        opts = adapter.build_options(inp)
+        assert os.path.exists(opts.system_prompt["path"])
+        return opts
+
+    @staticmethod
+    def _client(monkeypatch, connect):
+        import claude_agent_sdk
+
+        class Client:
+            def __init__(self, options):
+                self.options = options
+
+            async def connect(self):
+                await connect()
+
+            async def disconnect(self):
+                pass
+
+        monkeypatch.setattr(claude_agent_sdk, "ClaudeSDKClient", Client)
+
+    @pytest.mark.asyncio
+    async def test_removed_on_stop(self, tmp_path, monkeypatch):
+        async def connect():
+            pass
+
+        self._client(monkeypatch, connect)
+        opts = self._written(tmp_path)
+        worker = SessionWorker("t", opts)
+        await worker.start()
+        assert os.path.exists(opts.system_prompt["path"])
+        await worker.stop()
+        assert not os.path.exists(opts.system_prompt["path"])
+
+    @pytest.mark.asyncio
+    async def test_removed_when_start_fails(self, tmp_path, monkeypatch):
+        async def connect():
+            raise RuntimeError("CLI did not start")
+
+        self._client(monkeypatch, connect)
+        opts = self._written(tmp_path)
+        worker = SessionWorker("t", opts)
+        await worker.start()
+        await asyncio.wait({worker._task})
+        assert not os.path.exists(opts.system_prompt["path"])
+
+    @pytest.mark.asyncio
+    async def test_removed_on_cancellation(self, tmp_path, monkeypatch):
+        started = asyncio.Event()
+
+        async def connect():
+            started.set()
+            await asyncio.Event().wait()
+
+        self._client(monkeypatch, connect)
+        opts = self._written(tmp_path)
+        worker = SessionWorker("t", opts)
+        await worker.start()
+        await started.wait()
+        worker._task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker._task
+        assert not os.path.exists(opts.system_prompt["path"])
 
     # ── Item 6: forwarded prop that isn't a valid ClaudeAgentOptions kwarg ──
     def test_forwarded_prop_invalid_kwarg_does_not_crash(self, make_input):
