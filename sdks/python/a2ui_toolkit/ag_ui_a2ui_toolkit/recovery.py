@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 from typing import Any, Callable, Optional
 
-from .validate import validate_a2ui_components
+from .validate import A2UIValidateHook, validate_a2ui_components
 
 # Default attempt cap (initial try + retries). Configurable per call.
 MAX_A2UI_ATTEMPTS = 3
@@ -70,6 +70,7 @@ def run_a2ui_generation_with_recovery(
     invoke_subagent: Callable[[str, int], Optional[dict[str, Any]]],
     build_envelope: Callable[[dict[str, Any]], str],
     catalog: Optional[dict[str, Any]] = None,
+    validate: Optional[A2UIValidateHook] = None,
     config: Optional[dict[str, Any]] = None,
     on_attempt: Optional[Callable[[dict[str, Any]], None]] = None,
 ) -> dict[str, Any]:
@@ -77,7 +78,9 @@ def run_a2ui_generation_with_recovery(
 
     Returns ``{"envelope", "attempts", "ok"}``: the validated operations envelope
     on success, or a structured ``a2ui_recovery_exhausted`` envelope once the cap
-    is hit. Never retries an attempt whose components validated.
+    is hit. Never retries an attempt whose components validated. ``validate``
+    is passed to ``validate_a2ui_components``; its errors are fed back to the
+    sub-agent like built-in ones.
     """
     max_attempts = (config or {}).get("maxAttempts", MAX_A2UI_ATTEMPTS)
     attempts: list[dict[str, Any]] = []
@@ -107,7 +110,7 @@ def run_a2ui_generation_with_recovery(
         components = raw_components if isinstance(raw_components, list) else []
         raw_data = args.get("data")
         data = raw_data if isinstance(raw_data, dict) else {}
-        result = validate_a2ui_components(components=components, data=data, catalog=catalog)
+        result = validate_a2ui_components(components=components, data=data, catalog=catalog, validate=validate)
         record = {"attempt": attempt, "ok": result["valid"], "errors": result["errors"]}
         attempts.append(record)
         if on_attempt:

@@ -9,12 +9,17 @@ machine-readable errors the recovery loop can feed back to the sub-agent.
 
 from __future__ import annotations
 
-from typing import Any, Optional
+import inspect
+from typing import Any, Callable, Optional
 
 # A validation error is a plain dict: {"code", "path", "message"} — JSON-friendly
 # so it can ride straight into a prompt / event payload.
 A2UIValidationError = dict[str, str]
 ValidateA2UIResult = dict[str, Any]  # {"valid": bool, "errors": list[A2UIValidationError]}
+# A consumer check run after the built-in checks pass. Called with
+# ``{"components", "data"}``; returns ``None``/``[]`` to accept, or a message, a
+# ``{"code"?, "path"?, "message"}`` issue, or a list of either to reject.
+A2UIValidateHook = Callable[[dict[str, Any]], Any]
 
 
 def _is_object(v: Any) -> bool:
@@ -221,6 +226,7 @@ def validate_a2ui_components(
     data: Optional[dict[str, Any]] = None,
     catalog: Optional[dict[str, Any]] = None,
     validate_bindings: bool = True,
+    validate: Optional[A2UIValidateHook] = None,
 ) -> ValidateA2UIResult:
     """Validate a flat A2UI v0.9 component array.
 
@@ -229,6 +235,14 @@ def validate_a2ui_components(
     against ``data``; relative template paths (``name``) are left alone — they
     resolve per-item inside a repeated template and flagging them would produce
     false positives (and spurious retries).
+
+    ``validate`` is an extra check run only when every built-in check passes
+    (e.g. prop values against a renderer's own catalog schemas). A message is
+    reported with code ``custom_validation_failed`` at path ``components``; an
+    issue dict keeps its own ``code``/``path``. A raised exception rejects with
+    its message. Must be synchronous: an awaitable rejects with ``validate must
+    be synchronous``. May be called more than once per payload, so keep it free
+    of side effects.
     """
     errors: list[A2UIValidationError] = []
 
@@ -291,4 +305,35 @@ def validate_a2ui_components(
     if not any(_is_object(c) and c.get("id") == "root" for c in components):
         errors.append({"code": "no_root", "path": "components", "message": "No component has id 'root'"})
 
+    # Structural failures win: the hook only sees a tree the built-in checks accept.
+    if not errors and validate is not None:
+        errors.extend(_run_validate_hook(validate, {"components": components, "data": data}))
+
     return {"valid": len(errors) == 0, "errors": errors}
+
+
+def _run_validate_hook(validate: A2UIValidateHook, hook_input: dict[str, Any]) -> list[A2UIValidationError]:
+    """Run a consumer hook, normalising its result (or exception) into validation errors. Fails closed."""
+    try:
+        result = validate(hook_input)
+    except Exception as error:  # noqa: BLE001 — any failure of the hook rejects the payload
+        result = str(error) or "A2UI validate hook threw"
+    if inspect.isawaitable(result):
+        if inspect.iscoroutine(result):
+            result.close()  # never awaited; closing avoids a "never awaited" warning
+        result = "validate must be synchronous"
+    issues = [] if result is None else result if isinstance(result, list) else [result]
+    errors: list[A2UIValidationError] = []
+    for issue in issues:
+        if isinstance(issue, str):
+            issue = {"message": issue}
+        if not _is_object(issue) or not issue.get("message"):
+            continue
+        errors.append(
+            {
+                "code": issue.get("code") or "custom_validation_failed",
+                "path": issue.get("path") or "components",
+                "message": str(issue["message"]),
+            }
+        )
+    return errors

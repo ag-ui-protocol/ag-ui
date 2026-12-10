@@ -1,5 +1,5 @@
-import { describe, it, expect } from "vitest";
-import { validateA2UIComponents } from "../validate";
+import { describe, it, expect, vi } from "vitest";
+import { validateA2UIComponents, type A2UIValidateHook } from "../validate";
 
 // A minimal inline JSON-Schema catalog mirroring the middleware's
 // A2UIInlineCatalogSchema: components keyed by name, each a JSON Schema whose
@@ -342,5 +342,75 @@ describe("frontend allOf catalog constraints", () => {
       } } },
     });
     expect(result.errors).toEqual([{ code: "missing_required_prop", path: "components[0].label", message: "Component 'Metric' (index 0) is missing required prop 'label'" }]);
+  });
+});
+
+describe("validateA2UIComponents — validate hook", () => {
+  const text = (variant: string) => [{ id: "root", component: "Text", text: "Hi", variant }];
+
+  it("rejects with a string, mapped to custom_validation_failed at path 'components'", () => {
+    const result = validateA2UIComponents({ components: text("body1"), validate: () => "variant 'body1' is not allowed" });
+    expect(result).toEqual({
+      valid: false,
+      errors: [{ code: "custom_validation_failed", path: "components", message: "variant 'body1' is not allowed" }],
+    });
+  });
+
+  it("keeps the path and code of issue objects", () => {
+    const result = validateA2UIComponents({
+      components: text("body1"),
+      validate: () => [
+        { path: "/components/0/variant", message: "Invalid enum value" },
+        { code: "missing_required_prop", message: "needs a label" },
+      ],
+    });
+    expect(result.errors).toEqual([
+      { code: "custom_validation_failed", path: "/components/0/variant", message: "Invalid enum value" },
+      { code: "missing_required_prop", path: "components", message: "needs a label" },
+    ]);
+  });
+
+  it.each([
+    ["undefined", () => undefined],
+    ["null", () => null],
+    ["an empty list", () => []],
+  ])("passes when the hook returns %s", (_, validate) => {
+    expect(validateA2UIComponents({ components: text("body"), validate })).toEqual({ valid: true, errors: [] });
+  });
+
+  it("receives the components and data", () => {
+    const validate = vi.fn(() => undefined);
+    validateA2UIComponents({ components: text("body"), data: { a: 1 }, validate });
+    expect(validate).toHaveBeenCalledWith({ components: text("body"), data: { a: 1 } });
+  });
+
+  it("is not called when a built-in check fails", () => {
+    const validate = vi.fn(() => "never");
+    const result = validateA2UIComponents({ components: [{ id: "x", component: "Text" }], validate });
+    expect(validate).not.toHaveBeenCalled();
+    expect(result.errors.map((e) => e.code)).toEqual(["no_root"]);
+  });
+
+  it("rejects with the message of a thrown error", () => {
+    const result = validateA2UIComponents({
+      components: text("body"),
+      validate: () => {
+        throw new Error("Invalid enum value");
+      },
+    });
+    expect(result.errors).toEqual([{ code: "custom_validation_failed", path: "components", message: "Invalid enum value" }]);
+  });
+
+  it("rejects a hook that returns a promise, without an unhandled rejection", () => {
+    const rejected = Promise.reject(new Error("async"));
+    const catchSpy = vi.spyOn(rejected, "then");
+    const result = validateA2UIComponents({
+      components: text("body"),
+      validate: (() => rejected) as unknown as A2UIValidateHook,
+    });
+    expect(result.errors).toEqual([
+      { code: "custom_validation_failed", path: "components", message: "validate must be synchronous" },
+    ]);
+    expect(catchSpy).toHaveBeenCalled();
   });
 });

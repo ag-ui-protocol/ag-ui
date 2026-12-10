@@ -1,3 +1,9 @@
+import type {
+  A2UIValidateHookInput,
+  A2UIValidateHookResult,
+} from "@ag-ui/a2ui-toolkit";
+import type { A2UIProtocolVersion } from "./protocol";
+
 /**
  * A2UI v0.9 inline catalog schema.
  * Matches the structure defined by the A2UI specification (basic_catalog.json).
@@ -120,6 +126,55 @@ export interface A2UIMiddlewareConfig {
    * streamed args, then to the v0.9 basic catalog.
    */
   defaultCatalogId?: string;
+
+  /**
+   * Extra validation for A2UI render calls, run after the built-in checks
+   * pass. The built-in checks are structural (ids, root, child references,
+   * bindings and, with a catalog, unknown components and missing required
+   * props); use this hook for anything else the renderer enforces, such as
+   * prop values against the catalog's own schemas.
+   *
+   * Return one or more messages or `{ code?, path?, message }` issues to
+   * reject the call, or nothing to accept it. A message is reported with code
+   * `custom_validation_failed` at path `components`; an issue keeps its own
+   * path (e.g. a renderer's `/components/1/variant`). A thrown error rejects
+   * the call with its message, so a renderer-side processor that throws on
+   * invalid input can be called as is.
+   *
+   * A rejected call is handled like a call that fails the built-in checks:
+   * its components are not painted, the surface activity shows the failure,
+   * and the synthetic tool result is
+   * `{ status: "failed", code: "a2ui_render_failed", error, errors }`, so the
+   * model can correct itself.
+   *
+   * The hook is passed to the toolkit's `validateA2UIComponents` wherever the
+   * middleware calls it: when a streamed call's `components` array closes
+   * (`data` is still `undefined`), and on the complete arguments before the
+   * tool result is chosen. It can be called more than once for the same call,
+   * so keep it free of side effects. A rejection at the first point stands
+   * even if the complete call passes. Tool results that already carry
+   * `a2ui_operations` are not validated, by the hook or by the built-in
+   * checks. Synchronous by design, because both points sit inside the
+   * synchronous event stream: a returned promise rejects the call.
+   *
+   * A hook typed as the toolkit's `A2UIValidateHook` (components and data
+   * only) fits here and in the A2UI tool's recovery loop
+   * (`runA2UIGenerationWithRecovery({ validate })`); pass it to both so the
+   * retry decision and the paint gate agree.
+   */
+  validate?: (input: A2UIValidateInput) => A2UIValidateHookResult;
+}
+
+/**
+ * The render call passed to {@link A2UIMiddlewareConfig.validate}.
+ */
+export interface A2UIValidateInput extends A2UIValidateHookInput {
+  /** Surface the call renders into */
+  surfaceId: string;
+  /** Catalog the middleware uses for this surface */
+  catalogId: string;
+  /** A2UI protocol version the middleware labels this surface's operations with */
+  protocolVersion: A2UIProtocolVersion;
 }
 
 /**

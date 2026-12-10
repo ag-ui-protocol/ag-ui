@@ -24,7 +24,8 @@ export interface A2UIValidationError {
     | "missing_required_prop"
     | "unresolved_child"
     | "child_cycle"
-    | "unresolved_binding";
+    | "unresolved_binding"
+    | "custom_validation_failed";
   /** A JSON-pointer-ish locator, e.g. `components[2].component`. */
   path: string;
   /** Human/LLM-readable description (fed back to the sub-agent on retry). */
@@ -44,6 +45,38 @@ export interface A2UIValidationCatalog {
   components: Record<string, { required?: string[]; properties?: Record<string, unknown>; [k: string]: unknown }>;
 }
 
+/**
+ * One failure reported by a {@link ValidateA2UIInput.validate} hook. `code`
+ * defaults to `"custom_validation_failed"` and `path` to `"components"`; a path
+ * supplied by the hook (e.g. a renderer's JSON pointer `/components/1/variant`)
+ * is kept as is.
+ */
+export interface A2UIValidationIssue {
+  code?: A2UIValidationError["code"];
+  path?: string;
+  message: string;
+}
+
+/** What a {@link ValidateA2UIInput.validate} hook may return: nothing, an empty list or `null` accepts. */
+export type A2UIValidateHookResult =
+  | string
+  | string[]
+  | A2UIValidationIssue
+  | A2UIValidationIssue[]
+  | null
+  | undefined
+  | void;
+
+/** The component tree passed to a {@link ValidateA2UIInput.validate} hook. */
+export interface A2UIValidateHookInput {
+  components: Array<Record<string, unknown>>;
+  /** The data model; `undefined` where it is not known yet (e.g. the middleware's paint gate). */
+  data?: Record<string, unknown>;
+}
+
+/** A consumer-supplied check run after the built-in checks pass. */
+export type A2UIValidateHook = (input: A2UIValidateHookInput) => A2UIValidateHookResult;
+
 export interface ValidateA2UIInput {
   components: Array<Record<string, unknown>>;
   /** The surface's data model; used to resolve absolute binding paths. */
@@ -58,6 +91,16 @@ export interface ValidateA2UIInput {
    * full validation (bindings included) once the complete args arrive.
    */
   validateBindings?: boolean;
+  /**
+   * Extra check run only when every built-in check passes, e.g. prop values
+   * against a renderer's own catalog schemas, which the built-in checks do not
+   * cover. Return messages or {@link A2UIValidationIssue}s to reject; return
+   * nothing to accept. A thrown error rejects with its message, so a renderer
+   * that throws on invalid input can be called as is. Must be synchronous: a
+   * returned promise rejects with `validate must be synchronous`. May be called
+   * more than once for the same payload, so keep it free of side effects.
+   */
+  validate?: A2UIValidateHook;
 }
 
 /** Does `path` (absolute, e.g. `/items/0/name`) resolve in `data`? */
@@ -211,7 +254,40 @@ export function validateA2UIComponents(input: ValidateA2UIInput): ValidateA2UIRe
     errors.push({ code: "no_root", path: "components", message: "No component has id 'root'" });
   }
 
+  // Structural failures win: the hook only sees a tree the built-in checks accept.
+  if (errors.length === 0 && input.validate) {
+    errors.push(...runValidateHook(input.validate, { components, data }));
+  }
+
   return { valid: errors.length === 0, errors };
+}
+
+/** Run a consumer hook, normalising its result (or throw) into validation errors. Fails closed. */
+function runValidateHook(validate: A2UIValidateHook, input: A2UIValidateHookInput): A2UIValidationError[] {
+  let result: A2UIValidateHookResult | PromiseLike<unknown>;
+  try {
+    result = validate(input);
+  } catch (error) {
+    result = (error instanceof Error ? error.message : String(error)) || "A2UI validate hook threw";
+  }
+  if (isThenable(result)) {
+    // Keep a rejecting async hook from surfacing as an unhandled rejection.
+    Promise.resolve(result).catch(() => {});
+    result = "validate must be synchronous";
+  }
+  const issues: Array<string | A2UIValidationIssue> = result == null ? [] : Array.isArray(result) ? result : [result];
+  return issues
+    .map((issue) => (typeof issue === "string" ? { message: issue } : issue))
+    .filter((issue) => issue && issue.message)
+    .map((issue) => ({
+      code: issue.code ?? "custom_validation_failed",
+      path: issue.path ?? "components",
+      message: String(issue.message),
+    }));
+}
+
+function isThenable(v: unknown): v is PromiseLike<unknown> {
+  return typeof (v as PromiseLike<unknown> | null)?.then === "function";
 }
 
 /**

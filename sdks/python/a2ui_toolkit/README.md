@@ -19,6 +19,34 @@ binding + invoke. Nothing in this package depends on any agent framework.
 - Output wrappers: `assemble_ops`, `wrap_as_operations_envelope`,
   `wrap_error_envelope`
 
+## Custom validation
+
+`validate_a2ui_components` checks structure only (ids, `root`, child references,
+bindings and, with a catalog, unknown components and missing required props).
+Pass `validate=` to add a check of your own, such as prop values against the
+renderer's catalog schemas. It runs only when every built-in check passes and
+is called with `{"components", "data"}`:
+
+```python
+def validate(payload):
+    return [
+        {"path": f"/components/{i}/variant", "message": "'body1' is not a Text variant"}
+        for i, c in enumerate(payload["components"])
+        if c.get("component") == "Text" and c.get("variant") == "body1"
+    ]
+
+validate_a2ui_components(components=components, data=data, catalog=catalog, validate=validate)
+```
+
+Return `None` or `[]` to accept. To reject, return a message, an issue dict
+`{"code"?, "path"?, "message"}`, or a list of either. A message becomes
+`{"code": "custom_validation_failed", "path": "components", "message": ...}`;
+an issue keeps its own `path` and `code`. A raised exception rejects with its
+message. The hook must be synchronous (an awaitable rejects with
+`validate must be synchronous`) and may be called more than once for the same
+payload, so keep it free of side effects. `run_a2ui_generation_with_recovery`
+takes the same `validate=` and feeds its errors back to the sub-agent.
+
 ## See also
 
 The TypeScript counterpart lives in

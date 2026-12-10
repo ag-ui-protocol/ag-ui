@@ -6,7 +6,9 @@ languages stay aligned on what counts as a valid A2UI surface (OSS-162).
 
 from __future__ import annotations
 
+import gc
 import unittest
+import warnings
 
 from ag_ui_a2ui_toolkit import validate_a2ui_components
 
@@ -265,6 +267,79 @@ class TestBindings(unittest.TestCase):
         r = validate_a2ui_components(components=valid_components(), data={}, catalog=CATALOG, validate_bindings=False)
         self.assertNotIn("unresolved_binding", codes(r))
         self.assertTrue(r["valid"])
+
+
+def _text(variant):
+    return [{"id": "root", "component": "Text", "text": "Hi", "variant": variant}]
+
+
+class TestValidateHook(unittest.TestCase):
+    def test_string_maps_to_custom_validation_failed(self):
+        r = validate_a2ui_components(components=_text("body1"), validate=lambda _: "variant 'body1' is not allowed")
+        self.assertEqual(
+            r,
+            {
+                "valid": False,
+                "errors": [
+                    {"code": "custom_validation_failed", "path": "components", "message": "variant 'body1' is not allowed"}
+                ],
+            },
+        )
+
+    def test_issue_objects_keep_path_and_code(self):
+        r = validate_a2ui_components(
+            components=_text("body1"),
+            validate=lambda _: [
+                {"path": "/components/0/variant", "message": "Invalid enum value"},
+                {"code": "missing_required_prop", "message": "needs a label"},
+            ],
+        )
+        self.assertEqual(
+            r["errors"],
+            [
+                {"code": "custom_validation_failed", "path": "/components/0/variant", "message": "Invalid enum value"},
+                {"code": "missing_required_prop", "path": "components", "message": "needs a label"},
+            ],
+        )
+
+    def test_passes_on_none_or_empty_list(self):
+        for result in (None, []):
+            r = validate_a2ui_components(components=_text("body"), validate=lambda _, result=result: result)
+            self.assertEqual(r, {"valid": True, "errors": []})
+
+    def test_receives_components_and_data(self):
+        seen = []
+        validate_a2ui_components(components=_text("body"), data={"a": 1}, validate=seen.append)
+        self.assertEqual(seen, [{"components": _text("body"), "data": {"a": 1}}])
+
+    def test_not_called_when_a_built_in_check_fails(self):
+        seen = []
+        r = validate_a2ui_components(components=[{"id": "x", "component": "Text"}], validate=seen.append)
+        self.assertEqual(seen, [])
+        self.assertEqual([e["code"] for e in r["errors"]], ["no_root"])
+
+    def test_raised_exception_rejects_with_its_message(self):
+        def boom(_):
+            raise ValueError("Invalid enum value")
+
+        r = validate_a2ui_components(components=_text("body"), validate=boom)
+        self.assertEqual(
+            r["errors"], [{"code": "custom_validation_failed", "path": "components", "message": "Invalid enum value"}]
+        )
+
+    def test_awaitable_rejects_without_never_awaited_warning(self):
+        async def hook(_):
+            return None
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            r = validate_a2ui_components(components=_text("body"), validate=hook)
+            gc.collect()
+        self.assertEqual([str(w.message) for w in caught], [])
+        self.assertEqual(
+            r["errors"],
+            [{"code": "custom_validation_failed", "path": "components", "message": "validate must be synchronous"}],
+        )
 
 
 if __name__ == "__main__":

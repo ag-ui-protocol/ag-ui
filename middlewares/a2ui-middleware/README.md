@@ -72,6 +72,89 @@ recovery loop regenerates it. Protocol-neutral components paint under either
 catalog. With `injectA2UITool`, the injected tool description and usage guide
 are written for the declared protocol as well.
 
+## Custom render validation
+
+The built-in check of a render call is structural: component ids, the `root`
+component, child references, bindings and, when a catalog is known, unknown
+components and missing required props. It does not check prop values. A
+renderer that validates values against its catalog (for example an enum such as
+a `Text` `variant`) can still reject a call the middleware reported as
+`rendered`, and the model never learns about it.
+
+Pass `validate` to add your own check. The middleware hands it to the toolkit's
+`validateA2UIComponents`, which runs it after the built-in checks pass, on every
+render call the middleware tracks, in the first run and in every continuation
+round. Return nothing to accept the call. To reject it, return a message, an
+issue `{ code?, path?, message }`, or a list of either. A message is reported
+with code `custom_validation_failed` at path `components`; an issue keeps its
+own path. A thrown error also rejects the call, with its message. A rejected
+call is handled like any other invalid attempt: it is not painted, its activity
+shows the failure, and the model receives
+`{ "status": "failed", "code": "a2ui_render_failed", "error": ..., "errors": [...] }`
+so it can correct itself.
+
+The hook runs when a streamed call's `components` array closes (`data` is
+still `undefined` then) and again on the complete arguments. It can be called
+more than once for the same call, so keep it free of side effects. A rejection
+at the first point stands even if the complete call passes, and the model
+receives those errors. The hook must be synchronous: a returned promise rejects
+the call with `validate must be synchronous`. Tool results that already carry
+`a2ui_operations` are not validated, by the hook or by the built-in checks.
+
+A hook typed as the toolkit's `A2UIValidateHook` (components and data only)
+also fits `runA2UIGenerationWithRecovery({ validate })`. Pass the same check to
+the A2UI tool's recovery loop and to the middleware, so the tool retries exactly
+the calls the middleware would refuse to paint.
+
+To check calls against the same catalog code as the renderer, you can process
+them with `@a2ui/web_core` on the server (not a dependency of this package):
+
+```ts
+import { A2UIMiddleware } from "@ag-ui/a2ui-middleware";
+import { MessageProcessor } from "@a2ui/web_core/processing";
+import { basicCatalog } from "@a2ui/web_core/v0_9/basic_catalog";
+
+const middleware = new A2UIMiddleware({
+  // A catalog id the processor below (and the renderer) registers.
+  defaultCatalogId: basicCatalog.id,
+  validate: ({ surfaceId, catalogId, protocolVersion, components, data }) => {
+    const version = protocolVersion;
+    // A new processor per call keeps calls independent of each other.
+    return new MessageProcessor([basicCatalog])
+      .processMessagesWithErrors([
+        { version, createSurface: { surfaceId, catalogId } },
+        { version, updateComponents: { surfaceId, components } },
+        ...(data === undefined
+          ? []
+          : [
+              {
+                version,
+                updateDataModel: { surfaceId, path: "/", value: data },
+              },
+            ]),
+      ])
+      .map(({ error }) => ({ path: error.path, message: error.message }));
+  },
+});
+```
+
+With this hook (`@a2ui/web_core` 0.15), a `Text` with `variant: "body1"` fails
+with path `/components/0/variant` and the message
+`Validation failed for component 'Text' (root): variant: Invalid enum value. Expected h1 | h2 | h3 | h4 | h5 | caption | body, received 'body1'`,
+and the model's next attempt can fix it.
+
+Two things to keep in step with the renderer:
+
+- Register the same catalogs the renderer registers, under the same ids. The
+  `catalogId` passed to the hook is the one the middleware puts on the surface;
+  if the processor does not know it, every call fails with `Catalog not found`.
+  The middleware's fallback id for v0.9 is not the id `@a2ui/web_core` 0.15
+  gives its basic catalog, hence `defaultCatalogId` above.
+- `@a2ui/web_core` rejects props a component's schema does not define
+  (`Unrecognized key(s) in object`). If your renderer drops unknown props
+  instead, strip them from `components` before processing, or the hook rejects
+  calls the renderer would draw.
+
 ## Final results and painted activities
 
 A tool result carrying `a2ui_operations` is resolved against what is already
