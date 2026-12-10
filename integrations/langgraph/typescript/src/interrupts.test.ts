@@ -377,6 +377,10 @@ describe("keyLegacyResumeValue", () => {
     });
   });
 
+  it("keys a literal null answer to the one open interrupt", () => {
+    expect(keyLegacyResumeValue(null, [ID])).toEqual({ [ID]: null });
+  });
+
   it("keeps a value already keyed by LangGraph ids", () => {
     const keyed = { [ID]: null };
     expect(keyLegacyResumeValue(keyed, [ID])).toBe(keyed);

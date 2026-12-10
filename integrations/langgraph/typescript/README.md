@@ -80,8 +80,10 @@ interrupt id. Each `interrupt()` call gets its own entry:
 - **`cancelled` entry** → `interrupt()` returns the sentinel
   `{"__agui_cancelled__": true, "interrupt_id": "..."}`.
   Your graph should branch on this key.
-- **Partial answers** → interrupts with no entry stay pending, and the run
-  ends interrupted again so the client can answer them later.
+- **Every pending interrupt must be answered** → when the previous interrupted
+  run stored its pending ids (`emitInterruptOutcome: true`), the client rejects
+  a resume that leaves any of them unanswered before the request reaches the
+  adapter. Answer every id in the same `resume[]`.
 
 The id-keyed form only applies when every `interrupt_id` looks like an id
 LangGraph minted (32 lowercase hex characters). If any id has another shape,

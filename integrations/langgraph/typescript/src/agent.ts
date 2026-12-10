@@ -1135,10 +1135,10 @@ export class LangGraphAgent extends AbstractAgent {
           openInterrupts: this.interruptsToAGUI(openInterrupts),
         }),
       };
-    } else if (
-      effectiveCommand?.resume !== undefined &&
-      effectiveCommand.resume !== null
-    ) {
+    } else if (effectiveCommand?.resume !== undefined) {
+      // `null` is an answer (the handler receives null), so only `undefined`
+      // means the legacy channel carried no resume at all.
+
       if (typeof effectiveCommand.resume === "string") {
         try {
           effectiveCommand.resume = JSON.parse(effectiveCommand.resume);
