@@ -12,7 +12,7 @@ import json
 
 import pytest
 
-from ag_ui.core import PROTOCOL_VERSION, EventType
+from ag_ui.core import PROTOCOL_VERSION, Context, EventType
 from ag_ui_claude_sdk.adapter import ClaudeAgentAdapter
 from ag_ui_claude_sdk.config import STATE_MANAGEMENT_TOOL_FULL_NAME, AG_UI_MCP_SERVER_NAME
 
@@ -569,6 +569,40 @@ class TestBuildOptions:
         opts = adapter.build_options(inp)
         assert opts.system_prompt.startswith("BASE")
         assert "Current Shared State" in opts.system_prompt
+
+    def test_context_appended_to_preset_system_prompt(self, make_input):
+        # A preset prompt must stay a preset: the context goes in its append,
+        # not into a string that also holds the preset's own settings as text.
+        adapter = ClaudeAgentAdapter(
+            name="t", options={"system_prompt": {"type": "preset", "preset": "claude_code"}}
+        )
+        inp = make_input(context=[Context(description="Person", value="Ada")])
+        opts = adapter.build_options(inp)
+        assert opts.system_prompt["type"] == "preset"
+        assert opts.system_prompt["preset"] == "claude_code"
+        assert "- Person: Ada" in opts.system_prompt["append"]
+
+    def test_context_appended_to_custom_system_prompt(self, make_input):
+        adapter = ClaudeAgentAdapter(
+            name="t", options={"system_prompt": {"type": "custom", "prompt": "BASE"}}
+        )
+        inp = make_input(context=[Context(description="Person", value="Ada")])
+        opts = adapter.build_options(inp)
+        assert opts.system_prompt["type"] == "custom"
+        assert opts.system_prompt["prompt"].startswith("BASE")
+        assert "- Person: Ada" in opts.system_prompt["prompt"]
+
+    def test_context_appended_to_file_system_prompt(self, make_input, tmp_path):
+        (tmp_path / "prompt.md").write_text("FROM FILE", encoding="utf-8")
+        adapter = ClaudeAgentAdapter(
+            name="t",
+            options={"cwd": str(tmp_path), "system_prompt": {"type": "file", "path": "prompt.md"}},
+        )
+        inp = make_input(context=[Context(description="Person", value="Ada")])
+        opts = adapter.build_options(inp)
+        assert opts.system_prompt["prompt"].startswith("FROM FILE")
+        assert "- Person: Ada" in opts.system_prompt["prompt"]
+        assert "'type'" not in opts.system_prompt["prompt"]
 
     # ── Item 6: forwarded prop that isn't a valid ClaudeAgentOptions kwarg ──
     def test_forwarded_prop_invalid_kwarg_does_not_crash(self, make_input):

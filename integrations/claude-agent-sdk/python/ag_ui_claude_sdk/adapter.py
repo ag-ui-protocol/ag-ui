@@ -835,7 +835,10 @@ class ClaudeAgentAdapter:
             addendum = build_state_context_addendum(input_data)
             if addendum:
                 base = merged_kwargs.get("system_prompt")
-                if self._run_guidance:
+                # A dict prompt (preset, custom or file) is extended in its own
+                # field; formatting it into a string would send its settings
+                # to Claude as text and drop the preset.
+                if self._run_guidance or isinstance(base, dict):
                     merged_kwargs["system_prompt"] = append_prompt(base, addendum, cwd=merged_kwargs.get("cwd"))
                 else:
                     merged_kwargs["system_prompt"] = f"{base}\n\n{addendum}" if base else addendum
