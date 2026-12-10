@@ -1,5 +1,12 @@
 "use client";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   CopilotChat,
   useAgent,
@@ -47,14 +54,18 @@ export const CaoApprovalChat = () => {
   // The open interrupts are the agent's own pending interrupts, read after
   // every run. A run that fails leaves them pending (the client refuses any
   // run that does not answer them), so the cards stay until a resume works.
-  const [open, setOpen] = useState(() => [...agent.pendingInterrupts]);
-  useEffect(() => {
-    setOpen([...agent.pendingInterrupts]);
-    const subscription = agent.subscribe({
-      onRunFinalized: () => setOpen([...agent.pendingInterrupts]),
-    });
-    return () => subscription.unsubscribe();
-  }, [agent]);
+  // The client replaces the array and never mutates it, so it is a stable
+  // snapshot.
+  const subscribe = useCallback(
+    (onChange: () => void) => {
+      const subscription = agent.subscribe({ onRunFinalized: onChange });
+      return () => subscription.unsubscribe();
+    },
+    [agent],
+  );
+  const pending = () => agent.pendingInterrupts;
+  const open = useSyncExternalStore(subscribe, pending, pending);
+  const [, refresh] = useReducer((count: number) => count + 1, 0);
 
   const session = useMemo(
     () =>
@@ -89,7 +100,7 @@ export const CaoApprovalChat = () => {
     const batchEntries = collectApprovals(undefined, fresh);
     const batch = batchAtClick(batchEntries, session.skippedIds(), id);
     if (!batch) {
-      setOpen(fresh);
+      refresh();
       return;
     }
     busy.current = true;
