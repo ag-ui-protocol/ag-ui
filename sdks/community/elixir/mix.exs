@@ -46,14 +46,14 @@ defmodule AgUi.MixProject do
         "AG-UI Protocol" => "https://github.com/ag-ui-protocol/ag-ui"
       },
       maintainers: ["Jeremiah Pegues"],
-      files: ~w(lib .formatter.exs mix.exs README.md LICENSE CONTRIBUTING.md)
+      files: ~w(lib .formatter.exs mix.exs README.md LICENSE CONTRIBUTING.md docs)
     ]
   end
 
   defp docs do
     [
       main: "AgUi",
-      extras: ["README.md", "CONTRIBUTING.md", "LICENSE"],
+      extras: ["README.md", "docs/overview.md", "CONTRIBUTING.md", "LICENSE"],
       source_ref: "v#{@version}",
       groups_for_modules: [
         Core: [AgUi, AgUi.Core.Events, AgUi.Core.Types],
