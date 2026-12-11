@@ -12,6 +12,7 @@ import asyncio
 import json
 import os
 import stat
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -655,22 +656,54 @@ class TestPromptFileAccess:
         finally:
             prompt_files.release_prompt(prompt)
 
+    @staticmethod
+    def _private_tempdir(tmp_path, monkeypatch):
+        """A TMPDIR under a 0700 directory another user cannot enter."""
+        private = tmp_path / "private"
+        (private / "tmp").mkdir(parents=True)
+        private.chmod(0o700)
+        monkeypatch.setattr(tempfile, "tempdir", str(private / "tmp"))
+        monkeypatch.setattr(prompt_files, "_shared_directory", None)
+        return private
+
     def test_given_to_the_configured_cli_user(self, monkeypatch):
         other = os.geteuid() + 4242
-        chowned, chmodded = [], []
+        chowned = []
         monkeypatch.setattr(prompt_files.os, "fchown", lambda fd, uid, gid: chowned.append((uid, gid)))
-        real_chmod = os.chmod
-        monkeypatch.setattr(prompt_files.os, "chmod",
-                            lambda path, mode: (chmodded.append(mode), real_chmod(path, mode)))
+        monkeypatch.setattr(prompt_files, "_shared_directory", None)
         prompt = prompt_files.materialize("TEXT", user=other)
         try:
             assert chowned == [(other, -1)]
+            directory = os.path.dirname(prompt["path"])
             # The directory can be passed through but not listed; the file stays 0600.
-            assert chmodded == [0o711]
+            assert stat.S_IMODE(os.stat(directory).st_mode) == 0o711
             assert stat.S_IMODE(os.stat(prompt["path"]).st_mode) == 0o600
+            # Every directory above it lets the CLI user through.
+            assert prompt_files._traversable_by(directory, other)
+            # The adapter's own files stay in their private directory.
+            assert directory != prompt_files._prompt_directory()
         finally:
             prompt_files.release_prompt(prompt)
-            real_chmod(prompt_files._directory, 0o700)
+
+    def test_private_tempdir_is_skipped_for_another_user(self, tmp_path, monkeypatch):
+        other = os.geteuid() + 4242
+        private = self._private_tempdir(tmp_path, monkeypatch)
+        monkeypatch.setattr(prompt_files.os, "fchown", lambda fd, uid, gid: None)
+        prompt = prompt_files.materialize("TEXT", user=other)
+        try:
+            assert not prompt["path"].startswith(str(private))
+            assert prompt_files._traversable_by(os.path.dirname(prompt["path"]), other)
+            # The caller's private directory is left as it was.
+            assert stat.S_IMODE(private.stat().st_mode) == 0o700
+        finally:
+            prompt_files.release_prompt(prompt)
+
+    def test_no_reachable_root_is_an_error_naming_the_fix(self, tmp_path, monkeypatch):
+        other = os.geteuid() + 4242
+        self._private_tempdir(tmp_path, monkeypatch)
+        monkeypatch.setattr(prompt_files, "_SHARED_ROOT_CANDIDATES", ())
+        with pytest.raises(PermissionError, match="TMPDIR"):
+            prompt_files.materialize("TEXT", user=other)
 
     def test_build_options_passes_the_cli_user(self, tmp_path, monkeypatch, make_input):
         (tmp_path / "prompt.md").write_text("FROM FILE", encoding="utf-8")
@@ -686,11 +719,13 @@ class TestPromptFileAccess:
         assert seen == ["agent-runner"]
 
     @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="needs root to launch as another user")
-    def test_another_user_can_read_it(self):
+    def test_another_user_can_read_it(self, tmp_path, monkeypatch):
         import pwd
         import subprocess
 
         nobody = pwd.getpwnam("nobody")
+        # TMPDIR under a directory nobody cannot enter, as with a private per-user temp dir.
+        self._private_tempdir(tmp_path, monkeypatch)
         prompt = prompt_files.materialize("READABLE BY NOBODY", user="nobody")
         try:
             result = subprocess.run(["cat", prompt["path"]], user=nobody.pw_uid, capture_output=True, text=True)

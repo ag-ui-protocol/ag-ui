@@ -27,16 +27,86 @@ from typing import Any, Optional, Union
 logger = logging.getLogger(__name__)
 
 _lock = threading.Lock()
+# Files for this process's own CLI: a 0700 directory under the temp directory.
 _directory: Optional[str] = None
+# Files for a CLI launched as another user: a 0711 directory under a root that
+# user can reach (see ``_shared_root``).
+_shared_directory: Optional[str] = None
+# Every shared directory made, for the exit cleanup.
+_shared_directories: list[str] = []
 _owned: set[str] = set()
+
+_PREFIX = "ag-ui-claude-system-prompts-"
+# Where a prompt for another user may go when the temp directory is out of its reach.
+_SHARED_ROOT_CANDIDATES = ("/tmp", "/var/tmp")
 
 
 def _prompt_directory() -> str:
     global _directory
     if _directory is None or not os.path.isdir(_directory):
         # mkdtemp creates the directory with mode 0700.
-        _directory = tempfile.mkdtemp(prefix="ag-ui-claude-system-prompts-")
+        _directory = tempfile.mkdtemp(prefix=_PREFIX)
     return _directory
+
+
+def _groups_of(uid: int) -> set[int]:
+    try:
+        import grp
+        import pwd
+
+        entry = pwd.getpwuid(uid)
+    except (ImportError, KeyError):
+        return set()
+    return {entry.pw_gid} | {group.gr_gid for group in grp.getgrall() if entry.pw_name in group.gr_mem}
+
+
+def _traversable_by(path: str, uid: int) -> bool:
+    """Whether ``uid`` can pass through ``path`` and every directory above it."""
+    groups = _groups_of(uid)
+    current = os.path.realpath(path)
+    while True:
+        try:
+            status = os.stat(current)
+        except OSError:
+            return False
+        if status.st_uid == uid:
+            allowed = status.st_mode & stat.S_IXUSR
+        elif status.st_gid in groups:
+            allowed = status.st_mode & stat.S_IXGRP
+        else:
+            allowed = status.st_mode & stat.S_IXOTH
+        if not allowed:
+            return False
+        parent = os.path.dirname(current)
+        if parent == current:
+            return True
+        current = parent
+
+
+def _shared_root(uid: int) -> str:
+    """A directory ``uid`` can reach, to hold that user's prompt files.
+
+    The temp directory when it is reachable, else a system one. Permissions on
+    directories the adapter did not make are never changed.
+    """
+    for root in (tempfile.gettempdir(), *_SHARED_ROOT_CANDIDATES):
+        if os.path.isdir(root) and _traversable_by(root, uid):
+            return root
+    raise PermissionError(
+        f"No temporary directory is reachable by uid {uid}, the user the Claude CLI runs as. "
+        f"Set TMPDIR to a directory that user can enter."
+    )
+
+
+def _shared_prompt_directory(uid: int) -> str:
+    global _shared_directory
+    if _shared_directory is None or not os.path.isdir(_shared_directory) or not _traversable_by(_shared_directory, uid):
+        _shared_directory = tempfile.mkdtemp(prefix=_PREFIX, dir=_shared_root(uid))
+        _shared_directories.append(_shared_directory)
+        # Others may pass through to a file whose unguessable name they hold,
+        # but may not list the directory.
+        os.chmod(_shared_directory, stat.S_IRWXU | stat.S_IXGRP | stat.S_IXOTH)
+    return _shared_directory
 
 
 def _uid_of(user: Union[str, int, None]) -> Optional[int]:
@@ -56,15 +126,14 @@ def materialize(text: str, *, user: Union[str, int, None] = None) -> dict:
     """Write ``text`` to a new file of the adapter's and return the SDK's file prompt for it.
 
     ``user`` is the identity the CLI is launched as (``ClaudeAgentOptions.user``).
-    When it is another user, the file is given to that user, still mode 0600, and
-    the directory lets other users pass through it (0711) without listing it, so
-    the CLI can open its file by its unguessable name and nobody else can read it.
+    When it is another user, the file is given to that user, still mode 0600, in a
+    directory under a root that user can reach, which lets others pass through it
+    (0711) without listing it. The CLI can open its file by its unguessable name
+    and nobody else can read it.
     """
     uid = _uid_of(user)
     with _lock:
-        directory = _prompt_directory()
-        if uid is not None:
-            os.chmod(directory, stat.S_IRWXU | stat.S_IXGRP | stat.S_IXOTH)
+        directory = _prompt_directory() if uid is None else _shared_prompt_directory(uid)
         descriptor, path = tempfile.mkstemp(dir=directory, suffix=".md")
         _owned.add(path)
     try:
@@ -123,6 +192,7 @@ def _remove_all() -> None:
     # Backstop for options that were built but never reached a process.
     with _lock:
         _owned.clear()
-        directory = _directory
-    if directory:
-        shutil.rmtree(directory, ignore_errors=True)
+        directories = (_directory, *_shared_directories)
+    for directory in directories:
+        if directory:
+            shutil.rmtree(directory, ignore_errors=True)
