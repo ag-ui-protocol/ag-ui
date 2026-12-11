@@ -271,7 +271,7 @@ class StrandsAgentConfig:
     without session persistence; the thread IS cached in this state, so the
     provider will not be called again for the same thread.
     """
-    resume_from_persisted_session: bool = False
+    resume_from_persisted_session: bool = field(default=False, kw_only=True)
     """Continue a restored session after its tool results were persisted.
 
     Use on a dedicated adapter invocation after the host verifies the run to

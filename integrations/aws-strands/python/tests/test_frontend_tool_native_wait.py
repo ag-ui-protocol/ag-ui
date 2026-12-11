@@ -314,6 +314,28 @@ def _adapter(
     )
 
 
+def test_persisted_continuation_does_not_shift_existing_config_arguments() -> None:
+    config = StrandsAgentConfig(
+        {},  # tool_behaviors
+        None,  # state_context_builder
+        None,  # thread_agent_kwargs
+        None,  # template_tools_provider
+        None,  # session_manager_provider
+        False,  # emit_messages_snapshot
+        "hidden",  # subagent_visibility
+        False,  # replay_history_into_strands
+        None,  # a2ui
+        None,  # url_fetch_policy
+        True,  # audio_input_supported
+    )
+
+    assert config.emit_messages_snapshot is False
+    assert config.subagent_visibility == "hidden"
+    assert config.replay_history_into_strands is False
+    assert config.audio_input_supported is True
+    assert config.resume_from_persisted_session is False
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "tail", ["results", "placeholder", "mixed", "empty-assistant"]
