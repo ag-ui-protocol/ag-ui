@@ -331,6 +331,10 @@ class EventTranslator:
         self._last_streamed_text: Optional[str] = None  # Snapshot of most recently streamed text
         self._last_streamed_run_id: Optional[str] = None  # Run identifier for the last streamed text
         self.long_running_tool_ids: List[str] = []  # Track the long running tool IDs
+        # NodeTool / Workflow-as-tool IDs ADK still tags as LRO. The agent
+        # subtracts them from HITL pending; the translator must also treat
+        # them as backend calls so START/ARGS/END emit before RESULT (#2674).
+        self.backend_tool_ids: set[str] = set()
         # Maps LRO function call name → list of IDs we emitted to the client.
         # Used to build a remap when the final (non-partial) event arrives
         # with a different ID for the same logical function call.
@@ -430,6 +434,15 @@ class EventTranslator:
         """
         return len(self._deferred_confirm_events) > 0
 
+    def _event_lro_ids(self, adk_event: ADKEvent) -> set:
+        """LRO ids on this event, minus backend NodeTool ids (#2674)."""
+        try:
+            lro_ids = set(getattr(adk_event, "long_running_tool_ids", []) or [])
+        except Exception:
+            lro_ids = set()
+        lro_ids -= self.backend_tool_ids
+        return lro_ids
+
     async def translate(
         self, 
         adk_event: ADKEvent,
@@ -478,10 +491,7 @@ class EventTranslator:
             if self._streaming_fc_args_enabled and is_partial and hasattr(adk_event, 'get_function_calls'):
                 function_calls = adk_event.get_function_calls()
                 if function_calls:
-                    try:
-                        lro_ids = set(getattr(adk_event, 'long_running_tool_ids', []) or [])
-                    except Exception:
-                        lro_ids = set()
+                    lro_ids = self._event_lro_ids(adk_event)
                     for func_call in function_calls:
                         fc_id = getattr(func_call, 'id', None)
                         if fc_id in lro_ids or fc_id in self._client_emitted_tool_call_ids:
@@ -494,18 +504,19 @@ class EventTranslator:
                 function_calls = adk_event.get_function_calls()
                 # Non-Gemini adapters (OpenAI, Anthropic, LiteLLM) send no end
                 # marker: the aggregated call itself closes the open stream.
-                if self._active_streaming_fc_id is not None and any(
-                    getattr(fc, 'name', None) == self._active_streaming_fc_name
-                    for fc in function_calls or []
-                ):
-                    async for event in self._translate_streaming_function_call(types.FunctionCall()):
+                closing = next(
+                    (fc for fc in function_calls or []
+                     if getattr(fc, 'name', None) == self._active_streaming_fc_name),
+                    None,
+                ) if self._active_streaming_fc_id is not None else None
+                if closing is not None:
+                    async for event in self._translate_streaming_function_call(
+                        types.FunctionCall(), confirmed_args=getattr(closing, 'args', None)
+                    ):
                         yield event
                 if function_calls:
                     # Filter out long-running tool calls; those are handled by translate_lro_function_calls
-                    try:
-                        lro_ids = set(getattr(adk_event, 'long_running_tool_ids', []) or [])
-                    except Exception:
-                        lro_ids = set()
+                    lro_ids = self._event_lro_ids(adk_event)
 
                     # Also exclude tool calls already emitted via translate_lro_function_calls
                     # (self.long_running_tool_ids tracks IDs across events, while lro_ids
@@ -951,7 +962,7 @@ class EventTranslator:
         """
 
         if adk_event.content and adk_event.content.parts:
-            lro_ids = set(adk_event.long_running_tool_ids or [])
+            lro_ids = self._event_lro_ids(adk_event)
             # Incomplete previews cannot enter the replay ledger. Defer the
             # whole event to preserve positional pairing for parallel same-name
             # calls when an earlier call is incomplete but a later one is ready.
@@ -983,10 +994,61 @@ class EventTranslator:
             # partial chunk, then repeats all of them in the final under the
             # same ids, and skipping them uncounted would make the next new
             # call look like a replay of the first (#2856).
+            is_partial = getattr(adk_event, 'partial', False) is True
+            streamed_backend_name = None
+            if not is_partial:
+                # A backend call on this event may already have been streamed
+                # by translate() from an earlier partial chunk under a
+                # generated id. Close it and map the confirmed id, as
+                # translate() does, so its RESULT finds the streamed START.
+                event_calls = [p.function_call for p in adk_event.content.parts if p.function_call]
+                closing = next(
+                    (fc for fc in event_calls
+                     if getattr(fc, 'name', None) == self._active_streaming_fc_name
+                     and getattr(fc, 'id', None) not in lro_ids),
+                    None,
+                ) if self._active_streaming_fc_id is not None else None
+                if closing is not None:
+                    async for event in self._translate_streaming_function_call(
+                        types.FunctionCall(), confirmed_args=getattr(closing, 'args', None)
+                    ):
+                        yield event
+                streamed_backend_name = self._last_completed_streaming_fc_name
+                if streamed_backend_name:
+                    candidates = [
+                        fc for fc in event_calls
+                        if getattr(fc, 'id', None)
+                        and getattr(fc, 'id', None) not in lro_ids
+                        and getattr(fc, 'name', None) == streamed_backend_name
+                    ]
+                    # One stream is one call. Other same-name calls emit under their own ids.
+                    match = closing if closing in candidates else (candidates[0] if candidates else None)
+                    if match is not None and self._last_completed_streaming_fc_id:
+                        self._confirmed_to_streaming_id[match.id] = self._last_completed_streaming_fc_id
+                    self._last_completed_streaming_fc_name = None
+                    self._last_completed_streaming_fc_id = None
             seen_in_event: Dict[str, int] = {}
             for i, part in enumerate(adk_event.content.parts):
                 if part.function_call:
                     fc = part.function_call
+                    fc_id = getattr(fc, 'id', None)
+                    # Backend NodeTool calls share this LRO-only route when a
+                    # client/HITL call is on the same event. Emit their
+                    # START/ARGS/END here so RESULT is not orphaned, but do
+                    # not add them to pending HITL ids (#2674). Like other
+                    # backend calls in translate(), they are emitted only from
+                    # the complete (non-partial) event: a partial preview may
+                    # lack args or carry an id ADK replaces in the persisted
+                    # event, which would leave an orphan START with no RESULT.
+                    if fc_id and fc_id in self.backend_tool_ids:
+                        if (
+                            not is_partial
+                            and fc_id not in self.emitted_tool_call_ids
+                            and fc_id not in self._confirmed_to_streaming_id
+                        ):
+                            async for event in self._translate_function_calls([fc]):
+                                yield event
+                        continue
                     if getattr(fc, 'id', None) in lro_ids:
                         position = seen_in_event.get(fc.name, 0) + 1
                         seen_in_event[fc.name] = position
@@ -1224,6 +1286,7 @@ class EventTranslator:
     async def _translate_streaming_function_call(
         self,
         func_call: Any,
+        confirmed_args: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[BaseEvent, None]:
         """Translate a streaming function call chunk to AG-UI tool call events.
 
@@ -1240,6 +1303,8 @@ class EventTranslator:
 
         Args:
             func_call: A FunctionCall from a partial ADK event.
+            confirmed_args: Arguments of the confirmed call that closes the
+                stream. Emitted as one TOOL_CALL_ARGS if no deltas were streamed.
 
         Yields:
             TOOL_CALL_START, TOOL_CALL_ARGS (incremental JSON), TOOL_CALL_END
@@ -1323,6 +1388,13 @@ class EventTranslator:
         # --- End marker: no partial_args, will_continue is None/False ---
         if not partial_args and not will_continue:
             resolved_name = self._active_streaming_fc_name
+
+            if confirmed_args and not self._streaming_fc_started_paths:
+                yield ToolCallArgsEvent(
+                    type=EventType.TOOL_CALL_ARGS,
+                    tool_call_id=tool_call_id,
+                    delta=serialize_tool_args(confirmed_args),
+                )
 
             # Close any open JSON paths with closing quote + brace
             if self._streaming_fc_open_paths:
@@ -1490,6 +1562,7 @@ class EventTranslator:
         self._last_streamed_text = None
         self._last_streamed_run_id = None
         self.long_running_tool_ids.clear()
+        self.backend_tool_ids.clear()
         self.lro_emitted_ids_by_name.clear()
         self._emitted_predict_state_for_tools.clear()
         self._emitted_confirm_for_tools.clear()
