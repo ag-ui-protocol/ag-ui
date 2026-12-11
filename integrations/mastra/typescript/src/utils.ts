@@ -15,6 +15,7 @@ import {
 import {
   isReplayedToolResultMessage,
   readToolResultObservability,
+  toolCallKey,
 } from "./client-observability";
 import {
   canOwnReasoning,
@@ -345,20 +346,22 @@ function findMatchingToolCall(
   lookupMessages: Message[],
   toolCallId: string,
   fromIndex: number,
-): ToolCall | undefined {
+): { assistantMessageId: string; toolCall: ToolCall } | undefined {
   const start = fromIndex !== -1 ? fromIndex - 1 : lookupMessages.length - 1;
   for (let i = start; i >= 0; i--) {
     const msg = lookupMessages[i];
     if (msg?.role !== "assistant") continue;
     for (const toolCall of msg.toolCalls ?? []) {
-      if (toolCall.id === toolCallId) return toolCall;
+      if (toolCall.id === toolCallId)
+        return { assistantMessageId: msg.id, toolCall };
     }
   }
   for (let i = start + 1; i < lookupMessages.length; i++) {
     const msg = lookupMessages[i];
     if (msg?.role !== "assistant") continue;
     for (const toolCall of msg.toolCalls ?? []) {
-      if (toolCall.id === toolCallId) return toolCall;
+      if (toolCall.id === toolCallId)
+        return { assistantMessageId: msg.id, toolCall };
     }
   }
   return undefined;
@@ -373,8 +376,8 @@ export function convertAGUIMessagesToMastra(
   // "unknown" makes Mastra store a broken tool result (the model then re-calls).
   lookupMessages: Message[] = messages,
   options?: {
-    /** Tool call IDs already answered in Mastra memory (skip replaying client spans). */
-    replayedToolCallIds?: ReadonlySet<string>;
+    /** Assistant and tool-call pairs already answered in Mastra memory. */
+    replayedToolCalls?: ReadonlySet<string>;
   },
 ): CoreMessageWithId[] {
   // Preserve AG-UI message IDs on the CoreMessage objects (see CoreMessageWithId).
@@ -393,11 +396,11 @@ export function convertAGUIMessagesToMastra(
   const skippedToolCallIds = new Set<string>();
   // Calls whose result has been converted, to find the step a span belongs to.
   const answeredToolCallIds = new Set<string>();
-  // Tool call IDs whose client observability payload has already been forwarded
+  // Assistant and tool-call pairs whose observability payload was forwarded
   // (either in Mastra memory or earlier in this conversion), so re-sent
   // history does not replay spans.
-  const observabilityAttachedToolCallIds = new Set<string>(
-    options?.replayedToolCallIds,
+  const observabilityAttachedToolCalls = new Set<string>(
+    options?.replayedToolCalls,
   );
   // Reasoning spans this bridge streamed, waiting for the message that owns
   // them (see reasoningArtifactToMastraParts): the assistant message that
@@ -517,20 +520,27 @@ export function convertAGUIMessagesToMastra(
     } else if (message.role === "tool") {
       answeredToolCallIds.add(message.toolCallId);
       const lookupIndex = findLookupMessageIndex(lookupMessages, message);
-      const matchedToolCall = findMatchingToolCall(
+      const matchingCall = findMatchingToolCall(
         lookupMessages,
         message.toolCallId,
         lookupIndex,
       );
-      const toolName = matchedToolCall?.function.name ?? "unknown";
+      const toolName = matchingCall?.toolCall.function.name ?? "unknown";
+      const callKey = matchingCall
+        ? toolCallKey(
+            toModelSafeMessageId(matchingCall.assistantMessageId),
+            message.toolCallId,
+          )
+        : undefined;
       const observability =
+        callKey !== undefined &&
         !skippedToolCallIds.has(message.toolCallId) &&
-        !observabilityAttachedToolCallIds.has(message.toolCallId) &&
+        !observabilityAttachedToolCalls.has(callKey) &&
         !isReplayedToolResultMessage(lookupMessages, lookupIndex)
-          ? readToolResultObservability(matchedToolCall, message)
+          ? readToolResultObservability(matchingCall?.toolCall, message)
           : undefined;
-      if (observability) {
-        observabilityAttachedToolCallIds.add(message.toolCallId);
+      if (observability && callKey !== undefined) {
+        observabilityAttachedToolCalls.add(callKey);
       }
       // A result given as content parts reaches the model as Mastra's stored
       // model output (the form a tool's `toModelOutput` produces), with its

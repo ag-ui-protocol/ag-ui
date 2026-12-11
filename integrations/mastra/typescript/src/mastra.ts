@@ -69,7 +69,7 @@ import {
   toolResultContent,
 } from "./tool-results";
 import {
-  collectAnsweredToolCallIds,
+  collectAnsweredToolCalls,
   observabilityMetadata,
   readObservabilityCarrier,
 } from "./client-observability";
@@ -2906,6 +2906,8 @@ export class MastraAgent extends AbstractAgent {
     const streamedStarted = new Set<string>();
     const streamedEnded = new Set<string>();
     const streamedObservabilitySent = new Set<string>();
+    const clientToolsAwaitingCarrier = new Set<string>();
+    const pendingStreamedEnds = new Set<string>();
     // Keep final arguments independently of the render buffer: a streamed
     // call may still become a background activity after its args have ended.
     const streamedToolCallArgs = new Map<string, unknown>();
@@ -2931,6 +2933,8 @@ export class MastraAgent extends AbstractAgent {
       if (!streamedStarted.has(toolCallId)) {
         streamedStarted.add(toolCallId);
         if (observability) streamedObservabilitySent.add(toolCallId);
+        else if (isClientTool(toolName))
+          clientToolsAwaitingCarrier.add(toolCallId);
         callbacks.onToolCallStart?.({
           toolCallId,
           toolName,
@@ -2945,6 +2949,8 @@ export class MastraAgent extends AbstractAgent {
     ) => {
       if (streamedStarted.has(toolCallId) && !streamedEnded.has(toolCallId)) {
         streamedEnded.add(toolCallId);
+        clientToolsAwaitingCarrier.delete(toolCallId);
+        pendingStreamedEnds.delete(toolCallId);
         const carrier =
           observability && !streamedObservabilitySent.has(toolCallId)
             ? observability
@@ -2954,6 +2960,12 @@ export class MastraAgent extends AbstractAgent {
           toolCallId,
           ...(carrier ? { observability: carrier } : {}),
         });
+      }
+    };
+
+    const flushPendingStreamedEnds = () => {
+      for (const toolCallId of pendingStreamedEnds) {
+        endStreamedToolCall(toolCallId);
       }
     };
 
@@ -3626,8 +3638,17 @@ export class MastraAgent extends AbstractAgent {
             workingMemoryStream = null;
             break;
           }
-          if (chunk.payload.toolCallId) {
-            endStreamedToolCall(chunk.payload.toolCallId);
+          const { toolCallId } = chunk.payload;
+          if (!toolCallId) break;
+          const observability = readObservabilityCarrier(
+            chunk.payload.observability,
+          );
+          if (!observability && clientToolsAwaitingCarrier.has(toolCallId)) {
+            // Mastra may put the carrier on the assembled tool-call that
+            // follows. Keep a single END available to carry that metadata.
+            pendingStreamedEnds.add(toolCallId);
+          } else {
+            endStreamedToolCall(toolCallId, observability);
           }
           break;
         }
@@ -3699,6 +3720,9 @@ export class MastraAgent extends AbstractAgent {
           if (backgroundToolCalls.has(chunk.payload.toolCallId)) {
             backgroundToolCalls.delete(chunk.payload.toolCallId);
             break;
+          }
+          if (pendingStreamedEnds.has(chunk.payload.toolCallId)) {
+            endStreamedToolCall(chunk.payload.toolCallId);
           }
           flush();
           // A delegation's sub-agent invocation ends before the delegating
@@ -3794,6 +3818,7 @@ export class MastraAgent extends AbstractAgent {
         }
         case "error": {
           const error = new Error(chunk.payload.error as string);
+          flushPendingStreamedEnds();
           callbacks.onError(error);
           return true;
         }
@@ -3908,12 +3933,14 @@ export class MastraAgent extends AbstractAgent {
         // messageId), but only the terminal `finish` may fall back to the raw
         // buffer — see releaseBufferedText.
         case "step-finish": {
+          flushPendingStreamedEnds();
           flush();
           releaseBufferedText(chunk.payload, false);
           callbacks.onFinishMessagePart?.();
           break;
         }
         case "finish": {
+          flushPendingStreamedEnds();
           flush();
           releaseBufferedText(chunk.payload, true);
           usage = chunk.payload?.output?.usage ?? chunk.payload?.usage;
@@ -4095,6 +4122,7 @@ export class MastraAgent extends AbstractAgent {
           // the run finishes through the normal path, reported as cancelled.
           // A buffered call that never ran is not surfaced.
           pendingToolCall = null;
+          flushPendingStreamedEnds();
           callbacks.onAbort?.();
           break;
         }
@@ -4112,6 +4140,7 @@ export class MastraAgent extends AbstractAgent {
       flush: () => {
         // Still held at the end means no id came: release under the run's id.
         releaseDeferredReplay();
+        flushPendingStreamedEnds();
         flush();
         if (pendingRetryReason !== undefined) {
           const reason = pendingRetryReason;
@@ -4189,7 +4218,7 @@ export class MastraAgent extends AbstractAgent {
     resourceId: string,
     messages: Message[],
     requestContext: RequestContext,
-  ): Promise<{ messages: Message[]; replayedToolCallIds?: Set<string> }> {
+  ): Promise<{ messages: Message[]; replayedToolCalls?: Set<string> }> {
     if (!this.isLocalMastraAgent(this.agent)) return { messages };
     try {
       const memory = await this.agent.getMemory({
@@ -4207,7 +4236,7 @@ export class MastraAgent extends AbstractAgent {
         storedIds.add(m.id);
       }
       if (storedIds.size === 0) return { messages }; // first turn / empty thread
-      const replayedToolCallIds = collectAnsweredToolCallIds(stored ?? []);
+      const replayedToolCalls = collectAnsweredToolCalls(stored ?? []);
       // The bridge streams assistant text that follows a tool call under
       // continuation ids derived from the turn's base id — one per text segment
       // (see makeStreamCallbacks). Mastra stores the whole turn under the base
@@ -4246,7 +4275,7 @@ export class MastraAgent extends AbstractAgent {
       );
       // Never send an empty turn (a no-op run). If everything was already
       // stored, fall back to forwarding the full list.
-      if (fresh.length === 0) return { messages, replayedToolCallIds };
+      if (fresh.length === 0) return { messages, replayedToolCalls };
       const withReasoning = (keep: Set<Message>) =>
         messages.filter((m, index) => {
           if (m.role !== "reasoning") return keep.has(m);
@@ -4269,7 +4298,7 @@ export class MastraAgent extends AbstractAgent {
           .filter(Boolean),
       );
       if (neededToolCallIds.size === 0) {
-        return { messages: withReasoning(freshSet), replayedToolCallIds };
+        return { messages: withReasoning(freshSet), replayedToolCalls };
       }
       const pairedCalls = messages.filter(
         (m) =>
@@ -4280,7 +4309,7 @@ export class MastraAgent extends AbstractAgent {
       // Preserve original order so each tool-call precedes its result.
       return {
         messages: withReasoning(new Set([...fresh, ...pairedCalls])),
-        replayedToolCallIds,
+        replayedToolCalls,
       };
     } catch (error) {
       // recall() throws for a thread that does not exist yet. That is every
@@ -4638,19 +4667,20 @@ export class MastraAgent extends AbstractAgent {
     // goes back to Mastra as this agent's own history (whatever the
     // visibility, as a client can hold it from an earlier configuration).
     const ownMessages = withoutSubagentMessages(messages);
-    const { messages: messagesToSend, replayedToolCallIds } = await this.selectNewMessages(
-      threadId,
-      resourceId,
-      ownMessages,
-      requestContext,
-    );
+    const { messages: messagesToSend, replayedToolCalls } =
+      await this.selectNewMessages(
+        threadId,
+        resourceId,
+        ownMessages,
+        requestContext,
+      );
     // Convert only the new turn, but resolve tool-message names against the
     // full incoming history (the assistant tool-call may have been filtered
     // out of messagesToSend).
     const convertedMessages = convertAGUIMessagesToMastra(
       messagesToSend,
       ownMessages,
-      { replayedToolCallIds },
+      { replayedToolCalls },
     );
     if (this.isLocalMastraAgent(this.agent)) {
       try {

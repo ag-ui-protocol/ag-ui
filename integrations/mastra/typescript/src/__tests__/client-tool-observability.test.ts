@@ -207,24 +207,49 @@ describe("client tool observability carrier (outbound)", () => {
       expect(ends[0].metadata).toBeUndefined();
     });
 
-    it("falls back to TOOL_CALL_END metadata when only final tool-call carries observability", async () => {
+    it.each([false, true])(
+      "emits a final-only carrier on TOOL_CALL_END (omit streaming end: %s)",
+      async (omitStreamingEnd) => {
+        const agent = makeAgent({
+          streamChunks: streamedClientToolChunks(CARRIER_1, {
+            onFinalOnly: true,
+            omitStreamingEnd,
+          }),
+        });
+        const events = await collectEvents(
+          agent,
+          makeInput({ tools: CLIENT_TOOLS as any }),
+        );
+
+        const starts = events.filter(
+          (e) => e.type === EventType.TOOL_CALL_START,
+        );
+        const ends = events.filter((e) => e.type === EventType.TOOL_CALL_END);
+        expect(starts).toHaveLength(1);
+        expect(ends).toHaveLength(1);
+        expect(starts[0].metadata).toBeUndefined();
+        expect(ends[0].metadata).toEqual({
+          mastra: { observability: CARRIER_1 },
+        });
+      },
+    );
+
+    it("ends a streamed call on finish when no final tool-call arrives", async () => {
       const agent = makeAgent({
-        streamChunks: streamedClientToolChunks(CARRIER_1, {
-          onFinalOnly: true,
-          omitStreamingEnd: true,
-        }),
+        streamChunks: streamedClientToolChunks().filter(
+          ({ type }) => type !== "tool-call",
+        ),
       });
       const events = await collectEvents(
         agent,
-        makeInput({ tools: CLIENT_TOOLS as any }),
+        makeInput({ tools: CLIENT_TOOLS }),
       );
-
-      const starts = events.filter((e) => e.type === EventType.TOOL_CALL_START);
       const ends = events.filter((e) => e.type === EventType.TOOL_CALL_END);
-      expect(starts[0].metadata).toBeUndefined();
-      expect(ends[0].metadata).toEqual({
-        mastra: { observability: CARRIER_1 },
-      });
+      expect(ends).toHaveLength(1);
+      expect(ends[0].metadata).toBeUndefined();
+      expect(events.indexOf(ends[0])).toBeLessThan(
+        events.findIndex((e) => e.type === EventType.RUN_FINISHED),
+      );
     });
 
     it("emits carrier on TOOL_CALL_START for the buffered tool-call sequence", async () => {
@@ -533,7 +558,17 @@ describe("client tool observability missing, forged, and replayed guards", () =>
     });
   });
 
-  it("does not replay __mastraObservability when Mastra memory already recorded the tool result", async () => {
+  it.each([
+    {
+      description: "drops observability for a result already in memory",
+      reuseCallId: false,
+    },
+    {
+      description:
+        "keeps observability when a later assistant reuses an answered call ID",
+      reuseCallId: true,
+    },
+  ])("$description", async ({ reuseCallId }) => {
     const memory = new FakeMemory();
     memory.recallMessages = [
       {
@@ -575,6 +610,10 @@ describe("client tool observability missing, forged, and replayed guards", () =>
       agent: fake as any,
       resourceId: "user-1",
     });
+    const laterPayload = makeOtlpPayload(
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "bbbbbbbbbbbbbbbb",
+    );
 
     await collectEvents(
       agent,
@@ -584,12 +623,25 @@ describe("client tool observability missing, forged, and replayed guards", () =>
           assistantCallMessage("a-1", "call_1", CARRIER_1),
           toolResultMessage("t-1", "call_1", { payload: makeOtlpPayload() }),
           { id: "u-2", role: "user", content: "q2" },
+          ...(reuseCallId
+            ? [
+                assistantCallMessage("a-2", "call_1", CARRIER_2),
+                toolResultMessage("t-2", "call_1", { payload: laterPayload }),
+              ]
+            : []),
         ],
       }),
     );
 
     const sentTool = fake.lastStreamMessages!.find((m: any) => m.id === "t-1");
     expect(sentTool.content[0].__mastraObservability).toBeUndefined();
+    if (reuseCallId) {
+      const newTool = fake.lastStreamMessages!.find((m: any) => m.id === "t-2");
+      expect(newTool.content[0].__mastraObservability).toEqual({
+        parentContext: CARRIER_2,
+        payload: laterPayload,
+      });
+    }
   });
 
   it("still attaches __mastraObservability when an unanswered tool result is sent with a new user message", async () => {

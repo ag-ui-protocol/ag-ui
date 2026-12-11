@@ -144,33 +144,48 @@ export function isReplayedToolResultMessage(
   return false;
 }
 
-/**
- * Collects tool call IDs whose results are already persisted in Mastra memory,
- * so re-sent tool messages from prior turns do not re-emit client spans.
- */
-export function collectAnsweredToolCallIds(stored: unknown[]): Set<string> {
+export function toolCallKey(
+  assistantMessageId: string,
+  toolCallId: string,
+): string {
+  return JSON.stringify([assistantMessageId, toolCallId]);
+}
+
+/** Collects stored assistant and tool-call pairs that have a result. */
+export function collectAnsweredToolCalls(stored: unknown[]): Set<string> {
   const answered = new Set<string>();
+  const issuingAssistants = new Map<string, string>();
   for (const msg of stored) {
     if (!isRecord(msg)) continue;
     const content = msg.content;
     if (!isRecord(content) || !Array.isArray(content.parts)) continue;
+    const assistantId =
+      msg.role === "assistant" && typeof msg.id === "string"
+        ? msg.id
+        : undefined;
     for (const part of content.parts) {
       if (!isRecord(part)) continue;
-      if (part.type === "tool-invocation" && isRecord(part.toolInvocation)) {
-        const { toolCallId, state } = part.toolInvocation;
-        if (
-          typeof toolCallId === "string" &&
-          (state === "result" ||
-            state === "output-available" ||
-            state === "output-error")
-        ) {
-          answered.add(toolCallId);
-        }
-      } else if (
-        part.type === "tool-result" &&
-        typeof part.toolCallId === "string"
+      const invocation =
+        part.type === "tool-invocation" && isRecord(part.toolInvocation)
+          ? part.toolInvocation
+          : undefined;
+      const toolCallId = invocation?.toolCallId ?? part.toolCallId;
+      if (typeof toolCallId !== "string") continue;
+      if (
+        assistantId !== undefined &&
+        (invocation || part.type === "tool-call")
       ) {
-        answered.add(part.toolCallId);
+        issuingAssistants.set(toolCallId, assistantId);
+      }
+      const state = invocation?.state;
+      if (
+        part.type === "tool-result" ||
+        state === "result" ||
+        state === "output-available" ||
+        state === "output-error"
+      ) {
+        const owner = assistantId ?? issuingAssistants.get(toolCallId);
+        if (owner !== undefined) answered.add(toolCallKey(owner, toolCallId));
       }
     }
   }
