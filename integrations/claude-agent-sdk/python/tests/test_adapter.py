@@ -777,7 +777,10 @@ class TestPromptFileAccess:
             os.chmod(base, 0o755)
             grouped = os.path.join(base, "grouped")
             os.makedirs(os.path.join(grouped, "tmp"))
-            os.chown(grouped, 0, pwd.getpwnam("nobody").pw_gid)
+            nobody_gid = pwd.getpwnam("nobody").pw_gid
+            if nobody_gid in {os.getegid(), *os.getgroups()}:
+                pytest.skip("the test process already inherits nobody's primary group")
+            os.chown(grouped, 0, nobody_gid)
             os.chmod(grouped, 0o710)
             monkeypatch.setattr(tempfile, "tempdir", os.path.join(grouped, "tmp"))
             monkeypatch.setattr(prompt_files, "_shared_directory", None)
