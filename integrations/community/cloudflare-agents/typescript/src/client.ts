@@ -15,6 +15,7 @@ import {
   type HttpAgentConfig,
   type RunAgentInput,
 } from "@ag-ui/client";
+import type { AgentCapabilities } from "@ag-ui/core";
 import { Observable } from "rxjs";
 import { ABORT_FRAME, EVENT_FRAME, RUN_FRAME, parseFrame, threadUrl } from "./protocol";
 
@@ -30,6 +31,16 @@ export { threadUrl } from "./protocol";
  * ```
  */
 export class CloudflareAgentsHttpAgent extends HttpAgent {
+  /**
+   * Declares this agent's framework. A host reads `identity.type` to tell
+   * which framework an agent runs on; a bundler can rename the class, so the
+   * class name cannot tell it. Other capabilities stay undeclared, which AG-UI
+   * reads as unknown, not as unsupported.
+   */
+  override async getCapabilities(): Promise<AgentCapabilities> {
+    return { identity: { type: "cloudflare-agents" } };
+  }
+
   constructor(config: HttpAgentConfig) {
     super(config);
   }
@@ -65,6 +76,16 @@ export interface CloudflareAgentsClientConfig extends AgentConfig {
  * thread's Durable Object. The connection closes when the run ends.
  */
 export class CloudflareAgentsClient extends AbstractAgent {
+  /**
+   * Declares this agent's framework. A host reads `identity.type` to tell
+   * which framework an agent runs on; a bundler can rename the class, so the
+   * class name cannot tell it. Other capabilities stay undeclared, which AG-UI
+   * reads as unknown, not as unsupported.
+   */
+  override async getCapabilities(): Promise<AgentCapabilities> {
+    return { identity: { type: "cloudflare-agents" } };
+  }
+
   readonly url: string;
   private readonly WebSocketImpl?: WebSocketConstructor;
   private active: { socket: WebSocket; runId: string; aborted: boolean } | null = null;

@@ -50,6 +50,7 @@ import type {
   SessionRecord,
   SessionStore,
 } from "./types";
+import type { AgentCapabilities } from "@ag-ui/core";
 
 type OverrideTools = NonNullable<
   Extract<
@@ -96,6 +97,16 @@ const RUN_FAILED_MESSAGE = "The run failed.";
  * one managed session; each run drives one turn of that session.
  */
 export class ManagedAgentsAgent extends AbstractAgent {
+  /**
+   * Declares this agent's framework. A host reads `identity.type` to tell
+   * which framework an agent runs on; a bundler can rename the class, so the
+   * class name cannot tell it. Other capabilities stay undeclared, which AG-UI
+   * reads as unknown, not as unsupported.
+   */
+  override async getCapabilities(): Promise<AgentCapabilities> {
+    return { identity: { type: "claude-managed-agents" } };
+  }
+
   private readonly client: Anthropic;
   private readonly store: SessionStore;
   private readonly backendTools: Map<string, BackendCustomTool>;

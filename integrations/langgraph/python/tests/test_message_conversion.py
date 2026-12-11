@@ -2,6 +2,7 @@
 import unittest
 import json
 import pytest
+from datetime import datetime
 
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage, ToolMessage
 
@@ -283,6 +284,63 @@ class TestLangchainMessagesToAgui(unittest.TestCase):
         result = langchain_messages_to_agui([msg])
         assert result[0].role == "tool"
         assert result[0].error == "error"
+
+    def test_tool_message_artifact_maps_to_metadata(self):
+        msg = ToolMessage(
+            id="t1",
+            content="2 rows",
+            tool_call_id="tc1",
+            artifact={"rows": [1, 2]},
+            additional_kwargs={"secret": "x"},
+        )
+        result = langchain_messages_to_agui([msg])
+        assert result[0].metadata == {"langgraph": {"artifact": {"rows": [1, 2]}}}
+
+    def test_tool_message_artifact_keeps_config_and_runtime_keys(self):
+        # make_json_safe drops "config" and "runtime" keys at any depth (it strips
+        # LangGraph-injected objects); an artifact is application data, so they stay.
+        artifact = {
+            "chart": {"type": "bar", "config": {"axis": "y"}},
+            "runtime": {"ms": 12},
+            "series": [{"config": {"color": "red"}}],
+        }
+        msg = ToolMessage(id="t1", content="chart", tool_call_id="tc1", artifact=artifact)
+        result = langchain_messages_to_agui([msg])
+        assert result[0].metadata == {"langgraph": {"artifact": artifact}}
+
+    def test_tool_message_artifact_with_unserializable_values_still_converts(self):
+        class Opaque:
+            __slots__ = ()
+
+            def __repr__(self):
+                return "<opaque>"
+
+        class BrokenRepr:
+            __slots__ = ()
+
+            def __repr__(self):
+                raise RuntimeError("no repr")
+
+        cyclic: dict = {"name": "loop"}
+        cyclic["self"] = cyclic
+        cases = [
+            ({"when": datetime(2026, 1, 2, 3, 4, 5), "tags": {"a"}},
+             {"when": "2026-01-02T03:04:05", "tags": ["a"]}),
+            ({"raw": b"\xff\xfe", "config": {"k": 1}}, {"raw": "__4=", "config": {"k": 1}}),
+            ({"handle": Opaque()}, {"handle": "<opaque>"}),
+            ({"handle": BrokenRepr()}, {"handle": "<unserializable BrokenRepr>"}),
+            (cyclic, {"name": "loop", "self": "<recursive>"}),
+        ]
+        for artifact, expected in cases:
+            msg = ToolMessage(id="t1", content="x", tool_call_id="tc1", artifact=artifact)
+            result = langchain_messages_to_agui([msg])
+            assert result[0].metadata == {"langgraph": {"artifact": expected}}
+            json.dumps(result[0].metadata)
+
+    def test_tool_message_without_artifact_has_no_metadata(self):
+        msg = ToolMessage(id="t1", content="result", tool_call_id="tc1")
+        result = langchain_messages_to_agui([msg])
+        assert "metadata" not in result[0].model_dump(by_alias=True, exclude_none=True)
 
     def test_multimodal_human_message(self):
         msg = HumanMessage(
