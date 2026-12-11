@@ -1,33 +1,31 @@
 defmodule AgUi.Transport.Channel do
   @moduledoc """
-  Phoenix Channel transport for AG-UI.
+  Phoenix Channel transport for AG-UI. Define a concrete channel and register
+  that module in your application's socket:
 
-  Provides a channel that streams AG-UI events over WebSocket.
-  Clients join a topic and receive events as they're broadcast.
+      defmodule MyAppWeb.AgentChannel do
+        use AgUi.Transport.Channel
+      end
 
-  ## Setup
+      # In MyAppWeb.UserSocket:
+      channel "ag_ui:*", MyAppWeb.AgentChannel
 
-  Add to your socket:
+  The socket's joined topic is the PubSub routing key. Publish each event to the
+  audience that should receive it; individual text, tool and state events do not
+  need to carry an agent or thread ID.
 
-      # In your UserSocket
-      channel "ag_ui:*", AgUi.Transport.Channel
+      alias AgUi.Transport.SSE
+      SSE.broadcast(MyApp.PubSub, "ag_ui:thread:" <> thread_id, event)
+      SSE.broadcast(MyApp.PubSub, "ag_ui:agent:" <> agent_id, event)
 
-  ## Client Usage
+  Publish to `"ag_ui:events"` for global subscribers. Joining a scoped topic
+  never subscribes the channel to the global feed. The host is responsible for
+  authorizing joins according to its access policy, including the global feed.
 
       // JavaScript
-      let channel = socket.channel("ag_ui:events", {})
-      channel.on("ag_ui_event", (event) => {
-        console.log(event.type, event)
-      })
+      const channel = socket.channel("ag_ui:thread:" + threadId, {})
+      channel.on("ag_ui_event", ({data}) => console.log(JSON.parse(data)))
       channel.join()
-
-      // Filter by agent
-      let agentChannel = socket.channel("ag_ui:agent:my-agent-id", {})
-
-  ## Server-side Broadcasting
-
-      AgUi.Transport.Channel.push_event(socket, event)
-      AgUi.Transport.Channel.broadcast_event("ag_ui:events", event)
   """
 
   @doc false
@@ -38,67 +36,49 @@ defmodule AgUi.Transport.Channel do
 
       @impl true
       def join("ag_ui:events", params, socket) do
-        filter = build_filter(params)
-        socket = assign(socket, :ag_ui_filter, filter)
-
-        send(self(), :subscribe_ag_ui)
-        {:ok, socket}
+        {:ok, assign(socket, :ag_ui_filter, build_filter(params))}
       end
 
-      def join("ag_ui:agent:" <> agent_id, _params, socket) do
-        socket =
-          assign(socket, :ag_ui_filter, fn event ->
-            Map.get(event, :run_id) == agent_id or
-              Map.get(event, :thread_id) == agent_id
-          end)
-
-        send(self(), :subscribe_ag_ui)
-        {:ok, socket}
+      def join("ag_ui:agent:" <> id, params, socket) when id != "" do
+        {:ok, assign(socket, :ag_ui_filter, type_filter(params))}
       end
 
-      def join("ag_ui:thread:" <> thread_id, _params, socket) do
-        socket =
-          assign(socket, :ag_ui_filter, fn event ->
-            Map.get(event, :thread_id) == thread_id
-          end)
-
-        send(self(), :subscribe_ag_ui)
-        {:ok, socket}
+      def join("ag_ui:thread:" <> id, params, socket) when id != "" do
+        {:ok, assign(socket, :ag_ui_filter, type_filter(params))}
       end
 
+      def join(_topic, _params, _socket), do: {:error, %{reason: "unknown AG-UI topic"}}
+
+      # Phoenix already subscribes this process to its joined socket topic.
       @impl true
-      def handle_info(:subscribe_ag_ui, socket) do
-        pubsub = socket.endpoint.config(:pubsub_server)
-        Phoenix.PubSub.subscribe(pubsub, "ag_ui:events")
-        {:noreply, socket}
-      end
-
       def handle_info({:ag_ui_event, event}, socket) do
-        filter = socket.assigns[:ag_ui_filter] || fn _ -> true end
-
-        if filter.(event) do
+        if socket.assigns.ag_ui_filter.(event) do
           json = EventEncoder.encode_json(event)
-          push(socket, "ag_ui_event", %{data: json, type: event.type})
+          Phoenix.Channel.push(socket, "ag_ui_event", %{data: json, type: event.type})
         end
 
         {:noreply, socket}
       end
 
-      # -- Helpers --------------------------------------------------------------
+      # On the global feed, preserve the legacy field-based lifecycle filter.
+      # Scoped topics route all event families, including those without such IDs.
+      defp build_filter(%{"agent_id" => id} = params) when is_binary(id) do
+        allowed_type = type_filter(params)
 
-      defp build_filter(%{"event_types" => types}) when is_list(types) do
-        type_set = MapSet.new(types)
-        fn event -> MapSet.member?(type_set, event.type) end
-      end
-
-      defp build_filter(%{"agent_id" => agent_id}) when is_binary(agent_id) do
         fn event ->
-          Map.get(event, :run_id) == agent_id or
-            Map.get(event, :thread_id) == agent_id
+          allowed_type.(event) and
+            (Map.get(event, :run_id) == id or Map.get(event, :thread_id) == id)
         end
       end
 
-      defp build_filter(_params), do: fn _ -> true end
+      defp build_filter(params), do: type_filter(params)
+
+      defp type_filter(%{"event_types" => types}) when is_list(types) do
+        allowed = MapSet.new(types)
+        fn event -> MapSet.member?(allowed, event.type) end
+      end
+
+      defp type_filter(_params), do: fn _event -> true end
 
       defoverridable join: 3, handle_info: 2
     end
