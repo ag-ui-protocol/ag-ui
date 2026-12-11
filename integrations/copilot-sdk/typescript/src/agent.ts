@@ -417,11 +417,14 @@ export class CopilotAgent extends AbstractAgent {
         }
       }
       if (results.length) {
-        await this.withDeadline(
-          Promise.all(results.map((result) => this.resolvePending(thread!, result))),
+        // Settle every resolver before raising, so none outlives the teardown.
+        const outcomes = await this.withDeadline(
+          Promise.allSettled(results.map((result) => this.resolvePending(thread!, result))),
           deadline,
           "Pending tool resolution timed out",
         );
+        const failed = outcomes.find((outcome) => outcome.status === "rejected");
+        if (failed) throw failed.reason;
       }
 
       while (true) {
@@ -429,7 +432,8 @@ export class CopilotAgent extends AbstractAgent {
         if (signal.aborted) throw new Error("Run cancelled");
         if (!event) {
           // Quiet with suspended tool calls: hand off to the browser and end the run.
-          if (thread.pending.size) break;
+          // A server tool still running here means the deadline hit, not a handoff.
+          if (thread.pending.size && !thread.running) break;
           throw new Error("Run timed out");
         }
         if (event.type === "agui") {

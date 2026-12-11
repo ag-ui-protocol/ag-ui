@@ -628,8 +628,9 @@ class CopilotAgent:
             while True:
                 raw = await self._next_event(thread, deadline)
                 if raw is None:
-                    # Quiet with suspended tool calls: hand off to the browser.
-                    if thread.pending:
+                    # Quiet with suspended tool calls: hand off to the browser. A server
+                    # tool still running here means the deadline hit, not a handoff.
+                    if thread.pending and not thread.running:
                         break
                     raise TimeoutError("Run timed out")
                 kind, data = raw["type"], raw.get("data") or {}

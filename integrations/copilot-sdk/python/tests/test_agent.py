@@ -569,6 +569,7 @@ async def test_a_new_user_message_cancels_an_unanswered_pending_call():
         ),
     )
     assert events[-1].type == "RUN_FINISHED" and events[-1].outcome is None
+    assert "Hello" in [e.delta for e in events if e.type == "TEXT_MESSAGE_CONTENT"]
     assert client.session.prompts[-1].endswith("Never mind.")
     [request] = client.session.resolved
     assert request.result.result_type == "failure"
@@ -580,7 +581,7 @@ async def test_a_user_message_sent_with_a_tool_result_reaches_the_session():
     agent = CopilotAgent(client, run_timeout=5)
     await collect(agent, make_input(tools=FRONTEND_TOOLS))
     client.session._script = TEXT_TURN
-    await collect(
+    events = await collect(
         agent,
         make_input(
             runId="r2",
@@ -594,9 +595,12 @@ async def test_a_user_message_sent_with_a_tool_result_reaches_the_session():
     )
     assert [r.result for r in client.session.resolved] == ["ok"]
     assert client.session.prompts[-1].endswith("Now blue.")
+    assert "Hello" in [e.delta for e in events if e.type == "TEXT_MESSAGE_CONTENT"]
+    assert events[-1].type == "RUN_FINISHED"
 
 
-async def test_handoff_waits_for_a_slower_server_tool_in_the_same_turn():
+@pytest.mark.parametrize("run_timeout", [5, 0.1])
+async def test_handoff_waits_for_a_slower_server_tool_in_the_same_turn(run_timeout):
     client = FakeClient(FRONTEND_TOOL_TURN)
     create = client.create_session
 
@@ -622,10 +626,16 @@ async def test_handoff_waits_for_a_slower_server_tool_in_the_same_turn():
         return "ok"
 
     client.create_session = create_with_backend
-    agent = CopilotAgent(client, run_timeout=5, tools=[AGUITool("slow", "Slow", None, slow_tool)])
+    agent = CopilotAgent(
+        client, run_timeout=run_timeout, tools=[AGUITool("slow", "Slow", None, slow_tool)]
+    )
     events = await collect(agent, make_input(tools=FRONTEND_TOOLS))
-    assert events[-1].type == "RUN_FINISHED"
-    assert any(e.type == "STATE_SNAPSHOT" and e.snapshot == {"done": True} for e in events)
+    if run_timeout < 0.2:
+        # The deadline cut the server tool off: an error, never a successful handoff.
+        assert events[-1].type == "RUN_ERROR"
+    else:
+        assert events[-1].type == "RUN_FINISHED"
+        assert any(e.type == "STATE_SNAPSHOT" and e.snapshot == {"done": True} for e in events)
 
 
 async def test_a_retained_handler_context_is_ignored_once_its_run_ended():

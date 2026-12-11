@@ -167,6 +167,7 @@ describe("CopilotAgent", () => {
       messages: [{ id: "u1", role: "user", content: "Say hello." }, { id: "u2", role: "user", content: "Never mind." }],
     }));
     expect(events.at(-1)).toEqual({ type: "RUN_FINISHED", threadId: "t1", runId: "r2" });
+    expect(events).toContainEqual(expect.objectContaining({ type: "TEXT_MESSAGE_CONTENT", delta: "Hello" }));
     expect(client.session!.prompts.at(-1)).toMatch(/Never mind\.$/);
     expect(client.session!.resolved).toEqual(["req-1"]);
     expect(client.session!.lastResult).toMatchObject({ resultType: "failure", textResultForLlm: "The user sent a new message instead of answering" });
@@ -177,7 +178,7 @@ describe("CopilotAgent", () => {
     const agent = new CopilotAgent({ client, runTimeoutMs: 5_000 });
     await run(agent, makeInput({ tools: TOOLS }));
     Object.assign(client.session!, { script: TEXT_TURN });
-    await run(agent, makeInput({
+    const events = await run(agent, makeInput({
       runId: "r2", tools: TOOLS,
       messages: [
         { id: "u1", role: "user", content: "Say hello." },
@@ -187,9 +188,31 @@ describe("CopilotAgent", () => {
     }));
     expect(client.session!.lastResult).toBe("ok");
     expect(client.session!.prompts.at(-1)).toMatch(/Now blue\.$/);
+    expect(events).toContainEqual(expect.objectContaining({ type: "TEXT_MESSAGE_CONTENT", delta: "Hello" }));
+    expect(events.at(-1)!.type).toBe("RUN_FINISHED");
   });
 
-  it("waits for a slower server tool before handing off a frontend tool", async () => {
+  it("settles every cancellation before reporting one that failed", async () => {
+    const second = { ...FRONTEND_TOOL_TURN[0]!, id: "2", data: { ...FRONTEND_TOOL_TURN[0]!.data, toolCallId: "call-2", requestId: "req-2" } };
+    const client = new FakeClient([...FRONTEND_TOOL_TURN, second]);
+    const agent = new CopilotAgent({ client, runTimeoutMs: 5_000 });
+    await run(agent, makeInput({ tools: TOOLS }));
+    let settled = false;
+    client.session!.rpc.tools.handlePendingToolCall = async ({ requestId }) => {
+      if (requestId === "req-1") throw new Error("rpc failed");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      settled = true;
+      return { success: true };
+    };
+    const events = await run(agent, makeInput({
+      runId: "r2", tools: TOOLS,
+      messages: [{ id: "u1", role: "user", content: "Say hello." }, { id: "u2", role: "user", content: "Never mind." }],
+    }));
+    expect(events.at(-1)).toMatchObject({ type: "RUN_ERROR", message: "rpc failed" });
+    expect(settled).toBe(true);
+  });
+
+  it.each([5_000, 100])("waits for a slower server tool before handing off a frontend tool (timeout %d)", async (runTimeoutMs) => {
     const client = new FakeClient(FRONTEND_TOOL_TURN);
     const create = client.createSession.bind(client);
     client.createSession = async (config) => {
@@ -203,7 +226,7 @@ describe("CopilotAgent", () => {
       return session;
     };
     const agent = new CopilotAgent({
-      client, runTimeoutMs: 5_000,
+      client, runTimeoutMs,
       tools: [{
         name: "slow", description: "Slow",
         handler: async (_args, context) => {
@@ -214,6 +237,11 @@ describe("CopilotAgent", () => {
       }],
     });
     const events = await run(agent, makeInput({ tools: TOOLS }));
+    if (runTimeoutMs < 200) {
+      // The deadline cut the server tool off: an error, never a successful handoff.
+      expect(events.at(-1)).toMatchObject({ type: "RUN_ERROR", message: "Run timed out" });
+      return;
+    }
     expect(events.at(-1)!.type).toBe("RUN_FINISHED");
     expect(events).toContainEqual({ type: "STATE_SNAPSHOT", snapshot: { done: true } });
   });
