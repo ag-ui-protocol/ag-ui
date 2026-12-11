@@ -49,20 +49,11 @@ def _prompt_directory() -> str:
     return _directory
 
 
-def _groups_of(uid: int) -> set[int]:
-    try:
-        import grp
-        import pwd
-
-        entry = pwd.getpwuid(uid)
-    except (ImportError, KeyError):
-        return set()
-    return {entry.pw_gid} | {group.gr_gid for group in grp.getgrall() if entry.pw_name in group.gr_mem}
-
-
 def _traversable_by(path: str, uid: int) -> bool:
-    """Whether ``uid`` can pass through ``path`` and every directory above it."""
-    groups = _groups_of(uid)
+    """Whether the CLI identity can pass through this path and its parents."""
+    # The SDK changes the child UID and leaves its group IDs inherited: the CLI
+    # runs with this process's groups, not the groups of the account it runs as.
+    groups = {os.getegid(), *os.getgroups()}
     current = os.path.realpath(path)
     while True:
         try:
@@ -89,7 +80,10 @@ def _shared_root(uid: int) -> str:
     The temp directory when it is reachable, else a system one. Permissions on
     directories the adapter did not make are never changed.
     """
-    for root in (tempfile.gettempdir(), *_SHARED_ROOT_CANDIDATES):
+    for candidate in (tempfile.gettempdir(), *_SHARED_ROOT_CANDIDATES):
+        # The resolved path is both what is checked and what the CLI is given:
+        # a TMPDIR symlink inside a private directory must not be handed on.
+        root = os.path.realpath(candidate)
         if os.path.isdir(root) and _traversable_by(root, uid):
             return root
     raise PermissionError(

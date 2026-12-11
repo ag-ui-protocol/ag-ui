@@ -718,6 +718,92 @@ class TestPromptFileAccess:
         prompt_files.release(opts)
         assert seen == ["agent-runner"]
 
+    def test_group_access_counts_only_the_groups_the_cli_inherits(self, monkeypatch):
+        # The SDK changes only the child's UID; it keeps this process's groups.
+        # A 0710 directory grouped to G lets the CLI in only when this process holds G.
+        from types import SimpleNamespace
+
+        cli_uid, group = 4242, 4343
+        tree = {
+            "/": SimpleNamespace(st_uid=0, st_gid=0, st_mode=stat.S_IFDIR | 0o755),
+            "/grouped": SimpleNamespace(st_uid=0, st_gid=group, st_mode=stat.S_IFDIR | 0o710),
+        }
+        groups = [0]
+        # Only prompt_files sees this filesystem; the rest of the process keeps the real os.
+        fake_os = SimpleNamespace(
+            stat=lambda p: tree[p], getegid=lambda: 0, getgroups=lambda: list(groups),
+            path=SimpleNamespace(realpath=lambda p: p, dirname=os.path.dirname),
+        )
+        monkeypatch.setattr(prompt_files, "os", fake_os)
+        assert not prompt_files._traversable_by("/grouped", cli_uid)
+        groups.append(group)
+        assert prompt_files._traversable_by("/grouped", cli_uid)
+
+    def test_tempdir_symlink_under_a_private_parent_is_resolved(self, tmp_path, monkeypatch):
+        other = os.geteuid() + 4242
+        private = tmp_path / "private"
+        private.mkdir()
+        (private / "link").symlink_to("/tmp")
+        private.chmod(0o700)
+        monkeypatch.setattr(tempfile, "tempdir", str(private / "link"))
+        monkeypatch.setattr(prompt_files, "_shared_directory", None)
+        monkeypatch.setattr(prompt_files.os, "fchown", lambda fd, uid, gid: None)
+        prompt = prompt_files.materialize("TEXT", user=other)
+        try:
+            assert not prompt["path"].startswith(str(private))
+            assert prompt["path"].startswith(os.path.realpath("/tmp") + os.sep)
+        finally:
+            prompt_files.release_prompt(prompt)
+            private.chmod(0o700)
+
+    @staticmethod
+    def _read_as_nobody(path):
+        import pwd
+        import subprocess
+
+        nobody = pwd.getpwnam("nobody")
+        return subprocess.run(["cat", path], user=nobody.pw_uid, capture_output=True, text=True).stdout
+
+    @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="needs root to launch as another user")
+    def test_another_user_reads_it_past_a_group_it_does_not_inherit(self, monkeypatch):
+        import pwd
+        import shutil
+
+        # TMPDIR under a 0710 directory grouped to nobody's own group: nobody's
+        # account is in it, but the CLI keeps the adapter's groups, so it can't
+        # enter. Everything above it is open, so the group alone decides.
+        base = tempfile.mkdtemp(dir=os.path.realpath("/tmp"))
+        try:
+            os.chmod(base, 0o755)
+            grouped = os.path.join(base, "grouped")
+            os.makedirs(os.path.join(grouped, "tmp"))
+            os.chown(grouped, 0, pwd.getpwnam("nobody").pw_gid)
+            os.chmod(grouped, 0o710)
+            monkeypatch.setattr(tempfile, "tempdir", os.path.join(grouped, "tmp"))
+            monkeypatch.setattr(prompt_files, "_shared_directory", None)
+            prompt = prompt_files.materialize("READABLE BY NOBODY", user="nobody")
+            try:
+                assert not prompt["path"].startswith(grouped)
+                assert self._read_as_nobody(prompt["path"]) == "READABLE BY NOBODY"
+            finally:
+                prompt_files.release_prompt(prompt)
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+    @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="needs root to launch as another user")
+    def test_another_user_reads_it_through_a_tempdir_symlink(self, tmp_path, monkeypatch):
+        private = tmp_path / "private"
+        private.mkdir()
+        (private / "link").symlink_to("/tmp")
+        private.chmod(0o700)
+        monkeypatch.setattr(tempfile, "tempdir", str(private / "link"))
+        monkeypatch.setattr(prompt_files, "_shared_directory", None)
+        prompt = prompt_files.materialize("READABLE BY NOBODY", user="nobody")
+        try:
+            assert self._read_as_nobody(prompt["path"]) == "READABLE BY NOBODY"
+        finally:
+            prompt_files.release_prompt(prompt)
+
     @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="needs root to launch as another user")
     def test_another_user_can_read_it(self, tmp_path, monkeypatch):
         import pwd
