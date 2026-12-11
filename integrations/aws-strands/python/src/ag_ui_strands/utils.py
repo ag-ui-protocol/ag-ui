@@ -33,6 +33,7 @@ InvocationStateProvider: TypeAlias = Callable[
     [Request, RunAgentInput],
     dict[str, Any] | None | Awaitable[dict[str, Any] | None],
 ]
+GuidanceAuthorizer: TypeAlias = Callable[[Request], bool | Awaitable[bool]]
 
 logger = logging.getLogger(__name__)
 
@@ -1077,6 +1078,9 @@ def create_strands_app(
     allow_headers: Optional[List[str]] = None,
     cors_enabled: Optional[bool] = None,
     invocation_state_provider: Optional["InvocationStateProvider"] = None,
+    *,
+    authorize_guidance: Optional["GuidanceAuthorizer"] = None,
+    trusted_ingress: bool = False,
 ) -> "Any":
     """Create a FastAPI app with a single Strands agent endpoint and optional ping endpoint.
 
@@ -1127,6 +1131,11 @@ def create_strands_app(
         invocation_state_provider: Optional sync or async callable receiving the
             FastAPI request and validated AG-UI input. Its returned dictionary is
             forwarded as trusted, request-scoped Strands invocation state.
+        authorize_guidance: Optional per-request authorization of guidance.
+            Return True for authorized guidance, False for anonymous handling,
+            or raise an HTTPException to reject the request.
+        trusted_ingress: Set only for ingress restricted to authorized
+            callers. An explicit authorize_guidance callback takes precedence.
     """
     from fastapi import FastAPI
     from .endpoint import add_strands_fastapi_endpoint, add_ping
@@ -1166,6 +1175,8 @@ def create_strands_app(
         path,
         auth=auth,
         invocation_state_provider=invocation_state_provider,
+        authorize_guidance=authorize_guidance,
+        trusted_ingress=trusted_ingress,
     )
 
     # Add ping endpoint if path is provided

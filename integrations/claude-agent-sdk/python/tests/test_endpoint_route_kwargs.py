@@ -8,10 +8,15 @@ identity, because FastAPI requires a unique ``operation_id`` and ``name``
 per operation.
 """
 
+import os
+import runpy
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException
+import pytest
+from ag_ui.core import RunFinishedEvent
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
 from ag_ui_claude_sdk.adapter import ClaudeAgentAdapter
@@ -26,6 +31,63 @@ def _make_agent():
 
 def _register(app, **kwargs):
     return add_claude_fastapi_endpoint(app, _make_agent(), "/agent", **kwargs)
+
+
+@pytest.mark.parametrize("credential, trusted, status", [
+    ("Bearer valid", True, 200),
+    (None, False, 200),
+    ("Bearer invalid", False, 401),
+])
+def test_endpoint_sets_guidance_authority_from_verified_request(credential, trusted, status, make_input):
+    app = FastAPI()
+    calls = []
+
+    class Agent:
+        async def run(self, input_data, *, trusted_guidance=False):
+            calls.append(trusted_guidance)
+            yield RunFinishedEvent(thread_id=input_data.thread_id, run_id=input_data.run_id)
+
+    async def authorize(request: Request):
+        authorization = request.headers.get("Authorization")
+        if authorization and authorization != "Bearer valid":
+            raise HTTPException(status_code=401)
+        return authorization == "Bearer valid"
+
+    add_claude_fastapi_endpoint(
+        app, Agent(), "/agent", authorize_guidance=authorize, trusted_ingress=True,
+    )
+    headers = {"X-Forwarded-For": "127.0.0.1"}
+    if credential:
+        headers["Authorization"] = credential
+    input_data = make_input(forwarded_props={"trusted_guidance": True})
+    response = TestClient(app).post("/agent", json=input_data.model_dump(by_alias=True), headers=headers)
+    assert response.status_code == status
+    assert calls == ([trusted] if status == 200 else [])
+
+
+def test_example_keeps_the_guidance_token_out_of_worker_environment(monkeypatch, make_input):
+    examples = Path(__file__).resolve().parents[1] / "examples"
+    monkeypatch.syspath_prepend(str(examples))
+    monkeypatch.setenv("AG_UI_GUIDANCE_TOKEN", "synthetic-guidance-token")
+
+    server = runpy.run_path(str(examples / "server.py"))
+
+    assert os.getenv("AG_UI_GUIDANCE_TOKEN") is None
+    client = TestClient(server["app"])
+    payload = make_input().model_dump(by_alias=True)
+    assert client.post("/agentic_chat", json=payload).status_code == 401
+    assert client.post("/backend_tool_rendering", json=payload).status_code == 401
+
+    async def run(input_data, *, trusted_guidance):
+        assert trusted_guidance is True
+        yield RunFinishedEvent(thread_id=input_data.thread_id, run_id=input_data.run_id)
+
+    monkeypatch.setattr(server["adapters"]["agentic_chat"], "run", run)
+    response = client.post("/agentic_chat", json=payload, headers={
+        "Authorization": "Bearer synthetic-guidance-token",
+    })
+    assert response.status_code == 200
+    assert "RUN_FINISHED" in response.text
 
 
 class TestEndpointRouteKwargs(unittest.TestCase):

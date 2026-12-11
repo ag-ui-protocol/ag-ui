@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.5 — 2026-12-08
+
+- Adds `identity.type` declaration via `getCapabilities()`, allowing hosts to detect the adapter's framework (e.g. reported as `framework` in CopilotKit runtime telemetry).
+
+### Breaking changes
+
+None.
+
 ## 0.0.4 — 2026-10-26
 
 - Added `WatsonxRunsAgent` for the `/v1/orchestrate/runs/stream` endpoint, surfacing run steps and raw tool responses as `TOOL_CALL_*` events.
