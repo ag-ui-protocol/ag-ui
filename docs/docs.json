@@ -8,6 +8,10 @@
     "dark": "#09090b"
   },
   "favicon": "/favicon.svg",
+  "banner": {
+    "content": "**Bring Your AG-UI Agents into OpenBot** [Try OpenBot at open.bot →](https://open.bot)",
+    "dismissible": true
+  },
   "navigation": {
     "tabs": [
       {
