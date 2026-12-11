@@ -604,3 +604,19 @@ describe("CopilotAgent", () => {
     }
   });
 });
+
+it.each([undefined, "env-model"])("BYOK keeps the configured model unless the env names one (%s)", async (envModel) => {
+  vi.stubEnv("OPENAI_BASE_URL", "https://example.invalid/v1");
+  vi.stubEnv("OPENAI_CHAT_MODEL_ID", envModel);
+  try {
+    const client = new FakeClient(TEXT_TURN);
+    const createSession = vi.spyOn(client, "createSession");
+    await run(new CopilotAgent({ client, model: "my-model", runTimeoutMs: 5_000 }), makeInput());
+    expect(createSession.mock.calls[0]![0]).toMatchObject({
+      model: envModel ?? "my-model",
+      provider: { baseUrl: "https://example.invalid/v1" },
+    });
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});

@@ -885,3 +885,16 @@ async def test_fake_client_rejects_unknown_sdk_option():
     client = FakeClient(TEXT_TURN)
     with pytest.raises(TypeError, match="streamng"):
         await client.create_session(on_event=lambda event: None, streamng=True)
+
+
+@pytest.mark.parametrize("env_model", [None, "env-model"])
+async def test_byok_keeps_the_configured_model_unless_the_env_names_one(monkeypatch, env_model):
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://example.invalid/v1")
+    if env_model:
+        monkeypatch.setenv("OPENAI_CHAT_MODEL_ID", env_model)
+    else:
+        monkeypatch.delenv("OPENAI_CHAT_MODEL_ID", raising=False)
+    client = FakeClient(TEXT_TURN)
+    await collect(CopilotAgent(client, model="my-model", run_timeout=5), make_input())
+    assert client.options["model"] == (env_model or "my-model")
+    assert client.options["provider"]["base_url"] == "https://example.invalid/v1"
