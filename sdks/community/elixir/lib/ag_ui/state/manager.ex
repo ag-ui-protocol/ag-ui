@@ -110,39 +110,47 @@ defmodule AgUi.State.Manager do
     end)
   end
 
-  defp apply_operation(state, %{"op" => "add", "path" => path, "value" => value}) do
-    put_at_path(state, parse_path(path), value)
+  defp apply_operation(state, %{"path" => path} = op) do
+    with {:ok, tokens} <- parse_path(path), do: apply_operation(state, tokens, op)
   end
 
-  defp apply_operation(state, %{"op" => "remove", "path" => path}) do
-    remove_at_path(state, parse_path(path))
-  end
+  defp apply_operation(_state, op), do: {:error, "unsupported operation: #{inspect(op)}"}
 
-  defp apply_operation(state, %{"op" => "replace", "path" => path, "value" => value}) do
-    case get_at_path(state, parse_path(path)) do
-      {:ok, _} -> put_at_path(state, parse_path(path), value)
-      {:error, _} = err -> err
+  defp apply_operation(state, path, %{"op" => "add", "value" => value}),
+    do: change_at_path(state, path, {:add, value})
+
+  defp apply_operation(state, path, %{"op" => "replace", "value" => value}),
+    do: change_at_path(state, path, {:replace, value})
+
+  defp apply_operation(state, path, %{"op" => "remove"}),
+    do: change_at_path(state, path, :remove)
+
+  defp apply_operation(state, path, %{"op" => "move", "from" => from}) do
+    with {:ok, source} <- parse_path(from),
+         {:ok, value} <- get_at_path(state, source) do
+      cond do
+        source == path ->
+          {:ok, state}
+
+        List.starts_with?(path, source) ->
+          {:error, "cannot move a value into its descendant"}
+
+        true ->
+          with {:ok, removed} <- change_at_path(state, source, :remove),
+               do: change_at_path(removed, path, {:add, value})
+      end
     end
   end
 
-  defp apply_operation(state, %{"op" => "move", "from" => from, "path" => path}) do
-    with {:ok, value} <- get_at_path(state, parse_path(from)),
-         {:ok, removed} <- remove_at_path(state, parse_path(from)),
-         {:ok, result} <- put_at_path(removed, parse_path(path), value) do
-      {:ok, result}
-    end
+  defp apply_operation(state, path, %{"op" => "copy", "from" => from}) do
+    with {:ok, source} <- parse_path(from),
+         {:ok, value} <- get_at_path(state, source),
+         do: change_at_path(state, path, {:add, value})
   end
 
-  defp apply_operation(state, %{"op" => "copy", "from" => from, "path" => path}) do
-    with {:ok, value} <- get_at_path(state, parse_path(from)),
-         {:ok, result} <- put_at_path(state, parse_path(path), value) do
-      {:ok, result}
-    end
-  end
-
-  defp apply_operation(state, %{"op" => "test", "path" => path, "value" => expected}) do
-    case get_at_path(state, parse_path(path)) do
-      {:ok, ^expected} ->
+  defp apply_operation(state, path, %{"op" => "test", "value" => expected}) do
+    case get_at_path(state, path) do
+      {:ok, actual} when actual == expected ->
         {:ok, state}
 
       {:ok, actual} ->
@@ -153,109 +161,93 @@ defmodule AgUi.State.Manager do
     end
   end
 
-  defp apply_operation(_state, op) do
-    {:error, "unsupported operation: #{inspect(op)}"}
-  end
+  defp apply_operation(_state, _path, op), do: {:error, "unsupported operation: #{inspect(op)}"}
 
-  # -- Path Helpers -----------------------------------------------------------
+  # -- JSON Pointer (RFC 6901) ------------------------------------------------
 
-  defp parse_path(""), do: []
-  defp parse_path("/"), do: [""]
+  defp parse_path(""), do: {:ok, []}
 
   defp parse_path("/" <> path) do
-    path
-    |> String.split("/")
-    |> Enum.map(fn segment ->
-      segment
-      |> String.replace("~1", "/")
-      |> String.replace("~0", "~")
-    end)
+    if String.valid?(path) and not Regex.match?(~r/~(?![01])/, path) do
+      tokens = String.split(path, "/")
+      {:ok, Enum.map(tokens, &(&1 |> String.replace("~1", "/") |> String.replace("~0", "~")))}
+    else
+      {:error, "invalid path: #{inspect(path)}"}
+    end
   end
 
-  defp parse_path(path), do: {:error, "invalid path: #{path}"}
+  defp parse_path(path), do: {:error, "invalid path: #{inspect(path)}"}
 
   defp get_at_path(state, []), do: {:ok, state}
 
-  defp get_at_path(state, [key | rest]) when is_map(state) do
-    case Map.fetch(state, key) do
-      {:ok, value} -> get_at_path(value, rest)
+  defp get_at_path(state, [token | rest]) do
+    with {:ok, _key, child} <- fetch_child(state, token), do: get_at_path(child, rest)
+  end
+
+  defp change_at_path(_state, [], {operation, value}) when operation in [:add, :replace],
+    do: {:ok, value}
+
+  defp change_at_path(_state, [], :remove), do: {:error, "cannot remove the document root"}
+
+  defp change_at_path(parent, [token], action), do: change_member(parent, token, action)
+
+  defp change_at_path(parent, [token | rest], action) do
+    with {:ok, key, child} <- fetch_child(parent, token),
+         {:ok, updated} <- change_at_path(child, rest, action) do
+      {:ok, replace_child(parent, key, updated)}
+    end
+  end
+
+  defp change_member(map, key, {:add, value}) when is_map(map),
+    do: {:ok, Map.put(map, key, value)}
+
+  defp change_member(list, "-", {:add, value}) when is_list(list), do: {:ok, list ++ [value]}
+
+  defp change_member(list, token, {:add, value}) when is_list(list) do
+    with {:ok, index} <- array_index(token, length(list)),
+         do: {:ok, List.insert_at(list, index, value)}
+  end
+
+  defp change_member(_parent, _token, {:add, _value}), do: {:error, "cannot set on non-container"}
+
+  defp change_member(parent, token, {:replace, value}) do
+    with {:ok, key, _} <- fetch_child(parent, token), do: {:ok, replace_child(parent, key, value)}
+  end
+
+  defp change_member(parent, token, :remove) do
+    with {:ok, key, _} <- fetch_child(parent, token), do: {:ok, delete_child(parent, key)}
+  end
+
+  defp fetch_child(map, key) when is_map(map) do
+    case Map.fetch(map, key) do
+      {:ok, value} -> {:ok, key, value}
       :error -> {:error, "path not found: #{key}"}
     end
   end
 
-  defp get_at_path(state, [key | rest]) when is_list(state) do
-    case Integer.parse(key) do
-      {idx, ""} when idx >= 0 and idx < length(state) ->
-        get_at_path(Enum.at(state, idx), rest)
-
-      _ ->
-        {:error, "invalid array index: #{key}"}
-    end
+  defp fetch_child(list, token) when is_list(list) do
+    with {:ok, index} <- array_index(token, length(list) - 1),
+         do: {:ok, index, Enum.at(list, index)}
   end
 
-  defp get_at_path(_state, _path), do: {:error, "cannot traverse non-container"}
+  defp fetch_child(_parent, _token), do: {:error, "cannot traverse non-container"}
 
-  defp put_at_path(_state, [], value), do: {:ok, value}
+  defp replace_child(map, key, value) when is_map(map), do: Map.put(map, key, value)
 
-  defp put_at_path(state, [key | rest], value) when is_map(state) do
-    case put_at_path(Map.get(state, key, %{}), rest, value) do
-      {:ok, updated} -> {:ok, Map.put(state, key, updated)}
-      {:error, _} = err -> err
-    end
-  end
+  defp replace_child(list, index, value) when is_list(list),
+    do: List.replace_at(list, index, value)
 
-  defp put_at_path(state, ["-" | rest], value) when is_list(state) do
-    case put_at_path(%{}, rest, value) do
-      {:ok, updated} -> {:ok, state ++ [updated]}
-      {:error, _} = err -> err
-    end
-  end
+  defp delete_child(map, key) when is_map(map), do: Map.delete(map, key)
+  defp delete_child(list, index) when is_list(list), do: List.delete_at(list, index)
 
-  defp put_at_path(state, [key | rest], value) when is_list(state) do
-    case Integer.parse(key) do
-      {idx, ""} when idx >= 0 and idx <= length(state) ->
-        case put_at_path(Enum.at(state, idx, %{}), rest, value) do
-          {:ok, updated} -> {:ok, List.replace_at(state, idx, updated)}
-          {:error, _} = err -> err
-        end
-
-      _ ->
-        {:error, "invalid array index: #{key}"}
-    end
-  end
-
-  defp put_at_path(_state, _path, _value), do: {:error, "cannot set on non-container"}
-
-  defp remove_at_path(state, [key]) when is_map(state) do
-    if Map.has_key?(state, key) do
-      {:ok, Map.delete(state, key)}
+  defp array_index(token, max) do
+    # Bound the size before parsing; round-trip spelling rejects signs and leading zeros.
+    with true <- max >= 0 and byte_size(token) <= byte_size(Integer.to_string(max)),
+         {index, ""} when index >= 0 and index <= max <- Integer.parse(token),
+         ^token <- Integer.to_string(index) do
+      {:ok, index}
     else
-      {:error, "path not found: #{key}"}
+      _ -> {:error, "invalid array index: #{token}"}
     end
   end
-
-  defp remove_at_path(state, [key | rest]) when is_map(state) do
-    case Map.fetch(state, key) do
-      {:ok, child} ->
-        case remove_at_path(child, rest) do
-          {:ok, updated} -> {:ok, Map.put(state, key, updated)}
-          {:error, _} = err -> err
-        end
-
-      :error ->
-        {:error, "path not found: #{key}"}
-    end
-  end
-
-  defp remove_at_path(state, [key]) when is_list(state) do
-    case Integer.parse(key) do
-      {idx, ""} when idx >= 0 and idx < length(state) ->
-        {:ok, List.delete_at(state, idx)}
-
-      _ ->
-        {:error, "invalid array index: #{key}"}
-    end
-  end
-
-  defp remove_at_path(_state, _path), do: {:error, "cannot remove from non-container"}
 end

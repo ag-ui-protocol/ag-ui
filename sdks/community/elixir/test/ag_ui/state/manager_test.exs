@@ -142,5 +142,152 @@ defmodule AgUi.State.ManagerTest do
       {:ok, result} = Manager.apply_patch(state, ops)
       assert result["items"] == ["a", "b", "c"]
     end
+
+    test "array add inserts before an element or at the current end" do
+      state = %{"items" => ["a", "b"]}
+
+      ops = [
+        %{"op" => "add", "path" => "/items/0", "value" => "first"},
+        %{"op" => "add", "path" => "/items/2", "value" => "middle"},
+        %{"op" => "add", "path" => "/items/4", "value" => "last"}
+      ]
+
+      assert {:ok, %{"items" => ["first", "a", "middle", "b", "last"]}} =
+               Manager.apply_patch(state, ops)
+    end
+
+    test "removing and adding below an array element rebuilds the existing child in place" do
+      state = %{"items" => [%{"tags" => ["a", "b"], "keep" => nil}, %{"last" => true}]}
+
+      ops = [
+        %{"op" => "remove", "path" => "/items/0/tags/0"},
+        %{"op" => "remove", "path" => "/items/0/keep"},
+        %{"op" => "add", "path" => "/items/0/tags/0", "value" => "new"}
+      ]
+
+      assert {:ok, %{"items" => [%{"tags" => ["new", "b"]}, %{"last" => true}]}} =
+               Manager.apply_patch(state, ops)
+    end
+
+    test "copy inserts and move resolves its destination after removing the source" do
+      state = %{"items" => ["a", "b", "c", "d"], "meta" => [%{"key" => nil}]}
+
+      ops = [
+        %{"op" => "move", "from" => "/items/0", "path" => "/items/2"},
+        %{"op" => "copy", "from" => "/items/0", "path" => "/items/1"},
+        %{"op" => "move", "from" => "/meta/0/key", "path" => "/items/-"}
+      ]
+
+      assert {:ok, %{"items" => ["b", "b", "c", "a", "d", nil], "meta" => [%{}]}} =
+               Manager.apply_patch(state, ops)
+    end
+
+    test "rejects invalid array spellings and out-of-bounds access for every operation" do
+      state = %{"items" => ["a", "b"]}
+
+      for token <- ["", "00", "01", "+1", "-0", "-1", "1x", "3", " 1", "1\n", "١"] do
+        path = "/items/" <> token
+
+        for op <- [
+              %{"op" => "add", "path" => path, "value" => 0},
+              %{"op" => "replace", "path" => path, "value" => 0},
+              %{"op" => "remove", "path" => path},
+              %{"op" => "test", "path" => path, "value" => "a"},
+              %{"op" => "copy", "from" => path, "path" => "/copy"},
+              %{"op" => "move", "from" => "/items/0", "path" => path}
+            ] do
+          assert {:error, _} = Manager.apply_patch(state, [op])
+        end
+      end
+
+      for path <- ["/items/2", "/items/-"] do
+        assert {:error, _} = Manager.apply_patch(state, [%{"op" => "remove", "path" => path}])
+      end
+    end
+
+    test "only the final add member may be absent or append to an array" do
+      state = %{"items" => [%{}], "null" => nil, "scalar" => 1}
+
+      for path <- ["/missing/deep", "/null/deep", "/scalar/deep", "/items/-/new", "/items/1/new"] do
+        assert {:error, _} =
+                 Manager.apply_patch(state, [%{"op" => "add", "path" => path, "value" => nil}])
+      end
+    end
+
+    test "root, empty keys, escape order and map keys that resemble array tokens stay distinct" do
+      state = %{"" => %{"a/b" => 2}, "~1" => false, "01" => 3, "-" => 4}
+
+      ops = [
+        %{"op" => "test", "path" => "//a~1b", "value" => 2},
+        %{"op" => "test", "path" => "/~01", "value" => false},
+        %{"op" => "test", "path" => "/01", "value" => 3},
+        %{"op" => "test", "path" => "/-", "value" => 4},
+        %{"op" => "move", "from" => "", "path" => ""},
+        %{"op" => "copy", "from" => "", "path" => "/copy"},
+        %{"op" => "move", "from" => "/copy", "path" => ""},
+        %{"op" => "test", "path" => "", "value" => state},
+        %{"op" => "replace", "path" => "", "value" => []},
+        %{"op" => "add", "path" => "", "value" => nil}
+      ]
+
+      assert {:ok, nil} = Manager.apply_patch(state, ops)
+      assert {:error, _} = Manager.apply_patch(state, [%{"op" => "remove", "path" => ""}])
+    end
+
+    test "rejects invalid pointers and source/destination escapes without changing state", %{
+      mgr: mgr
+    } do
+      initial = Manager.get(mgr)
+
+      for pointer <- [nil, 1, %{}, ["count"], "count", "/~", "/~2", "/foo~01~x"] do
+        for op <- [
+              %{"op" => "add", "path" => pointer, "value" => 3},
+              %{"op" => "copy", "from" => pointer, "path" => "/copy"},
+              %{"op" => "move", "from" => "/name", "path" => pointer}
+            ] do
+          prior = %{"op" => "replace", "path" => "/count", "value" => 99}
+          assert {:error, _} = Manager.patch(mgr, [prior, op])
+        end
+      end
+
+      assert Manager.get(mgr) == initial
+      assert Manager.version(mgr) == 0
+    end
+
+    test "move rejects strict descendants before array reindexing and allows lookalike siblings" do
+      state = %{"items" => [%{"id" => 1}, %{"id" => 2}], "a/b" => 3, "a/bc" => %{}}
+
+      for {source, dest} <- [
+            {"/items/0", "/items/0/child"},
+            {"/a~1b", "/a~1b/child"},
+            {"", "/new"}
+          ] do
+        assert {:error, _} =
+                 Manager.apply_patch(state, [%{"op" => "move", "from" => source, "path" => dest}])
+      end
+
+      assert {:ok, %{"a/bc" => %{"child" => 3}} = result} =
+               Manager.apply_patch(state, [
+                 %{"op" => "move", "from" => "/a~1b", "path" => "/a~1bc/child"}
+               ])
+
+      refute Map.has_key?(result, "a/b")
+      same = %{"op" => "move", "from" => "/missing", "path" => "/missing"}
+      assert {:error, _} = Manager.apply_patch(state, [same])
+    end
+
+    test "test uses JSON equality recursively without coercing strings or reordering arrays" do
+      state = %{"data" => [1, %{"n" => 2.0, "flag" => true}]}
+      op = %{"op" => "test", "path" => "/data", "value" => [1.0, %{"flag" => true, "n" => 2}]}
+      assert {:ok, ^state} = Manager.apply_patch(state, [op])
+
+      for value <- [
+            ["1", %{"n" => 2, "flag" => true}],
+            [%{"n" => 2, "flag" => true}, 1],
+            [1, %{"n" => 2}]
+          ] do
+        assert {:error, _} = Manager.apply_patch(state, [%{op | "value" => value}])
+      end
+    end
   end
 end
