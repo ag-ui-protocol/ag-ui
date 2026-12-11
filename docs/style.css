@@ -30,3 +30,111 @@ img[src$="/logo/dotnet.svg"] {
 .dark .group:hover img[src$="/logo/dotnet.svg"] {
   background-color: rgb(206, 206, 206) !important; /* hover (dark) — matches the label */
 }
+
+/* OpenBot showcase banner (docs.json "banner").
+   Mintlify renders the banner content as markdown and strips custom class
+   names, so the pieces are targeted by structure:
+     [data-streamdown="strong"]      -> headline (orb drawn with ::before)
+     a                               -> CTA button
+   Optional plain <span>s are also styled: the first one as a small pill
+   label, any later ones as a tagline that is hidden on small screens.
+   Mintlify measures the banner and sets --banner-height, so the taller strip
+   pushes the navbar and sidebar down on its own. The !important flags beat
+   Mintlify's own [&_*]:text-white/95! and bg-primary-dark utilities. */
+#banner {
+  min-height: 60px;
+  padding-top: 8px;
+  padding-bottom: 8px;
+  overflow: hidden;
+  /* Stops are dark enough for white text to reach WCAG AA (4.5:1) across the
+     whole strip, highlight overlay included. */
+  background: linear-gradient(100deg, #3b2a8f 0%, #5b3fd6 30%, #6d45d9 52%, #9a3fb8 76%, #3d6ad0 100%) !important;
+  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.15);
+  font-size: 15px;
+  font-weight: 400;
+}
+#banner::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(600px 120px at 30% 0%, rgba(255, 255, 255, 0.12), transparent 70%);
+}
+#banner > div {
+  position: relative;
+  z-index: 1;
+}
+#banner p {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px 16px;
+}
+#banner p > span:first-child:not([data-streamdown]) {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #fff !important;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  border-radius: 999px;
+  padding: 4px 11px;
+}
+#banner [data-streamdown="strong"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 19px;
+  font-weight: 700 !important;
+  letter-spacing: -0.01em;
+  color: #fff !important;
+}
+#banner [data-streamdown="strong"]::before {
+  content: "";
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  background: url("/images/openbot-orb.svg") no-repeat center / contain;
+  filter: drop-shadow(0 0 10px rgba(255, 255, 255, 0.55));
+}
+/* Mintlify's [&_*]:text-white/95! lives in a cascade layer, and a layered
+   !important beats any unlayered !important here, so `color` cannot be
+   overridden. -webkit-text-fill-color paints the glyphs instead (supported in
+   all current browsers, Firefox included). */
+#banner a,
+#banner a * {
+  -webkit-text-fill-color: #2a1a6e;
+}
+#banner a {
+  display: inline-flex;
+  align-items: center;
+  font-size: 14px;
+  font-weight: 700;
+  text-decoration: none !important;
+  background: #fff;
+  border-radius: 10px;
+  padding: 8px 16px;
+  box-shadow: 0 4px 14px rgba(20, 10, 60, 0.3);
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+#banner a:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 18px rgba(20, 10, 60, 0.4);
+}
+#banner > button {
+  z-index: 2;
+}
+#banner > button:hover {
+  background: rgba(255, 255, 255, 0.15) !important;
+}
+@media (max-width: 768px) {
+  #banner p > span:not(:first-child):not([data-streamdown]) {
+    display: none;
+  }
+  #banner p { gap: 8px 10px; }
+  #banner [data-streamdown="strong"] { font-size: 16px; }
+  #banner [data-streamdown="strong"]::before { width: 26px; height: 26px; }
+  #banner p > span:first-child:not([data-streamdown]) { font-size: 10px; }
+}
