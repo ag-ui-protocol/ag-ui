@@ -136,6 +136,10 @@ class EventTranslator:
     # Block bookkeeping
     # ------------------------------------------------------------------
 
+    @property
+    def open_text_message_id(self) -> Optional[str]:
+        return self._open_text
+
     @staticmethod
     def _step_key(step: ag_types.Step) -> str:
         """Identity of a step across its re-emissions: ``trajectory_id:step_index``.

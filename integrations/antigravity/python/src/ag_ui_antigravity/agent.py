@@ -31,6 +31,7 @@ from ag_ui.core import (
     RunFinishedEvent,
     RunFinishedInterruptOutcome,
     RunStartedEvent,
+    ToolCallStartEvent,
 )
 from google.antigravity import (
     Agent,
@@ -714,7 +715,15 @@ class AntigravityAgent:
                     raise ag_types.AntigravityExecutionError(failure)
                 async for event in translator.translate(step):
                     yield event
+                parent_message_id = translator.open_text_message_id
                 for event in bridge.drain():
+                    if (
+                        parent_message_id is not None
+                        and isinstance(event, ToolCallStartEvent)
+                        and event.parent_message_id is None
+                        and event.tool_call_name in bridge.frontend_tool_names
+                    ):
+                        event.parent_message_id = parent_message_id
                     yield event
         except ag_types.AntigravityCancelledError as exc:
             # Same terminal event as the outer handler at run(): a cancellation

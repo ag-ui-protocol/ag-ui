@@ -362,6 +362,46 @@ class TestParking:
         assert types[-1] == "RUN_FINISHED"
         parked["t"].cancel()
 
+    async def test_frontend_tool_call_is_parented_to_open_text(self):
+        agent = AntigravityAgent()
+        bridge, tool_def, tool = _frontend_tool_bridge()
+
+        class ToolCallingConversation(FakeConversation):
+            async def receive_steps(self):
+                yield text_step("Setting the theme.")
+                self.tool_task = asyncio.create_task(tool())
+                await asyncio.sleep(0)
+                yield ag_types.Step(
+                    id="traj:2",
+                    step_index=2,
+                    type=ag_types.StepType.TOOL_CALL,
+                    source=ag_types.StepSource.MODEL,
+                    target=ag_types.StepTarget.USER,
+                    status=ag_types.StepStatus.ACTIVE,
+                    tool_calls=[ag_types.ToolCall(name=tool_def.name, args={})],
+                )
+                await self.tool_task
+
+        conversation = ToolCallingConversation([])
+        session = make_session(conversation, bridge)
+        try:
+            events = await asyncio.wait_for(
+                drain(agent._run_locked(session, run_input(tools=[tool_def]))), 10
+            )
+            assert [e.type for e in events] == [
+                "TEXT_MESSAGE_START",
+                "TEXT_MESSAGE_CONTENT",
+                "TOOL_CALL_START",
+                "TOOL_CALL_ARGS",
+                "TOOL_CALL_END",
+                "TEXT_MESSAGE_END",
+                "RUN_FINISHED",
+            ]
+            assert events[2].parent_message_id == events[0].message_id
+        finally:
+            bridge.abandon_pending()
+            await session.reset_stream()
+
     async def test_tool_message_resolves_the_parked_tool_next_run(self):
         agent = AntigravityAgent()
         bridge = UIBridge()
