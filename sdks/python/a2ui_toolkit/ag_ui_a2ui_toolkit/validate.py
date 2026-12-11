@@ -201,17 +201,23 @@ def _find_child_cycles(components: list, catalog: Optional[dict] = None) -> list
 
 
 def _collect_absolute_binding_paths(node: Any, acc: list[str]) -> list[str]:
-    if isinstance(node, list):
-        for v in node:
-            _collect_absolute_binding_paths(v, acc)
-    elif _is_object(node):
-        p = node.get("path")
-        if isinstance(p, str) and p.startswith("/"):
-            acc.append(p)
-        for k, v in node.items():
-            if k == "path":
-                continue
-            _collect_absolute_binding_paths(v, acc)
+    # Iterative pre-order walk (explicit stack, not call recursion): like the
+    # cycle check above, this runs on untrusted model output, so a prop nested
+    # deeper than the interpreter recursion limit must not raise
+    # RecursionError. Children are pushed in reverse so bindings are still
+    # collected in document order, exactly as the recursive walk did.
+    stack: list[Any] = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, list):
+            stack.extend(reversed(current))
+        elif _is_object(current):
+            p = current.get("path")
+            if isinstance(p, str) and p.startswith("/"):
+                acc.append(p)
+            stack.extend(
+                v for k, v in reversed(list(current.items())) if k != "path"
+            )
     return acc
 
 
