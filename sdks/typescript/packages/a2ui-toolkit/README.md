@@ -39,13 +39,18 @@ const validate: A2UIValidateHook = ({ components }) =>
 validateA2UIComponents({ components, data, catalog, validate });
 ```
 
-Return nothing (or `null`, or an empty list) to accept. To reject, return a
-message, an issue `{ code?, path?, message }` (`A2UIValidationIssue`), or a list
-of either. A message becomes `{ code: "custom_validation_failed", path:
-"components", message }`; an issue keeps its own `path` and `code`. A thrown
-error rejects with its message. The hook must be synchronous (a returned promise
-rejects with `validate must be synchronous`) and may be called more than once
-for the same payload, so keep it free of side effects.
+Return nothing (or `null`, or an empty list) to accept. Any other value rejects:
+a message, an issue `{ path?, message }` (`A2UIValidationIssue`), or a list of
+either. Each becomes `{ code: "custom_validation_failed", path, message }`, with
+the issue's `path` when it is a non-empty string and `"components"` otherwise.
+Other keys, such as a renderer error's own `code`, are ignored, so a hook error
+never passes for a built-in one. An item without a non-empty string `message`,
+or a value such as `false` or `""`, still rejects, with the message
+`A2UI validate hook reported an issue without a message`. Return nothing, not
+`false` or `""`, when there is nothing to report. A thrown error rejects with
+its message. The hook must be synchronous (a returned promise, or a promise in
+the returned list, rejects with `validate must be synchronous`) and may be
+called more than once for the same payload, so keep it free of side effects.
 
 `runA2UIGenerationWithRecovery({ validate })` runs the same hook on each attempt
 and feeds its errors back to the sub-agent, like built-in ones. Give the same

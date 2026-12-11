@@ -134,12 +134,16 @@ export interface A2UIMiddlewareConfig {
    * props); use this hook for anything else the renderer enforces, such as
    * prop values against the catalog's own schemas.
    *
-   * Return one or more messages or `{ code?, path?, message }` issues to
-   * reject the call, or nothing to accept it. A message is reported with code
-   * `custom_validation_failed` at path `components`; an issue keeps its own
-   * path (e.g. a renderer's `/components/1/variant`). A thrown error rejects
-   * the call with its message, so a renderer-side processor that throws on
-   * invalid input can be called as is.
+   * Return nothing, `null` or an empty list to accept the call. Any other
+   * value rejects it: one or more messages or `{ path?, message }` issues,
+   * each reported with code `custom_validation_failed` (built-in codes are
+   * reserved for the built-in checks), at the issue's path when it has a
+   * non-empty one (e.g. a renderer's `/components/1/variant`) and at
+   * `components` otherwise. An item without a non-empty string message
+   * (`""`, `false`, `{}`, a renderer error with an empty message) rejects with
+   * `A2UI validate hook reported an issue without a message`. A thrown error
+   * rejects the call with its message, so a renderer-side processor that
+   * throws on invalid input can be called as is.
    *
    * A rejected call is handled like a call that fails the built-in checks:
    * its components are not painted, the surface activity shows the failure,
@@ -155,7 +159,8 @@ export interface A2UIMiddlewareConfig {
    * even if the complete call passes. Tool results that already carry
    * `a2ui_operations` are not validated, by the hook or by the built-in
    * checks. Synchronous by design, because both points sit inside the
-   * synchronous event stream: a returned promise rejects the call.
+   * synchronous event stream: a returned promise, or a promise in the
+   * returned list, rejects the call.
    *
    * A hook typed as the toolkit's `A2UIValidateHook` (components and data
    * only) fits here and in the A2UI tool's recovery loop

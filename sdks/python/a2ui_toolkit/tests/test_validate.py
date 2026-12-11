@@ -286,7 +286,7 @@ class TestValidateHook(unittest.TestCase):
             },
         )
 
-    def test_issue_objects_keep_path_and_code(self):
+    def test_issue_objects_keep_path_not_code(self):
         r = validate_a2ui_components(
             components=_text("body1"),
             validate=lambda _: [
@@ -298,7 +298,7 @@ class TestValidateHook(unittest.TestCase):
             r["errors"],
             [
                 {"code": "custom_validation_failed", "path": "/components/0/variant", "message": "Invalid enum value"},
-                {"code": "missing_required_prop", "path": "components", "message": "needs a label"},
+                {"code": "custom_validation_failed", "path": "components", "message": "needs a label"},
             ],
         )
 
@@ -306,6 +306,43 @@ class TestValidateHook(unittest.TestCase):
         for result in (None, []):
             r = validate_a2ui_components(components=_text("body"), validate=lambda _, result=result: result)
             self.assertEqual(r, {"valid": True, "errors": []})
+
+    def test_rejects_never_accepts_what_it_cannot_read(self):
+        no_message = "A2UI validate hook reported an issue without a message"
+        error_with_path = ValueError("bad")
+        error_with_path.path = "/components/0/variant"
+
+        class Awaitable:  # awaitable, but not a coroutine
+            def __await__(self):
+                return iter(())
+
+            def __repr__(self):
+                return "Awaitable()"
+
+        for returned, path, message in [
+            ("", "components", no_message),
+            (False, "components", no_message),
+            (0, "components", no_message),
+            ({}, "components", no_message),
+            ([{}], "components", no_message),
+            ([None], "components", no_message),
+            (("bad", "worse"), "components", no_message),
+            ({"message": ""}, "components", no_message),
+            ({"message": 0}, "components", no_message),
+            ({"message": 42}, "components", no_message),
+            ({"path": 42, "message": "m"}, "components", "m"),
+            (Awaitable(), "components", "validate must be synchronous"),
+            ({"code": "VALIDATION_FAILED", "path": "/components/0/variant"}, "/components/0/variant", no_message),
+            ({"code": "no_root", "message": "m"}, "components", "m"),
+            ({"path": "", "message": "m"}, "components", "m"),
+            (ValueError("bad"), "components", "bad"),
+            (error_with_path, "/components/0/variant", "bad"),
+        ]:
+            with self.subTest(returned=returned):
+                r = validate_a2ui_components(components=_text("body"), validate=lambda _, v=returned: v)
+                self.assertEqual(
+                    r, {"valid": False, "errors": [{"code": "custom_validation_failed", "path": path, "message": message}]}
+                )
 
     def test_receives_components_and_data(self):
         seen = []
@@ -339,6 +376,39 @@ class TestValidateHook(unittest.TestCase):
         self.assertEqual(
             r["errors"],
             [{"code": "custom_validation_failed", "path": "components", "message": "validate must be synchronous"}],
+        )
+
+    def test_rejects_never_raises_when_the_result_raises_while_it_is_read(self):
+        class Unreadable(Exception):
+            def __str__(self):
+                raise RuntimeError("str")
+
+        r = validate_a2ui_components(components=_text("body"), validate=lambda _: Unreadable())
+        self.assertEqual(
+            r,
+            {
+                "valid": False,
+                "errors": [
+                    {"code": "custom_validation_failed", "path": "components", "message": "A2UI validate hook threw"}
+                ],
+            },
+        )
+
+    def test_awaitable_in_returned_list_rejects_without_never_awaited_warning(self):
+        async def check():
+            return None
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            r = validate_a2ui_components(components=_text("body"), validate=lambda _: ["bad", check()])
+            gc.collect()
+        self.assertEqual([str(w.message) for w in caught], [])
+        self.assertEqual(
+            r["errors"],
+            [
+                {"code": "custom_validation_failed", "path": "components", "message": "bad"},
+                {"code": "custom_validation_failed", "path": "components", "message": "validate must be synchronous"},
+            ],
         )
 
 

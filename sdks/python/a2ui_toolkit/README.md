@@ -38,14 +38,23 @@ def validate(payload):
 validate_a2ui_components(components=components, data=data, catalog=catalog, validate=validate)
 ```
 
-Return `None` or `[]` to accept. To reject, return a message, an issue dict
-`{"code"?, "path"?, "message"}`, or a list of either. A message becomes
-`{"code": "custom_validation_failed", "path": "components", "message": ...}`;
-an issue keeps its own `path` and `code`. A raised exception rejects with its
-message. The hook must be synchronous (an awaitable rejects with
-`validate must be synchronous`) and may be called more than once for the same
-payload, so keep it free of side effects. `run_a2ui_generation_with_recovery`
-takes the same `validate=` and feeds its errors back to the sub-agent.
+Return `None` or `[]` to accept. Any other value rejects: a message, an issue
+dict `{"path"?, "message"}`, or a list of either. Each becomes
+`{"code": "custom_validation_failed", "path": ..., "message": ...}`, with the
+issue's `path` when it is a non-empty string and `"components"` otherwise.
+Other keys, such as a renderer error's own `code`, are ignored, so a hook error
+never passes for a built-in one. An item without a non-empty string `message`,
+or a value such as `False` or `""`, still rejects, with the message
+`A2UI validate hook reported an issue without a message`. Return a list, not a
+tuple or a generator: either is one issue without a message, so a hook that
+uses `yield` rejects every call. Return `None`, not `False` or
+`""`, when there is nothing to report. A raised exception rejects with its
+message; a returned one reads like an issue (its message, at its `path` when it
+has a non-empty one). The hook must be synchronous (an awaitable, or an awaitable in the
+returned list, rejects with `validate must be synchronous`) and may be called
+more than once for the same payload, so keep it free of side effects.
+`run_a2ui_generation_with_recovery` takes the same `validate=` and feeds its
+errors back to the sub-agent.
 
 ## See also
 

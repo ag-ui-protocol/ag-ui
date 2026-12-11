@@ -46,23 +46,23 @@ export interface A2UIValidationCatalog {
 }
 
 /**
- * One failure reported by a {@link ValidateA2UIInput.validate} hook. `code`
- * defaults to `"custom_validation_failed"` and `path` to `"components"`; a path
- * supplied by the hook (e.g. a renderer's JSON pointer `/components/1/variant`)
- * is kept as is.
+ * One failure reported by a {@link ValidateA2UIInput.validate} hook. It becomes
+ * an error with code `"custom_validation_failed"` (built-in codes are reserved
+ * for the built-in checks, so other keys such as a renderer error's own `code`
+ * are ignored), at `path` when that is a non-empty string (e.g. a renderer's
+ * JSON pointer `/components/1/variant`, kept as is) and at `"components"`
+ * otherwise.
  */
 export interface A2UIValidationIssue {
-  code?: A2UIValidationError["code"];
   path?: string;
   message: string;
 }
 
-/** What a {@link ValidateA2UIInput.validate} hook may return: nothing, an empty list or `null` accepts. */
+/** What a {@link ValidateA2UIInput.validate} hook may return: nothing, `null` or an empty list accepts; any other value rejects. */
 export type A2UIValidateHookResult =
   | string
-  | string[]
   | A2UIValidationIssue
-  | A2UIValidationIssue[]
+  | Array<string | A2UIValidationIssue>
   | null
   | undefined
   | void;
@@ -94,11 +94,16 @@ export interface ValidateA2UIInput {
   /**
    * Extra check run only when every built-in check passes, e.g. prop values
    * against a renderer's own catalog schemas, which the built-in checks do not
-   * cover. Return messages or {@link A2UIValidationIssue}s to reject; return
-   * nothing to accept. A thrown error rejects with its message, so a renderer
+   * cover. Return nothing, `null` or an empty list to accept. Any other value
+   * rejects: a message, an {@link A2UIValidationIssue}, or a list of either,
+   * each reported with code `custom_validation_failed`. An item without a
+   * non-empty string message (`""`, `false`, `{}`, a renderer error with an
+   * empty message) still rejects, with `A2UI validate hook reported an issue
+   * without a message`. A thrown error rejects with its message, so a renderer
    * that throws on invalid input can be called as is. Must be synchronous: a
-   * returned promise rejects with `validate must be synchronous`. May be called
-   * more than once for the same payload, so keep it free of side effects.
+   * returned promise (or a promise in the returned list) rejects with
+   * `validate must be synchronous`. May be called more than once for the same
+   * payload, so keep it free of side effects.
    */
   validate?: A2UIValidateHook;
 }
@@ -264,26 +269,41 @@ export function validateA2UIComponents(input: ValidateA2UIInput): ValidateA2UIRe
 
 /** Run a consumer hook, normalising its result (or throw) into validation errors. Fails closed. */
 function runValidateHook(validate: A2UIValidateHook, input: A2UIValidateHookInput): A2UIValidationError[] {
-  let result: A2UIValidateHookResult | PromiseLike<unknown>;
+  try {
+    return readValidateHook(validate, input);
+  } catch {
+    // A result that throws while it is read (a getter, a revoked Proxy) rejects
+    // too: the middleware calls this inside its event stream, where a throw
+    // ends the process instead of failing the call.
+    return [{ code: "custom_validation_failed", path: "components", message: "A2UI validate hook threw" }];
+  }
+}
+
+function readValidateHook(validate: A2UIValidateHook, input: A2UIValidateHookInput): A2UIValidationError[] {
+  let result: unknown;
   try {
     result = validate(input);
   } catch (error) {
     result = (error instanceof Error ? error.message : String(error)) || "A2UI validate hook threw";
   }
-  if (isThenable(result)) {
-    // Keep a rejecting async hook from surfacing as an unhandled rejection.
-    Promise.resolve(result).catch(() => {});
-    result = "validate must be synchronous";
-  }
-  const issues: Array<string | A2UIValidationIssue> = result == null ? [] : Array.isArray(result) ? result : [result];
-  return issues
-    .map((issue) => (typeof issue === "string" ? { message: issue } : issue))
-    .filter((issue) => issue && issue.message)
-    .map((issue) => ({
-      code: issue.code ?? "custom_validation_failed",
-      path: issue.path ?? "components",
-      message: String(issue.message),
-    }));
+  // Only nothing or an empty list accepts. Every other value, and every list
+  // item, is one error, so an issue the hook got wrong still rejects.
+  // Array.from (not map) so a sparse array's holes are items too.
+  const issues = result == null ? [] : Array.isArray(result) ? result : [result];
+  return Array.from(issues, (issue: unknown): A2UIValidationError => {
+    if (isThenable(issue)) {
+      // Keep a rejecting async hook (or list item) from surfacing as an unhandled rejection.
+      Promise.resolve(issue).catch(() => {});
+      issue = "validate must be synchronous";
+    }
+    const { path, message }: Record<string, unknown> = isObject(issue) ? issue : { message: issue };
+    return {
+      code: "custom_validation_failed", // built-in codes are reserved for the built-in checks
+      path: typeof path === "string" && path ? path : "components",
+      message:
+        typeof message === "string" && message ? message : "A2UI validate hook reported an issue without a message",
+    };
+  });
 }
 
 function isThenable(v: unknown): v is PromiseLike<unknown> {

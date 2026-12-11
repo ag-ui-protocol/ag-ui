@@ -84,10 +84,17 @@ a `Text` `variant`) can still reject a call the middleware reported as
 Pass `validate` to add your own check. The middleware hands it to the toolkit's
 `validateA2UIComponents`, which runs it after the built-in checks pass, on every
 render call the middleware tracks, in the first run and in every continuation
-round. Return nothing to accept the call. To reject it, return a message, an
-issue `{ code?, path?, message }`, or a list of either. A message is reported
-with code `custom_validation_failed` at path `components`; an issue keeps its
-own path. A thrown error also rejects the call, with its message. A rejected
+round. Return nothing (or `null`, or an empty list) to accept the call. Any
+other value rejects it: a message, an issue `{ path?, message }`, or a list of
+either. Each becomes an error with code `custom_validation_failed`, at the
+issue's `path` when it is a non-empty string and at `components` otherwise.
+Other keys, such as a renderer error's own `code`, are ignored, so a hook error
+never passes for a built-in one. An item without a non-empty string `message`
+(for example a renderer error whose message is empty), or a value such as
+`false` or `""`, still rejects, with the message
+`A2UI validate hook reported an issue without a message`. Return nothing, not
+`false` or `""`, when there is nothing to report. A thrown error also rejects
+the call, with its message. A rejected
 call is handled like any other invalid attempt: it is not painted, its activity
 shows the failure, and the model receives
 `{ "status": "failed", "code": "a2ui_render_failed", "error": ..., "errors": [...] }`
@@ -97,8 +104,9 @@ The hook runs when a streamed call's `components` array closes (`data` is
 still `undefined` then) and again on the complete arguments. It can be called
 more than once for the same call, so keep it free of side effects. A rejection
 at the first point stands even if the complete call passes, and the model
-receives those errors. The hook must be synchronous: a returned promise rejects
-the call with `validate must be synchronous`. Tool results that already carry
+receives those errors. The hook must be synchronous: a returned promise, or a
+promise in the returned list, rejects the call with
+`validate must be synchronous`. Tool results that already carry
 `a2ui_operations` are not validated, by the hook or by the built-in checks.
 
 A hook typed as the toolkit's `A2UIValidateHook` (components and data only)
@@ -141,7 +149,9 @@ const middleware = new A2UIMiddleware({
 With this hook (`@a2ui/web_core` 0.15), a `Text` with `variant: "body1"` fails
 with path `/components/0/variant` and the message
 `Validation failed for component 'Text' (root): variant: Invalid enum value. Expected h1 | h2 | h3 | h4 | h5 | caption | body, received 'body1'`,
-and the model's next attempt can fix it.
+and the model's next attempt can fix it. `processMessagesWithErrors` returns
+`{ version, error }` envelopes, hence the `.map`: returned as they are, each
+envelope is an item without a message and rejects with no reason given.
 
 Two things to keep in step with the renderer:
 
