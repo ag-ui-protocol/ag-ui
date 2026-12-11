@@ -264,9 +264,33 @@ type Tool struct {
 	// Description describes what the tool does.
 	Description string `json:"description"`
 	// Parameters contains the JSON Schema for the tool parameters.
-	Parameters any `json:"parameters"`
+	Parameters any `json:"parameters,omitempty"`
 	// Metadata is optional arbitrary tool metadata (e.g. an A2UI schema).
 	Metadata Metadata `json:"metadata,omitempty"`
+}
+
+// MarshalJSON preserves empty metadata and omits whole-null optional values.
+func (t Tool) MarshalJSON() ([]byte, error) {
+	var parameters json.RawMessage
+	if t.Parameters != nil {
+		encoded, err := json.Marshal(t.Parameters)
+		if err != nil {
+			return nil, err
+		}
+		if string(encoded) != "null" {
+			parameters = encoded
+		}
+	}
+	type alias Tool
+	var metadata *Metadata
+	if t.Metadata != nil {
+		metadata = &t.Metadata
+	}
+	return json.Marshal(struct {
+		alias
+		Parameters json.RawMessage `json:"parameters,omitempty"`
+		Metadata   *Metadata       `json:"metadata,omitempty"`
+	}{alias: alias(t), Parameters: parameters, Metadata: metadata})
 }
 
 // Interrupt represents a pause point requiring user input before the agent can continue.
