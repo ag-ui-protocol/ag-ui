@@ -31,6 +31,18 @@ img[src$="/logo/dotnet.svg"] {
   background-color: rgb(206, 206, 206) !important; /* hover (dark) — matches the label */
 }
 
+/* Figtree, OpenBot's typeface, used only for the OpenBot wordmark below.
+   Self-hosted (latin subset, variable weight) from @fontsource-variable/figtree,
+   SIL Open Font License 1.1. The browser only fetches it on pages that show
+   the wordmark. */
+@font-face {
+  font-family: "Figtree";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 300 900;
+  src: url("/fonts/figtree-latin-wght.woff2") format("woff2-variations");
+}
+
 /* OpenBot announcement banner (docs.json "banner").
    A slim, quiet strip in the spirit of the rest of the docs: near-black,
    13px type, the OpenBot orb, one link to the in-docs OpenBot page.
@@ -71,11 +83,15 @@ img[src$="/logo/dotnet.svg"] {
   line-height: 40px;
   -webkit-text-fill-color: #a1a1aa;
 }
+/* The product name in OpenBot's wordmark style: Figtree 600, tight tracking. */
 #banner [data-streamdown="strong"] {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  font-weight: 500 !important;
+  gap: 7px;
+  font-family: "Figtree", ui-sans-serif, system-ui, sans-serif;
+  font-size: 14px;
+  font-weight: 600 !important;
+  letter-spacing: -0.04em;
   -webkit-text-fill-color: #fafafa;
 }
 #banner [data-streamdown="strong"]::before {
@@ -119,15 +135,15 @@ img[src$="/logo/dotnet.svg"] {
    paragraph's font size, and keep only the name and the link. */
 @media (max-width: 640px) {
   #banner p { font-size: 0; }
-  #banner [data-streamdown="strong"],
+  #banner [data-streamdown="strong"] { font-size: 14px; }
   #banner a { font-size: 13px; }
 }
 
 /* OpenBot feature card (snippets/openbot-card.jsx), used on the introduction
    and OpenBot pages. The look follows CopilotKit's current site: a dark
    surface, the shared pixel texture at low opacity with a slow glisten
-   (CSS only, paused for reduced motion), a violet glow, a mono eyebrow and
-   an indigo-to-green gradient on one word. */
+   (CSS only, paused for reduced motion) and a violet glow in OpenBot's
+   accent. OpenBot's name and mark use OpenBot's own lockup (.ob-lockup). */
 .ob-card {
   position: relative;
   isolation: isolate;
@@ -153,8 +169,8 @@ img[src$="/logo/dotnet.svg"] {
   inset: 20% -30% -60% 20%;
   pointer-events: none;
   background:
-    radial-gradient(ellipse at 60% 55%, #7962ed66 0%, #7962ed22 30%, transparent 60%),
-    radial-gradient(ellipse at 70% 50%, #5142ad55 0%, transparent 65%);
+    radial-gradient(ellipse at 60% 55%, #7660c566 0%, #7660c522 30%, transparent 60%),
+    radial-gradient(ellipse at 70% 50%, #4b3a8a55 0%, transparent 65%);
 }
 .ob-card-pixels {
   position: absolute;
@@ -183,26 +199,53 @@ img[src$="/logo/dotnet.svg"] {
 .ob-card p {
   margin: 0;
 }
-.ob-card-eyebrow {
-  color: #93a8f5;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+/* OpenBot's lockup, as in open.bot's header: the orb mark, then the name in
+   Figtree 600 at -0.04em with a raised trademark. */
+.ob-lockup {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+.ob-mark {
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  background: url("/images/openbot-orb.svg") no-repeat center / contain;
+}
+.ob-wordmark {
+  font-family: "Figtree", ui-sans-serif, system-ui, sans-serif;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.04em;
+  line-height: 1;
+  color: #fff;
+}
+.ob-wordmark sup {
+  margin-left: 0.04em;
+  font-size: 0.45em;
+  font-weight: 500;
+  letter-spacing: 0;
+  vertical-align: 0.9em;
+}
+.ob-card-tag {
+  margin-left: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(118, 96, 197, 0.18);
+  box-shadow: inset 0 0 0 1px rgba(166, 154, 195, 0.3);
+  color: #cfc6f2;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
 }
 .ob-card-title {
-  margin-top: 12px !important;
+  margin-top: 20px !important;
   font-size: 26px;
   font-weight: 500;
   line-height: 1.15;
   letter-spacing: -0.02em;
   text-wrap: balance;
-}
-.ob-card-title span {
-  background: linear-gradient(90deg, #7480f1 6.8%, #23d5a2 95.9%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
 }
 .ob-card-body {
   margin-top: 12px !important;

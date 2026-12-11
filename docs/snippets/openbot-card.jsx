@@ -2,6 +2,10 @@
 // page. Styling lives in style.css under .ob-card (dark surface, the
 // CopilotKit pixel texture, a slow CSS-only glisten). No script runs.
 //
+// OpenBot's name and mark follow OpenBot's own design language (open.bot's
+// site header): the orb mark, then "OpenBot™" in Figtree 600 with tight
+// tracking. The rest of the card stays in the AG-UI docs' type.
+//
 // Outbound links carry UTM tags with a distinct utm_content per placement,
 // so clicks from each surface can be told apart in analytics.
 
@@ -15,12 +19,8 @@ export const OpenBotCard = ({ variant = "intro" }) => {
 
   const COPY = {
     intro: {
-      eyebrow: "New",
-      title: (
-        <>
-          Run your AG-UI agents in <span>OpenBot</span>
-        </>
-      ),
+      tag: "New",
+      title: "Run your AG-UI agents in OpenBot",
       body: (
         <>
           An open-source agent workspace from the team behind <Nb>AG-UI</Nb>. Connect any{" "}
@@ -31,12 +31,8 @@ export const OpenBotCard = ({ variant = "intro" }) => {
       secondary: { label: "open.bot", href: utm("/builders", "intro-card") },
     },
     page: {
-      eyebrow: "From the team behind AG-UI",
-      title: (
-        <>
-          A workspace for your <span>AG-UI</span> agents
-        </>
-      ),
+      tag: "From the team behind AG-UI",
+      title: "A workspace for your AG-UI agents",
       body: (
         <>
           OpenBot is where people work with agents every day. It speaks <Nb>AG-UI</Nb> end to end,
@@ -56,7 +52,13 @@ export const OpenBotCard = ({ variant = "intro" }) => {
         <div className="ob-card-glisten" />
       </div>
       <div className="ob-card-content">
-        <p className="ob-card-eyebrow">{c.eyebrow}</p>
+        <div className="ob-lockup">
+          <span className="ob-mark" />
+          <span className="ob-wordmark">
+            OpenBot<sup>™</sup>
+          </span>
+          <span className="ob-card-tag">{c.tag}</span>
+        </div>
         <p className="ob-card-title">{c.title}</p>
         <p className="ob-card-body">{c.body}</p>
         <div className="ob-card-actions">
