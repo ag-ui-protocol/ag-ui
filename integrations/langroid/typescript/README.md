@@ -4,11 +4,24 @@ TypeScript client integration for Langroid agents with AG-UI.
 
 ## Installation
 
+This package is not published to npm: it is marked `"private": true` (see
+`src/index.ts`). `LangroidHttpAgent` is a subclass of `HttpAgent` that adds no
+behavior, so outside this repository install `@ag-ui/client` and use
+`HttpAgent` directly:
+
 ```bash
-npm install @ag-ui/langroid
+npm install @ag-ui/client
 ```
 
-## Usage
+```typescript
+import { HttpAgent } from "@ag-ui/client";
+
+const agent = new HttpAgent({
+  url: "http://localhost:8000/",
+});
+```
+
+## Usage in this repository
 
 ```typescript
 import { LangroidHttpAgent } from "@ag-ui/langroid";
