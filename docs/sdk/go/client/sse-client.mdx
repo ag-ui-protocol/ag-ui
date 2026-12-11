@@ -32,8 +32,8 @@ Initialize a new SSE client with your configuration:
 
 ```go
 client := sse.NewClient(sse.Config{
-    Endpoint: "https://api.example.com/agent",
-    APIKey:   "your-api-key",
+	Endpoint: "https://api.example.com/agent",
+	APIKey:   "your-api-key",
 })
 ```
 
@@ -41,13 +41,13 @@ With custom configuration:
 
 ```go
 client := sse.NewClient(sse.Config{
-    Endpoint:       "https://api.example.com/agent",
-    APIKey:         "your-api-key",
-    AuthHeader:     "X-API-Key",
-    ConnectTimeout: 60 * time.Second,
-    ReadTimeout:    10 * time.Minute,
-    BufferSize:     200,
-    Logger:         logrus.New(),
+	Endpoint:       "https://api.example.com/agent",
+	APIKey:         "your-api-key",
+	AuthHeader:     "X-API-Key",
+	ConnectTimeout: 60 * time.Second,
+	ReadTimeout:    10 * time.Minute,
+	BufferSize:     200,
+	Logger:         logrus.New(),
 })
 ```
 
@@ -61,9 +61,9 @@ Configure the stream with `StreamOptions`:
 
 ```go
 type StreamOptions struct {
-    Context context.Context       // Context for cancellation
-    Payload interface{}          // Request payload (will be JSON encoded)
-    Headers map[string]string    // Additional HTTP headers
+	Context context.Context       // Context for cancellation
+	Payload types.RunAgentInput  // Request payload (will be JSON encoded)
+	Headers map[string]string    // Additional HTTP headers
 }
 ```
 
@@ -71,16 +71,14 @@ type StreamOptions struct {
 
 ```go
 frames, errors, err := client.Stream(sse.StreamOptions{
-    Context: context.Background(),
-    Payload: map[string]interface{}{
-        "threadId": "thread_123",
-        "messages": []map[string]interface{}{
-            {
-                "role":    "user",
-                "content": "Hello, agent!",
-            },
-        },
-    },
+	Context: context.Background(),
+	Payload: types.RunAgentInput{
+		ThreadID: "thread_123", RunID: "run_123",
+		State: map[string]any{},
+		Messages: []types.Message{{ID: "msg_1", Role: types.RoleUser, Content: "Hello, agent!"}},
+		Tools: []types.Tool{}, Context: []types.Context{},
+		ForwardedProps: map[string]any{},
+	},
 })
 ```
 
@@ -95,47 +93,54 @@ The `Frame` struct contains SSE data and metadata:
 
 ```go
 type Frame struct {
-    Data      []byte        // Raw SSE data
-    Timestamp time.Time     // Timestamp when frame was received
+	Data      []byte        // Raw SSE data
+	Timestamp time.Time     // Timestamp when frame was received
 }
 ```
 
-Process frames using the event decoder:
+Process frames using the SDK JSON decoder. These examples allow unknown fields
+and skip model validation:
 
 ```go
-import "github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/events"
+import (
+	"context"
+	"fmt"
+	"log"
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/events"
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/encoding"
+	json "github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/encoding/json"
+)
 
-decoder := events.NewEventDecoder()
+decoder := json.NewJSONDecoder(&encoding.DecodingOptions{
+	Strict: false, ValidateEvents: false, AllowUnknownFields: true,
+})
 
-for {
-    select {
-    case frame := <-frames:
-        if frame.Data == nil {
-            // Stream ended
-            return
-        }
-        
-        event, err := decoder.Decode(frame.Data)
-        if err != nil {
-            log.Printf("decode error: %v", err)
-            continue
-        }
-        
-        switch e := event.(type) {
-        case *events.TextMessageStartEvent:
-            fmt.Printf("Message started: %s\n", e.MessageID)
-        case *events.TextMessageContentEvent:
-            fmt.Printf("Content: %s\n", e.Delta)
-        case *events.TextMessageEndEvent:
-            fmt.Printf("Message ended: %s\n", e.MessageID)
-        }
-        
-    case err := <-errors:
-        if err != nil {
-            log.Printf("stream error: %v", err)
-            return
-        }
-    }
+for frames != nil || errors != nil {
+	select {
+	case frame, ok := <-frames:
+		if !ok { frames = nil; continue }
+
+		event, err := decoder.Decode(context.Background(), frame.Data)
+		if err != nil {
+			log.Printf("decode error: %v", err)
+			continue
+		}
+
+		switch e := event.(type) {
+		case *events.TextMessageStartEvent:
+			fmt.Printf("Message started: %s\n", e.MessageID)
+		case *events.TextMessageContentEvent:
+			fmt.Printf("Content: %s\n", e.Delta)
+		case *events.TextMessageEndEvent:
+			fmt.Printf("Message ended: %s\n", e.MessageID)
+		case *events.RunErrorEvent:
+			log.Printf("agent run error: %s", e.Message)
+		}
+
+	case err, ok := <-errors:
+		if ok && err != nil { log.Printf("stream error: %v", err) }
+		if !ok { errors = nil; continue }
+	}
 }
 ```
 
@@ -150,8 +155,8 @@ ctx, cancel := context.WithCancel(context.Background())
 defer cancel()
 
 frames, errors, err := client.Stream(sse.StreamOptions{
-    Context: ctx,
-    Payload: payload,
+	Context: ctx,
+	Payload: payload,
 })
 
 // Cancel the stream when needed
@@ -172,6 +177,10 @@ Close the client to clean up resources:
 defer client.Close()
 ```
 
+Cancel the context passed to `Stream` to stop an active request. `Close` closes
+idle HTTP connections; it does not cancel active streams. Receive from both
+channels until each closes so a buffered terminal error is not discarded.
+
 ## Authentication
 
 The client supports multiple authentication methods:
@@ -180,9 +189,9 @@ The client supports multiple authentication methods:
 
 ```go
 client := sse.NewClient(sse.Config{
-    Endpoint: "https://api.example.com/agent",
-    APIKey:   "your-api-key",
-    // Uses Authorization: Bearer your-api-key
+	Endpoint: "https://api.example.com/agent",
+	APIKey:   "your-api-key",
+	// Uses Authorization: Bearer your-api-key
 })
 ```
 
@@ -190,10 +199,10 @@ client := sse.NewClient(sse.Config{
 
 ```go
 client := sse.NewClient(sse.Config{
-    Endpoint:   "https://api.example.com/agent",
-    APIKey:     "your-api-key",
-    AuthScheme: "Token",
-    // Uses Authorization: Token your-api-key
+	Endpoint:   "https://api.example.com/agent",
+	APIKey:     "your-api-key",
+	AuthScheme: "Token",
+	// Uses Authorization: Token your-api-key
 })
 ```
 
@@ -201,10 +210,10 @@ client := sse.NewClient(sse.Config{
 
 ```go
 client := sse.NewClient(sse.Config{
-    Endpoint:   "https://api.example.com/agent",
-    APIKey:     "your-api-key",
-    AuthHeader: "X-API-Key",
-    // Uses X-API-Key: your-api-key
+	Endpoint:   "https://api.example.com/agent",
+	APIKey:     "your-api-key",
+	AuthHeader: "X-API-Key",
+	// Uses X-API-Key: your-api-key
 })
 ```
 
@@ -214,12 +223,12 @@ Pass custom headers via StreamOptions:
 
 ```go
 frames, errors, err := client.Stream(sse.StreamOptions{
-    Context: ctx,
-    Payload: payload,
-    Headers: map[string]string{
-        "X-Request-ID": "req_123",
-        "X-Session-ID": "session_456",
-    },
+	Context: ctx,
+	Payload: payload,
+	Headers: map[string]string{
+		"X-Request-ID": "req_123",
+		"X-Session-ID": "session_456",
+	},
 })
 ```
 
@@ -228,76 +237,39 @@ frames, errors, err := client.Stream(sse.StreamOptions{
 The client provides errors through the error channel during streaming:
 
 ```go
-for {
-    select {
-    case frame := <-frames:
-        // Process frame
-        
-    case err := <-errors:
-        if err != nil {
-            // Handle error based on type
-            if strings.Contains(err.Error(), "timeout") {
-                // Handle timeout
-                log.Println("Stream timeout, reconnecting...")
-                // Implement reconnection logic
-            } else if strings.Contains(err.Error(), "read error") {
-                // Handle read error
-                log.Printf("Read error: %v", err)
-                return
-            }
-        }
-    }
+for frames != nil || errors != nil {
+	select {
+	case frame, ok := <-frames:
+		if !ok { frames = nil; continue }
+		fmt.Printf("Received %d bytes\n", len(frame.Data))
+
+	case err, ok := <-errors:
+		if !ok { errors = nil; continue }
+		if err != nil {
+			// Handle error based on type
+			if strings.Contains(err.Error(), "timeout") {
+				// Handle timeout
+				log.Println("Stream timeout")
+				// Implement reconnection logic
+			} else if strings.Contains(err.Error(), "read error") {
+				// Handle read error
+				log.Printf("Read error: %v", err)
+				return
+			}
+		}
+	}
 }
 ```
 
-### Reconnection Pattern
+The client does not reconnect automatically. If your application retries, create a new
+stream with an application-defined policy and make sure the request can be safely
+resumed. `Frame` contains the concatenated `data: ` lines for one blank-line-delimited
+frame; event names and other SSE fields are not exposed.
 
-Implement automatic reconnection for resilient streaming:
-
-```go
-func streamWithReconnect(client *sse.Client, opts sse.StreamOptions) {
-    maxRetries := 5
-    retryDelay := time.Second
-    
-    for attempt := 0; attempt < maxRetries; attempt++ {
-        if attempt > 0 {
-            log.Printf("Reconnecting... (attempt %d/%d)", attempt+1, maxRetries)
-            time.Sleep(retryDelay)
-            retryDelay *= 2 // Exponential backoff
-        }
-        
-        frames, errors, err := client.Stream(opts)
-        if err != nil {
-            log.Printf("Connection failed: %v", err)
-            continue
-        }
-        
-        // Process frames
-        for {
-            select {
-            case frame := <-frames:
-                if frame.Data == nil {
-                    // Stream ended, reconnect
-                    break
-                }
-                // Process frame
-                
-            case err := <-errors:
-                if err != nil {
-                    log.Printf("Stream error: %v", err)
-                    break
-                }
-                
-            case <-opts.Context.Done():
-                log.Println("Context cancelled, stopping")
-                return
-            }
-        }
-    }
-    
-    log.Printf("Max retries exceeded, giving up")
-}
-```
+The parser accepts `data: ` lines separated by blank lines and trims CRLF line
+endings. Other SSE fields, including event names, are not exposed by `Frame`.
+Payloads must carry their AG-UI event `type`. Endpoints that rely on event names
+or omit the space after `data:` need a different transport/parser.
 
 ## Complete Example
 
@@ -307,110 +279,71 @@ Here's a complete example demonstrating the SSE client:
 package main
 
 import (
-    "context"
-    "fmt"
-    "log"
-    "time"
-    
-    "github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/client/sse"
-    "github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/events"
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/client/sse"
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/events"
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/encoding"
+	jsoncodec "github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/encoding/json"
 )
 
 func main() {
-    // Create SSE client
-    client := sse.NewClient(sse.Config{
-        Endpoint: "https://api.example.com/agent",
-        APIKey:   "your-api-key",
-    })
-    defer client.Close()
-    
-    // Create context with timeout
-    ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-    defer cancel()
-    
-    // Start streaming
-    frames, errors, err := client.Stream(sse.StreamOptions{
-        Context: ctx,
-        Payload: map[string]interface{}{
-            "threadId": events.NewThreadID(),
-            "runId":    events.NewRunID(),
-            "messages": []map[string]interface{}{
-                {
-                    "role":    "user",
-                    "content": "What's the weather like?",
-                },
-            },
-        },
-    })
-    
-    if err != nil {
-        log.Fatalf("Failed to start stream: %v", err)
-    }
-    
-    // Create event decoder
-    decoder := events.NewEventDecoder()
-    
-    // Process stream
-    for {
-        select {
-        case frame := <-frames:
-            if frame.Data == nil {
-                fmt.Println("Stream completed")
-                return
-            }
-            
-            event, err := decoder.Decode(frame.Data)
-            if err != nil {
-                log.Printf("Decode error: %v", err)
-                continue
-            }
-            
-            // Handle different event types
-            switch e := event.(type) {
-            case *events.RunStartedEvent:
-                fmt.Printf("Run started: %s\n", e.RunID)
-                
-            case *events.TextMessageStartEvent:
-                fmt.Printf("\nAssistant: ")
-                
-            case *events.TextMessageContentEvent:
-                fmt.Print(e.Delta)
-                
-            case *events.TextMessageEndEvent:
-                fmt.Println()
-                
-            case *events.ToolCallStartEvent:
-                fmt.Printf("Tool call: %s\n", e.FunctionName)
-                
-            case *events.ToolCallResultEvent:
-                fmt.Printf("Tool result: %v\n", e.Result)
-                
-            case *events.RunFinishedEvent:
-                fmt.Printf("Run completed: %s\n", e.RunID)
-                return
-                
-            case *events.RunErrorEvent:
-                fmt.Printf("Run error: %v\n", e.Error)
-                return
-            }
-            
-        case err := <-errors:
-            if err != nil {
-                log.Printf("Stream error: %v", err)
-                return
-            }
-            
-        case <-ctx.Done():
-            fmt.Println("Context timeout")
-            return
-        }
-    }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := sse.NewClient(sse.Config{Endpoint: "http://localhost:8080/agentic"})
+	defer client.Close()
+	decoder := jsoncodec.NewJSONDecoder(&encoding.DecodingOptions{
+		Strict: false, ValidateEvents: false, AllowUnknownFields: true,
+	})
+	frames, streamErrors, err := client.Stream(sse.StreamOptions{
+		Context: ctx,
+		Payload: types.RunAgentInput{
+			ThreadID: "thread_123", RunID: "run_123",
+			State: map[string]any{},
+			Tools: []types.Tool{}, Context: []types.Context{},
+			ForwardedProps: map[string]any{},
+			Messages:       []types.Message{{ID: "msg_1", Role: types.RoleUser, Content: "Hello, agent!"}},
+		},
+	})
+	if err != nil {
+		log.Print(err)
+		return
+	}
+	for frames != nil || streamErrors != nil {
+		select {
+		case frame, ok := <-frames:
+			if !ok {
+				frames = nil
+				continue
+			}
+			event, err := decoder.Decode(ctx, frame.Data)
+			if err != nil {
+				log.Printf("decode error: %v", err)
+				return
+			}
+			switch e := event.(type) {
+			case *events.TextMessageContentEvent:
+				fmt.Print(e.Delta)
+			case *events.RunErrorEvent:
+				log.Printf("agent run error: %s", e.Message)
+			}
+		case err, ok := <-streamErrors:
+			if !ok {
+				streamErrors = nil
+				continue
+			}
+			log.Printf("stream error: %v", err)
+		}
+	}
 }
 ```
 
 This example demonstrates:
 - Client creation and configuration
-- Context-based timeout management
+- Context-based cancellation
 - Stream initialization with payload
 - Event decoding and type-based handling
 - Error handling
