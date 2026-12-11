@@ -168,7 +168,7 @@ defmodule AgUi.Client.HttpAgent do
 
     body =
       if input do
-        Jason.encode!(Map.from_struct(input))
+        EventEncoder.encode_json(input)
       end
 
     # Use Task.async to perform the HTTP request in a separate process.

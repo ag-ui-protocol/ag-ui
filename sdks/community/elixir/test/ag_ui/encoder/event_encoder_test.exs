@@ -81,6 +81,174 @@ defmodule AgUi.Encoder.EventEncoderTest do
     end
   end
 
+  describe "protocol serialization regression" do
+    alias AgUi.Core.Events.{MessagesSnapshot, Raw, StateSnapshot, StateDelta}
+
+    alias AgUi.Core.Types.{
+      AssistantMessage,
+      BinaryInputContent,
+      Context,
+      FunctionCall,
+      RunAgentInput,
+      Tool,
+      ToolCall,
+      ToolMessage,
+      UserMessage
+    }
+
+    test "rejects every non-object JSON root" do
+      for json <- ["null", "true", "false", "42", "1.5", "[]", ~s("hello")] do
+        assert {:error, :expected_json_object} = EventEncoder.decode_json(json)
+      end
+    end
+
+    test "keeps decoder keys as strings and nested payloads unchanged" do
+      json = ~s({"type":"CUSTOM","value":{"snake_case":null,"camelCase":1}})
+
+      assert {:ok, %{"type" => "CUSTOM", "value" => value}} =
+               EventEncoder.decode_json(json)
+
+      assert value == %{"snake_case" => nil, "camelCase" => 1}
+    end
+
+    test "encodes nested messages and function calls" do
+      call = %ToolCall{
+        id: "tc1",
+        function: %FunctionCall{name: "lookup", arguments: "{}"},
+        encrypted_value: "ciphertext"
+      }
+
+      event = %MessagesSnapshot{
+        messages: [
+          %AssistantMessage{id: "m1", tool_calls: [call]},
+          %ToolMessage{id: "m2", tool_call_id: "tc1", content: "ok"},
+          %UserMessage{
+            id: "m3",
+            content: [
+              %BinaryInputContent{mime_type: "image/png", url: "https://example.com/a.png"}
+            ]
+          }
+        ]
+      }
+
+      assert %{"messages" => [assistant, tool, user]} =
+               event |> EventEncoder.encode_json() |> Jason.decode!()
+
+      assert assistant["toolCalls"] == [
+               %{
+                 "id" => "tc1",
+                 "type" => "function",
+                 "function" => %{"name" => "lookup", "arguments" => "{}"},
+                 "encryptedValue" => "ciphertext"
+               }
+             ]
+
+      refute Map.has_key?(assistant, "content")
+      assert tool["toolCallId"] == "tc1"
+      assert [%{"mimeType" => "image/png"}] = user["content"]
+    end
+
+    test "encodes run input directly and nested in RunStarted" do
+      payload = %{"snake_case" => nil, "camelCase" => [%{"nested_key" => 1}]}
+
+      input = %RunAgentInput{
+        thread_id: "t1",
+        run_id: "r1",
+        parent_run_id: "r0",
+        state: payload,
+        messages: [%UserMessage{id: "m1", content: "hello"}],
+        tools: [%Tool{name: "lookup", description: "Lookup", parameters: payload}],
+        context: [%Context{description: "test", value: "context"}],
+        forwarded_props: payload
+      }
+
+      direct = input |> EventEncoder.encode_json() |> Jason.decode!()
+
+      assert direct["threadId"] == "t1"
+      assert direct["runId"] == "r1"
+      assert direct["parentRunId"] == "r0"
+      assert direct["state"] == payload
+      assert direct["forwardedProps"] == payload
+      assert [%{"parameters" => ^payload}] = direct["tools"]
+      assert [%{"role" => "user", "content" => "hello"}] = direct["messages"]
+      assert [%{"description" => "test", "value" => "context"}] = direct["context"]
+
+      event = %RunStarted{thread_id: "t1", run_id: "r1", input: input}
+      assert %{"input" => ^direct} = event |> EventEncoder.encode_json() |> Jason.decode!()
+      assert EventEncoder.encode(event) == "data: #{EventEncoder.encode_json(event)}\n\n"
+    end
+
+    test "retains required nullable input fields" do
+      input = %RunAgentInput{
+        thread_id: "t1",
+        run_id: "r1",
+        state: nil,
+        messages: [],
+        tools: [],
+        context: [],
+        forwarded_props: nil
+      }
+
+      decoded = input |> EventEncoder.encode_json() |> Jason.decode!()
+      assert Map.fetch!(decoded, "state") == nil
+      assert Map.fetch!(decoded, "forwardedProps") == nil
+      refute Map.has_key?(decoded, "parentRunId")
+    end
+
+    test "preserves arbitrary map keys and nulls across application payloads" do
+      payload = %{"snake_case" => nil, "camelCase" => %{"01" => [nil, false]}}
+
+      events = [
+        {%StateSnapshot{snapshot: payload}, "snapshot", payload},
+        {%StateDelta{delta: [%{"op" => "add", "path" => "/x", "value" => payload}]}, "delta",
+         [%{"op" => "add", "path" => "/x", "value" => payload}]},
+        {%RunFinished{thread_id: "t1", run_id: "r1", result: payload}, "result", payload},
+        {%Custom{name: "test", value: payload}, "value", payload}
+      ]
+
+      for {event, field, expected} <- events do
+        assert event |> EventEncoder.encode_json() |> Jason.decode!() |> Map.fetch!(field) ==
+                 expected
+      end
+    end
+
+    test "keeps required null payloads in JSON and SSE, without emitting optional nulls" do
+      for {event, field} <- [
+            {%Custom{name: "empty", value: nil}, "value"},
+            {%Raw{event: nil}, "event"},
+            {%StateSnapshot{snapshot: nil}, "snapshot"}
+          ] do
+        json = EventEncoder.encode_json(event)
+        assert %{^field => nil} = decoded = Jason.decode!(json)
+        refute Map.has_key?(decoded, "timestamp")
+        assert EventEncoder.encode(event) == "data: #{json}\n\n"
+      end
+    end
+
+    test "treats application metadata named __struct__ as a JSON key" do
+      data = [
+        %{"__struct__" => nil},
+        %{__struct__: "application-tag", snake_case: nil},
+        %{__struct__: :application_tag, mixed_KEY: false},
+        %{__struct__: Custom, snake_case: nil},
+        ~D[2026-12-10]
+      ]
+
+      event = %Custom{name: "app", value: data}
+
+      assert %{
+               "value" => [
+                 %{"__struct__" => nil},
+                 %{"__struct__" => "application-tag", "snake_case" => nil},
+                 %{"__struct__" => "application_tag", "mixed_KEY" => false},
+                 %{"__struct__" => "Elixir.AgUi.Core.Events.Custom", "snake_case" => nil},
+                 "2026-12-10"
+               ]
+             } =
+               event |> EventEncoder.encode_json() |> Jason.decode!()
+    end
+  end
+
   describe "content_type/0" do
     test "returns SSE content type" do
       assert EventEncoder.content_type() == "text/event-stream"
