@@ -52,6 +52,7 @@ private:
     std::queue<std::string> m_eventStrings;
     std::string m_currentData;
     size_t m_processed_pos = 0;
+    bool m_pendingCr = false;
 };
 
 }  // namespace agui

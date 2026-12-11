@@ -480,3 +480,61 @@ TEST(SseParserTest, EventAccumulatorSizeExceeded) {
         }
     }, SseBufferExceededError);
 }
+
+TEST(SseParserTest, BareCrMultipleEventsInChunks) {
+    SseParser parser;
+
+    std::string stream =
+        "data: {\"type\":\"RUN_STARTED\",\"id\":1}\r\r"
+        "data: {\"type\":\"TEXT_MESSAGE_START\",\"id\":2}\r\r"
+        "data: {\"type\":\"TEXT_MESSAGE_CONTENT\",\"id\":3}\r\r"
+        "data: {\"type\":\"TEXT_MESSAGE_END\",\"id\":4}\r\r"
+        "data: {\"type\":\"RUN_FINISHED\",\"id\":5}\r";
+
+    // Feed in 17-byte chunks matching the issue repro; last event relies on flush()
+    for (size_t i = 0; i < stream.size(); i += 17) {
+        parser.feed(stream.substr(i, 17));
+    }
+    parser.flush();
+
+    for (int expectedId = 1; expectedId <= 5; ++expectedId) {
+        ASSERT_TRUE(parser.hasEvent());
+        auto obj = nlohmann::json::parse(parser.nextEvent());
+        EXPECT_EQ(obj["id"], expectedId);
+    }
+    ASSERT_FALSE(parser.hasEvent());
+}
+
+TEST(SseParserTest, CrLfSplitAcrossChunkBoundary) {
+    SseParser parser;
+
+    // \r\n split across chunks must be treated as a single CRLF terminator
+    parser.feed("data: first\r");
+    ASSERT_FALSE(parser.hasEvent());
+
+    parser.feed("\ndata: second\r");
+    ASSERT_FALSE(parser.hasEvent());
+
+    parser.feed("\n\r");
+    ASSERT_TRUE(parser.hasEvent());
+    EXPECT_EQ(parser.nextEvent(), "first\nsecond");
+
+    parser.feed("\n");
+    ASSERT_FALSE(parser.hasEvent());
+}
+
+TEST(SseParserTest, BareCrDoubleSplitAcrossChunkBoundary) {
+    SseParser parser;
+
+    // Two consecutive \r bytes across a chunk boundary are two terminators (line end + blank line)
+    parser.feed("data: first\r");
+    ASSERT_FALSE(parser.hasEvent());
+
+    parser.feed("\rdata: second\r\r");
+    ASSERT_TRUE(parser.hasEvent());
+    EXPECT_EQ(parser.nextEvent(), "first");
+
+    ASSERT_TRUE(parser.hasEvent());
+    EXPECT_EQ(parser.nextEvent(), "second");
+    ASSERT_FALSE(parser.hasEvent());
+}
