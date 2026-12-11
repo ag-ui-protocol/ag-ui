@@ -11,6 +11,8 @@ from contextlib import suppress
 from collections.abc import AsyncIterable
 from typing import Any, AsyncIterator, Optional
 
+from . import prompt_files
+
 logger = logging.getLogger(__name__)
 
 _SHUTDOWN = object()
@@ -154,7 +156,12 @@ class SessionWorker:
             self._fanout_terminal(exc)
         finally:
             self._client = None
-            await self._graceful_disconnect(client)
+            try:
+                await self._graceful_disconnect(client)
+            finally:
+                # The CLI that read this worker's prompt file has exited, on a
+                # normal stop, a failed start or a cancellation alike.
+                prompt_files.release(self._options)
             logger.debug(f"Session worker disconnected for thread={self.thread_id}")
 
     @staticmethod
