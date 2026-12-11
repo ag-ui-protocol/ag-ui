@@ -8,11 +8,18 @@ We also test ``run()`` error handling by injecting a fake SessionWorker, and
 ``build_options`` merging behavior.
 """
 
+import asyncio
 import json
+import os
+import stat
+import tempfile
+from pathlib import Path
 
 import pytest
 
-from ag_ui.core import PROTOCOL_VERSION, EventType
+from ag_ui.core import PROTOCOL_VERSION, Context, EventType, RunAgentInput
+from ag_ui_claude_sdk import prompt_files
+from ag_ui_claude_sdk.session import SessionWorker
 from ag_ui_claude_sdk.adapter import ClaudeAgentAdapter
 from ag_ui_claude_sdk.config import STATE_MANAGEMENT_TOOL_FULL_NAME, AG_UI_MCP_SERVER_NAME
 
@@ -570,6 +577,398 @@ class TestBuildOptions:
         assert opts.system_prompt.startswith("BASE")
         assert "Current Shared State" in opts.system_prompt
 
+    def test_context_appended_to_preset_system_prompt(self, make_input):
+        # A preset prompt must stay a preset: the context goes in its append,
+        # not into a string that also holds the preset's own settings as text.
+        adapter = ClaudeAgentAdapter(
+            name="t", options={"system_prompt": {"type": "preset", "preset": "claude_code"}}
+        )
+        inp = make_input(context=[Context(description="Person", value="Ada")])
+        opts = adapter.build_options(inp)
+        assert opts.system_prompt["type"] == "preset"
+        assert opts.system_prompt["preset"] == "claude_code"
+        assert "- Person: Ada" in opts.system_prompt["append"]
+
+    def test_context_appended_to_custom_system_prompt(self, make_input):
+        adapter = ClaudeAgentAdapter(
+            name="t", options={"system_prompt": {"type": "custom", "prompt": "BASE"}}
+        )
+        inp = make_input(context=[Context(description="Person", value="Ada")])
+        opts = adapter.build_options(inp)
+        assert opts.system_prompt["type"] == "custom"
+        assert opts.system_prompt["prompt"].startswith("BASE")
+        assert "- Person: Ada" in opts.system_prompt["prompt"]
+
+    def test_context_appended_to_file_system_prompt(self, make_input, tmp_path):
+        (tmp_path / "prompt.md").write_text("FROM FILE", encoding="utf-8")
+        adapter = ClaudeAgentAdapter(
+            name="t",
+            options={"cwd": str(tmp_path), "system_prompt": {"type": "file", "path": "prompt.md"}},
+        )
+        inp = make_input(context=[Context(description="Person", value="Ada")])
+        opts = adapter.build_options(inp)
+        # Still a file, so a long prompt never becomes one command-line argument.
+        assert opts.system_prompt["type"] == "file"
+        written = opts.system_prompt["path"]
+        assert os.path.isabs(written)
+        assert written != str(tmp_path / "prompt.md")
+        text = Path(written).read_text(encoding="utf-8")
+        assert text.startswith("FROM FILE")
+        assert "- Person: Ada" in text
+        assert "'type'" not in text
+        assert (tmp_path / "prompt.md").read_text(encoding="utf-8") == "FROM FILE"
+        prompt_files.release(opts)
+        assert not os.path.exists(written)
+
+    def test_caller_prompt_file_is_never_released(self, tmp_path):
+        source = tmp_path / "prompt.md"
+        source.write_text("MINE", encoding="utf-8")
+        adapter = ClaudeAgentAdapter(name="t", options={"system_prompt": {"type": "file", "path": str(source)}})
+        opts = adapter.build_options()
+        prompt_files.release(opts)
+        assert source.read_text(encoding="utf-8") == "MINE"
+
+    def test_state_appended_to_preset_keeps_callers_append(self, make_input):
+        adapter = ClaudeAgentAdapter(
+            name="t",
+            options={"system_prompt": {"type": "preset", "preset": "claude_code", "append": "CALLER TEXT"}},
+        )
+        opts = adapter.build_options(make_input(state={"count": 1}))
+        assert opts.system_prompt["type"] == "preset"
+        assert opts.system_prompt["preset"] == "claude_code"
+        assert opts.system_prompt["append"].startswith("CALLER TEXT")
+        assert "Current Shared State" in opts.system_prompt["append"]
+
+
+def _prompt_dir_files():
+    directory = prompt_files._directory
+    return set(os.listdir(directory)) if directory and os.path.isdir(directory) else set()
+
+
+class TestPromptFileAccess:
+    """Only the identity the CLI runs as can read the adapter's prompt file."""
+
+    def test_private_to_this_user_by_default(self):
+        prompt = prompt_files.materialize("TEXT")
+        try:
+            assert stat.S_IMODE(os.stat(prompt["path"]).st_mode) == 0o600
+            assert os.stat(prompt["path"]).st_uid == os.geteuid()
+        finally:
+            prompt_files.release_prompt(prompt)
+
+    @staticmethod
+    def _private_tempdir(tmp_path, monkeypatch):
+        """A TMPDIR under a 0700 directory another user cannot enter."""
+        private = tmp_path / "private"
+        (private / "tmp").mkdir(parents=True)
+        private.chmod(0o700)
+        monkeypatch.setattr(tempfile, "tempdir", str(private / "tmp"))
+        monkeypatch.setattr(prompt_files, "_shared_directory", None)
+        return private
+
+    def test_given_to_the_configured_cli_user(self, monkeypatch):
+        other = os.geteuid() + 4242
+        chowned = []
+        monkeypatch.setattr(prompt_files.os, "fchown", lambda fd, uid, gid: chowned.append((uid, gid)))
+        monkeypatch.setattr(prompt_files, "_shared_directory", None)
+        prompt = prompt_files.materialize("TEXT", user=other)
+        try:
+            assert chowned == [(other, -1)]
+            directory = os.path.dirname(prompt["path"])
+            # The directory can be passed through but not listed; the file stays 0600.
+            assert stat.S_IMODE(os.stat(directory).st_mode) == 0o711
+            assert stat.S_IMODE(os.stat(prompt["path"]).st_mode) == 0o600
+            # Every directory above it lets the CLI user through.
+            assert prompt_files._traversable_by(directory, other)
+            # The adapter's own files stay in their private directory.
+            assert directory != prompt_files._prompt_directory()
+        finally:
+            prompt_files.release_prompt(prompt)
+
+    def test_private_tempdir_is_skipped_for_another_user(self, tmp_path, monkeypatch):
+        other = os.geteuid() + 4242
+        private = self._private_tempdir(tmp_path, monkeypatch)
+        monkeypatch.setattr(prompt_files.os, "fchown", lambda fd, uid, gid: None)
+        prompt = prompt_files.materialize("TEXT", user=other)
+        try:
+            assert not prompt["path"].startswith(str(private))
+            assert prompt_files._traversable_by(os.path.dirname(prompt["path"]), other)
+            # The caller's private directory is left as it was.
+            assert stat.S_IMODE(private.stat().st_mode) == 0o700
+        finally:
+            prompt_files.release_prompt(prompt)
+
+    def test_no_reachable_root_is_an_error_naming_the_fix(self, tmp_path, monkeypatch):
+        other = os.geteuid() + 4242
+        self._private_tempdir(tmp_path, monkeypatch)
+        monkeypatch.setattr(prompt_files, "_SHARED_ROOT_CANDIDATES", ())
+        with pytest.raises(PermissionError, match="TMPDIR"):
+            prompt_files.materialize("TEXT", user=other)
+
+    def test_build_options_passes_the_cli_user(self, tmp_path, monkeypatch, make_input):
+        (tmp_path / "prompt.md").write_text("FROM FILE", encoding="utf-8")
+        seen = []
+        real = prompt_files.materialize
+        monkeypatch.setattr(prompt_files, "materialize", lambda text, user=None: (seen.append(user), real(text))[1])
+        adapter = ClaudeAgentAdapter(name="t", options={
+            "cwd": str(tmp_path), "user": "agent-runner",
+            "system_prompt": {"type": "file", "path": "prompt.md"},
+        })
+        opts = adapter.build_options(make_input(context=[Context(description="Person", value="Ada")]))
+        prompt_files.release(opts)
+        assert seen == ["agent-runner"]
+
+    def test_group_access_counts_only_the_groups_the_cli_inherits(self, monkeypatch):
+        # The SDK changes only the child's UID; it keeps this process's groups.
+        # A 0710 directory grouped to G lets the CLI in only when this process holds G.
+        from types import SimpleNamespace
+
+        cli_uid, group = 4242, 4343
+        tree = {
+            "/": SimpleNamespace(st_uid=0, st_gid=0, st_mode=stat.S_IFDIR | 0o755),
+            "/grouped": SimpleNamespace(st_uid=0, st_gid=group, st_mode=stat.S_IFDIR | 0o710),
+        }
+        groups = [0]
+        # Only prompt_files sees this filesystem; the rest of the process keeps the real os.
+        fake_os = SimpleNamespace(
+            stat=lambda p: tree[p], getegid=lambda: 0, getgroups=lambda: list(groups),
+            path=SimpleNamespace(realpath=lambda p: p, dirname=os.path.dirname),
+        )
+        monkeypatch.setattr(prompt_files, "os", fake_os)
+        assert not prompt_files._traversable_by("/grouped", cli_uid)
+        groups.append(group)
+        assert prompt_files._traversable_by("/grouped", cli_uid)
+
+    def test_tempdir_symlink_under_a_private_parent_is_resolved(self, tmp_path, monkeypatch):
+        other = os.geteuid() + 4242
+        private = tmp_path / "private"
+        private.mkdir()
+        (private / "link").symlink_to("/tmp")
+        private.chmod(0o700)
+        monkeypatch.setattr(tempfile, "tempdir", str(private / "link"))
+        monkeypatch.setattr(prompt_files, "_shared_directory", None)
+        monkeypatch.setattr(prompt_files.os, "fchown", lambda fd, uid, gid: None)
+        prompt = prompt_files.materialize("TEXT", user=other)
+        try:
+            assert not prompt["path"].startswith(str(private))
+            assert prompt["path"].startswith(os.path.realpath("/tmp") + os.sep)
+        finally:
+            prompt_files.release_prompt(prompt)
+            private.chmod(0o700)
+
+    @staticmethod
+    def _read_as_nobody(path):
+        import pwd
+        import subprocess
+
+        nobody = pwd.getpwnam("nobody")
+        return subprocess.run(["cat", path], user=nobody.pw_uid, capture_output=True, text=True).stdout
+
+    @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="needs root to launch as another user")
+    def test_another_user_reads_it_past_a_group_it_does_not_inherit(self, monkeypatch):
+        import pwd
+        import shutil
+
+        # TMPDIR under a 0710 directory grouped to nobody's own group: nobody's
+        # account is in it, but the CLI keeps the adapter's groups, so it can't
+        # enter. Everything above it is open, so the group alone decides.
+        base = tempfile.mkdtemp(dir=os.path.realpath("/tmp"))
+        try:
+            os.chmod(base, 0o755)
+            grouped = os.path.join(base, "grouped")
+            os.makedirs(os.path.join(grouped, "tmp"))
+            nobody_gid = pwd.getpwnam("nobody").pw_gid
+            if nobody_gid in {os.getegid(), *os.getgroups()}:
+                pytest.skip("the test process already inherits nobody's primary group")
+            os.chown(grouped, 0, nobody_gid)
+            os.chmod(grouped, 0o710)
+            monkeypatch.setattr(tempfile, "tempdir", os.path.join(grouped, "tmp"))
+            monkeypatch.setattr(prompt_files, "_shared_directory", None)
+            prompt = prompt_files.materialize("READABLE BY NOBODY", user="nobody")
+            try:
+                assert not prompt["path"].startswith(grouped)
+                assert self._read_as_nobody(prompt["path"]) == "READABLE BY NOBODY"
+            finally:
+                prompt_files.release_prompt(prompt)
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+    @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="needs root to launch as another user")
+    def test_another_user_reads_it_through_a_tempdir_symlink(self, tmp_path, monkeypatch):
+        private = tmp_path / "private"
+        private.mkdir()
+        (private / "link").symlink_to("/tmp")
+        private.chmod(0o700)
+        monkeypatch.setattr(tempfile, "tempdir", str(private / "link"))
+        monkeypatch.setattr(prompt_files, "_shared_directory", None)
+        prompt = prompt_files.materialize("READABLE BY NOBODY", user="nobody")
+        try:
+            assert self._read_as_nobody(prompt["path"]) == "READABLE BY NOBODY"
+        finally:
+            prompt_files.release_prompt(prompt)
+
+    @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="needs root to launch as another user")
+    def test_another_user_can_read_it(self, tmp_path, monkeypatch):
+        import pwd
+        import subprocess
+
+        nobody = pwd.getpwnam("nobody")
+        # TMPDIR under a directory nobody cannot enter, as with a private per-user temp dir.
+        self._private_tempdir(tmp_path, monkeypatch)
+        prompt = prompt_files.materialize("READABLE BY NOBODY", user="nobody")
+        try:
+            result = subprocess.run(["cat", prompt["path"]], user=nobody.pw_uid, capture_output=True, text=True)
+            assert result.stdout == "READABLE BY NOBODY"
+        finally:
+            prompt_files.release_prompt(prompt)
+
+
+class TestPromptFileLeftovers:
+    def test_failed_write_leaves_no_file(self):
+        before = _prompt_dir_files()
+        with pytest.raises(UnicodeEncodeError):
+            prompt_files.materialize("bad \ud800 text")
+        assert _prompt_dir_files() == before
+
+    def test_failed_options_construction_leaves_no_file(self, tmp_path, monkeypatch, make_input):
+        import dataclasses
+
+        import claude_agent_sdk
+
+        @dataclasses.dataclass
+        class Unbuildable(claude_agent_sdk.ClaudeAgentOptions):
+            def __post_init__(self):
+                raise ValueError("options rejected")
+
+        monkeypatch.setattr(claude_agent_sdk, "ClaudeAgentOptions", Unbuildable)
+        (tmp_path / "prompt.md").write_text("FROM FILE", encoding="utf-8")
+        adapter = ClaudeAgentAdapter(name="t", options={
+            "cwd": str(tmp_path), "system_prompt": {"type": "file", "path": "prompt.md"},
+        })
+        before = _prompt_dir_files()
+        with pytest.raises(ValueError, match="options rejected"):
+            adapter.build_options(make_input(context=[Context(description="Person", value="Ada")]))
+        assert _prompt_dir_files() == before
+
+
+class TestRunGuidanceKeepsPromptFiles:
+    def test_guidance_goes_into_a_file_and_refreshes(self, tmp_path):
+        source = tmp_path / "prompt.md"
+        source.write_text("FROM FILE", encoding="utf-8")
+        adapter = ClaudeAgentAdapter(name="t", run_guidance=True, options={
+            "cwd": str(tmp_path), "system_prompt": {"type": "file", "path": "prompt.md"},
+        })
+        opts = adapter.build_options()
+        ClaudeAgentAdapter._apply_run_guidance(opts, "GUIDANCE")
+        try:
+            assert opts.system_prompt["type"] == "file"
+            text = Path(opts.system_prompt["path"]).read_text(encoding="utf-8")
+            assert text.startswith("FROM FILE") and "GUIDANCE" in text
+            assert opts.extra_args["system-prompt-snapshot"] == "off"
+        finally:
+            prompt_files.release(opts)
+        assert source.read_text(encoding="utf-8") == "FROM FILE"
+
+    def test_guidance_supersedes_the_file_build_options_wrote(self, tmp_path, make_input):
+        (tmp_path / "prompt.md").write_text("FROM FILE", encoding="utf-8")
+        adapter = ClaudeAgentAdapter(name="t", run_guidance=True, options={
+            "cwd": str(tmp_path), "system_prompt": {"type": "file", "path": "prompt.md"},
+        })
+        opts = adapter.build_options(make_input(context=[Context(description="Person", value="Ada")]))
+        first = opts.system_prompt["path"]
+        ClaudeAgentAdapter._apply_run_guidance(opts, "GUIDANCE")
+        try:
+            assert not os.path.exists(first)
+            text = Path(opts.system_prompt["path"]).read_text(encoding="utf-8")
+            assert "- Person: Ada" in text and "GUIDANCE" in text
+        finally:
+            prompt_files.release(opts)
+
+    def test_no_guidance_keeps_the_callers_file(self, tmp_path):
+        adapter = ClaudeAgentAdapter(name="t", run_guidance=True, options={
+            "cwd": str(tmp_path), "system_prompt": {"type": "file", "path": "prompt.md"},
+        })
+        opts = adapter.build_options()
+        ClaudeAgentAdapter._apply_run_guidance(opts, "")
+        assert opts.system_prompt == {"type": "file", "path": "prompt.md"}
+        assert opts.extra_args["system-prompt-snapshot"] == "off"
+
+
+class TestPromptFileLifecycle:
+    """A prompt file the adapter wrote is removed when the worker that reads it ends."""
+
+    @staticmethod
+    def _written(tmp_path):
+        (tmp_path / "prompt.md").write_text("FROM FILE", encoding="utf-8")
+        adapter = ClaudeAgentAdapter(
+            name="t",
+            options={"cwd": str(tmp_path), "system_prompt": {"type": "file", "path": "prompt.md"}},
+        )
+        inp = RunAgentInput(thread_id="t", run_id="r", messages=[], tools=[], state=None,
+                            context=[Context(description="Person", value="Ada")], forwarded_props={})
+        opts = adapter.build_options(inp)
+        assert os.path.exists(opts.system_prompt["path"])
+        return opts
+
+    @staticmethod
+    def _client(monkeypatch, connect):
+        import claude_agent_sdk
+
+        class Client:
+            def __init__(self, options):
+                self.options = options
+
+            async def connect(self):
+                await connect()
+
+            async def disconnect(self):
+                pass
+
+        monkeypatch.setattr(claude_agent_sdk, "ClaudeSDKClient", Client)
+
+    @pytest.mark.asyncio
+    async def test_removed_on_stop(self, tmp_path, monkeypatch):
+        async def connect():
+            pass
+
+        self._client(monkeypatch, connect)
+        opts = self._written(tmp_path)
+        worker = SessionWorker("t", opts)
+        await worker.start()
+        assert os.path.exists(opts.system_prompt["path"])
+        await worker.stop()
+        assert not os.path.exists(opts.system_prompt["path"])
+
+    @pytest.mark.asyncio
+    async def test_removed_when_start_fails(self, tmp_path, monkeypatch):
+        async def connect():
+            raise RuntimeError("CLI did not start")
+
+        self._client(monkeypatch, connect)
+        opts = self._written(tmp_path)
+        worker = SessionWorker("t", opts)
+        await worker.start()
+        await asyncio.wait({worker._task})
+        assert not os.path.exists(opts.system_prompt["path"])
+
+    @pytest.mark.asyncio
+    async def test_removed_on_cancellation(self, tmp_path, monkeypatch):
+        started = asyncio.Event()
+
+        async def connect():
+            started.set()
+            await asyncio.Event().wait()
+
+        self._client(monkeypatch, connect)
+        opts = self._written(tmp_path)
+        worker = SessionWorker("t", opts)
+        await worker.start()
+        await started.wait()
+        worker._task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker._task
+        assert not os.path.exists(opts.system_prompt["path"])
+
     # ── Item 6: forwarded prop that isn't a valid ClaudeAgentOptions kwarg ──
     def test_forwarded_prop_invalid_kwarg_does_not_crash(self, make_input):
         # `temperature` is whitelisted in ALLOWED_FORWARDED_PROPS but is NOT a
@@ -607,6 +1006,38 @@ class _FakeFailingWorker:
 
     async def stop(self):
         pass
+
+
+class _WorkerThatCannotBeMade:
+    def __init__(self, *args, **kwargs):
+        raise RuntimeError("worker could not be made")
+
+
+class TestRunLockSurvivesPromptCleanup:
+    @pytest.mark.asyncio
+    async def test_failed_prompt_cleanup_still_releases_the_thread(self, make_input, monkeypatch):
+        # The first run builds options it never hands to a worker, so run()
+        # releases them itself; that release fails. The thread's next run must
+        # still get the lock instead of waiting forever.
+        adapter = ClaudeAgentAdapter(name="t")
+        inp = make_input(messages=[{"id": "1", "role": "user", "content": "hi"}])
+
+        def failing_release(options):
+            raise RuntimeError("cleanup failed")
+
+        monkeypatch.setattr("ag_ui_claude_sdk.adapter.SessionWorker", _WorkerThatCannotBeMade)
+        monkeypatch.setattr(prompt_files, "release", failing_release)
+        with pytest.raises(RuntimeError, match="cleanup failed"):
+            [e async for e in adapter.run(inp)]
+
+        monkeypatch.undo()
+        monkeypatch.setattr("ag_ui_claude_sdk.adapter.SessionWorker", _FakeFailingWorker)
+
+        async def second_run():
+            return [e async for e in adapter.run(inp.model_copy(update={"run_id": "run-2"}))]
+
+        events = await asyncio.wait_for(second_run(), timeout=5)
+        assert EventType.RUN_STARTED in _types(events)
 
 
 class TestRunErrorPath:
