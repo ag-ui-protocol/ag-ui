@@ -1,8 +1,10 @@
 # Elixir SDK overview
 
-`ag_ui_ex` is the community Elixir implementation of the AG-UI protocol. It provides typed events, JSON/SSE encoding, Plug and Phoenix transports, middleware, a GenServer state manager with JSON Patch operations, and an HTTP client.
+`ag_ui_ex` is the community Elixir implementation of the AG-UI protocol. It provides typed events, JSON and SSE encoding, Plug and Phoenix transports, middleware, a state manager with JSON Patch operations, and an HTTP client.
 
 ## Installation
+
+To use the published package, add this dependency in `mix.exs` and run `mix deps.get`:
 
 ```elixir
 def deps do
@@ -10,42 +12,96 @@ def deps do
 end
 ```
 
-Run `mix deps.get`.
+The examples below describe the SDK in this source tree. Consult the [HexDocs for your installed release](https://hexdocs.pm/ag_ui_ex) when working with a published version.
 
-## Encode an event
+## Encode a complete message
 
 ```elixir
 alias AgUi.Core.Events
 alias AgUi.Encoder.EventEncoder
 
-event = %Events.RunStarted{thread_id: "thread-001", run_id: "run-001"}
-sse = EventEncoder.encode(event)
-{:ok, decoded} = EventEncoder.decode_json(EventEncoder.encode_json(event))
+events = [
+  %Events.RunStarted{thread_id: "t1", run_id: "r1"},
+  %Events.TextMessageStart{message_id: "m1", role: "assistant"},
+  %Events.TextMessageContent{message_id: "m1", delta: "Hi"},
+  %Events.TextMessageEnd{message_id: "m1"},
+  %Events.RunFinished{thread_id: "t1", run_id: "r1"}
+]
+
+sse = Enum.map_join(events, &EventEncoder.encode/1)
+{:ok, %{"type" => "RUN_STARTED", "thread_id" => "t1"}} =
+  events |> hd() |> EventEncoder.encode_json() |> EventEncoder.decode_json()
 ```
+
+`encode/1` returns a binary containing an SSE frame; `encode_json/1` returns plain JSON. Protocol structs use camelCase on the wire. Application map keys, including keys inside state, results and custom payloads, keep their spelling.
 
 ## Plug and Phoenix
 
-For a host with Phoenix PubSub configured, forward a route to `AgUi.Transport.SSE`, supplying the host's PubSub server and a topic. Use `AgUi.Transport.SSE.broadcast/3` to publish events. Phoenix Channel consumers can use `AgUi.Transport.Channel` in their own channel module. The host application is responsible for authorization and topic isolation.
+Configure an authorized Phoenix route with a running PubSub server and an explicit topic:
+
+```elixir
+# Inside the Phoenix router
+get "/ag-ui/events", AgUi.Transport.SSE, pubsub: MyApp.PubSub, topic: "ag_ui:events"
+```
+
+Call `AgUi.Transport.SSE.broadcast(MyApp.PubSub, "ag_ui:events", event)` from a producer to deliver an event on that topic. A Phoenix socket can also register a concrete channel:
+
+```elixir
+defmodule MyAppWeb.AgentChannel do
+  use AgUi.Transport.Channel
+end
+```
+
+In your existing Phoenix socket module:
+
+```elixir
+channel "ag_ui:*", MyAppWeb.AgentChannel
+```
+
+Use the joined topic as the destination. For example, publish all events for a thread on `"ag_ui:thread:t1"`; a subscriber doesn't need a thread ID inside each text or tool event. The host application authorizes joins and chooses which clients may receive each topic.
 
 ## State management
 
 ```elixir
 alias AgUi.State.Manager
-{:ok, pid} = Manager.start_link(name: :example_state)
-{:ok, _} = Manager.set(pid, %{"progress" => 0})
-{:ok, _} = Manager.patch(pid, [%{"op" => "replace", "path" => "/progress", "value" => 75}])
+
+{:ok, pid} = Manager.start_link()
+{:ok, _snapshot} = Manager.set(pid, %{"progress" => 0})
+{:ok, _delta} = Manager.patch(pid, [%{"op" => "replace", "path" => "/progress", "value" => 75}])
 %{"progress" => 75} = Manager.get(pid)
 ```
 
 ## Middleware
 
 ```elixir
+alias AgUi.Core.Events.RunStarted
 alias AgUi.Middleware.Pipeline
-pipeline = Pipeline.new()
+
+pipeline =
+  Pipeline.new()
   |> Pipeline.add(:timestamp, &Pipeline.add_timestamp/1)
   |> Pipeline.add(:validate_type, &Pipeline.validate_type/1)
-{:ok, processed_event} = Pipeline.run(pipeline, event)
+
+{:ok, event} = Pipeline.run(pipeline, %RunStarted{thread_id: "t1", run_id: "r1"})
 ```
+
+## HTTP client
+
+Subscribe before connecting so events from a fast response reach the caller. With no `:run_input`, the client opens a GET stream; providing a `RunAgentInput` struct sends a POST. Events arrive as maps with string keys.
+
+```elixir
+alias AgUi.Client.HttpAgent
+
+{:ok, client} = HttpAgent.start_link(url: "http://localhost:4000/ag-ui/events")
+:ok = HttpAgent.subscribe(client)
+:ok = HttpAgent.connect(client)
+
+result = HttpAgent.stream(client, fn event -> IO.inspect(event["type"]) end, 5_000)
+
+:ok = HttpAgent.disconnect(client)
+```
+
+`stream/3` calls the callback with each decoded event. It returns `:ok` after `RUN_FINISHED` or `RUN_ERROR`, and `{:error, reason}` on timeout or transport failure.
 
 ## Modules
 
@@ -59,8 +115,6 @@ pipeline = Pipeline.new()
 | `AgUi.State.Manager` | State snapshots and JSON Patch |
 | `AgUi.Middleware.Pipeline` | Event middleware |
 | `AgUi.Client.HttpAgent` | HTTP event consumer |
-
-The HTTP client exposes `start_link/1`, `subscribe/1`, `connect/1`, `stream/3` and `disconnect/1`. Version 0.1.0 buffers HTTP responses; incremental delivery and protocol conformance improvements are follow-up work.
 
 ## Resources
 

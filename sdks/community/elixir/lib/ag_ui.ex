@@ -11,18 +11,18 @@ defmodule AgUi do
 
   ## Quick Start
 
-      alias AgUi.Core.Events.{RunStarted, TextMessageContent, RunFinished}
+      alias AgUi.Core.Events
       alias AgUi.Encoder.EventEncoder
 
-      # Create events
-      start = %RunStarted{thread_id: "t1", run_id: "r1"}
-      content = %TextMessageContent{message_id: "m1", delta: "Hello!"}
-      finish = %RunFinished{thread_id: "t1", run_id: "r1"}
+      events = [
+        %Events.RunStarted{thread_id: "t1", run_id: "r1"},
+        %Events.TextMessageStart{message_id: "m1", role: "assistant"},
+        %Events.TextMessageContent{message_id: "m1", delta: "Hello!"},
+        %Events.TextMessageEnd{message_id: "m1"},
+        %Events.RunFinished{thread_id: "t1", run_id: "r1"}
+      ]
 
-      # Encode to SSE
-      [start, content, finish]
-      |> Enum.map(&EventEncoder.encode/1)
-      |> Enum.join()
+      Enum.map_join(events, &EventEncoder.encode/1)
 
   ## Protocol Version
 

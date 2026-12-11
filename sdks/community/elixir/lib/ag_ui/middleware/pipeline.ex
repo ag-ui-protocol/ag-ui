@@ -101,7 +101,7 @@ defmodule AgUi.Middleware.Pipeline do
     end
   end
 
-  @doc "Drops nil delta events (empty text message content, empty tool call args)."
+  @doc "Drops events with an empty-string delta. A nil or missing delta passes through."
   @spec drop_empty_delta(struct()) :: {:ok, struct()} | {:skip, :empty_delta}
   def drop_empty_delta(%{delta: delta} = event) when is_binary(delta) do
     if String.length(delta) > 0 do
