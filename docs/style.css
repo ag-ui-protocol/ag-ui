@@ -31,110 +31,310 @@ img[src$="/logo/dotnet.svg"] {
   background-color: rgb(206, 206, 206) !important; /* hover (dark) — matches the label */
 }
 
-/* OpenBot showcase banner (docs.json "banner").
-   Mintlify renders the banner content as markdown and strips custom class
-   names, so the pieces are targeted by structure:
-     [data-streamdown="strong"]      -> headline (orb drawn with ::before)
-     a                               -> CTA button
-   Optional plain <span>s are also styled: the first one as a small pill
-   label, any later ones as a tagline that is hidden on small screens.
-   Mintlify measures the banner and sets --banner-height, so the taller strip
-   pushes the navbar and sidebar down on its own. The !important flags beat
-   Mintlify's own [&_*]:text-white/95! and bg-primary-dark utilities. */
+/* OpenBot announcement banner (docs.json "banner").
+   A slim, quiet strip in the spirit of the rest of the docs: near-black,
+   13px type, the OpenBot orb, one link to the in-docs OpenBot page.
+
+   Mintlify renders the banner content as markdown and strips class names, so
+   the pieces are targeted by structure:
+     #banner > div > p
+       [data-streamdown="strong"]  -> product name, orb drawn with ::before
+       (text node)                 -> one-line description
+       a                           -> "Learn more" link
+   Mintlify measures the banner and sets --banner-height, so the navbar and
+   sidebar follow its height on their own.
+
+   Mintlify's [&_*]:text-white/95! utility lives in a cascade layer, and a
+   layered !important beats any unlayered !important, so `color` cannot be
+   overridden. -webkit-text-fill-color paints the glyphs instead (supported in
+   all current browsers, Firefox included). */
 #banner {
-  min-height: 60px;
-  padding-top: 8px;
-  padding-bottom: 8px;
-  overflow: hidden;
-  /* Stops are dark enough for white text to reach WCAG AA (4.5:1) across the
-     whole strip, highlight overlay included. */
-  background: linear-gradient(100deg, #3b2a8f 0%, #5b3fd6 30%, #6d45d9 52%, #9a3fb8 76%, #3d6ad0 100%) !important;
-  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.15);
-  font-size: 15px;
+  /* Mintlify's own utilities give the strip a taller box; pin it to 40px.
+     Mintlify re-measures and updates --banner-height to match. */
+  height: 40px !important;
+  min-height: 40px;
+  padding-top: 0;
+  padding-bottom: 0;
+  background: #0a0a0a !important;
+  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.08);
+  font-size: 13px;
   font-weight: 400;
-}
-#banner::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background: radial-gradient(600px 120px at 30% 0%, rgba(255, 255, 255, 0.12), transparent 70%);
-}
-#banner > div {
-  position: relative;
-  z-index: 1;
+  letter-spacing: 0;
 }
 #banner p {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: center;
-  gap: 8px 16px;
-}
-#banner p > span:first-child:not([data-streamdown]) {
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: #fff !important;
-  background: rgba(255, 255, 255, 0.16);
-  border: 1px solid rgba(255, 255, 255, 0.35);
-  border-radius: 999px;
-  padding: 4px 11px;
+  gap: 0 10px;
+  margin: 0;
+  line-height: 40px;
+  -webkit-text-fill-color: #a1a1aa;
 }
 #banner [data-streamdown="strong"] {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  font-size: 19px;
-  font-weight: 700 !important;
-  letter-spacing: -0.01em;
-  color: #fff !important;
+  gap: 8px;
+  font-weight: 500 !important;
+  -webkit-text-fill-color: #fafafa;
 }
 #banner [data-streamdown="strong"]::before {
   content: "";
-  width: 34px;
-  height: 34px;
+  width: 16px;
+  height: 16px;
   flex-shrink: 0;
   background: url("/images/openbot-orb.svg") no-repeat center / contain;
-  filter: drop-shadow(0 0 10px rgba(255, 255, 255, 0.55));
 }
-/* Mintlify's [&_*]:text-white/95! lives in a cascade layer, and a layered
-   !important beats any unlayered !important here, so `color` cannot be
-   overridden. -webkit-text-fill-color paints the glyphs instead (supported in
-   all current browsers, Firefox included). */
-#banner a,
-#banner a * {
-  -webkit-text-fill-color: #2a1a6e;
+/* A small square as the separator after the name. */
+#banner [data-streamdown="strong"]::after {
+  content: "";
+  width: 3px;
+  height: 3px;
+  margin-left: 2px;
+  background: #52525b;
 }
 #banner a {
   display: inline-flex;
   align-items: center;
-  font-size: 14px;
-  font-weight: 700;
+  font-weight: 500;
   text-decoration: none !important;
-  background: #fff;
-  border-radius: 10px;
-  padding: 8px 16px;
-  box-shadow: 0 4px 14px rgba(20, 10, 60, 0.3);
-  transition: transform 0.15s ease, box-shadow 0.15s ease;
+  -webkit-text-fill-color: #fafafa;
+  transition: opacity 0.15s ease;
+}
+#banner a::after {
+  content: "→";
+  margin-left: 4px;
+  transition: transform 0.15s ease;
 }
 #banner a:hover {
-  transform: translateY(-1px);
-  box-shadow: 0 6px 18px rgba(20, 10, 60, 0.4);
+  opacity: 0.8;
 }
-#banner > button {
-  z-index: 2;
+#banner a:hover::after {
+  transform: translateX(2px);
 }
 #banner > button:hover {
-  background: rgba(255, 255, 255, 0.15) !important;
+  background: rgba(255, 255, 255, 0.08) !important;
 }
-@media (max-width: 768px) {
-  #banner p > span:not(:first-child):not([data-streamdown]) {
-    display: none;
+/* Small screens: hide the description (the bare text node) by zeroing the
+   paragraph's font size, and keep only the name and the link. */
+@media (max-width: 640px) {
+  #banner p { font-size: 0; }
+  #banner [data-streamdown="strong"],
+  #banner a { font-size: 13px; }
+}
+
+/* OpenBot feature card (snippets/openbot-card.jsx), used on the introduction
+   and OpenBot pages. The look follows CopilotKit's current site: a dark
+   surface, the shared pixel texture at low opacity with a slow glisten
+   (CSS only, paused for reduced motion), a violet glow, a mono eyebrow and
+   an indigo-to-green gradient on one word. */
+.ob-card {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 32px;
+  margin: 32px 0;
+  padding: 36px;
+  overflow: hidden;
+  border-radius: 16px;
+  background: #14151a;
+  color: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), 0 12px 32px -12px rgba(20, 21, 26, 0.35);
+}
+.dark .ob-card {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+.ob-card::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 20% -30% -60% 20%;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse at 60% 55%, #7962ed66 0%, #7962ed22 30%, transparent 60%),
+    radial-gradient(ellipse at 70% 50%, #5142ad55 0%, transparent 65%);
+}
+.ob-card-pixels {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  pointer-events: none;
+  background: url("/images/pixel-texture.png") repeat 0 0 / 380px 380px;
+  opacity: 0.3;
+  -webkit-mask-image: linear-gradient(100deg, transparent 15%, #000 75%);
+  mask-image: linear-gradient(100deg, transparent 15%, #000 75%);
+}
+.ob-card-glisten {
+  position: absolute;
+  inset: 0;
+  -webkit-mask: url("/images/pixel-texture.png") repeat 0 0 / 380px 380px;
+  mask: url("/images/pixel-texture.png") repeat 0 0 / 380px 380px;
+  background:
+    radial-gradient(ellipse at 70% 30%, #fff9, transparent 35%),
+    radial-gradient(ellipse at 90% 75%, #fff8, transparent 30%);
+  animation: ob-glisten 6s ease-in-out infinite alternate;
+}
+@keyframes ob-glisten {
+  from { opacity: 0.12; }
+  to { opacity: 0.85; }
+}
+.ob-card p {
+  margin: 0;
+}
+.ob-card-eyebrow {
+  color: #93a8f5;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.ob-card-title {
+  margin-top: 12px !important;
+  font-size: 26px;
+  font-weight: 500;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+.ob-card-title span {
+  background: linear-gradient(90deg, #7480f1 6.8%, #23d5a2 95.9%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+.ob-card-body {
+  margin-top: 12px !important;
+  max-width: 44ch;
+  color: #a1a1aa;
+  font-size: 15px;
+  line-height: 1.55;
+}
+.ob-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 20px;
+  margin-top: 24px;
+}
+.ob-card a {
+  border: 0 !important;
+  text-decoration: none !important;
+}
+.ob-card-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 999px;
+  background: #fff;
+  color: #14151a !important;
+  font-size: 14px;
+  font-weight: 500;
+  transition: transform 160ms ease-out, background-color 160ms ease-out;
+}
+.ob-card-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #e4e4e7 !important;
+  font-size: 14px;
+  font-weight: 500;
+  transition: color 160ms ease-out;
+}
+.ob-card-arrow {
+  display: inline-block;
+  transition: transform 160ms ease-out;
+}
+@media (hover: hover) {
+  .ob-card-button:hover { transform: translateY(-1px); background: #ecebf5; }
+  .ob-card-button:hover .ob-card-arrow { transform: translateX(2px); }
+  .ob-card-link:hover { color: #fff !important; }
+  .ob-card-link:hover .ob-card-arrow { transform: translate(1px, -1px); }
+}
+.ob-card a:focus-visible {
+  outline: 2px solid #aebaff;
+  outline-offset: 3px;
+}
+/* The right-hand illustration: the "Connect a custom agent" step in
+   miniature. Decorative; the steps themselves are on the OpenBot page. */
+.ob-card-visual {
+  display: flex;
+  justify-content: center;
+}
+.ob-card-panel {
+  width: 100%;
+  max-width: 280px;
+  padding: 16px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+}
+.ob-card-panel-label {
+  color: #71717a;
+  font-size: 12px;
+}
+.ob-card-field {
+  margin-top: 8px;
+  padding: 8px 10px;
+  overflow: hidden;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.35);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  color: #d4d4d8;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.ob-card-bot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.05);
+}
+.ob-card-orb {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  background: url("/images/openbot-orb.svg") no-repeat center / contain;
+}
+.ob-card-bot-name {
+  flex: 1;
+  font-size: 13px;
+  font-weight: 500;
+}
+.ob-card-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #a1a1aa;
+  font-size: 12px;
+}
+.ob-card-status::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #23d5a2;
+  box-shadow: 0 0 0 3px rgba(35, 213, 162, 0.15);
+}
+@media (max-width: 720px) {
+  .ob-card {
+    grid-template-columns: 1fr;
+    padding: 28px 24px;
   }
-  #banner p { gap: 8px 10px; }
-  #banner [data-streamdown="strong"] { font-size: 16px; }
-  #banner [data-streamdown="strong"]::before { width: 26px; height: 26px; }
-  #banner p > span:first-child:not([data-streamdown]) { font-size: 10px; }
+  .ob-card-visual { display: none; }
+  .ob-card-title { font-size: 22px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ob-card-glisten { animation: none; opacity: 0; }
+  .ob-card-button, .ob-card-arrow { transition: none; }
 }

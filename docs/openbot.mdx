@@ -1,5 +1,90 @@
 ---
 title: "OpenBot"
-description: "AI coworkers, each with a computer of its own"
-url: "https://open.bot"
+description: "An open-source agent workspace from the team behind AG-UI. Bring any AG-UI agent into it."
+tag: "NEW"
 ---
+
+import { OpenBotCard } from "/snippets/openbot-card.jsx";
+
+<OpenBotCard variant="page" />
+
+## What OpenBot is
+
+AG-UI connects an agent to the application people use. OpenBot is one such
+application: an open-source workspace where people work with AI coworkers,
+called Bots. They chat with them, follow their work as it happens, and step in
+when a Bot needs input. Each Bot can get a computer of its own, with a browser,
+files and tools.
+
+OpenBot is built by CopilotKit, the team that created AG-UI, and it speaks
+AG-UI end to end. Any agent served at an AG-UI endpoint can run in it as a Bot,
+whatever framework it was built with.
+
+## Why it matters if you build on AG-UI
+
+**You keep your agent.** Its prompts, tools and orchestration stay where they
+are. OpenBot connects to the agent over AG-UI. It does not replace it.
+
+**You skip building a front end.** Streaming responses, tool activity and
+requests for user input are AG-UI events, so they already work in OpenBot.
+
+**Your users get one place for their agents.** Your agent sits next to
+OpenBot's built-in Bots, in a workspace people can open on the web, on desktop
+or on their phone.
+
+## Connect your agent
+
+<Steps>
+  <Step title="Serve your agent over AG-UI">
+    Run your agent at an AG-UI endpoint that OpenBot can reach. If you built it
+    with a framework that has an [AG-UI integration](/integrations), the
+    integration already does this. To write one by hand, see
+    [Build a server](/quickstart/server).
+  </Step>
+  <Step title="Add it as a Bot">
+    In OpenBot, open **Bots → New Bot** and choose **Connect a custom agent**.
+    Enter the agent's address and, if it needs one, a key. OpenBot stores the
+    key write-only and sends it as the authorization header.
+  </Step>
+  <Step title="Try a small task">
+    Give the Bot something short and check that its responses and tool activity
+    come through.
+  </Step>
+</Steps>
+
+<Note>
+  If you self-host OpenBot and your agent runs at a private address, add its
+  host to `AGENT_ENDPOINT_ALLOWED_HOSTS`. See the
+  [configuration guide](https://github.com/CopilotKit/OpenBot/blob/main/docs/configuration.md).
+</Note>
+
+## Run it your way
+
+OpenBot is open source and free to run on your own computer. To bring it to a
+team, OpenBot for Business adds a shared workspace that you self-host in your
+own cloud, with the models of your choice, SSO, and an audit trail and policy
+checks on every action.
+
+<CardGroup cols={3}>
+  <Card
+    title="Get OpenBot"
+    icon="download"
+    href="https://open.bot/builders?utm_source=ag-ui-docs&utm_medium=referral&utm_campaign=openbot&utm_content=openbot-page-get"
+  >
+    Download it, or run it from source.
+  </Card>
+  <Card
+    title="Source on GitHub"
+    icon="github"
+    href="https://github.com/CopilotKit/OpenBot"
+  >
+    Read the code, file issues, and contribute.
+  </Card>
+  <Card
+    title="OpenBot for Business"
+    icon="building"
+    href="https://open.bot/business?utm_source=ag-ui-docs&utm_medium=referral&utm_campaign=openbot&utm_content=openbot-page-business"
+  >
+    Self-host it for your team.
+  </Card>
+</CardGroup>

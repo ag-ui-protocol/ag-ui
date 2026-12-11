@@ -9,7 +9,7 @@
   },
   "favicon": "/favicon.svg",
   "banner": {
-    "content": "**Bring Your AG-UI Agents into OpenBot** [Try OpenBot at open.bot →](https://open.bot)",
+    "content": "**OpenBot** Bring your AG-UI agents into an open-source agent workspace. [Learn more](/openbot)",
     "dismissible": true
   },
   "navigation": {
@@ -22,7 +22,6 @@
             "pages": [
               "introduction",
               "agentic-protocols",
-              "openbot",
               {
                 "group": "Quickstart",
                 "pages": [
@@ -38,6 +37,7 @@
                   "quickstart/clients"
                 ]
               },
+              "openbot",
               "migrating-to-1-0",
               "talk-to-us"
             ]
