@@ -553,11 +553,9 @@ public static class RunAgentInputExtensions
             if (result is not null)
             {
                 var proxyResult = result;
-                var description = (tool as AIFunction)?.Description ?? string.Empty;
-                var proxy = AIFunctionFactory.Create(
-                    () => proxyResult,
-                    tool.Name,
-                    description);
+                var proxy = new ClientToolResultProxy(
+                    AIFunctionFactory.Create(() => proxyResult, tool.Name),
+                    tool);
                 chatOptions.Tools.Add(new ApprovalRequiredAIFunction(proxy));
             }
             else if (tool is AIFunction aiFunction)
@@ -569,5 +567,26 @@ public static class RunAgentInputExtensions
                 chatOptions.Tools.Add(tool);
             }
         }
+    }
+
+    // A proxy for a client tool that already produced a result: invocation returns the cached
+    // result, while the declaration copies its name, description and parameter schema from the
+    // client tool so the advertised tool list does not change between runs.
+    private sealed class ClientToolResultProxy : DelegatingAIFunction
+    {
+        private readonly AITool _tool;
+
+        public ClientToolResultProxy(AIFunction invoke, AITool tool)
+            : base(invoke)
+        {
+            _tool = tool;
+        }
+
+        public override string Name => _tool.Name;
+
+        public override string Description => _tool.Description;
+
+        public override JsonElement JsonSchema =>
+            (_tool as AIFunctionDeclaration)?.JsonSchema ?? base.JsonSchema;
     }
 }
