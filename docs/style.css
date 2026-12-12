@@ -364,6 +364,35 @@ img[src$="/logo/dotnet.svg"] {
   outline: 2px solid #aebaff;
   outline-offset: 3px;
 }
+/* Both cards are clickable as a whole (.ob-card-cover). The cover
+   sits under the content, the content lets clicks through, and only the
+   card's own links take them back, so each link still opens its own page. */
+.ob-card-cover {
+  position: absolute;
+  z-index: 0;
+  inset: 0;
+  border-radius: inherit;
+  cursor: pointer;
+}
+.ob-card--linked .ob-card-content,
+.ob-card--linked .ob-card-visual {
+  position: relative;
+  z-index: 1;
+  pointer-events: none;
+}
+.ob-card--linked .ob-card-actions a {
+  pointer-events: auto;
+}
+.ob-card--linked {
+  transition: box-shadow 160ms ease-out;
+}
+@media (hover: hover) {
+  .ob-card--linked:hover {
+    box-shadow: inset 0 0 0 1px rgba(184, 166, 255, 0.35), 0 12px 32px -12px rgba(20, 21, 26, 0.35);
+  }
+  .ob-card--linked:hover .ob-card-button { background: #ecebf5; }
+  .ob-card--linked:hover .ob-card-button .ob-card-arrow { transform: translateX(2px); }
+}
 /* The right-hand illustration: the "Connect a custom agent" step in
    miniature. Decorative; the steps themselves are on the OpenBot page. */
 .ob-card-visual {
@@ -384,18 +413,37 @@ img[src$="/logo/dotnet.svg"] {
   color: #71717a;
   font-size: 12px;
 }
-.ob-card-field {
-  margin-top: 8px;
-  padding: 8px 10px;
-  overflow: hidden;
-  border-radius: 8px;
-  background: rgba(0, 0, 0, 0.35);
+/* Agent frameworks as a 4x2 grid of glass tiles. The first is the one
+   connected: a violet ring that breathes slowly (still for reduced motion). */
+.ob-card-agents {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+.ob-card-agent {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 1;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
-  color: #d4d4d8;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+}
+.ob-card-agent img {
+  width: 62%;
+  height: 62%;
+  margin: 0 !important;
+  border-radius: 0 !important;
+  opacity: 0.85;
+}
+.ob-card-agent.is-on {
+  background: rgba(118, 96, 197, 0.2);
+  box-shadow: inset 0 0 0 1px rgba(184, 166, 255, 0.6), 0 0 18px -4px rgba(118, 96, 197, 0.7);
+  animation: ob-agent-on 3.2s ease-in-out infinite;
+}
+.ob-card-agent.is-on img { opacity: 1; }
+@keyframes ob-agent-on {
+  50% { box-shadow: inset 0 0 0 1px rgba(184, 166, 255, 0.85), 0 0 26px -2px rgba(118, 96, 197, 0.85); }
 }
 .ob-card-bot {
   display: flex;
@@ -416,6 +464,14 @@ img[src$="/logo/dotnet.svg"] {
   flex: 1;
   font-size: 13px;
   font-weight: 500;
+}
+.ob-card-bot-host {
+  display: block;
+  margin-top: 1px;
+  color: #71717a;
+  font-size: 11.5px;
+  font-weight: 400;
+  white-space: nowrap;
 }
 .ob-card-status {
   display: inline-flex;
@@ -443,4 +499,5 @@ img[src$="/logo/dotnet.svg"] {
 @media (prefers-reduced-motion: reduce) {
   .ob-card-glisten { animation: none; opacity: 0; }
   .ob-card-button, .ob-card-arrow { transition: none; }
+  .ob-card-agent.is-on { animation: none; }
 }

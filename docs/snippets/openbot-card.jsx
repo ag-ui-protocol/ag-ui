@@ -28,26 +28,39 @@ export const OpenBotCard = ({ variant = "intro" }) => {
         </>
       ),
       primary: { label: "Learn more", href: "/openbot" },
+      cover: "/openbot",
       secondary: { label: "open.bot", href: utm("/builders", "intro-card") },
     },
     page: {
       tag: "From the team behind AG-UI",
-      title: "An organization meta harness for your AG-UI agents",
+      title: "A meta harness for your AG-UI agents",
       body: (
         <>
           OpenBot runs the agent you already built and gives it what it needs to work for every person and team in a company.
         It speaks <Nb>AG-UI</Nb> end to end.
       </>
       ),
-      primary: { label: "Get OpenBot", href: utm("/builders", "openbot-page-hero") },
-      secondary: { label: "View source", href: "https://github.com/CopilotKit/OpenBot" },
+      primary: { label: "Explore OpenBot", href: utm("/builders", "openbot-page-hero") },
+      cover: utm("/builders", "openbot-page-hero"),
     },
   };
+
+  // Agent frameworks with AG-UI integrations, shown as the agents a Bot can
+  // run. Most logos come from the repo's README set (.github/readme/logos);
+  // OpenAI and LangChain's current mark come from @lobehub/icons-static-svg
+  // (MIT). All are locked to dark-mode colours: the card is always dark.
+  const AGENTS = ["langchain", "crewai", "mastra", "google-adk", "claude-agent-sdk", "openai", "aws-strands", "pydantic-ai"];
 
   const c = COPY[variant] || COPY.intro;
   const external = (href) => href.startsWith("http");
   return (
-    <div className="ob-card not-prose">
+    <div className={`ob-card not-prose${c.cover ? " ob-card--linked" : ""}`}>
+      {c.cover && (
+        // The whole card opens the primary link's destination: the OpenBot
+        // page from the Overview, open.bot from the OpenBot page. The visible
+        // primary button stays the accessible link; the cover is for pointers.
+        <a className="ob-card-cover" href={c.cover} aria-hidden="true" tabIndex={-1} />
+      )}
       <div className="ob-card-pixels" aria-hidden="true">
         <div className="ob-card-glisten" />
       </div>
@@ -66,23 +79,34 @@ export const OpenBotCard = ({ variant = "intro" }) => {
             {c.primary.label}
             <span className="ob-card-arrow" aria-hidden="true">→</span>
           </a>
-          <a
-            className="ob-card-link"
-            href={c.secondary.href}
-            {...(external(c.secondary.href) ? { target: "_blank", rel: "noopener" } : {})}
-          >
-            {c.secondary.label}
-            <span className="ob-card-arrow" aria-hidden="true">↗</span>
-          </a>
+          {c.secondary && (
+            <a
+              className="ob-card-link"
+              href={c.secondary.href}
+              {...(external(c.secondary.href) ? { target: "_blank", rel: "noopener" } : {})}
+            >
+              {c.secondary.label}
+              <span className="ob-card-arrow" aria-hidden="true">↗</span>
+            </a>
+          )}
         </div>
       </div>
       <div className="ob-card-visual" aria-hidden="true">
         <div className="ob-card-panel">
           <p className="ob-card-panel-label">Connect a custom agent</p>
-          <div className="ob-card-field">https://agents.acme.dev/ag-ui</div>
+          <div className="ob-card-agents">
+            {AGENTS.map((a, i) => (
+              <span key={a} className={`ob-card-agent${i === 0 ? " is-on" : ""}`}>
+                <img src={`/images/agents/${a}.svg`} alt="" />
+              </span>
+            ))}
+          </div>
           <div className="ob-card-bot">
             <span className="ob-card-orb" />
-            <span className="ob-card-bot-name">Research Bot</span>
+            <span className="ob-card-bot-name">
+              Research Bot
+              <span className="ob-card-bot-host">Hosted anywhere</span>
+            </span>
             <span className="ob-card-status">Connected</span>
           </div>
         </div>
