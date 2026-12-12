@@ -15,3 +15,40 @@
 - For Nx plugin best practices, check `node_modules/@nx/<plugin>/PLUGIN.md`. Not all plugins have this file - proceed without it if unavailable.
 
 <!-- nx configuration end-->
+
+# Pull requests
+
+## Before and after screenshots
+
+Every PR that changes something people can see must show it in the PR
+description, as before and after images. That covers docs pages and the docs
+site's styles, banners and navigation, the Dojo and other apps under `apps/`,
+example apps, and any rendered UI an integration produces. When the change is
+about motion or interaction (animation, hover, a multi-step flow), add a short
+recording (GIF or MP4) as well.
+
+- **Same framing for both.** Same page, viewport width, theme and scroll
+  position, so the two images differ only by the change. Add a dark-mode row
+  and a narrow (mobile) row when the change affects them.
+- **Where each side comes from.** "Before" is the current production site or
+  `main`. "After" is the PR's preview deploy or a local build of the branch.
+  When neither can render the change, use the closest faithful render (for
+  example the PR's CSS and markup injected into the live page) and label it as
+  that in the PR.
+- **Layout.** A two-column table, one row per view:
+
+  ```md
+  | Before | After |
+  | --- | --- |
+  | ![before](url) | ![after](url) |
+  ```
+
+- **Hosting the images.** In the GitHub web UI, paste or drag them into the
+  description. When you can't (for example from an agent or the API), commit
+  them to the `pr-assets` branch under a folder named after the PR number, and
+  link them by commit SHA:
+  `https://raw.githubusercontent.com/ag-ui-protocol/ag-ui/<sha>/<pr-number>/<file>`.
+  `pr-assets` is an orphan branch that is never merged. Don't commit
+  screenshots to the PR's own branch.
+- **No visual change.** SDK internals, tests and CI changes need no images.
+  Write "No visual changes" in the description instead.

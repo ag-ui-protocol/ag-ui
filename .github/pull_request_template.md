@@ -16,3 +16,13 @@ Take a look at the contributing guide:
 https://github.com/ag-ui-protocol/ag-ui/blob/main/CONTRIBUTING.md
 
 -->
+
+## Screenshots
+
+<!-- Required when this PR changes anything visible (docs, site, Dojo, apps, examples).
+     Same page, viewport and theme for both columns. Add rows for dark mode or mobile if affected.
+     See "Pull requests" in AGENTS.md. Otherwise write: No visual changes. -->
+
+| Before | After |
+| --- | --- |
+|  |  |
