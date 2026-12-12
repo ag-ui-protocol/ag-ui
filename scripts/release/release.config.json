@@ -161,6 +161,13 @@
         { "name": "ag_ui_strands", "path": "integrations/aws-strands/python", "ecosystem": "python", "buildSystem": "uv" }
       ]
     },
+    "integration-byteplus-managed-agents-ts": {
+      "description": "BytePlus Managed Agents integration (TypeScript)",
+      "sharedVersion": false,
+      "packages": [
+        { "name": "@ag-ui/byteplus-managed-agents", "path": "integrations/byteplus-managed-agents/typescript", "ecosystem": "typescript" }
+      ]
+    },
     "integration-claude-agent-sdk-ts": {
       "description": "Claude Agent SDK integration (TypeScript)",
       "sharedVersion": false,

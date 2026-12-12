@@ -22,6 +22,7 @@
       "@ag-ui/agno",
       "@ag-ui/antigravity",
       "@ag-ui/aws-strands",
+      "@ag-ui/byteplus-managed-agents",
       "@ag-ui/claude-agent-sdk",
       "@ag-ui/claude-managed-agents",
       "@ag-ui/cloudflare-agents",

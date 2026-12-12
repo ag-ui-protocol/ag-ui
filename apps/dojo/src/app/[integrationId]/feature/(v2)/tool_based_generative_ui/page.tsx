@@ -4,7 +4,6 @@ import "@copilotkit/react-core/v2/styles.css";
 import { 
   useFrontendTool,
   useConfigureSuggestions,
-  CopilotSidebar,
 } from "@copilotkit/react-core/v2";
 import { z } from "zod";
 import {
@@ -16,6 +15,7 @@ import {
 } from "@/components/ui/carousel";
 import { useURLParams } from "@/contexts/url-params-context";
 import { CopilotKit } from "@copilotkit/react-core";
+import { DojoCopilotSidebar } from "@/components/byteplus-chat";
 
 interface ToolBasedGenerativeUIProps {
   params: Promise<{
@@ -40,13 +40,13 @@ export default function ToolBasedGenerativeUI({ params }: ToolBasedGenerativeUIP
       showDevConsole={false}
       agent="tool_based_generative_ui"
     >
-      <SidebarWithSuggestions defaultOpen={chatDefaultOpen} />
+      <SidebarWithSuggestions integrationId={integrationId} defaultOpen={chatDefaultOpen} />
       <HaikuDisplay />
     </CopilotKit>
   );
 }
 
-function SidebarWithSuggestions({ defaultOpen }: { defaultOpen: boolean }) {
+function SidebarWithSuggestions({ defaultOpen, integrationId }: { defaultOpen: boolean; integrationId: string }) {
   useConfigureSuggestions({
     suggestions: [
       { title: "Nature Haiku", message: "Write me a haiku about nature." },
@@ -57,7 +57,8 @@ function SidebarWithSuggestions({ defaultOpen }: { defaultOpen: boolean }) {
   });
 
   return (
-    <CopilotSidebar
+    <DojoCopilotSidebar
+      integrationId={integrationId}
       agentId="tool_based_generative_ui"
       defaultOpen={defaultOpen}
       labels={{
@@ -95,6 +96,7 @@ function HaikuDisplay() {
     {
       agentId: "tool_based_generative_ui",
       name: "generate_haiku",
+      description: "Render a three-line Japanese haiku with its English translation, a matching image, and a background gradient.",
        parameters: z.object({
         japanese: z.array(z.string()).describe("3 lines of haiku in Japanese"),
         english: z.array(z.string()).describe("3 lines of haiku translated to English"),

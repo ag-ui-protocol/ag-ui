@@ -74,12 +74,18 @@ async function createHandler(integrationId: string): Promise<any> {
 
 export async function GET(request: NextRequest, context: RouteParams) {
   const { integrationId } = await context.params;
+  if (integrationId === "byteplus-managed-agents-typescript") {
+    return new Response("Use the authenticated copilotkit endpoint", { status: 404 });
+  }
   const handler = await getHandler(integrationId);
   return handler(request);
 }
 
 export async function POST(request: NextRequest, context: RouteParams) {
   const { integrationId } = await context.params;
+  if (integrationId === "byteplus-managed-agents-typescript") {
+    return new Response("Use the authenticated copilotkit endpoint", { status: 404 });
+  }
   const handler = await getHandler(integrationId);
   return handler(request);
 }
