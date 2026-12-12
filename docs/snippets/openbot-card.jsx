@@ -46,6 +46,11 @@ export const OpenBotCard = ({ variant = "intro" }) => {
     },
   };
 
+  // Agent frameworks with AG-UI integrations, shown as the agents a Bot can
+  // run. Logos come from the repo's README set (.github/readme/logos), locked
+  // to their dark-mode colours because the card is always dark.
+  const AGENTS = ["langchain", "crewai", "mastra", "google-adk", "pydantic-ai", "llamaindex", "agno", "ag2"];
+
   const c = COPY[variant] || COPY.intro;
   const external = (href) => href.startsWith("http");
   return (
@@ -90,6 +95,13 @@ export const OpenBotCard = ({ variant = "intro" }) => {
         <div className="ob-card-panel">
           <p className="ob-card-panel-label">Connect a custom agent</p>
           <div className="ob-card-field">https://agents.acme.dev/ag-ui</div>
+          <div className="ob-card-agents">
+            {AGENTS.map((a, i) => (
+              <span key={a} className={`ob-card-agent${i === 0 ? " is-on" : ""}`}>
+                <img src={`/images/agents/${a}.svg`} alt="" />
+              </span>
+            ))}
+          </div>
           <div className="ob-card-bot">
             <span className="ob-card-orb" />
             <span className="ob-card-bot-name">Research Bot</span>
