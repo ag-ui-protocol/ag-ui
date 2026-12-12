@@ -101,9 +101,10 @@ img[src$="/logo/dotnet.svg"] {
   pointer-events: none;
   background: linear-gradient(90deg, rgba(118, 96, 197, 0.15), rgba(160, 140, 240, 0.75) 50%, rgba(118, 96, 197, 0.15));
 }
+/* The whole strip opens the link: the wrapper stays unpositioned so the
+   link's cover below spans the full bar, and the close button stays on top. */
 #banner > div {
-  position: relative;
-  z-index: 1;
+  position: static;
 }
 #banner p {
   display: flex;
@@ -157,6 +158,19 @@ img[src$="/logo/dotnet.svg"] {
   -webkit-text-fill-color: #fff;
   transition: background-color 160ms ease-out;
 }
+#banner a::before {
+  content: "";
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  cursor: pointer;
+}
+#banner:hover a {
+  background: rgba(255, 255, 255, 0.16);
+}
+#banner:hover a::after {
+  transform: translateX(2px);
+}
 #banner a::after {
   content: "→";
   transition: transform 160ms ease-out;
@@ -179,6 +193,40 @@ img[src$="/logo/dotnet.svg"] {
    orders, and the gap between the lines comes from row-gap. Mintlify
    re-measures the taller strip and moves the page down to match. The copy in
    docs.json uses a non-breaking hyphen in AG-UI so it never splits. */
+/* Desktop: a taller, brighter strip with larger type, so it reads as a
+   real announcement rather than a footnote above the header. */
+@media (min-width: 641px) {
+  #banner {
+    height: 56px !important;
+    min-height: 56px;
+    background: linear-gradient(90deg, #0e0e12, #1a1530 50%, #0e0e12) !important;
+  }
+  #banner::after {
+    background: linear-gradient(90deg, rgba(118, 96, 197, 0.2), rgba(184, 166, 255, 0.95) 50%, rgba(118, 96, 197, 0.2));
+  }
+  /* Stronger pixels: twice as visible at the edges, and a faint trace
+     behind the text instead of none. */
+  #banner::before {
+    opacity: 0.7;
+    -webkit-mask-image: linear-gradient(90deg, #000, rgba(0, 0, 0, 0.25) 34%, rgba(0, 0, 0, 0.25) 66%, #000);
+    mask-image: linear-gradient(90deg, #000, rgba(0, 0, 0, 0.25) 34%, rgba(0, 0, 0, 0.25) 66%, #000);
+  }
+  #banner p {
+    gap: 0 12px;
+    font-size: 14.5px;
+    line-height: 56px;
+    -webkit-text-fill-color: #e4e4e7;
+  }
+  #banner p::before { font-size: 13px; }
+  #banner [data-streamdown="strong"] { gap: 8px; font-size: 17px; }
+  #banner [data-streamdown="strong"]::before { width: 21px; height: 21px; }
+  #banner a {
+    height: 30px;
+    padding: 0 14px;
+    font-size: 13.5px;
+    line-height: 30px;
+  }
+}
 @media (max-width: 640px) {
   /* Mintlify pads the strip 40px on both sides for its close button. Keep
      the right side clear of the button and give the left back, so the
@@ -500,4 +548,21 @@ img[src$="/logo/dotnet.svg"] {
   .ob-card-glisten { animation: none; opacity: 0; }
   .ob-card-button, .ob-card-arrow { transition: none; }
   .ob-card-agent.is-on { animation: none; }
+}
+
+/* OpenBot page: the capability list in 2 tight columns, so 8 features take
+   the room of 4 lines rather than a grid of cards. */
+.ob-caps ul {
+  columns: 2;
+  column-gap: 32px;
+  margin: 12px 0 20px;
+}
+.ob-caps li {
+  break-inside: avoid;
+  margin: 0 0 6px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+@media (max-width: 640px) {
+  .ob-caps ul { columns: 1; }
 }
