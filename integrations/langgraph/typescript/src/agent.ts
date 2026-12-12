@@ -1233,6 +1233,10 @@ export class LangGraphAgent extends AbstractAgent {
     let hasReturnedFromSubgraph = false;
     const pendingSubgraphBoundarySteps = new Map<string, number>();
     let updatedState = state;
+    // A change that lands while snapshots are held back, during a message or
+    // a predict_state tool call, has to go out once they resume, so a change
+    // is measured from the last snapshot sent rather than the last chunk.
+    let lastSnapshotState: string | undefined;
     let stoppedByServer = false;
     let ended = false;
     let endStatus: string | undefined;
@@ -1624,8 +1628,8 @@ export class LangGraphAgent extends AbstractAgent {
           continue;
         }
 
-        const hasStateDiff =
-          JSON.stringify(updatedState) !== JSON.stringify(state);
+        const serializedState = JSON.stringify(updatedState);
+        const hasStateDiff = serializedState !== lastSnapshotState;
         // Suppress STATE_SNAPSHOT while a message is in progress, or while a
         // predict_state tool call is streaming args (modelMadeToolCall=true).
         // During tool arg streaming the graph state does not yet reflect the
@@ -1644,6 +1648,7 @@ export class LangGraphAgent extends AbstractAgent {
         ) {
           state = updatedState;
           this.activeRun!.prevNodeName = this.activeRun!.nodeName;
+          lastSnapshotState = serializedState;
 
           this.dispatchEvent({
             type: EventType.STATE_SNAPSHOT,
