@@ -576,6 +576,98 @@ class UserMessage extends Message {
   }
 }
 
+/// The content union for a [ToolMessage] / `ToolCallResultEvent`: plain
+/// text or an ordered list of content parts.
+///
+/// Mirrors the canonical `string | ContentPart[]` shape
+/// (`spec/1.0/schema.json`: `ToolCallResultEvent.content`,
+/// `ToolMessage.content`). [toJson] returns a `String` for
+/// [TextToolResultContent] or a `List` for [PartsToolResultContent].
+///
+/// Unlike the other models this does not extend `AGUIModel`: its [toJson]
+/// must return a bare `String` or `List`, not a `Map<String, dynamic>`.
+/// (Same shape note as [UserMessageContent], whose `TextContent` /
+/// `MultimodalContent` members this mirrors for tool results.)
+sealed class ToolResultContent {
+  const ToolResultContent();
+
+  /// Serializes to a JSON `String` (text) or `List` (parts).
+  Object toJson();
+
+  /// Decodes from a raw `content` value: a `String` or a `List` of parts.
+  factory ToolResultContent.fromJson(Object? raw) {
+    if (raw is String) {
+      return TextToolResultContent(raw);
+    }
+    if (raw is List) {
+      final parts = <InputContent>[];
+      for (var i = 0; i < raw.length; i++) {
+        final item = raw[i];
+        if (item is! Map<String, dynamic>) {
+          throw AGUIValidationError(
+            message: 'Tool result content part at index $i must be an object',
+            field: 'content[$i]',
+            value: item,
+          );
+        }
+        try {
+          final part = InputContent.fromJson(item);
+          // The 1.0 `ContentPart` union has no `binary` arm: the legacy
+          // Dart-only part type is not a tool-result part (canonical TS
+          // `ContentPartSchema` rejects it the same way).
+          if (part is BinaryInputContent) {
+            throw AGUIValidationError(
+              message: 'Binary content is not a 1.0 tool-result part',
+              field: 'content[$i].type',
+              value: 'binary',
+            );
+          }
+          parts.add(part);
+        } on AGUIValidationError catch (e) {
+          throw AGUIValidationError(
+            message: 'Invalid content part at index $i: ${e.message}',
+            field: 'content[$i]',
+            value: item,
+          );
+        }
+      }
+      // Decode is tolerant: an empty list is a structurally valid
+      // PartsToolResultContent (mirrors canonical TS `z.array`, which
+      // accepts []). The non-empty invariant is enforced on the send side
+      // by `Validators.validateToolResultContent`.
+      return PartsToolResultContent(parts);
+    }
+    throw AGUIValidationError(
+      message: 'Tool result content must be a String or a List of parts',
+      field: 'content',
+      value: raw,
+    );
+  }
+}
+
+/// Plain-text tool result content. Serializes to a JSON `String`.
+class TextToolResultContent extends ToolResultContent {
+  /// The text payload.
+  final String text;
+
+  const TextToolResultContent(this.text);
+
+  @override
+  String toJson() => text;
+}
+
+/// Multipart tool result content. Serializes to a JSON `List`.
+class PartsToolResultContent extends ToolResultContent {
+  /// The ordered list of content parts.
+  final List<InputContent> parts;
+
+  const PartsToolResultContent(this.parts);
+
+  @override
+  List<Map<String, dynamic>> toJson() =>
+      parts.map((part) => part.toJson()).toList();
+}
+
 /// Tool message with tool call result.
 ///
 /// Contains the result of a tool execution, linked to a specific tool call
@@ -584,14 +676,44 @@ class UserMessage extends Message {
 /// carries an opaque cipher payload that a Dart proxy must forward
 /// verbatim to a downstream agent.
 final class ToolMessage extends Message {
-  @override
-  final String content;
+  /// The tool result: [TextToolResultContent] or [PartsToolResultContent].
+  final ToolResultContent messageContent;
   final String toolCallId;
   final String? error;
 
-  const ToolMessage({
+  /// Creates a plain-text tool message; [content] is wrapped in
+  /// [TextToolResultContent].
+  ///
+  /// Not `const` because it wraps [content] at runtime. For a compile-time
+  /// constant, use [ToolMessage.fromContent] with a `const`
+  /// [TextToolResultContent].
+  ToolMessage({
     required super.id,
-    required this.content,
+    required String content,
+    required this.toolCallId,
+    this.error,
+    super.encryptedValue,
+    super.metadata,
+    super.subagentRunId,
+  })  : messageContent = TextToolResultContent(content),
+        super(role: MessageRole.tool);
+
+  /// Creates a multipart tool message from an ordered list of [parts].
+  ToolMessage.multipart({
+    required super.id,
+    required List<InputContent> parts,
+    required this.toolCallId,
+    this.error,
+    super.encryptedValue,
+    super.metadata,
+    super.subagentRunId,
+  })  : messageContent = PartsToolResultContent(parts),
+        super(role: MessageRole.tool);
+
+  /// Creates a tool message from a [ToolResultContent] union value.
+  const ToolMessage.fromContent({
+    required super.id,
+    required this.messageContent,
     required this.toolCallId,
     this.error,
     super.encryptedValue,
@@ -600,9 +722,9 @@ final class ToolMessage extends Message {
   }) : super(role: MessageRole.tool);
 
   factory ToolMessage.fromJson(Map<String, dynamic> json) {
-    return ToolMessage(
+    return ToolMessage.fromContent(
       id: JsonDecoder.requireField<String>(json, 'id'),
-      content: JsonDecoder.requireField<String>(json, 'content'),
+      messageContent: ToolResultContent.fromJson(json['content']),
       toolCallId: JsonDecoder.requireEitherField<String>(
         json,
         'toolCallId',
@@ -619,11 +741,20 @@ final class ToolMessage extends Message {
     );
   }
 
+  /// The text of this message, or `null` when the content is multipart.
+  ///
+  /// Projects [messageContent] so existing text-only readers keep working.
+  @override
+  String? get content => switch (messageContent) {
+        TextToolResultContent(:final text) => text,
+        PartsToolResultContent() => null,
+      };
+
   // Add tool-result fields to the common message envelope.
   @override
   Map<String, dynamic> toJson() => {
         ..._baseMessageJson(),
-        'content': content,
+        'content': messageContent.toJson(),
         'toolCallId': toolCallId,
         if (error != null) 'error': error,
       };
@@ -635,16 +766,16 @@ final class ToolMessage extends Message {
   @override
   ToolMessage copyWith({
     String? id,
-    String? content,
+    ToolResultContent? messageContent,
     String? toolCallId,
     Object? error = kUnsetSentinel,
     Object? encryptedValue = kUnsetSentinel,
     Object? metadata = kUnsetSentinel,
     Object? subagentRunId = kUnsetSentinel,
   }) {
-    return ToolMessage(
+    return ToolMessage.fromContent(
       id: id ?? this.id,
-      content: content ?? this.content,
+      messageContent: messageContent ?? this.messageContent,
       toolCallId: toolCallId ?? this.toolCallId,
       error: identical(error, kUnsetSentinel) ? this.error : error as String?,
       encryptedValue: identical(encryptedValue, kUnsetSentinel)
@@ -836,7 +967,7 @@ String? _readMimeType(Map<String, dynamic> json) =>
 sealed class InputContentSource extends AGUIModel {
   const InputContentSource();
 
-  /// The source discriminator: `data` or `url`.
+  /// The source discriminator: `data`, `url`, or `file`.
   String get sourceType;
 
   /// Decodes an [InputContentSource] from JSON, dispatching on `type`.
@@ -847,6 +978,8 @@ sealed class InputContentSource extends AGUIModel {
         return DataSource.fromJson(json);
       case 'url':
         return UrlSource.fromJson(json);
+      case 'file':
+        return FileSource.fromJson(json);
       default:
         throw AGUIValidationError(
           message: 'Invalid input content source type: $type',
@@ -937,8 +1070,78 @@ class UrlSource extends InputContentSource {
       );
 }
 
-/// Parses the shared `source` (+ optional `metadata`) of a media input part.
-({InputContentSource source, Object? metadata}) _parseMediaPart(
+/// Provider-held content source referenced by an opaque handle.
+///
+/// [value] is the handle exactly as the provider issued it (an OpenAI or
+/// Anthropic file id, a Gemini file URI, a storage URL only that provider
+/// can read). No bytes travel and nothing is fetched; a peer that cannot
+/// resolve the handle drops the part rather than rewriting it. Mirrors the
+/// canonical `FileSource` (`spec/1.0/schema.json`).
+class FileSource extends InputContentSource {
+  /// The provider-issued handle. Required.
+  final String value;
+
+  /// Who issued the handle, when the producer knows (e.g. `openai`).
+  final String? provider;
+
+  /// The MIME type of the referenced content, when the producer knows.
+  final String? mimeType;
+
+  const FileSource({required this.value, this.provider, this.mimeType});
+
+  @override
+  String get sourceType => 'file';
+
+  factory FileSource.fromJson(Map<String, dynamic> json) => FileSource(
+        value: JsonDecoder.requireField<String>(json, 'value'),
+        provider: JsonDecoder.optionalField<String>(json, 'provider'),
+        mimeType: _readMimeType(json),
+      );
+
+  @override
+  Map<String, dynamic> toJson() => {
+        'type': sourceType,
+        'value': value,
+        if (provider != null) 'provider': provider,
+        if (mimeType != null) 'mimeType': mimeType,
+      };
+
+  @override
+  FileSource copyWith({
+    String? value,
+    Object? provider = _absent,
+    Object? mimeType = _absent,
+  }) =>
+      FileSource(
+        value: value ?? this.value,
+        provider: identical(provider, _absent)
+            ? this.provider
+            : provider as String?,
+        mimeType: identical(mimeType, _absent)
+            ? this.mimeType
+            : mimeType as String?,
+      );
+}
+
+/// Reads a content part's `metadata`, rejecting an explicit `null`.
+///
+/// The 1.0 schema declares part metadata as `{not: {type: 'null'}}` on
+/// every part type; a wire `null` is malformed, not "no metadata".
+/// Mirrors the canonical TS part schemas, which throw on null metadata.
+Object? _readPartMetadata(Map<String, dynamic> json) {
+  if (json.containsKey('metadata') && json['metadata'] == null) {
+    throw AGUIValidationError(
+      message: 'Content part metadata must not be null',
+      field: 'metadata',
+      json: json,
+    );
+  }
+  return json['metadata'] as Object?;
+}
+
+/// Parses the shared `id` + `source` (+ optional `metadata`) of a media
+/// input part.
+({String? id, InputContentSource source, Object? metadata}) _parseMediaPart(
   Map<String, dynamic> json,
   String type,
 ) {
@@ -952,8 +1155,9 @@ class UrlSource extends InputContentSource {
     );
   }
   return (
+    id: JsonDecoder.optionalField<String>(json, 'id'),
     source: InputContentSource.fromJson(rawSource),
-    metadata: json['metadata'] as Object?,
+    metadata: _readPartMetadata(json),
   );
 }
 
@@ -961,10 +1165,12 @@ class UrlSource extends InputContentSource {
 Map<String, dynamic> _mediaToJson(
   String type,
   InputContentSource source,
-  Object? metadata,
-) =>
+  Object? metadata, {
+  String? id,
+}) =>
     {
       'type': type,
+      if (id != null) 'id': id,
       'source': source.toJson(),
       if (metadata != null) 'metadata': metadata,
     };
@@ -973,7 +1179,19 @@ Map<String, dynamic> _mediaToJson(
 /// from `null`, allowing callers to clear optional fields by passing `null`.
 const _absent = Object();
 
-/// A single typed part of a multimodal [UserMessage].
+/// Canonical 1.0 name for a message content part.
+///
+/// The same part travels into the model inside a user message and back
+/// out of the stream inside a tool result, so the 1.0 schema names the
+/// union by what the part is rather than by direction
+/// (`ContentPart` in `spec/1.0/schema.json`). In Dart the model lives on
+/// [InputContent] (the pre-1.0 name); this alias is the same type under
+/// its canonical name, mirroring the TypeScript SDK where
+/// `InputContentSchema` is `ContentPartSchema`.
+typedef ContentPart = InputContent;
+
+/// A single typed part of a multimodal [UserMessage] or a multipart tool
+/// result ([ToolResultContent]).
 ///
 /// A discriminated union on `type`: [TextInputContent], [ImageInputContent],
 /// [AudioInputContent], [VideoInputContent], [DocumentInputContent], or the
@@ -1010,52 +1228,87 @@ sealed class InputContent extends AGUIModel with TypeDiscriminator {
 
 /// Plain text part of a multimodal message.
 class TextInputContent extends InputContent {
+  /// Identifies this part within its message. Optional, reserved so a
+  /// streamed part can be matched to its entry in history.
+  final String? id;
+
   /// The text payload.
   final String text;
 
-  const TextInputContent(this.text);
+  /// Free-form, provider-specific metadata. Serialized only when non-null.
+  final Object? metadata;
+
+  const TextInputContent(this.text, {this.id, this.metadata});
 
   @override
   String get type => 'text';
 
   factory TextInputContent.fromJson(Map<String, dynamic> json) =>
-      TextInputContent(JsonDecoder.requireField<String>(json, 'text'));
+      TextInputContent(
+        JsonDecoder.requireField<String>(json, 'text'),
+        id: JsonDecoder.optionalField<String>(json, 'id'),
+        metadata: _readPartMetadata(json),
+      );
 
   @override
-  Map<String, dynamic> toJson() => {'type': type, 'text': text};
+  Map<String, dynamic> toJson() => {
+        'type': type,
+        if (id != null) 'id': id,
+        'text': text,
+        if (metadata != null) 'metadata': metadata,
+      };
 
   @override
-  TextInputContent copyWith({String? text}) =>
-      TextInputContent(text ?? this.text);
+  TextInputContent copyWith({
+    String? text,
+    Object? id = _absent,
+    Object? metadata = _absent,
+  }) =>
+      TextInputContent(
+        text ?? this.text,
+        id: identical(id, _absent) ? this.id : id as String?,
+        metadata: identical(metadata, _absent) ? this.metadata : metadata,
+      );
 }
 
 /// Image part of a multimodal message.
 class ImageInputContent extends InputContent {
-  /// The image source (data or URL).
+  /// Identifies this part within its message. Optional, reserved so a
+  /// streamed part can be matched to its entry in history.
+  final String? id;
+
+  /// The image source (data, URL, or provider-held file).
   final InputContentSource source;
 
   /// Free-form, provider-specific metadata. Serialized only when non-null.
   final Object? metadata;
 
-  const ImageInputContent({required this.source, this.metadata});
+  const ImageInputContent({required this.source, this.id, this.metadata});
 
   @override
   String get type => 'image';
 
   factory ImageInputContent.fromJson(Map<String, dynamic> json) {
     final parsed = _parseMediaPart(json, 'image');
-    return ImageInputContent(source: parsed.source, metadata: parsed.metadata);
+    return ImageInputContent(
+      id: parsed.id,
+      source: parsed.source,
+      metadata: parsed.metadata,
+    );
   }
 
   @override
-  Map<String, dynamic> toJson() => _mediaToJson(type, source, metadata);
+  Map<String, dynamic> toJson() =>
+      _mediaToJson(type, source, metadata, id: id);
 
   @override
   ImageInputContent copyWith({
+    Object? id = _absent,
     InputContentSource? source,
     Object? metadata = _absent,
   }) =>
       ImageInputContent(
+        id: identical(id, _absent) ? this.id : id as String?,
         source: source ?? this.source,
         metadata: identical(metadata, _absent) ? this.metadata : metadata,
       );
@@ -1063,31 +1316,42 @@ class ImageInputContent extends InputContent {
 
 /// Audio part of a multimodal message.
 class AudioInputContent extends InputContent {
-  /// The audio source (data or URL).
+  /// Identifies this part within its message. Optional, reserved so a
+  /// streamed part can be matched to its entry in history.
+  final String? id;
+
+  /// The audio source (data, URL, or provider-held file).
   final InputContentSource source;
 
   /// Free-form, provider-specific metadata. Serialized only when non-null.
   final Object? metadata;
 
-  const AudioInputContent({required this.source, this.metadata});
+  const AudioInputContent({required this.source, this.id, this.metadata});
 
   @override
   String get type => 'audio';
 
   factory AudioInputContent.fromJson(Map<String, dynamic> json) {
     final parsed = _parseMediaPart(json, 'audio');
-    return AudioInputContent(source: parsed.source, metadata: parsed.metadata);
+    return AudioInputContent(
+      id: parsed.id,
+      source: parsed.source,
+      metadata: parsed.metadata,
+    );
   }
 
   @override
-  Map<String, dynamic> toJson() => _mediaToJson(type, source, metadata);
+  Map<String, dynamic> toJson() =>
+      _mediaToJson(type, source, metadata, id: id);
 
   @override
   AudioInputContent copyWith({
+    Object? id = _absent,
     InputContentSource? source,
     Object? metadata = _absent,
   }) =>
       AudioInputContent(
+        id: identical(id, _absent) ? this.id : id as String?,
         source: source ?? this.source,
         metadata: identical(metadata, _absent) ? this.metadata : metadata,
       );
@@ -1095,31 +1359,42 @@ class AudioInputContent extends InputContent {
 
 /// Video part of a multimodal message.
 class VideoInputContent extends InputContent {
-  /// The video source (data or URL).
+  /// Identifies this part within its message. Optional, reserved so a
+  /// streamed part can be matched to its entry in history.
+  final String? id;
+
+  /// The video source (data, URL, or provider-held file).
   final InputContentSource source;
 
   /// Free-form, provider-specific metadata. Serialized only when non-null.
   final Object? metadata;
 
-  const VideoInputContent({required this.source, this.metadata});
+  const VideoInputContent({required this.source, this.id, this.metadata});
 
   @override
   String get type => 'video';
 
   factory VideoInputContent.fromJson(Map<String, dynamic> json) {
     final parsed = _parseMediaPart(json, 'video');
-    return VideoInputContent(source: parsed.source, metadata: parsed.metadata);
+    return VideoInputContent(
+      id: parsed.id,
+      source: parsed.source,
+      metadata: parsed.metadata,
+    );
   }
 
   @override
-  Map<String, dynamic> toJson() => _mediaToJson(type, source, metadata);
+  Map<String, dynamic> toJson() =>
+      _mediaToJson(type, source, metadata, id: id);
 
   @override
   VideoInputContent copyWith({
+    Object? id = _absent,
     InputContentSource? source,
     Object? metadata = _absent,
   }) =>
       VideoInputContent(
+        id: identical(id, _absent) ? this.id : id as String?,
         source: source ?? this.source,
         metadata: identical(metadata, _absent) ? this.metadata : metadata,
       );
@@ -1127,13 +1402,17 @@ class VideoInputContent extends InputContent {
 
 /// Document part of a multimodal message.
 class DocumentInputContent extends InputContent {
-  /// The document source (data or URL).
+  /// Identifies this part within its message. Optional, reserved so a
+  /// streamed part can be matched to its entry in history.
+  final String? id;
+
+  /// The document source (data, URL, or provider-held file).
   final InputContentSource source;
 
   /// Free-form, provider-specific metadata. Serialized only when non-null.
   final Object? metadata;
 
-  const DocumentInputContent({required this.source, this.metadata});
+  const DocumentInputContent({required this.source, this.id, this.metadata});
 
   @override
   String get type => 'document';
@@ -1141,20 +1420,24 @@ class DocumentInputContent extends InputContent {
   factory DocumentInputContent.fromJson(Map<String, dynamic> json) {
     final parsed = _parseMediaPart(json, 'document');
     return DocumentInputContent(
+      id: parsed.id,
       source: parsed.source,
       metadata: parsed.metadata,
     );
   }
 
   @override
-  Map<String, dynamic> toJson() => _mediaToJson(type, source, metadata);
+  Map<String, dynamic> toJson() =>
+      _mediaToJson(type, source, metadata, id: id);
 
   @override
   DocumentInputContent copyWith({
+    Object? id = _absent,
     InputContentSource? source,
     Object? metadata = _absent,
   }) =>
       DocumentInputContent(
+        id: identical(id, _absent) ? this.id : id as String?,
         source: source ?? this.source,
         metadata: identical(metadata, _absent) ? this.metadata : metadata,
       );

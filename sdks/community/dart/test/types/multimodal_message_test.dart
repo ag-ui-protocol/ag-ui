@@ -244,10 +244,12 @@ void main() {
         });
 
         test('rejects invalid source discriminator', () {
+          // `file` is a valid 1.0 source arm (see `FileSource`), so the
+          // invalid discriminator here is an arm the union does not model.
           expect(
             () => InputContent.fromJson({
               'type': modality,
-              'source': {'type': 'file', 'value': 'abc'},
+              'source': {'type': 'blob', 'value': 'abc'},
             }),
             throwsA(isA<AGUIValidationError>()),
           );

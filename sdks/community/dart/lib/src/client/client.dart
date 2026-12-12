@@ -728,8 +728,8 @@ class AgUiClient {
           Validators.validateMessageContent(content);
         case SystemMessage(:final content):
           Validators.validateMessageContent(content);
-        case ToolMessage(:final content):
-          Validators.validateMessageContent(content);
+        case ToolMessage(:final messageContent):
+          Validators.validateToolResultContent(messageContent);
         case ReasoningMessage(:final content):
           // content is String? on ReasoningMessage (optional reasoning text)
           if (content != null) Validators.validateMessageContent(content);
