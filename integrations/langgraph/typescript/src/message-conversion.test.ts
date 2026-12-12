@@ -465,6 +465,33 @@ describe("Message Conversion - All Types", () => {
       expect(reasoning[0].id).not.toBe(reasoning[1].id);
     });
 
+    it("should merge reasoning blocks that share a provider id into one message", () => {
+      const msg = aiMessageWithBlocks("a1", [
+        {
+          type: "reasoning",
+          id: "rs_same",
+          summary: [{ type: "summary_text", text: "First" }],
+        },
+        {
+          type: "reasoning",
+          id: "rs_same",
+          summary: [{ type: "summary_text", text: "Second" }],
+          encrypted_content: "ENC",
+        },
+        { type: "text", text: "Done." },
+      ]);
+      expect(
+        langchainMessagesToAgui([msg]).filter((m) => m.role === "reasoning"),
+      ).toEqual([
+        {
+          id: "rs_same",
+          role: "reasoning",
+          content: "First\nSecond",
+          encryptedValue: "ENC",
+        },
+      ]);
+    });
+
     it("should fold two buffered reasoning messages onto one assistant", () => {
       const msgs: Message[] = [
         { id: "rs_1", role: "reasoning", content: "first" },

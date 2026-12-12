@@ -137,4 +137,18 @@ describe("public run error lifecycle", () => {
       );
     },
   );
+  it.each([{ error: "ValueError" }, { message: { detail: "boom" } }])(
+    "sends a string RUN_ERROR message for error data %j",
+    async (data) => {
+      const { agent, client } = makeAgent("in-band");
+      client.runs.stream.mockImplementation(async function* () {
+        yield { event: "error", data };
+      });
+      const events = await collect(agent);
+      expect(events.at(-1)).toMatchObject({
+        type: EventType.RUN_ERROR,
+        message: "Unknown error",
+      });
+    },
+  );
 });

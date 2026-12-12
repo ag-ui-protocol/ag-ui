@@ -1395,6 +1395,27 @@ function reasoningBlockToAguiMessage(
   return message;
 }
 
+// Blocks that share a provider id are parts of one reasoning item, such as
+// the summary parts of an OpenAI reasoning item when each part has its own
+// block. Two messages cannot share an id, so the parts become one message,
+// joined the way reasoningBlockSummaryText joins the parts of one block.
+function appendReasoningMessage(
+  out: Message[],
+  reasoningById: Map<string, ReasoningMessage>,
+  message: ReasoningMessage,
+): void {
+  const existing = reasoningById.get(message.id);
+  if (!existing) {
+    reasoningById.set(message.id, message);
+    out.push(message);
+    return;
+  }
+  existing.content = [existing.content, message.content]
+    .filter(Boolean)
+    .join("\n");
+  if (message.encryptedValue) existing.encryptedValue = message.encryptedValue;
+}
+
 // Rebuild the LangChain reasoning content block from an AG-UI ReasoningMessage
 // (inverse of reasoningBlockToAguiMessage).
 function aguiReasoningMessageToBlock(
@@ -1458,6 +1479,7 @@ export function langchainMessagesToAgui(
         // placed BEFORE the assistant message (matching streaming order), so a
         // client with no persistent checkpoint can round-trip them.
         if (Array.isArray(message.content)) {
+          const reasoningById = new Map<string, ReasoningMessage>();
           message.content.forEach((block, index) => {
             if (isReasoningBlock(block)) {
               const reasoningMsg = reasoningBlockToAguiMessage(
@@ -1465,7 +1487,8 @@ export function langchainMessagesToAgui(
                 message.id!,
                 index,
               );
-              if (reasoningMsg) out.push(reasoningMsg);
+              if (reasoningMsg)
+                appendReasoningMessage(out, reasoningById, reasoningMsg);
             }
           });
         }
@@ -1513,6 +1536,7 @@ export function langchainMessagesToAgui(
           // Re-enter the "ai" branch for generic messages
           const aiMsg = message as any;
           if (Array.isArray(aiMsg.content)) {
+            const reasoningById = new Map<string, ReasoningMessage>();
             aiMsg.content.forEach((block: any, index: number) => {
               if (isReasoningBlock(block)) {
                 const reasoningMsg = reasoningBlockToAguiMessage(
@@ -1520,7 +1544,8 @@ export function langchainMessagesToAgui(
                   aiMsg.id,
                   index,
                 );
-                if (reasoningMsg) out.push(reasoningMsg);
+                if (reasoningMsg)
+                  appendReasoningMessage(out, reasoningById, reasoningMsg);
               }
             });
           }

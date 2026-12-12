@@ -324,6 +324,7 @@ export class LangGraphAgent extends AbstractAgent {
   // read inside the fallback branch — removing it would cause duplicate messages
   // on LangGraph Platform deployments that emit both stream modes simultaneously.
   private eventsStreamActive: boolean = false;
+  private usageRunIds = new Set<string>();
   // @ts-expect-error no need to initialize subscriber right now
   subscriber: Subscriber<ProcessedEvents>;
   constantSchemaKeys: string[] = DEFAULT_SCHEMA_KEYS;
@@ -592,6 +593,7 @@ export class LangGraphAgent extends AbstractAgent {
     this.abortBeforeStreamOpen = false;
     this.cancelSent = false;
     this.eventsStreamActive = false;
+    this.usageRunIds = new Set();
     this.subscriber = subscriber;
     if (!this.assistant) {
       this.assistant = await this.getAssistant();
@@ -1147,6 +1149,8 @@ export class LangGraphAgent extends AbstractAgent {
         protocolVersion: PROTOCOL_VERSION,
       });
       this.handleNodeChange(nodeNameInput);
+      // A run cannot finish with a step still open.
+      this.handleNodeChange(undefined);
 
       this.dispatchInterruptFinish({
         threadId,
@@ -1181,7 +1185,6 @@ export class LangGraphAgent extends AbstractAgent {
     const { forwardedProps } = input;
     const nodeNameInput = forwardedProps?.nodeName;
     this.subscriber = subscriber;
-    let shouldExit = false;
     if (!stream) return;
     // Reset per-run tracking of emitted tool call IDs
     this.emittedToolCallStartIds = new Set<string>();
@@ -1282,9 +1285,10 @@ export class LangGraphAgent extends AbstractAgent {
         };
 
         if (streamResponseChunk.event === "error") {
+          const message = chunk.data?.message;
           this.dispatchEvent({
             type: EventType.RUN_ERROR,
-            message: streamResponseChunk.data.message,
+            message: typeof message === "string" ? message : "Unknown error",
             rawEvent: streamResponseChunk,
           });
           this.activeRun = undefined;
@@ -1440,11 +1444,6 @@ export class LangGraphAgent extends AbstractAgent {
         if (currentNodeName && currentNodeName !== this.activeRun!.nodeName) {
           this.handleNodeChange(currentNodeName);
         }
-
-        shouldExit =
-          shouldExit ||
-          (eventType === LangGraphEventTypes.OnCustomEvent &&
-            chunkData.name === CustomEventNames.Exit);
 
         // Parity with Python reader (langgraph_agent.py:447): update local state
         // cache from on_chain_end outputs so state stays fresh across node boundaries
@@ -1772,10 +1771,13 @@ export class LangGraphAgent extends AbstractAgent {
           });
           if (usageEntry) {
             (this.activeRun!.usage ??= []).push(usageEntry);
+            if (typeof event.run_id === "string") {
+              this.usageRunIds.add(event.run_id);
+            }
           }
         }
 
-        if (event.data.chunk.response_metadata.finish_reason) return;
+        if (event.data.chunk.response_metadata?.finish_reason) return;
         let currentStream = this.getMessageInProgress(this.activeRun!.id);
         const hasCurrentStream = Boolean(currentStream?.id);
         const toolCallData = event.data.chunk.tool_call_chunks?.[0];
@@ -1968,6 +1970,26 @@ export class LangGraphAgent extends AbstractAgent {
 
         break;
       case LangGraphEventTypes.OnChatModelEnd:
+        // Some model calls report usage only in their final output, such as a
+        // call that did not stream. Others also report it in a streamed chunk,
+        // so this counts only when no streamed chunk of the call did.
+        if (!this.usageRunIds.has(event.run_id)) {
+          const output = event.data?.output;
+          const message = output?.lc && output?.kwargs ? output.kwargs : output;
+          const usageEntry = tokenUsageFromLangChainMetadata(
+            message?.usage_metadata,
+            {
+              provider: event.metadata?.["ls_provider"],
+              model: event.metadata?.["ls_model_name"],
+            },
+          );
+          if (usageEntry) {
+            (this.activeRun!.usage ??= []).push(usageEntry);
+            if (typeof event.run_id === "string") {
+              this.usageRunIds.add(event.run_id);
+            }
+          }
+        }
         this.recordToolCallOwners(event.data?.output);
         if (this.getMessageInProgress(this.activeRun!.id)?.toolCallId) {
           const resolved = this.dispatchEvent({
@@ -2445,7 +2467,7 @@ export class LangGraphAgent extends AbstractAgent {
     const reasoningStepIndex = reasoningData.index;
 
     if (
-      this.reasoningProcess?.index &&
+      this.reasoningProcess?.index != null &&
       this.reasoningProcess.index !== reasoningStepIndex
     ) {
       if (this.reasoningProcess.type) {
@@ -2860,6 +2882,13 @@ export class LangGraphAgent extends AbstractAgent {
     );
     const messagesAfter = targetStateMessages.slice(messageIndex + 1);
     if (messagesAfter.length) {
+      // Without a parent, the call below would read the same history again and
+      // recurse forever.
+      if (!targetState.parent_checkpoint?.checkpoint_id) {
+        throw new Error(
+          `getCheckpointByMessage: message ${messageId} is not the last message in any reachable checkpoint (no parent checkpoint to recurse into).`,
+        );
+      }
       return this.getCheckpointByMessage(
         messageId,
         threadId,

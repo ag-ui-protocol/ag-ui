@@ -375,4 +375,21 @@ describe("handleReasoningEvent canonical id", () => {
     agent.handleReasoningEvent({ type: "text", text: "", index: 0 });
     expect(dispatched).toHaveLength(0);
   });
+
+  it("closes the reasoning at index 0 when index 1 starts", () => {
+    const { agent, dispatched } = buildAgent();
+    agent.handleReasoningEvent({ type: "text", text: "first", index: 0 });
+    agent.handleReasoningEvent({ type: "text", text: "second", index: 1 });
+
+    expect(dispatched.map((e) => e.type)).toEqual([
+      EventType.REASONING_START,
+      EventType.REASONING_MESSAGE_START,
+      EventType.REASONING_MESSAGE_CONTENT,
+      EventType.REASONING_MESSAGE_END,
+      EventType.REASONING_END,
+      EventType.REASONING_START,
+      EventType.REASONING_MESSAGE_START,
+      EventType.REASONING_MESSAGE_CONTENT,
+    ]);
+  });
 });
