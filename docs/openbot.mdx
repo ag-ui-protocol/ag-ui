@@ -1,6 +1,6 @@
 ---
 title: "OpenBot"
-description: "An open agent workspace and meta harness for AG-UI agents, from the team behind AG-UI."
+description: "An open agent workspace and organization meta harness for AG-UI agents, from the team behind AG-UI."
 tag: "NEW"
 ---
 
@@ -11,18 +11,26 @@ import { OpenBotCard } from "/snippets/openbot-card.jsx";
 ## What OpenBot is
 
 AG-UI connects an agent to the application people use. OpenBot is that
-application, built as a **meta harness**: it runs your agent, whatever harness
-you built it on, and gives it what it needs to do real work for each person who
-uses it.
+application, built as an **organization meta harness**. It runs your agent,
+whatever harness you built it on, and gives it what it needs to work for every
+person and team in a company.
 
 <CardGroup cols={2}>
   <Card title="Authenticated tools per user" icon="key">
     Tools act with each person's own access, through tokens minted on behalf of
     the signed-in user.
   </Card>
-  <Card title="A private computer per user" icon="computer">
-    Each person gets a sandboxed computer, with a browser, a shell and files,
-    for their Bots to work in.
+  <Card title="Persistent computer per user and Bot" icon="computer">
+    A private sandbox with a browser, a shell and files, which keeps its state
+    from one task to the next.
+  </Card>
+  <Card title="Learning per Bot" icon="graduation-cap">
+    Each Bot learns from its chats and from people's work in the browser, and
+    you can teach it directly. A person approves what it learns.
+  </Card>
+  <Card title="Sharing across the organization" icon="users">
+    Share Bots with your team and work with them together. Shared Bots are a
+    team feature, not part of the free local version.
   </Card>
   <Card title="Routines and triggers" icon="clock">
     Run a Bot on a schedule, or when something happens, like a new email.
@@ -45,8 +53,10 @@ whatever framework it was built with.
 **You keep your agent.** Its prompts, tools and orchestration stay where they
 are. OpenBot connects to the agent over AG-UI. It does not replace it.
 
-**You skip building a front end.** Streaming responses, tool activity and
-requests for user input are AG-UI events, so they already work in OpenBot.
+**You get the whole harness around it.** Sign-in, each person's access, their
+computers, learning, sharing and schedules come with OpenBot. Your agent's
+streaming, tool activity and requests for input are AG-UI events, so they work
+there with nothing to build.
 
 **Your users get one place for their agents.** Your agent sits next to
 OpenBot's built-in Bots, wherever your users open OpenBot.
