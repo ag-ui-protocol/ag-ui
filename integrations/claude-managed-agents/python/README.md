@@ -31,6 +31,43 @@ async for event in agent.run(run_input):
 
 The Anthropic client reads `ANTHROPIC_API_KEY` from the environment. Pass `client` to supply your own `AsyncAnthropic`.
 
+## OpenBot role and tool guidance
+
+The FastAPI helper serves discovery at `GET /capabilities` for the default root
+mount and at `GET /agent/capabilities` for a run mounted at `/agent` or
+`/agent/`. To opt in, set `enable_run_guidance=True` and pass a sync or async
+`authorize_guidance(request)` callback that returns `True` after verifying the
+caller's authority to set agent instructions.
+
+For an authorized caller, discovery returns
+`{"custom":{"openbot.runGuidance":{"version":1}}}` if the hosted agent's
+configured primary model supports native `system.message` events. The check
+uses the pinned `agent_version` when configured. Claude Sonnet 5.5
+(`claude-sonnet-5-5`) supports these events. See [Anthropic's supported models](https://platform.claude.com/docs/en/managed-agents/events-and-streaming#supported-models).
+
+OpenBot sends `OpenBot standing role` and `OpenBot granted tools guidance` in
+`RunAgentInput.context`. Discovery and the run route share the authorization
+check. Discovery describes the endpoint's configured model for new sessions.
+The run route checks the model bound to the actual session, including sessions
+adopted through `resolve_session`. Existing sessions keep their original model
+when the agent configuration changes.
+
+The run route filters both reserved entries when the caller lacks guidance
+authority or the session's primary model is unsupported or unavailable. It also
+filters them when targeting a native child thread. Ordinary AG-UI context keeps
+its existing delivery behavior. FastAPI `dependencies` passed to the helper
+apply to both POST and discovery. Use them or authenticated middleware to
+protect the endpoint and scope session access to the authenticated caller. The
+liveness route stays independent.
+
+On the primary session thread, a user message or tool result can carry a new
+context snapshot. A changed snapshot supersedes the previous one, omitting an
+entry clears it, and identical snapshots are deduplicated. An approval-only
+turn can continue with unchanged context. A changed snapshot on an approval-only
+turn returns `context_delivery_unsupported` before sending the approval. Retry
+the approval with its previous context and send the change on a turn with a user
+message or tool result. Native child threads cannot receive changed context.
+
 ## What it does
 
 | Managed Agents                                   | AG-UI                                                                                     |
@@ -173,6 +210,12 @@ uv run dev                           # http://localhost:8025
 Setup writes the provisioned IDs to `examples/.managed-agents.json` (gitignored). It reuses existing agents by name and does not modify them. To apply prompt or model changes from `examples/agents.py`, archive the agent and re-run setup.
 
 The examples default to `claude-sonnet-5-5`, which supports runtime context via native system messages. `MANAGED_AGENTS_MODEL` overrides this default; choose a model from the [system-injection support list](https://platform.claude.com/docs/en/managed-agents/events-and-streaming#supported-models). Existing agents created on Sonnet 5 are not upgraded by changing this variable or rerunning setup. To migrate, archive the old example agents, rerun setup to provision replacements and rewrite the saved IDs, then restart the example server and start new sessions. Existing sessions remain bound to their original agents.
+
+To enable run guidance in the example, set `AG_UI_GUIDANCE_TOKEN` before starting
+the server and enter the same token in the OpenBot Bot's **Key** field. OpenBot
+sends it as `Authorization: Bearer <token>` to the run and discovery routes.
+Point the Bot at `http://localhost:8025/agentic_chat` for local testing. See the
+[example README](examples/README.md) for a discovery check.
 
 ## Reconnect to an existing managed session
 
