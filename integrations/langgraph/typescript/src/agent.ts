@@ -1,4 +1,7 @@
-import { recoverA2UIHistory, preserveCompletedA2UIResults } from "./a2ui-history";
+import {
+  recoverA2UIHistory,
+  preserveCompletedA2UIResults,
+} from "./a2ui-history";
 import { Observable, Subscriber } from "rxjs";
 import {
   Client as LangGraphClient,
@@ -69,6 +72,8 @@ import {
 import {
   langGraphInterruptsToAGUI,
   buildLgCommandResumeFromAgui,
+  isLanggraphInterruptId,
+  keyLegacyResumeValue,
   reconcileLegacyResumeInterrupts,
 } from "./interrupts";
 import type {
@@ -887,9 +892,14 @@ export class LangGraphAgent extends AbstractAgent {
       (await this.client.threads.getState(thread.thread_id)) ??
       ({ values: {} } as ThreadState<State>);
     const agentStateMessages = agentState.values.messages ?? [];
-    const a2uiToolName = typeof forwardedProps?.injectA2UITool === "string" ? forwardedProps.injectA2UITool : "render_a2ui";
+    const a2uiToolName =
+      typeof forwardedProps?.injectA2UITool === "string"
+        ? forwardedProps.injectA2UITool
+        : "render_a2ui";
     const inputMessagesToLangchain = preserveCompletedA2UIResults(
-      agentStateMessages, aguiMessagesToLangChain(messages), a2uiToolName,
+      agentStateMessages,
+      aguiMessagesToLangChain(messages),
+      a2uiToolName,
     );
     const stateValuesDiff = this.langGraphDefaultMergeState(
       { ...inputState, messages: agentStateMessages },
@@ -1074,7 +1084,11 @@ export class LangGraphAgent extends AbstractAgent {
     // A late A2UI result must precede already-persisted user turns. Appending
     // it through the messages reducer leaves the checkpoint invalid forever.
     // Overwrite is atomic and retains every saved message, ID and result.
-    if (payloadInput && !hasResume && !(agentState.tasks ?? []).some((task) => task.interrupts?.length)) {
+    if (
+      payloadInput &&
+      !hasResume &&
+      !(agentState.tasks ?? []).some((task) => task.interrupts?.length)
+    ) {
       const repaired = recoverA2UIHistory(
         agentStateMessages,
         inputMessagesToLangchain,
@@ -1104,6 +1118,13 @@ export class LangGraphAgent extends AbstractAgent {
     const interrupts = (agentState.tasks ?? []).flatMap(
       (t: any) => t.interrupts ?? [],
     ) as LangGraphInterrupt[];
+    // A task that already has a result was answered by an earlier partial
+    // resume. LangGraph keeps its interrupt listed until the step commits, so
+    // only tasks without a result are still waiting on an answer; counting the
+    // answered ones would make a single legacy resume value look ambiguous.
+    const openInterrupts = (agentState.tasks ?? []).flatMap((t: any) =>
+      t.result === undefined || t.result === null ? (t.interrupts ?? []) : [],
+    ) as LangGraphInterrupt[];
 
     let effectiveCommand = command;
 
@@ -1111,18 +1132,26 @@ export class LangGraphAgent extends AbstractAgent {
       effectiveCommand = {
         ...(command ?? {}),
         resume: this.buildCommandResumeFromAgui(aguiResume, {
-          openInterrupts: this.interruptsToAGUI(interrupts),
+          openInterrupts: this.interruptsToAGUI(openInterrupts),
         }),
       };
-    } else if (
-      effectiveCommand?.resume &&
-      typeof effectiveCommand.resume === "string"
-    ) {
-      try {
-        effectiveCommand.resume = JSON.parse(effectiveCommand.resume);
-      } catch {
-        // Keep as string if not valid JSON
+    } else if (effectiveCommand?.resume !== undefined) {
+      // `null` is an answer (the handler receives null), so only `undefined`
+      // means the legacy channel carried no resume at all.
+
+      if (typeof effectiveCommand.resume === "string") {
+        try {
+          effectiveCommand.resume = JSON.parse(effectiveCommand.resume);
+        } catch {
+          // Keep as string if not valid JSON
+        }
       }
+      effectiveCommand.resume = keyLegacyResumeValue(
+        effectiveCommand.resume,
+        openInterrupts
+          .map((interrupt) => interrupt.id)
+          .filter(isLanggraphInterruptId),
+      );
     }
 
     const { config: configForPayload, context: payloadContext } =

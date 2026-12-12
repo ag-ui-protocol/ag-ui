@@ -71,18 +71,32 @@ const result = await agent.runAgent({
 ## Resuming via AG-UI standard `resume[]`
 
 When a client uses `RunAgentInput.resume = [ResumeEntry, ...]` instead of
-the legacy `forwardedProps.command.resume`, the integration converts the
-array into a single `Command(resume=...)` value (LangGraph's resume
-channel is per-task, not per-interrupt). The shape your graph receives:
+the legacy `forwardedProps.command.resume`, the integration turns the array
+into one `Command(resume={interrupt_id: value, ...})`, keyed by LangGraph
+interrupt id. Each `interrupt()` call gets its own entry:
 
-- **Single `resolved` entry** → `interrupt()` returns `entry.payload`
-  verbatim. Existing graphs that consumed `Command(resume=<payload>)`
-  keep working.
-- **Single `cancelled` entry** → `interrupt()` returns the sentinel
+- **`resolved` entry** → `interrupt()` returns `entry.payload` verbatim,
+  including `null`.
+- **`cancelled` entry** → `interrupt()` returns the sentinel
   `{"__agui_cancelled__": true, "interrupt_id": "..."}`.
   Your graph should branch on this key.
-- **Multiple entries** (parallel interrupts) → `interrupt()` returns
-  `{"__agui_resume_map__": { interruptId: {status, payload}, ... }}`.
+- **Every pending interrupt must be answered** → when the previous interrupted
+  run stored its pending ids (`emitInterruptOutcome: true`), the client rejects
+  a resume that leaves any of them unanswered before the request reaches the
+  adapter. Answer every id in the same `resume[]`.
+
+The id-keyed form only applies when every `interrupt_id` looks like an id
+LangGraph minted (32 lowercase hex characters). If any id has another shape,
+for example one produced by a custom `interruptsToAGUI`, the integration keeps
+the older shapes instead: a single `resolved` entry becomes a bare
+`Command(resume=entry.payload)`, a single `cancelled` entry becomes the
+cancelled sentinel, and several entries become
+`{"__agui_resume_map__": {interruptId: {status, payload}, ...}}`.
+
+The legacy `forwardedProps.command.resume` value carries no interrupt id. It
+is keyed to the one open interrupt automatically. With several open, send
+`resume[]` or a dict keyed by interrupt id; a bare value ends the run with an
+error naming the channel to use.
 
 These sentinels live in the AG-UI integration only — they do **not**
 leak into transport-level events.
