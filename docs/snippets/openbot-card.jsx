@@ -29,7 +29,7 @@ export const OpenBotCard = ({ variant = "intro" }) => {
       ),
       primary: { label: "Learn more", href: "/openbot" },
       cover: "/openbot",
-      secondary: { label: "open.bot", href: utm("/builders", "intro-card") },
+      secondary: { label: "open.bot", href: utm("/", "intro-card") },
     },
     page: {
       tag: "From the team behind AG-UI",
@@ -40,8 +40,8 @@ export const OpenBotCard = ({ variant = "intro" }) => {
         It speaks <Nb>AG-UI</Nb> end to end.
       </>
       ),
-      primary: { label: "Explore OpenBot", href: utm("/builders", "openbot-page-hero") },
-      cover: utm("/builders", "openbot-page-hero"),
+      primary: { label: "Explore OpenBot", href: utm("/", "openbot-page-hero") },
+      cover: utm("/", "openbot-page-hero"),
     },
   };
 
