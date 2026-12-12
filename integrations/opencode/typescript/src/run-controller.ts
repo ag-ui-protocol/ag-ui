@@ -197,11 +197,29 @@ export class OpenCodeBridge {
         new Date(
           Date.now() + (this.options.interruptTtlMs ?? 300_000),
         ).toISOString();
-      const collectPending = async () => {
+      const collectPending = async (reconcile = false) => {
         const [permissions, questions] = await Promise.all([
           transport.permissions(signal),
           transport.questions(signal),
         ]);
+        if (reconcile && record!.pending?.length) {
+          const livePermissions = new Set(
+            permissions
+              .filter((request) => request.sessionID === record!.sessionID)
+              .map((request) => request.id),
+          );
+          const liveQuestions = new Set(
+            questions
+              .filter((request) => request.sessionID === record!.sessionID)
+              .map((request) => request.id),
+          );
+          record!.pending = record!.pending.filter((item) =>
+            item.kind === "permission"
+              ? livePermissions.has(item.request.id)
+              : liveQuestions.has(item.request.id),
+          );
+          if (!record!.pending.length) delete record!.pending;
+        }
         for (const request of permissions)
           addPending({
             kind: "permission",
@@ -256,7 +274,8 @@ export class OpenCodeBridge {
           finish({ type: "cancelled" });
           return;
         }
-        const remaining = await collectPending();
+        const remaining = await collectPending(true);
+        await store.write(key, record);
         if (remaining.length) {
           await synchronize();
           mapper.close();

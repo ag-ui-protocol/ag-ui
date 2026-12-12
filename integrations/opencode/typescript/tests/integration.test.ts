@@ -143,14 +143,11 @@ describe("SDK HTTP integration", () => {
       const first = await eventsFor(input(content));
       const firstInterrupts = (first.at(-1)!.outcome as any).interrupts;
       expect(firstInterrupts).toHaveLength(1);
+      const stored = await store.read(
+        sessionKey(context.owner, "thread", context.directory),
+      );
       if (content !== "[late-permissions]")
-        expect(
-          (
-            await store.read(
-              sessionKey(context.owner, "thread", context.directory),
-            )
-          )?.pending,
-        ).toHaveLength(2);
+        expect(stored?.pending).toHaveLength(2);
       if (content === "[late-permissions]")
         await new Promise((resolve) => setTimeout(resolve, 25));
       bridge = makeBridge();
@@ -168,6 +165,11 @@ describe("SDK HTTP integration", () => {
       expect((second.at(-1)!.outcome as any).type).toBe("interrupt");
       expect(remaining).toHaveLength(1);
       expect(remaining[0].id).not.toBe(firstInterrupts[0].id);
+      if (content !== "[late-permissions]")
+        expect(remaining[0].id).toBe(
+          stored?.pending?.find((item) => item.id !== firstInterrupts[0].id)
+            ?.id,
+        );
       bridge = makeBridge();
       const third = await eventsFor({
         ...input(),
@@ -185,6 +187,34 @@ describe("SDK HTTP integration", () => {
       expect(third.at(-1)?.outcome).toEqual({ type: "success" });
     },
   );
+  it("finishes when always resolves both parallel permissions", async () => {
+    const first = await eventsFor(input("[parallel-permissions]"));
+    const interruptId = (first.at(-1)!.outcome as any).interrupts[0].id;
+    const key = sessionKey(context.owner, "thread", context.directory);
+    expect((await store.read(key))?.pending).toHaveLength(2);
+
+    bridge = makeBridge();
+    const second = await eventsFor({
+      ...input(),
+      resume: [
+        { interruptId, status: "resolved", payload: { reply: "always" } },
+      ],
+    });
+    expect(second.at(-1)?.outcome).toEqual({ type: "success" });
+    expect(
+      second
+        .filter((event) => event.type === "TEXT_MESSAGE_CONTENT")
+        .map((event) => event.delta)
+        .join(""),
+    ).toContain("always, always");
+    expect((await store.read(key))?.pending).toBeUndefined();
+
+    const next = input("Follow-up", "thread", "u2");
+    next.messages.unshift(input().messages[0]);
+    expect((await eventsFor(next)).at(-1)?.outcome).toEqual({
+      type: "success",
+    });
+  });
   it("validates question answers separately from permission decisions", async () => {
     const first = await eventsFor(input("[question]"));
     const interruptId = (first.at(-1)!.outcome as any).interrupts[0].id;

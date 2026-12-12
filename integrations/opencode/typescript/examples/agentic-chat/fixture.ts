@@ -66,15 +66,29 @@ export async function startFixture() {
         return;
       }
       pending.delete(reply[2]);
+      const covered: (typeof item)[] = [];
+      if (body.reply === "always" && item.kind === "permission") {
+        for (const [id, candidate] of pending) {
+          if (
+            candidate.kind === "permission" &&
+            candidate.request.sessionID === item.request.sessionID &&
+            candidate.request.permission === item.request.permission &&
+            JSON.stringify(candidate.request.patterns) ===
+              JSON.stringify(item.request.patterns)
+          ) {
+            pending.delete(id);
+            covered.push(candidate);
+          }
+        }
+      }
       send(true);
-      setTimeout(
-        () =>
-          item.complete(
-            body.reply ??
-              (reply[3] === "reject" ? "reject" : JSON.stringify(body.answers)),
-          ),
-        10,
-      );
+      setTimeout(() => {
+        const answer =
+          body.reply ??
+          (reply[3] === "reject" ? "reject" : JSON.stringify(body.answers));
+        item.complete(answer);
+        for (const request of covered) request.complete(answer);
+      }, 10);
       return;
     }
     const match = path.match(
@@ -226,7 +240,11 @@ export async function startFixture() {
                   id: requestID,
                   sessionID,
                   permission: "read",
-                  patterns: [`file-${index}.txt`],
+                  patterns: [
+                    /\[parallel-permissions\]/.test(text)
+                      ? "shared.txt"
+                      : `file-${index}.txt`,
+                  ],
                   always: [],
                   metadata: {},
                   tool: { messageID: id, callID: `approval-${index}` },
