@@ -46,9 +46,10 @@ export const OpenBotCard = ({ variant = "intro" }) => {
   };
 
   // Agent frameworks with AG-UI integrations, shown as the agents a Bot can
-  // run. Logos come from the repo's README set (.github/readme/logos), locked
+  // run. Logos come from the repo's README set (.github/readme/logos; OpenAI
+  // from @lobehub/icons-static-svg, MIT), locked
   // to their dark-mode colours because the card is always dark.
-  const AGENTS = ["langchain", "crewai", "mastra", "google-adk", "pydantic-ai", "llamaindex", "agno", "ag2"];
+  const AGENTS = ["langchain", "crewai", "mastra", "google-adk", "claude-agent-sdk", "openai", "aws-strands", "pydantic-ai"];
 
   const c = COPY[variant] || COPY.intro;
   const external = (href) => href.startsWith("http");
