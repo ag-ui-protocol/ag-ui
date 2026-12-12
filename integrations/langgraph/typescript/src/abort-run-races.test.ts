@@ -3,6 +3,7 @@ import type {
   EventsStreamEvent,
   ThreadState,
 } from "@langchain/langgraph-sdk";
+import { EventType, type BaseEvent } from "@ag-ui/client";
 import { describe, expect, it, vi } from "vitest";
 import { LangGraphAgent } from "./agent";
 
@@ -59,6 +60,27 @@ function eventChunk(
   };
 }
 
+function modelChunk(chunk: Record<string, unknown>): EventsStreamEvent {
+  const event = eventChunk({ langgraph_node: "agent", run_id: SERVER_RUN_ID });
+  return {
+    ...event,
+    data: {
+      ...event.data,
+      data: {
+        chunk: { id: "msg-1", content: "", response_metadata: {}, ...chunk },
+      },
+    },
+  };
+}
+
+function modelEnd(output: Record<string, unknown> = {}): EventsStreamEvent {
+  const event = eventChunk({ langgraph_node: "agent", run_id: SERVER_RUN_ID });
+  return {
+    ...event,
+    data: { ...event.data, event: "on_chat_model_end", data: { output } },
+  };
+}
+
 /**
  * A cancel endpoint that behaves like LangGraph: it only knows the run id it
  * assigned itself, and 404s on anything else.
@@ -111,11 +133,21 @@ async function* serverIdentifiedChunks(): AsyncGenerator<EventsStreamEvent> {
 function useStream(
   agent: LangGraphAgent,
   chunks: () => AsyncGenerator<EventsStreamEvent>,
+  state: ThreadState = threadState(),
 ) {
   vi.spyOn(agent, "prepareStream").mockResolvedValue({
     streamResponse: chunks(),
-    state: threadState(),
+    state,
   } as never);
+}
+
+async function run(agent: LangGraphAgent) {
+  const events: BaseEvent[] = [];
+  await agent.runAgent(
+    { runId: CLIENT_RUN_ID },
+    { onEvent: ({ event }) => void events.push(event) },
+  );
+  return events;
 }
 
 /**
@@ -289,5 +321,232 @@ describe("abortRun races", () => {
 
     expect(cancel.accepted).toEqual([SERVER_RUN_ID]);
     expectSettled(clone!);
+  });
+});
+
+describe("spans still open when a run ends", () => {
+  function lastEvents(events: BaseEvent[], length: number) {
+    return events
+      .slice(-length)
+      .map((e: any) => [e.type, e.stepName].filter(Boolean).join(" "));
+  }
+
+  it.each([
+    ["nothing", { content: "" }, []],
+    ["text", { content: "Hel" }, [EventType.TEXT_MESSAGE_END]],
+    [
+      "a tool call",
+      {
+        tool_call_chunks: [
+          { id: "call-1", name: "search", args: '{"q":', index: 0 },
+        ],
+      },
+      [EventType.TOOL_CALL_END],
+    ],
+    [
+      "reasoning",
+      { content: [{ type: "thinking", thinking: "Hmm", index: 0 }] },
+      [EventType.REASONING_MESSAGE_END, EventType.REASONING_END],
+    ],
+  ])(
+    "closes %s in flight and finishes a stopped run as cancelled",
+    async (_open, chunk, closing) => {
+      const cancel = cancelSpy();
+      const agent = createAgent(cancel);
+      (agent as any).client.threads.getState = vi.fn(async () => ({
+        ...threadState(),
+        next: ["tools"],
+      }));
+      async function* chunks() {
+        yield modelChunk(chunk);
+        agent.abortRun();
+        yield modelChunk({ content: "lo" });
+      }
+      useStream(agent, chunks);
+
+      const events = await run(agent);
+
+      const tail = [
+        ...closing,
+        "STEP_FINISHED agent",
+        EventType.STATE_SNAPSHOT,
+        EventType.MESSAGES_SNAPSHOT,
+        EventType.RUN_FINISHED,
+      ];
+      expect(lastEvents(events, tail.length)).toEqual(tail);
+      expect(events.at(-1)).toMatchObject({ outcome: { type: "cancelled" } });
+      expectSettled(agent);
+    },
+  );
+
+  it("reports the usage of a stopped run", async () => {
+    const agent = createAgent(cancelSpy());
+    async function* chunks() {
+      yield modelEnd({
+        usage_metadata: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
+      });
+      agent.abortRun();
+      yield modelChunk({ content: "Hel" });
+    }
+    useStream(agent, chunks);
+
+    const events = await run(agent);
+
+    expect(events.at(-1)).toMatchObject({
+      type: EventType.RUN_FINISHED,
+      outcome: { type: "cancelled" },
+      usage: [{ inputTokens: 3, outputTokens: 2, totalTokens: 5 }],
+    });
+  });
+
+  it("finishes with the interrupt a stopped run reached", async () => {
+    const cancel = cancelSpy();
+    const agent = createAgent(cancel);
+    (agent as any).client.threads.getState = vi.fn(async () => ({
+      ...threadState(),
+      next: ["agent"],
+      tasks: [
+        {
+          id: "task-1",
+          name: "agent",
+          interrupts: [{ id: "interrupt-1", value: "Approve?" }],
+        },
+      ],
+    }));
+    async function* chunks() {
+      yield modelChunk({ content: "Hel" });
+      agent.abortRun();
+      yield modelChunk({ content: "lo" });
+    }
+    useStream(agent, chunks);
+
+    const events = await run(agent);
+
+    expect(lastEvents(events, 6)).toEqual([
+      EventType.TEXT_MESSAGE_END,
+      "STEP_FINISHED agent",
+      EventType.STATE_SNAPSHOT,
+      EventType.MESSAGES_SNAPSHOT,
+      EventType.CUSTOM,
+      EventType.RUN_FINISHED,
+    ]);
+    expect(events.at(-2)).toMatchObject({
+      name: "on_interrupt",
+      value: "Approve?",
+    });
+    expect(events.at(-1)).not.toHaveProperty("outcome");
+    expect(cancel.accepted).toContain(SERVER_RUN_ID);
+    expectSettled(agent);
+  });
+
+  it("does not finish a stopped run with the interrupt it was answering", async () => {
+    const approve = { id: "interrupt-1", value: "Approve?" };
+    const waitingOn = (interrupt: object) =>
+      ({
+        ...threadState(),
+        next: ["agent"],
+        tasks: [{ id: "task-1", name: "agent", interrupts: [interrupt] }],
+      }) as never;
+    const endings: Record<string, string[]> = {};
+    for (const [label, afterStop] of [
+      ["the answered interrupt", approve],
+      ["a new interrupt from the same node", { ...approve, value: "Again?" }],
+    ] as const) {
+      const agent = createAgent(cancelSpy());
+      (agent as any).client.threads.getState = vi.fn(async () =>
+        waitingOn(afterStop),
+      );
+      async function* chunks() {
+        yield modelChunk({ content: "Hel" });
+        agent.abortRun();
+        yield modelChunk({ content: "lo" });
+      }
+      useStream(agent, chunks, waitingOn(approve));
+
+      endings[label] = (await run(agent))
+        .filter((e) =>
+          [EventType.CUSTOM, EventType.RUN_FINISHED].includes(e.type),
+        )
+        .map((e: any) =>
+          e.type === EventType.CUSTOM
+            ? `${e.name} ${e.value}`
+            : [e.type, e.outcome?.type].filter(Boolean).join(" "),
+        );
+      expectSettled(agent);
+    }
+
+    expect(endings).toEqual({
+      "the answered interrupt": ["RUN_FINISHED cancelled"],
+      "a new interrupt from the same node": [
+        "on_interrupt Again?",
+        EventType.RUN_FINISHED,
+      ],
+    });
+  });
+
+  it("does not carry reasoning a failed run left open into the next run", async () => {
+    const agent = createAgent(cancelSpy());
+    async function* failing() {
+      yield modelChunk({
+        content: [{ type: "thinking", thinking: "Hmm", index: 0 }],
+      });
+      yield { event: "error", data: { message: "model failed" } } as never;
+    }
+    useStream(agent, failing);
+    await agent.runAgent({ runId: "client-run-failed" });
+
+    async function* chunks() {
+      yield modelChunk({ content: "Hi" });
+      yield modelEnd();
+    }
+    useStream(agent, chunks);
+
+    const events = await run(agent);
+
+    expect(events.map((e) => e.type)).not.toContain(EventType.REASONING_END);
+    expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+  });
+
+  it("fails a run whose stream ends with something still open", async () => {
+    const thinking = () =>
+      modelChunk({
+        content: [{ type: "thinking", thinking: "Hmm", index: 0 }],
+      });
+    const endings: Record<string, string> = {};
+    for (const [open, chunks] of [
+      ["nothing", [modelChunk({ content: "" })]],
+      ["text", [modelChunk({ content: "Hel" })]],
+      [
+        "a tool call",
+        [
+          modelChunk({
+            tool_call_chunks: [
+              { id: "call-1", name: "search", args: '{"q":', index: 0 },
+            ],
+          }),
+        ],
+      ],
+      ["reasoning", [thinking()]],
+      ["reasoning that ended its model call", [thinking(), modelEnd()]],
+    ] as const) {
+      const agent = createAgent(cancelSpy());
+      async function* stream() {
+        yield* chunks;
+      }
+      useStream(agent, stream);
+
+      const last = (await run(agent)).at(-1) as any;
+      endings[open] = [last.type, last.message].filter(Boolean).join(" ");
+      expectSettled(agent);
+    }
+
+    const cut = "RUN_ERROR LangGraph run stream ended before the run finished";
+    expect(endings).toEqual({
+      nothing: "RUN_FINISHED",
+      text: cut,
+      "a tool call": cut,
+      reasoning: cut,
+      "reasoning that ended its model call": "RUN_FINISHED",
+    });
   });
 });
