@@ -45,9 +45,9 @@ img[src$="/logo/dotnet.svg"] {
 
 /* OpenBot announcement banner (docs.json "banner").
    Noticeable but quiet: a slim dark strip with a faint, static CopilotKit
-   pixel texture, a violet "New" label, OpenBot's lockup, one line of copy and
-   a small outlined button that goes to the in-docs OpenBot page.
-   No glow, no motion.
+   pixel texture, a thin violet line along the bottom, a violet "New" label,
+   OpenBot's lockup, one line of copy and a small outlined button that goes to
+   the in-docs OpenBot page. No glow, no motion.
 
    Mintlify renders the banner content as markdown and strips class names, so
    the pieces are targeted by structure:
@@ -64,14 +64,14 @@ img[src$="/logo/dotnet.svg"] {
    overridden. -webkit-text-fill-color paints the glyphs instead (supported in
    all current browsers, Firefox included). */
 #banner {
-  height: 40px !important;
-  min-height: 40px;
+  height: 48px !important;
+  min-height: 48px;
   padding-top: 0;
   padding-bottom: 0;
   overflow: hidden;
   isolation: isolate;
   background: #0e0e12 !important;
-  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.08);
+  box-shadow: none;
   font-size: 13px;
   font-weight: 400;
   letter-spacing: 0;
@@ -84,9 +84,22 @@ img[src$="/logo/dotnet.svg"] {
   inset: 0;
   pointer-events: none;
   background: url("/images/pixel-texture.png") repeat 0 0 / 380px 380px;
-  opacity: 0.22;
-  -webkit-mask-image: linear-gradient(90deg, #000, transparent 30%, transparent 70%, #000);
-  mask-image: linear-gradient(90deg, #000, transparent 30%, transparent 70%, #000);
+  opacity: 0.32;
+  -webkit-mask-image: linear-gradient(90deg, #000, transparent 32%, transparent 68%, #000);
+  mask-image: linear-gradient(90deg, #000, transparent 32%, transparent 68%, #000);
+}
+/* A thin line in OpenBot's violet along the bottom edge, fading out at the
+   ends. */
+#banner::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, rgba(118, 96, 197, 0.15), rgba(160, 140, 240, 0.75) 50%, rgba(118, 96, 197, 0.15));
 }
 #banner > div {
   position: relative;
@@ -99,8 +112,8 @@ img[src$="/logo/dotnet.svg"] {
   justify-content: center;
   gap: 0 10px;
   margin: 0;
-  line-height: 40px;
-  -webkit-text-fill-color: #b4b4bc;
+  line-height: 48px;
+  -webkit-text-fill-color: #d4d4d8;
 }
 /* "New" is a plain text label in OpenBot's violet, so the button is the only
    outlined shape in the strip. */
@@ -116,15 +129,15 @@ img[src$="/logo/dotnet.svg"] {
   align-items: center;
   gap: 7px;
   font-family: "Figtree", ui-sans-serif, system-ui, sans-serif;
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600 !important;
   letter-spacing: -0.04em;
   -webkit-text-fill-color: #fff;
 }
 #banner [data-streamdown="strong"]::before {
   content: "";
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   flex-shrink: 0;
   background: url("/images/openbot-orb.svg") no-repeat center / contain;
 }
@@ -132,13 +145,14 @@ img[src$="/logo/dotnet.svg"] {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 24px;
-  padding: 0 10px;
+  height: 26px;
+  padding: 0 11px;
   border-radius: 999px;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28);
-  font-size: 12px;
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.36);
+  font-size: 12.5px;
   font-weight: 500;
-  line-height: 24px;
+  line-height: 26px;
   text-decoration: none !important;
   -webkit-text-fill-color: #fff;
   transition: background-color 160ms ease-out;
@@ -148,7 +162,7 @@ img[src$="/logo/dotnet.svg"] {
   transition: transform 160ms ease-out;
 }
 #banner a:hover {
-  background: rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.16);
 }
 #banner a:hover::after {
   transform: translateX(2px);
