@@ -103,7 +103,10 @@ export const OpenBotCard = ({ variant = "intro" }) => {
           </div>
           <div className="ob-card-bot">
             <span className="ob-card-orb" />
-            <span className="ob-card-bot-name">Research Bot</span>
+            <span className="ob-card-bot-name">
+              Research Bot
+              <span className="ob-card-bot-host">Hosted anywhere</span>
+            </span>
             <span className="ob-card-status">Connected</span>
           </div>
         </div>

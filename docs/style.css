@@ -465,6 +465,14 @@ img[src$="/logo/dotnet.svg"] {
   font-size: 13px;
   font-weight: 500;
 }
+.ob-card-bot-host {
+  display: block;
+  margin-top: 1px;
+  color: #71717a;
+  font-size: 11.5px;
+  font-weight: 400;
+  white-space: nowrap;
+}
 .ob-card-status {
   display: inline-flex;
   align-items: center;
