@@ -34,7 +34,14 @@ defmodule AgUi.Client.HttpAgentLoopbackTest do
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
               )
 
-            :ok = send_chunk(sock, "data:{\"type\":\"CUSTOM\",\"value\":\"雪\"}\r\n\r\n")
+            # OTP's inets client may coalesce very small TCP reads. Keep the
+            # response open while sending enough harmless SSE comment data to
+            # force body delivery before the terminal chunk exists.
+            padding = ":" <> :binary.copy("padding", 2_048) <> "\n"
+
+            :ok =
+              send_chunk(sock, "data:{\"type\":\"CUSTOM\",\"value\":\"雪\"}\r\n\r\n" <> padding)
+
             send(parent, :waiting_for_release)
 
             receive do

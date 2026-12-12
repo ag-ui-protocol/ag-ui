@@ -25,10 +25,17 @@ defmodule AgUi.Client.HttpAgentTest do
       :ok
     end
 
+    def stream_next(handler) do
+      send(handler, :next)
+      :ok
+    end
+
     defp fixture_owner(url) do
       url
       |> List.to_string()
-      |> String.replace_prefix("http://fixture/", "")
+      |> URI.parse()
+      |> Map.fetch!(:path)
+      |> String.trim_leading("/")
       |> String.to_charlist()
       |> :erlang.list_to_pid()
     end
@@ -80,9 +87,26 @@ defmodule AgUi.Client.HttpAgentTest do
            } = Jason.decode!(body)
 
     assert http_opts[:timeout] == 91
+    assert http_opts[:autoredirect] == false
     assert request_opts[:sync] == false
-    assert request_opts[:stream] == :self
+    assert request_opts[:stream] == {:self, :once}
     assert request_opts[:receiver] == client
+  end
+
+  test "HTTPS verifies the peer and hostname using a nonempty trusted CA store" do
+    url = "https://fixture/" <> List.to_string(:erlang.pid_to_list(self()))
+    client = start_supervised!({HttpAgent, url: url, http_client: FixtureHTTP})
+
+    assert :ok = HttpAgent.connect(client)
+    assert_receive {:request, ^client, _id, :get, _, http_opts, _}
+
+    assert http_opts[:autoredirect] == false
+
+    assert [verify: :verify_peer, cacerts: [_ | _] = cacerts] =
+             Keyword.take(http_opts[:ssl], [:verify, :cacerts])
+
+    assert length(cacerts) > 0
+    assert is_list(http_opts[:ssl][:customize_hostname_check])
   end
 
   test "delivers joined data as it arrives across CR, LF and CRLF before HTTP completion" do
@@ -191,6 +215,18 @@ defmodule AgUi.Client.HttpAgentTest do
     :ok = HttpAgent.subscribe(client)
     assert {:error, :invalid_request} = HttpAgent.connect(client)
     assert_receive {:ag_ui_error, :invalid_request}
+    assert HttpAgent.status(client) == :error
+  end
+
+  test "an oversized SSE frame cancels the request and reports a bounded parser error" do
+    client = client(max_sse_frame_bytes: 16)
+    :ok = HttpAgent.subscribe(client)
+    id = connect(client)
+
+    chunk(client, id, "data:" <> :binary.copy("x", 12))
+
+    assert_receive {:cancelled, ^id}
+    assert_receive {:ag_ui_error, :sse_frame_too_large}
     assert HttpAgent.status(client) == :error
   end
 

@@ -24,6 +24,10 @@ defmodule AgUi.Client.HttpAgent do
   Subscribe before connecting to retain events even from a fast response.
   Pass the client a `timeout` in milliseconds for the HTTP request. The
   timeout argument to `stream/3` is the maximum wait between events.
+  HTTPS requests verify the certificate chain and hostname against the
+  operating system trust store. Automatic redirects are disabled. Each SSE
+  frame is limited to 1 MiB by default; configure `:max_sse_frame_bytes` when
+  the application protocol requires a smaller bound.
   """
 
   use GenServer
@@ -36,6 +40,7 @@ defmodule AgUi.Client.HttpAgent do
           | {:run_input, struct()}
           | {:headers, [{String.t(), String.t()}]}
           | {:timeout, timeout()}
+          | {:max_sse_frame_bytes, pos_integer()}
           | {:auto_connect, boolean()}
 
   @type connection_status :: :disconnected | :connecting | :connected | :finished | :error
@@ -45,7 +50,9 @@ defmodule AgUi.Client.HttpAgent do
     :run_input,
     :headers,
     :timeout,
+    :max_sse_frame_bytes,
     :conn_ref,
+    :stream_handler,
     :buffer,
     :subscribers,
     :http_client,
@@ -103,13 +110,16 @@ defmodule AgUi.Client.HttpAgent do
 
   @impl true
   def init(opts) do
+    max_sse_frame_bytes = Keyword.get(opts, :max_sse_frame_bytes, 1_048_576)
+
     state = %__MODULE__{
       url: Keyword.fetch!(opts, :url),
       run_input: Keyword.get(opts, :run_input),
       headers: Keyword.get(opts, :headers, []),
       timeout: Keyword.get(opts, :timeout, 30_000),
+      max_sse_frame_bytes: max_sse_frame_bytes,
       http_client: Keyword.get(opts, :http_client, :httpc),
-      buffer: %SSEParser{},
+      buffer: SSEParser.new(max_sse_frame_bytes),
       subscribers: %{}
     }
 
@@ -173,12 +183,28 @@ defmodule AgUi.Client.HttpAgent do
     {:noreply, %{state | status: :connected}}
   end
 
+  def handle_info(
+        {:http, {id, :stream_start, _headers, handler}},
+        %{conn_ref: id} = state
+      )
+      when not is_nil(id) do
+    :ok = state.http_client.stream_next(handler)
+    {:noreply, %{state | stream_handler: handler, status: :connected}}
+  end
+
   def handle_info({:http, {id, :stream, chunk}}, %{conn_ref: id} = state)
       when not is_nil(id) do
-    {events, parser} = SSEParser.feed(state.buffer, IO.iodata_to_binary(chunk))
-    Enum.each(events, &notify(state, {:event, &1}))
-    terminal_seen = state.terminal_seen or Enum.any?(events, &terminal?/1)
-    {:noreply, %{state | buffer: parser, terminal_seen: terminal_seen}}
+    case SSEParser.feed(state.buffer, IO.iodata_to_binary(chunk)) do
+      {:error, reason} ->
+        state.http_client.cancel_request(id)
+        {:noreply, fail_request(state, reason)}
+
+      {events, parser} ->
+        Enum.each(events, &notify(state, {:event, &1}))
+        terminal_seen = state.terminal_seen or Enum.any?(events, &terminal?/1)
+        if state.stream_handler, do: :ok = state.http_client.stream_next(state.stream_handler)
+        {:noreply, %{state | buffer: parser, terminal_seen: terminal_seen}}
+    end
   end
 
   def handle_info({:http, {id, :stream_end, _headers}}, %{conn_ref: id} = state)
@@ -235,15 +261,39 @@ defmodule AgUi.Client.HttpAgent do
         {:get, {url, headers}}
       end
 
-    case state.http_client.request(method, request, [timeout: state.timeout],
-           sync: false,
-           stream: :self,
-           receiver: self()
-         ) do
-      {:ok, id} -> {:ok, %{state | conn_ref: id, buffer: %SSEParser{}, status: :connecting}}
+    with {:ok, http_options} <- http_options(state.url, state.timeout),
+         {:ok, id} <-
+           state.http_client.request(method, request, http_options,
+             sync: false,
+             stream: {:self, :once},
+             receiver: self()
+           ) do
+      {:ok,
+       %{
+         state
+         | conn_ref: id,
+           buffer: SSEParser.new(state.max_sse_frame_bytes),
+           status: :connecting
+       }}
+    else
       {:error, reason} -> {{:error, reason}, fail_request(state, reason)}
     end
   end
+
+  defp http_options("https://" <> _, timeout) do
+    try do
+      ssl_options = :httpc.ssl_verify_host_options(true)
+
+      case Keyword.get(ssl_options, :cacerts, []) do
+        [_ | _] -> {:ok, [timeout: timeout, autoredirect: false, ssl: ssl_options]}
+        [] -> {:error, :no_trusted_ca_certificates}
+      end
+    catch
+      _, _ -> {:error, :no_trusted_ca_certificates}
+    end
+  end
+
+  defp http_options(_url, timeout), do: {:ok, [timeout: timeout, autoredirect: false]}
 
   defp fail_request(state, reason) do
     notify(state, {:error, reason})
@@ -251,7 +301,14 @@ defmodule AgUi.Client.HttpAgent do
   end
 
   defp reset_request(state, status) do
-    %{state | conn_ref: nil, buffer: %SSEParser{}, terminal_seen: false, status: status}
+    %{
+      state
+      | conn_ref: nil,
+        stream_handler: nil,
+        buffer: SSEParser.new(state.max_sse_frame_bytes),
+        terminal_seen: false,
+        status: status
+    }
   end
 
   defp terminal?(%{"type" => type}), do: type in ["RUN_FINISHED", "RUN_ERROR"]
