@@ -34,7 +34,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Dart
-        uses: dart-lang/setup-dart@6afc89df92d6eb3834022f73cd65adc8cdfcb92d  # v1.8.1
+        uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b  # v1.8.2
         with:
           sdk: ${{ matrix.sdk }}
 
@@ -59,12 +59,12 @@ jobs:
           persist-credentials: false
 
       - name: Set up Dart
-        uses: dart-lang/setup-dart@6afc89df92d6eb3834022f73cd65adc8cdfcb92d  # v1.8.1
+        uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b  # v1.8.2
         with:
           sdk: stable
 
       - name: Set up Node for JavaScript tests
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v6
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7
         with:
           node-version: 22
 
