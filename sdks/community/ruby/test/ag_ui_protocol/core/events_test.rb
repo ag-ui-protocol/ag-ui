@@ -15,6 +15,15 @@ class EventsTest < Minitest::Test
         end
       end
 
+      should "preserve user-supplied keys and nulls verbatim in raw_event" do
+        event = AgUiProtocol::Core::Events::TextMessageEndEvent.new(
+          message_id: "m1",
+          raw_event: { "finish_reason" => "stop", "logprobs" => nil }
+        )
+        payload = JSON.parse(event.to_json)
+        assert_equal({ "finish_reason" => "stop", "logprobs" => nil }, payload["rawEvent"])
+      end
+
       should "serialize Time timestamp as epoch milliseconds (Integer)" do
         t = Time.utc(2026, 5, 26, 12, 0, 0)
         event = AgUiProtocol::Core::Events::BaseEvent.new(
@@ -351,6 +360,16 @@ class EventsTest < Minitest::Test
           AgUiProtocol::Core::Events::ActivitySnapshotEvent.new(message_id: "a1", activity_type: "progress")
         end
       end
+
+      should "preserve user-supplied keys and nulls verbatim in content" do
+        event = AgUiProtocol::Core::Events::ActivitySnapshotEvent.new(
+          message_id: "a1",
+          activity_type: "search",
+          content: { "total_hits" => 3, "next_cursor" => nil }
+        )
+        payload = JSON.parse(event.to_json)
+        assert_equal({ "total_hits" => 3, "next_cursor" => nil }, payload["content"])
+      end
     end
 
     context "ActivityDeltaEvent" do
@@ -367,6 +386,18 @@ class EventsTest < Minitest::Test
         assert_raises(ArgumentError) do
           AgUiProtocol::Core::Events::ActivityDeltaEvent.new(message_id: "a1", activity_type: "progress")
         end
+      end
+
+      should "preserve user-supplied keys and null values inside JSON Patch ops" do
+        # RFC 6902 `replace` requires `value`; null is a valid value and must
+        # stay on the wire, as in StateDeltaEvent.
+        patch = [
+          { "op" => "replace", "path" => "/status", "value" => nil },
+          { "op" => "add", "path" => "/items/-", "value" => { "user_name" => "x", "note" => nil } }
+        ]
+        event = AgUiProtocol::Core::Events::ActivityDeltaEvent.new(message_id: "a1", activity_type: "search", patch: patch)
+        payload = JSON.parse(event.to_json)
+        assert_equal patch, payload["patch"]
       end
     end
 
@@ -476,6 +507,16 @@ class EventsTest < Minitest::Test
           event,
           { "type" => "RUN_FINISHED", "threadId" => "t1", "runId" => "r1", "result" => { "ok" => true } }
         )
+      end
+
+      should "preserve user-supplied keys and nulls verbatim in result" do
+        event = AgUiProtocol::Core::Events::RunFinishedEvent.new(
+          thread_id: "t1",
+          run_id: "r1",
+          result: { "final_answer" => "ok", "error_detail" => nil }
+        )
+        payload = JSON.parse(event.to_json)
+        assert_equal({ "final_answer" => "ok", "error_detail" => nil }, payload["result"])
       end
 
       should "raise when thread_id is missing" do

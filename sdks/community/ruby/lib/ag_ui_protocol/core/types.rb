@@ -770,7 +770,7 @@ module AgUiProtocol
           {
             type: @type,
             source: @source,
-            metadata: @metadata
+            metadata: @metadata.nil? ? nil : AgUiProtocol::Util::Opaque.new(@metadata)
           }
         end
 
@@ -825,7 +825,7 @@ module AgUiProtocol
           {
             type: @type,
             source: @source,
-            metadata: @metadata
+            metadata: @metadata.nil? ? nil : AgUiProtocol::Util::Opaque.new(@metadata)
           }
         end
 
@@ -880,7 +880,7 @@ module AgUiProtocol
           {
             type: @type,
             source: @source,
-            metadata: @metadata
+            metadata: @metadata.nil? ? nil : AgUiProtocol::Util::Opaque.new(@metadata)
           }
         end
 
@@ -935,7 +935,7 @@ module AgUiProtocol
           {
             type: @type,
             source: @source,
-            metadata: @metadata
+            metadata: @metadata.nil? ? nil : AgUiProtocol::Util::Opaque.new(@metadata)
           }
         end
 
