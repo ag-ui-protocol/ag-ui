@@ -46,9 +46,9 @@ export const OpenBotCard = ({ variant = "intro" }) => {
   };
 
   // Agent frameworks with AG-UI integrations, shown as the agents a Bot can
-  // run. Logos come from the repo's README set (.github/readme/logos; OpenAI
-  // from @lobehub/icons-static-svg, MIT), locked
-  // to their dark-mode colours because the card is always dark.
+  // run. Most logos come from the repo's README set (.github/readme/logos);
+  // OpenAI and LangChain's current mark come from @lobehub/icons-static-svg
+  // (MIT). All are locked to dark-mode colours: the card is always dark.
   const AGENTS = ["langchain", "crewai", "mastra", "google-adk", "claude-agent-sdk", "openai", "aws-strands", "pydantic-ai"];
 
   const c = COPY[variant] || COPY.intro;
