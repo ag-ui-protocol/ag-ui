@@ -413,26 +413,13 @@ img[src$="/logo/dotnet.svg"] {
   color: #71717a;
   font-size: 12px;
 }
-.ob-card-field {
-  margin-top: 8px;
-  padding: 8px 10px;
-  overflow: hidden;
-  border-radius: 8px;
-  background: rgba(0, 0, 0, 0.35);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
-  color: #d4d4d8;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
 /* Agent frameworks as a 4x2 grid of glass tiles. The first is the one
    connected: a violet ring that breathes slowly (still for reduced motion). */
 .ob-card-agents {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
-  margin-top: 12px;
+  margin-top: 10px;
 }
 .ob-card-agent {
   display: grid;

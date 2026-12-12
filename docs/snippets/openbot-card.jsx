@@ -94,7 +94,6 @@ export const OpenBotCard = ({ variant = "intro" }) => {
       <div className="ob-card-visual" aria-hidden="true">
         <div className="ob-card-panel">
           <p className="ob-card-panel-label">Connect a custom agent</p>
-          <div className="ob-card-field">https://agents.acme.dev/ag-ui</div>
           <div className="ob-card-agents">
             {AGENTS.map((a, i) => (
               <span key={a} className={`ob-card-agent${i === 0 ? " is-on" : ""}`}>
