@@ -16,3 +16,26 @@ Take a look at the contributing guide:
 https://github.com/ag-ui-protocol/ag-ui/blob/main/CONTRIBUTING.md
 
 -->
+
+## PMM review
+
+<!-- Required (the pmm-review check fails without it). Review with a product marketing hat on:
+     does this respect the AG-UI audience, is its loudness in proportion, does it explain before
+     it redirects, does it follow each product's brand, is the copy plain and true, are outbound
+     links tracked? See "PMM review" in AGENTS.md.
+     For internal changes write: No user-facing impact: <why> -->
+
+- **Audience:**
+- **Loudness and placement:**
+- **Brand and copy:**
+- **Links and tracking:**
+
+## Screenshots
+
+<!-- Required when this PR changes anything visible (docs, site, Dojo, apps, examples).
+     Same page, viewport and theme for both columns. Add rows for dark mode or mobile if affected.
+     See "Pull requests" in AGENTS.md. Otherwise write: No visual changes. -->
+
+| Before | After |
+| --- | --- |
+|  |  |

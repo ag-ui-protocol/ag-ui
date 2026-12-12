@@ -1,0 +1,92 @@
+// The OpenBot feature card, shared by the introduction page and the OpenBot
+// page. Styling lives in style.css under .ob-card (dark surface, the
+// CopilotKit pixel texture, a slow CSS-only glisten). No script runs.
+//
+// OpenBot's name and mark follow OpenBot's own design language (open.bot's
+// site header): the orb mark, then "OpenBot™" in Figtree 600 with tight
+// tracking. The rest of the card stays in the AG-UI docs' type.
+//
+// Outbound links carry UTM tags with a distinct utm_content per placement,
+// so clicks from each surface can be told apart in analytics.
+
+export const OpenBotCard = ({ variant = "intro" }) => {
+  const OPEN_BOT = "https://open.bot";
+  const utm = (path, content) =>
+    `${OPEN_BOT}${path}?utm_source=ag-ui-docs&utm_medium=referral&utm_campaign=openbot&utm_content=${content}`;
+
+  // Keeps "AG-UI" from breaking at its hyphen on narrow screens.
+  const Nb = ({ children }) => <span style={{ whiteSpace: "nowrap" }}>{children}</span>;
+
+  const COPY = {
+    intro: {
+      tag: "New",
+      title: "Run your AG-UI agents in OpenBot",
+      body: (
+        <>
+          An open-source agent workspace from the team behind <Nb>AG-UI</Nb>. Connect any{" "}
+          <Nb>AG-UI</Nb> endpoint as a Bot and put it in front of real users today.
+        </>
+      ),
+      primary: { label: "Learn more", href: "/openbot" },
+      secondary: { label: "open.bot", href: utm("/builders", "intro-card") },
+    },
+    page: {
+      tag: "From the team behind AG-UI",
+      title: "A workspace for your AG-UI agents",
+      body: (
+        <>
+          OpenBot is where people work with agents every day. It speaks <Nb>AG-UI</Nb> end to end,
+          so the agent you already built runs in it as is.
+        </>
+      ),
+      primary: { label: "Get OpenBot", href: utm("/builders", "openbot-page-hero") },
+      secondary: { label: "View source", href: "https://github.com/CopilotKit/OpenBot" },
+    },
+  };
+
+  const c = COPY[variant] || COPY.intro;
+  const external = (href) => href.startsWith("http");
+  return (
+    <div className="ob-card not-prose">
+      <div className="ob-card-pixels" aria-hidden="true">
+        <div className="ob-card-glisten" />
+      </div>
+      <div className="ob-card-content">
+        <div className="ob-lockup">
+          <span className="ob-mark" />
+          <span className="ob-wordmark">
+            OpenBot<sup>™</sup>
+          </span>
+          <span className="ob-card-tag">{c.tag}</span>
+        </div>
+        <p className="ob-card-title">{c.title}</p>
+        <p className="ob-card-body">{c.body}</p>
+        <div className="ob-card-actions">
+          <a className="ob-card-button" href={c.primary.href}>
+            {c.primary.label}
+            <span className="ob-card-arrow" aria-hidden="true">→</span>
+          </a>
+          <a
+            className="ob-card-link"
+            href={c.secondary.href}
+            {...(external(c.secondary.href) ? { target: "_blank", rel: "noopener" } : {})}
+          >
+            {c.secondary.label}
+            <span className="ob-card-arrow" aria-hidden="true">↗</span>
+          </a>
+        </div>
+      </div>
+      <div className="ob-card-visual" aria-hidden="true">
+        <div className="ob-card-panel">
+          <p className="ob-card-panel-label">Connect a custom agent</p>
+          <div className="ob-card-field">https://agents.acme.dev/ag-ui</div>
+          <div className="ob-card-bot">
+            <span className="ob-card-orb" />
+            <span className="ob-card-bot-name">Research Bot</span>
+            <span className="ob-card-status">Connected</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
