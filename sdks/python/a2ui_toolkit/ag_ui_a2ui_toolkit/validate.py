@@ -338,24 +338,29 @@ def _read_validate_hook(validate: A2UIValidateHook, hook_input: dict[str, Any]) 
     issues = [] if result is None else result if isinstance(result, list) else [result]
     errors: list[A2UIValidationError] = []
     for issue in issues:
-        if inspect.isawaitable(issue):
-            if inspect.iscoroutine(issue):
-                issue.close()  # never awaited; closing avoids a "never awaited" warning
-            issue = "validate must be synchronous"
-        elif isinstance(issue, Exception):
-            # Read like a returned TS Error: its message, and its path when it has one.
-            issue = {"path": getattr(issue, "path", None), "message": str(issue)}
-        fields = issue if _is_object(issue) else {"message": issue}
-        path, message = fields.get("path"), fields.get("message")
-        errors.append(
-            {
-                "code": "custom_validation_failed",  # built-in codes are reserved for the built-in checks
-                "path": path if isinstance(path, str) and path else "components",
-                "message": (
-                    message
-                    if isinstance(message, str) and message
-                    else "A2UI validate hook reported an issue without a message"
-                ),
-            }
-        )
+        try:
+            if inspect.isawaitable(issue):
+                if inspect.iscoroutine(issue):
+                    issue.close()  # never awaited; closing avoids a "never awaited" warning
+                issue = "validate must be synchronous"
+            elif isinstance(issue, Exception):
+                # Read like a returned TS Error: its message, and its path when it has one.
+                issue = {"path": getattr(issue, "path", None), "message": str(issue)}
+            fields = issue if _is_object(issue) else {"message": issue}
+            path, message = fields.get("path"), fields.get("message")
+            errors.append(
+                {
+                    "code": "custom_validation_failed",  # built-in codes are reserved for the built-in checks
+                    "path": path if isinstance(path, str) and path else "components",
+                    "message": (
+                        message
+                        if isinstance(message, str) and message
+                        else "A2UI validate hook reported an issue without a message"
+                    ),
+                }
+            )
+        except Exception:  # noqa: BLE001 — an unreadable item rejects alone, so later items are still read (and closed)
+            errors.append(
+                {"code": "custom_validation_failed", "path": "components", "message": "A2UI validate hook threw"}
+            )
     return errors

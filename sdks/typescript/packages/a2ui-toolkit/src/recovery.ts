@@ -55,7 +55,9 @@ export interface RunA2UIRecoveryInput {
   /**
    * Extra check run after the built-in checks pass; its errors are fed back to
    * the sub-agent like built-in ones. Pass the SAME hook the host gives the
-   * middleware so retry decision + paint gate agree. See `ValidateA2UIInput.validate`.
+   * middleware: a hook that reads only `components` gives the same verdict in
+   * both (the paint gate passes `data` as `undefined`). See
+   * `ValidateA2UIInput.validate`.
    */
   validate?: A2UIValidateHook;
   config?: A2UIRecoveryConfig;

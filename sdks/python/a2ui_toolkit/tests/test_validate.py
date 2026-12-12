@@ -394,6 +394,27 @@ class TestValidateHook(unittest.TestCase):
             },
         )
 
+    def test_unreadable_item_rejects_alone_and_later_coroutines_still_close(self):
+        class Unreadable(Exception):
+            def __str__(self):
+                raise RuntimeError("str")
+
+        async def check():
+            return None
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            r = validate_a2ui_components(components=_text("body"), validate=lambda _: [Unreadable(), check()])
+            gc.collect()
+        self.assertEqual([str(w.message) for w in caught], [])
+        self.assertEqual(
+            r["errors"],
+            [
+                {"code": "custom_validation_failed", "path": "components", "message": "A2UI validate hook threw"},
+                {"code": "custom_validation_failed", "path": "components", "message": "validate must be synchronous"},
+            ],
+        )
+
     def test_awaitable_in_returned_list_rejects_without_never_awaited_warning(self):
         async def check():
             return None

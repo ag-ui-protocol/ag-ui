@@ -146,10 +146,12 @@ export interface A2UIMiddlewareConfig {
    * throws on invalid input can be called as is.
    *
    * A rejected call is handled like a call that fails the built-in checks:
-   * its components are not painted, the surface activity shows the failure,
-   * and the synthetic tool result is
+   * the surface activity shows the failure, and the synthetic tool result is
    * `{ status: "failed", code: "a2ui_render_failed", error, errors }`, so the
-   * model can correct itself.
+   * model can correct itself. A rejection when the `components` array closes
+   * keeps the call from being painted. A rejection only on the complete
+   * arguments comes after the call was painted, and the failure then replaces
+   * the painted surface.
    *
    * The hook is passed to the toolkit's `validateA2UIComponents` wherever the
    * middleware calls it: when a streamed call's `components` array closes
@@ -164,8 +166,11 @@ export interface A2UIMiddlewareConfig {
    *
    * A hook typed as the toolkit's `A2UIValidateHook` (components and data
    * only) fits here and in the A2UI tool's recovery loop
-   * (`runA2UIGenerationWithRecovery({ validate })`); pass it to both so the
-   * retry decision and the paint gate agree.
+   * (`runA2UIGenerationWithRecovery({ validate })`), so one check can serve
+   * both. The retry decision and the paint gate agree only for a check that
+   * reads `components` alone: the paint gate passes `data` as `undefined`, so
+   * a check on `data` can refuse a call the loop accepted, or let one paint
+   * that the loop retries.
    */
   validate?: (input: A2UIValidateInput) => A2UIValidateHookResult;
 }

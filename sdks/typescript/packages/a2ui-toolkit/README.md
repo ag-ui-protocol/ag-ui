@@ -54,8 +54,9 @@ called more than once for the same payload, so keep it free of side effects.
 
 `runA2UIGenerationWithRecovery({ validate })` runs the same hook on each attempt
 and feeds its errors back to the sub-agent, like built-in ones. Give the same
-hook to the middleware's `validate` option so the retry decision and the paint
-gate agree; the [middleware guide](../../../../middlewares/a2ui-middleware/README.md#custom-render-validation)
+hook to the middleware's `validate` option. A hook that reads only `components`
+gives the same verdict in both; the middleware's paint gate passes `data` as
+`undefined`, so a hook that reads `data` can decide differently there. The [middleware guide](../../../../middlewares/a2ui-middleware/README.md#custom-render-validation)
 shows a hook built on `@a2ui/web_core`.
 
 ## Custom tool names and middleware association

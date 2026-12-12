@@ -261,7 +261,8 @@ export function validateA2UIComponents(input: ValidateA2UIInput): ValidateA2UIRe
 
   // Structural failures win: the hook only sees a tree the built-in checks accept.
   if (errors.length === 0 && input.validate) {
-    errors.push(...runValidateHook(input.validate, { components, data }));
+    // A loop, not push(...list): a very long list would overflow the call stack.
+    for (const error of runValidateHook(input.validate, { components, data })) errors.push(error);
   }
 
   return { valid: errors.length === 0, errors };
@@ -291,18 +292,24 @@ function readValidateHook(validate: A2UIValidateHook, input: A2UIValidateHookInp
   // Array.from (not map) so a sparse array's holes are items too.
   const issues = result == null ? [] : Array.isArray(result) ? result : [result];
   return Array.from(issues, (issue: unknown): A2UIValidationError => {
-    if (isThenable(issue)) {
-      // Keep a rejecting async hook (or list item) from surfacing as an unhandled rejection.
-      Promise.resolve(issue).catch(() => {});
-      issue = "validate must be synchronous";
+    try {
+      if (isThenable(issue)) {
+        // Keep a rejecting async hook (or list item) from surfacing as an unhandled rejection.
+        Promise.resolve(issue).catch(() => {});
+        issue = "validate must be synchronous";
+      }
+      const { path, message }: Record<string, unknown> = isObject(issue) ? issue : { message: issue };
+      return {
+        code: "custom_validation_failed", // built-in codes are reserved for the built-in checks
+        path: typeof path === "string" && path ? path : "components",
+        message:
+          typeof message === "string" && message ? message : "A2UI validate hook reported an issue without a message",
+      };
+    } catch {
+      // An item that throws while it is read rejects alone, so the items after
+      // it are still read and a later promise still gets its handler.
+      return { code: "custom_validation_failed", path: "components", message: "A2UI validate hook threw" };
     }
-    const { path, message }: Record<string, unknown> = isObject(issue) ? issue : { message: issue };
-    return {
-      code: "custom_validation_failed", // built-in codes are reserved for the built-in checks
-      path: typeof path === "string" && path ? path : "components",
-      message:
-        typeof message === "string" && message ? message : "A2UI validate hook reported an issue without a message",
-    };
   });
 }
 

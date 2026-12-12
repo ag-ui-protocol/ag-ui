@@ -95,10 +95,13 @@ never passes for a built-in one. An item without a non-empty string `message`
 `A2UI validate hook reported an issue without a message`. Return nothing, not
 `false` or `""`, when there is nothing to report. A thrown error also rejects
 the call, with its message. A rejected
-call is handled like any other invalid attempt: it is not painted, its activity
-shows the failure, and the model receives
+call is handled like any other invalid attempt: its activity shows the failure,
+and the model receives
 `{ "status": "failed", "code": "a2ui_render_failed", "error": ..., "errors": [...] }`
-so it can correct itself.
+so it can correct itself. A call rejected when its `components` array closes is
+never painted. A call rejected only on the complete arguments (for example on
+its `data`) was already painted while it streamed, and the failure then
+replaces that surface.
 
 The hook runs when a streamed call's `components` array closes (`data` is
 still `undefined` then) and again on the complete arguments. It can be called
@@ -110,9 +113,12 @@ promise in the returned list, rejects the call with
 `a2ui_operations` are not validated, by the hook or by the built-in checks.
 
 A hook typed as the toolkit's `A2UIValidateHook` (components and data only)
-also fits `runA2UIGenerationWithRecovery({ validate })`. Pass the same check to
-the A2UI tool's recovery loop and to the middleware, so the tool retries exactly
-the calls the middleware would refuse to paint.
+also fits `runA2UIGenerationWithRecovery({ validate })`, so one check can serve
+the A2UI tool's recovery loop and the middleware. A check that reads only
+`components` gives the same verdict in both. A check that reads `data` can
+decide differently at the middleware's paint gate, where `data` is `undefined`:
+the middleware can refuse a call the loop accepted, or paint a call the loop
+retries.
 
 To check calls against the same catalog code as the renderer, you can process
 them with `@a2ui/web_core` on the server (not a dependency of this package):

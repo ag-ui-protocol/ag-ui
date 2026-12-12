@@ -478,6 +478,37 @@ describe("validateA2UIComponents — validate hook", () => {
     });
   });
 
+  it.each([
+    [
+      "message",
+      {
+        get message(): string {
+          throw new Error("getter");
+        },
+      },
+    ],
+    [
+      "then",
+      {
+        get then(): unknown {
+          throw new Error("getter");
+        },
+      },
+    ],
+  ])("rejects an item whose %s throws on its own, still handling a later promise", async (_, unreadable) => {
+    const validate = (() => [unreadable, Promise.reject(new Error("async"))]) as unknown as A2UIValidateHook;
+    expect(validateA2UIComponents({ components: text("body"), validate }).errors).toEqual([
+      { code: "custom_validation_failed", path: "components", message: "A2UI validate hook threw" },
+      { code: "custom_validation_failed", path: "components", message: "validate must be synchronous" },
+    ]);
+    await nextTick();
+  });
+
+  it("returns a very long issue list without overflowing the call stack", () => {
+    const issues = Array.from({ length: 200_000 }, (_, i) => `issue ${i}`);
+    expect(validateA2UIComponents({ components: text("body"), validate: () => issues }).errors).toHaveLength(200_000);
+  });
+
   it("reads a list that mixes messages and issues, one error per item", () => {
     const validate: A2UIValidateHook = () => ["a", { path: "/components/0/variant", message: "b" }];
     expect(validateA2UIComponents({ components: text("body"), validate }).errors).toEqual([
