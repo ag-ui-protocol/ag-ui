@@ -23,7 +23,7 @@ export const OpenBotCard = ({ variant = "intro" }) => {
       title: "Run your AG-UI agents in OpenBot",
       body: (
         <>
-          An open-source agent workspace from the team behind <Nb>AG-UI</Nb>. Connect any{" "}
+          An open agent workspace from the team behind <Nb>AG-UI</Nb>. Connect any{" "}
           <Nb>AG-UI</Nb> endpoint as a Bot and put it in front of real users today.
         </>
       ),
