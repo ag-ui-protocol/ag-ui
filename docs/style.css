@@ -364,9 +364,9 @@ img[src$="/logo/dotnet.svg"] {
   outline: 2px solid #aebaff;
   outline-offset: 3px;
 }
-/* The introduction card is clickable as a whole (.ob-card-cover). The cover
+/* Both cards are clickable as a whole (.ob-card-cover). The cover
    sits under the content, the content lets clicks through, and only the
-   card's own links take them back, so open.bot still opens open.bot. */
+   card's own links take them back, so each link still opens its own page. */
 .ob-card-cover {
   position: absolute;
   z-index: 0;

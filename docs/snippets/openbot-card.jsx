@@ -41,6 +41,7 @@ export const OpenBotCard = ({ variant = "intro" }) => {
       </>
       ),
       primary: { label: "Get OpenBot", href: utm("/builders", "openbot-page-hero") },
+      cover: utm("/builders", "openbot-page-hero"),
       secondary: { label: "View source", href: "https://github.com/CopilotKit/OpenBot" },
     },
   };
@@ -50,8 +51,9 @@ export const OpenBotCard = ({ variant = "intro" }) => {
   return (
     <div className={`ob-card not-prose${c.cover ? " ob-card--linked" : ""}`}>
       {c.cover && (
-        // The whole card opens the OpenBot page. The visible "Learn more"
-        // button stays the accessible link; this cover is for pointers only.
+        // The whole card opens the primary link's destination: the OpenBot
+        // page from the Overview, open.bot from the OpenBot page. The visible
+        // primary button stays the accessible link; the cover is for pointers.
         <a className="ob-card-cover" href={c.cover} aria-hidden="true" tabIndex={-1} />
       )}
       <div className="ob-card-pixels" aria-hidden="true">
