@@ -45,14 +45,14 @@ img[src$="/logo/dotnet.svg"] {
 
 /* OpenBot announcement banner (docs.json "banner").
    Noticeable but quiet: a slim dark strip with a faint, static CopilotKit
-   pixel texture, a small outlined "New" pill, OpenBot's lockup, one line of
-   copy and a small outlined button that goes to the in-docs OpenBot page.
+   pixel texture, a violet "New" label, OpenBot's lockup, one line of copy and
+   a small outlined button that goes to the in-docs OpenBot page.
    No glow, no motion.
 
    Mintlify renders the banner content as markdown and strips class names, so
    the pieces are targeted by structure:
      #banner > div > p
-       ::before                    -> "New" pill
+       ::before                    -> "New" label
        [data-streamdown="strong"]  -> OpenBot lockup (orb drawn with ::before)
        (text node)                 -> one-line description
        a                           -> "Learn more" button
@@ -102,15 +102,13 @@ img[src$="/logo/dotnet.svg"] {
   line-height: 40px;
   -webkit-text-fill-color: #b4b4bc;
 }
+/* "New" is a plain text label in OpenBot's violet, so the button is the only
+   outlined shape in the strip. */
 #banner p::before {
   content: "New";
-  padding: 1px 7px;
-  border-radius: 999px;
-  box-shadow: inset 0 0 0 1px rgba(196, 184, 240, 0.4);
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1.4;
-  -webkit-text-fill-color: #cfc6f2;
+  font-size: 12px;
+  font-weight: 600;
+  -webkit-text-fill-color: #b8a6ff;
 }
 /* The product name in OpenBot's wordmark style: Figtree 600, tight tracking. */
 #banner [data-streamdown="strong"] {
@@ -161,7 +159,7 @@ img[src$="/logo/dotnet.svg"] {
 #banner > button:hover {
   background: rgba(255, 255, 255, 0.1) !important;
 }
-/* Small screens: 2 lines. The first holds the pill, OpenBot and the button;
+/* Small screens: 2 lines. The first holds "New", OpenBot and the button;
    the second holds the message. The message is a bare text node, which flex
    layout gives order 0, so the other pieces move ahead of it with negative
    orders, and the gap between the lines comes from row-gap. Mintlify
