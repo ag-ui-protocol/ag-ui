@@ -31,7 +31,7 @@ public sealed class ChatRequestContext
         AGUIStreamOptions streamOptions,
         JsonSerializerOptions jsonSerializerOptions,
         bool isContinuation,
-        IReadOnlySet<string> clientToolNames)
+        HashSet<string> clientToolNames)
     {
         Input = input;
         Messages = messages;
@@ -66,5 +66,5 @@ public sealed class ChatRequestContext
 
     internal bool IsContinuation { get; }
 
-    internal IReadOnlySet<string> ClientToolNames { get; }
+    internal HashSet<string> ClientToolNames { get; }
 }
