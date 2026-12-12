@@ -266,6 +266,27 @@ class TestBindings(unittest.TestCase):
         self.assertNotIn("unresolved_binding", codes(r))
         self.assertTrue(r["valid"])
 
+    def test_deeply_nested_binding_no_recursion_error(self):
+        # Binding collection walks untrusted model output too: a prop nested
+        # deeper than CPython's recursion limit (~1000) must not crash the
+        # validator, and the binding at the bottom must still be checked.
+        node = {"path": "/missing"}
+        for _ in range(3000):
+            node = {"nested": [node]}
+        comps = [{"id": "root", "component": "Card", "props": node}]
+        r = validate_a2ui_components(components=comps, data={})
+        self.assertTrue(
+            any(e["code"] == "unresolved_binding" and "/missing" in e["message"] for e in r["errors"])
+        )
+
+    def test_deeply_nested_resolved_binding_valid(self):
+        node = {"path": "/items"}
+        for _ in range(3000):
+            node = {"nested": node}
+        comps = [{"id": "root", "component": "Card", "props": node}]
+        r = validate_a2ui_components(components=comps, data={"items": []})
+        self.assertTrue(r["valid"], r["errors"])
+
 
 if __name__ == "__main__":
     unittest.main()
