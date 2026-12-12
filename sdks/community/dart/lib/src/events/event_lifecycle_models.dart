@@ -8,6 +8,9 @@ part of 'events.dart';
 final class RunStartedEvent extends BaseEvent {
   final String threadId;
   final String runId;
+
+  /// Wire version declared by the sender, absent for a legacy peer.
+  final String? protocolVersion;
   final String? parentRunId;
 
   /// Optional `RUN_STARTED` input snapshot. On the wire the `input` key
@@ -20,6 +23,7 @@ final class RunStartedEvent extends BaseEvent {
   RunStartedEvent({
     required this.threadId,
     required this.runId,
+    this.protocolVersion,
     this.parentRunId,
     this.input,
     super.timestamp,
@@ -74,6 +78,11 @@ final class RunStartedEvent extends BaseEvent {
         'thread_id',
       ),
       runId: JsonDecoder.requireEitherField<String>(json, 'runId', 'run_id'),
+      protocolVersion: JsonDecoder.optionalEitherField<String>(
+        json,
+        'protocolVersion',
+        'protocol_version',
+      ),
       parentRunId: JsonDecoder.optionalEitherField<String>(
         json,
         'parentRunId',
@@ -90,6 +99,7 @@ final class RunStartedEvent extends BaseEvent {
         ...super.toJson(),
         'threadId': threadId,
         'runId': runId,
+        if (protocolVersion != null) 'protocolVersion': protocolVersion,
         if (parentRunId != null) 'parentRunId': parentRunId,
         if (input != null) 'input': input!.toJson(),
       };
@@ -108,6 +118,7 @@ final class RunStartedEvent extends BaseEvent {
     Object? metadata = kUnsetSentinel,
     String? threadId,
     String? runId,
+    Object? protocolVersion = kUnsetSentinel,
     Object? parentRunId = kUnsetSentinel,
     Object? input = kUnsetSentinel,
     int? timestamp,
@@ -155,6 +166,9 @@ final class RunStartedEvent extends BaseEvent {
       metadata: resolveNullableCopy<Metadata>(metadata, this.metadata),
       threadId: threadId ?? this.threadId,
       runId: runId ?? this.runId,
+      protocolVersion: identical(protocolVersion, kUnsetSentinel)
+          ? this.protocolVersion
+          : protocolVersion as String?,
       parentRunId: identical(parentRunId, kUnsetSentinel)
           ? this.parentRunId
           : parentRunId as String?,
