@@ -32,12 +32,12 @@ export const OpenBotCard = ({ variant = "intro" }) => {
     },
     page: {
       tag: "From the team behind AG-UI",
-      title: "A workspace for your AG-UI agents",
+      title: "A meta harness for your AG-UI agents",
       body: (
         <>
-          OpenBot is where people work with agents every day. It speaks <Nb>AG-UI</Nb> end to end,
-          so the agent you already built runs in it as is.
-        </>
+          OpenBot runs the agent you already built and gives it what it needs to work for every person who uses it.
+        It speaks <Nb>AG-UI</Nb> end to end.
+      </>
       ),
       primary: { label: "Get OpenBot", href: utm("/builders", "openbot-page-hero") },
       secondary: { label: "View source", href: "https://github.com/CopilotKit/OpenBot" },

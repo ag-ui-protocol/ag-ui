@@ -1,6 +1,6 @@
 ---
 title: "OpenBot"
-description: "An open-source agent workspace from the team behind AG-UI. Bring any AG-UI agent into it."
+description: "An open-source meta harness for AG-UI agents, from the team behind AG-UI."
 tag: "NEW"
 ---
 
@@ -10,11 +10,31 @@ import { OpenBotCard } from "/snippets/openbot-card.jsx";
 
 ## What OpenBot is
 
-AG-UI connects an agent to the application people use. OpenBot is one such
-application: an open-source workspace where people work with AI coworkers,
-called Bots. They chat with them, follow their work as it happens, and step in
-when a Bot needs input. Each Bot can get a computer of its own, with a browser,
-files and tools.
+AG-UI connects an agent to the application people use. OpenBot is that
+application, built as a **meta harness**: it runs your agent, whatever harness
+you built it on, and gives it what it needs to do real work for each person who
+uses it.
+
+<CardGroup cols={2}>
+  <Card title="Authenticated tools per user" icon="key">
+    Tools act with each person's own access, through tokens minted on behalf of
+    the signed-in user.
+  </Card>
+  <Card title="A private computer per user" icon="computer">
+    Each person gets a sandboxed computer, with a browser, a shell and files,
+    for their Bots to work in.
+  </Card>
+  <Card title="Routines and triggers" icon="clock">
+    Run a Bot on a schedule, or when something happens, like a new email.
+  </Card>
+  <Card title="Proactivity" icon="bolt">
+    A Bot watches what keeps changing and raises what needs you, without being
+    asked.
+  </Card>
+</CardGroup>
+
+**Where people use it.** On the web and on the Mac and Windows desktop apps.
+iOS, Android, Slack and Microsoft Teams are in early access.
 
 OpenBot is built by CopilotKit, the team that created AG-UI, and it speaks
 AG-UI end to end. Any agent served at an AG-UI endpoint can run in it as a Bot,
@@ -29,8 +49,7 @@ are. OpenBot connects to the agent over AG-UI. It does not replace it.
 requests for user input are AG-UI events, so they already work in OpenBot.
 
 **Your users get one place for their agents.** Your agent sits next to
-OpenBot's built-in Bots, in a workspace people can open on the web, on desktop
-or on their phone.
+OpenBot's built-in Bots, wherever your users open OpenBot.
 
 ## Connect your agent
 

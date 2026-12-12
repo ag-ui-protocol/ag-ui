@@ -9,7 +9,7 @@
   },
   "favicon": "/favicon.svg",
   "banner": {
-    "content": "**OpenBot** Bring your AG-UI agents into an open-source agent workspace. [Learn more](/openbot)",
+    "content": "**OpenBot** Run your AG‑UI agents in an open‑source workspace. [Learn more](/openbot)",
     "dismissible": true
   },
   "navigation": {

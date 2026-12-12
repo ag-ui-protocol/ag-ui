@@ -44,15 +44,19 @@ img[src$="/logo/dotnet.svg"] {
 }
 
 /* OpenBot announcement banner (docs.json "banner").
-   A slim, quiet strip in the spirit of the rest of the docs: near-black,
-   13px type, the OpenBot orb, one link to the in-docs OpenBot page.
+   Meant to be noticed, in the docs' own visual language rather than an ad's:
+   a dark strip with the CopilotKit pixel texture, a slow light sweep across
+   it (off for reduced motion), a violet glow in OpenBot's accent, a "New"
+   pill, OpenBot's lockup, one line of copy and a white pill button that goes
+   to the in-docs OpenBot page.
 
    Mintlify renders the banner content as markdown and strips class names, so
    the pieces are targeted by structure:
      #banner > div > p
-       [data-streamdown="strong"]  -> product name, orb drawn with ::before
+       ::before                    -> "New" pill
+       [data-streamdown="strong"]  -> OpenBot lockup (orb drawn with ::before)
        (text node)                 -> one-line description
-       a                           -> "Learn more" link
+       a                           -> "Learn more" pill button
    Mintlify measures the banner and sets --banner-height, so the navbar and
    sidebar follow its height on their own.
 
@@ -61,17 +65,48 @@ img[src$="/logo/dotnet.svg"] {
    overridden. -webkit-text-fill-color paints the glyphs instead (supported in
    all current browsers, Firefox included). */
 #banner {
-  /* Mintlify's own utilities give the strip a taller box; pin it to 40px.
-     Mintlify re-measures and updates --banner-height to match. */
-  height: 40px !important;
-  min-height: 40px;
+  height: 48px !important;
+  min-height: 48px;
   padding-top: 0;
   padding-bottom: 0;
-  background: #0a0a0a !important;
-  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  isolation: isolate;
+  background: #0d0c14 !important;
+  box-shadow: inset 0 -1px 0 rgba(166, 154, 195, 0.22);
   font-size: 13px;
   font-weight: 400;
   letter-spacing: 0;
+}
+/* Pixel texture with a band of light sweeping across it. */
+#banner::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(100deg, transparent 35%, rgba(255, 255, 255, 0.55) 50%, transparent 65%) -60% 0 / 60% 100% no-repeat,
+    rgba(255, 255, 255, 0.12);
+  -webkit-mask: url("/images/pixel-texture.png") repeat 0 0 / 380px 380px;
+  mask: url("/images/pixel-texture.png") repeat 0 0 / 380px 380px;
+  animation: ob-banner-sweep 7s ease-in-out infinite;
+}
+@keyframes ob-banner-sweep {
+  0%, 35% { background-position: -60% 0, 0 0; }
+  100% { background-position: 160% 0, 0 0; }
+}
+/* Violet glow in OpenBot's accent, centred behind the message. */
+#banner::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: -100% 15%;
+  pointer-events: none;
+  background: radial-gradient(closest-side, rgba(118, 96, 197, 0.5), rgba(118, 96, 197, 0.12) 60%, transparent);
+}
+#banner > div {
+  position: relative;
+  z-index: 1;
 }
 #banner p {
   display: flex;
@@ -80,8 +115,19 @@ img[src$="/logo/dotnet.svg"] {
   justify-content: center;
   gap: 0 10px;
   margin: 0;
-  line-height: 40px;
-  -webkit-text-fill-color: #a1a1aa;
+  line-height: 48px;
+  -webkit-text-fill-color: #d4d4d8;
+}
+#banner p::before {
+  content: "New";
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(118, 96, 197, 0.3);
+  box-shadow: inset 0 0 0 1px rgba(196, 184, 240, 0.45);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  -webkit-text-fill-color: #ece7ff;
 }
 /* The product name in OpenBot's wordmark style: Figtree 600, tight tracking. */
 #banner [data-streamdown="strong"] {
@@ -89,54 +135,91 @@ img[src$="/logo/dotnet.svg"] {
   align-items: center;
   gap: 7px;
   font-family: "Figtree", ui-sans-serif, system-ui, sans-serif;
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600 !important;
   letter-spacing: -0.04em;
-  -webkit-text-fill-color: #fafafa;
+  -webkit-text-fill-color: #fff;
 }
 #banner [data-streamdown="strong"]::before {
   content: "";
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   flex-shrink: 0;
   background: url("/images/openbot-orb.svg") no-repeat center / contain;
-}
-/* A small square as the separator after the name. */
-#banner [data-streamdown="strong"]::after {
-  content: "";
-  width: 3px;
-  height: 3px;
-  margin-left: 2px;
-  background: #52525b;
+  filter: drop-shadow(0 0 6px rgba(160, 140, 255, 0.6));
 }
 #banner a {
   display: inline-flex;
   align-items: center;
-  font-weight: 500;
+  gap: 4px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 28px;
   text-decoration: none !important;
-  -webkit-text-fill-color: #fafafa;
-  transition: opacity 0.15s ease;
+  -webkit-text-fill-color: #14151a;
+  box-shadow: 0 0 0 3px rgba(118, 96, 197, 0.25);
+  transition: transform 160ms ease-out, box-shadow 160ms ease-out;
 }
 #banner a::after {
   content: "→";
-  margin-left: 4px;
-  transition: transform 0.15s ease;
+  transition: transform 160ms ease-out;
 }
 #banner a:hover {
-  opacity: 0.8;
+  transform: translateY(-1px);
+  box-shadow: 0 0 0 4px rgba(118, 96, 197, 0.4);
 }
 #banner a:hover::after {
   transform: translateX(2px);
 }
-#banner > button:hover {
-  background: rgba(255, 255, 255, 0.08) !important;
+#banner > button {
+  z-index: 2;
 }
-/* Small screens: hide the description (the bare text node) by zeroing the
-   paragraph's font size, and keep only the name and the link. */
+#banner > button:hover {
+  background: rgba(255, 255, 255, 0.1) !important;
+}
+/* Small screens: keep the whole message and let it wrap to centred lines, so
+   the strip still says what OpenBot is and keeps its button. The height
+   becomes automatic; Mintlify re-measures the strip and moves the page down to
+   match. The copy in docs.json uses non-breaking hyphens (AG-UI, open-source)
+   so no word splits across lines. */
 @media (max-width: 640px) {
-  #banner p { font-size: 0; }
-  #banner [data-streamdown="strong"] { font-size: 14px; }
-  #banner a { font-size: 13px; }
+  #banner {
+    height: auto !important;
+    padding-top: 10px;
+    padding-bottom: 10px;
+  }
+  #banner p {
+    display: block;
+    line-height: 22px;
+    text-align: center;
+  }
+  #banner p::before,
+  #banner [data-streamdown="strong"],
+  #banner a {
+    margin-right: 6px;
+    vertical-align: middle;
+  }
+  /* Clear the close button on both sides, so the text stays centred. */
+  #banner > div {
+    padding-left: 28px;
+    padding-right: 28px;
+  }
+  /* The button always gets its own centred line under the message. */
+  #banner a {
+    display: flex;
+    width: max-content;
+    height: 28px;
+    margin: 8px auto 0;
+    line-height: 28px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #banner::before { animation: none; }
+  #banner a, #banner a::after { transition: none; }
 }
 
 /* OpenBot feature card (snippets/openbot-card.jsx), used on the introduction
