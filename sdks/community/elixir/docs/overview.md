@@ -101,7 +101,7 @@ result = HttpAgent.stream(client, fn event -> IO.inspect(event["type"]) end, 5_0
 :ok = HttpAgent.disconnect(client)
 ```
 
-`stream/3` calls the callback with each decoded event. It returns `:ok` after `RUN_FINISHED` or `RUN_ERROR`, and `{:error, reason}` on timeout or transport failure.
+`stream/3` calls the callback with each decoded event. It returns `:ok` after `RUN_FINISHED` or `RUN_ERROR`, and `{:error, reason}` on timeout or transport failure. HTTPS verifies both the certificate chain and hostname against the operating system trust store. Redirects are not followed automatically. The client limits each SSE frame to 1 MiB by default and returns `{:error, :sse_frame_too_large}` when that bound is exceeded; pass `max_sse_frame_bytes: bytes` to choose a smaller positive limit.
 
 ## Modules
 
