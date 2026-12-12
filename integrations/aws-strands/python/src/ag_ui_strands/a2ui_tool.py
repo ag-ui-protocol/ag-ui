@@ -740,6 +740,11 @@ def plan_a2ui_injection(
     log = log or logger
     config = config or {}
 
+    # An explicit backend opt-out wins even over a forwarded ``True``:
+    # ``forwarded_props`` is client input when the adapter is exposed directly.
+    if config.get("inject_a2ui_tool") is False:
+        return None
+
     # `forwarded_props` is Any on the wire; tolerate non-dict shapes the same
     # way the context-entry handling does (exported API).
     forwarded = (

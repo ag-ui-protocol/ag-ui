@@ -420,12 +420,11 @@ public sealed class A2UIChatClient : DelegatingChatClient
         return copy;
     }
 
-    // Resolves the per-run injection decision. The forwarded runtime flag wins when present
-    // (an explicit client false beats a backend opt-in); otherwise the
-    // backend option; otherwise on, because wrapping is itself the opt-in.
     // Resolves the per-run injection decision plus the name of the middleware-injected render
-    // proxy to drop. The forwarded runtime flag wins when present (an explicit client false beats
-    // a backend opt-in); otherwise the backend option; otherwise off, matching the
+    // proxy to drop. An explicit backend false wins over everything: the forwarded flag is client
+    // input when the agent is exposed directly. Otherwise the forwarded runtime flag wins when
+    // present (an explicit client false beats a backend opt-in); otherwise the backend option;
+    // otherwise off, matching the
     // "no injectA2UITool, no injection" contract the sibling adapters share — a host that does not
     // forward the flag opts in via the backend option (or an explicit .UseA2UI configuration).
     //
@@ -439,6 +438,11 @@ public sealed class A2UIChatClient : DelegatingChatClient
         string fallbackName = string.IsNullOrEmpty(injectedRenderToolName)
             ? A2UIConstants.RenderA2UIToolName
             : injectedRenderToolName!;
+
+        if (injectOption == false)
+        {
+            return (false, fallbackName);
+        }
 
         if (TryReadForwardedFlag(options, out bool forwarded, out string? forwardedName))
         {

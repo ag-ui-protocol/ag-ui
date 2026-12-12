@@ -19,6 +19,17 @@ choosing an implementation path.
   the framework adapter's A2UI tool factory or auto-injection path so the main
   agent calls `generate_a2ui` and a sub-agent streams `render_a2ui`.
 
+Auto-injection follows the `injectA2UITool` flag in `forwardedProps`. When an
+app serves an adapter from its own endpoint and passes the request body to
+`run()`, `forwardedProps` is client input, so any caller can turn the flag on.
+The Mastra, Strands and ADK adapters, the .NET SDK and CrewAI's
+`plan_a2ui_injection` let the backend refuse it: set `injectA2UITool` to
+`false` in their A2UI config (`inject_a2ui_tool` in Python, `InjectA2UITool` in
+.NET), and a forwarded `true` no longer injects `generate_a2ui`. The LangGraph
+adapter has no such setting: it copies the flag into graph state as
+`inject_a2ui_tool`, so the graph decides, and A2UI tools the graph binds itself
+stay until you remove them from its wiring.
+
 ## ADK
 
 AG-UI provides Python ADK middleware through `ag_ui_adk`.

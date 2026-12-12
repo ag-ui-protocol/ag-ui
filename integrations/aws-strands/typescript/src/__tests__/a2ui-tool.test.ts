@@ -833,6 +833,16 @@ describe("planA2UIInjection — nullish flag + catalog degradation", () => {
     expect(plan).toBeNull();
   });
 
+  it("explicit backend injectA2UITool=false beats a forwarded true", () => {
+    const plan = planA2UIInjection({
+      model: {},
+      input: minimalRunInput({ forwardedProps: { injectA2UITool: true } }),
+      existingToolNames: [],
+      config: { injectA2UITool: false },
+    });
+    expect(plan).toBeNull();
+  });
+
   // Catalog-id resolution + config-overrides-runtime precedence is unit-tested
   // at the toolkit level (resolveA2UICatalog). The streamed-args catalogId stamp
   // is covered by the aws-strands-typescript A2UI e2e specs.
