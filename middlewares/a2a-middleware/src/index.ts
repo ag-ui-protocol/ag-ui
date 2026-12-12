@@ -432,8 +432,8 @@ export class A2AMiddlewareAgent extends AbstractAgent {
                   } as RunFinishedEvent);
                   if (observer.closed) return;
 
-                  // Keep calls with their results for orchestrators that
-                  // resolve function names from the input, such as ADK 0.9.0.
+                  // Keep calls with their results for providers that validate
+                  // turn order and orchestrators that resolve names from history.
                   const continuation = new Map<string, Message[]>();
                   for (const {
                     parentId: assistantId,
@@ -482,7 +482,31 @@ export class A2AMiddlewareAgent extends AbstractAgent {
                         metadata,
                       );
                     }
-                    input.messages.push(...group);
+                    const assistantIndex = assistant
+                      ? input.messages.indexOf(assistant)
+                      : -1;
+                    if (assistantIndex === -1) {
+                      input.messages.push(...group);
+                      continue;
+                    }
+
+                    // A replayed call can belong to an earlier assistant turn.
+                    // Insert after any replies already present for that turn.
+                    const callIds = new Set(
+                      assistant?.toolCalls?.map((call) => call.id),
+                    );
+                    let insertAt = assistantIndex + 1;
+                    while (insertAt < input.messages.length) {
+                      const message = input.messages[insertAt];
+                      if (
+                        message.role !== "tool" ||
+                        !callIds.has(message.toolCallId)
+                      ) {
+                        break;
+                      }
+                      insertAt++;
+                    }
+                    input.messages.splice(insertAt, 0, ...group);
                   }
 
                   this.triggerNewRun(
