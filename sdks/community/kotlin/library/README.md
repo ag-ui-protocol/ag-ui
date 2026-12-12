@@ -225,10 +225,10 @@ library/
 
 ## Documentation
 
-- 📚 [API Documentation](../../docs/) - Generated KDoc documentation
+- 📚 [SDK Overview](../OVERVIEW.md) - Architecture and module guide
 - 💡 [Examples](../examples/) - Sample applications for all platforms
 - 🌐 [AG-UI Protocol Specification](https://github.com/ag-ui-protocol/ag-ui)
-- 🔧 [Development Guide](../CLAUDE.md) - Build commands and architecture
+- 🔧 [Development Guide](../README.md) - Build commands and setup
 
 ## License
 
