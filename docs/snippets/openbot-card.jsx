@@ -40,9 +40,8 @@ export const OpenBotCard = ({ variant = "intro" }) => {
         It speaks <Nb>AG-UI</Nb> end to end.
       </>
       ),
-      primary: { label: "Get OpenBot", href: utm("/builders", "openbot-page-hero") },
+      primary: { label: "Explore OpenBot", href: utm("/builders", "openbot-page-hero") },
       cover: utm("/builders", "openbot-page-hero"),
-      secondary: { label: "View source", href: "https://github.com/CopilotKit/OpenBot" },
     },
   };
 
