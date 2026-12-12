@@ -364,6 +364,35 @@ img[src$="/logo/dotnet.svg"] {
   outline: 2px solid #aebaff;
   outline-offset: 3px;
 }
+/* The introduction card is clickable as a whole (.ob-card-cover). The cover
+   sits under the content, the content lets clicks through, and only the
+   card's own links take them back, so open.bot still opens open.bot. */
+.ob-card-cover {
+  position: absolute;
+  z-index: 0;
+  inset: 0;
+  border-radius: inherit;
+  cursor: pointer;
+}
+.ob-card--linked .ob-card-content,
+.ob-card--linked .ob-card-visual {
+  position: relative;
+  z-index: 1;
+  pointer-events: none;
+}
+.ob-card--linked .ob-card-actions a {
+  pointer-events: auto;
+}
+.ob-card--linked {
+  transition: box-shadow 160ms ease-out;
+}
+@media (hover: hover) {
+  .ob-card--linked:hover {
+    box-shadow: inset 0 0 0 1px rgba(184, 166, 255, 0.35), 0 12px 32px -12px rgba(20, 21, 26, 0.35);
+  }
+  .ob-card--linked:hover .ob-card-button { background: #ecebf5; }
+  .ob-card--linked:hover .ob-card-button .ob-card-arrow { transform: translateX(2px); }
+}
 /* The right-hand illustration: the "Connect a custom agent" step in
    miniature. Decorative; the steps themselves are on the OpenBot page. */
 .ob-card-visual {

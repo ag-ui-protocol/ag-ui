@@ -28,6 +28,7 @@ export const OpenBotCard = ({ variant = "intro" }) => {
         </>
       ),
       primary: { label: "Learn more", href: "/openbot" },
+      cover: "/openbot",
       secondary: { label: "open.bot", href: utm("/builders", "intro-card") },
     },
     page: {
@@ -47,7 +48,12 @@ export const OpenBotCard = ({ variant = "intro" }) => {
   const c = COPY[variant] || COPY.intro;
   const external = (href) => href.startsWith("http");
   return (
-    <div className="ob-card not-prose">
+    <div className={`ob-card not-prose${c.cover ? " ob-card--linked" : ""}`}>
+      {c.cover && (
+        // The whole card opens the OpenBot page. The visible "Learn more"
+        // button stays the accessible link; this cover is for pointers only.
+        <a className="ob-card-cover" href={c.cover} aria-hidden="true" tabIndex={-1} />
+      )}
       <div className="ob-card-pixels" aria-hidden="true">
         <div className="ob-card-glisten" />
       </div>
