@@ -1065,11 +1065,18 @@ export class LangGraphAgent extends AbstractAgent {
     // after a node that never ran.)
     const mode = continueFromNode ? "continue" : "start";
 
-    const payloadInput = getStreamPayloadInput({
-      mode,
-      state: stateValues,
-      schemaKeys: this.activeRun!.schemaKeys,
-    });
+    // `input` and `command` are mutually exclusive server-side: "start a run
+    // with this state" contradicts "resume the paused run with this value",
+    // and Aegra rejects the pair with HTTP 422 (#2173). Python's
+    // prepare_stream is already exclusive -- a resume there builds
+    // Command(resume=...) and never calls get_stream_payload_input.
+    const payloadInput = hasResume
+      ? null
+      : getStreamPayloadInput({
+          mode,
+          state: stateValues,
+          schemaKeys: this.activeRun!.schemaKeys,
+        });
 
     // A late A2UI result must precede already-persisted user turns. Appending
     // it through the messages reducer leaves the checkpoint invalid forever.
