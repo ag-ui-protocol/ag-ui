@@ -159,7 +159,7 @@ img[src$="/logo/dotnet.svg"] {
 #banner > button:hover {
   background: rgba(255, 255, 255, 0.1) !important;
 }
-/* Small screens: 2 lines. The first holds "New", OpenBot and the button;
+/* Small screens: 2 lines. The first holds OpenBot and the button;
    the second holds the message. The message is a bare text node, which flex
    layout gives order 0, so the other pieces move ahead of it with negative
    orders, and the gap between the lines comes from row-gap. Mintlify
@@ -179,7 +179,8 @@ img[src$="/logo/dotnet.svg"] {
     line-height: 18px;
     text-align: center;
   }
-  #banner p::before { order: -3; }
+  /* The strip is already new; on phones "New" only costs room on line 1. */
+  #banner p::before { display: none; }
   #banner [data-streamdown="strong"] { order: -2; }
   #banner a { order: -1; }
 }
