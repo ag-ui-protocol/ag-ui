@@ -221,8 +221,11 @@ new MastraAgent({
   calls streamed live and tagged with its `subagentRunId`, then
   `SUBAGENT_FINISHED` or `SUBAGENT_ERROR`. A nested delegation's
   `subagentRunId` is its parent's followed by its own call id (`D1/d9`), so the
-  run that resumes a suspended invocation announces the same id again. Needs an
-  AG-UI 1.0 client.
+  run that resumes a suspended invocation announces the same id again. When
+  Mastra names the call that paused (`@mastra/core >= 1.89`), a pause inside a
+  delegation is attributed to the invocation that paused, so its interrupt and
+  its `SUBAGENT_FINISHED` name the same `subagentRunId`. Needs an AG-UI 1.0
+  client.
 - `subagentToolResults: "omit"` sends an attributed sub-agent's own tool
   results empty (a failed call keeps its error), to keep large results off the
   wire. The delegation's own result, which the supervisor's model reads, is
