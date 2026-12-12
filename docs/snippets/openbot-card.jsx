@@ -33,7 +33,7 @@ export const OpenBotCard = ({ variant = "intro" }) => {
     },
     page: {
       tag: "From the team behind AG-UI",
-      title: "An organization meta harness for your AG-UI agents",
+      title: "A meta harness for your AG-UI agents",
       body: (
         <>
           OpenBot runs the agent you already built and gives it what it needs to work for every person and team in a company.
