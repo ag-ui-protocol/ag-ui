@@ -8,6 +8,7 @@ from functools import lru_cache
 from typing import Optional, List, Any, Union, AsyncGenerator, Generator, Literal, Dict, TypedDict
 from typing_extensions import NotRequired, Self
 import inspect
+import weakref
 
 from langgraph.graph.state import CompiledStateGraph
 
@@ -148,6 +149,11 @@ def _run_started_event(*, thread_id: str, run_id: str) -> RunStartedEvent:
 
 
 logger = logging.getLogger(__name__)
+
+# ``LangGraphAgent.get_schema_keys``: per compiled graph, per ``constant_schema_keys``.
+_SCHEMA_KEYS_BY_GRAPH: "weakref.WeakKeyDictionary[CompiledStateGraph, Dict[tuple, SchemaKeys]]" = (
+    weakref.WeakKeyDictionary()
+)
 
 ROOT_SUBGRAPH_NAME = "root"
 
@@ -2819,6 +2825,27 @@ class LangGraphAgent:
         return any(bool(v) for v in lanes.values())
 
     def get_schema_keys(self, config: RunnableConfig) -> SchemaKeys:
+        """The graph's input/output/config/context keys, computed once per compiled graph.
+
+        Introspecting them generates four JSON schemas (tens of milliseconds for an
+        agent graph), and an agent is cloned per request (``clone``) or built per run,
+        so they are kept per graph: a ``CompiledStateGraph``'s schemas come from its
+        builder, fixed at compile time (``get_input_jsonschema`` and
+        ``get_output_jsonschema`` ignore ``config``). The keys also hold the agent's
+        ``constant_schema_keys``, which a subclass may extend, so they are kept per
+        graph and constant keys. Any other graph is introspected on every call.
+        Each call gets its own copy.
+        """
+        if not isinstance(self.graph, CompiledStateGraph):
+            return self._introspect_schema_keys(config)
+        per_constants = _SCHEMA_KEYS_BY_GRAPH.setdefault(self.graph, {})
+        constants = tuple(self.constant_schema_keys)
+        keys = per_constants.get(constants)
+        if keys is None:
+            keys = per_constants[constants] = self._introspect_schema_keys(config)
+        return {key: list(value) if isinstance(value, list) else value for key, value in keys.items()}  # type: ignore[return-value]
+
+    def _introspect_schema_keys(self, config: RunnableConfig) -> SchemaKeys:
         # Introspect each schema independently: a failure in the output or
         # config introspection must not discard input keys that already
         # computed — the input keys gate the forwardedProps/state filter, so
