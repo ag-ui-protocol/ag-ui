@@ -2,8 +2,9 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-Pull requests that change anything visible must include before and after
-screenshots. Follow "Pull requests" in `AGENTS.md`.
+Every pull request needs a "PMM review" section in its description, and PRs
+that change anything visible also need before and after screenshots. Follow
+"Pull requests" in `AGENTS.md`.
 
 For requests to add A2UI rendering to AG-UI applications or to scaffold an
 AG-UI + A2UI quickstart, use `skills/ag-ui-a2ui-integration/SKILL.md`.

@@ -52,3 +52,43 @@ recording (GIF or MP4) as well.
   screenshots to the PR's own branch.
 - **No visual change.** SDK internals, tests and CI changes need no images.
   Write "No visual changes" in the description instead.
+
+## PMM review
+
+Every PR description has a `## PMM review` section. The `pmm-review` check
+(`.github/workflows/pr-description.yml`) fails without it. Review the change
+with a product marketing hat on, for anyone who will see or feel it: protocol
+users reading the docs, contributors, and customers.
+
+AG-UI is an open protocol that a lot of people have worked hard on, and its
+users are serious builders. Anything we show them, above all promotion of our
+own products, has to respect that. Check the change against these:
+
+- **Respect the audience.** A mention of a product (OpenBot, CopilotKit or
+  anything else) earns its place by being useful to someone building on
+  AG-UI. Nothing that reads as an ad, spam or a growth hack.
+- **Loudness in proportion.** The wider the reach (banner, navbar, every
+  page), the quieter the treatment. No oversized or gradient banners, pop-ups
+  or flashing elements. Prominence follows how relevant the thing is to the
+  reader at that point.
+- **Explain before you redirect.** Don't send readers straight off-site from
+  site-wide placements. Link to a docs page that explains what it is and why
+  it matters to them, and let that page link out.
+- **Place it where the intent is.** Put it in the reader's path at the moment
+  it helps (for example after Quickstart, once they have an agent), not
+  wedged between core concepts.
+- **Brand.** Each product's name and logo use that product's own design
+  language. The surface around it follows the docs and CopilotKit's current
+  visual language (minimal; pixel textures used lightly), and nothing
+  off-brand.
+- **Quality bar.** Minimal and well crafted, at the level of the best
+  developer sites (think Vercel). Check light mode, dark mode and mobile.
+- **Copy.** Plain, direct and specific. No hype. Every claim must be true and
+  checkable against the product or its docs.
+- **Measurable.** Outbound links to our products carry UTM tags, with
+  `utm_content` set per placement so each placement can be measured.
+
+Write the section as a few short lines: who sees the change, how loud it is
+and why that level is right, brand and copy notes, and how clicks are
+tracked. For a change nobody outside the team will notice, write
+`No user-facing impact: <why>`.
