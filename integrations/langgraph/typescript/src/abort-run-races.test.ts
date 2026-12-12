@@ -550,3 +550,90 @@ describe("spans still open when a run ends", () => {
     });
   });
 });
+
+describe("the run stream's end event", () => {
+  const end = (status: string) =>
+    ({ event: "end", data: { run_id: SERVER_RUN_ID, status } }) as never;
+  const error = (name: string) =>
+    ({ event: "error", data: { error: name, message: "boom" } }) as never;
+
+  it("tells a finished run from a failed or a stopped one", async () => {
+    const endings: Record<string, string[]> = {};
+    for (const [label, tail] of [
+      ["end success", [modelEnd(), end("success")]],
+      [
+        "a gap mid-message, then end success",
+        [{ event: "gap", data: {} }, end("success")],
+      ],
+      ["end error", [modelEnd(), end("error")]],
+      ["end timeout", [modelEnd(), end("timeout")]],
+      ["end without data", [modelEnd(), { event: "end", data: null }]],
+      ["no end", [modelEnd()]],
+      ["end interrupted", [end("interrupted")]],
+      ["end rollback", [end("rollback")]],
+      [
+        "UserInterrupt, end interrupted",
+        [error("UserInterrupt"), end("interrupted")],
+      ],
+      ["UserInterrupt, no end", [error("UserInterrupt")]],
+      ["UserRollback, no end", [error("UserRollback")]],
+      ["ValueError, end error", [error("ValueError"), end("error")]],
+    ] as const) {
+      const agent = createAgent(cancelSpy());
+      async function* chunks() {
+        yield modelChunk({ content: "Hel" });
+        yield* tail as readonly EventsStreamEvent[];
+      }
+      useStream(agent, chunks);
+
+      endings[label] = (await run(agent))
+        .filter((e) =>
+          [
+            EventType.TEXT_MESSAGE_END,
+            EventType.RUN_FINISHED,
+            EventType.RUN_ERROR,
+          ].includes(e.type),
+        )
+        .map((e: any) => [e.type, e.outcome?.type].filter(Boolean).join(" "));
+      expectSettled(agent);
+    }
+
+    const finished = [EventType.TEXT_MESSAGE_END, EventType.RUN_FINISHED];
+    const failed = [EventType.TEXT_MESSAGE_END, EventType.RUN_ERROR];
+    const stopped = [EventType.TEXT_MESSAGE_END, "RUN_FINISHED cancelled"];
+    expect(endings).toEqual({
+      "end success": finished,
+      "a gap mid-message, then end success": finished,
+      "end error": failed,
+      "end timeout": failed,
+      "end without data": finished,
+      "no end": finished,
+      "end interrupted": stopped,
+      "end rollback": stopped,
+      "UserInterrupt, end interrupted": stopped,
+      "UserInterrupt, no end": stopped,
+      "UserRollback, no end": stopped,
+      "ValueError, end error": [EventType.RUN_ERROR],
+    });
+  });
+
+  it("finishes a run whose end reports success before a stop lands", async () => {
+    const cancel = cancelSpy();
+    const agent = createAgent(cancel);
+    async function* chunks() {
+      yield modelChunk({ content: "Hel" });
+      yield modelEnd();
+      yield end("success");
+      agent.abortRun();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    useStream(agent, chunks);
+
+    const events = await run(agent);
+
+    expect(cancel.accepted).toEqual([SERVER_RUN_ID]);
+    expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+    expect(events.at(-1)).not.toHaveProperty("outcome");
+    expectSettled(agent);
+  });
+});

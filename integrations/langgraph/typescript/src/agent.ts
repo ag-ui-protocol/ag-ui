@@ -522,8 +522,8 @@ export class LangGraphAgent extends AbstractAgent {
     );
   }
 
-  // A stop breaks the stream mid-token, so the text, tool call or reasoning in
-  // flight may still be open. RUN_FINISHED is invalid while any of them is.
+  // A stop, or events a gap dropped, can leave the text, tool call or
+  // reasoning in flight open. RUN_FINISHED is invalid while any of them is.
   private closeOpenSpans() {
     const inProgress = this.getMessageInProgress(this.activeRun!.id);
     if (inProgress?.toolCallId) {
@@ -1233,6 +1233,9 @@ export class LangGraphAgent extends AbstractAgent {
     let hasReturnedFromSubgraph = false;
     const pendingSubgraphBoundarySteps = new Map<string, number>();
     let updatedState = state;
+    let stoppedByServer = false;
+    let ended = false;
+    let endStatus: string | undefined;
 
     try {
       this.dispatchEvent({
@@ -1293,6 +1296,30 @@ export class LangGraphAgent extends AbstractAgent {
             "messages-tuple" as StreamMode,
           );
 
+        // The last event of a run stream carries the run's final status.
+        // Without it, a run that failed or was stopped from outside this
+        // adapter with no `error` event would finish as a success.
+        if ((streamResponseChunk.event as string) === "end") {
+          const status = (
+            streamResponseChunk.data as { status?: string } | null
+          )?.status;
+          if (status === "error" || status === "timeout") {
+            this.dispatchEvent({
+              type: EventType.RUN_ERROR,
+              message: `LangGraph run ended with status "${status}"`,
+              rawEvent: streamResponseChunk,
+            });
+            this.activeRun = undefined;
+            return subscriber.complete();
+          }
+          ended = true;
+          endStatus = status;
+          if (status === "interrupted" || status === "rollback") {
+            stoppedByServer = true;
+          }
+          continue;
+        }
+
         // @ts-ignore
         if (
           !streamModes.includes(streamResponseChunk.event as StreamMode) &&
@@ -1316,10 +1343,27 @@ export class LangGraphAgent extends AbstractAgent {
         };
 
         if (streamResponseChunk.event === "error") {
-          const message = chunk.data?.message;
+          const data = chunk.data as {
+            message?: unknown;
+            error?: unknown;
+          } | null;
+          const message = data?.message;
+          const error = data?.error;
+          // A run that was cancelled, or interrupted by a newer run on the
+          // thread, streams an error named after the stop. It did not fail, so
+          // it finishes as cancelled once the stream closes.
+          if (error === "UserInterrupt" || error === "UserRollback") {
+            stoppedByServer = true;
+            continue;
+          }
           this.dispatchEvent({
             type: EventType.RUN_ERROR,
-            message: typeof message === "string" ? message : "Unknown error",
+            message:
+              typeof message === "string"
+                ? message
+                : typeof error === "string"
+                  ? error
+                  : "Unknown error",
             rawEvent: streamResponseChunk,
           });
           this.activeRun = undefined;
@@ -1616,10 +1660,15 @@ export class LangGraphAgent extends AbstractAgent {
         this.handleSingleEvent(chunkData);
       }
 
-      // Unless this adapter stopped the run, text, a tool call or reasoning
-      // still open means the stream ended before the run did. RUN_FINISHED
-      // would report that run as a success.
-      if (!(this.cancelRequested && this.cancelSent) && this.hasOpenSpans()) {
+      // A cancel can be accepted while the run is already ending, so an end
+      // event that reports success wins over it.
+      const stopped =
+        stoppedByServer ||
+        (this.cancelRequested && this.cancelSent && endStatus !== "success");
+      // Unless the run stopped or reported its end, text, a tool call or
+      // reasoning still open means the stream ended before the run did.
+      // RUN_FINISHED would report that run as a success.
+      if (!stopped && !ended && this.hasOpenSpans()) {
         this.dispatchEvent({
           type: EventType.RUN_ERROR,
           message: "LangGraph run stream ended before the run finished",
@@ -1630,7 +1679,7 @@ export class LangGraphAgent extends AbstractAgent {
 
       this.closeOpenSpans();
 
-      if (this.cancelRequested && this.cancelSent) {
+      if (stopped) {
         // The run stopped where it was, so there is no next node to announce.
         this.handleNodeChange(undefined);
         state = await this.client.threads.getState(threadId);
