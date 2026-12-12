@@ -204,6 +204,13 @@ img[src$="/logo/dotnet.svg"] {
   #banner::after {
     background: linear-gradient(90deg, rgba(118, 96, 197, 0.2), rgba(184, 166, 255, 0.95) 50%, rgba(118, 96, 197, 0.2));
   }
+  /* Stronger pixels: twice as visible at the edges, and a faint trace
+     behind the text instead of none. */
+  #banner::before {
+    opacity: 0.7;
+    -webkit-mask-image: linear-gradient(90deg, #000, rgba(0, 0, 0, 0.25) 34%, rgba(0, 0, 0, 0.25) 66%, #000);
+    mask-image: linear-gradient(90deg, #000, rgba(0, 0, 0, 0.25) 34%, rgba(0, 0, 0, 0.25) 66%, #000);
+  }
   #banner p {
     gap: 0 12px;
     font-size: 14.5px;
