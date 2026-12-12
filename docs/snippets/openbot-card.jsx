@@ -74,14 +74,16 @@ export const OpenBotCard = ({ variant = "intro" }) => {
             {c.primary.label}
             <span className="ob-card-arrow" aria-hidden="true">→</span>
           </a>
-          <a
-            className="ob-card-link"
-            href={c.secondary.href}
-            {...(external(c.secondary.href) ? { target: "_blank", rel: "noopener" } : {})}
-          >
-            {c.secondary.label}
-            <span className="ob-card-arrow" aria-hidden="true">↗</span>
-          </a>
+          {c.secondary && (
+            <a
+              className="ob-card-link"
+              href={c.secondary.href}
+              {...(external(c.secondary.href) ? { target: "_blank", rel: "noopener" } : {})}
+            >
+              {c.secondary.label}
+              <span className="ob-card-arrow" aria-hidden="true">↗</span>
+            </a>
+          )}
         </div>
       </div>
       <div className="ob-card-visual" aria-hidden="true">
