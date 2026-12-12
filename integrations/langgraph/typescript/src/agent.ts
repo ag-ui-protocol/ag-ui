@@ -302,6 +302,13 @@ export class LangGraphAgent extends AbstractAgent {
   // and keyed tool_call_id -> message id. OnToolEnd names it as the parent when
   // it announces a call that never streamed. Reset per run, like the Set above.
   toolCallOwners: Map<string, string> = new Map();
+  // `on_tool_error` events keyed by their checkpoint namespace. When ToolNode
+  // handles the error it returns an error ToolMessage on that node's
+  // `on_chain_end`, which OnToolEnd never saw. Keep the original error event —
+  // its `data.input` holds the tool arguments, while the node's `on_chain_end`
+  // carries only the node input state — so OnChainEnd can announce and stream
+  // the result with the correct payload. Reset per run.
+  failedToolInvocations: Map<string, any> = new Map();
   reasoningProcess: null | ReasoningInProgress;
   // Canonical reasoning id (e.g. OpenAI `rs_…`) stashed from a text-less id
   // carrier chunk, consumed when the first text delta opens the reasoning
@@ -1186,6 +1193,7 @@ export class LangGraphAgent extends AbstractAgent {
     // Reset per-run tracking of emitted tool call IDs
     this.emittedToolCallStartIds = new Set<string>();
     this.toolCallOwners = new Map<string, string>();
+    this.failedToolInvocations = new Map<string, any>();
 
     let { streamResponse, state } = stream;
 
@@ -2145,59 +2153,13 @@ export class LangGraphAgent extends AbstractAgent {
           break;
         }
 
-        // Emit TOOL_CALL_START + ARGS + END for tool calls that were not
-        // already handled by the streaming path. Uses emittedToolCallStartIds
-        // to avoid duplicates from parallel tool calls, and the durable
-        // thread history to avoid re-announcing on a HITL resume (#2014).
-        if (
-          !this.emittedToolCallStartIds.has(toolCallOutput.tool_call_id) &&
-          !this.toolCallAnnouncedInPriorRun(toolCallOutput.tool_call_id)
-        ) {
-          this.emittedToolCallStartIds.add(toolCallOutput.tool_call_id);
-          this.dispatchEvent({
-            type: EventType.TOOL_CALL_START,
-            toolCallId: toolCallOutput.tool_call_id,
-            toolCallName: toolCallOutput.name,
-            parentMessageId: this.toolCallOwners.get(
-              toolCallOutput.tool_call_id,
-            ),
-            rawEvent: event,
-          });
-          this.dispatchEvent({
-            type: EventType.TOOL_CALL_ARGS,
-            toolCallId: toolCallOutput.tool_call_id,
-            delta: JSON.stringify(event.data.input),
-            rawEvent: event,
-          });
-          this.dispatchEvent({
-            type: EventType.TOOL_CALL_END,
-            toolCallId: toolCallOutput.tool_call_id,
-            rawEvent: event,
-          });
-        }
-
-        const content: string = Array.isArray(toolCallOutput.content)
-          ? toolCallOutput.content
-              .map((block: any) => {
-                if (typeof block === "string") return block;
-                if (block.type === "text") return block.text;
-                return JSON.stringify(block);
-              })
-              .join("")
-          : toolCallOutput.content;
-
-        this.dispatchEvent({
-          type: EventType.TOOL_CALL_RESULT,
-          toolCallId: toolCallOutput.tool_call_id,
-          content,
-          messageId: randomUUID(),
-          role: "tool",
-          rawEvent: event,
-          ...toolMessageMetadata(toolCallOutput),
-        });
-        // Tool has completed — reset so the next snapshot reflects real state.
-        this.activeRun!.modelMadeToolCall = false;
-        this.activeRun!.hasFunctionStreaming = false;
+        // Announce the call if it never streamed, then stream its result.
+        this.emitToolResultEvents(toolCallOutput, event);
+        break;
+      case LangGraphEventTypes.OnChainEnd:
+        // A tool error handled by ToolNode skips OnToolEnd and surfaces as an
+        // error ToolMessage on this node's on_chain_end. Stream it there.
+        this.handleFailedToolResultsOnChainEnd(event);
         break;
       case LangGraphEventTypes.OnToolError:
         // A tool threw before OnToolEnd could fire. Without this, the
@@ -2205,8 +2167,167 @@ export class LangGraphAgent extends AbstractAgent {
         // for the rest of the run.
         this.activeRun!.modelMadeToolCall = false;
         this.activeRun!.hasFunctionStreaming = false;
+        // When ToolNode handles the error it returns an error ToolMessage on
+        // the node's on_chain_end instead. The error callback names no
+        // tool_call_id in this LangChain version, so remember its checkpoint
+        // namespace — the same one the node's on_chain_end carries — and let
+        // OnChainEnd stream only that node's error results. Keep the error
+        // event itself: its `data.input` is the tool arguments, whereas the
+        // node's on_chain_end only has the node input state. A genuine
+        // GraphInterrupt under a checkpointer never completes the node, so
+        // no on_chain_end arrives and no result is emitted (parity with #3202).
+        this.recordFailedToolInvocation(event);
         break;
     }
+  }
+
+  /**
+   * The node invocation namespace shared by a tool callback and that node's
+   * `on_chain_end`. It scopes a handled failure to the node that ran the tool,
+   * so a later turn's or a concurrent graph's identical tool_call_id, or the
+   * root graph's echo of old tool messages, is never mistaken for this call's
+   * result. The error callback carries no tool_call_id in this LangChain
+   * version, so the namespace is the only available invocation identity.
+   */
+  private toolInvocationNs(event: any): string | undefined {
+    const ns = event?.metadata?.langgraph_checkpoint_ns;
+    return typeof ns === "string" && ns ? ns : undefined;
+  }
+
+  private recordFailedToolInvocation(event: any): void {
+    const ns = this.toolInvocationNs(event);
+    if (ns) {
+      this.failedToolInvocations.set(ns, event);
+    }
+  }
+
+  /**
+   * Stream TOOL_CALL_RESULT for the error ToolMessages a treated tool error
+   * left on the node output. Only error results are streamed: a sibling
+   * success in the same node already streamed from OnToolEnd. The namespace
+   * is consumed so a repeated on_chain_end for the node cannot emit twice.
+   */
+  private handleFailedToolResultsOnChainEnd(event: any): void {
+    const ns = this.toolInvocationNs(event);
+    const errorEvent = ns ? this.failedToolInvocations.get(ns) : undefined;
+    if (!ns || !errorEvent) {
+      return;
+    }
+    for (const message of this.collectToolMessages(event.data?.output)) {
+      if (message?.status !== "error") {
+        continue;
+      }
+      // A ToolMessage without an id answers no call; skip it like OnToolEnd
+      // does for id-less outputs (#1072).
+      if (typeof message.tool_call_id !== "string") {
+        continue;
+      }
+      // Pass the original on_tool_error event so the announcement's ARGS
+      // delta is the tool arguments, not the node's input state.
+      this.emitToolResultEvents(message, errorEvent);
+    }
+    this.failedToolInvocations.delete(ns);
+  }
+
+  /**
+   * ToolMessages (`type: "tool"`) inside an on_chain_end node output. A node
+   * may return a message list, a single message, a LangChain-serialized
+   * message (`lc`/`kwargs`), or a Command whose `update.messages` holds the
+   * result. Non-tool shapes are ignored.
+   */
+  private collectToolMessages(output: any): any[] {
+    const messages: any[] = [];
+    const visit = (value: any): void => {
+      if (!value) {
+        return;
+      }
+      if (Array.isArray(value)) {
+        value.forEach(visit);
+        return;
+      }
+      if (typeof value !== "object") {
+        return;
+      }
+      if (value.lc && value.kwargs) {
+        visit(value.kwargs);
+        return;
+      }
+      if (value.type === "tool") {
+        messages.push(value);
+        return;
+      }
+      if (value.update) {
+        visit(value.update.messages ?? value.update);
+        return;
+      }
+      if (Array.isArray(value.messages)) {
+        visit(value.messages);
+      }
+    };
+    visit(output);
+    return messages;
+  }
+
+  /**
+   * Announce a tool call that never streamed (START/ARGS/END), then emit its
+   * TOOL_CALL_RESULT and reset the tool flags. Shared by OnToolEnd and
+   * OnChainEnd so a handled failure streams the same events a success does.
+   */
+  private emitToolResultEvents(toolCallOutput: any, event: any): void {
+    if (toolCallOutput?.lc && toolCallOutput?.kwargs) {
+      toolCallOutput = toolCallOutput.kwargs;
+    }
+    const toolCallId = toolCallOutput.tool_call_id;
+    // Uses emittedToolCallStartIds to avoid duplicates from parallel tool
+    // calls, and the durable thread history to avoid re-announcing on a HITL
+    // resume (#2014).
+    if (
+      !this.emittedToolCallStartIds.has(toolCallId) &&
+      !this.toolCallAnnouncedInPriorRun(toolCallId)
+    ) {
+      this.emittedToolCallStartIds.add(toolCallId);
+      this.dispatchEvent({
+        type: EventType.TOOL_CALL_START,
+        toolCallId,
+        toolCallName: toolCallOutput.name,
+        parentMessageId: this.toolCallOwners.get(toolCallId),
+        rawEvent: event,
+      });
+      this.dispatchEvent({
+        type: EventType.TOOL_CALL_ARGS,
+        toolCallId,
+        delta: JSON.stringify(event.data.input),
+        rawEvent: event,
+      });
+      this.dispatchEvent({
+        type: EventType.TOOL_CALL_END,
+        toolCallId,
+        rawEvent: event,
+      });
+    }
+
+    const content: string = Array.isArray(toolCallOutput.content)
+      ? toolCallOutput.content
+          .map((block: any) => {
+            if (typeof block === "string") return block;
+            if (block.type === "text") return block.text;
+            return JSON.stringify(block);
+          })
+          .join("")
+      : toolCallOutput.content;
+
+    this.dispatchEvent({
+      type: EventType.TOOL_CALL_RESULT,
+      toolCallId,
+      content,
+      messageId: randomUUID(),
+      role: "tool",
+      rawEvent: event,
+      ...toolMessageMetadata(toolCallOutput),
+    });
+    // Tool has completed — reset so the next snapshot reflects real state.
+    this.activeRun!.modelMadeToolCall = false;
+    this.activeRun!.hasFunctionStreaming = false;
   }
 
   /**
