@@ -1758,11 +1758,20 @@ export function resolveReasoningContent(
 
     // New LangChain standardized format: { type: "reasoning", reasoning: "..." }
     if (block.type === "reasoning" && block.reasoning) {
-      return {
+      const result: LangGraphReasoning = {
         text: block.reasoning,
         type: "text",
         index: block.index ?? 0,
       };
+      // @langchain/openai 1.2.3 and later copy each Responses summary delta
+      // here and keep the summary in additional_kwargs.reasoning. Before 1.4.4
+      // the copy has no index, so the part's index comes from the summary.
+      const summary = eventData.chunk?.additional_kwargs?.reasoning?.summary;
+      if (Array.isArray(summary)) {
+        result.summaryPart = true;
+        result.index = block.index ?? summary[0]?.index ?? 0;
+      }
+      return result;
     }
 
     // OpenAI Responses API v1 format: { type: "reasoning", summary: [{ text: "..." }] }
@@ -1776,9 +1785,10 @@ export function resolveReasoningContent(
     // reasoning message can adopt the canonical id — the id the snapshot
     // converter emits for the same block; handleReasoningEvent stashes the id
     // without opening a message, so summary-less (store=true) items still
-    // render nothing. Only the first summary part takes the id: later parts
-    // belong to the same item, and reusing its id would mint two messages
-    // with one id.
+    // render nothing. A part with neither text nor id is surfaced too: a
+    // chunk that is not reasoning closes the open reasoning message, which an
+    // earlier part of the same item may have opened. Only the first summary
+    // part takes the id, since later parts continue that message.
     if (block.type === "reasoning" && Array.isArray(block.summary)) {
       if (block.summary.length === 0 && block.id) {
         return {
@@ -1789,11 +1799,12 @@ export function resolveReasoningContent(
         };
       }
       const part = block.summary[0];
-      if (part && typeof part === "object" && (part.text || block.id)) {
+      if (part && typeof part === "object") {
         const result: LangGraphReasoning = {
           type: "text",
           text: part.text ?? "",
           index: part.index ?? 0,
+          summaryPart: true,
         };
         if (block.id && (part.index ?? 0) === 0) {
           result.id = String(block.id);
@@ -1812,14 +1823,15 @@ export function resolveReasoningContent(
     }
   }
 
-  // OpenAI legacy format via additional_kwargs
+  // OpenAI legacy format via additional_kwargs. A part without text, from
+  // the summary_part.added event, is surfaced for the same reason as above.
   if (eventData.chunk?.additional_kwargs?.reasoning?.summary?.[0]) {
     const data = eventData.chunk.additional_kwargs.reasoning.summary[0];
-    if (!data || !data.text) return null;
     return {
       type: "text",
-      text: data.text,
+      text: data.text ?? "",
       index: data.index ?? 0,
+      summaryPart: true,
     };
   }
 

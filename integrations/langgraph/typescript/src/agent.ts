@@ -1832,24 +1832,7 @@ export class LangGraphAgent extends AbstractAgent {
         }
 
         if (!reasoningData && this.reasoningProcess) {
-          // Emit signature as encrypted value if accumulated during reasoning
-          if (this.reasoningProcess.signature) {
-            this.dispatchEvent({
-              type: EventType.REASONING_ENCRYPTED_VALUE,
-              subtype: "message",
-              entityId: this.reasoningProcess.messageId,
-              encryptedValue: this.reasoningProcess.signature,
-            });
-          }
-          this.dispatchEvent({
-            type: EventType.REASONING_MESSAGE_END,
-            messageId: this.reasoningProcess.messageId,
-          });
-          this.dispatchEvent({
-            type: EventType.REASONING_END,
-            messageId: this.reasoningProcess.messageId,
-          });
-          this.reasoningProcess = null;
+          this.closeReasoning();
         }
 
         if (toolCallUsedToPredictState) {
@@ -2447,6 +2430,30 @@ export class LangGraphAgent extends AbstractAgent {
     };
   }
 
+  private closeReasoning() {
+    const reasoning = this.reasoningProcess;
+    if (!reasoning) return;
+    if (reasoning.signature) {
+      this.dispatchEvent({
+        type: EventType.REASONING_ENCRYPTED_VALUE,
+        subtype: "message",
+        entityId: reasoning.messageId,
+        encryptedValue: reasoning.signature,
+      });
+    }
+    if (reasoning.type) {
+      this.dispatchEvent({
+        type: EventType.REASONING_MESSAGE_END,
+        messageId: reasoning.messageId,
+      });
+    }
+    this.dispatchEvent({
+      type: EventType.REASONING_END,
+      messageId: reasoning.messageId,
+    });
+    this.reasoningProcess = null;
+  }
+
   handleReasoningEvent(reasoningData: LangGraphReasoning) {
     if (!reasoningData || !reasoningData.type) {
       return;
@@ -2465,22 +2472,25 @@ export class LangGraphAgent extends AbstractAgent {
     }
 
     const reasoningStepIndex = reasoningData.index;
+    const open = this.reasoningProcess;
 
-    if (
-      this.reasoningProcess?.index != null &&
-      this.reasoningProcess.index !== reasoningStepIndex
-    ) {
-      if (this.reasoningProcess.type) {
+    if (open?.index != null && open.index !== reasoningStepIndex) {
+      // The snapshot joins an OpenAI reasoning item's summary parts into one
+      // message with newlines, so the next part continues the streamed one.
+      if (
+        reasoningData.summaryPart &&
+        open.summaryPart &&
+        reasoningStepIndex > open.index
+      ) {
+        open.index = reasoningStepIndex;
         this.dispatchEvent({
-          type: EventType.REASONING_MESSAGE_END,
-          messageId: this.reasoningProcess.messageId,
+          type: EventType.REASONING_MESSAGE_CONTENT,
+          messageId: open.messageId,
+          delta: "\n",
         });
+      } else {
+        this.closeReasoning();
       }
-      this.dispatchEvent({
-        type: EventType.REASONING_END,
-        messageId: this.reasoningProcess.messageId,
-      });
-      this.reasoningProcess = null;
     }
 
     if (!this.reasoningProcess) {
@@ -2499,6 +2509,7 @@ export class LangGraphAgent extends AbstractAgent {
       this.reasoningProcess = {
         index: reasoningStepIndex,
         messageId,
+        summaryPart: reasoningData.summaryPart,
       };
     }
 

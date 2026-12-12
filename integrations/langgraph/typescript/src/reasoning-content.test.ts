@@ -4,8 +4,13 @@
  * fix for issue #1361.
  */
 
-import { resolveReasoningContent, resolveEncryptedReasoningContent } from "./utils";
-import { LangGraphAgent } from "./agent";
+import { Subscriber } from "rxjs";
+import {
+  langchainMessagesToAgui,
+  resolveReasoningContent,
+  resolveEncryptedReasoningContent,
+} from "./utils";
+import { LangGraphAgent, type ProcessedEvents } from "./agent";
 import { EventType } from "@ag-ui/client";
 
 describe("resolveReasoningContent", () => {
@@ -172,12 +177,12 @@ describe("resolveReasoningContent", () => {
     ).toBeNull();
   });
 
-  it("should return null for additional_kwargs summary entry without text key", () => {
+  it("should surface an additional_kwargs summary entry without text as a text-less part", () => {
     expect(
       resolveReasoningContent({
         chunk: { content: [], additional_kwargs: { reasoning: { summary: [{ index: 0 }] } } },
       }),
-    ).toBeNull();
+    ).toEqual({ type: "text", text: "", index: 0, summaryPart: true });
   });
 });
 
@@ -292,7 +297,7 @@ describe("resolveReasoningContent canonical id", () => {
     expect(resolveReasoningContent(eventData)).toBeNull();
   });
 
-  it("drops the part.added shape when its id is null (platform wire shape)", () => {
+  it("surfaces the part.added shape with a null id as a text-less part (platform wire shape)", () => {
     const eventData = {
       chunk: {
         content: [{
@@ -303,7 +308,12 @@ describe("resolveReasoningContent canonical id", () => {
         }],
       },
     };
-    expect(resolveReasoningContent(eventData)).toBeNull();
+    expect(resolveReasoningContent(eventData)).toEqual({
+      type: "text",
+      text: "",
+      index: 0,
+      summaryPart: true,
+    });
   });
 
   it("does not reuse the item id for non-first summary parts", () => {
@@ -376,6 +386,28 @@ describe("handleReasoningEvent canonical id", () => {
     expect(dispatched).toHaveLength(0);
   });
 
+  it("sends the signature of a block that the next block closes", () => {
+    const { agent, dispatched } = buildAgent();
+    agent.handleReasoningEvent({
+      type: "text",
+      text: "first",
+      index: 0,
+      signature: "sig-1",
+    });
+    agent.handleReasoningEvent({ type: "text", text: "second", index: 1 });
+
+    const types = dispatched.map((e) => e.type);
+    expect(types.slice(3, 6)).toEqual([
+      EventType.REASONING_ENCRYPTED_VALUE,
+      EventType.REASONING_MESSAGE_END,
+      EventType.REASONING_END,
+    ]);
+    expect(dispatched[3]).toMatchObject({
+      entityId: dispatched[0].messageId,
+      encryptedValue: "sig-1",
+    });
+  });
+
   it("closes the reasoning at index 0 when index 1 starts", () => {
     const { agent, dispatched } = buildAgent();
     agent.handleReasoningEvent({ type: "text", text: "first", index: 0 });
@@ -391,5 +423,168 @@ describe("handleReasoningEvent canonical id", () => {
       EventType.REASONING_MESSAGE_START,
       EventType.REASONING_MESSAGE_CONTENT,
     ]);
+  });
+});
+
+describe("an OpenAI reasoning item with two summary parts", () => {
+  function createAgent() {
+    const agent = new LangGraphAgent({
+      graphId: "test-graph",
+      deploymentUrl: "http://localhost:8000",
+    });
+    const events: any[] = [];
+    agent.subscriber = new Subscriber<ProcessedEvents>({
+      next: (event: ProcessedEvents) => events.push(event),
+      error: (error: unknown) => {
+        throw error;
+      },
+      complete: () => {},
+    });
+    agent.activeRun = {
+      id: "run-1",
+      threadId: "thread-1",
+      hasFunctionStreaming: false,
+    };
+    return { agent, events };
+  }
+
+  function modelChunk(chunk: Record<string, unknown>) {
+    return {
+      event: "on_chat_model_stream",
+      metadata: {},
+      data: {
+        chunk: { id: "msg-1", content: [], response_metadata: {}, ...chunk },
+      },
+    };
+  }
+
+  const part = (index: number, text: string) => ({
+    index,
+    type: "summary_text",
+    text,
+  });
+  const block = (index: number, text: string, id?: string | null) => ({
+    type: "reasoning",
+    ...(id === undefined ? {} : { id }),
+    summary: [part(index, text)],
+    index: 0,
+  });
+  const kwargs = (summary: unknown[], id?: string) => ({
+    additional_kwargs: {
+      reasoning: { ...(id ? { id } : {}), type: "reasoning", summary },
+    },
+  });
+  const itemAdded = { type: "reasoning", id: "rs_1", summary: [], index: 0 };
+
+  it.each([
+    [
+      "content blocks, part.added with a null id",
+      "rs_1",
+      [
+        { content: [itemAdded] },
+        { content: [block(0, "", null)] },
+        { content: [block(0, "First")] },
+        { content: [block(1, "", null)] },
+        { content: [block(1, "Second")] },
+      ],
+    ],
+    [
+      "content blocks, part.added with the item id",
+      "rs_1",
+      [
+        { content: [itemAdded] },
+        { content: [block(0, "", "rs_1")] },
+        { content: [block(0, "First")] },
+        { content: [block(1, "", "rs_1")] },
+        { content: [block(1, "Second")] },
+      ],
+    ],
+    [
+      "additional_kwargs",
+      undefined,
+      [
+        kwargs([], "rs_1"),
+        kwargs([part(0, "")]),
+        kwargs([part(0, "First")]),
+        kwargs([part(1, "")]),
+        kwargs([part(1, "Second")]),
+      ],
+    ],
+    [
+      "additional_kwargs with content copies",
+      undefined,
+      [
+        kwargs([], "rs_1"),
+        kwargs([part(0, "")]),
+        {
+          content: [{ type: "reasoning", reasoning: "First", index: 0 }],
+          ...kwargs([part(0, "First")]),
+        },
+        kwargs([part(1, "")]),
+        {
+          content: [{ type: "reasoning", reasoning: "Second", index: 1 }],
+          ...kwargs([part(1, "Second")]),
+        },
+      ],
+    ],
+    [
+      "additional_kwargs with content copies without an index",
+      undefined,
+      [
+        kwargs([], "rs_1"),
+        kwargs([part(0, "")]),
+        {
+          content: [{ type: "reasoning", reasoning: "First" }],
+          ...kwargs([part(0, "First")]),
+        },
+        kwargs([part(1, "")]),
+        {
+          content: [{ type: "reasoning", reasoning: "Second" }],
+          ...kwargs([part(1, "Second")]),
+        },
+      ],
+    ],
+  ])("streams as one reasoning message (%s)", (_shape, itemId, chunks) => {
+    const { agent, events } = createAgent();
+    for (const chunk of [
+      ...chunks,
+      { content: [{ type: "text", text: "Answer", index: 1 }] },
+    ]) {
+      agent.handleSingleEvent(modelChunk(chunk));
+    }
+
+    const reasoning = events.filter((e) => e.type.startsWith("REASONING"));
+    expect(reasoning.map((e) => e.type)).toEqual([
+      EventType.REASONING_START,
+      EventType.REASONING_MESSAGE_START,
+      EventType.REASONING_MESSAGE_CONTENT,
+      EventType.REASONING_MESSAGE_CONTENT,
+      EventType.REASONING_MESSAGE_CONTENT,
+      EventType.REASONING_MESSAGE_END,
+      EventType.REASONING_END,
+    ]);
+    const messageId = reasoning[0].messageId;
+    expect(reasoning.every((e) => e.messageId === messageId)).toBe(true);
+    if (itemId) expect(messageId).toBe(itemId);
+
+    const [snapshot] = langchainMessagesToAgui([
+      {
+        type: "ai",
+        id: "msg-1",
+        content: [
+          {
+            type: "reasoning",
+            id: "rs_1",
+            summary: [part(0, "First"), part(1, "Second")],
+          },
+        ],
+      } as any,
+    ]);
+    expect(
+      reasoning
+        .filter((e) => e.type === EventType.REASONING_MESSAGE_CONTENT)
+        .map((e) => e.delta)
+        .join(""),
+    ).toBe(snapshot.content);
   });
 });
