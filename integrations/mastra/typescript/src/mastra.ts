@@ -2851,14 +2851,16 @@ export class MastraAgent extends AbstractAgent {
     // A sub-agent's memory work is not the run's.
     const surfaceOM = !lane && !!this.observationalMemory;
 
-    // Only CLIENT (frontend) tools stream their args live — they are the
-    // generative-UI tools that benefit from progressive rendering, and they
-    // never suspend or background. SERVER tools take the buffered path below so
-    // a following `tool-call-suspended` / `background-task-started` can still
-    // suppress the normal render (you cannot retract an already-emitted live
-    // arg stream). The bridge knows which tools are client tools because they
-    // arrive in `RunAgentInput.tools` (→ `clientTools`); server tools live on
-    // the Mastra agent and are absent from that set.
+    // Only CLIENT (frontend) tools stream their args live by default — they are
+    // the generative-UI tools that benefit from progressive rendering, and they
+    // never suspend or background. A SERVER tool takes the buffered path below
+    // unless `streamServerToolCalls` opts it in, so a following
+    // `tool-call-suspended` / `background-task-started` can still suppress the
+    // normal render (you cannot retract an already-emitted live arg stream). The
+    // bridge knows which tools are client tools because they arrive in
+    // `RunAgentInput.tools` (→ `clientTools`); server tools live on the Mastra
+    // agent and are absent from that set. Sub-agent calls are server-side yet
+    // stream live regardless (see `streamsLive` below).
     const isClientTool = (toolName?: string) =>
       !!toolName && clientToolNames.has(toolName);
 
@@ -2874,10 +2876,10 @@ export class MastraAgent extends AbstractAgent {
       isClientTool(toolName) ||
       ((this.streamServerToolCalls || !!lane) && !!toolName);
 
-    // Buffered path: a final `tool-call` with no preceding live delta
-    // stream is buffered here so a following tool-call-suspended /
-    // background-task-started can suppress it (and reuse its args). Tool calls
-    // that streamed deltas live are NOT buffered.
+    // Buffered path: a final `tool-call` for a call that does not stream live
+    // (no live deltas before it, and not streamed by `streamsLive`) is buffered
+    // here so a following tool-call-suspended / background-task-started can
+    // suppress it (and reuse its args). Live-streamed calls are NOT buffered.
     let pendingToolCall: {
       toolCallId: string;
       toolName: string;
@@ -3514,9 +3516,10 @@ export class MastraAgent extends AbstractAgent {
           break;
         }
         // Tool-call args stream incrementally: start → delta(s) → end → the
-        // final `tool-call`. For CLIENT tools we emit these live (progressive
-        // render). For SERVER tools we ignore the delta chunks and buffer the
-        // final `tool-call` (below) so it stays suppressible.
+        // final `tool-call`. Calls that stream live — client tools, server
+        // tools under `streamServerToolCalls`, sub-agent calls — are emitted as
+        // their deltas arrive. Everything else is buffered at the final
+        // `tool-call` (below) so it stays suppressible.
         case "tool-call-input-streaming-start": {
           // A new tool call begins: flush any prior buffered call.
           flush();
@@ -3617,9 +3620,20 @@ export class MastraAgent extends AbstractAgent {
             endStreamedToolCall(toolCallId);
             break;
           }
-          // Server tool (or a client tool that emitted no deltas): buffer so a
-          // following tool-call-suspended / background-task-started can suppress
-          // it and reuse its args, matching the pre-streaming behavior.
+          // A server tool can also arrive assembled, with no input-streaming-
+          // start / deltas to open it above (the model sent the whole call in
+          // one chunk). Emit it now: only its result waits for execution.
+          // Client tools keep buffering — their call stays suppressible.
+          if (toolCallId && !isClientTool(toolName) && streamsLive(toolName)) {
+            flush();
+            emitReplayedToolCall(toolCallId, toolName, args);
+            streamedToolCallArgs.set(toolCallId, args);
+            break;
+          }
+          // Everything else — a server tool whose live streaming is off, or a
+          // client tool that emitted no deltas: buffer so a following
+          // tool-call-suspended / background-task-started can suppress it and
+          // reuse its args, matching the pre-streaming behavior.
           flush();
           pendingToolCall = { toolCallId, toolName, args };
           break;
