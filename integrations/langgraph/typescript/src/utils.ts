@@ -1845,12 +1845,17 @@ export function resolveMessageContent(
   }
 
   if (Array.isArray(content) && content.length) {
-    // `c?.type`, not `c.type`: this array is whatever the graph put on the
-    // message, and a `null` entry in it would throw out of `find` — aborting
-    // the conversion of the whole message list rather than skipping the entry
-    // and finding the text block that follows it.
-    const contentText = content.find((c) => c?.type === "text")?.text;
-    return contentText ?? null;
+    const text: string[] = [];
+    for (const block of content) {
+      if (
+        block?.type === "text" &&
+        !("thought" in block && block.thought === true) &&
+        typeof block.text === "string"
+      ) {
+        text.push(block.text);
+      }
+    }
+    return text.length ? text.join("") : null;
   }
 
   return null;

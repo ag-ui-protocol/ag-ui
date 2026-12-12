@@ -154,6 +154,100 @@ async function runUntilStreamError(
 }
 
 describe("load-dependent stream ordering", () => {
+  it("keeps all streamed text in the final checkpoint snapshot", async () => {
+    const agent = createAgent({ emitRawEvents: false });
+    agent.assistant = TEST_ASSISTANT;
+    const content = [
+      { type: "text" as const, text: "Let me look. " },
+      { type: "text" as const, text: "The status is OK." },
+    ];
+    const history: LangGraphMessage[] = [
+      { id: "s", type: "system", content },
+      { id: "u", type: "human", content: "Status?" },
+    ];
+    const checkpoint = threadState({
+      messages: [
+        ...history,
+        { id: "a", type: "ai", content },
+        {
+          id: "t",
+          type: "tool",
+          content,
+          tool_call_id: "call",
+          status: "error",
+          artifact: { detail: 42 },
+        },
+      ],
+    });
+    async function* streamResponse() {
+      for (const block of content) {
+        yield eventChunk(
+          "on_chat_model_stream",
+          { langgraph_node: "model" },
+          {
+            chunk: {
+              id: "a",
+              content: [block],
+              tool_call_chunks: [],
+              response_metadata: {},
+            },
+          },
+        );
+      }
+    }
+    vi.spyOn(agent, "prepareStream").mockResolvedValue({
+      streamResponse: streamResponse(),
+      state: threadState({ messages: history }),
+    });
+    vi.spyOn(agent.client.threads, "getState").mockResolvedValue(checkpoint);
+    const events: ProcessedEvents[] = [];
+    await new Promise<void>((resolve, reject) => {
+      agent
+        .run({
+          threadId: "thread-1",
+          runId: "run-1",
+          state: {},
+          messages: [],
+          tools: [],
+          context: [],
+          forwardedProps: {},
+        })
+        .subscribe({
+          next: (event) => events.push(event),
+          error: reject,
+          complete: resolve,
+        });
+    });
+    const deltas = events.filter(
+      (event) => event.type === EventType.TEXT_MESSAGE_CONTENT,
+    );
+    expect(deltas.map((event) => event.delta)).toEqual([
+      "Let me look. ",
+      "The status is OK.",
+    ]);
+    expect(deltas.map((event) => event.messageId)).toEqual(["a", "a"]);
+    const snapshot = events
+      .filter((event) => event.type === EventType.MESSAGES_SNAPSHOT)
+      .at(-1)!;
+    expect(snapshot.messages.map((message) => message.id)).toEqual([
+      "s",
+      "u",
+      "a",
+      "t",
+    ]);
+    expect(snapshot.messages[2].content).toBe(
+      deltas.map((event) => event.delta).join(""),
+    );
+    expect(snapshot.messages[0].content).toBe(snapshot.messages[2].content);
+    expect(snapshot.messages[3]).toMatchObject({
+      content: snapshot.messages[2].content,
+      toolCallId: "call",
+      error: "error",
+      metadata: { langgraph: { artifact: { detail: 42 } } },
+    });
+    expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+  });
+
   it("does not let a late ignored messages tuple trigger a state snapshot", async () => {
     const agent = createAgent();
     const state = threadState({ messages: [] });

@@ -1890,8 +1890,14 @@ def resolve_message_content(content: Any) -> str | None:
         return content
 
     if isinstance(content, list) and content:
-        content_text = next((c.get("text") for c in content if isinstance(c, dict) and c.get("type") == "text"), None)
-        return content_text
+        text = [
+            block["text"] for block in content
+            if isinstance(block, dict)
+            and block.get("type") == "text"
+            and block.get("thought") is not True
+            and isinstance(block.get("text"), str)
+        ]
+        return "".join(text) if text else None
 
     return None
 

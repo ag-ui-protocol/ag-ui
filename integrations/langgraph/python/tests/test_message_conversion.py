@@ -3,10 +3,14 @@ import unittest
 import json
 import pytest
 from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage, ToolMessage
 
 from ag_ui.core import (
+    EventType,
+    RunAgentInput,
     UserMessage as AGUIUserMessage,
     AssistantMessage as AGUIAssistantMessage,
     SystemMessage as AGUISystemMessage,
@@ -24,7 +28,138 @@ from ag_ui_langgraph.utils import (
     agui_messages_to_langchain,
     langchain_messages_to_agui,
     normalize_tool_content,
+    resolve_message_content,
 )
+from ag_ui_langgraph import LangGraphAgent
+
+
+class TestTextBlocks(unittest.TestCase):
+    def test_content_and_empty_values(self):
+        cases = [
+            ("plain", "plain"),
+            ("", ""),
+            (None, None),
+            ([], None),
+            ([{"type": "text", "text": "one"}], "one"),
+            ([{"type": "text", "text": ""}], ""),
+            ([{"type": "text", "text": ""}, {"type": "text", "text": "later"}], "later"),
+            ([{"type": "text", "text": "sta"}, {"type": "text", "text": "tus"}], "status"),
+            ([{"type": "image_url", "image_url": "image"}], None),
+            ([None, "ignored", {"type": "text"}, {"type": "text", "text": 7}], None),
+            ([{"type": "text", "text": "private", "thought": True}], None),
+            ([{"type": "text", "text": "visible", "thought": False}], "visible"),
+            ([{"type": "text", "text": "visible", "thought": "true"}], "visible"),
+        ]
+        for content, expected in cases:
+            with self.subTest(content=content):
+                self.assertEqual(resolve_message_content(content), expected)
+
+    def test_shared_message_callers_join_text_and_preserve_metadata(self):
+        blocks = [{"type": "text", "text": "Let me look. "}, {"type": "text", "text": "The status is OK."}]
+        messages = [
+            SystemMessage(id="system", content=blocks),
+            AIMessage(id="assistant", content=blocks, tool_calls=[{"id": "call", "name": "check", "args": {}}]),
+            ToolMessage(id="tool", content=blocks, tool_call_id="call", status="error", artifact={"detail": 42}),
+        ]
+        converted = langchain_messages_to_agui(messages)
+        self.assertEqual([message.id for message in converted], ["system", "assistant", "tool"])
+        self.assertEqual([message.content for message in converted], ["Let me look. The status is OK."] * 3)
+        self.assertEqual(converted[1].tool_calls[0].id, "call")
+        self.assertEqual(converted[2].tool_call_id, "call")
+        self.assertEqual(converted[2].error, "error")
+        self.assertEqual(converted[2].metadata, {"langgraph": {"artifact": {"detail": 42}}})
+
+    def test_malformed_and_reasoning_blocks_do_not_hide_later_text(self):
+        message = AIMessage(id="assistant", content=[
+            {"type": "text", "text": None},
+            {"type": "text", "text": " Let "},
+            {"type": "text", "text": "private", "thought": True},
+            {"type": "reasoning", "id": "reason", "summary": [{"type": "summary_text", "text": "Separate reasoning"}]},
+            {"type": "text", "text": ["invalid"]},
+            {"type": "image_url", "image_url": {"url": "https://example.com/image.png"}},
+            {"type": "text", "text": "me\nlook. "},
+        ])
+        converted = langchain_messages_to_agui([message])
+        self.assertEqual([item.role for item in converted], ["reasoning", "assistant"])
+        self.assertEqual(converted[0].content, "Separate reasoning")
+        self.assertEqual(converted[1].content, " Let me\nlook. ")
+        self.assertEqual(converted[1].id, "assistant")
+
+    def test_snapshot_empty_fallbacks(self):
+        for content in ("", [], [{"type": "text", "text": ""}], [{"type": "image_url", "image_url": "image"}]):
+            with self.subTest(content=content):
+                messages = [SystemMessage(id="s", content=content), AIMessage(id="a", content=content),
+                            ToolMessage(id="t", content=content, tool_call_id="call")]
+                self.assertEqual([m.content for m in langchain_messages_to_agui(messages)], ["", "", ""])
+
+    def test_human_multimodal_blocks_stay_separate(self):
+        converted = langchain_messages_to_agui([HumanMessage(id="user", content=[
+            {"type": "text", "text": "Before "},
+            {"type": "image_url", "image_url": {"url": "https://example.com/image.png"}},
+            {"type": "text", "text": "after"},
+        ])])[0]
+        self.assertEqual([part.type for part in converted.content], ["text", "image", "text"])
+        self.assertEqual([converted.content[0].text, converted.content[2].text], ["Before ", "after"])
+
+
+class TestTextBlockSnapshots(unittest.IsolatedAsyncioTestCase):
+    async def test_streamed_text_matches_final_checkpoint_snapshot(self):
+        from langgraph.graph.state import CompiledStateGraph
+
+        blocks = [{"type": "text", "text": "Let me look. "}, {"type": "text", "text": "The status is OK."}]
+        history = [SystemMessage(id="s", content=blocks), HumanMessage(id="u", content="Status?")]
+        checkpoint = history + [AIMessage(id="a", content=blocks), ToolMessage(
+            id="t", content=blocks, tool_call_id="call", status="error", artifact={"detail": 42},
+        )]
+        graph = MagicMock(spec=CompiledStateGraph)
+        graph.config_specs = []
+        graph.nodes = {}
+        graph.aget_state = AsyncMock(return_value=SimpleNamespace(
+            values={"messages": checkpoint}, tasks=[], next=[], metadata={"writes": {}},
+        ))
+        agent = LangGraphAgent(name="test", graph=graph, emit_raw_events=False)
+
+        async def stream():
+            for block in blocks:
+                yield {"event": "on_chat_model_stream", "metadata": {"langgraph_node": "model"}, "data": {
+                    "chunk": {"id": "a", "content": [block], "tool_call_chunks": [], "response_metadata": {}},
+                }}
+
+        prepared = {"state": {"messages": history}, "stream": stream(), "config": {"configurable": {"thread_id": "thread"}}}
+        with patch.object(agent, "prepare_stream", AsyncMock(return_value=prepared)):
+            events = [event async for event in agent._handle_stream_events(RunAgentInput(
+                thread_id="thread", run_id="run", messages=[], state={}, tools=[], context=[], forwarded_props={},
+            ))]
+
+        deltas = [e for e in events if e.type == EventType.TEXT_MESSAGE_CONTENT]
+        self.assertEqual([e.delta for e in deltas], ["Let me look. ", "The status is OK."])
+        self.assertEqual([e.message_id for e in deltas], ["a", "a"])
+        snapshot = [e for e in events if e.type == EventType.MESSAGES_SNAPSHOT][-1]
+        self.assertEqual([m.id for m in snapshot.messages], ["s", "u", "a", "t"])
+        self.assertEqual(snapshot.messages[2].content, "".join(e.delta for e in deltas))
+        self.assertEqual(snapshot.messages[0].content, snapshot.messages[2].content)
+        self.assertEqual(snapshot.messages[3].content, snapshot.messages[2].content)
+        self.assertEqual(snapshot.messages[3].tool_call_id, "call")
+        self.assertEqual(snapshot.messages[3].error, "error")
+        self.assertEqual(snapshot.messages[3].metadata, {"langgraph": {"artifact": {"detail": 42}}})
+        self.assertEqual(events[-1].type, EventType.RUN_FINISHED)
+
+    async def test_multi_block_chunk_and_empty_chunk_behavior(self):
+        agent = LangGraphAgent(name="test", graph=MagicMock())
+        agent.active_run = {"id": "run", "node_name": "model", "has_function_streaming": False}
+        events = []
+        for content in ([{"type": "text", "text": "sta"}, {"type": "text", "text": "tus"}], "", None):
+            emitted = [event async for event in agent._handle_single_event({
+                "event": "on_chat_model_stream", "metadata": {}, "data": {
+                    "chunk": {"id": "a", "content": content, "tool_call_chunks": [], "response_metadata": {}},
+                },
+            }, {})]
+            if content == "":
+                self.assertEqual(emitted, [])
+                self.assertIsNotNone(agent.get_message_in_progress("run"))
+            events.extend(emitted)
+        self.assertEqual([e.type for e in events], [EventType.TEXT_MESSAGE_START, EventType.TEXT_MESSAGE_CONTENT, EventType.TEXT_MESSAGE_END])
+        self.assertEqual(events[1].delta, "status")
 
 
 class TestAguiMessagesToLangchain(unittest.TestCase):
