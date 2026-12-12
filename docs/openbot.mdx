@@ -8,124 +8,55 @@ import { OpenBotCard } from "/snippets/openbot-card.jsx";
 
 <OpenBotCard variant="page" />
 
-## What OpenBot is
-
-AG-UI connects an agent to the application people use. OpenBot is that
-application, built as an **organization meta harness**. It runs your agent,
-whatever harness you built it on, and gives it what it needs to work for every
-person and team in a company.
+OpenBot runs the AG-UI agent you already built, on any framework, and gives it
+what it needs to work for every person and team in a company. Each Bot can
+also have its own custom and generative UI, like a business intelligence Bot
+that answers with dashboards and charts.
 
 <CardGroup cols={2}>
   <Card title="Authenticated tools per user" icon="key">
-    Tools act with each person's own access, through tokens minted on behalf of
-    the signed-in user.
+    Tools act with each person's own access.
   </Card>
   <Card title="Persistent computer per user and Bot" icon="computer">
-    A private sandbox with a browser, a shell and files, which keeps its state
-    from one task to the next.
+    A private sandbox that keeps its state.
   </Card>
   <Card title="Learning per Bot" icon="graduation-cap">
-    Each Bot learns from its chats and from people's work in the browser, and
-    you can teach it directly. A person approves what it learns.
+    Learns from chats and browser work, or when you teach it.
   </Card>
   <Card title="Sharing across the organization" icon="users">
-    Share Bots with your team and work with them together. Shared Bots are a
-    team feature, not part of the free local version.
+    Shared Bots for your team, on team plans.
   </Card>
   <Card title="Open source, embeddable front end" icon="code">
-    The front end is MIT-licensed, and you can embed it in any application
-    your people already use.
+    MIT-licensed. Embed it in any application.
   </Card>
   <Card title="Your own SSO and SAML" icon="shield-check">
-    People sign in through your identity provider, with SCIM provisioning.
-    Part of OpenBot Cloud and OpenBot for Business.
+    With SCIM, on OpenBot Cloud and for Business.
   </Card>
   <Card title="Routines and triggers" icon="clock">
-    Run a Bot on a schedule, or when something happens, like a new email.
+    Run a Bot on a schedule or when something happens.
   </Card>
   <Card title="Proactivity" icon="bolt">
-    A Bot watches what keeps changing and raises what needs you, without being
-    asked.
+    Bots raise what needs you, without being asked.
   </Card>
 </CardGroup>
 
-**Where people use it.** On the web and on the Mac and Windows desktop apps.
-iOS, Android, Slack and Microsoft Teams are in early access.
+Web, Mac and Windows today. iOS, Android, Slack and Microsoft Teams are in early
+access. To connect your agent, open **Bots → New Bot → Connect a custom agent**
+in OpenBot and enter its AG-UI endpoint.
 
-OpenBot is built by CopilotKit, the team that created AG-UI, and it speaks
-AG-UI end to end. Any agent served at an AG-UI endpoint can run in it as a Bot,
-whatever framework it was built with.
-
-## Why it matters if you build on AG-UI
-
-**You keep your agent.** Its prompts, tools and orchestration stay where they
-are. OpenBot connects to the agent over AG-UI. It does not replace it.
-
-**You get the whole harness around it.** Sign-in, each person's access, their
-computers, learning, sharing and schedules come with OpenBot. Your agent's
-streaming, tool activity and requests for input are AG-UI events, so they work
-there with nothing to build.
-
-**Each Bot can have its own UI.** Bring custom and generative UI per Bot. A
-business intelligence Bot, for example, can run on a harness tuned for
-analytics and answer with dashboards and charts drawn as generative UI.
-
-**Your users get one place for their agents.** Your agent sits next to
-OpenBot's built-in Bots, wherever your users open OpenBot.
-
-## Connect your agent
-
-<Steps>
-  <Step title="Serve your agent over AG-UI">
-    Run your agent at an AG-UI endpoint that OpenBot can reach. If you built it
-    with a framework that has an [AG-UI integration](/integrations), the
-    integration already does this. To write one by hand, see
-    [Build a server](/quickstart/server).
-  </Step>
-  <Step title="Add it as a Bot">
-    In OpenBot, open **Bots → New Bot** and choose **Connect a custom agent**.
-    Enter the agent's address and, if it needs one, a key. OpenBot stores the
-    key write-only and sends it as the authorization header.
-  </Step>
-  <Step title="Try a small task">
-    Give the Bot something short and check that its responses and tool activity
-    come through.
-  </Step>
-</Steps>
-
-<Note>
-  If you self-host OpenBot and your agent runs at a private address, add its
-  host to `AGENT_ENDPOINT_ALLOWED_HOSTS`. See the
-  [configuration guide](https://github.com/CopilotKit/OpenBot/blob/main/docs/configuration.md).
-</Note>
-
-## Run it your way
-
-OpenBot is open source and free to run on your own computer. To bring it to a
-team, OpenBot for Business adds a shared workspace that you self-host in your
-own cloud, with the models of your choice, SSO, and an audit trail and policy
-checks on every action.
-
-<CardGroup cols={3}>
+<CardGroup cols={2}>
   <Card
-    title="Get OpenBot"
-    icon="download"
+    title="Explore OpenBot"
+    icon="arrow-up-right"
     href="https://open.bot/builders?utm_source=ag-ui-docs&utm_medium=referral&utm_campaign=openbot&utm_content=openbot-page-get"
   >
-    Download it, or run it from source.
-  </Card>
-  <Card
-    title="Source on GitHub"
-    icon="github"
-    href="https://github.com/CopilotKit/OpenBot"
-  >
-    Read the code, file issues, and contribute.
+    Features, downloads and setup on open.bot.
   </Card>
   <Card
     title="OpenBot for Business"
     icon="building"
     href="https://open.bot/business?utm_source=ag-ui-docs&utm_medium=referral&utm_campaign=openbot&utm_content=openbot-page-business"
   >
-    Self-host it for your team.
+    Self-host it for your company.
   </Card>
 </CardGroup>
