@@ -149,6 +149,17 @@ channel is per-task, not per-interrupt). The shape your graph receives:
 - **Multiple entries** (parallel interrupts) → `interrupt()` returns
   `{"__agui_resume_map__": { interruptId: {status, payload}, ... }}`.
 
+`ResumeEntry.metadata` reaches the graph too. The cancelled sentinel and
+each entry of the resume map gain a `metadata` key whenever the client
+sent one. A single `resolved` entry is the bare payload, so its metadata
+is only delivered when you opt in:
+
+```python
+agent = LangGraphAgent(name="agent", graph=graph, resume_metadata=True)
+# interrupt() now returns, for a single resolved entry:
+# {"status": "resolved", "payload": <payload>, "metadata": <metadata or None>}
+```
+
 These sentinels live in the AG-UI integration only — they do **not**
 leak into transport-level events.
 

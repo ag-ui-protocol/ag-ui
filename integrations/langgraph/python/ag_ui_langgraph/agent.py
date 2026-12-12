@@ -790,7 +790,7 @@ class PreparedStream(TypedDict):
     events_to_dispatch: NotRequired[Optional[List[ProcessedEvents]]]
 
 class LangGraphAgent:
-    def __init__(self, *, name: str, graph: CompiledStateGraph, description: Optional[str] = None, config:  Union[Optional[RunnableConfig], dict] = None, enable_legacy_on_interrupt_event: bool = True, emit_interrupt_outcome: bool = False, emit_raw_events: bool = True, emit_subagent_events: Optional[bool] = None, subagent_visibility: Optional[str] = None):
+    def __init__(self, *, name: str, graph: CompiledStateGraph, description: Optional[str] = None, config:  Union[Optional[RunnableConfig], dict] = None, enable_legacy_on_interrupt_event: bool = True, emit_interrupt_outcome: bool = False, emit_raw_events: bool = True, emit_subagent_events: Optional[bool] = None, subagent_visibility: Optional[str] = None, resume_metadata: bool = False):
         self.name = name
         self.description = description
         self.graph = graph
@@ -813,6 +813,13 @@ class LangGraphAgent:
         # working until they adopt RunAgentInput.resume[] (the structured outcome
         # makes them stop sending a resume directive). See _emit_interrupt_finish.
         self.emit_interrupt_outcome = emit_interrupt_outcome
+        # Opt-in: hand ``ResumeEntry.metadata`` to the graph for a single resolved
+        # entry. Default False, because that entry reaches ``interrupt()`` as the
+        # bare payload and graphs depend on it; wrapping it would break them. The
+        # dict-shaped resume values (the cancelled sentinel and the multi-entry
+        # map) carry ``metadata`` whenever the client sent one, flag or no flag,
+        # since a new key there is additive. See _build_command_from_agui_resume.
+        self.resume_metadata = resume_metadata
         # Opt-in: emit the subagent protocol surface. OFF by default, because a client
         # cannot be protected from it after the fact. An @ag-ui/client at or below
         # 0.0.57 validates every event against a discriminated union AS IT COMES OFF THE
@@ -893,6 +900,7 @@ class LangGraphAgent:
         flag_defaults = {
             "enable_legacy_on_interrupt_event": (self.enable_legacy_on_interrupt_event, True),
             "emit_interrupt_outcome": (self.emit_interrupt_outcome, False),
+            "resume_metadata": (self.resume_metadata, False),
             "emit_raw_events": (self.emit_raw_events, True),
         }
         if self.subagent_visibility == SUBAGENT_VISIBILITY_HIDDEN:
@@ -3566,24 +3574,52 @@ class LangGraphAgent:
 
         Default implementation: single-resolved → payload, single-cancelled
         → sentinel dict, multiple → __agui_resume_map__ sentinel.
+
+        ``ResumeEntry.metadata`` (the protocol's place for, e.g., a signature
+        over the human decision) rides along as a ``metadata`` key on the
+        dict-shaped values whenever the client sent one. The single resolved
+        entry is the bare payload, so there is nowhere to put it without
+        changing the shape graphs already consume: it is carried only when
+        the agent was built with ``resume_metadata=True``, as
+        ``{"status": "resolved", "payload": ..., "metadata": ...}``.
         """
+        def with_metadata(value: dict, e) -> dict:
+            metadata = getattr(e, "metadata", None)
+            if metadata is not None:
+                value["metadata"] = metadata
+            return value
+
         if len(entries) == 1:
             e = entries[0]
             if e.status == "resolved":
+                if getattr(self, "resume_metadata", False):
+                    return Command(
+                        resume={
+                            "status": e.status,
+                            "payload": e.payload,
+                            "metadata": getattr(e, "metadata", None),
+                        }
+                    )
                 return Command(resume=e.payload)
             return Command(
-                resume={
-                    DEFAULT_RESUME_SENTINEL_CANCELLED: True,
-                    "interrupt_id": e.interrupt_id,
-                }
+                resume=with_metadata(
+                    {
+                        DEFAULT_RESUME_SENTINEL_CANCELLED: True,
+                        "interrupt_id": e.interrupt_id,
+                    },
+                    e,
+                )
             )
         return Command(
             resume={
                 DEFAULT_RESUME_SENTINEL_MAP: {
-                    e.interrupt_id: {
-                        "status": e.status,
-                        "payload": e.payload,
-                    }
+                    e.interrupt_id: with_metadata(
+                        {
+                            "status": e.status,
+                            "payload": e.payload,
+                        },
+                        e,
+                    )
                     for e in entries
                 }
             }
