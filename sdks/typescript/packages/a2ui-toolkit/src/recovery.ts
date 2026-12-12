@@ -12,6 +12,7 @@
  */
 import {
   validateA2UIComponents,
+  type A2UIValidateHook,
   type A2UIValidationCatalog,
   type A2UIValidationError,
 } from "./validate";
@@ -51,6 +52,14 @@ export interface RunA2UIRecoveryInput {
   basePrompt: string;
   /** Inline catalog for semantic validation; omit for structural-only. */
   catalog?: A2UIValidationCatalog;
+  /**
+   * Extra check run after the built-in checks pass; its errors are fed back to
+   * the sub-agent like built-in ones. Pass the SAME hook the host gives the
+   * middleware: a hook that reads only `components` gives the same verdict in
+   * both (the paint gate passes `data` as `undefined`). See
+   * `ValidateA2UIInput.validate`.
+   */
+  validate?: A2UIValidateHook;
   config?: A2UIRecoveryConfig;
   /**
    * Run the sub-agent once with `prompt` (already augmented with prior errors on
@@ -129,7 +138,7 @@ export async function runA2UIGenerationWithRecovery(
       args.data && typeof args.data === "object" && !Array.isArray(args.data)
         ? (args.data as Record<string, unknown>)
         : {};
-    const result = validateA2UIComponents({ components, data, catalog: input.catalog });
+    const result = validateA2UIComponents({ components, data, catalog: input.catalog, validate: input.validate });
     const record: A2UIAttemptRecord = { attempt, ok: result.valid, errors: result.errors };
     attempts.push(record);
     input.onAttempt?.(record);

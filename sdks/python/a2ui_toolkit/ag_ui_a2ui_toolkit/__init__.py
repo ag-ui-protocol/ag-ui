@@ -49,6 +49,7 @@ __all__ = [
     # Error-recovery loop (OSS-162)
     "validate_a2ui_components",
     "A2UIValidationError",
+    "A2UIValidateHook",
     "ValidateA2UIResult",
     "MAX_A2UI_ATTEMPTS",
     "A2UI_RECOVERY_ACTIVITY_TYPE",
@@ -63,6 +64,7 @@ __all__ = [
 from .validate import (  # noqa: E402
     validate_a2ui_components,
     A2UIValidationError,
+    A2UIValidateHook,
     ValidateA2UIResult,
 )
 from .recovery import (  # noqa: E402

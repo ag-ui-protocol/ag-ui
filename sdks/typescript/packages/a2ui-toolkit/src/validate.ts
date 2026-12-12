@@ -24,7 +24,8 @@ export interface A2UIValidationError {
     | "missing_required_prop"
     | "unresolved_child"
     | "child_cycle"
-    | "unresolved_binding";
+    | "unresolved_binding"
+    | "custom_validation_failed";
   /** A JSON-pointer-ish locator, e.g. `components[2].component`. */
   path: string;
   /** Human/LLM-readable description (fed back to the sub-agent on retry). */
@@ -44,6 +45,38 @@ export interface A2UIValidationCatalog {
   components: Record<string, { required?: string[]; properties?: Record<string, unknown>; [k: string]: unknown }>;
 }
 
+/**
+ * One failure reported by a {@link ValidateA2UIInput.validate} hook. It becomes
+ * an error with code `"custom_validation_failed"` (built-in codes are reserved
+ * for the built-in checks, so other keys such as a renderer error's own `code`
+ * are ignored), at `path` when that is a non-empty string (e.g. a renderer's
+ * JSON pointer `/components/1/variant`, kept as is) and at `"components"`
+ * otherwise.
+ */
+export interface A2UIValidationIssue {
+  path?: string;
+  message: string;
+}
+
+/** What a {@link ValidateA2UIInput.validate} hook may return: nothing, `null` or an empty list accepts; any other value rejects. */
+export type A2UIValidateHookResult =
+  | string
+  | A2UIValidationIssue
+  | Array<string | A2UIValidationIssue>
+  | null
+  | undefined
+  | void;
+
+/** The component tree passed to a {@link ValidateA2UIInput.validate} hook. */
+export interface A2UIValidateHookInput {
+  components: Array<Record<string, unknown>>;
+  /** The data model; `undefined` where it is not known yet (e.g. the middleware's paint gate). */
+  data?: Record<string, unknown>;
+}
+
+/** A consumer-supplied check run after the built-in checks pass. */
+export type A2UIValidateHook = (input: A2UIValidateHookInput) => A2UIValidateHookResult;
+
 export interface ValidateA2UIInput {
   components: Array<Record<string, unknown>>;
   /** The surface's data model; used to resolve absolute binding paths. */
@@ -58,6 +91,21 @@ export interface ValidateA2UIInput {
    * full validation (bindings included) once the complete args arrive.
    */
   validateBindings?: boolean;
+  /**
+   * Extra check run only when every built-in check passes, e.g. prop values
+   * against a renderer's own catalog schemas, which the built-in checks do not
+   * cover. Return nothing, `null` or an empty list to accept. Any other value
+   * rejects: a message, an {@link A2UIValidationIssue}, or a list of either,
+   * each reported with code `custom_validation_failed`. An item without a
+   * non-empty string message (`""`, `false`, `{}`, a renderer error with an
+   * empty message) still rejects, with `A2UI validate hook reported an issue
+   * without a message`. A thrown error rejects with its message, so a renderer
+   * that throws on invalid input can be called as is. Must be synchronous: a
+   * returned promise (or a promise in the returned list) rejects with
+   * `validate must be synchronous`. May be called more than once for the same
+   * payload, so keep it free of side effects.
+   */
+  validate?: A2UIValidateHook;
 }
 
 /** Does `path` (absolute, e.g. `/items/0/name`) resolve in `data`? */
@@ -211,7 +259,62 @@ export function validateA2UIComponents(input: ValidateA2UIInput): ValidateA2UIRe
     errors.push({ code: "no_root", path: "components", message: "No component has id 'root'" });
   }
 
+  // Structural failures win: the hook only sees a tree the built-in checks accept.
+  if (errors.length === 0 && input.validate) {
+    // A loop, not push(...list): a very long list would overflow the call stack.
+    for (const error of runValidateHook(input.validate, { components, data })) errors.push(error);
+  }
+
   return { valid: errors.length === 0, errors };
+}
+
+/** Run a consumer hook, normalising its result (or throw) into validation errors. Fails closed. */
+function runValidateHook(validate: A2UIValidateHook, input: A2UIValidateHookInput): A2UIValidationError[] {
+  try {
+    return readValidateHook(validate, input);
+  } catch {
+    // A result that throws while it is read (a getter, a revoked Proxy) rejects
+    // too: the middleware calls this inside its event stream, where a throw
+    // ends the process instead of failing the call.
+    return [{ code: "custom_validation_failed", path: "components", message: "A2UI validate hook threw" }];
+  }
+}
+
+function readValidateHook(validate: A2UIValidateHook, input: A2UIValidateHookInput): A2UIValidationError[] {
+  let result: unknown;
+  try {
+    result = validate(input);
+  } catch (error) {
+    result = (error instanceof Error ? error.message : String(error)) || "A2UI validate hook threw";
+  }
+  // Only nothing or an empty list accepts. Every other value, and every list
+  // item, is one error, so an issue the hook got wrong still rejects.
+  // Array.from (not map) so a sparse array's holes are items too.
+  const issues = result == null ? [] : Array.isArray(result) ? result : [result];
+  return Array.from(issues, (issue: unknown): A2UIValidationError => {
+    try {
+      if (isThenable(issue)) {
+        // Keep a rejecting async hook (or list item) from surfacing as an unhandled rejection.
+        Promise.resolve(issue).catch(() => {});
+        issue = "validate must be synchronous";
+      }
+      const { path, message }: Record<string, unknown> = isObject(issue) ? issue : { message: issue };
+      return {
+        code: "custom_validation_failed", // built-in codes are reserved for the built-in checks
+        path: typeof path === "string" && path ? path : "components",
+        message:
+          typeof message === "string" && message ? message : "A2UI validate hook reported an issue without a message",
+      };
+    } catch {
+      // An item that throws while it is read rejects alone, so the items after
+      // it are still read and a later promise still gets its handler.
+      return { code: "custom_validation_failed", path: "components", message: "A2UI validate hook threw" };
+    }
+  });
+}
+
+function isThenable(v: unknown): v is PromiseLike<unknown> {
+  return typeof (v as PromiseLike<unknown> | null)?.then === "function";
 }
 
 /**

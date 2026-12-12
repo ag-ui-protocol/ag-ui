@@ -1,5 +1,5 @@
-import { describe, it, expect } from "vitest";
-import { validateA2UIComponents } from "../validate";
+import { describe, it, expect, vi } from "vitest";
+import { validateA2UIComponents, type A2UIValidateHook } from "../validate";
 
 // A minimal inline JSON-Schema catalog mirroring the middleware's
 // A2UIInlineCatalogSchema: components keyed by name, each a JSON Schema whose
@@ -342,5 +342,178 @@ describe("frontend allOf catalog constraints", () => {
       } } },
     });
     expect(result.errors).toEqual([{ code: "missing_required_prop", path: "components[0].label", message: "Component 'Metric' (index 0) is missing required prop 'label'" }]);
+  });
+});
+
+describe("validateA2UIComponents — validate hook", () => {
+  const text = (variant: string) => [{ id: "root", component: "Text", text: "Hi", variant }];
+
+  it("rejects with a string, mapped to custom_validation_failed at path 'components'", () => {
+    const result = validateA2UIComponents({ components: text("body1"), validate: () => "variant 'body1' is not allowed" });
+    expect(result).toEqual({
+      valid: false,
+      errors: [{ code: "custom_validation_failed", path: "components", message: "variant 'body1' is not allowed" }],
+    });
+  });
+
+  it("keeps the path of issue objects; the code is always custom_validation_failed", () => {
+    const result = validateA2UIComponents({
+      components: text("body1"),
+      validate: () => [
+        { path: "/components/0/variant", message: "Invalid enum value" },
+        { code: "missing_required_prop", message: "needs a label" },
+      ],
+    });
+    expect(result.errors).toEqual([
+      { code: "custom_validation_failed", path: "/components/0/variant", message: "Invalid enum value" },
+      { code: "custom_validation_failed", path: "components", message: "needs a label" },
+    ]);
+  });
+
+  it.each([
+    ["undefined", () => undefined],
+    ["null", () => null],
+    ["an empty list", () => []],
+  ])("passes when the hook returns %s", (_, validate) => {
+    expect(validateA2UIComponents({ components: text("body"), validate })).toEqual({ valid: true, errors: [] });
+  });
+
+  const NO_MESSAGE = "A2UI validate hook reported an issue without a message";
+  it.each([
+    ['""', "", "components", NO_MESSAGE],
+    ["false", false, "components", NO_MESSAGE],
+    ["0", 0, "components", NO_MESSAGE],
+    ["{}", {}, "components", NO_MESSAGE],
+    ["[{}]", [{}], "components", NO_MESSAGE],
+    ["[null]", [null], "components", NO_MESSAGE],
+    ["a sparse list", new Array(1), "components", NO_MESSAGE],
+    ['{ message: "" }', { message: "" }, "components", NO_MESSAGE],
+    ["{ message: 0 }", { message: 0 }, "components", NO_MESSAGE],
+    ["{ message: 42 }", { message: 42 }, "components", NO_MESSAGE],
+    ["{ path: 42 }", { path: 42, message: "m" }, "components", "m"],
+    ["a thenable that is not a Promise", { then: () => {} }, "components", "validate must be synchronous"],
+    [
+      "a renderer error without a message",
+      { code: "VALIDATION_FAILED", path: "/components/0/variant" },
+      "/components/0/variant",
+      NO_MESSAGE,
+    ],
+    ["a built-in code", { code: "no_root", message: "m" }, "components", "m"],
+    ['{ path: "" }', { path: "", message: "m" }, "components", "m"],
+    ["a returned Error", new Error("bad"), "components", "bad"],
+    [
+      "a returned Error with a path",
+      Object.assign(new Error("bad"), { path: "/components/0/variant" }),
+      "/components/0/variant",
+      "bad",
+    ],
+  ])("rejects, never accepts, when the hook returns %s", (_, returned, path, message) => {
+    const validate = (() => returned) as unknown as A2UIValidateHook;
+    expect(validateA2UIComponents({ components: text("body"), validate })).toEqual({
+      valid: false,
+      errors: [{ code: "custom_validation_failed", path, message }],
+    });
+  });
+
+  it("receives the components and data", () => {
+    const validate = vi.fn(() => undefined);
+    validateA2UIComponents({ components: text("body"), data: { a: 1 }, validate });
+    expect(validate).toHaveBeenCalledWith({ components: text("body"), data: { a: 1 } });
+  });
+
+  it("is not called when a built-in check fails", () => {
+    const validate = vi.fn(() => "never");
+    const result = validateA2UIComponents({ components: [{ id: "x", component: "Text" }], validate });
+    expect(validate).not.toHaveBeenCalled();
+    expect(result.errors.map((e) => e.code)).toEqual(["no_root"]);
+  });
+
+  it("rejects with the message of a thrown error", () => {
+    const result = validateA2UIComponents({
+      components: text("body"),
+      validate: () => {
+        throw new Error("Invalid enum value");
+      },
+    });
+    expect(result.errors).toEqual([{ code: "custom_validation_failed", path: "components", message: "Invalid enum value" }]);
+  });
+
+  // No spy on the promise: a spy on `then` would mark the rejection handled and
+  // hide a leak. Waiting a tick lets vitest report a leaked rejection, which
+  // fails the run and names the test.
+  const nextTick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it("rejects a hook that returns a promise, without an unhandled rejection", async () => {
+    const result = validateA2UIComponents({
+      components: text("body"),
+      validate: (() => Promise.reject(new Error("async"))) as unknown as A2UIValidateHook,
+    });
+    expect(result.errors).toEqual([
+      { code: "custom_validation_failed", path: "components", message: "validate must be synchronous" },
+    ]);
+    await nextTick();
+  });
+
+  it("rejects a promise in the returned list, without an unhandled rejection", async () => {
+    const result = validateA2UIComponents({
+      components: text("body"),
+      validate: (() => ["bad", Promise.reject(new Error("async"))]) as unknown as A2UIValidateHook,
+    });
+    expect(result.errors).toEqual([
+      { code: "custom_validation_failed", path: "components", message: "bad" },
+      { code: "custom_validation_failed", path: "components", message: "validate must be synchronous" },
+    ]);
+    await nextTick();
+  });
+
+  it("rejects, never throws, when the hook's result throws while it is read", () => {
+    const validate: A2UIValidateHook = () => ({
+      get message(): string {
+        throw new Error("getter");
+      },
+    });
+    expect(validateA2UIComponents({ components: text("body"), validate })).toEqual({
+      valid: false,
+      errors: [{ code: "custom_validation_failed", path: "components", message: "A2UI validate hook threw" }],
+    });
+  });
+
+  it.each([
+    [
+      "message",
+      {
+        get message(): string {
+          throw new Error("getter");
+        },
+      },
+    ],
+    [
+      "then",
+      {
+        get then(): unknown {
+          throw new Error("getter");
+        },
+      },
+    ],
+  ])("rejects an item whose %s throws on its own, still handling a later promise", async (_, unreadable) => {
+    const validate = (() => [unreadable, Promise.reject(new Error("async"))]) as unknown as A2UIValidateHook;
+    expect(validateA2UIComponents({ components: text("body"), validate }).errors).toEqual([
+      { code: "custom_validation_failed", path: "components", message: "A2UI validate hook threw" },
+      { code: "custom_validation_failed", path: "components", message: "validate must be synchronous" },
+    ]);
+    await nextTick();
+  });
+
+  it("returns a very long issue list without overflowing the call stack", () => {
+    const issues = Array.from({ length: 200_000 }, (_, i) => `issue ${i}`);
+    expect(validateA2UIComponents({ components: text("body"), validate: () => issues }).errors).toHaveLength(200_000);
+  });
+
+  it("reads a list that mixes messages and issues, one error per item", () => {
+    const validate: A2UIValidateHook = () => ["a", { path: "/components/0/variant", message: "b" }];
+    expect(validateA2UIComponents({ components: text("body"), validate }).errors).toEqual([
+      { code: "custom_validation_failed", path: "components", message: "a" },
+      { code: "custom_validation_failed", path: "/components/0/variant", message: "b" },
+    ]);
   });
 });
