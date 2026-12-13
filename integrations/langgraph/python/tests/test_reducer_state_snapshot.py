@@ -816,6 +816,24 @@ class TestReducerChannelEdgeCases(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshots[0]["items"], ["a", "b"])
         self.assertEqual(items, ["a"])
 
+    async def test_in_place_reducer_keeps_nested_input_values_intact(self):
+        def extend_first_group(left, right):
+            left[0].extend(right[0])
+            return left
+
+        agent = make_agent(emit_raw_events=False)
+        agent.graph.channels = _real_channels(groups=extend_first_group)
+        groups = [["a"]]
+
+        snapshots = await _snapshots(
+            agent,
+            [_chain_start("worker"), _chain_end("worker", {"groups": [["b"]]})],
+            state={"groups": groups},
+        )
+
+        self.assertEqual(snapshots[0]["groups"], [["a", "b"]])
+        self.assertEqual(groups, [["a"]])
+
 
 class TestNestedRunnablesOnARealGraph(unittest.IsolatedAsyncioTestCase):
     async def test_two_nested_lambdas_do_not_double_count(self):

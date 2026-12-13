@@ -2,7 +2,7 @@ import logging
 import re
 import uuid
 import json
-from copy import copy as shallow_copy, deepcopy
+from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Optional, List, Any, Union, AsyncGenerator, Generator, Literal, Dict, TypedDict
@@ -2154,11 +2154,9 @@ class LangGraphAgent:
                                 left = _channel_initial_value(reducer_channels[key])
                         if left is not _MISSING:
                             try:
-                                # A copy, so an in-place reducer (operator.iadd)
-                                # can't mutate a value the graph also holds.
-                                current_graph_state[key] = operator(
-                                    shallow_copy(left), value
-                                )
+                                # A reducer can mutate nested lists still shared
+                                # with the graph, even if the outer value is new.
+                                current_graph_state[key] = operator(deepcopy(left), value)
                                 continue
                             except Exception as exc:
                                 logger.warning(
