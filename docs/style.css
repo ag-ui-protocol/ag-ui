@@ -142,7 +142,7 @@ img[src$="/logo/dotnet.svg"] {
   flex-shrink: 0;
   background: url("/images/openbot-orb.svg") no-repeat center / contain;
 }
-#banner a {
+#banner a:not(.ob-banner-stars) {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -158,27 +158,27 @@ img[src$="/logo/dotnet.svg"] {
   -webkit-text-fill-color: #fff;
   transition: background-color 160ms ease-out;
 }
-#banner a::before {
+#banner a:not(.ob-banner-stars)::before {
   content: "";
   position: absolute;
   z-index: 1;
   inset: 0;
   cursor: pointer;
 }
-#banner:hover a {
+#banner:hover a:not(.ob-banner-stars) {
   background: rgba(255, 255, 255, 0.16);
 }
-#banner:hover a::after {
+#banner:hover a:not(.ob-banner-stars)::after {
   transform: translateX(2px);
 }
-#banner a::after {
+#banner a:not(.ob-banner-stars)::after {
   content: "→";
   transition: transform 160ms ease-out;
 }
-#banner a:hover {
+#banner a:not(.ob-banner-stars):hover {
   background: rgba(255, 255, 255, 0.16);
 }
-#banner a:hover::after {
+#banner a:not(.ob-banner-stars):hover::after {
   transform: translateX(2px);
 }
 #banner > button {
@@ -220,7 +220,7 @@ img[src$="/logo/dotnet.svg"] {
   #banner p::before { font-size: 13px; }
   #banner [data-streamdown="strong"] { gap: 8px; font-size: 17px; }
   #banner [data-streamdown="strong"]::before { width: 21px; height: 21px; }
-  #banner a {
+  #banner a:not(.ob-banner-stars) {
     height: 30px;
     padding: 0 14px;
     font-size: 13.5px;
@@ -244,10 +244,42 @@ img[src$="/logo/dotnet.svg"] {
   /* The strip is already new; on phones "New" only costs room on line 1. */
   #banner p::before { display: none; }
   #banner [data-streamdown="strong"] { order: -2; }
-  #banner a { order: -1; }
+  #banner a:not(.ob-banner-stars) { order: -1; }
 }
 @media (prefers-reduced-motion: reduce) {
-  #banner a, #banner a::after { transition: none; }
+  #banner a:not(.ob-banner-stars), #banner a:not(.ob-banner-stars)::after { transition: none; }
+}
+
+/* OpenBot's GitHub stars (added by openbot-stars.js after "Learn more"): a
+   gold star and the live count as plain text, linking to the repository. It
+   sits above the bar's cover, so it opens GitHub rather than the OpenBot page. */
+#banner .ob-banner-stars {
+  position: relative;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  text-decoration: none !important;
+  -webkit-text-fill-color: #d4d4d8;
+}
+#banner .ob-banner-stars::before {
+  content: "";
+  width: 13px;
+  height: 13px;
+  background: url("/images/star.svg") no-repeat center / contain;
+}
+#banner .ob-banner-stars:hover {
+  -webkit-text-fill-color: #fff;
+}
+@media (min-width: 641px) {
+  #banner .ob-banner-stars { font-size: 13.5px; }
+  #banner .ob-banner-stars::before { width: 14px; height: 14px; }
+}
+@media (max-width: 640px) {
+  #banner .ob-banner-stars { order: -1; }
 }
 
 /* OpenBot feature card (snippets/openbot-card.jsx), used on the introduction
@@ -565,4 +597,60 @@ img[src$="/logo/dotnet.svg"] {
 }
 @media (max-width: 640px) {
   .ob-caps ul { columns: 1; }
+}
+
+/* OpenBot page call to action (snippets/openbot-card.jsx, OpenBotActions):
+   one solid button to open.bot and, at the top, OpenBot's GitHub stars in
+   open.bot's style (gold star, count, "GitHub stars"). */
+.ob-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 20px;
+  margin: 20px 0 24px;
+}
+.ob-actions-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  padding: 0 18px;
+  border-radius: 999px;
+  background: #0e0e12;
+  color: #fff !important;
+  font-size: 14.5px;
+  font-weight: 500;
+  text-decoration: none !important;
+  border-bottom: 0 !important;
+  transition: background-color 160ms ease-out;
+}
+.ob-actions-button:hover { background: #2a2540; }
+.ob-actions-button .ob-card-arrow { transition: transform 160ms ease-out; }
+.ob-actions-button:hover .ob-card-arrow { transform: translateX(2px); }
+.dark .ob-actions-button { background: #f4f4f5; color: #0e0e12 !important; }
+.dark .ob-actions-button:hover { background: #fff; }
+.ob-actions-stars {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  text-decoration: none !important;
+  border-bottom: 0 !important;
+  color: inherit !important;
+}
+.ob-actions-stars::before {
+  content: attr(data-ob-stars);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 21px;
+  min-height: 15px;
+  background: url("/images/star.svg") no-repeat left center / 15px;
+  font-weight: 600;
+}
+.ob-actions-stars span { opacity: 0.65; }
+.ob-actions-stars:hover span { opacity: 1; text-decoration: underline; text-underline-offset: 3px; }
+@media (prefers-reduced-motion: reduce) {
+  .ob-actions-button, .ob-actions-button .ob-card-arrow { transition: none; }
 }

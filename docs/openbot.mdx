@@ -4,7 +4,9 @@ description: "An open agent workspace and organizational meta-harness for AG-UI 
 tag: "NEW"
 ---
 
-import { OpenBotCard } from "/snippets/openbot-card.jsx";
+import { OpenBotCard, OpenBotActions } from "/snippets/openbot-card.jsx";
+
+<OpenBotActions placement="openbot-page-top" stars />
 
 <OpenBotCard variant="page" />
 
@@ -77,26 +79,4 @@ OpenBot's built-in Bots, wherever your users open OpenBot.
 OpenBot is open source and free to run on your own computer. OpenBot for
 Business adds a shared workspace that you self-host in your own cloud.
 
-<CardGroup cols={3}>
-  <Card
-    title="Explore OpenBot"
-    icon="arrow-up-right"
-    href="https://open.bot/?utm_source=ag-ui-docs&utm_medium=referral&utm_campaign=openbot&utm_content=openbot-page-get"
-  >
-    Features and downloads on open.bot.
-  </Card>
-  <Card
-    title="Source on GitHub"
-    icon="github"
-    href="https://github.com/CopilotKit/OpenBot"
-  >
-    Read the code and contribute.
-  </Card>
-  <Card
-    title="OpenBot for Business"
-    icon="building"
-    href="https://open.bot/business?utm_source=ag-ui-docs&utm_medium=referral&utm_campaign=openbot&utm_content=openbot-page-business"
-  >
-    Self-host it for your company.
-  </Card>
-</CardGroup>
+<OpenBotActions placement="openbot-page-get" />

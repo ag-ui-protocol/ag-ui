@@ -1,0 +1,117 @@
+// OpenBot's GitHub star count, kept current from GitHub's API.
+//
+// Mintlify loads every .js file in the docs folder on every page. This one:
+//   - adds a star link to the OpenBot banner (docs.json "banner"), after
+//     "Learn more". The banner is markdown, so the link can't live there.
+//   - fills in the count on any element with data-ob-stars (the buttons on
+//     the OpenBot page, snippets/openbot-card.jsx).
+// The count is fetched once an hour per browser (cached in localStorage), so
+// visitors stay well inside GitHub's unauthenticated limit of 60 requests an
+// hour. If GitHub can't be reached, the link shows "GitHub" with no number.
+// React owns the banner and the page, so this script only sets attributes
+// on React's nodes and adds its one node to the banner; a MutationObserver
+// puts it back when Mintlify re-renders the banner on navigation.
+(function () {
+  try {
+    var REPO = "CopilotKit/OpenBot";
+    var URL = "https://github.com/" + REPO;
+    var KEY = "ob-stars-v1";
+    var TTL = 60 * 60 * 1000;
+    var stars = null;
+
+    // 15683 -> "15.7K", the format open.bot uses.
+    function format(n) {
+      try {
+        return new Intl.NumberFormat("en-US", {
+          notation: "compact",
+          minimumFractionDigits: n >= 1000 ? 1 : 0,
+          maximumFractionDigits: 1,
+        }).format(n);
+      } catch (_) {
+        return String(n);
+      }
+    }
+
+    function apply() {
+      try {
+        var banner = document.querySelector("#banner > div > p");
+        if (banner && !banner.querySelector(".ob-banner-stars")) {
+          var a = document.createElement("a");
+          a.className = "ob-banner-stars";
+          a.href = URL;
+          a.target = "_blank";
+          a.rel = "noopener";
+          a.textContent = "GitHub";
+          banner.appendChild(a);
+        }
+        var label = stars == null ? null : format(stars);
+        var b = document.querySelector(".ob-banner-stars");
+        if (b && label && b.textContent !== label) {
+          b.textContent = label;
+          b.setAttribute("aria-label", label + " GitHub stars for OpenBot");
+        }
+        var els = document.querySelectorAll("[data-ob-stars]");
+        for (var i = 0; i < els.length; i++) {
+          if (label && els[i].getAttribute("data-ob-stars") !== label) {
+            els[i].setAttribute("data-ob-stars", label);
+            els[i].setAttribute("aria-label", label + " GitHub stars for OpenBot");
+          }
+        }
+      } catch (_) {}
+    }
+
+    function load() {
+      try {
+        var saved = JSON.parse(localStorage.getItem(KEY) || "null");
+        if (saved && typeof saved.n === "number") {
+          stars = saved.n;
+          if (Date.now() - saved.t < TTL) return;
+        }
+      } catch (_) {}
+      try {
+        fetch("https://api.github.com/repos/" + REPO, {
+          headers: { Accept: "application/vnd.github+json" },
+        })
+          .then(function (r) {
+            return r.ok ? r.json() : null;
+          })
+          .then(function (j) {
+            if (!j || typeof j.stargazers_count !== "number" || j.stargazers_count <= 0) return;
+            stars = j.stargazers_count;
+            try {
+              localStorage.setItem(KEY, JSON.stringify({ n: stars, t: Date.now() }));
+            } catch (_) {}
+            apply();
+          })
+          .catch(function () {});
+      } catch (_) {}
+    }
+
+    var scheduled = false;
+    function schedule() {
+      if (scheduled) return;
+      scheduled = true;
+      requestAnimationFrame(function () {
+        scheduled = false;
+        apply();
+      });
+    }
+
+    function init() {
+      load();
+      apply();
+      try {
+        new MutationObserver(schedule).observe(document.body || document.documentElement, {
+          childList: true,
+          subtree: true,
+        });
+      } catch (_) {}
+    }
+
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", init);
+    } else {
+      init();
+    }
+  } catch (_) {}
+})();
