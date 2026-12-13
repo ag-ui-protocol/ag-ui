@@ -1,20 +1,24 @@
 // OpenBot's GitHub star count, kept current from GitHub's API.
 //
 // Mintlify loads every .js file in the docs folder on every page. This one:
-//   - adds a star link to the OpenBot banner (docs.json "banner"), after
-//     "Learn more". The banner is markdown, so the link can't live there.
+//   - adds the star count to the OpenBot banner (docs.json "banner"), after
+//     "Learn more". The banner is markdown, so it can't live there. It is
+//     plain text, not a link: like the rest of the bar it opens the OpenBot
+//     page, which then links out to GitHub (AGENTS.md: site-wide placements
+//     link to a docs page, not straight out).
 //   - fills in the count on any element with data-ob-stars (the buttons on
 //     the OpenBot page, snippets/openbot-card.jsx).
-// The count is fetched once an hour per browser (cached in localStorage), so
-// visitors stay well inside GitHub's unauthenticated limit of 60 requests an
-// hour. If GitHub can't be reached, the link shows "GitHub" with no number.
+// GitHub is asked at most once an hour per browser, whether or not it
+// answers (the attempt time is stored in localStorage), so visitors stay
+// well inside its unauthenticated limit of 60 requests an hour. If a refresh
+// fails, the last count GitHub gave stays on screen; a browser that has
+// never had one shows no number (banner: nothing, page: "GitHub stars").
 // React owns the banner and the page, so this script only sets attributes
 // on React's nodes and adds its one node to the banner; a MutationObserver
 // puts it back when Mintlify re-renders the banner on navigation.
 (function () {
   try {
     var REPO = "CopilotKit/OpenBot";
-    var URL = "https://github.com/" + REPO;
     var KEY = "ob-stars-v1";
     var TTL = 60 * 60 * 1000;
     var stars = null;
@@ -35,16 +39,12 @@
     function apply() {
       try {
         var banner = document.querySelector("#banner > div > p");
-        if (banner && !banner.querySelector(".ob-banner-stars")) {
-          var a = document.createElement("a");
+        var label = stars == null ? null : format(stars);
+        if (banner && label && !banner.querySelector(".ob-banner-stars")) {
+          var a = document.createElement("span");
           a.className = "ob-banner-stars";
-          a.href = URL;
-          a.target = "_blank";
-          a.rel = "noopener";
-          a.textContent = "GitHub";
           banner.appendChild(a);
         }
-        var label = stars == null ? null : format(stars);
         var b = document.querySelector(".ob-banner-stars");
         if (b && label && b.textContent !== label) {
           b.textContent = label;
@@ -63,10 +63,10 @@
     function load() {
       try {
         var saved = JSON.parse(localStorage.getItem(KEY) || "null");
-        if (saved && typeof saved.n === "number") {
-          stars = saved.n;
-          if (Date.now() - saved.t < TTL) return;
-        }
+        if (saved && typeof saved.n === "number") stars = saved.n;
+        if (saved && Date.now() - saved.t < TTL) return;
+        // Record the attempt first, so a failed request also waits an hour.
+        localStorage.setItem(KEY, JSON.stringify({ n: stars, t: Date.now() }));
       } catch (_) {}
       try {
         fetch("https://api.github.com/repos/" + REPO, {

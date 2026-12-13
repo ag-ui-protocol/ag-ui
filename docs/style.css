@@ -251,18 +251,15 @@ img[src$="/logo/dotnet.svg"] {
 }
 
 /* OpenBot's GitHub stars (added by openbot-stars.js after "Learn more"): a
-   gold star and the live count as plain text, linking to the repository. It
-   sits above the bar's cover, so it opens GitHub rather than the OpenBot page. */
+   gold star and the live count as plain text. It is not a link: like the rest
+   of the bar, clicking it opens the OpenBot page. */
 #banner .ob-banner-stars {
-  position: relative;
-  z-index: 2;
   display: inline-flex;
   align-items: center;
   gap: 5px;
   font-size: 12.5px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
-  text-decoration: none !important;
   -webkit-text-fill-color: #d4d4d8;
 }
 #banner .ob-banner-stars::before {
@@ -270,9 +267,6 @@ img[src$="/logo/dotnet.svg"] {
   width: 13px;
   height: 13px;
   background: url("/images/star.svg") no-repeat center / contain;
-}
-#banner .ob-banner-stars:hover {
-  -webkit-text-fill-color: #fff;
 }
 @media (min-width: 641px) {
   #banner .ob-banner-stars { font-size: 13.5px; }
