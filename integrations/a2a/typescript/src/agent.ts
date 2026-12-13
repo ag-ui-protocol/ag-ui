@@ -25,6 +25,7 @@ import type {
   SurfaceTracker,
 } from "./types";
 import { randomUUID } from "@ag-ui/client";
+import type { AgentCapabilities } from "@ag-ui/core";
 
 export interface A2AAgentConfig extends AgentConfig {
   a2aClient: A2AClient;
@@ -34,6 +35,16 @@ const EXTENSION_URI = "https://a2ui.org/a2a-extension/a2ui/v0.8";
 const A2A_UI_MIME_TYPE = "application/json+a2ui";
 
 export class A2AAgent extends AbstractAgent {
+  /**
+   * Declares this agent's framework. A host reads `identity.type` to tell
+   * which framework an agent runs on; a bundler can rename the class, so the
+   * class name cannot tell it. Other capabilities stay undeclared, which AG-UI
+   * reads as unknown, not as unsupported.
+   */
+  override async getCapabilities(): Promise<AgentCapabilities> {
+    return { identity: { type: "a2a" } };
+  }
+
   private readonly a2aClient: A2AClient;
   private readonly messageIdMap = new Map<string, string>();
 

@@ -7,6 +7,7 @@ import uuid
 import warnings
 from contextlib import aclosing
 from collections.abc import Sequence
+from inspect import isawaitable
 from typing import Any, Awaitable, Callable, Coroutine, List, Mapping, Optional
 
 from anyio import CancelScope
@@ -20,7 +21,7 @@ from ag_ui.core import (
     ToolMessage,
 )
 from ag_ui.encoder import EventEncoder
-from fastapi import APIRouter, FastAPI, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from google.adk.sessions.state import State as _ADKState
 from pydantic import BaseModel
@@ -39,7 +40,8 @@ from sse_starlette.sse import EventSourceResponse, ServerSentEvent
 
 from .adk_agent import ADKAgent
 from .event_translator import adk_events_to_messages
-from .session_manager import _is_processed_message_state_key
+from .run_guidance import without_reserved_context
+from .session_manager import CONTEXT_STATE_KEY, _is_processed_message_state_key
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +112,21 @@ def _session_read_error_response(thread_id: str) -> JSONResponse:
     )
 
 
+_NON_OBJECT_STATE_MESSAGE = "state must be a JSON object or null."
+
+
+class _NonObjectStateError(ValueError):
+    """``RunAgentInput.state`` is neither a JSON object nor null."""
+
+
+def _non_object_state_response() -> JSONResponse:
+    """Reject run state that is not a JSON object with a 422."""
+    return JSONResponse(
+        status_code=422,
+        content={"detail": _NON_OBJECT_STATE_MESSAGE},
+    )
+
+
 def _build_run_error(message: str, code: str) -> RunErrorEvent:
     """Construct a ``RunErrorEvent`` with the given message and code.
 
@@ -135,7 +152,19 @@ async def _merge_extractor_state(
     extractor at all, and a removal placed after those returns would never run
     for them. It also means any prefixed key still present once this returns
     came from ``extract_state_from_request``, which is server-side.
+
+    Raises:
+        _NonObjectStateError: ``state`` is not a JSON object or null.
+            ``RunAgentInput.state`` is typed ``Any``, so an array of
+            ``[key, value]`` pairs passes validation. The prefix check below
+            only reads object keys, and ``dict()`` on the array would rebuild
+            the prefixed keys later, so only an object (or null, for no
+            state) is accepted. Only the run endpoint can raise this:
+            ``/capabilities`` and ``/agents/state`` build their input with
+            ``state={}``.
     """
+    if input_data.state is not None and not isinstance(input_data.state, dict):
+        raise _NonObjectStateError(_NON_OBJECT_STATE_MESSAGE)
     existing_state = input_data.state if isinstance(input_data.state, dict) else {}
     scoped_key_count = sum(
         1
@@ -233,7 +262,9 @@ class _ClosingStreamingResponse(StreamingResponse):
                 await self.body_iterator.aclose()
 
 
-async def _sse_stream(agent: "ADKAgent", input_data: RunAgentInput):
+async def _sse_stream(
+    agent: "ADKAgent", input_data: RunAgentInput, *, trusted_guidance: bool = False
+):
     """Yield ``ServerSentEvent``s for an SSE consumer.
 
     Wire format is byte-identical to the pre-PR ``EventEncoder`` output: each
@@ -243,7 +274,12 @@ async def _sse_stream(agent: "ADKAgent", input_data: RunAgentInput):
     always sees a structured stream tail.
     """
     try:
-        async with aclosing(agent.run(input_data)) as events:
+        run = (
+            agent.run(input_data, trusted_guidance=True)
+            if trusted_guidance
+            else agent.run(input_data)
+        )
+        async with aclosing(run) as events:
             async for event in events:
                 try:
                     encoded = event.model_dump_json(by_alias=True)
@@ -285,7 +321,11 @@ async def _sse_stream(agent: "ADKAgent", input_data: RunAgentInput):
 
 
 async def _legacy_stream(
-    agent: "ADKAgent", input_data: RunAgentInput, encoder: EventEncoder
+    agent: "ADKAgent",
+    input_data: RunAgentInput,
+    encoder: EventEncoder,
+    *,
+    trusted_guidance: bool = False,
 ):
     """Yield encoded byte-strings for a non-SSE ``StreamingResponse`` consumer.
 
@@ -297,7 +337,12 @@ async def _legacy_stream(
     encoder later doesn't require a separate endpoint change.
     """
     try:
-        async with aclosing(agent.run(input_data)) as events:
+        run = (
+            agent.run(input_data, trusted_guidance=True)
+            if trusted_guidance
+            else agent.run(input_data)
+        )
+        async with aclosing(run) as events:
             async for event in events:
                 try:
                     encoded = encoder.encode(event)
@@ -385,17 +430,33 @@ def make_extract_headers(headers_to_extract: list[str]) -> Callable[[Request, Ru
         # Extract headers into state.headers if list provided
         if headers_to_extract:
             headers_dict = {}
+            configured_keys = set()
             for header_name in headers_to_extract:
+                state_key = _header_to_key(header_name)
+                configured_keys.add(state_key)
                 value = request.headers.get(header_name)
                 if value is not None:
-                    state_key = _header_to_key(header_name)
                     headers_dict[state_key] = value
 
-            if headers_dict:
-                existing_state = input_data.state if isinstance(input_data.state, dict) else {}
-                existing_headers = existing_state.get("headers", {}) if isinstance(existing_state.get("headers"), dict) else {}
-                # Client headers take precedence over extracted headers
-                merged_headers = {**headers_dict, **existing_headers}
+            existing_state = (
+                input_data.state if isinstance(input_data.state, dict) else {}
+            )
+            existing_headers = existing_state.get("headers")
+            if not isinstance(existing_headers, dict):
+                existing_headers = {}
+            # A configured header is the server's to set. The request header
+            # decides its key, and a value the run body put in
+            # ``state.headers`` under that key is dropped, also when the
+            # header is absent: extractors read identity from here
+            # (``user_id``, ``tenant_id``), so a body value that survived
+            # would let a client name another user.
+            client_headers = {
+                key: value
+                for key, value in existing_headers.items()
+                if key not in configured_keys
+            }
+            if headers_dict or len(client_headers) != len(existing_headers):
+                merged_headers = {**client_headers, **headers_dict}
                 merged_state = {**existing_state, "headers": merged_headers}
                 return merged_state
 
@@ -410,6 +471,9 @@ def add_adk_fastapi_endpoint(
     extract_headers: Optional[List[str]] = None,
     extract_state_from_request: Optional[Callable[[Request, RunAgentInput], Coroutine[dict[str,Any], Any, Any]]] = None,
     agent_resolver: Optional[AgentResolver] = None,
+    *,
+    authorize_guidance: Optional[Callable[[Request], bool | Awaitable[bool]]] = None,
+    trusted_ingress: bool = False,
     **kwargs: Any,
 ):
     """Add ADK middleware endpoint to FastAPI app.
@@ -426,11 +490,25 @@ def add_adk_fastapi_endpoint(
         agent_resolver: Optional async function that can select an ``ADKAgent``
             for the request after state extraction. Returning ``None`` uses
             the default agent.
+        authorize_guidance: Host authorization for run, capabilities, and state
+            requests. Return True to authorize instruction-level run guidance,
+            False for anonymous handling, or raise HTTPException to reject the
+            request. Takes precedence over ``trusted_ingress``.
+        trusted_ingress: Set only when deployment access controls restrict this
+            endpoint to authorized callers.
         **kwargs: Forwarded to ``app.post`` for the agent route (``name``,
             ``tags``, ``operation_id``, ``dependencies``, ``include_in_schema``,
-            ...). They do not apply to the other routes this helper registers,
+            ...). ``dependencies`` also guards ``/capabilities`` and
+            ``/agents/state``. The other kwargs apply to the agent route only,
             because values such as ``operation_id`` and ``name`` must stay
             unique per operation.
+
+            ``/agents/state`` is registered at a fixed path, and FastAPI uses
+            only the first registration of a path. If you call this helper
+            several times on one app, give every call the same
+            ``dependencies``. Otherwise the guard of the first call (or the
+            absence of a guard) applies to ``/agents/state`` for all agents.
+            The same applies to ``/capabilities`` when calls share a ``path``.
 
     Note:
         This function also adds an experimental POST /agents/state endpoint for
@@ -485,6 +563,22 @@ def add_adk_fastapi_endpoint(
 
     default_agent = agent
 
+    # Route dependencies are how applications attach authentication, so they
+    # must guard every route this helper registers, not only the agent route.
+    # Identity kwargs such as ``name`` and ``operation_id`` stay on the agent
+    # route because they must be unique per operation.
+    guard_kwargs: dict[str, Any] = {}
+    if "dependencies" in kwargs:
+        guard_kwargs["dependencies"] = kwargs["dependencies"]
+
+    async def guidance_is_trusted(request: Request) -> bool:
+        if authorize_guidance is None:
+            return trusted_ingress is True
+        authorized = authorize_guidance(request)
+        if isawaitable(authorized):
+            authorized = await authorized
+        return authorized is True
+
     @app.post(path, **kwargs)
     async def adk_endpoint(input_data: RunAgentInput, request: Request):
         """ADK middleware endpoint.
@@ -504,10 +598,17 @@ def add_adk_fastapi_endpoint(
           continue to work without keep-alive pings (which are SSE-specific).
         """
 
-        input_data = await _merge_extractor_state(input_data, request, extract_state_fn)
+        trusted = await guidance_is_trusted(request)
+        try:
+            input_data = await _merge_extractor_state(
+                input_data, request, extract_state_fn
+            )
+        except _NonObjectStateError:
+            return _non_object_state_response()
         agent = await _resolve_agent(
             default_agent, request, input_data, agent_resolver
         )
+        trusted = trusted and getattr(agent, "_enable_run_guidance", False) is True
 
         # ``EventEncoder`` types ``accept`` as ``str`` (not ``Optional[str]``);
         # pass an empty string when the client didn't send an ``Accept`` header
@@ -517,15 +618,17 @@ def add_adk_fastapi_endpoint(
         content_type = encoder.get_content_type()
 
         if content_type == "text/event-stream":
-            return _ClosingEventSourceResponse(_sse_stream(agent, input_data))
+            return _ClosingEventSourceResponse(
+                _sse_stream(agent, input_data, trusted_guidance=trusted)
+            )
         return _ClosingStreamingResponse(
-            _legacy_stream(agent, input_data, encoder),
+            _legacy_stream(agent, input_data, encoder, trusted_guidance=trusted),
             media_type=content_type,
         )
 
     capabilities_path = f"{path.rstrip('/')}/capabilities" if path != "/" else "/capabilities"
 
-    @app.get(capabilities_path)
+    @app.get(capabilities_path, **guard_kwargs)
     async def capabilities_endpoint(request: Request):
         """Return the agent's declared capabilities.
 
@@ -535,6 +638,7 @@ def add_adk_fastapi_endpoint(
         input so selection only depends on request/extractor context. Returns
         an empty object when no capabilities are configured.
         """
+        await guidance_is_trusted(request)
         try:
             synthetic_input = RunAgentInput(
                 thread_id="capabilities",
@@ -556,6 +660,8 @@ def add_adk_fastapi_endpoint(
                 logger.debug("Capabilities endpoint called but no capabilities configured on agent")
                 return JSONResponse(content={})
             return JSONResponse(content=caps)
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error(f"Error in capabilities endpoint: {e}", exc_info=True)
             return JSONResponse(
@@ -563,7 +669,7 @@ def add_adk_fastapi_endpoint(
                 content={"error": f"Failed to retrieve capabilities: {str(e)}"}
             )
 
-    @app.post("/agents/state")
+    @app.post("/agents/state", **guard_kwargs)
     async def agents_state_endpoint(request_data: AgentStateRequest, request: Request):
         """EXPERIMENTAL: Retrieve thread state and message history.
 
@@ -592,6 +698,7 @@ def add_adk_fastapi_endpoint(
         """
         thread_id = request_data.threadId
 
+        await guidance_is_trusted(request)
         try:
             synthetic_input = RunAgentInput(
                 thread_id=thread_id,
@@ -667,11 +774,20 @@ def add_adk_fastapi_endpoint(
             metadata = agent._get_session_metadata(thread_id, user_id, app_name=app_name)
             if metadata:
                 session_id, cached_app_name, cached_user_id = metadata
-                session = await agent._session_manager._session_service.get_session(
-                    session_id=session_id,
-                    app_name=cached_app_name,
-                    user_id=cached_user_id
-                )
+                try:
+                    service = agent._session_manager._session_service
+                    session = await service.get_session(
+                        session_id=session_id,
+                        app_name=cached_app_name,
+                        user_id=cached_user_id
+                    )
+                except Exception:
+                    logger.exception(
+                        "Cached session read failed in /agents/state "
+                        "for thread %s",
+                        thread_id,
+                    )
+                    return _session_read_error_response(thread_id)
                 # Use cached values for subsequent operations
                 app_name = cached_app_name
                 user_id = cached_user_id
@@ -713,6 +829,17 @@ def add_adk_fastapi_endpoint(
                     )
                     return _session_read_error_response(thread_id)
 
+            if (
+                CONTEXT_STATE_KEY in state
+                and getattr(agent, "_enable_run_guidance", False) is True
+            ):
+                state = {
+                    **state,
+                    CONTEXT_STATE_KEY: without_reserved_context(
+                        state[CONTEXT_STATE_KEY]
+                    ),
+                }
+
             # Get messages from session events
             messages = []
             if thread_exists and hasattr(session, 'events') and session.events:
@@ -731,6 +858,8 @@ def add_adk_fastapi_endpoint(
                 "messages": messages_dict
             })
 
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error(f"Error in /agents/state endpoint: {e}", exc_info=True)
             return JSONResponse(
@@ -768,7 +897,9 @@ def create_adk_app(
             the default agent.
         **kwargs: Forwarded to ``app.post`` for the agent route (``name``,
             ``tags``, ``operation_id``, ``dependencies``, ``include_in_schema``,
-            ...). They do not apply to the other routes this helper registers,
+            ...). ``dependencies`` also guards ``/capabilities`` and
+            ``/agents/state``, so authentication applies to every route this
+            helper registers. The other kwargs apply to the agent route only,
             because values such as ``operation_id`` and ``name`` must stay
             unique per operation.
 

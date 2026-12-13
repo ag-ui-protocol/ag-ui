@@ -47,11 +47,13 @@ import {
   type ToolMessage,
 } from "@ag-ui/core";
 import jsonpatch from "fast-json-patch";
-import { EMPTY, of } from "rxjs";
+import { EMPTY, concat, defer, of, throwError } from "rxjs";
 import type { Observable } from "rxjs";
-import { concatMap, defaultIfEmpty, mergeAll } from "rxjs/operators";
+import { catchError, defaultIfEmpty } from "rxjs/operators";
 import untruncateJson from "untruncate-json";
 import { structuredClone_ } from "../utils";
+import { applyInOrder, type Backlog } from "./apply-in-order";
+import { MessageLookup } from "./message-lookup";
 import { type DebugLoggerInput, resolveDebugLogger } from "@/debug-logger";
 
 /**
@@ -67,9 +69,10 @@ function resolveOrCreateAssistantMessage(
   messages: Message[],
   parentMessageId: string | undefined,
   toolCallId: string,
+  lookup: MessageLookup,
 ): AssistantMessage {
   if (parentMessageId) {
-    const existing = messages.find((m) => m.id === parentMessageId);
+    const existing = lookup.find(messages, parentMessageId);
     if (existing?.role === "assistant") {
       return existing as AssistantMessage;
     }
@@ -152,6 +155,173 @@ function issuedCallIds(message: unknown): string[] {
     if (typeof id === "string") ids.push(id);
   }
   return ids;
+}
+
+function orderSnapshotResults(
+  previous: ToolMessage[],
+  snapshot: ToolMessage[],
+  hasStepBoundary: (previous: ToolMessage, snapshot: ToolMessage) => boolean,
+): ToolMessage[] {
+  const snapshotByCallId = new Map(snapshot.map((result) => [result.toolCallId, result]));
+  const groupByCallId = new Map<string, ToolMessage[] | null>();
+  let parallel: ToolMessage[] = [];
+  const groups = [parallel];
+  for (const result of previous) {
+    const retained = snapshotByCallId.get(result.toolCallId);
+    if (!retained) continue;
+    if (hasStepBoundary(result, retained)) {
+      // Earlier results mark completed steps. Keep them before the reasoning
+      // and the result it belongs to, even when the snapshot reverses them.
+      groupByCallId.set(result.toolCallId, null);
+      parallel = [];
+      groups.push([retained], parallel);
+    } else {
+      groupByCallId.set(result.toolCallId, parallel);
+    }
+  }
+  if (groups.length === 1) return snapshot;
+
+  for (const result of snapshot) {
+    const group = groupByCallId.get(result.toolCallId);
+    if (group !== null) (group ?? parallel).push(result);
+  }
+  return groups.flat();
+}
+
+function snapshotToolCallPlacements(
+  previous: Message[],
+  snapshot: Message[],
+  snapshotMap: ReadonlyMap<string, Message>,
+  preserveLocalReasoning: boolean,
+) {
+  const placements = new Map<string, Message[]>();
+  const placedIds = new Set<string>();
+  const movedLocalReasoning = new Set<Message>();
+  const previousIds = new Set(previous.map((m) => m.id));
+  if (
+    !snapshot.some((m) => !previousIds.has(m.id) && issuedCallIds(m).length) ||
+    !previous.some((m) => !snapshotMap.has(m.id) && issuedCallIds(m).length)
+  ) {
+    return { placements, placedIds, movedLocalReasoning };
+  }
+
+  const indexBatches = (history: Message[]) => {
+    const ids = new Set<string>();
+    const duplicates = new Set<string>();
+    for (const { id } of history) {
+      if (ids.has(id)) duplicates.add(id);
+      ids.add(id);
+    }
+
+    const issuers = new Map<string, { issuerId: string; callId: string }>();
+    const batches = new Map<string, ToolMessage[]>();
+    const reasoning = new Map<string, Message[]>();
+    let pending: Message[] = [];
+    for (const message of history) {
+      if (message.role === "activity") continue;
+      if (message.role === "reasoning") {
+        pending.push(message);
+        continue;
+      }
+      if (pending.length && !duplicates.has(message.id)) {
+        reasoning.set(
+          message.id,
+          pending.filter(({ id }) => !duplicates.has(id)),
+        );
+      }
+      pending = [];
+    }
+    for (let i = 0; i < history.length; i++) {
+      const issuer = history[i];
+      if (issuer.role !== "assistant" || duplicates.has(issuer.id)) continue;
+      const callIds = issuedCallIds(issuer);
+      if (!callIds.length) continue;
+      const open = new Set(callIds);
+      if (open.size !== callIds.length) continue;
+
+      const results: ToolMessage[] = [];
+      for (let j = i + 1; j < history.length; j++) {
+        const result = history[j];
+        if (result.role === "activity" || result.role === "reasoning") continue;
+        if (result.role !== "tool") break;
+        if (duplicates.has(result.id) || !open.delete(result.toolCallId)) {
+          results.length = 0;
+          break;
+        }
+        results.push(result);
+      }
+      for (const result of results) {
+        issuers.set(result.id, { issuerId: issuer.id, callId: result.toolCallId });
+      }
+      if (results.length) batches.set(issuer.id, results);
+    }
+    return { issuers, batches, reasoning };
+  };
+
+  // Stable result IDs can identify a caller even when a parallel call is
+  // added or removed. A split or merged batch doesn't identify a replacement.
+  const oldHistory = indexBatches(previous);
+  if (!oldHistory.issuers.size) return { placements, placedIds, movedLocalReasoning };
+  const nextHistory = indexBatches(snapshot);
+  const nextByPrevious = new Map<string, string | null>();
+  const previousByNext = new Map<string, string | null>();
+  const record = (matches: Map<string, string | null>, from: string, to: string) => {
+    const existing = matches.get(from);
+    if (existing !== to) matches.set(from, existing === undefined ? to : null);
+  };
+  for (const [resultId, next] of nextHistory.issuers) {
+    const old = oldHistory.issuers.get(resultId);
+    if (!old || old.callId !== next.callId) continue;
+    record(nextByPrevious, old.issuerId, next.issuerId);
+    record(previousByNext, next.issuerId, old.issuerId);
+  }
+  for (const [previousId, nextId] of nextByPrevious) {
+    if (
+      nextId !== null &&
+      previousByNext.get(nextId) === previousId &&
+      !snapshotMap.has(previousId) &&
+      !previousIds.has(nextId)
+    ) {
+      // The callers are matched. Call IDs now identify results within these
+      // batches, even when those IDs are reused in other turns.
+      const oldResults = oldHistory.batches.get(previousId)!;
+      const snapshotResults = nextHistory.batches.get(nextId)!;
+      const oldResultByCallId = new Map(oldResults.map((result) => [result.toolCallId, result]));
+      const nextResults = orderSnapshotResults(
+        oldResults,
+        snapshotResults,
+        (old, next) =>
+          !!oldHistory.reasoning.get(old.id)?.length &&
+          (preserveLocalReasoning || !!nextHistory.reasoning.get(next.id)?.length),
+      );
+      const place = (slot: string, message: Message) => {
+        const batch = placements.get(slot) ?? [];
+        for (const thought of nextHistory.reasoning.get(message.id) ?? []) {
+          batch.push(thought);
+          placedIds.add(thought.id);
+        }
+        if (preserveLocalReasoning && message.role === "tool") {
+          const oldResult = oldResultByCallId.get(message.toolCallId);
+          if (oldResult) {
+            for (const thought of oldHistory.reasoning.get(oldResult.id) ?? []) {
+              batch.push(thought);
+              movedLocalReasoning.add(thought);
+            }
+          }
+        }
+        batch.push(message);
+        placedIds.add(message.id);
+        placements.set(slot, batch);
+      };
+      place(previousId, snapshotMap.get(nextId)!);
+      // Reuse the old result slots without moving intervening activity.
+      for (const result of oldResults) placements.set(result.id, []);
+      for (let i = 0; i < nextResults.length; i++) {
+        place(oldResults[Math.min(i, oldResults.length - 1)].id, nextResults[i]);
+      }
+    }
+  }
+  return { placements, placedIds, movedLocalReasoning };
 }
 
 /**
@@ -467,6 +637,25 @@ function sameToolCalls(copy: ToolCall[], working: ToolCall[]): boolean {
   return true;
 }
 
+/** Options for {@link defaultApplyEvents}. */
+export interface ApplyEventsOptions {
+  /**
+   * Emit one update for events that arrive together, instead of one per event.
+   * An update is emitted only when no further event is waiting to be applied,
+   * so a burst (a thread history replayed at once, or several events parsed
+   * from one network chunk) yields a single update with the state after its
+   * last event. Per-event subscriber hooks still run for every event, with the
+   * current messages and state; what is merged is the emitted updates, and
+   * with them `agent.messages`, `agent.state`, `onMessagesChanged` and
+   * `onStateChanged`. Events that arrive one at a time still emit one update
+   * each. If the stream fails before the update of a burst is emitted, the
+   * update for the events applied so far is emitted before the error. It
+   * includes what the event being applied at that moment had already changed.
+   * Off by default.
+   */
+  coalesce?: boolean;
+}
+
 /**
  * Applies a run's events to the agent's messages and state, and emits an
  * update after each event that changed them.
@@ -490,6 +679,9 @@ function sameToolCalls(copy: ToolCall[], working: ToolCall[]): boolean {
  *   `ACTIVITY_SNAPSHOT` content, `STATE_DELTA` and `ACTIVITY_DELTA` values,
  *   event metadata) are copied on intake, so a caller's event objects never
  *   alias emitted values.
+ *
+ * With `options.coalesce`, an update is emitted only once no further event is
+ * waiting to be applied; see {@link ApplyEventsOptions}.
  */
 export const defaultApplyEvents = (
   input: RunAgentInput,
@@ -497,11 +689,32 @@ export const defaultApplyEvents = (
   agent: AbstractAgent,
   subscribers: AgentSubscriber[],
   debugLogger?: DebugLoggerInput,
+  options?: ApplyEventsOptions,
+): Observable<AgentStateMutation> =>
+  // The working messages and state belong to one subscription. An event that
+  // finishes applying after its subscription ended must not reach the next one.
+  defer(() => applyEvents(input, events$, agent, subscribers, debugLogger, options));
+
+const applyEvents = (
+  input: RunAgentInput,
+  events$: Observable<BaseEvent>,
+  agent: AbstractAgent,
+  subscribers: AgentSubscriber[],
+  debugLogger?: DebugLoggerInput,
+  options?: ApplyEventsOptions,
 ): Observable<AgentStateMutation> => {
   const log = resolveDebugLogger(debugLogger);
+  const coalesce = options?.coalesce === true;
+  // Events received but not yet picked up for applying. With `coalesce`, an
+  // update waits until none are.
+  const backlog: Backlog = { waiting: 0 };
   let messages = structuredClone_(agent.messages);
   let state = structuredClone_(input.state);
   let currentMutation: AgentStateMutation = {};
+  // Every lookup by message id or tool call id goes through this index rather
+  // than scanning `messages`, so an event costs the same in a long thread as in
+  // a short one.
+  const lookup = new MessageLookup();
 
   // The tool calls this run has started and answered so far. RUN_FINISHED
   // reads them when the success outcome names no `pendingToolCallIds`: the
@@ -554,7 +767,27 @@ export const defaultApplyEvents = (
       return copy;
     });
 
+  // With `coalesce`: whether events that finished applying changed messages or
+  // state that no update has passed on yet. A stream error emits them first.
+  let unemitted = false;
+
   const emitUpdates = () => {
+    if (!coalesce) {
+      return emitCollected();
+    }
+    unemitted = currentMutation.messages !== undefined || currentMutation.state !== undefined;
+    // More events are already waiting: keep collecting into currentMutation,
+    // and let the last of them emit the combined update.
+    if (backlog.waiting > 0) {
+      return EMPTY;
+    }
+    // Collected when it is passed on, a few microtasks later: if the stream
+    // fails first, the error path below still finds the update to emit.
+    return defer(emitCollected);
+  };
+
+  // The update collected so far, whatever is still waiting.
+  const emitCollected = () => {
     const result: AgentStateMutation = {};
     if (currentMutation.messages !== undefined) {
       result.messages = snapshotMessages(currentMutation.messages);
@@ -568,6 +801,7 @@ export const defaultApplyEvents = (
       result.state = structuredClone_(currentMutation.state);
     }
     currentMutation = {};
+    unemitted = false;
     if (result.messages !== undefined || result.state !== undefined) {
       return of(result);
     }
@@ -575,7 +809,7 @@ export const defaultApplyEvents = (
   };
 
   return events$.pipe(
-    concatMap(async (event) => {
+    applyInOrder(async (event: BaseEvent) => {
       const mutation = await runSubscribersWithMutation(
         subscribers,
         messages,
@@ -628,7 +862,7 @@ export const defaultApplyEvents = (
 
             // Check if a message with this ID already exists (e.g., created by TOOL_CALL_START
             // with the same parentMessageId)
-            const existingMessage = messages.find((m) => m.id === messageId);
+            const existingMessage = lookup.find(messages, messageId);
 
             if (existingMessage?.role === "activity") {
               // Message ids are unique across the conversation, so an activity message under
@@ -676,7 +910,7 @@ export const defaultApplyEvents = (
           const { messageId, delta } = event as TextMessageContentEvent;
 
           // Find the target message by ID
-          const targetMessage = messages.find((m) => m.id === messageId);
+          const targetMessage = lookup.find(messages, messageId);
           if (!targetMessage) {
             console.warn(`TEXT_MESSAGE_CONTENT: No message found with ID '${messageId}'`);
             return emitUpdates();
@@ -724,7 +958,7 @@ export const defaultApplyEvents = (
           const { messageId } = event as TextMessageEndEvent;
 
           // Find the target message by ID
-          const targetMessage = messages.find((m) => m.id === messageId);
+          const targetMessage = lookup.find(messages, messageId);
           if (!targetMessage) {
             console.warn(`TEXT_MESSAGE_END: No message found with ID '${messageId}'`);
             return emitUpdates();
@@ -811,9 +1045,9 @@ export const defaultApplyEvents = (
             // turn. Resolve the existing entry the same way TOOL_CALL_ARGS
             // does, and do it before resolveOrCreateAssistantMessage so a
             // replay can't append a stray empty assistant message either.
-            const ownerMessage = messages.find((m) =>
-              (m as AssistantMessage).toolCalls?.some((tc) => tc.id === toolCallId),
-            ) as AssistantMessage | undefined;
+            const ownerMessage = lookup.toolCallOwner(messages, toolCallId) as
+              | AssistantMessage
+              | undefined;
             const existingToolCall = ownerMessage?.toolCalls?.find((tc) => tc.id === toolCallId);
 
             if (!activeToolCallIds.has(toolCallId)) {
@@ -841,13 +1075,19 @@ export const defaultApplyEvents = (
               return emitUpdates();
             }
 
-            const preexistingIds = new Set(messages.map((m) => m.id));
+            const lengthBefore = messages.length;
             const targetMessage = resolveOrCreateAssistantMessage(
               messages,
               parentMessageId,
               toolCallId,
+              lookup,
             );
-            const wasCreated = !preexistingIds.has(targetMessage.id);
+            // Created, and no earlier message had its id. A created message is
+            // appended, so it is the first with its id exactly when its id was
+            // new.
+            const wasCreated =
+              messages.length !== lengthBefore &&
+              lookup.indexOf(messages, targetMessage.id) === messages.length - 1;
             if (wasCreated && subagentRunId != null && targetMessage.subagentRunId === undefined) {
               targetMessage.subagentRunId = subagentRunId;
             }
@@ -864,6 +1104,7 @@ export const defaultApplyEvents = (
               },
             };
             targetMessage.toolCalls.push(newToolCall);
+            lookup.addedToolCall(messages, targetMessage, toolCallId);
 
             applyEventMetadata(newToolCall, event);
 
@@ -877,9 +1118,7 @@ export const defaultApplyEvents = (
           const { toolCallId, delta } = event as ToolCallArgsEvent;
 
           // Find the message containing this tool call
-          const targetMessage = messages.find((m) =>
-            (m as AssistantMessage).toolCalls?.some((tc) => tc.id === toolCallId),
-          ) as AssistantMessage;
+          const targetMessage = lookup.toolCallOwner(messages, toolCallId) as AssistantMessage;
 
           if (!targetMessage) {
             console.warn(
@@ -946,9 +1185,7 @@ export const defaultApplyEvents = (
           const { toolCallId } = event as ToolCallEndEvent;
 
           // Find the message containing this tool call
-          const targetMessage = messages.find((m) =>
-            (m as AssistantMessage).toolCalls?.some((tc) => tc.id === toolCallId),
-          ) as AssistantMessage;
+          const targetMessage = lookup.toolCallOwner(messages, toolCallId) as AssistantMessage;
 
           if (!targetMessage) {
             console.warn(
@@ -1039,12 +1276,19 @@ export const defaultApplyEvents = (
               event as ToolCallResultEvent;
             answeredToolCallIds.add(toolCallId);
 
-            const existingIndex = messages.findIndex(
-              (message) =>
-                message.id === messageId &&
-                message.role === "tool" &&
-                message.toolCallId === toolCallId,
-            );
+            const isThisResult = (message: Message) =>
+              message.id === messageId &&
+              message.role === "tool" &&
+              message.toolCallId === toolCallId;
+            // The first message with the id is almost always the answer, or
+            // there is none; only a reused id needs the scan past it.
+            const firstWithId = lookup.indexOf(messages, messageId);
+            let existingIndex = firstWithId;
+            if (firstWithId !== -1 && !isThisResult(messages[firstWithId])) {
+              existingIndex = messages.findIndex(
+                (message, index) => index > firstWithId && isThisResult(message),
+              );
+            }
             const toolMessage: ToolMessage = {
               ...(existingIndex !== -1 ? messages[existingIndex] : {}),
               id: messageId,
@@ -1121,8 +1365,10 @@ export const defaultApplyEvents = (
                 ) {
                   insertAt++;
                 }
+                lookup.insertedBefore(messages, insertAt);
                 messages.splice(insertAt, 0, toolMessage);
               }
+              applyMutation({ messages });
 
               await Promise.all(
                 subscribers.map((subscriber) => {
@@ -1285,11 +1531,22 @@ export const defaultApplyEvents = (
                   : ownedActivityTypes !== null && !snapshotHasActivity)) ||
               (m.role === "reasoning" && !snapshotHasReasoning);
 
+            const { placements, placedIds, movedLocalReasoning } = snapshotToolCallPlacements(
+              messages,
+              newMessages,
+              snapshotMap,
+              !snapshotHasReasoning,
+            );
+
             // A matching ID updates even when this snapshot cannot delete that
             // activity type. Authority applies only to messages omitted from it.
-            messages = messages
-              .filter((m) => snapshotMap.has(m.id) || isPreservedClientOnly(m))
-              .map((m) => snapshotMap.get(m.id) ?? m);
+            messages = messages.flatMap((m) => {
+              const placement = placements.get(m.id);
+              if (placement) return placement;
+              if (placedIds.has(m.id) || movedLocalReasoning.has(m)) return [];
+              const replacement = snapshotMap.get(m.id);
+              return replacement ? [replacement] : isPreservedClientOnly(m) ? [m] : [];
+            });
 
             const existingIds = new Set(messages.map((m) => m.id));
             for (const snapshotMsg of newMessages) {
@@ -1307,7 +1564,7 @@ export const defaultApplyEvents = (
 
         case EventType.ACTIVITY_SNAPSHOT: {
           const activityEvent = event as ActivitySnapshotEvent;
-          const existingIndex = messages.findIndex((m) => m.id === activityEvent.messageId);
+          const existingIndex = lookup.indexOf(messages, activityEvent.messageId);
           const existingMessage = existingIndex >= 0 ? messages[existingIndex] : undefined;
           const existingActivityMessage =
             existingMessage?.role === "activity" ? (existingMessage as ActivityMessage) : undefined;
@@ -1399,7 +1656,7 @@ export const defaultApplyEvents = (
 
         case EventType.ACTIVITY_DELTA: {
           const activityEvent = event as ActivityDeltaEvent;
-          const existingIndex = messages.findIndex((m) => m.id === activityEvent.messageId);
+          const existingIndex = lookup.indexOf(messages, activityEvent.messageId);
           if (existingIndex === -1) {
             return emitUpdates();
           }
@@ -1544,7 +1801,7 @@ export const defaultApplyEvents = (
                   delete copy.subagentRunId;
                   message = copy as typeof rawMessage;
                 }
-                const existingMessage = messages.find((m) => m.id === message.id);
+                const existingMessage = lookup.find(messages, message.id);
                 if (!existingMessage) {
                   messages.push(message);
                 }
@@ -1717,7 +1974,7 @@ export const defaultApplyEvents = (
 
           if (mutation.stopPropagation !== true) {
             const { messageId, subagentRunId } = event as ReasoningMessageStartEvent;
-            const existingMessage = messages.find((m) => m.id === messageId);
+            const existingMessage = lookup.find(messages, messageId);
 
             if (existingMessage?.role === "activity") {
               // Message ids are unique across the conversation, so an activity message under
@@ -1756,7 +2013,7 @@ export const defaultApplyEvents = (
         case EventType.REASONING_MESSAGE_CONTENT: {
           const { messageId, delta } = event as ReasoningMessageContentEvent;
 
-          const targetMessage = messages.find((m) => m.id === messageId);
+          const targetMessage = lookup.find(messages, messageId);
           if (!targetMessage) {
             console.warn(`REASONING_MESSAGE_CONTENT: No message found with ID '${messageId}'`);
             return emitUpdates();
@@ -1801,7 +2058,7 @@ export const defaultApplyEvents = (
         case EventType.REASONING_MESSAGE_END: {
           const { messageId } = event as ReasoningMessageEndEvent;
 
-          const targetMessage = messages.find((m) => m.id === messageId);
+          const targetMessage = lookup.find(messages, messageId);
           if (!targetMessage) {
             console.warn(`REASONING_MESSAGE_END: No message found with ID '${messageId}'`);
             return emitUpdates();
@@ -1914,7 +2171,7 @@ export const defaultApplyEvents = (
             } else {
               // subtype is "message"
               // Find message by entityId and set encryptedValue
-              const message = messages.find((m) => m.id === entityId);
+              const message = lookup.find(messages, entityId);
               // Activity messages do not have encryptedValue
               if (message?.role !== "activity" && message) {
                 message.encryptedValue = encryptedValue;
@@ -1987,8 +2244,17 @@ export const defaultApplyEvents = (
       // If a new EventType is added, this will cause a compile error
       const _exhaustiveCheck: never = event.type;
       return emitUpdates();
-    }),
-    mergeAll(),
+    }, backlog),
+    // With `coalesce`, an update can still be held back when the stream fails:
+    // events of the burst were applied, and their update waited for the rest.
+    // Emit it before the error, as their own updates would have been without
+    // `coalesce`. The event being applied at that moment edits the same
+    // messages and state, so what it changed so far goes with them.
+    coalesce
+      ? catchError((error: unknown) =>
+          concat(unemitted ? emitCollected() : EMPTY, throwError(() => error)),
+        )
+      : <T>(stream: T) => stream,
     // Only use defaultIfEmpty when there are subscribers to avoid emitting empty updates
     // when patches fail and there are no subscribers (like in state patching test)
     subscribers.length > 0 ? defaultIfEmpty({} as AgentStateMutation) : <T>(stream: T) => stream,
