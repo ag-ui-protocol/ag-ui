@@ -40,7 +40,8 @@ export const OpenBotCard = ({ variant = "intro" }) => {
         It speaks <Nb>AG-UI</Nb> end to end.
       </>
       ),
-      primary: { label: "Explore OpenBot", href: utm("/", "openbot-page-hero") },
+      // No button: the page's own "Explore OpenBot" sits just above the card,
+      // so the card is a plain cover link to open.bot.
       cover: utm("/", "openbot-page-hero"),
     },
   };
@@ -74,11 +75,14 @@ export const OpenBotCard = ({ variant = "intro" }) => {
         </div>
         <p className="ob-card-title">{c.title}</p>
         <p className="ob-card-body">{c.body}</p>
+        {(c.primary || c.secondary) && (
         <div className="ob-card-actions">
+          {c.primary && (
           <a className="ob-card-button" href={c.primary.href}>
             {c.primary.label}
             <span className="ob-card-arrow" aria-hidden="true">→</span>
           </a>
+          )}
           {c.secondary && (
             <a
               className="ob-card-link"
@@ -90,6 +94,7 @@ export const OpenBotCard = ({ variant = "intro" }) => {
             </a>
           )}
         </div>
+        )}
       </div>
       <div className="ob-card-visual" aria-hidden="true">
         <div className="ob-card-panel">
@@ -114,3 +119,20 @@ export const OpenBotCard = ({ variant = "intro" }) => {
     </div>
   );
 };
+
+// The OpenBot page's call to action: one button to open.bot. At the top of
+// the page it also carries OpenBot's GitHub stars, inside the same button.
+// openbot-stars.js fills in the count (data-ob-stars), so it stays current;
+// until it loads, or if GitHub can't be reached, the button shows no count.
+export const OpenBotActions = ({ placement, stars = false }) => (
+  <div className="ob-actions not-prose">
+    <a
+      className="ob-actions-button"
+      href={`https://open.bot/?utm_source=ag-ui-docs&utm_medium=referral&utm_campaign=openbot&utm_content=${placement}`}
+    >
+      Explore OpenBot
+      <span className="ob-card-arrow" aria-hidden="true">→</span>
+      {stars && <span className="ob-actions-stars" data-ob-stars="" />}
+    </a>
+  </div>
+);
