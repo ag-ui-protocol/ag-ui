@@ -565,12 +565,11 @@ class TestInterruptWithOpenSubagent(unittest.IsolatedAsyncioTestCase):
         final_state.next = ["n"] if with_interrupt else []
         final_state.metadata = {"writes": {}}
         if with_interrupt:
+            from langgraph.types import Interrupt
+
             task = MagicMock()
-            # Real strings, not mocks: AGUIInterrupt validates id as a str.
-            interrupt = MagicMock()
-            interrupt.id = "int-1"
-            interrupt.value = "please confirm"
-            task.interrupts = [interrupt]
+            # The raw event is serialized. A mock creates a new mock on every model_dump().
+            task.interrupts = [Interrupt(id="int-1", value="please confirm")]
             final_state.tasks = [task]
         else:
             final_state.tasks = []
