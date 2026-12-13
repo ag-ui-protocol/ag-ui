@@ -1,5 +1,102 @@
 ---
 title: "OpenBot"
-description: "AI coworkers, each with a computer of its own"
-url: "https://open.bot"
+description: "An open agent workspace and organizational meta-harness for AG-UI agents, from the team behind AG-UI."
+tag: "NEW"
 ---
+
+import { OpenBotCard } from "/snippets/openbot-card.jsx";
+
+<OpenBotCard variant="page" />
+
+AG‑UI connects an agent to the applications people use. OpenBot is such an
+application. It runs the AG‑UI agent you already built, on any framework, and
+gives it what it needs to work for every person and team in a company:
+
+<div className="ob-caps">
+
+- **Authenticated tools per user**, acting with each person's own access
+- **A persistent computer per user and Bot**, a private sandbox that keeps its state
+- **Learning per Bot**, from chats and browser work, or when you teach it
+- **Sharing across the organization**, for teams (not in the free local version)
+- **An open source, embeddable frontend**, MIT-licensed
+- **Your own SSO and SAML**, with SCIM (OpenBot Cloud and Business)
+- **Full enterprise governance**: every action audited, organizational access controls (OpenBot Cloud and Business)
+- **Routines and triggers**, on a schedule or when something happens
+- **Proactivity**: Bots raise what needs you, without being asked
+
+</div>
+
+It runs on the web and on Mac and Windows. iOS, Android, Slack and Microsoft
+Teams are in early access.
+
+## Why it matters if you build on AG-UI
+
+**You keep your agent.** Its prompts, tools and orchestration stay where they
+are. OpenBot connects to the agent over AG-UI. It does not replace it.
+
+**You get the whole meta-harness around it.** Sign-in, each person's access,
+their computers, learning, sharing and schedules come with OpenBot. Your agent's
+streaming, tool activity and requests for input are AG-UI events, so they work
+there with nothing to build.
+
+**Each Bot can have its own UI.** Bring custom and generative UI per Bot. A
+business intelligence Bot, for example, can run on a harness tuned for
+analytics and answer with dashboards and charts drawn as generative UI.
+
+**Your users get one place for their agents.** Your agent sits next to
+OpenBot's built-in Bots, wherever your users open OpenBot.
+
+## Connect your agent
+
+<Steps>
+  <Step title="Serve your agent over AG-UI">
+    Run your agent at an AG-UI endpoint that OpenBot can reach, hosted wherever
+    you like. If you built it with a framework that has an
+    [AG-UI integration](/integrations), the integration already does this. To
+    write one by hand, see [Build a server](/quickstart/server).
+  </Step>
+  <Step title="Add it as a Bot">
+    In OpenBot, open **Bots → New Bot** and choose **Connect a custom agent**.
+    Enter the agent's address and, if it needs one, a key. OpenBot stores the
+    key write-only and sends it as the authorization header.
+  </Step>
+  <Step title="Try a small task">
+    Give the Bot something short and check that its responses and tool activity
+    come through.
+  </Step>
+</Steps>
+
+<Note>
+  If you self-host OpenBot and your agent runs at a private address, add its
+  host to `AGENT_ENDPOINT_ALLOWED_HOSTS`. See the
+  [configuration guide](https://github.com/CopilotKit/OpenBot/blob/main/docs/configuration.md).
+</Note>
+
+## Run it your way
+
+OpenBot is open source and free to run on your own computer. OpenBot for
+Business adds a shared workspace that you self-host in your own cloud.
+
+<CardGroup cols={3}>
+  <Card
+    title="Explore OpenBot"
+    icon="arrow-up-right"
+    href="https://open.bot/?utm_source=ag-ui-docs&utm_medium=referral&utm_campaign=openbot&utm_content=openbot-page-get"
+  >
+    Features and downloads on open.bot.
+  </Card>
+  <Card
+    title="Source on GitHub"
+    icon="github"
+    href="https://github.com/CopilotKit/OpenBot"
+  >
+    Read the code and contribute.
+  </Card>
+  <Card
+    title="OpenBot for Business"
+    icon="building"
+    href="https://open.bot/business?utm_source=ag-ui-docs&utm_medium=referral&utm_campaign=openbot&utm_content=openbot-page-business"
+  >
+    Self-host it for your company.
+  </Card>
+</CardGroup>
