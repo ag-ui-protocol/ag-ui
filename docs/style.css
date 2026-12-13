@@ -243,17 +243,22 @@ img[src$="/logo/dotnet.svg"] {
   }
   /* The strip is already new; on phones "New" only costs room on line 1. */
   #banner p::before { display: none; }
-  #banner [data-streamdown="strong"] { order: -2; }
+  #banner [data-streamdown="strong"] { order: -3; }
   #banner a:not(.ob-banner-stars) { order: -1; }
 }
 @media (prefers-reduced-motion: reduce) {
   #banner a:not(.ob-banner-stars), #banner a:not(.ob-banner-stars)::after { transition: none; }
 }
 
-/* OpenBot's GitHub stars (added by openbot-stars.js after "Learn more"): a
-   gold star and the live count as plain text. It is not a link: like the rest
-   of the bar, clicking it opens the OpenBot page. */
+/* OpenBot's GitHub stars: a gold star and the live count as plain text, right
+   after the OpenBot name. openbot-stars.js appends it at the end of the line
+   (React owns the rest), so flex order moves "New", the name and the stars
+   ahead of the message. It is not a link: like the rest of the bar, clicking
+   it opens the OpenBot page. */
+#banner p::before { order: -4; }
+#banner [data-streamdown="strong"] { order: -3; }
 #banner .ob-banner-stars {
+  order: -2;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -271,9 +276,6 @@ img[src$="/logo/dotnet.svg"] {
 @media (min-width: 641px) {
   #banner .ob-banner-stars { font-size: 13.5px; }
   #banner .ob-banner-stars::before { width: 14px; height: 14px; }
-}
-@media (max-width: 640px) {
-  #banner .ob-banner-stars { order: -1; }
 }
 
 /* OpenBot feature card (snippets/openbot-card.jsx), used on the introduction
@@ -594,8 +596,8 @@ img[src$="/logo/dotnet.svg"] {
 }
 
 /* OpenBot page call to action (snippets/openbot-card.jsx, OpenBotActions):
-   one solid button to open.bot and, at the top, OpenBot's GitHub stars in
-   open.bot's style (gold star, count, "GitHub stars"). */
+   one solid button to open.bot; at the top it also shows OpenBot's GitHub
+   stars inside the button. */
 .ob-actions {
   display: flex;
   flex-wrap: wrap;
@@ -623,28 +625,26 @@ img[src$="/logo/dotnet.svg"] {
 .ob-actions-button:hover .ob-card-arrow { transform: translateX(2px); }
 .dark .ob-actions-button { background: #f4f4f5; color: #0e0e12 !important; }
 .dark .ob-actions-button:hover { background: #fff; }
+/* The star count sits inside the button, after a thin divider, and only
+   once openbot-stars.js has a count. */
 .ob-actions-stars {
-  display: inline-flex;
+  display: none;
   align-items: center;
-  gap: 6px;
-  font-size: 14px;
+  gap: 5px;
+  margin-left: 6px;
+  padding-left: 12px;
+  border-left: 1px solid rgba(255, 255, 255, 0.22);
   font-variant-numeric: tabular-nums;
-  text-decoration: none !important;
-  border-bottom: 0 !important;
-  color: inherit !important;
 }
+.ob-actions-stars:not([data-ob-stars=""]) { display: inline-flex; }
 .ob-actions-stars::before {
-  content: attr(data-ob-stars);
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding-left: 21px;
-  min-height: 15px;
-  background: url("/images/star.svg") no-repeat left center / 15px;
-  font-weight: 600;
+  content: "";
+  width: 14px;
+  height: 14px;
+  background: url("/images/star.svg") no-repeat center / contain;
 }
-.ob-actions-stars span { opacity: 0.65; }
-.ob-actions-stars:hover span { opacity: 1; text-decoration: underline; text-underline-offset: 3px; }
+.ob-actions-stars::after { content: attr(data-ob-stars); }
+.dark .ob-actions-stars { border-left-color: rgba(14, 14, 18, 0.2); }
 @media (prefers-reduced-motion: reduce) {
   .ob-actions-button, .ob-actions-button .ob-card-arrow { transition: none; }
 }

@@ -1,8 +1,8 @@
 // OpenBot's GitHub star count, kept current from GitHub's API.
 //
 // Mintlify loads every .js file in the docs folder on every page. This one:
-//   - adds the star count to the OpenBot banner (docs.json "banner"), after
-//     "Learn more". The banner is markdown, so it can't live there. It is
+//   - adds the star count to the OpenBot banner (docs.json "banner"), shown
+//     right after the OpenBot name (style.css orders it there). The banner is markdown, so it can't live there. It is
 //     plain text, not a link: like the rest of the bar it opens the OpenBot
 //     page, which then links out to GitHub (AGENTS.md: site-wide placements
 //     link to a docs page, not straight out).
@@ -12,7 +12,7 @@
 // answers (the attempt time is stored in localStorage), so visitors stay
 // well inside its unauthenticated limit of 60 requests an hour. If a refresh
 // fails, the last count GitHub gave stays on screen; a browser that has
-// never had one shows no number (banner: nothing, page: "GitHub stars").
+// never had one shows no number (the banner and the page button just leave it out).
 // React owns the banner and the page, so this script only sets attributes
 // on React's nodes and adds its one node to the banner; a MutationObserver
 // puts it back when Mintlify re-renders the banner on navigation.
@@ -54,7 +54,7 @@
         for (var i = 0; i < els.length; i++) {
           if (label && els[i].getAttribute("data-ob-stars") !== label) {
             els[i].setAttribute("data-ob-stars", label);
-            els[i].setAttribute("aria-label", label + " GitHub stars for OpenBot");
+            els[i].setAttribute("title", label + " GitHub stars");
           }
         }
       } catch (_) {}

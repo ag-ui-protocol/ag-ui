@@ -120,10 +120,10 @@ export const OpenBotCard = ({ variant = "intro" }) => {
   );
 };
 
-// The OpenBot page's call to action: one button to open.bot and, at the top
-// of the page, OpenBot's GitHub stars. openbot-stars.js fills in the count
-// (data-ob-stars), so it stays current; until it loads, the link reads
-// "GitHub stars" with no number.
+// The OpenBot page's call to action: one button to open.bot. At the top of
+// the page it also carries OpenBot's GitHub stars, inside the same button.
+// openbot-stars.js fills in the count (data-ob-stars), so it stays current;
+// until it loads, or if GitHub can't be reached, the button shows no count.
 export const OpenBotActions = ({ placement, stars = false }) => (
   <div className="ob-actions not-prose">
     <a
@@ -132,17 +132,7 @@ export const OpenBotActions = ({ placement, stars = false }) => (
     >
       Explore OpenBot
       <span className="ob-card-arrow" aria-hidden="true">→</span>
+      {stars && <span className="ob-actions-stars" data-ob-stars="" />}
     </a>
-    {stars && (
-      <a
-        className="ob-actions-stars"
-        href="https://github.com/CopilotKit/OpenBot"
-        target="_blank"
-        rel="noopener"
-        data-ob-stars=""
-      >
-        <span>GitHub stars</span>
-      </a>
-    )}
   </div>
 );
