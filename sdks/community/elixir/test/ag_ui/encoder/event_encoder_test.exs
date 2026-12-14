@@ -263,6 +263,11 @@ defmodule AgUi.Encoder.EventEncoderTest do
     end
 
     test "treats application metadata named __struct__ as a JSON key" do
+      # Native structs stay delegated to their own Jason encoder. Load Date
+      # explicitly so this assertion is independent of ExUnit's randomized
+      # module/test order on older Elixir and OTP combinations.
+      assert Code.ensure_loaded?(Date)
+
       data = [
         %{"__struct__" => nil},
         %{__struct__: "application-tag", snake_case: nil},
