@@ -16,7 +16,7 @@
     <description>Core types and protocol primitives for AG-UI</description>
 
     <dependencies>
-        <!-- Test the JSON binding contract without adding a runtime JSON dependency. -->
+        <!-- Record interoperability tests only; core has no JSON runtime dependency. -->
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>

@@ -54,6 +54,7 @@ PROVIDER_FREE_MODULES = frozenset(
         # First-party helpers that resolve configuration rather than call a model.
         "ag_ui_crewai._config",
         "ag_ui_crewai._hitl",
+        "ag_ui_crewai.run_guidance",
         # The demo server's own wiring, which now sits alongside the flows it
         # serves: it mounts routes and runs an ASGI app. The provider calls belong
         # to the flows it mounts, and those are audited at their own call sites.
