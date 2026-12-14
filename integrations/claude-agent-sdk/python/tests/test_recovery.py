@@ -68,7 +68,8 @@ def test_callback_history_and_parallel_approvals_are_not_recoverable():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('behavior', ['allow', 'deny'])
-async def test_adapter_restart_restores_profile_original_uuid_and_decision(monkeypatch, behavior):
+@pytest.mark.parametrize('run_guidance', [False, True])
+async def test_adapter_restart_restores_profile_original_uuid_and_decision(monkeypatch, behavior, run_guidance):
     from ag_ui.core import RunAgentInput
     from claude_agent_sdk import ResultMessage, SystemMessage
     from ag_ui_claude_sdk import ClaudeAgentAdapter
@@ -105,22 +106,31 @@ async def test_adapter_restart_restores_profile_original_uuid_and_decision(monke
     profiles = []
     async def resolve(profile):
         profiles.append(profile)
-        return {'cwd': '/original-project', 'permission_mode': 'default'}
+        return {'cwd': '/original-project', 'permission_mode': 'default', 'system_prompt': 'Profile prompt'}
     def adapter():
-        return ClaudeAgentAdapter('test', session_binding_store=store, resolve_profile=resolve, execution_profile='original-profile')
+        return ClaudeAgentAdapter('test', session_binding_store=store, resolve_profile=resolve,
+                                  execution_profile='original-profile', run_guidance=run_guidance)
     def run_input(resume=None):
-        return RunAgentInput(thread_id='public-thread', run_id='run', messages=[], tools=[], context=[], state={}, forwarded_props={}, resume=resume)
+        context = [{'description': 'OpenBot standing role', 'value': 'Resumed role' if resume else 'Initial role'}] if run_guidance else []
+        return RunAgentInput(thread_id='public-thread', run_id='run', messages=[], tools=[], context=context, state={}, forwarded_props={}, resume=resume)
     first = adapter()
-    events = [e async for e in first.run(run_input())]
+    events = [e async for e in first.run(run_input(), trusted_guidance=run_guidance)]
     assert events[-1].outcome.type == 'interrupt'
     assert events[-1].outcome.interrupts[0].id == PENDING['id']
     await first.shutdown()
     second = adapter()
-    events = [e async for e in second.run(run_input([{'interruptId': PENDING['id'], 'status': 'resolved', 'payload': {'behavior': behavior}}]))]
+    resumed = run_input([{'interruptId': PENDING['id'], 'status': 'resolved', 'payload': {'behavior': behavior}}])
+    events = [e async for e in second.run(resumed, trusted_guidance=run_guidance)]
     assert events[-1].type == 'RUN_FINISHED'
     assert options_seen[1].resume == 'native-uuid'
     assert options_seen[1].fork_session is False
     assert options_seen[1].cwd == '/original-project'
+    if run_guidance:
+        prompt = options_seen[1].system_prompt
+        assert prompt['snapshot'] is False
+        assert prompt['prompt'].startswith('Profile prompt')
+        assert prompt['prompt'].count('Resumed role') == 1
+        assert 'Initial role' not in prompt['prompt']
     assert decisions == [behavior]
     assert store.value.pending is None
     assert profiles == ['original-profile', 'original-profile']
@@ -642,18 +652,24 @@ async def test_interrupted_batch_survives_fresh_adapter(monkeypatch, cancelled):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('ending', ['success', 'sdk-error', 'exception'])
-async def test_completed_batch_does_not_block_next_turn(monkeypatch, ending):
+@pytest.mark.parametrize('child_order', ['none', 'first', 'last'])
+async def test_completed_batch_does_not_block_next_turn(monkeypatch, ending, child_order):
+    import json
+    from dataclasses import asdict
     from ag_ui.core import RunAgentInput
-    from claude_agent_sdk import ResultMessage, SystemMessage, UserMessage, ToolResultBlock
+    from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage, UserMessage, ToolResultBlock, ToolUseBlock
     from ag_ui_claude_sdk import ClaudeAgentAdapter
     import ag_ui_claude_sdk.adapter as module
     import claude_agent_sdk
     calls = [{**PENDING, 'id': f'completed-{i}'} for i in range(2)]
+    child = {'id': 'completed-child', 'name': 'Read', 'input': {'file_path': 'example.txt'}}
+    child_result = UserMessage(content=[ToolResultBlock(tool_use_id=child['id'],
+        content='Child completed', is_error=False)], parent_tool_use_id='parent-agent')
     queries = []
     class Store:
         value = None
-        async def load(self, thread): return deepcopy(self.value)
-        async def save(self, thread, value): self.value = deepcopy(value)
+        async def load(self, thread): return SessionBinding(**json.loads(self.value)) if self.value else None
+        async def save(self, thread, value): self.value = json.dumps(asdict(value))
     store = Store()
     class Worker:
         def __init__(self, thread, options): self.options = options
@@ -667,8 +683,12 @@ async def test_completed_batch_does_not_block_next_turn(monkeypatch, ending):
                 for call in calls:
                     await self.options.hooks['PreToolUse'][-1].hooks[0](
                         hook_input(session_id='original', tool_use_id=call['id']), call['id'], {})
+                if child_order != 'none':
+                    yield AssistantMessage(content=[ToolUseBlock(**child)], model='synthetic', parent_tool_use_id='parent-agent')
+                if child_order == 'first': yield child_result
                 yield UserMessage(content=[ToolResultBlock(tool_use_id=call['id'],
                     content='Actually completed', is_error=False) for call in calls])
+                if child_order == 'last': yield child_result
                 if ending == 'exception': raise RuntimeError('transport disconnected after completion')
             yield ResultMessage(subtype='success', duration_ms=1, duration_api_ms=1,
                 is_error=len(queries) == 1 and ending == 'sdk-error',
@@ -683,8 +703,8 @@ async def test_completed_batch_does_not_block_next_turn(monkeypatch, ending):
     first = agent()
     _ = [e async for e in first.run(initial)]
     await first.shutdown()
-    assert store.value.pending is None
-    assert store.value.unsupported_pending_tools is None
+    saved = json.loads(store.value)
+    assert saved['pending'] is None
     second = agent()
     followup = initial.model_copy(update={'run_id':'fresh', 'messages':[
         type(initial.messages[0]).model_validate({'id':'next','role':'user','content':'new user turn'})]})
@@ -692,6 +712,7 @@ async def test_completed_batch_does_not_block_next_turn(monkeypatch, ending):
     await second.shutdown()
     assert events[-1].type == 'RUN_FINISHED'
     assert len(queries) == 2
+    assert saved['unsupported_pending_tools'] is None
 
 
 

@@ -72,6 +72,12 @@ SchemaKeys = TypedDict("SchemaKeys", {
     "output": NotRequired[Optional[List[str]]],
     "config": NotRequired[Optional[List[str]]],
     "context": NotRequired[Optional[List[str]]],
+    # False when the input schema could not be introspected and the input keys
+    # fell back to the integration constants. Callers that validate
+    # client-supplied data against the input keys use this to surface a clear
+    # error instead of silently dropping values the schema never got a chance
+    # to declare.
+    "input_resolved": NotRequired[bool],
 })
 
 ThinkingProcess = TypedDict("ThinkingProcess", {
