@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.49 — 2026-12-14
+
+- Reconnects automatically when an active run stream closes early.
+- Verifies resumed state values reach the stream before a single final RUN_FINISHED after reconnect.
+- Supports Core 1.3.2.
+
+### Breaking changes
+
+None.
+
 ## 0.0.48 — 2026-12-08
 
 - Adapter now declares `identity.type`, so hosts can detect the LangGraph framework via `getCapabilities()`.
