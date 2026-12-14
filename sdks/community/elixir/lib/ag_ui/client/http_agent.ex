@@ -104,7 +104,9 @@ defmodule AgUi.Client.HttpAgent do
   @doc """
   Registers the callback stream before opening the HTTP request.
 
-  Use this when the callback must observe every event from a fast response.
+  Use this when the callback must observe every event through the first
+  `RUN_FINISHED` or `RUN_ERROR` from a fast response. Events after that
+  terminal event are not delivered to the callback.
   It has the same return values as `stream/3`. A persistent subscription made
   with `subscribe/1` remains active and receives its independent public copy.
   """
