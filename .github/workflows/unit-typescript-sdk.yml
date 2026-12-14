@@ -206,6 +206,7 @@ jobs:
   # The lockfile can resolve a newer Core than the SDK needs. Exercise both
   # declared minimums together so the SDK's imports work for those users too.
   langgraph-typescript-declared-floor:
+    name: langgraph-typescript-declared-floor
     runs-on: ubuntu-latest
 
     steps:
@@ -229,7 +230,9 @@ jobs:
 
       - name: Install the minimum supported Core and LangGraph SDK
         working-directory: integrations/langgraph/typescript
-        run: |
+        # Testing the exact minimums can require different transitive versions.
+        # This read-only job discards its lockfile changes with the runner.
+        run: | # zizmor: ignore[adhoc-packages]
           set -euo pipefail
           core=$(node -p 'require("semver").minVersion(require("./package.json").dependencies["@langchain/core"]).version')
           sdk=$(node -p 'require("semver").minVersion(require("./package.json").dependencies["@langchain/langgraph-sdk"]).version')
