@@ -51,6 +51,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prompts, JSON repair, toolkit validation and logged raw-prompt fallback are
   preserved. No separate `a2ui-adk` or A2A integration is required.
 
+### Fixed
+
+- Live `TOOL_CALL_START` events from `EventTranslator` now carry the ADK event
+  id as `parent_message_id`, the same id `adk_events_to_messages` gives the
+  `AssistantMessage`. Before, parallel tool calls of one model step arrived as
+  one `AssistantMessage` per call with `@ag-ui/client` and as a single message
+  after a reload. `ClientProxyTool` still emits no parent id (#3652).
+
 ### Added
 
 - Added OpenBot run guidance v1 for standalone `LlmAgent` wrappers. Use
