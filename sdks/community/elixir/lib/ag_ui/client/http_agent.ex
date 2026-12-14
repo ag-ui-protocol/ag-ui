@@ -19,7 +19,11 @@ defmodule AgUi.Client.HttpAgent do
 
       :ok = HttpAgent.subscribe(client)
       :ok = HttpAgent.connect(client)
-      HttpAgent.stream(client, fn event -> IO.inspect(event["type"]) end)
+
+      receive do
+        {:ag_ui_event, event} -> IO.inspect(event["type"])
+        {:ag_ui_error, reason} -> IO.warn(inspect(reason))
+      end
 
   Subscribe before connecting to retain events even from a fast response.
   Pass the client a `timeout` in milliseconds for the HTTP request. The
@@ -78,21 +82,27 @@ defmodule AgUi.Client.HttpAgent do
   for transport failures or `{:error, :unexpected_eof}` if the response ends
   without a terminal event.
 
-  A subscription made with `subscribe/1` before connecting is reused. If the
+  A subscription made with `subscribe/1` remains active independently. If the
   caller has no existing subscription, this call subscribes for its duration.
+  While the callback is running, events from this client are routed through a
+  client-specific stream token so subscriptions to other clients cannot be
+  consumed accidentally. The callback receives events that arrive after this
+  call registers its token. Earlier messages from a persistent subscription
+  remain in the caller's mailbox with the documented public tuple shape.
+  Persistent subscriptions continue receiving that public copy while the
+  callback is active; the token gives `stream/3` an independent, client-bound
+  view without consuming public messages from this or another client.
   """
   @spec stream(GenServer.server(), (map() -> any()), timeout()) :: :ok | {:error, term()}
   def stream(server, callback, timeout \\ 30_000) when is_function(callback, 1) do
     token = make_ref()
-    {:ok, mode} = GenServer.call(server, {:stream_subscribe, self(), token})
+    :ok = GenServer.call(server, {:stream_subscribe, self(), token})
 
     try do
-      stream_loop(mode, callback, timeout)
+      stream_loop(token, callback, timeout)
     after
-      if mode == token do
-        GenServer.call(server, {:stream_unsubscribe, self(), token})
-        flush_stream(token)
-      end
+      GenServer.call(server, {:stream_unsubscribe, self(), token})
+      flush_stream(token)
     end
   end
 
@@ -135,13 +145,8 @@ defmodule AgUi.Client.HttpAgent do
 
   def handle_call({:stream_subscribe, pid, token}, _from, state) do
     subscriber = subscriber(state, pid)
-
-    if subscriber.persistent do
-      {:reply, {:ok, :persistent}, state}
-    else
-      subscriber = %{subscriber | streams: MapSet.put(subscriber.streams, token)}
-      {:reply, {:ok, token}, put_in(state.subscribers[pid], subscriber)}
-    end
+    subscriber = %{subscriber | streams: MapSet.put(subscriber.streams, token)}
+    {:reply, :ok, put_in(state.subscribers[pid], subscriber)}
   end
 
   def handle_call({:stream_unsubscribe, pid, token}, _from, state) do
@@ -195,6 +200,12 @@ defmodule AgUi.Client.HttpAgent do
   def handle_info({:http, {id, :stream, chunk}}, %{conn_ref: id} = state)
       when not is_nil(id) do
     case SSEParser.feed(state.buffer, IO.iodata_to_binary(chunk)) do
+      {:error, reason, events} ->
+        Enum.each(events, &notify(state, {:event, &1}))
+        terminal_seen = state.terminal_seen or Enum.any?(events, &terminal?/1)
+        state.http_client.cancel_request(id)
+        {:noreply, fail_request(%{state | terminal_seen: terminal_seen}, reason)}
+
       {:error, reason} ->
         state.http_client.cancel_request(id)
         {:noreply, fail_request(state, reason)}
@@ -261,7 +272,7 @@ defmodule AgUi.Client.HttpAgent do
         {:get, {url, headers}}
       end
 
-    with {:ok, http_options} <- http_options(state.url, state.timeout),
+    with {:ok, http_options} <- http_options(state.url, state.timeout, state.http_client),
          {:ok, id} <-
            state.http_client.request(method, request, http_options,
              sync: false,
@@ -280,9 +291,17 @@ defmodule AgUi.Client.HttpAgent do
     end
   end
 
-  defp http_options("https://" <> _, timeout) do
+  defp http_options(url, timeout, http_client) do
+    if https_url?(url) do
+      https_options(timeout, http_client)
+    else
+      {:ok, [timeout: timeout, autoredirect: false]}
+    end
+  end
+
+  defp https_options(timeout, http_client) do
     try do
-      ssl_options = :httpc.ssl_verify_host_options(true)
+      ssl_options = ssl_verify_host_options(http_client)
 
       case Keyword.get(ssl_options, :cacerts, []) do
         [_ | _] -> {:ok, [timeout: timeout, autoredirect: false, ssl: ssl_options]}
@@ -293,7 +312,30 @@ defmodule AgUi.Client.HttpAgent do
     end
   end
 
-  defp http_options(_url, timeout), do: {:ok, [timeout: timeout, autoredirect: false]}
+  defp https_url?(url) do
+    case URI.parse(url) do
+      %URI{scheme: scheme} when is_binary(scheme) -> String.downcase(scheme) == "https"
+      _ -> false
+    end
+  end
+
+  # `:httpc.ssl_verify_host_options/1` was added in OTP 25.1. Keep the same
+  # peer, CA and HTTPS hostname verification on OTP 25.0, which is still in
+  # the package's supported OTP 25 range.
+  defp ssl_verify_host_options(http_client) do
+    if Code.ensure_loaded?(http_client) and
+         function_exported?(http_client, :ssl_verify_host_options, 1) do
+      apply(http_client, :ssl_verify_host_options, [true])
+    else
+      [
+        verify: :verify_peer,
+        cacerts: :public_key.cacerts_get(),
+        customize_hostname_check: [
+          match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
+        ]
+      ]
+    end
+  end
 
   defp fail_request(state, reason) do
     notify(state, {:error, reason})
@@ -334,13 +376,10 @@ defmodule AgUi.Client.HttpAgent do
   defp public_message({:error, reason}), do: {:ag_ui_error, reason}
   defp public_message(:eof), do: :ag_ui_eof
 
-  defp stream_loop(mode, callback, timeout) do
+  defp stream_loop(token, callback, timeout) do
     message =
       receive do
-        {:ag_ui_event, event} when mode == :persistent -> {:event, event}
-        {:ag_ui_error, reason} when mode == :persistent -> {:error, reason}
-        :ag_ui_eof when mode == :persistent -> :eof
-        {:ag_ui_stream, ^mode, message} -> message
+        {:ag_ui_stream, ^token, message} -> message
       after
         timeout -> {:error, :timeout}
       end
@@ -352,7 +391,7 @@ defmodule AgUi.Client.HttpAgent do
 
       {:event, event} ->
         callback.(event)
-        stream_loop(mode, callback, timeout)
+        stream_loop(token, callback, timeout)
 
       {:error, reason} ->
         {:error, reason}

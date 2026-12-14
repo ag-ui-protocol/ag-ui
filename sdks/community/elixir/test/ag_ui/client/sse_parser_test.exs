@@ -45,6 +45,29 @@ defmodule AgUi.Client.SSEParserTest do
     assert {[%{}], _} = SSEParser.feed(next, "\n\r")
   end
 
+  test "returns completed events before a later frame exceeds the budget" do
+    limit = byte_size(~s(data:{"type":"CUSTOM"})) + 1
+    parser = SSEParser.new(limit)
+    valid = ~s(data:{"type":"CUSTOM"}) <> "\n\n"
+    oversized = "data:" <> :binary.copy("x", limit)
+
+    assert {:error, :sse_frame_too_large, [%{"type" => "CUSTOM"}]} =
+             SSEParser.feed(parser, valid <> oversized)
+  end
+
+  test "keeps completed events when a later malformed JSON frame is skipped" do
+    parser = SSEParser.new(64)
+
+    wire =
+      ~s(data:{"type":"CUSTOM","value":1}) <>
+        "\n\n" <>
+        "data:{malformed}\n\n" <>
+        ~s(data:{"type":"RUN_FINISHED"}) <> "\n\n"
+
+    assert {[%{"type" => "CUSTOM", "value" => 1}, %{"type" => "RUN_FINISHED"}], _} =
+             SSEParser.feed(parser, wire)
+  end
+
   test "small retained fields and fragments do not pin the input chunk containing earlier frames" do
     prefix = :binary.copy(":comment\n\n", 2048)
     value = :binary.copy("x", 128)

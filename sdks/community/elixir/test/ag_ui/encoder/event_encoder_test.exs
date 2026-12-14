@@ -178,7 +178,7 @@ defmodule AgUi.Encoder.EventEncoderTest do
       assert EventEncoder.encode(event) == "data: #{EventEncoder.encode_json(event)}\n\n"
     end
 
-    test "retains required nullable input fields" do
+    test "omits optional nil run input fields that are non-null when present" do
       input = %RunAgentInput{
         thread_id: "t1",
         run_id: "r1",
@@ -190,9 +190,46 @@ defmodule AgUi.Encoder.EventEncoderTest do
       }
 
       decoded = input |> EventEncoder.encode_json() |> Jason.decode!()
-      assert Map.fetch!(decoded, "state") == nil
-      assert Map.fetch!(decoded, "forwardedProps") == nil
+      refute Map.has_key?(decoded, "state")
+      refute Map.has_key?(decoded, "forwardedProps")
       refute Map.has_key?(decoded, "parentRunId")
+    end
+
+    test "loads an unloaded protocol struct module before inspecting its fields" do
+      module = AgUi.Core.Types.EventEncoderLazyFixture
+
+      [{^module, beam}] =
+        Code.compile_string("""
+        defmodule #{inspect(module)} do
+          defstruct [:snake_case]
+        end
+        """)
+
+      fixture = struct(module, snake_case: "value")
+
+      fixture_dir =
+        Path.join(System.tmp_dir!(), "ag_ui_encoder_#{System.unique_integer([:positive])}")
+
+      beam_path = Path.join(fixture_dir, "Elixir.AgUi.Core.Types.EventEncoderLazyFixture.beam")
+      File.mkdir_p!(fixture_dir)
+      File.write!(beam_path, beam)
+      true = :code.add_patha(String.to_charlist(fixture_dir))
+
+      try do
+        :code.purge(module)
+        :code.delete(module)
+        refute Code.loaded?(module)
+
+        assert %{"value" => %{"snakeCase" => "value"}} =
+                 %Custom{name: "lazy", value: fixture}
+                 |> EventEncoder.encode_json()
+                 |> Jason.decode!()
+
+        assert Code.loaded?(module)
+      after
+        :code.del_path(String.to_charlist(fixture_dir))
+        File.rm_rf!(fixture_dir)
+      end
     end
 
     test "preserves arbitrary map keys and nulls across application payloads" do

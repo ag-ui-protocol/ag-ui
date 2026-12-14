@@ -3,6 +3,13 @@ defmodule AgUi.Client.HttpAgentTLSTest do
 
   alias AgUi.Client.HttpAgent
 
+  # Keep the same opt-out contract as the plain TCP loopback test because this
+  # module also opens a local listener.
+  @moduletag :loopback
+  if System.get_env("AG_UI_SKIP_LOOPBACK") == "1" do
+    @moduletag skip: "AG_UI_SKIP_LOOPBACK=1: host cannot open a loopback listener"
+  end
+
   @fixtures Path.expand("../../fixtures/tls", __DIR__)
   @ca Path.join(@fixtures, "ca-cert.pem")
   @cert Path.join(@fixtures, "localhost-cert.pem")

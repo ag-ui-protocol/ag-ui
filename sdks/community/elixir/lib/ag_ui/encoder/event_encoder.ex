@@ -79,7 +79,6 @@ defmodule AgUi.Encoder.EventEncoder do
     |> Map.new(fn {key, field} -> {to_camel_case(key), wire_value(field)} end)
   end
 
-  defp nullable?(AgUi.Core.Types.RunAgentInput, key), do: key in [:state, :forwarded_props]
   defp nullable?(AgUi.Core.Events.Custom, :value), do: true
   defp nullable?(AgUi.Core.Events.Raw, :event), do: true
   defp nullable?(AgUi.Core.Events.StateSnapshot, :snapshot), do: true
@@ -88,15 +87,29 @@ defmodule AgUi.Encoder.EventEncoder do
   defp wire_value(%{__struct__: module} = value) when is_atom(module) do
     # A map may use :__struct__ as application metadata. Only treat it as a
     # struct when its fields match the module's actual struct definition.
-    fields = if function_exported?(module, :__info__, 1), do: module.__info__(:struct)
+    protocol_module? =
+      case Atom.to_string(module) do
+        "Elixir.AgUi.Core.Types." <> _ -> true
+        "Elixir.AgUi.Core.Events." <> _ -> true
+        _ -> false
+      end
+
+    fields =
+      cond do
+        protocol_module? and Code.ensure_loaded?(module) and
+            function_exported?(module, :__info__, 1) ->
+          module.__info__(:struct)
+
+        function_exported?(module, :__info__, 1) ->
+          module.__info__(:struct)
+
+        true ->
+          nil
+      end
 
     if is_list(fields) and map_size(value) == length(fields) + 1 and
          Enum.all?(fields, &Map.has_key?(value, &1.field)) do
-      case Atom.to_string(module) do
-        "Elixir.AgUi.Core.Types." <> _ -> protocol_object(value)
-        "Elixir.AgUi.Core.Events." <> _ -> protocol_object(value)
-        _ -> value
-      end
+      if protocol_module?, do: protocol_object(value), else: value
     else
       payload_map(value)
     end

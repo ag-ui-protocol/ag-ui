@@ -42,7 +42,7 @@ defmodule AgUi.Client.SSEParser do
 
     case :binary.match(chunk, ["\r", "\n"], scope: scope) do
       :nomatch when byte_size(chunk) > remaining ->
-        {:error, :sse_frame_too_large}
+        error_result(:sse_frame_too_large, events)
 
       :nomatch ->
         # A small suffix of a large HTTP chunk must not keep the backing binary alive.
@@ -58,7 +58,7 @@ defmodule AgUi.Client.SSEParser do
         consume(parser, rest, events)
 
       {length, 1} when length >= remaining ->
-        {:error, :sse_frame_too_large}
+        error_result(:sse_frame_too_large, events)
 
       {length, 1} ->
         <<part::binary-size(length), ending, rest::binary>> = chunk
@@ -98,4 +98,7 @@ defmodule AgUi.Client.SSEParser do
 
   defp handle_line("data", parser, events), do: {%{parser | data: ["" | parser.data]}, events}
   defp handle_line(_comment_or_field, parser, events), do: {parser, events}
+
+  defp error_result(reason, []), do: {:error, reason}
+  defp error_result(reason, events), do: {:error, reason, Enum.reverse(events)}
 end

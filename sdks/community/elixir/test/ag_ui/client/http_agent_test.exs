@@ -78,13 +78,16 @@ defmodule AgUi.Client.HttpAgentTest do
     assert {~c"accept", ~c"text/event-stream"} in headers
     assert is_binary(body)
 
+    decoded = Jason.decode!(body)
+
     assert %{
              "threadId" => "t1",
              "runId" => "r1",
              "state" => ^payload,
-             "forwardedProps" => nil,
              "messages" => [%{"content" => "👋 café"}]
-           } = Jason.decode!(body)
+           } = decoded
+
+    refute Map.has_key?(decoded, "forwardedProps")
 
     assert http_opts[:timeout] == 91
     assert http_opts[:autoredirect] == false
@@ -93,7 +96,7 @@ defmodule AgUi.Client.HttpAgentTest do
     assert request_opts[:receiver] == client
   end
 
-  test "HTTPS verifies the peer and hostname using a nonempty trusted CA store" do
+  test "HTTPS fallback verifies the peer and hostname using a nonempty trusted CA store" do
     url = "https://fixture/" <> List.to_string(:erlang.pid_to_list(self()))
     client = start_supervised!({HttpAgent, url: url, http_client: FixtureHTTP})
 
@@ -106,6 +109,17 @@ defmodule AgUi.Client.HttpAgentTest do
              Keyword.take(http_opts[:ssl], [:verify, :cacerts])
 
     assert length(cacerts) > 0
+    assert is_list(http_opts[:ssl][:customize_hostname_check])
+  end
+
+  test "mixed-case HTTPS schemes still enable peer and hostname verification" do
+    url = "HtTpS://fixture/" <> List.to_string(:erlang.pid_to_list(self()))
+    client = start_supervised!({HttpAgent, url: url, http_client: FixtureHTTP})
+
+    assert :ok = HttpAgent.connect(client)
+    assert_receive {:request, ^client, _id, :get, _, http_opts, _}
+    assert http_opts[:ssl][:verify] == :verify_peer
+    assert [_ | _] = http_opts[:ssl][:cacerts]
     assert is_list(http_opts[:ssl][:customize_hostname_check])
   end
 
@@ -132,9 +146,12 @@ defmodule AgUi.Client.HttpAgentTest do
 
     assert_receive {:ag_ui_event, %{"type" => "CUSTOM", "value" => %{"snake_case" => nil}}}
     assert HttpAgent.status(client) == :connected
+    parent = self()
+    task = Task.async(fn -> HttpAgent.stream(client, &send(parent, {:callback, &1}), 300) end)
+    assert_subscribed(client, task.pid)
     chunk(client, id, ~s(data:{"type":"RUN_FINISHED"}) <> "\r\r")
 
-    assert :ok = HttpAgent.stream(client, &send(self(), {:callback, &1}), 300)
+    assert :ok = Task.await(task)
     assert_receive {:callback, %{"type" => "RUN_FINISHED"}}
 
     finish(client, id)
@@ -181,9 +198,12 @@ defmodule AgUi.Client.HttpAgentTest do
 
     for terminal <- ["RUN_ERROR", "RUN_FINISHED"] do
       id = connect(client)
+      parent = self()
+      task = Task.async(fn -> HttpAgent.stream(client, &send(parent, {:callback, &1}), 300) end)
+      assert_subscribed(client, task.pid)
       chunk(client, id, ~s(data:{"type":"#{terminal}"}) <> "\n\n")
       finish(client, id)
-      assert :ok = HttpAgent.stream(client, &send(self(), {:callback, &1}), 300)
+      assert :ok = Task.await(task)
       assert_receive {:callback, %{"type" => ^terminal}}
       assert HttpAgent.status(client) == :finished
     end
@@ -194,19 +214,25 @@ defmodule AgUi.Client.HttpAgentTest do
     :ok = HttpAgent.subscribe(client)
 
     id = connect(client)
+    task = Task.async(fn -> HttpAgent.stream(client, &flunk(inspect(&1)), 300) end)
+    assert_subscribed(client, task.pid)
     send(client, {:http, {id, {{~c"HTTP/1.1", 403, ~c"Forbidden"}, [], "bad"}}})
-    assert {:error, {:http_status, 403}} = HttpAgent.stream(client, &flunk(inspect(&1)), 300)
+    assert {:error, {:http_status, 403}} = Task.await(task)
     assert HttpAgent.status(client) == :error
 
     id = connect(client)
+    task = Task.async(fn -> HttpAgent.stream(client, &flunk(inspect(&1)), 300) end)
+    assert_subscribed(client, task.pid)
     send(client, {:http, {id, {:error, :econnreset}}})
-    assert {:error, :econnreset} = HttpAgent.stream(client, &flunk(inspect(&1)), 300)
+    assert {:error, :econnreset} = Task.await(task)
     assert HttpAgent.status(client) == :error
 
     id = connect(client)
+    task = Task.async(fn -> HttpAgent.stream(client, &flunk(inspect(&1)), 300) end)
+    assert_subscribed(client, task.pid)
     chunk(client, id, "data:{\"type\":\"RUN_FINISHED\"}\n")
     finish(client, id)
-    assert {:error, :unexpected_eof} = HttpAgent.stream(client, &flunk(inspect(&1)), 300)
+    assert {:error, :unexpected_eof} = Task.await(task)
     assert HttpAgent.status(client) == :finished
   end
 
@@ -298,6 +324,59 @@ defmodule AgUi.Client.HttpAgentTest do
     end
   end
 
+  test "a persistent stream consumes only events from its selected client" do
+    first = client()
+
+    second =
+      start_supervised!(%{
+        id: make_ref(),
+        start:
+          {HttpAgent, :start_link,
+           [
+             [
+               url: "http://fixture/" <> List.to_string(:erlang.pid_to_list(self())),
+               http_client: FixtureHTTP
+             ]
+           ]}
+      })
+
+    :ok = HttpAgent.subscribe(first)
+    :ok = HttpAgent.subscribe(second)
+    first_id = connect(first)
+    second_id = connect(second)
+    chunk(first, first_id, "data:{\"type\":\"CUSTOM\",\"source\":\"first-before\"}\n\n")
+    assert HttpAgent.status(first) == :connecting
+
+    parent = self()
+
+    producer =
+      Task.async(fn ->
+        assert_streaming(first, parent)
+        chunk(second, second_id, "data:{\"type\":\"RUN_FINISHED\",\"source\":\"second\"}\n\n")
+
+        chunk(
+          first,
+          first_id,
+          "data:{\"type\":\"RUN_FINISHED\",\"source\":\"first\"}\n\n" <>
+            "data:{\"type\":\"CUSTOM\",\"source\":\"first-after-terminal\"}\n\n"
+        )
+      end)
+
+    assert :ok =
+             HttpAgent.stream(
+               first,
+               fn event -> send(self(), {:first_callback, event}) end,
+               2_000
+             )
+
+    Task.await(producer)
+    assert_receive {:first_callback, %{"source" => "first"}}
+    assert_receive {:ag_ui_event, %{"source" => "first-before"}}
+    assert_receive {:ag_ui_event, %{"source" => "second"}}
+    assert_receive {:ag_ui_event, %{"source" => "first"}}
+    assert_receive {:ag_ui_event, %{"source" => "first-after-terminal"}}
+  end
+
   defp assert_subscribed(client, pid, tries \\ 100)
   defp assert_subscribed(_client, _pid, 0), do: flunk("subscription was not registered")
 
@@ -307,6 +386,22 @@ defmodule AgUi.Client.HttpAgentTest do
     else
       Process.sleep(5)
       assert_subscribed(client, pid, tries - 1)
+    end
+  end
+
+  defp assert_streaming(client, pid, tries \\ 100)
+  defp assert_streaming(_client, _pid, 0), do: flunk("stream token was not registered")
+
+  defp assert_streaming(client, pid, tries) do
+    state = :sys.get_state(client)
+
+    streams = get_in(state.subscribers, [pid, :streams])
+
+    if streams && MapSet.size(streams) > 0 do
+      :ok
+    else
+      Process.sleep(5)
+      assert_streaming(client, pid, tries - 1)
     end
   end
 
