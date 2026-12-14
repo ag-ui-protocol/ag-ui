@@ -2,9 +2,8 @@
 
 ## 0.0.49 — 2026-12-14
 
-- Reconnects automatically when an active run stream closes early.
-- Verifies resumed state values reach the stream before a single final RUN_FINISHED after reconnect.
-- Supports Core 1.3.2.
+- Fixed an issue where interrupted streams could cause incomplete responses to appear finished. The adapter now automatically reconnects to active runs and resumes from the last received event.
+- Raised the minimum versions of `@langchain/langgraph-sdk` to `1.12.10` and `@langchain/core` to `1.3.2`.
 
 ### Breaking changes
 
