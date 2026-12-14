@@ -98,12 +98,45 @@ defmodule AgUi.Client.HttpAgent do
     token = make_ref()
     :ok = GenServer.call(server, {:stream_subscribe, self(), token})
 
-    try do
-      stream_loop(token, callback, timeout)
-    after
-      GenServer.call(server, {:stream_unsubscribe, self(), token})
-      flush_stream(token)
+    run_stream(server, token, callback, timeout)
+  end
+
+  @doc """
+  Registers the callback stream before opening the HTTP request.
+
+  Use this when the callback must observe every event from a fast response.
+  It has the same return values as `stream/3`. A persistent subscription made
+  with `subscribe/1` remains active and receives its independent public copy.
+  """
+  @spec connect_and_stream(GenServer.server(), (map() -> any()), timeout()) ::
+          :ok | {:error, term()}
+  def connect_and_stream(server, callback, timeout \\ 30_000) when is_function(callback, 1) do
+    token = make_ref()
+
+    case GenServer.call(server, {:stream_subscribe_and_connect, self(), token}) do
+      :ok -> run_stream(server, token, callback, timeout)
+      {:error, reason} -> cleanup_stream(server, token, {:error, reason})
     end
+  end
+
+  defp run_stream(server, token, callback, timeout) do
+    result = stream_loop(token, callback, timeout)
+    cleanup_stream(server, token, result)
+  catch
+    kind, reason ->
+      cleanup_stream(server, token, :cleanup)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  defp cleanup_stream(server, token, result) do
+    try do
+      GenServer.call(server, {:stream_unsubscribe, self(), token})
+    catch
+      :exit, _reason -> :ok
+    end
+
+    flush_stream(token)
+    result
   end
 
   @doc "Opens the SSE request. Returns `{:error, :already_connected}` while a request is active."
@@ -147,6 +180,14 @@ defmodule AgUi.Client.HttpAgent do
     subscriber = subscriber(state, pid)
     subscriber = %{subscriber | streams: MapSet.put(subscriber.streams, token)}
     {:reply, :ok, put_in(state.subscribers[pid], subscriber)}
+  end
+
+  def handle_call({:stream_subscribe_and_connect, pid, token}, _from, state) do
+    subscriber = subscriber(state, pid)
+    subscriber = %{subscriber | streams: MapSet.put(subscriber.streams, token)}
+    state = put_in(state.subscribers[pid], subscriber)
+    {reply, state} = start_request(state)
+    {:reply, reply, state}
   end
 
   def handle_call({:stream_unsubscribe, pid, token}, _from, state) do

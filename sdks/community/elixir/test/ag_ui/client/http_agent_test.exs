@@ -209,6 +209,49 @@ defmodule AgUi.Client.HttpAgentTest do
     end
   end
 
+  test "connect_and_stream registers its callback before a fast response can arrive" do
+    client = client()
+    :ok = HttpAgent.subscribe(client)
+    parent = self()
+
+    task =
+      Task.async(fn ->
+        HttpAgent.connect_and_stream(client, &send(parent, {:callback, &1}), 300)
+      end)
+
+    assert_receive {:request, ^client, id, _, _, _, _}
+    chunk(client, id, "data:{\"type\":\"RUN_FINISHED\"}\n\n")
+    finish(client, id)
+
+    assert :ok = Task.await(task)
+    assert_receive {:callback, %{"type" => "RUN_FINISHED"}}
+    assert_receive {:ag_ui_event, %{"type" => "RUN_FINISHED"}}
+  end
+
+  test "stream cleanup preserves its result when the callback stops the client" do
+    client = client()
+    id = connect(client)
+    parent = self()
+
+    task =
+      Task.async(fn ->
+        HttpAgent.stream(
+          client,
+          fn event ->
+            send(parent, {:callback, event})
+            GenServer.stop(client)
+          end,
+          300
+        )
+      end)
+
+    assert_subscribed(client, task.pid)
+    chunk(client, id, "data:{\"type\":\"RUN_FINISHED\"}\n\n")
+
+    assert :ok = Task.await(task)
+    assert_receive {:callback, %{"type" => "RUN_FINISHED"}}
+  end
+
   test "HTTP failures, transport failures and premature EOF return distinct reasons" do
     client = client()
     :ok = HttpAgent.subscribe(client)
