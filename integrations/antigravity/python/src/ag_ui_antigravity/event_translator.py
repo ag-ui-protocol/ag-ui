@@ -44,6 +44,8 @@ from ag_ui.core import (
 )
 from google.antigravity import types as ag_types
 
+from .tool_names import BUILTIN_TOOL_NAMES, is_custom_call
+
 logger = logging.getLogger(__name__)
 
 
@@ -344,7 +346,7 @@ class EventTranslator:
     ) -> AsyncGenerator[BaseEvent, None]:
         for pos, call in enumerate(step.tool_calls):
             name = call.name.value if hasattr(call.name, "value") else str(call.name)
-            if name in self._suppressed_tool_names:
+            if is_custom_call(call) and name in self._suppressed_tool_names:
                 continue
 
             key = self._tool_key(step, call, pos)
@@ -367,14 +369,21 @@ class EventTranslator:
             # built-in tool cards are suppressed -- opened before this call's
             # own events and closed after them. A step first observed at DONE
             # (no preceding ACTIVE) yields only the closing half.
-            is_subagent = name == ag_types.BuiltinTools.START_SUBAGENT.value
+            is_subagent = (
+                call.server_name is None
+                and name == ag_types.BuiltinTools.START_SUBAGENT.value
+            )
             subagent_name = _subagent_name(call, step) if is_subagent else ""
             done = step.status == ag_types.StepStatus.DONE
             if is_subagent and not done:
                 async for event in self.open_subagent_step(subagent_name):
                     yield event
 
-            if not self._emit_builtin_tool_calls and _is_builtin(call.name):
+            if (
+                not self._emit_builtin_tool_calls
+                and call.server_name is None
+                and name in BUILTIN_TOOL_NAMES
+            ):
                 if done:
                     self._completed_tool_calls.add(key)
                     async for event in self.close_subagent_step(subagent_name):
@@ -528,14 +537,6 @@ def _subagent_name(call: ag_types.ToolCall, step: ag_types.Step) -> str:
             return value
     trajectory_id = step.id.split(":")[0] if step.id else ""
     return f"subagent:{trajectory_id or step.step_index}"
-
-
-def _is_builtin(name: Any) -> bool:
-    try:
-        ag_types.BuiltinTools(name)
-        return True
-    except ValueError:
-        return False
 
 
 def _safe_json(value: Any) -> str:

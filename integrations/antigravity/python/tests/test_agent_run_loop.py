@@ -150,6 +150,19 @@ class TestLifecycle:
             "RUN_FINISHED",
         ]
 
+    async def test_reserved_name_is_rejected_before_session_reuse(self, caplog):
+        agent = AntigravityAgent(tool_approval=True)
+        conversation = FakeConversation([[]])
+        agent._sessions.get_or_create = _fixed_session(make_session(conversation))
+        tool = AGUITool(name="create_file", description="", parameters={})
+        events = await drain(agent.run(run_input(tools=[tool])))
+
+        assert [e.type for e in events] == ["RUN_STARTED", "RUN_ERROR"]
+        assert events[-1].code == "INVALID_FRONTEND_TOOL"
+        assert "create_file" in events[-1].message
+        assert "create_file" in caplog.text
+        assert conversation.sent == []
+
     async def test_full_run_emits_exactly_one_run_started(self):
         agent = AntigravityAgent()
         session = make_session(FakeConversation([[text_step("hi", done=True)]]))

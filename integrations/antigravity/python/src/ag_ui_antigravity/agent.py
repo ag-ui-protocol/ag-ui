@@ -45,6 +45,7 @@ from .builtin_tools import get_app_context, get_shared_state
 from .event_translator import EventTranslator, step_failure
 from .harness_pool import HarnessPool, HarnessProcessDied, to_pooled
 from .session_manager import SessionLimitExceeded, SessionManager, tool_signature
+from .tool_names import InvalidFrontendTool, validate_frontend_tools
 from .ui_bridge import UIBridge
 
 logger = logging.getLogger(__name__)
@@ -218,8 +219,12 @@ class AntigravityAgent:
             the endpoint. The SDK fixes a conversation's model configuration
             when the conversation starts, so later runs on the same thread
             keep the headers of the run that built the session.
-          tool_approval: Route every non-frontend tool call through an AG-UI
-            approval interrupt. Also satisfies the SDK's mandatory safety guard.
+          enable_frontend_tools: Register the client's tools. Names reserved by
+            the harness or registered by the server cause a run error.
+          tool_approval: Request approval for non-frontend calls through an
+            AG-UI interrupt. Also satisfies the SDK's mandatory safety guard.
+          auto_approve_tools: Server-configured names exempt from approval.
+            MCP calls always require approval when tool approval is enabled.
           structured_output_as: ``"state"`` (STATE_SNAPSHOT) or ``"custom"``.
           max_conversations_per_process: How many conversations share one Go
             harness process. Antigravity configures tools, model, capabilities
@@ -513,6 +518,13 @@ class AntigravityAgent:
         # below runs even when get_or_create itself is what failed.
         session: Optional[Any] = None
         try:
+            # Check before session lookup. A changed tool set can recycle an
+            # existing conversation or reuse a parked one without rebuilding.
+            if self._enable_frontend_tools and input_data.tools:
+                validate_frontend_tools(
+                    input_data.tools,
+                    (getattr(tool, "__name__", "tool") for tool in self._static_tools),
+                )
             self._sessions.start()
             signature = tool_signature(list(input_data.tools or []))
             # A run queued on the lock behind one that halted or lost the
@@ -551,6 +563,12 @@ class AntigravityAgent:
             finally:
                 session.lock.release()
 
+        except InvalidFrontendTool as exc:
+            logger.warning("Rejected frontend tool: %s", exc)
+            yield RunErrorEvent(
+                type="RUN_ERROR", message=str(exc), code="INVALID_FRONTEND_TOOL"
+            )
+            return
         except SessionLimitExceeded as exc:
             if not terminal_sent:
                 terminal_sent = True

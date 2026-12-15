@@ -64,6 +64,8 @@ from google.antigravity import types as ag_types
 from google.antigravity.hooks import hooks as ag_hooks
 from google.antigravity.tools.tool_runner import ToolWithSchema
 
+from .tool_names import is_custom_call, validate_frontend_tools
+
 logger = logging.getLogger(__name__)
 
 KIND_FRONTEND_TOOL = "frontend_tool"
@@ -501,10 +503,9 @@ class UIBridge:
 
     def build_frontend_tools(self, tools: List[AGUITool]) -> List[ToolWithSchema]:
         """Turns ``RunAgentInput.tools`` into parking Antigravity tools."""
-        built: List[ToolWithSchema] = []
-        for tool in tools:
-            built.append(self._build_frontend_tool(tool))
-            self._frontend_tool_names.add(tool.name)
+        validate_frontend_tools(tools, self._server_tool_names)
+        built = [self._build_frontend_tool(tool) for tool in tools]
+        self._frontend_tool_names.update(tool.name for tool in tools)
         return built
 
     def build_server_tools(
@@ -771,10 +772,17 @@ class UIBridge:
         @ag_hooks.pre_tool_call_decide
         async def _decide(call: ag_types.ToolCall) -> ag_types.HookResult:
             name = call.name.value if hasattr(call.name, "value") else str(call.name)
-            # Frontend tools are the client's own; approving them here would
-            # double-prompt the very user who supplied them.
-            if name in bridge._frontend_tool_names or name in allowed:
+            # A bare name never identifies a tool on an MCP server.
+            if call.server_name is None and name in allowed:
                 return ag_types.HookResult(allow=True)
+            if is_custom_call(call) and name in bridge._frontend_tool_names:
+                return ag_types.HookResult(allow=True)
+
+            target = name
+            metadata = {"tool_name": name, "args": _jsonable(call.args)}
+            if call.server_name is not None:
+                target = f"{call.server_name}/{name}"
+                metadata["server_name"] = call.server_name
 
             # ToolCall.id is None inside this hook, so mint a correlation id.
             interrupt_id = str(uuid.uuid4())
@@ -782,7 +790,7 @@ class UIBridge:
             interrupt = Interrupt(
                 id=interrupt_id,
                 reason="tool_approval",
-                message=f"Allow the agent to run `{name}`?",
+                message=f"Allow the agent to run `{target}`?",
                 response_schema={
                     "type": "object",
                     "properties": {
@@ -791,7 +799,7 @@ class UIBridge:
                     },
                     "required": ["approved"],
                 },
-                metadata={"tool_name": name, "args": _jsonable(call.args)},
+                metadata=metadata,
             )
             request = PendingRequest(
                 id=interrupt_id,

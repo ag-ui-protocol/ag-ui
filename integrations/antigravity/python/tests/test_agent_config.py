@@ -205,6 +205,42 @@ class TestTools:
         assert tool_names(config) == ["set_theme"]
         assert bridge.frontend_tool_names == {"set_theme"}
 
+    @pytest.mark.parametrize(
+        "name",
+        [tool.value for tool in ag_types.BuiltinTools]
+        + [
+            "list_dir", "grep_search", "find_by_name", "write_to_file",
+            "replace_file_content", "multi_replace_file_content",
+            "invoke_subagent", "start_subagent", "define_subagent",
+            "manage_subagents", "send_message", "manage_task", "schedule",
+            "run_workflow", "skill_lookup", "list_skills", "lookup_skill",
+            "lookup_skills", "get_skill_resources",
+        ],
+    )
+    async def test_builtin_names_are_reserved_even_when_disabled(self, name):
+        agent = AntigravityAgent(capabilities=CapabilitiesConfig(enabled_tools=[]))
+        with pytest.raises(ValueError, match=name):
+            build(agent, input_data=run_input(tools=[frontend_tool(name)]))
+
+    async def test_ignored_frontend_tools_need_no_reserved_name_check(self):
+        config, bridge = build(
+            AntigravityAgent(enable_frontend_tools=False),
+            input_data=run_input(tools=[frontend_tool("create_file")]),
+        )
+        assert tool_names(config) == []
+        assert not bridge.frontend_tool_names
+
+    async def test_server_and_frontend_tools_cannot_share_the_same_name(self):
+        def lookup_weather():
+            """Look up the weather."""
+            return "sunny"
+
+        with pytest.raises(ValueError, match="lookup_weather"):
+            build(
+                AntigravityAgent(tools=[lookup_weather]),
+                input_data=run_input(tools=[frontend_tool("lookup_weather")]),
+            )
+
     async def test_frontend_tools_can_be_disabled(self):
         config, bridge = build(
             AntigravityAgent(enable_frontend_tools=False),
