@@ -1,0 +1,69 @@
+{
+  "name": "subagent-untagged-repeated-id-keeps-parent-chunk",
+  "area": "subagents",
+  "description": "An untagged TEXT_MESSAGE_END continues its subagent opener without closing the parent text stream even when the next chunk repeats the id.",
+  "specPage": "/spec/1.0/events/subagents",
+  "kill": "Close the parent lane on an untagged continuation instead of resolving the opener under subagents Ownership and streaming Closing a chunk stream.",
+  "stream": [
+    {
+      "type": "RUN_STARTED",
+      "threadId": "t",
+      "runId": "r",
+      "protocolVersion": "1.0"
+    },
+    {
+      "type": "SUBAGENT_STARTED",
+      "subagentRunId": "s",
+      "name": "sub"
+    },
+    {
+      "type": "TEXT_MESSAGE_START",
+      "messageId": "m",
+      "subagentRunId": "s"
+    },
+    {
+      "type": "TEXT_MESSAGE_CHUNK",
+      "messageId": "p",
+      "delta": "A"
+    },
+    {
+      "type": "TEXT_MESSAGE_END",
+      "messageId": "m"
+    },
+    {
+      "type": "TEXT_MESSAGE_CHUNK",
+      "delta": "B",
+      "messageId": "p"
+    },
+    {
+      "type": "SUBAGENT_FINISHED",
+      "subagentRunId": "s"
+    },
+    {
+      "type": "RUN_FINISHED",
+      "threadId": "t",
+      "runId": "r"
+    }
+  ],
+  "expect": {
+    "outcome": "completed",
+    "eventTypes": [
+      "RUN_STARTED",
+      "SUBAGENT_STARTED",
+      "TEXT_MESSAGE_START",
+      "TEXT_MESSAGE_START",
+      "TEXT_MESSAGE_CONTENT",
+      "TEXT_MESSAGE_END",
+      "TEXT_MESSAGE_CONTENT",
+      "SUBAGENT_FINISHED",
+      "TEXT_MESSAGE_END",
+      "RUN_FINISHED"
+    ],
+    "eventPaths": {
+      "3.messageId": "p",
+      "4.delta": "A",
+      "6.messageId": "p",
+      "6.delta": "B"
+    }
+  }
+}

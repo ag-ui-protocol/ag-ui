@@ -1,0 +1,62 @@
+{
+  "name": "subagent-tool-start-inherits-message-owner",
+  "area": "subagents",
+  "description": "An untagged tool opener inherits the subagent of its parent message, so the tagged argument is valid.",
+  "specPage": "/spec/1.0/events/subagents",
+  "kill": "Use only the literal tag for the tool owner, ignoring the inheritance rule in events/tool-calls under TOOL_CALL_START.",
+  "stream": [
+    {
+      "type": "RUN_STARTED",
+      "threadId": "t",
+      "runId": "r",
+      "protocolVersion": "1.0"
+    },
+    {
+      "type": "TEXT_MESSAGE_START",
+      "messageId": "m",
+      "subagentRunId": "s"
+    },
+    {
+      "type": "TOOL_CALL_START",
+      "toolCallId": "c",
+      "toolCallName": "f",
+      "parentMessageId": "m"
+    },
+    {
+      "type": "TOOL_CALL_ARGS",
+      "toolCallId": "c",
+      "delta": "{}",
+      "subagentRunId": "s"
+    },
+    {
+      "type": "TOOL_CALL_END",
+      "toolCallId": "c"
+    },
+    {
+      "type": "TEXT_MESSAGE_END",
+      "messageId": "m"
+    },
+    {
+      "type": "RUN_FINISHED",
+      "threadId": "t",
+      "runId": "r"
+    }
+  ],
+  "expect": {
+    "outcome": "completed",
+    "eventTypes": [
+      "RUN_STARTED",
+      "TEXT_MESSAGE_START",
+      "TOOL_CALL_START",
+      "TOOL_CALL_ARGS",
+      "TOOL_CALL_END",
+      "TEXT_MESSAGE_END",
+      "RUN_FINISHED"
+    ],
+    "eventPaths": {
+      "2.parentMessageId": "m",
+      "3.toolCallId": "c",
+      "3.delta": "{}"
+    }
+  }
+}

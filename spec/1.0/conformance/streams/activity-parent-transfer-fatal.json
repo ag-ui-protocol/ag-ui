@@ -1,0 +1,49 @@
+{
+  "name": "activity-parent-transfer-fatal",
+  "area": "activity",
+  "description": "An untagged replacement transfers ownership to the parent.",
+  "specPage": "/spec/1.0/events/activity",
+  "kill": "Retain the first owner on replacement and accept its stale delta.",
+  "stream": [
+    {
+      "type": "RUN_STARTED",
+      "threadId": "t",
+      "runId": "r",
+      "protocolVersion": "1.0"
+    },
+    {
+      "type": "ACTIVITY_SNAPSHOT",
+      "messageId": "m",
+      "activityType": "search",
+      "content": {},
+      "subagentRunId": "s1"
+    },
+    {
+      "type": "ACTIVITY_SNAPSHOT",
+      "messageId": "m",
+      "activityType": "search",
+      "content": {}
+    },
+    {
+      "type": "ACTIVITY_DELTA",
+      "messageId": "m",
+      "activityType": "search",
+      "patch": [],
+      "subagentRunId": "s1"
+    },
+    {
+      "type": "RUN_FINISHED",
+      "threadId": "t",
+      "runId": "r"
+    }
+  ],
+  "expect": {
+    "outcome": "failed",
+    "errorContains": "does not match",
+    "eventTypes": [
+      "RUN_STARTED",
+      "ACTIVITY_SNAPSHOT",
+      "ACTIVITY_SNAPSHOT"
+    ]
+  }
+}
