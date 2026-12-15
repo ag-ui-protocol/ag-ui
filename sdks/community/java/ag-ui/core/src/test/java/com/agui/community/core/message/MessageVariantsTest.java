@@ -26,6 +26,7 @@ class MessageVariantsTest {
                 Arguments.of(new AssistantMessage("m", "hi"), Role.ASSISTANT),
                 Arguments.of(new UserMessage("m", "hello"), Role.USER),
                 Arguments.of(new ToolMessage("m", "result", "c1"), Role.TOOL),
+                Arguments.of(new ActivityMessage("m", "search", java.util.Map.of(), null, null), Role.ACTIVITY),
                 Arguments.of(new ReasoningMessage("m", "let me think"), Role.REASONING));
     }
 
@@ -157,6 +158,6 @@ class MessageVariantsTest {
                 .distinct()
                 .count();
         assertEquals(Role.values().length, roles, "every role should have a sample message");
-        assertTrue(roles == 6);
+        assertEquals(7, roles);
     }
 }

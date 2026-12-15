@@ -12,10 +12,10 @@ import com.agui.community.core.agent.RunAgentInput;
 import com.agui.community.core.event.Event;
 import com.agui.community.core.event.EventType;
 import com.agui.community.core.event.JsonPatchOperation;
-import com.agui.community.core.event.RunErrorEvent;
 import com.agui.community.core.event.MessagesSnapshotEvent;
 import com.agui.community.core.event.ReasoningMessageContentEvent;
 import com.agui.community.core.event.ReasoningMessageStartEvent;
+import com.agui.community.core.event.RunErrorEvent;
 import com.agui.community.core.event.RunFinishedEvent;
 import com.agui.community.core.event.StateDeltaEvent;
 import com.agui.community.core.event.StateSnapshotEvent;
@@ -36,10 +36,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.stream.Collectors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.messages.AssistantMessage;
@@ -65,7 +65,16 @@ class SpringAiAgentTest {
             List.of(new UserMessage("m1", "hi")), List.of());
 
     @Test
-    void emitsInterruptOutcomeForPendingClientToolCallsWhenEnabled() {
+    void declaresOwnVersionEvenWhenTheClientSendsAnother() {
+        var input = new RunAgentInput("t", "r", null, INPUT.messages(), null, null, null, null, "2.0", null);
+        var agent = new SpringAiAgent(ChatClient.create(capturingModel(new AtomicReference<>())), sequentialIds());
+        var started = assertInstanceOf(com.agui.community.core.event.RunStartedEvent.class,
+                collect(agent.run(input)).get(0));
+        assertEquals("1.0", started.protocolVersion());
+    }
+
+    @Test
+    void frontendToolsRemainPendingEvenWithLegacyFlag() {
         Tool tool = new Tool("get_weather", "Get the weather",
                 new ToolParameters(Map.of("city", Map.of("type", "string")), List.of("city")));
         ChatModel model = streaming(toolChunk("call-1", "get_weather", "{\"city\":\"Paris\"}"));
@@ -79,14 +88,8 @@ class SpringAiAgentTest {
         List<Event> events = collect(agent.run(input));
 
         RunFinishedEvent finished = (RunFinishedEvent) events.get(events.size() - 1);
-        InterruptOutcome outcome = assertInstanceOf(InterruptOutcome.class, finished.outcome());
-        assertEquals(1, outcome.interrupts().size());
-        Interrupt interrupt = outcome.interrupts().get(0);
-        assertEquals("call-1", interrupt.id());
-        assertEquals("call-1", interrupt.toolCallId());
-        assertEquals("tool_call", interrupt.reason());
-        assertEquals("get_weather", interrupt.message());
-        // Additive: the client tool call is still surfaced as TOOL_CALL_* events.
+        var success = assertInstanceOf(com.agui.community.core.interrupt.SuccessOutcome.class, finished.outcome());
+        assertEquals(List.of("call-1"), success.pendingToolCallIds());
         assertTrue(events.stream().anyMatch(e -> e.type() == EventType.TOOL_CALL_START));
     }
 
@@ -102,7 +105,8 @@ class SpringAiAgentTest {
         List<Event> events = collect(agent.run(input));
 
         RunFinishedEvent finished = (RunFinishedEvent) events.get(events.size() - 1);
-        assertNull(finished.outcome());
+        var success = assertInstanceOf(com.agui.community.core.interrupt.SuccessOutcome.class, finished.outcome());
+        assertEquals(List.of("call-1"), success.pendingToolCallIds());
     }
 
     @Test
@@ -400,7 +404,7 @@ class SpringAiAgentTest {
                 .findFirst()
                 .orElseThrow();
         assertEquals("call-1", result.toolCallId());
-        assertTrue(result.content().contains("21"), result.content());
+        assertTrue(assertInstanceOf(com.agui.community.core.message.Content.Text.class, result.content()).value().contains("21"));
 
         // The result is its own conversation message: role TOOL and a fresh id, distinct
         // from the assistant turn that made the call - so a front end does not overwrite
@@ -672,7 +676,7 @@ class SpringAiAgentTest {
                 .findFirst()
                 .orElseThrow();
         assertEquals("call-1", result.toolCallId());
-        assertTrue(result.content().contains("21"), result.content());
+        assertTrue(assertInstanceOf(com.agui.community.core.message.Content.Text.class, result.content()).value().contains("21"));
         assertTrue(events.stream().anyMatch(e -> e.type() == EventType.TEXT_MESSAGE_CONTENT));
     }
 
@@ -713,7 +717,7 @@ class SpringAiAgentTest {
                 .findFirst()
                 .orElseThrow();
         assertEquals("call-1", result.toolCallId());
-        assertTrue(result.content().contains("21"), result.content());
+        assertTrue(assertInstanceOf(com.agui.community.core.message.Content.Text.class, result.content()).value().contains("21"));
     }
 
     @Test

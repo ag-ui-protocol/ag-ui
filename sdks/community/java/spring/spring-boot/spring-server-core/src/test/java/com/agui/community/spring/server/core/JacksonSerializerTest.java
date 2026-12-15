@@ -151,9 +151,7 @@ class JacksonSerializerTest {
 
         Tool tool = input.tools().get(0);
         assertEquals("ping", tool.name());
-        assertTrue(tool.parameters().properties().isEmpty());
-        assertTrue(tool.parameters().required().isEmpty());
-        assertEquals("object", tool.parameters().type());
+        assertEquals(java.util.Map.of("type", "object"), tool.parameters());
     }
 
     @Test
@@ -208,9 +206,17 @@ class JacksonSerializerTest {
     }
 
     @Test
+    void rejectsMissingRequiredMessages() {
+        org.junit.jupiter.api.Assertions.assertThrows(com.agui.community.core.serialization.SerializationException.class,
+                () -> serializer.deserialize("""
+                        {"threadId":"t","runId":"r"}
+                        """, RunAgentInput.class));
+    }
+
+    @Test
     void deserializesResumeWithLowercaseStatus() {
         String json = "{\"threadId\":\"t1\",\"runId\":\"r1\","
-                + "\"resume\":[{\"interruptId\":\"c1\",\"status\":\"resolved\",\"payload\":\"yes\"}]}";
+                + "\"messages\":[],\"resume\":[{\"interruptId\":\"c1\",\"status\":\"resolved\",\"payload\":\"yes\"}]}";
 
         RunAgentInput input = serializer.deserialize(json, RunAgentInput.class);
 

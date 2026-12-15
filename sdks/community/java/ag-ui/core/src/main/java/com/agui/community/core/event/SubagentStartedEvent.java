@@ -1,5 +1,6 @@
 package com.agui.community.core.event;
 
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -16,11 +17,21 @@ import java.util.Objects;
  * @param parentMessageId the message holding that tool call, or {@code null} (optional)
  * @param timestamp the creation time in epoch milliseconds, or {@code null} (optional)
  * @param rawEvent the original provider event, or {@code null} (optional)
+ * @param metadata open application metadata, or null when omitted
  * @see <a href="https://docs.ag-ui.com/concepts/events">AG-UI Events</a>
  */
 public record SubagentStartedEvent(String subagentRunId, String name, String description,
                                    String parentSubagentRunId, String parentToolCallId,
-                                   String parentMessageId, Long timestamp, Object rawEvent) implements Event {
+                                   String parentMessageId, Long timestamp, Object rawEvent,
+                                   Map<String, Object> metadata) implements Event {
+
+    /** Retains the previous constructor for callers omitting metadata. */
+    public SubagentStartedEvent(String subagentRunId, String name, String description,
+                                String parentSubagentRunId, String parentToolCallId,
+                                String parentMessageId, Long timestamp, Object rawEvent) {
+        this(subagentRunId, name, description, parentSubagentRunId, parentToolCallId,
+                parentMessageId, timestamp, rawEvent, null);
+    }
 
     public SubagentStartedEvent {
         Objects.requireNonNull(subagentRunId, "subagentRunId must not be null");

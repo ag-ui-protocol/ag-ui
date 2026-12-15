@@ -16,10 +16,18 @@ import java.util.Objects;
  *                       or {@code null} (optional)
  * @param expiresAt      an ISO-8601 time-to-live, or {@code null} (optional)
  * @param metadata       framework-specific data, or {@code null} (optional)
+ * @param subagentRunId the producing subagent invocation, if any
  * @see <a href="https://docs.ag-ui.com/concepts/interrupts">AG-UI Interrupts</a>
  */
 public record Interrupt(String id, String reason, String message, String toolCallId,
-                        Object responseSchema, String expiresAt, Object metadata) {
+                        Object responseSchema, String expiresAt, Object metadata,
+                        String subagentRunId) {
+
+    /** Retains the previous constructor for callers omitting subagent attribution. */
+    public Interrupt(String id, String reason, String message, String toolCallId,
+                     Object responseSchema, String expiresAt, Object metadata) {
+        this(id, reason, message, toolCallId, responseSchema, expiresAt, metadata, null);
+    }
 
     public Interrupt {
         Objects.requireNonNull(id, "id must not be null");

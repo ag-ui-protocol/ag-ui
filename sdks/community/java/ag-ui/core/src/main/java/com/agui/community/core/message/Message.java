@@ -1,5 +1,7 @@
 package com.agui.community.core.message;
 
+import java.util.Map;
+
 /**
  * A single message in an AG-UI conversation.
  *
@@ -12,7 +14,7 @@ package com.agui.community.core.message;
  */
 public sealed interface Message
         permits DeveloperMessage, SystemMessage, AssistantMessage, UserMessage, ToolMessage,
-                ReasoningMessage {
+                ReasoningMessage, ActivityMessage {
 
     /**
      * @return the unique identifier of this message (required)
@@ -25,8 +27,17 @@ public sealed interface Message
     Role role();
 
     /**
-     * @return the textual content of this message, or {@code null} when absent
+     * @return the role-specific content of this message, or {@code null} when absent
      *         (content is optional on {@link AssistantMessage})
      */
-    String content();
+    Object content();
+
+    /** Opaque reasoning data when supported by the role. */
+    default String encryptedValue() { return null; }
+
+    /** The producing subagent, or null for the parent. */
+    String subagentRunId();
+
+    /** Open application metadata. The ag-ui namespace is reserved for the protocol. */
+    Map<String, Object> metadata();
 }

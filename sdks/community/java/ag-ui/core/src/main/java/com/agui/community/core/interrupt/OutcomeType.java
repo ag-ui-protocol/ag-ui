@@ -11,7 +11,10 @@ public enum OutcomeType {
     SUCCESS("success"),
 
     /** The run paused to wait for human input. */
-    INTERRUPT("interrupt");
+    INTERRUPT("interrupt"),
+
+    /** Cancelled by the caller or producer. */
+    CANCELLED("cancelled");
 
     private final String value;
 
