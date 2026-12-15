@@ -470,6 +470,30 @@ final class EventStreamTests: XCTestCase {
         // Empty data fields should be skipped
         XCTAssertEqual(events.count, 2)
     }
+
+    func testStreamSkipsWhitespaceOnlyDataFields() async throws {
+        // `data:  ` keeps one space after the parser strips the optional
+        // leading one, and `data:` twice gives a lone line feed. Written with
+        // escapes so the trailing spaces survive editors and linters.
+        let sseData = "data: {\"type\":\"RUN_STARTED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n"
+            + "data:  \n\n"
+            + "data:\ndata:\n\n"
+            + "data: {\"type\":\"RUN_FINISHED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n"
+        let bytes = MockAsyncBytes(data: Data(sseData.utf8))
+        let decoder = AGUIEventDecoder()
+
+        let stream = EventStream(bytes: bytes, decoder: decoder)
+
+        var events: [any AGUIEvent] = []
+        for try await event in stream {
+            events.append(event)
+        }
+
+        // Whitespace-only data fields are skipped like empty ones, not decoded
+        XCTAssertEqual(events.count, 2)
+        XCTAssertTrue(events[0] is RunStartedEvent)
+        XCTAssertTrue(events[1] is RunFinishedEvent)
+    }
 }
 
 extension EventStreamTests {

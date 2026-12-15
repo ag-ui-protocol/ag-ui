@@ -166,7 +166,9 @@ public struct EventStream<Bytes: AsyncSequence>: AsyncSequence where Bytes.Eleme
 
                 // Per the SSE spec, an event whose data buffer is empty is not
                 // dispatched (e.g. a bare `data:` line used as a keep-alive).
-                guard !sseEvent.data.isEmpty else { continue }
+                // Whitespace-only data is skipped too: it cannot be an event,
+                // and keep-alives may carry a trailing space.
+                guard !sseEvent.data.allSatisfy(\.isWhitespace) else { continue }
 
                 // Any EventDecodingError propagates and terminates the stream, as
                 // the TypeScript reference implementation does. The SSE parser
