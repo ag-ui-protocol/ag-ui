@@ -10,7 +10,7 @@ from google.antigravity import types as ag_types
 # The local harness advertises different names to the model than it sends to
 # hooks and steps. Reserve both even if a capability is currently disabled.
 # These additional names come from the 0.1.x harness function declarations,
-# including tools exposed only with subagents or skills enabled.
+# including tools exposed only with subagents, MCP or skills enabled.
 BUILTIN_TOOL_NAMES = frozenset(tool.value for tool in ag_types.BuiltinTools) | {
     "list_dir",
     "grep_search",
@@ -31,6 +31,9 @@ BUILTIN_TOOL_NAMES = frozenset(tool.value for tool in ag_types.BuiltinTools) | {
     "lookup_skill",
     "lookup_skills",
     "get_skill_resources",
+    "call_mcp_tool",
+    "list_resources",
+    "read_resource",
 }
 
 

@@ -219,6 +219,7 @@ class TestTools:
             "manage_subagents", "send_message", "manage_task", "schedule",
             "run_workflow", "skill_lookup", "list_skills", "lookup_skill",
             "lookup_skills", "get_skill_resources",
+            "call_mcp_tool", "list_resources", "read_resource",
         ],
     )
     async def test_builtin_names_are_reserved_even_when_disabled(self, name):
