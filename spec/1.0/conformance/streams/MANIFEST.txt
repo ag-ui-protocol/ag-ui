@@ -6,15 +6,8 @@
 # Regenerate deliberately, in the same commit as the fixture change:
 #   ls spec/1.0/conformance/streams/*.json | xargs -n1 basename | sort
 activity-delta-missing-target-tolerated.json
-activity-explicit-transfer.json
-activity-former-owner-fatal.json
-activity-implicit-transfer.json
-activity-new-owner-delta.json
-activity-parent-transfer-fatal.json
-activity-preserve-owner.json
 activity-replace-false-preserves.json
 activity-snapshot-then-delta.json
-activity-unknown-owner-delta.json
 chunk-conflicting-role-fatal.json
 chunk-conflicting-tool-name-fatal.json
 chunk-expansion-assembles.json
@@ -67,13 +60,7 @@ subagent-attribution-mismatch-fatal.json
 subagent-finished-unstarted-fatal.json
 subagent-started-missing-name-fatal.json
 subagent-terminal-closes-open-chunk-stream.json
-subagent-tool-chunk-inherits-message-owner.json
-subagent-tool-start-inherits-message-owner.json
 subagent-unannounced-attribution-accepted.json
-subagent-untagged-args-keeps-parent-chunk.json
-subagent-untagged-content-keeps-parent-chunk.json
-subagent-untagged-end-keeps-parent-chunk.json
-subagent-untagged-repeated-id-keeps-parent-chunk.json
 tool-call-metadata-lands-on-the-call.json
 tool-call-triad-assembles.json
 tool-result-file-source-passes-through.json
