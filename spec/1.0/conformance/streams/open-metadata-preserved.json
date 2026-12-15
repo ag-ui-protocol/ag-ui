@@ -49,6 +49,18 @@
     ]
   },
   "expectOverrides": {
+    "java": {
+      "intentional": "Check the delivered payload before reduction. Later events can overwrite individual values.",
+      "eventPaths": {
+        "1.metadata": {
+          "acme.vendor/traceId": "trace-7",
+          "acme.vendor/parentSpan": null
+        },
+        "2.metadata": {
+          "acme.vendor/chunkIndex": 0
+        }
+      }
+    },
     "dotnet": {
       "intentional": "Message metadata is a wire-level field in .NET: TEXT_MESSAGE_START and TEXT_MESSAGE_END update builder state and yield no ChatResponseUpdate, so anything carried only on them never reaches a consumer. Deliberate and documented in docs/concepts/metadata.mdx; the content still rides along.",
       "messages": [

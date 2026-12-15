@@ -26,6 +26,13 @@
             <version>2.21.4</version>
             <scope>test</scope>
         </dependency>
+        <!-- The shared conformance reducer applies RFC 6902 at test scope only. -->
+        <dependency>
+            <groupId>com.github.java-json-tools</groupId>
+            <artifactId>json-patch</artifactId>
+            <version>1.13</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <!-- Exercise the actual wire adapter without a runtime dependency or a

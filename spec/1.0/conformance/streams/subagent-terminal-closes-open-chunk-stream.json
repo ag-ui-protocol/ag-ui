@@ -52,6 +52,19 @@
     ]
   },
   "expectOverrides": {
+    "java": {
+      "intentional": "The final message cannot prove when the Java expander closed the stream. Pin the position of TEXT_MESSAGE_END.",
+      "eventTypes": [
+        "RUN_STARTED",
+        "SUBAGENT_STARTED",
+        "TEXT_MESSAGE_START",
+        "TEXT_MESSAGE_CONTENT",
+        "TEXT_MESSAGE_CONTENT",
+        "TEXT_MESSAGE_END",
+        "SUBAGENT_FINISHED",
+        "RUN_FINISHED"
+      ]
+    },
     "typescript": {
       "intentional": "The rule this fixture states is observable ONLY in the order events reach application code: the run terminal closes every lane regardless, so the assembled message is identical whether or not the subagent's terminal closed its lane, and the delivered order is the only witness. That witness exists only where chunk expansion does, and .NET does not expand chunks at all (see the dotnet override below) — so the list lives here rather than in `expect`, which stays lane-neutral.",
       "eventTypes": [

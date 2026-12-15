@@ -18,6 +18,18 @@
     "messages": [{ "id": "raw-aside-m1", "role": "assistant", "content": "Half and half." }]
   },
   "expectOverrides": {
+    "java": {
+      "intentional": "The final message cannot prove when the Java expander closed the stream. Pin the position of TEXT_MESSAGE_END.",
+      "eventTypes": [
+        "RUN_STARTED",
+        "TEXT_MESSAGE_START",
+        "TEXT_MESSAGE_CONTENT",
+        "RAW",
+        "TEXT_MESSAGE_CONTENT",
+        "TEXT_MESSAGE_END",
+        "RUN_FINISHED"
+      ]
+    },
     "dotnet": {
       "intentional": "GAP, not a design difference: EventStreamConverter has no case for TEXT_MESSAGE_CHUNK or TOOL_CALL_CHUNK, so a chunk stream falls through to the pass-through branch. Nothing is expanded into a message and none of the chunk-stream rules are enforced. Pinned here so the gap cannot widen or close unnoticed; alignment tracked separately. The RAW aside cannot close a chunk stream that was never opened, so the rule this fixture states is untested on this lane.",
       "messageCount": 0,

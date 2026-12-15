@@ -78,6 +78,30 @@
     }
   },
   "expectOverrides": {
+    "java": {
+      "intentional": "Java speaks 1.0 without peer pinning or legacy translation. Retired event and content types are dropped.",
+      "eventTypes": [
+        "RUN_STARTED",
+        "TEXT_MESSAGE_START",
+        "TEXT_MESSAGE_CONTENT",
+        "TEXT_MESSAGE_END",
+        "RUN_FINISHED"
+      ],
+      "request": {
+        "messages": [
+          {
+            "id": "era47-u1",
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Describe it."
+              }
+            ]
+          }
+        ]
+      }
+    },
     "dotnet": {
       "intentional": "The compatibility shims are TypeScript client middleware and the .NET client has no equivalent \u2014 but it does not forward the legacy part either. AGUIMessageJsonConverter's input-content union is closed, so a {\"type\":\"binary\"} part throws \"Unknown InputContent type: 'binary'\" while the run input is being deserialized; this lane's BuildInput catches that per message and starts the run without it, so the WHOLE message \u2014 its conformant text part included \u2014 never reaches the agent. Neither upgraded nor forwarded: dropped. The empty messages list below is what pins that, in place of the `{}` that used to match any request at all. Alignment is tracked separately.",
       "request": {

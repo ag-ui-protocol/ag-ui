@@ -67,6 +67,17 @@
     ]
   },
   "expectOverrides": {
+    "java": {
+      "messages": [{ "id": "era45-m1", "role": "assistant", "content": "Checked." }],
+      "intentional": "Java speaks 1.0 without peer pinning or legacy translation. Retired event and content types are dropped.",
+      "eventTypes": [
+        "RUN_STARTED",
+        "TEXT_MESSAGE_START",
+        "TEXT_MESSAGE_CONTENT",
+        "TEXT_MESSAGE_END",
+        "RUN_FINISHED"
+      ]
+    },
     "dotnet": {
       "intentional": "The retired THINKING_* shapes are translated by TypeScript client middleware; the .NET client has no compatibility boundary, so the event union rejects each of them and the SSE reader drops it with its own \"[ag-ui] Skipped an event of unrecognised type\" warning. The reasoning is lost and only the assistant message survives. The warnings asserted here are those drop notices, not the shim's translation notice: this lane is emphatically not quiet, which is why the override states warnings rather than the empty list it used to carry.",
       "warnings": [
