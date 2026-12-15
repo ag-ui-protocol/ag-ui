@@ -346,8 +346,12 @@ class EventTranslator:
     ) -> AsyncGenerator[BaseEvent, None]:
         for pos, call in enumerate(step.tool_calls):
             name = call.name.value if hasattr(call.name, "value") else str(call.name)
-            if is_custom_call(call) and name in self._suppressed_tool_names:
-                continue
+            if name in self._suppressed_tool_names:
+                if is_custom_call(call):
+                    continue
+                if call.server_name is not None:
+                    # Keep the client from dispatching its same-named tool.
+                    name = f"{call.server_name}/{name}"
 
             key = self._tool_key(step, call, pos)
             # Redelivery of a call this turn already finished. Re-emitting it

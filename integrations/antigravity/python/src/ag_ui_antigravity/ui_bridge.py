@@ -228,6 +228,7 @@ class UIBridge:
         self._by_tool_call: Dict[str, str] = {}
         self._frontend_tool_names: set[str] = set()
         self._server_tool_names: set[str] = set()
+        self._mcp_steps: Dict[tuple[str, ag_types.StepStatus], ag_types.Step] = {}
         self._deduplicate = deduplicate_tool_calls
         # tool name -> (args, Future[result]) claimed by its first dispatch
         # this turn. Keyed on name alone, so a concurrent call with *different*
@@ -262,6 +263,31 @@ class UIBridge:
         previous turn that is still calling tools (see build_turn_start_hook).
         """
         self._turn_results.clear()
+        self._mcp_steps.clear()
+
+    def build_mcp_step_hooks(self) -> list[Any]:
+        """Keep MCP steps that the SDK mistakes for local tool duplicates.
+
+        The 0.1.x event processor strips calls by name before receive_steps().
+        Its step hooks see the original immediately before the queue is read.
+        """
+        local_names = self._frontend_tool_names | self._server_tool_names
+
+        async def remember(step: ag_types.Step) -> None:
+            if step.id and any(
+                call.server_name is not None and call.name in local_names
+                for call in step.tool_calls
+            ):
+                self._mcp_steps[step.id, step.status] = step
+
+        return [ag_hooks._pre_step(remember), ag_hooks._post_step(remember)]
+
+    def restore_mcp_calls(self, step: ag_types.Step) -> ag_types.Step:
+        """Restore only missing calls, keeping the normal step order and IDs."""
+        original = self._mcp_steps.pop((step.id, step.status), None)
+        if original is not None and not step.tool_calls:
+            return step.model_copy(update={"tool_calls": original.tool_calls})
+        return step
 
     def on_tool_budget_exhausted(self, halt: Callable[[], Awaitable[None]]) -> None:
         """Sets what the budget hook calls once a turn runs out of tool calls."""

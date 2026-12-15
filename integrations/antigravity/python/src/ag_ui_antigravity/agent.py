@@ -421,6 +421,8 @@ class AntigravityAgent:
             hooks.append(
                 bridge.build_tool_approval_hook(auto_approve=self._auto_approve)
             )
+        if self._mcp_servers and tools:
+            hooks.extend(bridge.build_mcp_step_hooks())
 
         capabilities = self._capabilities or CapabilitiesConfig(
             enable_subagents=bool(self._subagents)
@@ -880,7 +882,7 @@ class AntigravityAgent:
                     # The turn is over; the next one needs a fresh iterator.
                     await session.reset_stream()
                     return
-                yield step
+                yield bridge.restore_mcp_calls(step)
                 continue
 
             # Parked. Leave `next_step` pending on the session -- cancelling it
