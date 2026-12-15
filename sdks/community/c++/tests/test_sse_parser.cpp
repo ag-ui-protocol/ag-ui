@@ -538,3 +538,27 @@ TEST(SseParserTest, BareCrDoubleSplitAcrossChunkBoundary) {
     EXPECT_EQ(parser.nextEvent(), "second");
     ASSERT_FALSE(parser.hasEvent());
 }
+
+TEST(SseParserTest, ClearResetsPendingCr) {
+    SseParser parser;
+
+    parser.feed("data: first\r");
+    parser.clear();
+
+    parser.feed("\ndata: second\r\n\r\n");
+    ASSERT_TRUE(parser.hasEvent());
+    EXPECT_EQ(parser.nextEvent(), "second");
+    ASSERT_FALSE(parser.hasEvent());
+}
+
+TEST(SseParserTest, FlushWithTrailingBareCr) {
+    SseParser parser;
+
+    parser.feed("data: only\r");
+    ASSERT_FALSE(parser.hasEvent());
+
+    parser.flush();
+    ASSERT_TRUE(parser.hasEvent());
+    EXPECT_EQ(parser.nextEvent(), "only");
+    ASSERT_FALSE(parser.hasEvent());
+}
