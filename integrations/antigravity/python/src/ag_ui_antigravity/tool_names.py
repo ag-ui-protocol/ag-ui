@@ -9,8 +9,8 @@ from google.antigravity import types as ag_types
 
 # The local harness advertises different names to the model than it sends to
 # hooks and steps. Reserve both even if a capability is currently disabled.
-# These additional names come from the 0.1.x harness function declarations,
-# including tools exposed only with subagents, MCP or skills enabled.
+# Include the 0.1.x harness's internal names and function declarations,
+# even those exposed only with subagents, MCP or skills enabled.
 BUILTIN_TOOL_NAMES = frozenset(tool.value for tool in ag_types.BuiltinTools) | {
     "list_dir",
     "grep_search",
@@ -34,6 +34,15 @@ BUILTIN_TOOL_NAMES = frozenset(tool.value for tool in ag_types.BuiltinTools) | {
     "call_mcp_tool",
     "list_resources",
     "read_resource",
+    "send_command_input",
+    "command_status",
+    "read_terminal",
+    "view_code_item",
+    "view_content_chunk",
+    "codebase_search",
+    "browser_subagent",
+    "notify_user",
+    "task_boundary",
 }
 
 
@@ -44,9 +53,9 @@ class InvalidFrontendTool(ValueError):
 def validate_frontend_tools(
     tools: Iterable[AGUITool], server_names: Iterable[str]
 ) -> None:
-    taken = BUILTIN_TOOL_NAMES.union(server_names)
+    taken = BUILTIN_TOOL_NAMES.union(name.strip().lower() for name in server_names)
     for tool in tools:
-        if tool.name in taken:
+        if tool.name.strip().lower() in taken:
             raise InvalidFrontendTool(
                 f"Frontend tool name {tool.name!r} is reserved by the server. "
                 "Choose a different name."
@@ -55,4 +64,7 @@ def validate_frontend_tools(
 
 def is_custom_call(call: ag_types.ToolCall) -> bool:
     """Only unscoped custom tools can be dispatched by the UI bridge."""
-    return call.server_name is None and call.name not in BUILTIN_TOOL_NAMES
+    return (
+        call.server_name is None
+        and call.name.strip().lower() not in BUILTIN_TOOL_NAMES
+    )

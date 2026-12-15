@@ -300,7 +300,9 @@ class TestApproval:
         assert result.allow is True
         assert bridge.pending_interrupts() == []
 
-    @pytest.mark.parametrize("name", ["create_file", "edit_file", "run_command"])
+    @pytest.mark.parametrize(
+        "name", ["create_file", "edit_file", "run_command", " Send_Command_Input "]
+    )
     async def test_reserved_names_still_prompt_with_a_stale_registry(self, name):
         bridge = UIBridge()
         # Exercise the decision independently of registration validation.

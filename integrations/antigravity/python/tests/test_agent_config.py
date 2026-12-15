@@ -220,6 +220,10 @@ class TestTools:
             "run_workflow", "skill_lookup", "list_skills", "lookup_skill",
             "lookup_skills", "get_skill_resources",
             "call_mcp_tool", "list_resources", "read_resource",
+            "send_command_input", "command_status", "read_terminal",
+            "view_code_item", "view_content_chunk", "codebase_search",
+            "browser_subagent", "notify_user", "task_boundary",
+            "  Send_Command_Input ", "CREATE_FILE", " write_to_file ",
         ],
     )
     async def test_builtin_names_are_reserved_even_when_disabled(self, name):

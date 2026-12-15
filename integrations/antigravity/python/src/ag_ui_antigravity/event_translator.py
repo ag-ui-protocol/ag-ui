@@ -386,7 +386,7 @@ class EventTranslator:
             if (
                 not self._emit_builtin_tool_calls
                 and call.server_name is None
-                and name in BUILTIN_TOOL_NAMES
+                and name.strip().lower() in BUILTIN_TOOL_NAMES
             ):
                 if done:
                     self._completed_tool_calls.add(key)
