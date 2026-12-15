@@ -932,9 +932,11 @@ def _read_approval(payload: Any) -> tuple[bool, str, bool]:
         return False, "", False
     if isinstance(payload, dict):
         raw = payload.get("approved", payload.get("allow"))
-        if raw is None:
+        # An object response must match the advertised boolean schema.
+        # In particular, a nonempty string like "false" is truthy in Python.
+        if not isinstance(raw, bool):
             return False, "", False
-        return bool(raw), str(payload.get("message", "") or ""), True
+        return raw, str(payload.get("message", "") or ""), True
     return False, "", False
 
 

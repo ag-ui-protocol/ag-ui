@@ -39,6 +39,7 @@ from google.antigravity import (
     LocalOpenAIAgentConfig,
 )
 from google.antigravity import types as ag_types
+from google.antigravity.hooks import policy
 from google.antigravity.models import DEFAULT_IMAGE_GENERATION_MODEL, DEFAULT_MODEL
 
 from .builtin_tools import get_app_context, get_shared_state
@@ -441,14 +442,17 @@ class AntigravityAgent:
             common["session_continuation_mode"] = (
                 ag_types.SessionContinuationMode.CREATE_OR_RESUME
             )
-        # The SDK refuses to start when write tools or MCP servers are enabled
-        # without either a policy or a decide hook. The approval hook counts;
-        # otherwise fall back to the SDK's default confirm policy behaviour by
-        # allowing everything explicitly (the server operator opted in by
-        # enabling those capabilities).
-        if not self._tool_approval:
-            from google.antigravity.hooks import policy
-
+        if self._tool_approval:
+            # The SDK default denies commands even after our hook approves.
+            # Keep workspace checks and let calls that pass the hooks proceed.
+            # Newer harnesses deny unmatched calls and treat allow_all() as
+            # a request to disable workspace containment.
+            common["policies"] = [
+                *policy.workspace_only(self._workspaces),
+                policy.allow("*", name="after_approval"),
+            ]
+        else:
+            # Without the approval hook the SDK requires an explicit policy.
             common["policies"] = [policy.allow_all()]
 
         common = {k: v for k, v in common.items() if v is not None}

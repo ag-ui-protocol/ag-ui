@@ -356,6 +356,10 @@ class TestApproval:
             ("no", False),
             ({"allow": True}, True),
             ({"approved": True}, True),
+            ({"approved": "false"}, False),
+            ({"allow": "no"}, False),
+            ({"approved": "unknown"}, False),
+            ({"approved": [True]}, False),
             (None, False),
         ],
     )
