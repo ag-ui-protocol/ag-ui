@@ -60,7 +60,6 @@ Agent configured = SpringAiAgent.builder(chatClient)
         .tools(List.of(weatherToolCallback))           // tools executed on the server
         .shareState(true)                              // update_state tool + state events
         .stateUpdates(SpringAiAgent.StateUpdates.DELTA)
-        .emitInterruptOutcome(true)                    // client tool calls finish as interrupts
         .interruptTools(List.of(approvalTool))         // tools that always pause for a human
         .emitMessagesSnapshot(true)                    // MESSAGES_SNAPSHOT before RUN_FINISHED
         .build();
@@ -72,7 +71,7 @@ Agent configured = SpringAiAgent.builder(chatClient)
 | `shareState(boolean)` | `false` | Enables AG-UI [shared state](/concepts/state) |
 | `stateUpdates(StateUpdates)` | `SNAPSHOT` | Emit state changes as `STATE_SNAPSHOT` or as `STATE_DELTA` (JSON Patch) |
 | `statePrompt(Function<Object, String>)` | built-in | Renders the current state into a system message. Return `null` or a blank string to leave the state out of the prompt. |
-| `emitInterruptOutcome(boolean)` | `false` | Finish runs with pending client tool calls as an `InterruptOutcome` |
+| `emitInterruptOutcome(boolean)` | Deprecated | Retained for source compatibility. This setting has no effect in 1.0. |
 | `interruptTools(List<Tool>)` | none | Tools advertised to the model but never executed. Calling one pauses the run. |
 | `emitMessagesSnapshot(boolean)` | `false` | Emit the run's conversation as a `MESSAGES_SNAPSHOT` just before `RUN_FINISHED` |
 | `messageIdGenerator(Supplier<String>)` | random UUID | Generates message IDs |
@@ -136,9 +135,11 @@ The model always sends the full new state. In `DELTA` mode the agent computes th
 
 ### Interrupts
 
-With `emitInterruptOutcome(true)`, a run that stops with pending client tool calls ends with a `RunFinishedEvent` that carries an `InterruptOutcome`. The outcome holds one `Interrupt` (reason `"tool_call"`) per pending call. The `TOOL_CALL_*` events are still emitted, so clients that ignore outcomes keep working.
+`SpringAiAgent` declares protocol version `1.0` on runs it originates. When the frontend has tools to execute, the run completes with `SuccessOutcome.pendingToolCallIds()` listing those calls in order. Answer them with tool messages on the next run. The deprecated `emitInterruptOutcome` flag has no effect.
 
-Tools passed to `interruptTools(...)` always pause the run, whatever that flag is set to. Each one produces an `Interrupt` with reason `"input_required"` and the tool's parameters as its `responseSchema`. On the next run, the client's `Resume` entries are passed back to the model as the tools' results. See [Interrupts](/sdk/java/core/types#interrupts).
+For multipart history the adapter includes text parts in the prompt. Applications that need media should map the other parts to their model's input format.
+
+Tools passed to `interruptTools(...)` pause the run. Each one produces an `Interrupt` with reason `"input_required"` and the tool's parameters as its `responseSchema`. On the next run, the client's `Resume` entries are passed back to the model as the tools' results. See [Interrupts](/sdk/java/core/types#interrupts).
 
 ```java
 Tool approval = new Tool("request_approval", "Ask the user to approve an action",

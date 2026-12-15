@@ -7,7 +7,7 @@ client that consumes it. The same files run in three lanes:
 | Lane | Where | How the stream arrives |
 | --- | --- | --- |
 | TypeScript | `sdks/typescript/packages/client/src/conformance/__tests__/streams.test.ts` | aimock serves it over real HTTP as SSE frames into an `HttpAgent` |
-| Java | `sdks/community/java/ag-ui/client` and Spring server core | JDK HTTP server sends SSE into `HttpAgent`. The lane observes requests, delivered events and failures. It has no reducer, warning channel or legacy version shims. |
+| Java | `sdks/community/java/ag-ui/client` and Spring server core | A JDK HTTP server sends SSE to `HttpAgent`. The tests check requests, delivered events and failures, then use a test-only reducer to check messages and state. The client skips legacy translation and emits no protocol warnings. |
 | .NET | `sdks/dotnet/tests/AGUI.Client.UnitTests` | the same bytes are served through the real SSE formatter and event converter |
 
 They exist because the rules in the specification were, until now, only ever

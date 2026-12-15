@@ -14,7 +14,7 @@ dependencies** — streaming is expressed with the JDK's
 |---------|----------|
 | [`agent`](src/main/java/com/agui/community/core/agent) | The `Agent` functional interface, plus `RunAgentInput` and `Context` describing a single run. |
 | [`event`](src/main/java/com/agui/community/core/event) | The `Event` model — a `sealed interface` with one record per event variant, discriminated by `EventType`. |
-| [`message`](src/main/java/com/agui/community/core/message) | Conversation messages: `UserMessage`, `AssistantMessage`, `SystemMessage`, `DeveloperMessage`, `ToolMessage`, plus `Role`, `ToolCall`, and `FunctionCall`. |
+| [`message`](src/main/java/com/agui/community/core/message) | Conversation messages: `UserMessage`, `AssistantMessage`, `SystemMessage`, `DeveloperMessage`, `ToolMessage`, `ReasoningMessage`, `ActivityMessage`, `Content`, plus `Role`, `ToolCall`, and `FunctionCall`. |
 | [`tool`](src/main/java/com/agui/community/core/tool) | `Tool` and `ToolParameters` describing tools available to an agent. |
 | [`serialization`](src/main/java/com/agui/community/core/serialization) | The `Serializer` interface (and `SerializationException`) — the JSON binding seam. The core ships no concrete implementation. |
 
@@ -36,10 +36,10 @@ String describe(Event event) {
 }
 ```
 
-Every event carries the common `type()`, `timestamp()`, and `rawEvent()`
+Every event carries the common `type()`, `timestamp()`, `rawEvent()` and `metadata()`
 fields. See [`EventType`](src/main/java/com/agui/community/core/event/EventType.java)
 for the full set of variants (lifecycle, text messages, tool calls, reasoning,
-state, activity, subagents, and the `RAW` / `CUSTOM` / `META_EVENT` specials).
+state, activity, subagents, and the `RAW` / `CUSTOM` specials).
 
 ## Subagent lifecycle and attribution
 
@@ -68,8 +68,7 @@ The outcome validates the two wire types (`success` and `suspended`) and rejects
 an interrupt list on success. `RunOutcome` describes a different union and is
 not used for subagent finishes.
 
-The following 24 existing event records accept an optional `subagentRunId` as
-their last constructor component and expose it through `subagentRunId()`:
+The following 24 existing event records accept an optional `subagentRunId` and expose it through `subagentRunId()`:
 
 | Group | Events with attribution |
 |-------|-------------------------|
@@ -89,8 +88,7 @@ the new shape. Exhaustive handling of `Event` or `EventType` also needs the thre
 new lifecycle variants.
 
 These models carry caller-supplied protocol data. They do not enforce stream
-ordering or execute subagents. Event-level attribution is covered here; message
-and interrupt models are not extended by this addition.
+ordering or execute subagents. Messages and interrupts can also carry an invocation ID.
 
 ## Token usage on terminal events
 
@@ -151,31 +149,26 @@ order and then completes, or signals `onError` on failure.
 Jackson, Gson, or another library; client and server modules accept a
 `Serializer` so the choice stays at the application's edge.
 
-A serializer that maintains a subtype table must register the three new event
-types and omit null optional fields. For an existing Spring `JacksonSerializer`
-whose built-in table predates these models, its `ObjectMapper` customization
-entry point can supply those registrations:
+`JacksonSerializer` registers all event and message variants. Custom adapters
+must preserve explicit nulls in open maps, patch values and required payloads.
+Keep absent optional fields omitted. `Serializer.parseTree` reads plain values
+and `bind` must reject scalar coercion. Run the client module's
+`SerializerContractTest` with your implementation.
 
-```java
-ObjectMapper mapper = new ObjectMapper();
-mapper.registerSubtypes(
-        new NamedType(SubagentStartedEvent.class, "SUBAGENT_STARTED"),
-        new NamedType(SubagentFinishedEvent.class, "SUBAGENT_FINISHED"),
-        new NamedType(SubagentErrorEvent.class, "SUBAGENT_ERROR"));
-Serializer serializer = new JacksonSerializer(mapper);
-```
+`UserMessage`, `ToolMessage` and `ToolCallResultEvent` accept string constructors
+and expose `Content.Text` or `Content.Parts`. Use `content().parts()` for a
+uniform view. Media sources can be inline data, URLs or provider file IDs.
+`Message.content()` is role-dependent. Keep encrypted values opaque.
 
-This requires a resolved `java-core` containing the new models. Spring adapters
-are released separately; their default subtype table is not changed here.
-`SubagentFinishedOutcome` is a concrete record with a validated string
-discriminator, so it needs no additional polymorphic outcome registration.
+Use `Protocol.PROTOCOL_VERSION` on newly originated runs. Preserve a version
+when forwarding. `SuccessOutcome.pendingToolCallIds()` distinguishes an omitted
+list from an empty list. A `CancelledOutcome` reports a deliberate stop.
 
-Run `mvn -B clean verify` from `sdks/community/java/ag-ui`. Tests cover required
-fields, suspension and list ownership, all 24 attribution shapes, absent-field
-controls, and JSON round trips through the `Serializer` interface and
-`Event.class`. The JSON binding used by core tests is test-only Jackson, with
-explicit subtype registrations; it is not a new runtime serializer. Fixtures
-follow `docs/spec/1.0/schema.json` and use synthetic data without model calls.
+Run `mvn -B verify` in `sdks/community/java/ag-ui`. Core tests compare the
+modeled fixtures under `spec/1.0` with serialized JSON and check each event
+and message definition against the schema. The test-only Jackson adapter
+records tolerated invalid inputs in `target/accepted-invalid-fixtures.txt`
+and capability fixtures outside the run model in `target/excluded-fixtures.txt`.
 
 ## Dependency
 
@@ -183,7 +176,7 @@ follow `docs/spec/1.0/schema.json` and use synthetic data without model calls.
 <dependency>
     <groupId>com.ag-ui.community</groupId>
     <artifactId>java-core</artifactId>
-    <version>0.2.0</version>
+    <version>${ag-ui.version}</version>
 </dependency>
 ```
 
