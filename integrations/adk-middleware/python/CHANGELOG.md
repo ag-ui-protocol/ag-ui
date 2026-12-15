@@ -57,7 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   id as `parent_message_id`, the same id `adk_events_to_messages` gives the
   `AssistantMessage`. Before, parallel tool calls of one model step arrived as
   one `AssistantMessage` per call with `@ag-ui/client` and as a single message
-  after a reload. `ClientProxyTool` still emits no parent id (#3652).
+  after a reload. With ADK 2.6.0 and later the live id matches the reloaded
+  one for streamed calls too; ADK 1.28.1 to 2.5.0 give each streamed chunk a new
+  event id, so there a streamed call's parent id can differ from the reloaded
+  message id. `ClientProxyTool` still emits no parent id (#3652).
 
 ### Added
 

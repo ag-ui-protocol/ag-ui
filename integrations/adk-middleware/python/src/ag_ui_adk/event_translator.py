@@ -83,9 +83,11 @@ _THOUGHT_SUPPORT_CHECKED = False
 _HAS_THOUGHT_SUPPORT = False
 
 def _event_message_id(adk_event: Any) -> Optional[str]:
-    # ADK keeps one event id for every partial chunk and the final replay of a
-    # model step, and adk_events_to_messages uses it as the AssistantMessage id,
-    # so live tool calls of one step land in the same message as after a reload
+    # From ADK 2.6.0 every partial chunk and the final replay of a model step
+    # share one event id, and adk_events_to_messages uses it as the
+    # AssistantMessage id, so live tool calls land in the same message as after
+    # a reload. ADK 1.28.1 to 2.5.0 give every yielded event a new id: there a
+    # streamed START carries the partial event's id, which history never sees
     event_id = getattr(adk_event, 'id', None)
     return event_id if isinstance(event_id, str) and event_id else None
 
