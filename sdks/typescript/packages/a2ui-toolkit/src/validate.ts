@@ -291,6 +291,26 @@ function readValidateHook(validate: A2UIValidateHook, input: A2UIValidateHookInp
   // item, is one error, so an issue the hook got wrong still rejects.
   // Array.from (not map) so a sparse array's holes are items too.
   const issues = result == null ? [] : Array.isArray(result) ? result : [result];
+  try {
+    return readIssues(issues);
+  } catch (error) {
+    // Array.from reads an element before its callback runs, so a throwing index
+    // getter skips the per-item catch and ends the walk; the caller then rejects
+    // the whole result. Before that, give every promise in the list, read by
+    // index, its handler. The accept/reject decision still follows the iterator.
+    for (let i = 0; i < issues.length; i++) {
+      try {
+        const issue: unknown = issues[i];
+        if (isThenable(issue)) Promise.resolve(issue).catch(() => {});
+      } catch {
+        // An unreadable element holds no promise to handle.
+      }
+    }
+    throw error;
+  }
+}
+
+function readIssues(issues: unknown[]): A2UIValidationError[] {
   return Array.from(issues, (issue: unknown): A2UIValidationError => {
     try {
       if (isThenable(issue)) {

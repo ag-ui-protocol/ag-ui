@@ -504,6 +504,20 @@ describe("validateA2UIComponents — validate hook", () => {
     await nextTick();
   });
 
+  it("rejects a list whose own index getter throws, still handling a later promise", async () => {
+    const issues: unknown[] = [undefined, Promise.reject(new Error("async"))];
+    Object.defineProperty(issues, 0, {
+      get(): unknown {
+        throw new Error("getter");
+      },
+    });
+    const validate = (() => issues) as unknown as A2UIValidateHook;
+    expect(validateA2UIComponents({ components: text("body"), validate }).errors).toEqual([
+      { code: "custom_validation_failed", path: "components", message: "A2UI validate hook threw" },
+    ]);
+    await nextTick();
+  });
+
   it("returns a very long issue list without overflowing the call stack", () => {
     const issues = Array.from({ length: 200_000 }, (_, i) => `issue ${i}`);
     expect(validateA2UIComponents({ components: text("body"), validate: () => issues }).errors).toHaveLength(200_000);
