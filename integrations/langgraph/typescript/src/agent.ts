@@ -315,6 +315,7 @@ export class LangGraphAgent extends AbstractAgent {
   // Stop control flags
   private cancelRequested: boolean = false;
   private cancelSent: boolean = false;
+  private pendingCancel?: Promise<void>;
   // A stop that arrived after the run began but before runAgentStream opened
   // the LangGraph stream. runAgentStream clears the per-run flags on entry, so
   // without this the stop would be thrown away and the run would complete.
@@ -620,6 +621,7 @@ export class LangGraphAgent extends AbstractAgent {
     this.cancelRequested = this.abortBeforeStreamOpen;
     this.abortBeforeStreamOpen = false;
     this.cancelSent = false;
+    this.pendingCancel = undefined;
     this.eventsStreamActive = false;
     this.usageRunIds = new Set();
     this.subscriber = subscriber;
@@ -1665,6 +1667,16 @@ export class LangGraphAgent extends AbstractAgent {
         this.handleSingleEvent(chunkData);
       }
 
+      // EOF can arrive before the response to abortRun()'s cancel request.
+      if (
+        !ended &&
+        !stoppedByServer &&
+        !this.cancelSent &&
+        this.pendingCancel
+      ) {
+        await this.pendingCancel;
+      }
+
       // A cancel can be accepted while the run is already ending, so an end
       // event that reports success wins over it.
       const stopped =
@@ -2553,10 +2565,11 @@ export class LangGraphAgent extends AbstractAgent {
     const threadId = this.activeRun?.threadId;
     const runId = this.activeRun?.id;
     if (threadId && runId && !this.cancelSent) {
-      void this.client.runs
+      const run = this.activeRun;
+      this.pendingCancel = this.client.runs
         .cancel(threadId, runId)
         .then(() => {
-          this.cancelSent = true;
+          if (this.activeRun === run) this.cancelSent = true;
         })
         .catch(() => {
           // Ignore cancellation errors; streaming loop will also check cancelRequested

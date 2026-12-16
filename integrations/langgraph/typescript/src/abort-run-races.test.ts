@@ -379,6 +379,30 @@ describe("spans still open when a run ends", () => {
     },
   );
 
+  it("waits for a pending cancel when the stream ends without another chunk", async () => {
+    const cancel = cancelSpy();
+    cancel.mockImplementationOnce(async (_threadId, runId) => {
+      // Deliver the acknowledgement after the iterator has returned.
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      cancel.accepted.push(runId);
+    });
+    const agent = createAgent(cancel);
+    async function* chunks() {
+      yield modelChunk({ content: "Hel" });
+      agent.abortRun();
+    }
+    useStream(agent, chunks);
+
+    const events = await run(agent);
+
+    expect(events.at(-1)).toMatchObject({
+      type: EventType.RUN_FINISHED,
+      outcome: { type: "cancelled" },
+    });
+    expect(cancel.accepted).toEqual([SERVER_RUN_ID]);
+    expectSettled(agent);
+  });
+
   it("reports the usage of a stopped run", async () => {
     const agent = createAgent(cancelSpy());
     async function* chunks() {
