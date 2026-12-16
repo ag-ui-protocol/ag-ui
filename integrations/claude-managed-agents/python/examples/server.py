@@ -5,12 +5,13 @@ Usage:
     ANTHROPIC_API_KEY=sk-ant-xxx uv run dev
 """
 
+import hmac
 import json
 import os
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from ag_ui_claude_managed_agents import (
@@ -65,6 +66,16 @@ BACKEND_TOOLS: dict[str, list[BackendTool]] = {
     "backend_tool_rendering": [GET_WEATHER],
 }
 
+guidance_token = os.getenv("AG_UI_GUIDANCE_TOKEN", "").strip()
+
+
+def require_openbot_token(request: Request) -> None:
+    scheme, _, credential = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(
+        credential.lstrip().encode(), guidance_token.encode()
+    ):
+        raise HTTPException(status_code=401, detail="Invalid agent credential")
+
 
 def build_agents() -> dict[str, ManagedAgentsAgent]:
     ids = load_ids()
@@ -97,7 +108,15 @@ app.add_middleware(
 
 agents = build_agents()
 for name, agent in agents.items():
-    add_managed_agents_fastapi_endpoint(app=app, agent=agent, path=f"/{name}")
+    add_managed_agents_fastapi_endpoint(
+        app=app,
+        agent=agent,
+        path=f"/{name}",
+        enable_run_guidance=bool(guidance_token),
+        # Both discovery and the run route execute the bearer-token dependency.
+        authorize_guidance=(lambda _: True) if guidance_token else None,
+        dependencies=[Depends(require_openbot_token)] if guidance_token else None,
+    )
 
 
 @app.get("/health")

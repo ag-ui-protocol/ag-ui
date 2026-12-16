@@ -3,10 +3,52 @@
 import json
 from dataclasses import dataclass
 from typing import Any
+
+from ag_ui.core.types import RunAgentInput
+
 from .types import SessionRecord
 from ._util import get
 
 HEADER = "AG-UI runtime context snapshot. Replace all earlier AG-UI runtime context snapshots with this complete list; an empty list clears them.\n"
+
+_GUIDANCE_DESCRIPTIONS = {"OpenBot standing role", "OpenBot granted tools guidance"}
+
+# https://platform.claude.com/docs/en/managed-agents/events-and-streaming#supported-models
+_SYSTEM_MESSAGE_MODELS = {
+    "claude-fable-5-2",
+    "claude-mythos-5-2",
+    "claude-fable-5-1",
+    "claude-mythos-5-1",
+    "claude-fable-5",
+    "claude-mythos-5",
+    "claude-opus-5-5",
+    "claude-opus-5",
+    "claude-opus-4-8",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+}
+
+
+def primary_model_id(agent_config: Any) -> str | None:
+    """Read the primary model from an agent definition or a session's agent."""
+    model = get(agent_config, "model")
+    model_id = model if isinstance(model, str) else get(model, "id")
+    return model_id if isinstance(model_id, str) and model_id else None
+
+
+def supports_system_messages(model_id: str | None) -> bool:
+    return model_id in _SYSTEM_MESSAGE_MODELS
+
+
+def strip_openbot_guidance(run_input: RunAgentInput) -> RunAgentInput:
+    """Remove the reserved entries, copying the input only when they are present."""
+    context = getattr(run_input, "context", None) or []
+    ordinary = [
+        entry for entry in context if entry.description not in _GUIDANCE_DESCRIPTIONS
+    ]
+    if len(context) == len(ordinary):
+        return run_input
+    return run_input.model_copy(update={"context": ordinary})
 
 
 class ContextDeliveryError(ValueError):
