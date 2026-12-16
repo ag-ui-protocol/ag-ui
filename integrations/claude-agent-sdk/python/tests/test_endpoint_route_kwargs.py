@@ -43,6 +43,8 @@ def test_endpoint_sets_guidance_authority_from_verified_request(credential, trus
     calls = []
 
     class Agent:
+        run_guidance_enabled = True
+
         async def run(self, input_data, *, trusted_guidance=False):
             calls.append(trusted_guidance)
             yield RunFinishedEvent(thread_id=input_data.thread_id, run_id=input_data.run_id)
@@ -60,9 +62,42 @@ def test_endpoint_sets_guidance_authority_from_verified_request(credential, trus
     if credential:
         headers["Authorization"] = credential
     input_data = make_input(forwarded_props={"trusted_guidance": True})
-    response = TestClient(app).post("/agent", json=input_data.model_dump(by_alias=True), headers=headers)
+    client = TestClient(app)
+    response = client.post("/agent", json=input_data.model_dump(by_alias=True), headers=headers)
     assert response.status_code == status
     assert calls == ([trusted] if status == 200 else [])
+    discovery_status = 404 if status == 200 and not trusted else status
+    assert client.get("/agent/capabilities", headers=headers).status_code == discovery_status
+
+
+@pytest.mark.parametrize("enabled, trusted_ingress, authorizer_result, status", [
+    (True, True, None, 200),
+    (True, False, True, 200),
+    (True, False, None, 404),
+    (True, True, False, 404),
+    (True, True, 1, 404),
+    (False, True, True, 404),
+])
+def test_capabilities_require_enabled_guidance_and_trust(enabled, trusted_ingress, authorizer_result, status):
+    app = FastAPI()
+
+    def authorize(request: Request):
+        return authorizer_result
+
+    add_claude_fastapi_endpoint(
+        app, ClaudeAgentAdapter("test", run_guidance=enabled), "/agent/",
+        authorize_guidance=authorize if authorizer_result is not None else None,
+        trusted_ingress=trusted_ingress,
+    )
+    response = TestClient(app).get("/agent/capabilities", headers={"X-Forwarded-For": "127.0.0.1"})
+    assert response.status_code == status
+    if status == 200:
+        assert response.json() == {"custom": {"openbot.runGuidance": {"version": 1}}}
+        assert response.headers["Cache-Control"] == "no-store"
+    else:
+        assert "openbot.runGuidance" not in response.text
+        if enabled:
+            assert response.headers["Cache-Control"] == "no-store"
 
 
 def test_example_keeps_the_guidance_token_out_of_worker_environment(monkeypatch, make_input):
@@ -77,17 +112,38 @@ def test_example_keeps_the_guidance_token_out_of_worker_environment(monkeypatch,
     payload = make_input().model_dump(by_alias=True)
     assert client.post("/agentic_chat", json=payload).status_code == 401
     assert client.post("/backend_tool_rendering", json=payload).status_code == 401
+    assert client.get("/agentic_chat/capabilities").status_code == 401
 
     async def run(input_data, *, trusted_guidance):
         assert trusted_guidance is True
         yield RunFinishedEvent(thread_id=input_data.thread_id, run_id=input_data.run_id)
 
     monkeypatch.setattr(server["adapters"]["agentic_chat"], "run", run)
-    response = client.post("/agentic_chat", json=payload, headers={
-        "Authorization": "Bearer synthetic-guidance-token",
-    })
+    headers = {"Authorization": "Bearer synthetic-guidance-token"}
+    response = client.post("/agentic_chat", json=payload, headers=headers)
     assert response.status_code == 200
     assert "RUN_FINISHED" in response.text
+    assert client.get("/agentic_chat/capabilities", headers=headers).json() == {
+        "custom": {"openbot.runGuidance": {"version": 1}},
+    }
+    assert client.get("/backend_tool_rendering/capabilities", headers=headers).status_code == 404
+
+
+def test_capabilities_respect_route_dependencies_and_schema_visibility():
+    def deny():
+        raise HTTPException(status_code=403)
+
+    router = APIRouter()
+    add_claude_fastapi_endpoint(
+        router, ClaudeAgentAdapter("test", run_guidance=True), "/agent",
+        trusted_ingress=True, dependencies=[Depends(deny)], include_in_schema=False,
+    )
+    app = FastAPI()
+    app.include_router(router, prefix="/v1")
+    client = TestClient(app)
+
+    assert client.get("/v1/agent/capabilities").status_code == 403
+    assert "/v1/agent/capabilities" not in app.openapi()["paths"]
 
 
 class TestEndpointRouteKwargs(unittest.TestCase):

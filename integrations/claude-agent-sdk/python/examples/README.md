@@ -34,19 +34,24 @@ Basic conversation with Claude's built-in tools enabled.
 
 **Try:** "Create a Python hello world script"
 
-For a preview of per-run OpenBot guidance, set `AG_UI_GUIDANCE_TOKEN` on the
+For trusted per-run OpenBot guidance, set `AG_UI_GUIDANCE_TOKEN` on the
 example server and send it as a bearer credential on each request. A deployment
 whose ingress is already restricted to authorized callers can set
 `AG_UI_TRUSTED_INGRESS=true` instead. The token takes precedence when both are set.
 Run public and restricted deployments with separate session storage.
 
-`/agentic_chat` applies the authorized standing role and tool guidance from the
-current AG-UI `context` to Claude's system prompt. When the request has no
+`GET /agentic_chat/capabilities` advertises `openbot.runGuidance` v1 to trusted
+callers using the same authorization as `POST /agentic_chat`. OpenBot then sends
+the standing role and tool guidance in AG-UI `context`. The adapter applies them
+to Claude's system prompt. When the request has no
 reserved context entries, a trusted caller can supply these values in leading
 system messages tagged `standing-role:` and `granted-tools:`. Each call uses the
 current request's guidance, so leaving a value out of the active format clears
-it. The preview discards reserved guidance on anonymous requests and does not
-advertise `openbot.runGuidance` v1.
+it. Anonymous callers receive no v1 declaration, and anonymous runs discard
+reserved guidance.
+
+Claude SDK recovery supports one pending frontend tool call at a time. A model
+response with multiple pending frontend calls can fail the run.
 
 Run guidance restarts the Claude worker when it resumes a thread so it can use
 that run's prompt. Keep Claude session persistence enabled. If you set
