@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [`RunStartedEvent`](https://docs.ag-ui.com/spec/draft/schema#runstartedevent), [`RunAgentInput`](https://docs.ag-ui.com/spec/draft/schema#runagentinput) can be created with an optional `protocol_version` parameter as defined by the specification.
 
+### Fixed
+
+- User-supplied payloads in `ActivitySnapshotEvent#content`, `ActivityDeltaEvent#patch`, `RunFinishedEvent#result`, `raw_event` on every event, and `metadata` on `ImageInputContent`, `AudioInputContent`, `VideoInputContent` and `DocumentInputContent` are serialized verbatim. Their keys used to be camelized and their `nil` values dropped, so an `ACTIVITY_DELTA` `replace` op with a `nil` value lost its required `value` member.
+
 ## [0.2.0] - 2026-05-26
 
 ### Added
