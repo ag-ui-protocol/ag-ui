@@ -1254,7 +1254,12 @@ export class LangGraphAgent extends AbstractAgent {
 
       for await (let streamResponseChunk of streamResponse) {
         // If a cancel was requested and we haven't sent it yet, try now.
-        if (this.cancelRequested) {
+        // The end event is still read, since its status decides between a
+        // stop and a run that finished before the cancel took effect.
+        if (
+          this.cancelRequested &&
+          (streamResponseChunk.event as string) !== "end"
+        ) {
           // Only retry once LangGraph's own run id is in hand. Until the stream
           // reports metadata.run_id, activeRun.id is the client-generated id,
           // which LangGraph does not know: retrying it here would fire one

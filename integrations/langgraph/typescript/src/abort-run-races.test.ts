@@ -660,4 +660,24 @@ describe("the run stream's end event", () => {
     expect(events.at(-1)).not.toHaveProperty("outcome");
     expectSettled(agent);
   });
+
+  it("finishes a run whose end reports success after a stop was accepted", async () => {
+    const cancel = cancelSpy();
+    const agent = createAgent(cancel);
+    async function* chunks() {
+      yield modelChunk({ content: "Hel" });
+      yield modelEnd();
+      agent.abortRun();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      yield end("success");
+    }
+    useStream(agent, chunks);
+
+    const events = await run(agent);
+
+    expect(cancel.accepted).toEqual([SERVER_RUN_ID]);
+    expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+    expect(events.at(-1)).not.toHaveProperty("outcome");
+    expectSettled(agent);
+  });
 });
