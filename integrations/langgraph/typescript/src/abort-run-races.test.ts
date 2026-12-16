@@ -680,4 +680,39 @@ describe("the run stream's end event", () => {
     expect(events.at(-1)).not.toHaveProperty("outcome");
     expectSettled(agent);
   });
+
+  it("sends the next run's stop when the previous run's cancel response arrives late", async () => {
+    const cancel = cancelSpy();
+    let deliverLateResponse = () => {};
+    cancel.mockImplementationOnce(async (_threadId, runId) => {
+      await new Promise<void>((resolve) => {
+        deliverLateResponse = () => resolve();
+      });
+      cancel.accepted.push(runId);
+    });
+    const agent = createAgent(cancel);
+    async function* firstRun() {
+      yield eventChunk({ langgraph_node: "agent", run_id: SERVER_RUN_ID });
+      agent.abortRun();
+      yield end("interrupted");
+    }
+    useStream(agent, firstRun);
+    await agent.runAgent({ runId: CLIENT_RUN_ID });
+
+    expect(cancel.accepted).toEqual([]);
+
+    async function* nextRun() {
+      yield eventChunk({ langgraph_node: "agent", run_id: SERVER_RUN_ID });
+      deliverLateResponse();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      agent.abortRun();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      yield eventChunk({ langgraph_node: "agent", run_id: SERVER_RUN_ID });
+    }
+    useStream(agent, nextRun);
+    await agent.runAgent({ runId: "client-run-2" });
+
+    expect(cancel.accepted).toEqual([SERVER_RUN_ID, SERVER_RUN_ID]);
+    expectSettled(agent);
+  });
 });
