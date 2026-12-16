@@ -60,8 +60,11 @@ function eventChunk(
   };
 }
 
-function modelChunk(chunk: Record<string, unknown>): EventsStreamEvent {
-  const event = eventChunk({ langgraph_node: "agent", run_id: SERVER_RUN_ID });
+function modelChunk(
+  chunk: Record<string, unknown>,
+  runId = SERVER_RUN_ID,
+): EventsStreamEvent {
+  const event = eventChunk({ langgraph_node: "agent", run_id: runId });
   return {
     ...event,
     data: {
@@ -73,8 +76,11 @@ function modelChunk(chunk: Record<string, unknown>): EventsStreamEvent {
   };
 }
 
-function modelEnd(output: Record<string, unknown> = {}): EventsStreamEvent {
-  const event = eventChunk({ langgraph_node: "agent", run_id: SERVER_RUN_ID });
+function modelEnd(
+  output: Record<string, unknown> = {},
+  runId = SERVER_RUN_ID,
+): EventsStreamEvent {
+  const event = eventChunk({ langgraph_node: "agent", run_id: runId });
   return {
     ...event,
     data: { ...event.data, event: "on_chat_model_end", data: { output } },
@@ -141,10 +147,10 @@ function useStream(
   } as never);
 }
 
-async function run(agent: LangGraphAgent) {
+async function run(agent: LangGraphAgent, runId = CLIENT_RUN_ID) {
   const events: BaseEvent[] = [];
   await agent.runAgent(
-    { runId: CLIENT_RUN_ID },
+    { runId },
     { onEvent: ({ event }) => void events.push(event) },
   );
   return events;
@@ -400,6 +406,69 @@ describe("spans still open when a run ends", () => {
       outcome: { type: "cancelled" },
     });
     expect(cancel.accepted).toEqual([SERVER_RUN_ID]);
+    expectSettled(agent);
+  });
+
+  it("leaves the next run alone when a detached run's cancel response arrives", async () => {
+    const cancel = cancelSpy();
+    let deliverResponse = () => {};
+    cancel.mockImplementationOnce(async (_threadId, runId) => {
+      await new Promise<void>((resolve) => {
+        deliverResponse = () => resolve();
+      });
+      cancel.accepted.push(runId);
+    });
+    const agent = createAgent(cancel);
+    async function* detachedRun() {
+      yield modelChunk({ content: "Hel" });
+      agent.abortRun();
+    }
+    useStream(agent, detachedRun);
+    const detached = agent.runAgent({ runId: CLIENT_RUN_ID });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await agent.detachActiveRun();
+    await detached;
+
+    async function* nextRun() {
+      yield modelChunk({ id: "msg-2", content: "Hi" }, "server-run-2");
+      deliverResponse();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      yield modelEnd({}, "server-run-2");
+    }
+    useStream(agent, nextRun);
+    const events = await run(agent, "client-run-2");
+
+    expect(events.map((event) => event.type)).not.toContain(
+      EventType.RUN_ERROR,
+    );
+    expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+    expectSettled(agent);
+  });
+
+  it("stops a detached run once its cancel response arrives", async () => {
+    const cancel = cancelSpy();
+    let deliverResponse = () => {};
+    cancel.mockImplementationOnce(async (_threadId, runId) => {
+      await new Promise<void>((resolve) => {
+        deliverResponse = () => resolve();
+      });
+      cancel.accepted.push(runId);
+    });
+    const agent = createAgent(cancel);
+    async function* chunks() {
+      yield modelChunk({ content: "Hel" });
+      agent.abortRun();
+    }
+    useStream(agent, chunks);
+    const detached = agent.runAgent({ runId: CLIENT_RUN_ID });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await agent.detachActiveRun();
+    await detached;
+
+    deliverResponse();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(agent.client.threads.getState).not.toHaveBeenCalled();
     expectSettled(agent);
   });
 

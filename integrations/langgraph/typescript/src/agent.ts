@@ -1679,7 +1679,18 @@ export class LangGraphAgent extends AbstractAgent {
         !this.cancelSent &&
         this.pendingCancel
       ) {
+        const run = this.activeRun;
         await this.pendingCancel;
+        // The caller can detach this run while it waits and start the next
+        // one, which then owns activeRun and the subscriber dispatchEvent uses.
+        if (subscriber.closed) {
+          if (this.activeRun === run) {
+            this.cancelRequested = false;
+            this.cancelSent = false;
+            this.activeRun = undefined;
+          }
+          return;
+        }
       }
 
       // A cancel can be accepted while the run is already ending, so an end
