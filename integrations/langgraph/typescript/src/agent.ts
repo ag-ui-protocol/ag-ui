@@ -209,6 +209,10 @@ export interface LangGraphAgentConfig extends AgentConfig {
 const ROOT_SUBGRAPH_NAME = "root";
 const ASYNC_BOUNDARY_CHECKPOINT_ATTEMPTS = 3;
 const ASYNC_BOUNDARY_CHECKPOINT_RETRY_DELAY_MS = 25;
+// The longest a run whose stream ended waits for the response to its cancel
+// request. The SDK client sets no request timeout by default, and retries an
+// unreachable server for 15 to 30 seconds.
+const CANCEL_RESPONSE_TIMEOUT_MS = 5_000;
 
 /**
  * The `forwardedProps` keys a client may pass through to `runs.stream`. It is
@@ -1680,7 +1684,14 @@ export class LangGraphAgent extends AbstractAgent {
         this.pendingCancel
       ) {
         const run = this.activeRun;
-        await this.pendingCancel;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          this.pendingCancel,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, CANCEL_RESPONSE_TIMEOUT_MS);
+          }),
+        ]);
+        clearTimeout(timer);
         // The caller can detach this run while it waits and start the next
         // one, which then owns activeRun and the subscriber dispatchEvent uses.
         if (subscriber.closed) {
@@ -1706,6 +1717,8 @@ export class LangGraphAgent extends AbstractAgent {
           type: EventType.RUN_ERROR,
           message: "LangGraph run stream ended before the run finished",
         });
+        this.cancelRequested = false;
+        this.cancelSent = false;
         this.activeRun = undefined;
         return subscriber.complete();
       }

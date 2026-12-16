@@ -4,7 +4,7 @@ import type {
   ThreadState,
 } from "@langchain/langgraph-sdk";
 import { EventType, type BaseEvent } from "@ag-ui/client";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { LangGraphAgent } from "./agent";
 
 // The AG-UI run id the caller generates. LangGraph has never seen it, so a
@@ -469,6 +469,28 @@ describe("spans still open when a run ends", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(agent.client.threads.getState).not.toHaveBeenCalled();
+    expectSettled(agent);
+  });
+
+  it("stops waiting for a cancel response that never arrives", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    onTestFinished(() => void vi.useRealTimers());
+    const cancel = cancelSpy();
+    cancel.mockImplementationOnce(() => new Promise<void>(() => {}));
+    const agent = createAgent(cancel);
+    async function* chunks() {
+      yield modelChunk({ content: "Hel" });
+      agent.abortRun();
+    }
+    useStream(agent, chunks);
+
+    const events = run(agent);
+    await vi.runAllTimersAsync();
+
+    expect((await events).at(-1)).toMatchObject({
+      type: EventType.RUN_ERROR,
+      message: "LangGraph run stream ended before the run finished",
+    });
     expectSettled(agent);
   });
 
