@@ -49,7 +49,8 @@ from .utils import (
     json_safe_stringify,
     make_json_safe,
     normalize_tool_content,
-    tool_result_parts,
+    comparable_tool_content,
+    tool_result_content,
     tool_message_metadata,
     validate_forwarded_props_for_unresolved_schema
 )
@@ -4256,7 +4257,7 @@ class LangGraphAgent:
                 tool_call_id=public_call_id,
                 # Resolved through the same lane map as the START above.
                 message_id=self._resolve_public_message_id(result_message_id),
-                content=tool_result_parts(tool_msg.content) or normalize_tool_content(tool_msg.content),
+                content=tool_result_content(tool_msg, normalize_tool_content(tool_msg.content)),
                 role="tool",
                 metadata=tool_message_metadata(tool_msg)
             )
@@ -4983,8 +4984,8 @@ class LangGraphAgent:
         )
         if message.id and (message.id == presented_id or any(message.id == s.id for s in stored)):
             return True
-        content = normalize_tool_content(message.content)
-        return any(normalize_tool_content(s.content) == content for s in stored)
+        content = comparable_tool_content(message)
+        return any(comparable_tool_content(s) == content for s in stored)
 
     def _seed_tool_message_ids_from_input(
         self, input_messages: List[BaseMessage], checkpoint_messages: List[BaseMessage]
@@ -5007,8 +5008,8 @@ class LangGraphAgent:
             stored_for_call = stored.get(message.tool_call_id)
             if not stored_for_call or any(message.id == s.id for s in stored_for_call):
                 continue
-            content = normalize_tool_content(message.content)
-            if any(normalize_tool_content(s.content) == content for s in stored_for_call):
+            content = comparable_tool_content(message)
+            if any(comparable_tool_content(s) == content for s in stored_for_call):
                 ids_by_call[message.tool_call_id] = message.id
 
     def _present_streamed_tool_message_ids(self, agui_messages: list) -> list:

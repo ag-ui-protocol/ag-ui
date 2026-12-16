@@ -12,6 +12,7 @@ The tests run a real, fully offline graph through the adapter (the fake chat
 model and graph of test_tool_error_result).
 """
 import unittest
+from unittest.mock import patch
 
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool
@@ -23,7 +24,9 @@ from ag_ui.core import (
     InputContentDataSource,
     TextInputContent,
     ToolMessage as AGUIToolMessage,
+    UserMessage,
 )
+from ag_ui_langgraph import utils
 from ag_ui_langgraph.utils import agui_messages_to_langchain, langchain_messages_to_agui
 from tests.test_tool_error_result import _make_agent, _run
 
@@ -86,7 +89,41 @@ class TestToolResultMediaParts(unittest.IsolatedAsyncioTestCase):
                          TextInputContent(type="text", text='{"type": "json", "json": {"city": "Paris"}}'))
 
 
+    async def test_an_image_result_the_client_sends_back_is_not_stored_twice(self):
+        # ToolNode's message has no id: the client holds it under its tool_call_id while the
+        # checkpoint holds a uuid, so only its content says the client's copy is an echo. The
+        # client's copy carries the image as an image_url, the stored one as an image block.
+        agent = _make_agent(ToolNode([weather_chart]))
+        first = await _run(agent)
+        result, _ = _result_and_snapshot(first)
+        snapshot = [e for e in first if e.type == EventType.MESSAGES_SNAPSHOT][-1]
+        resent = [*snapshot.messages, UserMessage(id="user-2", role="user", content="And Rome?")]
+        second = await _run(agent, messages=resent, run_id="run-2")
+        final = [e for e in second if e.type == EventType.MESSAGES_SNAPSHOT][-1]
+        answers = [m for m in final.messages
+                   if m.role == "tool" and m.tool_call_id == result.tool_call_id]
+        self.assertEqual(len(answers), 1)
+
+    async def test_an_sdk_without_parts_in_tool_results_gets_the_text(self):
+        # ag-ui-protocol before 1.0 types a tool result's content as a string.
+        with patch.object(utils, "TOOL_RESULT_PARTS_SUPPORTED", False):
+            result, stored = _result_and_snapshot(
+                await _run(_make_agent(ToolNode([weather_chart]))))
+        self.assertIsInstance(result.content, str)
+        self.assertIn("Chart for Paris", result.content)
+        self.assertEqual(stored.content, "Chart for Paris")
+
+
 class TestToolResultPartsRoundTrip(unittest.TestCase):
+
+    def test_an_image_filename_survives_the_client_sending_the_result_back(self):
+        stored = ToolMessage(id="tool-1", tool_call_id="call_1", content=[
+            {"type": "image", "base64": PNG, "mime_type": "image/png", "filename": "chart.png"},
+        ])
+        [shown] = langchain_messages_to_agui([stored])
+        self.assertEqual(shown.content[0].metadata, {"filename": "chart.png"})
+        [back] = agui_messages_to_langchain([shown])
+        self.assertEqual(langchain_messages_to_agui([back])[0].content, shown.content)
 
     def test_a_client_resent_tool_result_with_parts_becomes_langchain_blocks(self):
         sent = AGUIToolMessage(id="tool-1", role="tool", tool_call_id="call_1", content=[

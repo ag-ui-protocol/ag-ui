@@ -949,8 +949,8 @@ def langchain_messages_to_agui(messages: List[BaseMessage]) -> List[AGUIMessage]
             agui_messages.append(AGUIToolMessage(
                 id=str(message.id),
                 role="tool",
-                content=tool_result_parts(message.content)
-                or stringify_if_needed(resolve_message_content(message.content)),
+                content=tool_result_content(
+                    message, stringify_if_needed(resolve_message_content(message.content))),
                 tool_call_id=message.tool_call_id,
                 # A LangChain tool result signals failure only through `status`, with
                 # no error text. Restore AG-UI's `error` so the failure survives the
@@ -1711,11 +1711,20 @@ def agui_messages_to_langchain(messages: List[AGUIMessage]) -> List[BaseMessage]
             ))
         elif role == "tool":
             pending_reasoning = []
+            # A result with media arrives as parts, which LangChain takes as blocks;
+            # image filenames ride along as on a user message.
+            tool_attachments: List[Dict[str, Any]] = []
+            tool_content = (
+                convert_agui_multimodal_to_langchain(message.content, tool_attachments)
+                if isinstance(message.content, list) else message.content
+            )
             langchain_messages.append(ToolMessage(
                 id=message.id,
-                # A result with media arrives as parts, which LangChain takes as blocks.
-                content=(convert_agui_multimodal_to_langchain(message.content)
-                         if isinstance(message.content, list) else message.content),
+                content=tool_content,
+                additional_kwargs=(
+                    {AG_UI_MESSAGE_KEY: {"attachments": tool_attachments}}
+                    if tool_attachments else {}
+                ),
                 tool_call_id=message.tool_call_id,
                 # Carry the AG-UI failure signal onto LangChain's tool-result status, so a
                 # client-reported tool failure is not delivered to the model as a success.
@@ -1976,6 +1985,16 @@ def normalize_tool_content(content: Any) -> str:
     return json.dumps(content)
 
 
+try:
+    # ``PROTOCOL_VERSION`` ships with ag-ui-protocol 1.0, whose tool results carry text or parts.
+    # The declared floor (0.1.x) types a tool result's content as a string.
+    from ag_ui.core import PROTOCOL_VERSION as _PROTOCOL_VERSION  # type: ignore[attr-defined]
+except ImportError:  # pragma: no cover - depends on the installed SDK
+    _PROTOCOL_VERSION = None
+
+TOOL_RESULT_PARTS_SUPPORTED = _PROTOCOL_VERSION is not None
+
+
 def _is_media_block(block: Any) -> bool:
     if not isinstance(block, dict):
         return False
@@ -1983,23 +2002,54 @@ def _is_media_block(block: Any) -> bool:
     return block_type == "image_url" or (isinstance(block_type, str) and block_type in _AGUI_MEDIA_CLASSES)
 
 
-def tool_result_parts(content: Any) -> Optional[List[AGUIContentItem]]:
+def tool_result_parts(
+    content: Any, image_url_names: Optional[Dict[int, str]] = None
+) -> Optional[List[AGUIContentItem]]:
     """A tool result's content as AG-UI parts when it carries media, else ``None``.
 
     AG-UI carries a tool result as text or as a list of parts, media included.
-    Media blocks go through the converter user messages use; every other block
-    becomes the text :func:`normalize_tool_content` gives it. A result without
-    media is left to the caller's text form, so it still arrives as a string.
+    Media blocks go through the converter user messages use, with the
+    ``image_url`` filenames a resent message recorded (``image_url_names``, by
+    block index); every other block becomes the text
+    :func:`normalize_tool_content` gives it. A result without media is left to
+    the caller's text form, so it still arrives as a string.
     """
     if not isinstance(content, list) or not any(_is_media_block(block) for block in content):
         return None
+    names = image_url_names or {}
     parts: List[AGUIContentItem] = []
-    for block in content:
+    for index, block in enumerate(content):
         if _is_media_block(block):
-            parts.extend(convert_langchain_multimodal_to_agui([block]))
+            parts.extend(convert_langchain_multimodal_to_agui(
+                [block], {0: names[index]} if index in names else None))
         elif text := normalize_tool_content([block]):
             parts.append(TextInputContent(type="text", text=text))
     return parts or None
+
+
+def tool_result_content(message: ToolMessage, text: str) -> Union[str, List[AGUIContentItem]]:
+    """What a tool message carries on the wire: its parts when it holds media
+    and the installed ag-ui-protocol takes parts in a tool result, else ``text``."""
+    parts = (
+        tool_result_parts(message.content, _image_url_filenames(message.additional_kwargs))
+        if TOOL_RESULT_PARTS_SUPPORTED else None
+    )
+    return parts or text
+
+
+def comparable_tool_content(message: ToolMessage) -> Any:
+    """A tool result in one form, for telling a client's echo from a new result.
+
+    The client's copy of a result with media is the parts it was sent, which
+    come back as LangChain blocks that may differ from the stored ones (an
+    inline image as ``image_url`` rather than ``image``). Both sides compare as
+    parts, without their metadata (a filename is not the result); a result
+    without media compares as its normalized text.
+    """
+    parts = tool_result_parts(message.content)
+    if parts is None:
+        return normalize_tool_content(message.content)
+    return [part.model_dump(exclude={"metadata"}, exclude_none=True) for part in parts]
 
 
 # Used by run() to normalize forwarded_props keys from camelCase (JS frontend convention)
