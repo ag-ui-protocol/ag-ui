@@ -380,6 +380,79 @@ void main() {
       expect(event.toJson()['content'], equals(<Object>[]));
     });
 
+    test('empty parts received via public client resend as history (#3606)',
+        () async {
+      // Receive: a streamed TOOL_CALL_RESULT with `content: []`.
+      final result = await _drive([
+        {
+          'type': 'RUN_STARTED',
+          'threadId': 't-empty',
+          'runId': 'r-1',
+          'protocolVersion': '1.0',
+        },
+        {
+          'type': 'TOOL_CALL_START',
+          'toolCallId': 'empty-c1',
+          'toolCallName': 'get_invoice',
+          'parentMessageId': 'empty-a1',
+        },
+        {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'empty-c1', 'delta': '{}'},
+        {'type': 'TOOL_CALL_END', 'toolCallId': 'empty-c1'},
+        {
+          'type': 'TOOL_CALL_RESULT',
+          'messageId': 'empty-t1',
+          'toolCallId': 'empty-c1',
+          'content': <Object>[],
+        },
+        {'type': 'RUN_FINISHED', 'threadId': 't-empty', 'runId': 'r-1'},
+      ]);
+      expect(result.error, isNull, reason: '${result.error}');
+      final assembled = _assembleMessages(result.delivered);
+      final toolJson = assembled.singleWhere((m) => m['role'] == 'tool');
+      expect(toolJson['content'], equals(<Object>[]));
+      final history = ToolMessage.fromJson(toolJson);
+
+      // Resend: the same typed history through the public client must not
+      // be rejected by outbound validation, and the wire form keeps [].
+      String? sentBody;
+      final mock = _MockStreamingClient((request) async {
+        sentBody = (request as http.Request).body;
+        return http.StreamedResponse(
+          Stream.fromIterable([
+            utf8.encode(
+              'data: ${json.encode({
+                    'type': 'RUN_FINISHED',
+                    'threadId': 't-empty',
+                    'runId': 'r-2',
+                  })}\n\n',
+            ),
+          ]),
+          200,
+          headers: {'content-type': 'text/event-stream'},
+        );
+      });
+      final client = AgUiClient(
+        config: AgUiClientConfig(baseUrl: 'https://api.example.com'),
+        httpClient: mock,
+      );
+      try {
+        await client
+            .runAgent(
+              'test_endpoint',
+              SimpleRunAgentInput(messages: [history]),
+            )
+            .drain<void>();
+      } finally {
+        await client.close();
+      }
+      final sent = json.decode(sentBody!) as Map<String, dynamic>;
+      final sentTool = (sent['messages'] as List)
+          .cast<Map<String, dynamic>>()
+          .singleWhere((m) => m['role'] == 'tool');
+      expect(sentTool['content'], equals(<Object>[]));
+    });
+
+
     test('a minimal file source stays minimal', () {
       final message = ToolMessage.fromJson({
         'id': 'm1',

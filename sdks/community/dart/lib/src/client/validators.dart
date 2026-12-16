@@ -268,14 +268,10 @@ class Validators {
       case TextToolResultContent():
         return;
       case PartsToolResultContent(:final parts):
-        if (parts.isEmpty) {
-          throw ValidationError(
-            'Tool result content must have at least one part',
-            field: 'content',
-            constraint: 'non-empty',
-            value: parts,
-          );
-        }
+        // Empty parts are valid: the 1.0 schema is `string | ContentPart[]`
+        // (canonical z.array, no minimum), the decoder accepts
+        // `content: []`, and ToolMessage.toJson() preserves it, so outbound
+        // validation must not reject the same typed history on resend.
         for (var i = 0; i < parts.length; i++) {
           _validateInputContentPart(parts[i], i);
         }
