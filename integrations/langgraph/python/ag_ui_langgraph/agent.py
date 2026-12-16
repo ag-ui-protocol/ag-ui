@@ -49,6 +49,7 @@ from .utils import (
     json_safe_stringify,
     make_json_safe,
     normalize_tool_content,
+    tool_result_parts,
     tool_message_metadata,
     validate_forwarded_props_for_unresolved_schema
 )
@@ -4255,7 +4256,7 @@ class LangGraphAgent:
                 tool_call_id=public_call_id,
                 # Resolved through the same lane map as the START above.
                 message_id=self._resolve_public_message_id(result_message_id),
-                content=normalize_tool_content(tool_msg.content),
+                content=tool_result_parts(tool_msg.content) or normalize_tool_content(tool_msg.content),
                 role="tool",
                 metadata=tool_message_metadata(tool_msg)
             )

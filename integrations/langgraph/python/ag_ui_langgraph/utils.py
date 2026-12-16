@@ -949,7 +949,8 @@ def langchain_messages_to_agui(messages: List[BaseMessage]) -> List[AGUIMessage]
             agui_messages.append(AGUIToolMessage(
                 id=str(message.id),
                 role="tool",
-                content=stringify_if_needed(resolve_message_content(message.content)),
+                content=tool_result_parts(message.content)
+                or stringify_if_needed(resolve_message_content(message.content)),
                 tool_call_id=message.tool_call_id,
                 # A LangChain tool result signals failure only through `status`, with
                 # no error text. Restore AG-UI's `error` so the failure survives the
@@ -1712,7 +1713,9 @@ def agui_messages_to_langchain(messages: List[AGUIMessage]) -> List[BaseMessage]
             pending_reasoning = []
             langchain_messages.append(ToolMessage(
                 id=message.id,
-                content=message.content,
+                # A result with media arrives as parts, which LangChain takes as blocks.
+                content=(convert_agui_multimodal_to_langchain(message.content)
+                         if isinstance(message.content, list) else message.content),
                 tool_call_id=message.tool_call_id,
                 # Carry the AG-UI failure signal onto LangChain's tool-result status, so a
                 # client-reported tool failure is not delivered to the model as a success.
@@ -1971,6 +1974,32 @@ def normalize_tool_content(content: Any) -> str:
         return ''.join(parts)
 
     return json.dumps(content)
+
+
+def _is_media_block(block: Any) -> bool:
+    if not isinstance(block, dict):
+        return False
+    block_type = block.get("type")
+    return block_type == "image_url" or (isinstance(block_type, str) and block_type in _AGUI_MEDIA_CLASSES)
+
+
+def tool_result_parts(content: Any) -> Optional[List[AGUIContentItem]]:
+    """A tool result's content as AG-UI parts when it carries media, else ``None``.
+
+    AG-UI carries a tool result as text or as a list of parts, media included.
+    Media blocks go through the converter user messages use; every other block
+    becomes the text :func:`normalize_tool_content` gives it. A result without
+    media is left to the caller's text form, so it still arrives as a string.
+    """
+    if not isinstance(content, list) or not any(_is_media_block(block) for block in content):
+        return None
+    parts: List[AGUIContentItem] = []
+    for block in content:
+        if _is_media_block(block):
+            parts.extend(convert_langchain_multimodal_to_agui([block]))
+        elif text := normalize_tool_content([block]):
+            parts.append(TextInputContent(type="text", text=text))
+    return parts or None
 
 
 # Used by run() to normalize forwarded_props keys from camelCase (JS frontend convention)
