@@ -10,6 +10,7 @@ import type { AbstractAgent } from "@ag-ui/client";
 import { agentsIntegrations } from "@/agents";
 import type { IntegrationId } from "@/menu";
 import { a2aAgentsForRequest } from "@/lib/a2a-run-guidance";
+import { isIntegrationAvailable } from "@/lib/integration-availability";
  
 
 type RouteParams = {
@@ -74,12 +75,18 @@ async function createHandler(integrationId: string): Promise<any> {
 
 export async function GET(request: NextRequest, context: RouteParams) {
   const { integrationId } = await context.params;
+  if (!isIntegrationAvailable(integrationId)) {
+    return new Response("Integration not found", { status: 404 });
+  }
   const handler = await getHandler(integrationId);
   return handler(request);
 }
 
 export async function POST(request: NextRequest, context: RouteParams) {
   const { integrationId } = await context.params;
+  if (!isIntegrationAvailable(integrationId)) {
+    return new Response("Integration not found", { status: 404 });
+  }
   const handler = await getHandler(integrationId);
   return handler(request);
 }

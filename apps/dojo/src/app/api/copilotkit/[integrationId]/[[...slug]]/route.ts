@@ -16,6 +16,7 @@ import {
 import { IntegrationId } from "@/menu";
 import { getPostHogClient } from "@/lib/posthog-server";
 import { ensureSseUtf8 } from "@/lib/ensure-sse-utf8";
+import { isIntegrationAvailable } from "@/lib/integration-availability";
 import { a2aAgentsForRequest } from "@/lib/a2a-run-guidance";
 
 type RouteParams = {
@@ -34,7 +35,7 @@ async function getHandler(integrationId: string) {
   }
 
   const getAgents = agentsIntegrations[integrationId as IntegrationId];
-  if (!getAgents) {
+  if (!getAgents || !isIntegrationAvailable(integrationId)) {
     return null;
   }
 
