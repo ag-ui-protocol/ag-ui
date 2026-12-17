@@ -157,6 +157,173 @@ function issuedCallIds(message: unknown): string[] {
   return ids;
 }
 
+function orderSnapshotResults(
+  previous: ToolMessage[],
+  snapshot: ToolMessage[],
+  hasStepBoundary: (previous: ToolMessage, snapshot: ToolMessage) => boolean,
+): ToolMessage[] {
+  const snapshotByCallId = new Map(snapshot.map((result) => [result.toolCallId, result]));
+  const groupByCallId = new Map<string, ToolMessage[] | null>();
+  let parallel: ToolMessage[] = [];
+  const groups = [parallel];
+  for (const result of previous) {
+    const retained = snapshotByCallId.get(result.toolCallId);
+    if (!retained) continue;
+    if (hasStepBoundary(result, retained)) {
+      // Earlier results mark completed steps. Keep them before the reasoning
+      // and the result it belongs to, even when the snapshot reverses them.
+      groupByCallId.set(result.toolCallId, null);
+      parallel = [];
+      groups.push([retained], parallel);
+    } else {
+      groupByCallId.set(result.toolCallId, parallel);
+    }
+  }
+  if (groups.length === 1) return snapshot;
+
+  for (const result of snapshot) {
+    const group = groupByCallId.get(result.toolCallId);
+    if (group !== null) (group ?? parallel).push(result);
+  }
+  return groups.flat();
+}
+
+function snapshotToolCallPlacements(
+  previous: Message[],
+  snapshot: Message[],
+  snapshotMap: ReadonlyMap<string, Message>,
+  preserveLocalReasoning: boolean,
+) {
+  const placements = new Map<string, Message[]>();
+  const placedIds = new Set<string>();
+  const movedLocalReasoning = new Set<Message>();
+  const previousIds = new Set(previous.map((m) => m.id));
+  if (
+    !snapshot.some((m) => !previousIds.has(m.id) && issuedCallIds(m).length) ||
+    !previous.some((m) => !snapshotMap.has(m.id) && issuedCallIds(m).length)
+  ) {
+    return { placements, placedIds, movedLocalReasoning };
+  }
+
+  const indexBatches = (history: Message[]) => {
+    const ids = new Set<string>();
+    const duplicates = new Set<string>();
+    for (const { id } of history) {
+      if (ids.has(id)) duplicates.add(id);
+      ids.add(id);
+    }
+
+    const issuers = new Map<string, { issuerId: string; callId: string }>();
+    const batches = new Map<string, ToolMessage[]>();
+    const reasoning = new Map<string, Message[]>();
+    let pending: Message[] = [];
+    for (const message of history) {
+      if (message.role === "activity") continue;
+      if (message.role === "reasoning") {
+        pending.push(message);
+        continue;
+      }
+      if (pending.length && !duplicates.has(message.id)) {
+        reasoning.set(
+          message.id,
+          pending.filter(({ id }) => !duplicates.has(id)),
+        );
+      }
+      pending = [];
+    }
+    for (let i = 0; i < history.length; i++) {
+      const issuer = history[i];
+      if (issuer.role !== "assistant" || duplicates.has(issuer.id)) continue;
+      const callIds = issuedCallIds(issuer);
+      if (!callIds.length) continue;
+      const open = new Set(callIds);
+      if (open.size !== callIds.length) continue;
+
+      const results: ToolMessage[] = [];
+      for (let j = i + 1; j < history.length; j++) {
+        const result = history[j];
+        if (result.role === "activity" || result.role === "reasoning") continue;
+        if (result.role !== "tool") break;
+        if (duplicates.has(result.id) || !open.delete(result.toolCallId)) {
+          results.length = 0;
+          break;
+        }
+        results.push(result);
+      }
+      for (const result of results) {
+        issuers.set(result.id, { issuerId: issuer.id, callId: result.toolCallId });
+      }
+      if (results.length) batches.set(issuer.id, results);
+    }
+    return { issuers, batches, reasoning };
+  };
+
+  // Stable result IDs can identify a caller even when a parallel call is
+  // added or removed. A split or merged batch doesn't identify a replacement.
+  const oldHistory = indexBatches(previous);
+  if (!oldHistory.issuers.size) return { placements, placedIds, movedLocalReasoning };
+  const nextHistory = indexBatches(snapshot);
+  const nextByPrevious = new Map<string, string | null>();
+  const previousByNext = new Map<string, string | null>();
+  const record = (matches: Map<string, string | null>, from: string, to: string) => {
+    const existing = matches.get(from);
+    if (existing !== to) matches.set(from, existing === undefined ? to : null);
+  };
+  for (const [resultId, next] of nextHistory.issuers) {
+    const old = oldHistory.issuers.get(resultId);
+    if (!old || old.callId !== next.callId) continue;
+    record(nextByPrevious, old.issuerId, next.issuerId);
+    record(previousByNext, next.issuerId, old.issuerId);
+  }
+  for (const [previousId, nextId] of nextByPrevious) {
+    if (
+      nextId !== null &&
+      previousByNext.get(nextId) === previousId &&
+      !snapshotMap.has(previousId) &&
+      !previousIds.has(nextId)
+    ) {
+      // The callers are matched. Call IDs now identify results within these
+      // batches, even when those IDs are reused in other turns.
+      const oldResults = oldHistory.batches.get(previousId)!;
+      const snapshotResults = nextHistory.batches.get(nextId)!;
+      const oldResultByCallId = new Map(oldResults.map((result) => [result.toolCallId, result]));
+      const nextResults = orderSnapshotResults(
+        oldResults,
+        snapshotResults,
+        (old, next) =>
+          !!oldHistory.reasoning.get(old.id)?.length &&
+          (preserveLocalReasoning || !!nextHistory.reasoning.get(next.id)?.length),
+      );
+      const place = (slot: string, message: Message) => {
+        const batch = placements.get(slot) ?? [];
+        for (const thought of nextHistory.reasoning.get(message.id) ?? []) {
+          batch.push(thought);
+          placedIds.add(thought.id);
+        }
+        if (preserveLocalReasoning && message.role === "tool") {
+          const oldResult = oldResultByCallId.get(message.toolCallId);
+          if (oldResult) {
+            for (const thought of oldHistory.reasoning.get(oldResult.id) ?? []) {
+              batch.push(thought);
+              movedLocalReasoning.add(thought);
+            }
+          }
+        }
+        batch.push(message);
+        placedIds.add(message.id);
+        placements.set(slot, batch);
+      };
+      place(previousId, snapshotMap.get(nextId)!);
+      // Reuse the old result slots without moving intervening activity.
+      for (const result of oldResults) placements.set(result.id, []);
+      for (let i = 0; i < nextResults.length; i++) {
+        place(oldResults[Math.min(i, oldResults.length - 1)].id, nextResults[i]);
+      }
+    }
+  }
+  return { placements, placedIds, movedLocalReasoning };
+}
+
 /**
  * Move each tool result that has drifted away from its call to sit right
  * after the assistant message that issued it — usually back to an earlier
@@ -1364,11 +1531,22 @@ const applyEvents = (
                   : ownedActivityTypes !== null && !snapshotHasActivity)) ||
               (m.role === "reasoning" && !snapshotHasReasoning);
 
+            const { placements, placedIds, movedLocalReasoning } = snapshotToolCallPlacements(
+              messages,
+              newMessages,
+              snapshotMap,
+              !snapshotHasReasoning,
+            );
+
             // A matching ID updates even when this snapshot cannot delete that
             // activity type. Authority applies only to messages omitted from it.
-            messages = messages
-              .filter((m) => snapshotMap.has(m.id) || isPreservedClientOnly(m))
-              .map((m) => snapshotMap.get(m.id) ?? m);
+            messages = messages.flatMap((m) => {
+              const placement = placements.get(m.id);
+              if (placement) return placement;
+              if (placedIds.has(m.id) || movedLocalReasoning.has(m)) return [];
+              const replacement = snapshotMap.get(m.id);
+              return replacement ? [replacement] : isPreservedClientOnly(m) ? [m] : [];
+            });
 
             const existingIds = new Set(messages.map((m) => m.id));
             for (const snapshotMsg of newMessages) {

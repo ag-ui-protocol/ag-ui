@@ -2,12 +2,16 @@
 A simple agentic chat flow.
 """
 
+from typing import ClassVar
+
 from crewai.flow.flow import Flow, start
 from litellm import acompletion
 from ag_ui_crewai._config import resolve_provider_timeout_seconds
+from ag_ui_crewai.run_guidance import run_guidance_messages
 from ag_ui_crewai.sdk import copilotkit_stream, CopilotKitState
 
 class AgenticChatFlow(Flow[CopilotKitState]):
+    ag_ui_run_guidance: ClassVar[bool] = True
 
     @start()
     async def chat(self):
@@ -21,13 +25,7 @@ class AgenticChatFlow(Flow[CopilotKitState]):
                 timeout=resolve_provider_timeout_seconds(),
                 # 1.1 Specify the model to use
                 model="openai/gpt-5.4",
-                messages=[
-                    {
-                        "role": "system", 
-                        "content": system_prompt
-                    },
-                    *self.state.messages
-                ],
+                messages=run_guidance_messages(system_prompt, self.state.messages),
 
                 # 1.2 Bind the available tools to the model
                 tools=[

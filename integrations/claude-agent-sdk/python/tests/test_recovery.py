@@ -68,7 +68,8 @@ def test_callback_history_and_parallel_approvals_are_not_recoverable():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('behavior', ['allow', 'deny'])
-async def test_adapter_restart_restores_profile_original_uuid_and_decision(monkeypatch, behavior):
+@pytest.mark.parametrize('run_guidance', [False, True])
+async def test_adapter_restart_restores_profile_original_uuid_and_decision(monkeypatch, behavior, run_guidance):
     from ag_ui.core import RunAgentInput
     from claude_agent_sdk import ResultMessage, SystemMessage
     from ag_ui_claude_sdk import ClaudeAgentAdapter
@@ -105,22 +106,31 @@ async def test_adapter_restart_restores_profile_original_uuid_and_decision(monke
     profiles = []
     async def resolve(profile):
         profiles.append(profile)
-        return {'cwd': '/original-project', 'permission_mode': 'default'}
+        return {'cwd': '/original-project', 'permission_mode': 'default', 'system_prompt': 'Profile prompt'}
     def adapter():
-        return ClaudeAgentAdapter('test', session_binding_store=store, resolve_profile=resolve, execution_profile='original-profile')
+        return ClaudeAgentAdapter('test', session_binding_store=store, resolve_profile=resolve,
+                                  execution_profile='original-profile', run_guidance=run_guidance)
     def run_input(resume=None):
-        return RunAgentInput(thread_id='public-thread', run_id='run', messages=[], tools=[], context=[], state={}, forwarded_props={}, resume=resume)
+        context = [{'description': 'OpenBot standing role', 'value': 'Resumed role' if resume else 'Initial role'}] if run_guidance else []
+        return RunAgentInput(thread_id='public-thread', run_id='run', messages=[], tools=[], context=context, state={}, forwarded_props={}, resume=resume)
     first = adapter()
-    events = [e async for e in first.run(run_input())]
+    events = [e async for e in first.run(run_input(), trusted_guidance=run_guidance)]
     assert events[-1].outcome.type == 'interrupt'
     assert events[-1].outcome.interrupts[0].id == PENDING['id']
     await first.shutdown()
     second = adapter()
-    events = [e async for e in second.run(run_input([{'interruptId': PENDING['id'], 'status': 'resolved', 'payload': {'behavior': behavior}}]))]
+    resumed = run_input([{'interruptId': PENDING['id'], 'status': 'resolved', 'payload': {'behavior': behavior}}])
+    events = [e async for e in second.run(resumed, trusted_guidance=run_guidance)]
     assert events[-1].type == 'RUN_FINISHED'
     assert options_seen[1].resume == 'native-uuid'
     assert options_seen[1].fork_session is False
     assert options_seen[1].cwd == '/original-project'
+    if run_guidance:
+        prompt = options_seen[1].system_prompt
+        assert prompt['snapshot'] is False
+        assert prompt['prompt'].startswith('Profile prompt')
+        assert prompt['prompt'].count('Resumed role') == 1
+        assert 'Initial role' not in prompt['prompt']
     assert decisions == [behavior]
     assert store.value.pending is None
     assert profiles == ['original-profile', 'original-profile']

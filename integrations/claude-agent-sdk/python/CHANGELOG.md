@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0 — 2026-12-01
+
+- Added an opt-in preview of trusted OpenBot run guidance. Authorized callers can send a standing role and tool guidance in AG-UI context or through legacy leading system messages. The preview leaves `openbot.runGuidance` v1 unadvertised.
+- Documented how system prompt changes on resume affect preserved thinking and prompt caching.
+
 ## 0.2.4 — 2026-11-11
 
 - Stopped sending `threadId`/`runId` on `TEXT_MESSAGE_*` and `TOOL_CALL_*` events, which the AG-UI 1.0 schema rejects; avoids `[ag-ui][enforce]` strip warnings.

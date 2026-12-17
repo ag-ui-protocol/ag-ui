@@ -8,7 +8,7 @@ from a2ui.core import Catalog
 from a2ui.core.basic_catalog import BasicCatalog
 from a2ui.utils import validate_payload
 
-from ag_ui_adk import get_a2ui_tool
+from ag_ui_adk import compile_a2ui_express, get_a2ui_tool
 
 from .test_a2ui_google_sdk import _ExpressLlm
 from .test_a2ui_protocol_versions import _context
@@ -26,6 +26,67 @@ def _run_context(call_id, *envelopes):
     context = _context(*envelopes)
     context.function_call_id = call_id
     return context
+
+
+@pytest.mark.parametrize("version", ["v0.9", "1.0"])
+@pytest.mark.parametrize("list_id", ["repeated", "root"])
+async def test_express_partial_update_keeps_established_repeating_list(
+    version, list_id
+):
+    catalog = BasicCatalog(version)
+    rows = '$/items=[{name:"Ada"}]\n'
+    if list_id == "repeated":
+        initial = 'root=Column([title,repeated])\ntitle=Text("Before")\n'
+        update = 'root=Column([title,repeated,later])\ntitle=Text("After")\n'
+        tail = 'later=Text("Late arrival")\n'
+    else:
+        initial = ""
+        update = '$/items=[{name:"Grace"}]\n'
+        tail = ""
+    created = {
+        "a2ui_operations": compile_a2ui_express(
+            rows
+            + initial
+            + f'{list_id}=List({{componentId:"item",path:"/items"}})\n'
+            + "item=Text($name)",
+            catalog=catalog.to_json(),
+            surface_id="s",
+        )
+    }
+    model = _ExpressLlm(
+        model="scripted",
+        scripts=[[f'<a2ui>surface("s", update=true)\n{update}', f"{tail}</a2ui>"]],
+    )
+    queue = asyncio.Queue()
+    model.queues.append(queue)
+    tool = get_a2ui_tool(
+        {"model": model, "catalog": catalog.to_json(), "inference_format": "express"}
+    ).for_run(queue)
+    result = await tool.run_async(
+        args={"intent": "update", "target_surface_id": "s"},
+        tool_context=_run_context("update-call", created),
+    )
+    assert "a2ui_operations" in result, result
+    assert all("createSurface" not in op for op in result["a2ui_operations"])
+    assert model.snapshot_counts[0] > 0
+    for index, event in enumerate(_paints(queue)):
+        operations = event.content["a2ui_operations"]
+        validate_payload([catalog], operations)
+        components = {
+            c["id"]: c for c in operations[1]["updateComponents"]["components"]
+        }
+        assert components[list_id]["children"] == {
+            "componentId": "item",
+            "path": "/items",
+        }
+        assert components["item"]["component"] == "Text"
+        if index < model.snapshot_counts[0] and list_id == "repeated":
+            assert components["title"]["text"] == "After"
+            assert components["root"]["children"] == ["title", "repeated"]
+        if list_id == "root":
+            assert operations[-1]["updateDataModel"]["value"] == {
+                "items": [{"name": "Grace"}]
+            }
 
 
 @pytest.mark.parametrize("version", ["v0.9", "1.0"])
@@ -161,8 +222,6 @@ async def test_express_update_with_missing_data_waits_for_valid_recovery(version
 async def test_express_update_activity_retains_current_creation_attributes(
     version, attributes
 ):
-    from ag_ui_adk import compile_a2ui_express
-
     catalog = BasicCatalog(version).to_json()
     created = {
         "a2ui_operations": compile_a2ui_express(
@@ -219,8 +278,6 @@ async def test_express_update_activity_retains_current_creation_attributes(
 async def test_express_recreated_surface_does_not_inherit_old_creation_attributes(
     version,
 ):
-    from ag_ui_adk import compile_a2ui_express
-
     catalog = BasicCatalog(version).to_json()
     old = {
         "a2ui_operations": compile_a2ui_express(

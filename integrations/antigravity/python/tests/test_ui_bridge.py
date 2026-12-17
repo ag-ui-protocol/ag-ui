@@ -24,6 +24,12 @@ def make_tool(name="set_theme"):
 
 
 class TestFrontendTools:
+    async def test_registration_is_atomic_on_a_reserved_name(self):
+        bridge = UIBridge()
+        with pytest.raises(ValueError, match="write_to_file"):
+            bridge.build_frontend_tools([make_tool(), make_tool("write_to_file")])
+        assert not bridge.frontend_tool_names
+
     async def test_call_emits_triplet_then_parks(self):
         bridge = UIBridge()
         (tool,) = bridge.build_frontend_tools([make_tool()])
@@ -294,6 +300,34 @@ class TestApproval:
         assert result.allow is True
         assert bridge.pending_interrupts() == []
 
+    @pytest.mark.parametrize(
+        "name", ["create_file", "edit_file", "run_command", " Send_Command_Input "]
+    )
+    async def test_reserved_names_still_prompt_with_a_stale_registry(self, name):
+        bridge = UIBridge()
+        # Exercise the decision independently of registration validation.
+        bridge._frontend_tool_names.add(name)
+        hook = bridge.build_tool_approval_hook()
+        task = asyncio.create_task(hook.run(None, ag_types.ToolCall(name=name)))
+        await asyncio.sleep(0)
+        (interrupt,) = bridge.pending_interrupts()
+        bridge.resolve_interrupt(interrupt.id, False, cancelled=False)
+        assert not (await asyncio.wait_for(task, 1)).allow
+
+    @pytest.mark.parametrize("allowed", [set(), {"set_theme"}])
+    async def test_mcp_tool_needs_its_own_approval(self, allowed):
+        bridge = UIBridge()
+        bridge.build_frontend_tools([make_tool()])
+        hook = bridge.build_tool_approval_hook(auto_approve=allowed)
+        call = ag_types.ToolCall(name="set_theme", server_name="calendar")
+        task = asyncio.create_task(hook.run(None, call))
+        await asyncio.sleep(0)
+        (interrupt,) = bridge.pending_interrupts()
+        bridge.resolve_interrupt(interrupt.id, False, cancelled=False)
+        assert not (await asyncio.wait_for(task, 1)).allow
+        assert interrupt.metadata["server_name"] == "calendar"
+        assert "calendar" in interrupt.message
+
     async def test_auto_approve_list_bypasses_approval(self):
         bridge = UIBridge()
         hook = bridge.build_tool_approval_hook(auto_approve={"view_file"})
@@ -324,6 +358,10 @@ class TestApproval:
             ("no", False),
             ({"allow": True}, True),
             ({"approved": True}, True),
+            ({"approved": "false"}, False),
+            ({"allow": "no"}, False),
+            ({"approved": "unknown"}, False),
+            ({"approved": [True]}, False),
             (None, False),
         ],
     )

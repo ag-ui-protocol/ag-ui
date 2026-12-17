@@ -1,0 +1,59 @@
+name: PR description
+
+# Checks that every pull request description has a filled-in "PMM review"
+# section (see "Pull requests" in AGENTS.md). Runs when the description is
+# edited as well as on pushes, so fixing the description re-runs the check
+# without a new commit. Reads only the event payload: no checkout, no PR code,
+# no secrets.
+#
+# To make the review mandatory, add `pmm-review` as a required status check in
+# main's branch protection.
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: pr-description-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  pmm-review:
+    name: pmm-review
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    # Dependency bots (Renovate, Dependabot) open no user-facing changes.
+    if: github.event.pull_request.user.type != 'Bot'
+    steps:
+      - name: Require a filled-in PMM review section
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          body = os.environ.get("PR_BODY") or ""
+          # Template guidance lives in HTML comments; it does not count.
+          text = re.sub(r"<!--.*?-->", "", body, flags=re.S)
+
+          heading = re.search(r"^#{2,3}[ \t]+PMM review\b.*$", text, flags=re.I | re.M)
+          if not heading:
+              print("::error title=PMM review missing::Add a '## PMM review' section to the PR description. "
+                    "See 'Pull requests' in AGENTS.md.")
+              sys.exit(1)
+
+          rest = text[heading.end():]
+          nxt = re.search(r"^#{1,3}[ \t]+\S", rest, flags=re.M)
+          section = rest[: nxt.start()] if nxt else rest
+          # Ignore the template's empty bullet labels when measuring content.
+          filled = re.sub(r"[-*]\s*\*\*[^*]+\*\*:?", "", section)
+          if len(re.sub(r"\s+", "", filled)) < 20:
+              print("::error title=PMM review empty::The '## PMM review' section is empty. Fill it in, or write "
+                    "'No user-facing impact: <why>' for internal changes. See 'Pull requests' in AGENTS.md.")
+              sys.exit(1)
+
+          print("PMM review section present.")
+          PY
