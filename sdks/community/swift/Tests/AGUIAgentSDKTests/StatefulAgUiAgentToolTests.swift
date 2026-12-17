@@ -1,0 +1,274 @@
+// Copyright (c) 2025 Perfect Aduh. MIT License. See LICENSE for details.
+
+import AGUIClient
+import AGUICore
+import AGUITools
+import XCTest
+@testable import AGUIAgentSDK
+
+// MARK: - Test doubles
+
+/// Replies to each run with the next scripted event list (the last one repeats) and
+/// records every input, so tests can count requests and inspect what was sent.
+private actor ScriptedTransport: AgentTransport {
+    private var scripts: [[any AGUIEvent]]
+    private(set) var inputs: [RunAgentInput] = []
+
+    init(_ scripts: [[any AGUIEvent]]) {
+        self.scripts = scripts
+    }
+
+    nonisolated func run(input: RunAgentInput) -> AsyncThrowingStream<any AGUIEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                let events = await self.next(for: input)
+                for event in events { continuation.yield(event) }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    private func next(for input: RunAgentInput) -> [any AGUIEvent] {
+        inputs.append(input)
+        return scripts.count > 1 ? scripts.removeFirst() : (scripts.first ?? [])
+    }
+}
+
+/// A client-side tool that records the arguments it was called with.
+private actor RecordingChartTool: ToolExecutor {
+    let tool = Tool(
+        name: "barChart",
+        description: "Shows a bar chart",
+        parameters: Data(#"{"type":"object","properties":{"title":{"type":"string"}}}"#.utf8)
+    )
+    private(set) var receivedArguments: [String] = []
+    private let result: ToolExecutionResult
+
+    init(result: ToolExecutionResult = .success(content: "")) {
+        self.result = result
+    }
+
+    func execute(context: ToolExecutionContext) async throws -> ToolExecutionResult {
+        receivedArguments.append(context.toolCall.function.arguments)
+        return result
+    }
+
+    nonisolated func validate(toolCall: ToolCall) -> ToolValidationResult { .valid }
+    nonisolated func maximumExecutionTime() -> Duration? { nil }
+}
+
+// MARK: - StatefulAgUiAgentToolTests
+
+final class StatefulAgUiAgentToolTests: XCTestCase {
+
+    // MARK: Event scripts
+
+    private let chartArgs = #"{"title":"Tasks by status"}"#
+
+    private func run(_ id: String, _ body: [any AGUIEvent]) -> [any AGUIEvent] {
+        [RunStartedEvent(threadId: "t1", runId: id)] + body + [RunFinishedEvent(threadId: "t1", runId: id)]
+    }
+
+    private func toolCall(_ id: String, _ name: String, args: String) -> [any AGUIEvent] {
+        [
+            ToolCallStartEvent(toolCallId: id, toolCallName: name),
+            ToolCallArgsEvent(toolCallId: id, delta: args),
+            ToolCallEndEvent(toolCallId: id),
+        ]
+    }
+
+    private func text(_ id: String, _ content: String) -> [any AGUIEvent] {
+        [
+            TextMessageStartEvent(messageId: id),
+            TextMessageContentEvent(messageId: id, delta: content),
+            TextMessageEndEvent(messageId: id),
+        ]
+    }
+
+    // MARK: Helpers
+
+    private func makeAgent(
+        scripts: [[any AGUIEvent]],
+        tool: RecordingChartTool = RecordingChartTool(),
+        configure: (inout StatefulAgUiAgentConfig) -> Void = { _ in }
+    ) async throws -> (StatefulAgUiAgent, ScriptedTransport) {
+        let registry = DefaultToolRegistry()
+        try await registry.register(executor: tool)
+        var config = StatefulAgUiAgentConfig(baseURL: URL(string: "https://placeholder.local")!)
+        config.toolRegistry = registry
+        configure(&config)
+        let transport = ScriptedTransport(scripts)
+        return (StatefulAgUiAgent(transport: transport, config: config), transport)
+    }
+
+    @discardableResult
+    private func drain(_ stream: AsyncThrowingStream<any AGUIEvent, Error>) async throws -> [any AGUIEvent] {
+        var events: [any AGUIEvent] = []
+        for try await event in stream { events.append(event) }
+        return events
+    }
+
+    // MARK: - Default
+
+    func test_toolResultMode_defaultsToFollowUpRun() {
+        let config = StatefulAgUiAgentConfig(baseURL: URL(string: "https://placeholder.local")!)
+        XCTAssertEqual(config.toolResultMode, .followUpRun)
+    }
+
+    // MARK: - (a) Server-side tools are not executed
+
+    func test_serverSideToolCall_isNotExecuted_andSendsNoExtraRequest() async throws {
+        // Given: the agent calls its own tool "aggregate" and answers in text
+        let tool = RecordingChartTool()
+        let (agent, transport) = try await makeAgent(
+            scripts: [run("r1",
+                toolCall("s1", "aggregate", args: #"{"by":"status"}"#)
+                + [ToolCallResultEvent(messageId: "m1", toolCallId: "s1", content: #"{"total":3}"#)]
+                + text("a1", "There are 3."))],
+            tool: tool
+        )
+
+        // When (default mode, followUpRun)
+        try await drain(agent.chat(message: "How many?", threadId: "t1"))
+
+        // Then: one request; the client tool never ran
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 1)
+        let calls = await tool.receivedArguments
+        XCTAssertTrue(calls.isEmpty)
+
+        // And the history is complete: call, its server result, the answer
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool, .assistant])
+        XCTAssertEqual((history[1] as? AssistantMessage)?.toolCalls?.first?.function.name, "aggregate")
+        XCTAssertEqual((history[2] as? ToolMessage)?.content, #"{"total":3}"#)
+    }
+
+    // MARK: - (b) recordOnly
+
+    func test_recordOnly_sendsOneRequest_andRecordsCallAndResult() async throws {
+        // Given
+        let tool = RecordingChartTool()
+        let (agent, transport) = try await makeAgent(
+            scripts: [run("r1", toolCall("c1", "barChart", args: chartArgs))],
+            tool: tool,
+            configure: { $0.toolResultMode = .recordOnly }
+        )
+
+        // When
+        try await drain(agent.chat(message: "Show a bar chart", threadId: "t1"))
+
+        // Then: exactly one request, carrying the tool definition
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 1)
+        XCTAssertEqual(inputs[0].tools.map(\.name), ["barChart"])
+
+        // The executor got the streamed arguments
+        let calls = await tool.receivedArguments
+        XCTAssertEqual(calls, [chartArgs])
+
+        // (c) History holds the call and its result, in order
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool])
+        let call = try XCTUnwrap((history[1] as? AssistantMessage)?.toolCalls?.first)
+        XCTAssertEqual(call.id, "c1")
+        XCTAssertEqual(call.function.name, "barChart")
+        XCTAssertEqual(call.function.arguments, chartArgs)
+        let result = try XCTUnwrap(history[2] as? ToolMessage)
+        XCTAssertEqual(result.toolCallId, "c1")
+        // (d) The executor's exact content, not "true"
+        XCTAssertEqual(result.content, "")
+    }
+
+    func test_recordOnly_nextMessageCarriesCallAndResult() async throws {
+        // Given: a chart run, then a normal question
+        let (agent, transport) = try await makeAgent(
+            scripts: [
+                run("r1", toolCall("c1", "barChart", args: chartArgs)),
+                run("r2", text("a2", "Sure.")),
+            ],
+            configure: { $0.toolResultMode = .recordOnly }
+        )
+
+        // When
+        try await drain(agent.chat(message: "Show a bar chart", threadId: "t1"))
+        try await drain(agent.chat(message: "Thanks", threadId: "t1"))
+
+        // Then: the second request sends the complete conversation
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 2)
+        XCTAssertEqual(inputs[1].messages.map(\.role), [.user, .assistant, .tool, .user])
+    }
+
+    // MARK: - (b) followUpRun
+
+    func test_followUpRun_sendsFullHistoryAndTools_andStreamsItsEvents() async throws {
+        // Given: the agent calls the chart tool, then comments on it in the follow-up run
+        let (agent, transport) = try await makeAgent(
+            scripts: [
+                run("r1", toolCall("c1", "barChart", args: chartArgs)),
+                run("r2", text("a2", "Here is your chart.")),
+            ]
+        )
+
+        // When
+        let events = try await drain(agent.chat(message: "Show a bar chart", threadId: "t1"))
+
+        // Then: two requests; the follow-up has the whole conversation and the tools
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 2)
+        let followUp = inputs[1]
+        XCTAssertEqual(followUp.messages.map(\.role), [.user, .assistant, .tool])
+        XCTAssertEqual((followUp.messages[2] as? ToolMessage)?.toolCallId, "c1")
+        XCTAssertEqual((followUp.messages[2] as? ToolMessage)?.content, "")
+        XCTAssertEqual(followUp.tools.map(\.name), ["barChart"])
+        XCTAssertEqual(followUp.threadId, inputs[0].threadId)
+        XCTAssertNotEqual(followUp.runId, inputs[0].runId)
+        XCTAssertEqual(followUp.parentRunId, inputs[0].runId)
+
+        // The follow-up run's events reach the caller's stream
+        XCTAssertEqual(events.filter { $0 is RunStartedEvent }.count, 2)
+        let deltas = events.compactMap { ($0 as? TextMessageContentEvent)?.delta }
+        XCTAssertEqual(deltas, ["Here is your chart."])
+
+        // And the reply is in the history after the call and its result
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool, .assistant])
+        XCTAssertEqual((history[3] as? AssistantMessage)?.content, "Here is your chart.")
+    }
+
+    func test_followUpRun_stopsAfterMaxFollowUpRuns() async throws {
+        // Given: an agent that calls the tool on every run
+        let (agent, transport) = try await makeAgent(
+            scripts: [run("r", toolCall("c", "barChart", args: chartArgs))]
+        )
+
+        // When
+        try await drain(agent.chat(message: "Loop", threadId: "t1"))
+
+        // Then: the first run plus at most maxToolFollowUpRuns follow-ups
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 1 + StatefulAgUiAgent.maxToolFollowUpRuns)
+    }
+
+    // MARK: - (c) History with text after a client-side tool call
+
+    func test_toolCallFollowedByText_keepsCallAndPutsResultRightAfterIt() async throws {
+        // Given: one run with a client-side tool call and then text
+        let (agent, _) = try await makeAgent(
+            scripts: [run("r1", toolCall("c1", "barChart", args: chartArgs) + text("a1", "Done."))],
+            configure: { $0.toolResultMode = .recordOnly }
+        )
+
+        // When
+        try await drain(agent.chat(message: "Chart please", threadId: "t1"))
+
+        // Then: the call isn't overwritten by the text message, and its result follows it
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool, .assistant])
+        XCTAssertEqual((history[1] as? AssistantMessage)?.toolCalls?.first?.id, "c1")
+        XCTAssertEqual((history[2] as? ToolMessage)?.toolCallId, "c1")
+        XCTAssertEqual((history[3] as? AssistantMessage)?.content, "Done.")
+    }
+}

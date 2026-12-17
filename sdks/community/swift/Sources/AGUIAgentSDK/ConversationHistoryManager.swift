@@ -56,6 +56,31 @@ actor ConversationHistoryManager {
         threadHistories[threadId, default: []].append(message)
     }
 
+    /// Records a tool result directly after the assistant message that made the call
+    /// (and after any results already recorded for that message), so every call is
+    /// immediately followed by its results — the order LLM providers expect.
+    /// Appends the result when no message in the thread made the call.
+    ///
+    /// - Parameters:
+    ///   - toolMessage: The tool result to record
+    ///   - threadId: The thread identifier
+    func insertToolResult(_ toolMessage: ToolMessage, to threadId: String) {
+        var messages = threadHistories[threadId] ?? []
+        guard let callIndex = messages.lastIndex(where: { message in
+            (message as? AssistantMessage)?.toolCalls?.contains { $0.id == toolMessage.toolCallId } ?? false
+        }) else {
+            messages.append(toolMessage)
+            threadHistories[threadId] = messages
+            return
+        }
+        var insertAt = callIndex + 1
+        while insertAt < messages.count, messages[insertAt].role == .tool {
+            insertAt += 1
+        }
+        messages.insert(toolMessage, at: insertAt)
+        threadHistories[threadId] = messages
+    }
+
     /// Retrieves the conversation history for a thread.
     ///
     /// - Parameter threadId: The thread identifier
