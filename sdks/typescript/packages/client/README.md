@@ -80,12 +80,38 @@ agent.use(
 
   // Class middleware for filtering tool calls
   new FilterToolCallsMiddleware({
-    allowedToolCalls: ["search", "calculate"]
-  })
+    allowedToolCalls: ["search", "calculate"],
+  }),
 );
 
 await agent.runAgent();
 ```
+
+## Folding external event streams
+
+When events arrive outside an HTTP request/response run — for example over a
+pub/sub channel, WebSocket, or multi-step backend pipeline that may retry runs,
+reconnect mid-stream, or emit events after `RUN_FINISHED` — use `foldEvents`:
+
+```ts
+const controller = new AbortController();
+
+const { result, newMessages } = await agent.foldEvents(
+  pubsubEvents$, // Observable<BaseEvent> or AsyncIterable<BaseEvent>
+  {
+    onTextMessageContentEvent: ({ textMessageBuffer }) => {
+      console.log(textMessageBuffer);
+    },
+  },
+  { signal: controller.signal },
+);
+```
+
+`foldEvents` applies inbound compatibility normalization, schema enforcement
+(`enforceEvents`), and chunk expansion (`transformChunks`), while omitting the
+single-run `verifyEvents` boundary. Each `RUN_STARTED` starts a fresh run for
+per-run state (`result`, pending tool-call tallies, and re-issued tool call
+argument replacement) while preserving accumulated `messages` and `state`.
 
 ## Documentation
 

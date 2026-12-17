@@ -18,6 +18,8 @@ import {
 import {
   AgentConfig,
   AgentDebugConfig,
+  EventStreamInput,
+  FoldEventsOptions,
   RunAgentParameters,
   ResolvedAgentDebugConfig,
   resolveAgentDebugConfig,
@@ -29,7 +31,7 @@ import { compareVersions, validate as validateVersion } from "compare-versions";
 import { catchError, map, tap } from "rxjs/operators";
 import { finalize } from "rxjs/operators";
 import { takeUntil } from "rxjs/operators";
-import { pipe, Observable, from, of, EMPTY, Subject, defer, concatWith, throwError } from "rxjs";
+import { Observable, from, EMPTY, Subject, defer, concatWith, throwError } from "rxjs";
 import { verifyEvents } from "@/verify";
 import { convertToLegacyEvents } from "@/legacy/convert";
 import { LegacyRuntimeProtocolEvent } from "@/legacy/types";
@@ -103,6 +105,65 @@ const warnOnProducerDeclaration = (event: unknown): void => {
     case "not-newer":
       return;
   }
+};
+
+const isAsyncIterable = (value: unknown): value is AsyncIterable<BaseEvent> =>
+  value !== null &&
+  typeof value === "object" &&
+  typeof (value as AsyncIterable<BaseEvent>)[Symbol.asyncIterator] === "function";
+
+const asyncIterableToObservable = (iterable: AsyncIterable<BaseEvent>): Observable<BaseEvent> =>
+  new Observable<BaseEvent>((subscriber) => {
+    const iterator = iterable[Symbol.asyncIterator]();
+    let closed = false;
+    let finished = false;
+
+    const closeIterator = () => {
+      if (finished) return;
+      finished = true;
+      if (typeof iterator.return === "function") {
+        Promise.resolve(iterator.return()).catch(() => {});
+      }
+    };
+
+    (async () => {
+      try {
+        while (!closed) {
+          const step = await iterator.next();
+          if (closed) {
+            closeIterator();
+            return;
+          }
+          if (step.done) {
+            finished = true;
+            subscriber.complete();
+            return;
+          }
+          subscriber.next(step.value);
+        }
+        closeIterator();
+      } catch (error) {
+        finished = true;
+        if (!closed) {
+          subscriber.error(error);
+        }
+      }
+    })();
+
+    return () => {
+      closed = true;
+      closeIterator();
+    };
+  });
+
+const toEventObservable = (events: EventStreamInput): Observable<BaseEvent> => {
+  if (events instanceof Observable) {
+    return events;
+  }
+  if (isAsyncIterable(events)) {
+    return asyncIterableToObservable(events);
+  }
+  return from(events);
 };
 
 export interface RunAgentResult {
@@ -332,110 +393,37 @@ export abstract class AbstractAgent {
     parameters?: RunAgentParameters,
     subscriber?: AgentSubscriber,
   ): Promise<RunAgentResult> {
-    try {
-      this.isRunning = true;
-      this.agentId = this.agentId ?? uuidv4();
-      const input = this.prepareRunAgentInput(parameters);
+    return this.executeEventPipeline({
+      parameters,
+      subscriber,
+      addRunInput: true,
+      logLifecycle: true,
+      verify: true,
+      ignoreConnectNotImplemented: false,
+      buildSource: (input) => {
+        // Build middleware chain using reduceRight so middlewares can intercept runs.
+        // The always-on inbound compatibility boundary runs innermost —
+        // closest to the wire — so every other middleware and the
+        // enforcement stage see 1.0-shaped events. Appended per run and
+        // never stored, so it is installed exactly once regardless of
+        // use() or clone().
+        const chainedAgent = [...this.middlewares, new CompatibilityBoundary()].reduceRight(
+          (nextAgent: AbstractAgent, middleware) =>
+            ({
+              run: (i: RunAgentInput) => middleware.run(i, nextAgent),
+              get messages() {
+                return nextAgent.messages;
+              },
+              get state() {
+                return nextAgent.state;
+              },
+            }) as AbstractAgent,
+          this, // Original agent is the final 'next'
+        );
 
-      this.debugLogger?.lifecycle("LIFECYCLE", "Run started:", {
-        agentId: this.agentId,
-        threadId: this.threadId,
-      });
-
-      let result: unknown = undefined;
-      const currentMessageIds = new Set(this.messages.map((message) => message.id));
-
-      const subscribers: AgentSubscriber[] = [
-        {
-          onRunStartedEvent: ({ event }) => warnOnProducerDeclaration(event),
-          onRunFinishedEvent: (params) => {
-            if (params.outcome === "success") {
-              result = params.result;
-            }
-          },
-        },
-        ...this.subscribers,
-        subscriber ?? {},
-      ];
-
-      runInputs.add(input);
-      await this.onInitialize(input, subscribers);
-
-      // Per-run detachment signal + completion promise
-      this.activeRunDetach$ = new Subject<void>();
-      let resolveActiveRunCompletion: (() => void) | undefined;
-      this.activeRunCompletionPromise = new Promise<void>((resolve) => {
-        resolveActiveRunCompletion = resolve;
-      });
-
-      const pipeline = pipe(
-        () => {
-          // Build middleware chain using reduceRight so middlewares can intercept runs.
-          // The always-on inbound compatibility boundary runs innermost —
-          // closest to the wire — so every other middleware and the
-          // enforcement stage see 1.0-shaped events. Appended per run and
-          // never stored, so it is installed exactly once regardless of
-          // use() or clone().
-          const chainedAgent = [...this.middlewares, new CompatibilityBoundary()].reduceRight(
-            (nextAgent: AbstractAgent, middleware) =>
-              ({
-                run: (i: RunAgentInput) => middleware.run(i, nextAgent),
-                get messages() {
-                  return nextAgent.messages;
-                },
-                get state() {
-                  return nextAgent.state;
-                },
-              }) as AbstractAgent,
-            this, // Original agent is the final 'next'
-          );
-
-          return chainedAgent.run(input);
-        },
-        // Enforcement BEFORE expansion: a chunk is an event of its own, so it
-        // is validated as one like any other, and expansion then only ever
-        // reshapes values already known good. Expanding first handed this stage
-        // repaired input — a malformed role arrived as "assistant" — so the
-        // same defect was fatal when a producer sent it plainly and invisible
-        // when it sent it as a chunk. Verification stays after expansion,
-        // because what it checks (messages opening and closing, pairing) only
-        // exists once the chunk has become a start and a content event.
-        enforceEvents(this.debugLogger, { maxEntries: this.maxEnforcedEntries }),
-        transformChunks(this.debugLogger),
-        verifyEvents(this.debugLogger),
-        // Stop processing immediately when this run is detached
-        (source$) => source$.pipe(takeUntil(this.activeRunDetach$!)),
-        (source$) => this.applyBeforeSourceError(input, source$, subscribers),
-        catchError((error) => {
-          this.debugLogger?.lifecycle("LIFECYCLE", "Run errored:", {
-            agentId: this.agentId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-          this.isRunning = false;
-          return this.onError(input, error, subscribers);
-        }),
-        finalize(() => {
-          this.debugLogger?.lifecycle("LIFECYCLE", "Run finished:", {
-            agentId: this.agentId,
-            threadId: this.threadId,
-          });
-          this.isRunning = false;
-          void this.onFinalize(input, subscribers);
-          resolveActiveRunCompletion?.();
-          resolveActiveRunCompletion = undefined;
-          this.activeRunCompletionPromise = undefined;
-          this.activeRunDetach$ = undefined;
-        }),
-      );
-
-      await lastValueFrom(pipeline(of(null)));
-      const newMessages = structuredClone_(this.messages).filter(
-        (message: Message) => !currentMessageIds.has(message.id),
-      );
-      return { result, newMessages };
-    } finally {
-      this.isRunning = false;
-    }
+        return chainedAgent.run(input);
+      },
+    });
   }
 
   // `input` is part of the published signature: renaming it to `_input` changes
@@ -448,16 +436,109 @@ export abstract class AbstractAgent {
     parameters?: RunAgentParameters,
     subscriber?: AgentSubscriber,
   ): Promise<RunAgentResult> {
+    return this.executeEventPipeline({
+      parameters,
+      subscriber,
+      addRunInput: false,
+      logLifecycle: false,
+      verify: true,
+      ignoreConnectNotImplemented: true,
+      buildSource: (input) =>
+        defer(() => this.connect(input)).pipe(compatibilityBoundaryOperator()),
+    });
+  }
+
+  /**
+   * Folds an external (non-HTTP) event stream into this agent's messages, state,
+   * and subscriber lifecycle without enforcing single-run stream boundaries.
+   *
+   * Unlike {@link runAgent} and {@link connectAgent}, this method omits
+   * {@link verifyEvents} so streams from pub/sub channels, multi-step server
+   * pipelines, retries, or mid-stream reconnects can emit events without a
+   * leading `RUN_STARTED`, retry `RUN_STARTED` before a prior run ended, or
+   * emit additional events after `RUN_FINISHED` or `RUN_ERROR`.
+   *
+   * Inbound compatibility normalization ({@link CompatibilityBoundary}), schema
+   * enforcement ({@link enforceEvents}), and chunk expansion
+   * ({@link transformChunks}) still run before applying events.
+   *
+   * Repeated runs and retries: each `RUN_STARTED` starts a new run for per-run
+   * state — open chunk lanes are flushed beforehand, `result` resets to
+   * `undefined`, pending tool-call tallies reset, and any re-issued tool call
+   * replaces prior streamed arguments cleanly — while accumulated `messages`
+   * and `state` are preserved across the stream and `pendingInterrupts` updates
+   * when `RUN_FINISHED` arrives.
+   */
+  public async foldEvents(
+    events: EventStreamInput,
+    subscriber?: AgentSubscriber,
+    options?: FoldEventsOptions,
+  ): Promise<RunAgentResult> {
+    const parameters: RunAgentParameters | undefined = options
+      ? {
+          ...(options.runId !== undefined && { runId: options.runId }),
+          ...(options.tools !== undefined && { tools: options.tools }),
+          ...(options.context !== undefined && { context: options.context }),
+          ...(options.forwardedProps !== undefined && {
+            forwardedProps: options.forwardedProps,
+          }),
+        }
+      : undefined;
+    const applyOptions: ApplyEventsOptions | undefined =
+      options?.coalesce !== undefined ? { coalesce: options.coalesce } : undefined;
+
+    return this.executeEventPipeline({
+      parameters,
+      subscriber,
+      addRunInput: false,
+      logLifecycle: true,
+      verify: false,
+      ignoreConnectNotImplemented: false,
+      applyOptions,
+      signal: options?.signal,
+      buildSource: () =>
+        defer(() => toEventObservable(events)).pipe(compatibilityBoundaryOperator()),
+    });
+  }
+
+  private async executeEventPipeline(config: {
+    parameters?: RunAgentParameters;
+    subscriber?: AgentSubscriber;
+    addRunInput: boolean;
+    logLifecycle: boolean;
+    verify: boolean;
+    ignoreConnectNotImplemented: boolean;
+    applyOptions?: ApplyEventsOptions;
+    signal?: AbortSignal;
+    buildSource: (input: RunAgentInput) => Observable<BaseEvent>;
+  }): Promise<RunAgentResult> {
+    let signalAbortListener: (() => void) | undefined;
+    let resolveActiveRunCompletion: (() => void) | undefined;
+    let detach$: Subject<void> | undefined;
+    let detachSub: { unsubscribe: () => void } | undefined;
+    let detached = Boolean(config.signal?.aborted);
+
     try {
       this.isRunning = true;
       this.agentId = this.agentId ?? uuidv4();
-      const input = this.prepareRunAgentInput(parameters);
+      const input = this.prepareRunAgentInput(config.parameters);
+
+      if (config.logLifecycle) {
+        this.debugLogger?.lifecycle("LIFECYCLE", "Run started:", {
+          agentId: this.agentId,
+          threadId: this.threadId,
+        });
+      }
+
       let result: unknown = undefined;
       const currentMessageIds = new Set(this.messages.map((message) => message.id));
 
       const subscribers: AgentSubscriber[] = [
         {
-          onRunStartedEvent: ({ event }) => warnOnProducerDeclaration(event),
+          onRunStartedEvent: ({ event }) => {
+            warnOnProducerDeclaration(event);
+            result = undefined;
+          },
           onRunFinishedEvent: (params) => {
             if (params.outcome === "success") {
               result = params.result;
@@ -465,57 +546,106 @@ export abstract class AbstractAgent {
           },
         },
         ...this.subscribers,
-        subscriber ?? {},
+        config.subscriber ?? {},
       ];
 
-      await this.onInitialize(input, subscribers);
-
       // Per-run detachment signal + completion promise
-      this.activeRunDetach$ = new Subject<void>();
-      let resolveActiveRunCompletion: (() => void) | undefined;
+      detach$ = new Subject<void>();
+      this.activeRunDetach$ = detach$;
       this.activeRunCompletionPromise = new Promise<void>((resolve) => {
         resolveActiveRunCompletion = resolve;
       });
+      detachSub = detach$.subscribe(() => {
+        detached = true;
+      });
 
-      const pipeline = pipe(
-        () => defer(() => this.connect(input)),
-        // The connect flow has no middleware chain, so the always-on inbound
-        // boundary applies as a plain operator here (composed with enforcement:
-        // rxjs pipe() runs out of typed arities beyond nine stages).
-        (source$: Observable<BaseEvent>) =>
-          enforceEvents(this.debugLogger, { maxEntries: this.maxEnforcedEntries })(
-            compatibilityBoundaryOperator()(source$),
-          ),
+      if (config.signal && !config.signal.aborted) {
+        const activeDetach = detach$;
+        signalAbortListener = () => {
+          detached = true;
+          activeDetach.next();
+          activeDetach.complete();
+        };
+        config.signal.addEventListener("abort", signalAbortListener, { once: true });
+      }
+
+      if (config.addRunInput) {
+        runInputs.add(input);
+      }
+      await this.onInitialize(input, subscribers);
+      if (config.signal?.aborted) {
+        detached = true;
+      }
+
+      // Enforcement BEFORE expansion: a chunk is an event of its own, so it
+      // is validated as one like any other, and expansion then only ever
+      // reshapes values already known good. Verification (when enabled) stays
+      // after expansion, because what it checks only exists once the chunk has
+      // become a start and a content event.
+      const rawSource$ = detached ? EMPTY : config.buildSource(input);
+      const enforced$ = rawSource$.pipe(
+        enforceEvents(this.debugLogger, { maxEntries: this.maxEnforcedEntries }),
         transformChunks(this.debugLogger),
-        verifyEvents(this.debugLogger),
+      );
+      const verified$ = config.verify ? enforced$.pipe(verifyEvents(this.debugLogger)) : enforced$;
+
+      const activeDetach = detach$;
+      const pipeline$ = verified$.pipe(
         // Stop processing immediately when this run is detached
-        (source$) => source$.pipe(takeUntil(this.activeRunDetach$!)),
-        (source$) => this.applyBeforeSourceError(input, source$, subscribers),
+        takeUntil(activeDetach),
+        (source$) => this.applyBeforeSourceError(input, source$, subscribers, config.applyOptions),
         catchError((error) => {
-          this.isRunning = false;
-          if (!(error instanceof AGUIConnectNotImplementedError)) {
-            return this.onError(input, error, subscribers);
+          if (config.logLifecycle) {
+            this.debugLogger?.lifecycle("LIFECYCLE", "Run errored:", {
+              agentId: this.agentId,
+              error: error instanceof Error ? error.message : String(error),
+            });
           }
-          return EMPTY;
+          this.isRunning = false;
+          if (
+            config.ignoreConnectNotImplemented &&
+            error instanceof AGUIConnectNotImplementedError
+          ) {
+            return EMPTY;
+          }
+          return this.onError(input, error, subscribers);
         }),
         finalize(() => {
+          if (config.logLifecycle) {
+            this.debugLogger?.lifecycle("LIFECYCLE", "Run finished:", {
+              agentId: this.agentId,
+              threadId: this.threadId,
+            });
+          }
           this.isRunning = false;
           void this.onFinalize(input, subscribers);
           resolveActiveRunCompletion?.();
           resolveActiveRunCompletion = undefined;
-          this.activeRunCompletionPromise = undefined;
-          this.activeRunDetach$ = undefined;
+          if (this.activeRunDetach$ === activeDetach) {
+            this.activeRunCompletionPromise = undefined;
+            this.activeRunDetach$ = undefined;
+          }
         }),
       );
 
       // defaultValue prevents EmptyError when catchError returns EMPTY
-      // (e.g. ConnectNotImplementedError path)
-      await lastValueFrom(pipeline(of(null)), { defaultValue: undefined });
+      // or when an external stream completes without emitting events.
+      await lastValueFrom(pipeline$, { defaultValue: undefined });
       const newMessages = structuredClone_(this.messages).filter(
         (message: Message) => !currentMessageIds.has(message.id),
       );
       return { result, newMessages };
     } finally {
+      detachSub?.unsubscribe();
+      if (config.signal && signalAbortListener) {
+        config.signal.removeEventListener("abort", signalAbortListener);
+      }
+      resolveActiveRunCompletion?.();
+      resolveActiveRunCompletion = undefined;
+      if (detach$ && this.activeRunDetach$ === detach$) {
+        this.activeRunCompletionPromise = undefined;
+        this.activeRunDetach$ = undefined;
+      }
       this.isRunning = false;
     }
   }
@@ -541,6 +671,7 @@ export abstract class AbstractAgent {
     input: RunAgentInput,
     source$: Observable<BaseEvent>,
     subscribers: AgentSubscriber[],
+    options?: ApplyEventsOptions,
   ): Observable<AgentStateMutation> {
     return defer(() => {
       let sourceError: { error: unknown } | undefined;
@@ -552,7 +683,9 @@ export abstract class AbstractAgent {
       );
       const applied$ = this.processApplyEvents(
         input,
-        this.apply(input, events$, subscribers),
+        options !== undefined
+          ? this.apply(input, events$, subscribers, options)
+          : this.apply(input, events$, subscribers),
         subscribers,
       );
       return applied$.pipe(
