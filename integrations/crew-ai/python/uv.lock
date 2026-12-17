@@ -19,7 +19,7 @@ wheels = [
 
 [[package]]
 name = "ag-ui-crewai"
-version = "1.0.0"
+version = "1.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "ag-ui-a2ui-toolkit" },

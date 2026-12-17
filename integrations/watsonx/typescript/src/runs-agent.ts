@@ -21,6 +21,7 @@ import {
   contentToText,
 } from "@ag-ui/client";
 import { Observable, type Subscriber } from "rxjs";
+import type { AgentCapabilities } from "@ag-ui/core";
 
 const IAM_TOKEN_URL = "https://iam.cloud.ibm.com/identity/token";
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -526,6 +527,16 @@ class RunTranslator {
  * Tools run on watsonx: frontend tools (`input.tools`) are not forwarded.
  */
 export class WatsonxRunsAgent extends AbstractAgent {
+  /**
+   * Declares this agent's framework. A host reads `identity.type` to tell
+   * which framework an agent runs on; a bundler can rename the class, so the
+   * class name cannot tell it. Other capabilities stay undeclared, which AG-UI
+   * reads as unknown, not as unsupported.
+   */
+  override async getCapabilities(): Promise<AgentCapabilities> {
+    return { identity: { type: "watsonx" } };
+  }
+
   private config: WatsonxRunsAgentConfig;
   private baseUrlOverride?: string;
   private tokenCache: TokenCache = { expiresAt: 0 };

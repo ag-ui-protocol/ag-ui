@@ -24,6 +24,13 @@ which is where the dojo UI expects to find CrewAI.
 ## Environment variables
 
 - `OPENAI_API_KEY` for the flows that call an OpenAI model through litellm.
+- `AG_UI_GUIDANCE_TOKEN` protects the Dojo's AG-UI routes with a bearer token.
+  They share CrewAI's pending feedback store. A valid credential allows both run
+  guidance entries in model instructions on `/agentic_chat` and `/interrupt`.
+- `AG_UI_TRUSTED_INGRESS=true` allows the same instruction authority on a
+  listener limited to authorized callers when a bearer token is unnecessary.
+  The default public listener accepts the standing role as user guidance.
+- `AG_UI_RUN_GUIDANCE=false` restores legacy prompt handling on those routes.
 - `CREWAI_DISABLE_TELEMETRY` is set to `true` by the server before it starts, because
   crewai's telemetry chains a SIGINT handler that blocks on a network flush and stops
   Ctrl-C from shutting the server down. Set it explicitly to opt back in.

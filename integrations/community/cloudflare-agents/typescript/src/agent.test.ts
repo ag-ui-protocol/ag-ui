@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { EventType, type BaseEvent, type Message } from "@ag-ui/client";
+import { EventType, type BaseEvent, type Message, type RunAgentInput } from "@ag-ui/client";
 import { withAGUI, type AGUIConnection } from "./agent";
 import { CloudflareAgentsClient, CloudflareAgentsHttpAgent } from "./client";
 import type { AGUIRun } from "./run";
 import { EVENT_FRAME, RUN_FRAME, ABORT_FRAME } from "./protocol";
-import { SDKS, chunks, turn } from "./test-utils";
+import { SDKS, chunks, collect, turn } from "./test-utils";
 
 const sdk = SDKS[0]!;
 const { ai } = sdk;
@@ -22,7 +22,11 @@ class FakeAgent<State> {
   readonly ctx = {
     storage: {
       get: async (key: string) => structuredClone(this.stored.get(key)),
-      put: async (key: string, value: unknown) => void this.stored.set(key, structuredClone(value)),
+      put: async (key: string, value: unknown) => {
+        // Durable Object storage refuses undefined, as the real one does.
+        if (value === undefined) throw new TypeError("put() called with undefined value");
+        this.stored.set(key, structuredClone(value));
+      },
     },
   };
 
@@ -171,6 +175,65 @@ describe("withAGUI over HTTP", () => {
     expect(errors).toEqual([expect.objectContaining({ code: "AGENT_ERROR" })]);
   });
 
+  it("runs an agent that declares no initial state", async () => {
+    // Without `initialState`, the Agents SDK's `this.state` is undefined.
+    type ChatState = Record<string, unknown> | undefined;
+    class ChatAgent extends withAGUI(FakeAgent<ChatState>) {
+      model = sdk.model([turn(chunks.text("t1", "Hello!")), turn(chunks.text("t2", "Hi again."))]);
+      onAGUIRun(run: AGUIRun<ChatState>) {
+        return ai.streamText({ model: this.model as any, ...run.streamTextOptions({ instructions: "Be brief." }) });
+      }
+    }
+    const agent = new ChatAgent(undefined);
+    const client = new CloudflareAgentsHttpAgent({
+      url: "https://worker.example/agents/chat-agent",
+      fetch: async (url, init) => agent.onRequest(new Request(url, init)),
+    });
+    const errors: BaseEvent[] = [];
+    const finished: BaseEvent[] = [];
+    client.subscribe({
+      onRunErrorEvent: ({ event }) => void errors.push(event),
+      onRunFinishedEvent: ({ event }) => void finished.push(event),
+    });
+
+    client.messages = [user("Hi")];
+    await client.runAgent();
+    client.messages.push(user("Hi again"));
+    await client.runAgent();
+
+    expect(errors).toEqual([]);
+    expect(finished).toHaveLength(2);
+    expect(client.messages.at(-1)).toMatchObject({ role: "assistant", content: "Hi again." });
+    // The client holds `{}`, so that is what each run records; the agent's
+    // own state stays unset.
+    expect(agent.stored.get("ag-ui:synced-state")).toEqual({});
+    expect(agent.state).toBeUndefined();
+  });
+
+  it("records a null state as null", async () => {
+    // An agent can set its state to null; the client then holds null.
+    class NullAgent extends withAGUI(FakeAgent<Record<string, unknown> | null>) {
+      model = sdk.model([turn(chunks.text("t1", "Hello!"))]);
+      onAGUIRun(run: AGUIRun<Record<string, unknown> | null>) {
+        return ai.streamText({ model: this.model as any, ...run.streamTextOptions({ instructions: "Be brief." }) });
+      }
+    }
+    const agent = new NullAgent(null);
+    const client = new CloudflareAgentsHttpAgent({
+      url: "https://worker.example/agents/null-agent",
+      fetch: async (url, init) => agent.onRequest(new Request(url, init)),
+    });
+    const errors: BaseEvent[] = [];
+    client.subscribe({ onRunErrorEvent: ({ event }) => void errors.push(event) });
+
+    client.messages = [user("Hi")];
+    await client.runAgent();
+
+    expect(errors).toEqual([]);
+    expect(agent.stored.has("ag-ui:synced-state")).toBe(true);
+    expect(agent.stored.get("ag-ui:synced-state")).toBeNull();
+  });
+
   it("keeps what the server changed between runs over the client's stale copy", async () => {
     const agent = new TodoAgent({ todos: [] });
     const { client } = httpClient(agent);
@@ -241,6 +304,155 @@ describe("withAGUI over HTTP", () => {
     expect(agent.execute).toHaveBeenCalledOnce();
     expect(agent.stored.get("ag-ui:pending-approvals")).toEqual([]);
     expect(client.messages.at(-1)).toMatchObject({ role: "assistant", content: "Refunded." });
+  });
+
+  it("checks an approval's value against the schema the agent declares", async () => {
+    type Refund = { amount: number };
+    class RefundAgent extends withAGUI(FakeAgent<{}>) {
+      approvalValues = {
+        issue_refund: ai.jsonSchema<Refund>({ type: "object", properties: { amount: { type: "number" } } }, {
+          validate: (value: unknown) =>
+            typeof (value as Refund | undefined)?.amount === "number"
+              ? { success: true, value: value as Refund }
+              : { success: false, error: new Error("amount must be a number") },
+        }),
+      };
+      model = sdk.model([
+        turn(chunks.toolCall("tc1", "issue_refund", { order: "A1" })),
+        turn(chunks.text("t2", "Refunded.")),
+      ]);
+      refunded: unknown[] = [];
+      onAGUIRun(run: AGUIRun<{}>) {
+        return ai.streamText({
+          model: this.model as any,
+          messages: run.messages,
+          stopWhen: ai.stepCountIs(3),
+          tools: {
+            issue_refund: ai.tool({
+              inputSchema: ai.jsonSchema({ type: "object", properties: { order: { type: "string" } } }),
+              needsApproval: true,
+              execute: async (_input: unknown, { toolCallId }: { toolCallId: string }) => {
+                this.refunded.push(run.approvalValue<Refund>(toolCallId));
+                return "refunded";
+              },
+            }),
+          },
+          abortSignal: run.abortSignal,
+        });
+      }
+    }
+    const agent = new RefundAgent({});
+    const client = new CloudflareAgentsHttpAgent({
+      url: "https://worker.example/agents/refund-agent",
+      fetch: async (url, init) => agent.onRequest(new Request(url, init)),
+    });
+    const errors: BaseEvent[] = [];
+    const finished: any[] = [];
+    client.subscribe({
+      onRunErrorEvent: ({ event }) => void errors.push(event),
+      onRunFinishedEvent: ({ event }) => void finished.push(event),
+    });
+    client.messages = [user("Refund A1")];
+
+    await client.runAgent();
+    expect(finished.at(-1).outcome.interrupts[0].responseSchema.anyOf[1].properties.value).toEqual({
+      type: "object",
+      properties: { amount: { type: "number" } },
+    });
+
+    await client
+      .runAgent({ resume: [{ interruptId: "tc1", status: "resolved", payload: { approved: true, value: { amount: "lots" } } }] })
+      .catch(() => {});
+    expect(errors).toEqual([
+      expect.objectContaining({ code: "INVALID_RESUME", message: expect.stringContaining("amount must be a number") }),
+    ]);
+    expect(agent.refunded).toEqual([]);
+    expect(agent.stored.get("ag-ui:pending-approvals")).toEqual([expect.objectContaining({ toolCallId: "tc1" })]);
+
+    await client.runAgent({
+      resume: [{ interruptId: "tc1", status: "resolved", payload: { approved: true, value: { amount: 20 } } }],
+    });
+    expect(agent.refunded).toEqual([{ amount: 20 }]);
+    expect(agent.stored.get("ag-ui:pending-approvals")).toEqual([]);
+  });
+
+  it("runs an approved tool once when two answers' value checks finish together", async () => {
+    type Refund = { amount: number };
+    let finishLookup!: () => void;
+    const lookup = new Promise<void>((resolve) => (finishLookup = resolve));
+    const checking = vi.fn();
+    class RefundAgent extends withAGUI(FakeAgent<{}>) {
+      approvalValues = {
+        issue_refund: ai.jsonSchema<Refund>({ type: "object", properties: { amount: { type: "number" } } }, {
+          // Both checks wait on the same lookup, so they finish together.
+          validate: async (value: unknown) => {
+            checking();
+            await lookup;
+            return { success: true, value: value as Refund };
+          },
+        }),
+      };
+      model = sdk.model([
+        turn(chunks.toolCall("tc1", "issue_refund", { order: "A1" })),
+        turn(chunks.toolCall("tc2", "issue_refund", { order: "B2" })),
+      ]);
+      execute = vi.fn(async () => "refunded");
+      onAGUIRun(run: AGUIRun<{}>) {
+        return ai.streamText({
+          model: this.model as any,
+          messages: run.messages,
+          stopWhen: ai.stepCountIs(3),
+          tools: {
+            issue_refund: ai.tool({
+              inputSchema: ai.jsonSchema({ type: "object", properties: { order: { type: "string" } } }),
+              needsApproval: true,
+              execute: this.execute,
+            }),
+          },
+          abortSignal: run.abortSignal,
+        });
+      }
+    }
+    const agent = new RefundAgent({});
+    const client = new CloudflareAgentsHttpAgent({
+      url: "https://worker.example/agents/refund-agent",
+      fetch: async (url, init) => agent.onRequest(new Request(url, init)),
+    });
+    client.messages = [user("Refund A1")];
+    await client.runAgent();
+    const answer = (runId: string): RunAgentInput => ({
+      threadId: client.threadId,
+      runId,
+      messages: client.messages,
+      tools: [],
+      context: [],
+      resume: [{ interruptId: "tc1", status: "resolved", payload: { approved: true, value: { amount: 20 } } }],
+    });
+
+    const runs = [
+      collect(agent.aguiEvents(answer("r2"), new AbortController().signal)),
+      collect(agent.aguiEvents(answer("r3"), new AbortController().signal)),
+    ];
+    await vi.waitFor(() => expect(checking).toHaveBeenCalledTimes(2));
+    finishLookup();
+    const [won, lost] = (await Promise.all(runs)).sort((a, b) => b.length - a.length);
+
+    expect(agent.execute).toHaveBeenCalledOnce();
+    expect(won!.at(-1)).toMatchObject({
+      type: EventType.RUN_FINISHED,
+      outcome: { type: "interrupt", interrupts: [expect.objectContaining({ id: "tc2" })] },
+    });
+    expect(lost).toEqual([
+      expect.objectContaining({
+        type: EventType.RUN_ERROR,
+        code: "INVALID_RESUME",
+        message: expect.stringContaining("answered by another request"),
+      }),
+    ]);
+    // The approval the winning run recorded still waits.
+    expect(agent.stored.get("ag-ui:pending-approvals")).toEqual([
+      expect.objectContaining({ toolCallId: "tc2", input: { order: "B2" } }),
+    ]);
   });
 });
 

@@ -6,7 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, model_validator
 from pydantic.alias_generators import to_camel
-from pydantic_core import PydanticSerializationError
+from pydantic_core import PydanticSerializationError, to_jsonable_python
 from typing import TYPE_CHECKING, List, Any, Dict, Literal, NamedTuple, Optional, Union
 from collections.abc import Mapping
 from dataclasses import is_dataclass, asdict, fields
@@ -104,10 +104,73 @@ AGUIContentItem = Union[
 
 DEFAULT_SCHEMA_KEYS = ["tools"]
 
+# forwardedProps keys consumed by the integration itself (after camelCase →
+# snake_case conversion). They are read from ``input.forwarded_props`` /
+# the converted dict elsewhere (node steering, resume commands, subgraph
+# streaming, A2UI tool injection) and must survive the input-schema filter
+# in ``filter_forwarded_props``.
+RESERVED_FORWARDED_PROPS_KEYS = frozenset(
+    {"node_name", "command", "stream_subgraphs", "inject_a2_u_i_tool"}
+)
+
 def filter_object_by_schema_keys(obj: Dict[str, Any], schema_keys: List[str]) -> Dict[str, Any]:
     if not obj:
         return {}
     return {k: v for k, v in obj.items() if k in schema_keys}
+
+def filter_forwarded_props(forwarded_props: Dict[str, Any], schema_keys: SchemaKeys) -> Dict[str, Any]:
+    """Filter forwardedProps against the graph's input schema before they are
+    merged into the LangGraph stream input.
+
+    ``RunAgentInput.state`` is filtered by ``filter_object_by_schema_keys`` so
+    clients can only write channels the graph's input schema declares.
+    ``forwardedProps`` went through unfiltered, letting a client write any
+    state channel — including internal flags and tool intermediates the input
+    schema never declares. This applies the same trust boundary: only keys in
+    the input schema (plus the integration's own reserved keys) pass through.
+
+    Matching is alias-aware: client keys are normalized to snake_case before
+    reaching this filter, while the graph's input schema may expose Pydantic
+    field aliases in their original camelCase form (LangGraph surfaces aliases
+    in its JSON schema). Each declared input key is therefore accepted both in
+    its declared form and in its snake_case normalization, so alias-declared
+    inputs survive the filter without widening the boundary to undeclared
+    properties.
+    """
+    if not forwarded_props:
+        return {}
+    input_keys = schema_keys.get("input") or []
+    allowed = RESERVED_FORWARDED_PROPS_KEYS | set(input_keys) | {camel_to_snake(k) for k in input_keys}
+    return {k: v for k, v in forwarded_props.items() if k in allowed}
+
+
+def validate_forwarded_props_for_unresolved_schema(
+    forwarded_props: Dict[str, Any],
+    schema_keys: SchemaKeys,
+) -> None:
+    """Raise a clear error when forwardedProps cannot be validated.
+
+    When the graph's input schema could not be introspected there is no
+    declared key list to filter against; silently filtering would drop
+    client-supplied settings the graph would otherwise receive. Reserved
+    integration keys are exempt — the integration consumes them itself, so
+    they never needed the graph's input schema to be resolvable.
+    """
+    if schema_keys.get("input_resolved") is not False:
+        return
+    non_reserved = {
+        k: v for k, v in forwarded_props.items()
+        if k not in RESERVED_FORWARDED_PROPS_KEYS
+    }
+    if non_reserved:
+        raise ValueError(
+            "Cannot validate forwardedProps keys "
+            f"{sorted(non_reserved)}: the graph's input schema could not be "
+            "introspected, so there is no declared input list to filter "
+            "against. Declare these properties in the graph's input schema "
+            "or remove them from forwardedProps."
+        )
+
 
 def get_stream_payload_input(
     *,
@@ -771,6 +834,50 @@ def _agui_reasoning_message_to_block(message: AGUIReasoningMessage) -> Dict[str,
     return block
 
 
+def tool_message_metadata(message: Any) -> Optional[Dict[str, Any]]:
+    """AG-UI metadata for a LangChain tool message: ``{"langgraph": {"artifact": ...}}``.
+
+    Only ``artifact`` is exposed; ``additional_kwargs`` and ``response_metadata``
+    can carry provider internals and are never forwarded. Used by both the
+    TOOL_CALL_RESULT event and the snapshot conversion so a later snapshot does
+    not drop metadata that arrived while streaming.
+    """
+    artifact = getattr(message, "artifact", None)
+    if artifact is None:
+        return None
+    return {"langgraph": {"artifact": _artifact_to_json(artifact)}}
+
+
+def _artifact_to_json(artifact: Any) -> Any:
+    """A JSON-compatible copy of a tool artifact that keeps every key.
+
+    ``make_json_safe`` drops ``config`` and ``runtime`` keys at any depth because
+    LangGraph injects objects under those names into tool calls. An artifact is
+    application data, so it is serialized with pydantic instead and keeps them,
+    as the TypeScript adapter does. Bytes become URL-safe base64, since they
+    need not be valid UTF-8, and a value pydantic cannot serialize becomes its
+    ``repr``. If serialization still fails (a reference cycle, say), the
+    artifact goes through ``make_json_safe`` so the tool result is still emitted.
+    """
+    try:
+        return to_jsonable_python(artifact, fallback=_repr_unknown, bytes_mode="base64")
+    except Exception as exc:
+        logger.warning(
+            "Tool artifact of type %s could not be serialized as is (%s); "
+            "falling back to make_json_safe, which drops 'config' and 'runtime' keys",
+            type(artifact).__name__, exc,
+        )
+        return make_json_safe(artifact)
+
+
+def _repr_unknown(value: Any) -> str:
+    """``to_jsonable_python`` fallback for a value pydantic cannot serialize."""
+    try:
+        return repr(value)
+    except Exception:
+        return f"<unserializable {type(value).__name__}>"
+
+
 def langchain_messages_to_agui(messages: List[BaseMessage]) -> List[AGUIMessage]:
     agui_messages: List[AGUIMessage] = []
     for message in messages:
@@ -849,6 +956,7 @@ def langchain_messages_to_agui(messages: List[BaseMessage]) -> List[AGUIMessage]
                 # round trip; the value is a fixed sentinel (#2305) because the
                 # original text is not recoverable from the flag alone.
                 error="error" if message.status == "error" else None,
+                metadata=tool_message_metadata(message),
             ))
         else:
             raise TypeError(f"Unsupported message type: {type(message)}")

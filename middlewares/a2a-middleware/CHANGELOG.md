@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.7 — 2026-12-01
+
+- Fix delegated tool hand-backs by carrying the original call name, updated arguments, thought signature, and streamed metadata into the continuation with the result.
+- Reject reused IDs for completed calls, avoid assistant message ID collisions, and cancel upstream orchestration when validation fails.
+
+### Breaking changes
+
+None.
+
 ## 0.0.6 — 2026-10-13
 
 - Delegation logging now respects the debug setting; A2A tasks and replies are only logged with `console.debug` when `debug.enabled` is true, instead of always.

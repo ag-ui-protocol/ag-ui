@@ -831,15 +831,16 @@ function stubbedBedrock(
 }
 
 /**
- * A Bedrock model whose card lists audio input (Nova Lite), answering every
- * request with `reply`. Audio still reaches it only when the adapter is
- * configured with `audioInputSupported: true`.
+ * A synthetic audio-capable model using the real Bedrock Converse formatter.
+ * The stub accepts audio, and the synthetic ID has no SDK catalog entry that
+ * could filter it out before formatting. The adapter must still opt in with
+ * `audioInputSupported: true`.
  */
 export function bedrockConverseModel(reply = "ok"): {
   model: BedrockModel;
   requests: ConverseRequest[];
 } {
-  return stubbedBedrock("us.amazon.nova-lite-v1:0", reply, false);
+  return stubbedBedrock("test.ag-ui-audio-capable", reply, false);
 }
 
 /**

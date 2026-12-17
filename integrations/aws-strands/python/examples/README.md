@@ -84,6 +84,40 @@ The root route lists the available demos:
 Point the AG-UI Dojo (or any AG-UI client) at these SSE endpoints to see the
 Strands wrapper translate provider events into protocol-native messages.
 
+### The Strands harness
+
+Two servers here run a
+[Strands harness](https://strandsagents.com/docs/user-guide/harness/) through
+`StrandsHarnessAgent`.
+
+**The dojo's harness lane.** `server/harness.py` serves the demos above on a
+harness instead of a plain agent: each is the plain demo's own model, prompt,
+tools and AG-UI config handed to a harness, with the harness's shell, file
+tools, skills and memory off. It leaves out the demos about a model feature
+(reasoning, citations, multimodal input) and the multi-agent one, and adds
+`/tool-approval`, where the harness's own gate (`interventions="ask"`) asks
+before a tool runs. This is what the dojo's "AWS Strands Harness" entry talks
+to:
+
+```bash
+PORT=8033 poetry run dev-harness   # the port the dojo expects
+```
+
+**A harness with its tools on.** `harness_server.py`, beside this README, is one
+harness as it comes, shell and file tools included, so it runs commands on the
+machine it is started on:
+
+```bash
+poetry run python harness_server.py     # http://localhost:8001/
+```
+
+It uses the harness's default model, Claude on Amazon Bedrock with this
+process's AWS credentials, unless `HARNESS_MODEL` names another
+(`anthropic/claude-sonnet-5-5`, `openai/gpt-5.5`, ...). Every shell command and
+file write pauses the run for an approval, which the client receives as a
+`tool_call` interrupt; `HARNESS_INTERVENTIONS=off` runs them unasked. The file's
+docstring lists the rest of its environment.
+
 ### Demos that pin their own model
 
 `MODEL_PROVIDER` still selects the provider for every demo. Two of them ask
@@ -125,6 +159,40 @@ default, though. `server/__init__.py` uses `setdefault`, which an operator value
 would survive, but most `server/api/*.py` modules then assign both variables
 outright and overwrite whatever you set, so turning telemetry back on means
 editing those modules rather than the environment.
+
+### OpenBot run guidance
+
+The Python `agentic_chat` example enables per-run guidance by default and
+advertises `openbot.runGuidance` version 1 at
+`GET /agentic-chat/capabilities`. Send the current `OpenBot standing role`
+and `OpenBot granted tools guidance` in `RunAgentInput.context` on every
+run, including tool hand-backs. Omitted or blank values clear that entry.
+
+When a request has no reserved context entries, the adapter accepts
+OpenBot's leading `standing-role:` and `granted-tools:` system rows under
+the same per-request trust rules. If a request includes either reserved
+context entry, it uses context for the entire guidance snapshot.
+
+- With no authorization configured, the example accepts anonymous requests
+  and supplies the role as ordinary user text.
+- Set `AG_UI_GUIDANCE_TOKEN` to require a bearer credential. Configure the
+  OpenBot connection to send it on runs and capabilities discovery. Calls
+  with the credential receive both entries in the model instruction channel.
+- For keyless deployments, set `AG_UI_TRUSTED_INGRESS=true` only after
+  restricting the listener to authorized backends. Use a separate instance
+  for public traffic. A configured bearer credential takes precedence.
+- Set `AG_UI_RUN_GUIDANCE=false` to use legacy context handling.
+
+Use TLS with authenticated endpoints or an encrypted tunnel for cross-host traffic.
+
+Custom Python endpoints can opt in with
+`StrandsAgentConfig(run_guidance=True)` on a single Strands agent with a
+stateless model. Provider-managed conversations can retain prior guidance.
+Hosts that record model inputs can also capture guidance in their traces.
+The `authorize_guidance` callback on `create_strands_app` or
+`add_strands_fastapi_endpoint` can authorize guidance from a verified
+request identity. Return `False` for anonymous handling or raise an
+`HTTPException` to reject the request.
 
 ## How it works
 
