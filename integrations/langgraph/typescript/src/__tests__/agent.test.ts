@@ -150,9 +150,11 @@ async function runPrepareStream(
 
 async function runPrepareRegenerateStream(
   agent: LangGraphAgent,
-  forwardedConfig: Record<string, unknown>,
+  assistantConfig: Record<string, unknown>,
 ) {
   (agent as any).assistant = MOCK_ASSISTANT;
+  // The run config is the operator's; a client forwardedProps.config is ignored.
+  (agent as any).assistantConfig = assistantConfig;
   (agent as any).getCheckpointByMessage = vi.fn().mockResolvedValue({
     values: { messages: [] },
     checkpoint: { checkpoint_id: "checkpoint-1" },
@@ -166,7 +168,7 @@ async function runPrepareRegenerateStream(
     {
       threadId: "thread-1",
       messageCheckpoint: { id: "message-1", type: "human", content: "hi" },
-      forwardedProps: { config: forwardedConfig },
+      forwardedProps: {},
     } as any,
     ["values"],
   );
@@ -1021,5 +1023,48 @@ describe("prepareStream input.resume protocol", () => {
     expect(finished.outcome.interrupts).toHaveLength(1);
     expect(finished.outcome.interrupts[0].id).toBe("int-1");
     expect(finished.outcome.interrupts[0].reason).toBe("confirm");
+  });
+
+  it("interrupt short-circuit closes the forwarded node's step before RUN_FINISHED", async () => {
+    const { agent, events } = buildMockedAgent();
+    (agent as any).client.threads.getState = vi.fn().mockResolvedValue({
+      values: { messages: [] },
+      tasks: [{ interrupts: [{ value: "approve?", id: "int-1" }] }],
+    });
+
+    await runPrepareStream(agent, { forwardedProps: { nodeName: "writer" } });
+
+    expect(
+      events
+        .filter((e: any) => e.type !== "CUSTOM")
+        .map((e: any) => [e.type, e.stepName].filter(Boolean).join(" ")),
+    ).toEqual([
+      "RUN_STARTED",
+      "STEP_STARTED writer",
+      "STEP_FINISHED writer",
+      "RUN_FINISHED",
+    ]);
+  });
+});
+
+describe("getCheckpointByMessage", () => {
+  it("throws instead of recursing when the message is not last and the checkpoint has no parent", async () => {
+    const { agent } = buildMockedAgent();
+    const getHistory = vi
+      .fn()
+      .mockResolvedValueOnce([
+        {
+          values: { messages: [{ id: "m1" }, { id: "m2" }] },
+          parent_checkpoint: null,
+          checkpoint: { checkpoint_id: "ck-root" },
+        },
+      ])
+      .mockRejectedValue(new Error("history read again"));
+    (agent as any).client.threads.getHistory = getHistory;
+
+    await expect(
+      agent.getCheckpointByMessage("m1", "thread-1"),
+    ).rejects.toThrow(/no parent checkpoint/);
+    expect(getHistory).toHaveBeenCalledTimes(1);
   });
 });

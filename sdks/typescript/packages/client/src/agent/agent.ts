@@ -1,4 +1,8 @@
-import { defaultApplyEvents, keepToolResultsWithCalls } from "@/apply/default";
+import {
+  type ApplyEventsOptions,
+  defaultApplyEvents,
+  keepToolResultsWithCalls,
+} from "@/apply/default";
 import {
   Message,
   State,
@@ -49,7 +53,6 @@ import {
   BackwardCompatibility_0_0_57,
 } from "@/middleware";
 import packageJson from "../../package.json";
-
 
 /** The maxVersion deprecation warns once per process, not once per call. */
 let warnedDeprecatedMaxVersion = false;
@@ -114,7 +117,7 @@ export interface RunAgentResult {
 export abstract class AbstractAgent {
   public agentId?: string;
   public description: string;
-  public threadId: string;
+  private _threadId: string | undefined;
   public messages: Message[];
   public state: State;
   private _debug: ResolvedAgentDebugConfig;
@@ -202,6 +205,19 @@ export abstract class AbstractAgent {
     this._debugLogger = createDebugLogger(this._debug);
   }
 
+  /**
+   * Generated on first read rather than in the constructor: Cloudflare workerd
+   * forbids crypto randomness during global-scope evaluation, so an eager UUID
+   * crashed any Worker that constructed an agent at module top level (#3197).
+   */
+  get threadId(): string {
+    return (this._threadId ??= uuidv4());
+  }
+
+  set threadId(value: string) {
+    this._threadId = value;
+  }
+
   /** See AgentConfig.maxEnforcedEntries. */
   get maxEnforcedEntries(): number {
     return this._maxEnforcedEntries;
@@ -251,7 +267,7 @@ export abstract class AbstractAgent {
   }: AgentConfig = {}) {
     this.agentId = agentId;
     this.description = description ?? "";
-    this.threadId = threadId ?? uuidv4();
+    this._threadId = threadId;
     this.messages = structuredClone_(initialMessages ?? []);
     this.state = structuredClone_(initialState ?? {});
     this._debug = resolveAgentDebugConfig(debug);
@@ -550,12 +566,18 @@ export abstract class AbstractAgent {
     });
   }
 
+  /**
+   * Applies events to this agent's messages and state. `options` is passed to
+   * {@link defaultApplyEvents}; `coalesce` merges the updates of events that
+   * arrive together, such as a replayed thread history.
+   */
   protected apply(
     input: RunAgentInput,
     events$: Observable<BaseEvent>,
     subscribers: AgentSubscriber[],
+    options?: ApplyEventsOptions,
   ): Observable<AgentStateMutation> {
-    return defaultApplyEvents(input, events$, this, subscribers, this.debugLogger);
+    return defaultApplyEvents(input, events$, this, subscribers, this.debugLogger, options);
   }
 
   protected processApplyEvents(
@@ -831,6 +853,8 @@ export abstract class AbstractAgent {
     cloned.subscribers = [...this.subscribers];
     cloned.middlewares = [...this.middlewares];
     cloned.pendingInterrupts = structuredClone_(this.pendingInterrupts);
+    // A fresh guard, not the source's: the clone is not mid-resolution.
+    cloned.resolvingPeerCeiling = false;
 
     return cloned;
   }

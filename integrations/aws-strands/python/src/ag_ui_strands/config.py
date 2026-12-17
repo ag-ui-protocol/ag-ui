@@ -20,6 +20,7 @@ from ag_ui.core import RunAgentInput
 
 from strands.session import SessionManager
 
+from .subagents import SUBAGENT_VISIBILITIES, SubagentVisibility
 from .utils import UrlFetchPolicy
 
 
@@ -280,6 +281,37 @@ class StrandsAgentConfig:
     ``TOOL_CALL_*`` events alone. Set to False for raw AG-UI consumers
     that do their own message reconstruction.
     """
+    subagent_visibility: SubagentVisibility = "inline"
+    """What the client sees of a sub-agent run through a tool.
+
+    Applies to agents-as-tools: ``Agent.as_tool()``, or a generator tool that
+    re-yields another agent's ``stream_async``. A plain ``@tool`` that calls
+    ``sub_agent(...)`` and returns its result exposes nothing to stream, so
+    it stays an ordinary tool call under every setting.
+
+    - ``"inline"`` (default): unchanged from earlier releases. The
+      sub-agent's tool calls stream untagged beside the parent's; its text
+      does not stream.
+    - ``"attributed"``: each invocation is an AG-UI subagent run.
+      ``SUBAGENT_STARTED`` names the spawning tool call as
+      ``parentToolCallId``; the sub-agent's text, reasoning and tool calls
+      stream tagged with its ``subagentRunId`` (the spawning call's id);
+      ``SUBAGENT_FINISHED``, or ``SUBAGENT_ERROR`` for an error result,
+      lands right before that call's ``TOOL_CALL_RESULT``. A sub-agent that
+      itself delegates is announced with ``parentSubagentRunId``. Its
+      messages enter ``MESSAGES_SNAPSHOT`` attributed, between the spawning
+      call and its result, so a client that keeps the snapshot keeps them.
+    - ``"hidden"``: the client sees only the spawning call and its result.
+
+    ``"attributed"`` is opt-in because clients older than AG-UI 1.0 fail on
+    the subagent event types while decoding. Turn it on once every consumer
+    understands them.
+
+    Whatever the setting, sub-agent messages a client sends back are not
+    handed to the parent model: Strands persists only the parent
+    conversation, and a parent shown a sub-agent's calls would take them for
+    its own. They are still echoed in the snapshot.
+    """
     replay_history_into_strands: bool = True
     """When True (and the cached Strands agent has no ``session_manager``),
     reconcile the per-thread ``StrandsAgentCore.messages`` list with
@@ -307,6 +339,9 @@ class StrandsAgentConfig:
     - ``recovery`` — recovery loop config. NOTE: keys are camelCase per the
       shared toolkit contract — e.g. ``{"maxAttempts": 5}`` (a snake_case
       ``max_attempts`` is silently ignored).
+    - ``force_tool_choice`` — defaults to True. Set False for models that
+      reject forced choice to omit ``tool_choice`` from the inner render
+      request. The render tool and bounded recovery remain active.
     """
     url_fetch_policy: Optional[UrlFetchPolicy] = None
     """Policy applied to every server-side fetch of a URL content source.
@@ -335,6 +370,51 @@ class StrandsAgentConfig:
     history never holds audio its model would reject on every later turn.
     Audio also needs strands-agents 1.53.0+, whatever this says.
     """
+    thread_idle_timeout: Optional[float] = field(default=None, kw_only=True)
+    """Seconds a thread may go without a run before its agent is let go.
+
+    Each thread's agent is kept in memory between runs, so a process that
+    serves many threads holds every one it has ever seen. With a timeout, a
+    thread that has had no run for that long is forgotten and its agent shut
+    down. Its next run builds the agent again: from the thread's session where
+    ``session_manager_provider`` gives it one, and otherwise from the history
+    the client sends with the run.
+
+    Checked when a run starts, on any thread: there is no timer. A thread is
+    never let go while a run is in progress on it, nor while it waits on an
+    answer to an interrupt: the interrupt lives on that agent, and an answer
+    sent to a rebuilt one fails with ``UNKNOWN_INTERRUPT_ID``. So a thread
+    whose interrupt is never answered is kept, as every thread is without a
+    timeout.
+
+    On eviction, the adapter calls the SDK's shutdown method when available.
+    Background work can continue if that method does not cancel it.
+
+    Not for a wrapper given its own ``agents_by_thread``: another wrapper
+    may be using an agent in that map, so the two are refused together.
+
+    ``None``, the default, keeps every thread for the life of the process.
+    """
+    run_guidance: bool = False
+    """Apply the OpenBot per-run guidance contract to a single agent with a stateless model.
+
+    A trusted transport may authorize instruction-channel guidance on each
+    run. Anonymous runs receive the role as transient user text. Existing
+    adapters keep ordinary context behavior unless they opt in.
+    """
+
+    def __post_init__(self) -> None:
+        if self.thread_idle_timeout is not None and self.thread_idle_timeout < 0:
+            raise ValueError(
+                "thread_idle_timeout is a number of seconds, so it cannot be "
+                f"negative; got {self.thread_idle_timeout!r}"
+            )
+        if self.subagent_visibility not in SUBAGENT_VISIBILITIES:
+            raise ValueError(
+                "subagent_visibility must be one of "
+                f"{', '.join(SUBAGENT_VISIBILITIES)}; "
+                f"got {self.subagent_visibility!r}"
+            )
 
 
 async def maybe_await(value: Any) -> Any:

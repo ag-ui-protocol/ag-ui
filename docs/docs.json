@@ -8,6 +8,10 @@
     "dark": "#09090b"
   },
   "favicon": "/favicon.svg",
+  "banner": {
+    "content": "**OpenBot** Run your AG‑UI agents in an open agent workspace. [Learn more](/openbot)",
+    "dismissible": true
+  },
   "navigation": {
     "tabs": [
       {
@@ -33,6 +37,7 @@
                   "quickstart/clients"
                 ]
               },
+              "openbot",
               "migrating-to-1-0",
               "talk-to-us"
             ]

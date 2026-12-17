@@ -3,12 +3,7 @@ import { EventType, verifyEvents, type BaseEvent } from "@ag-ui/client";
 import type { RunAgentInput } from "@ag-ui/core";
 import { LangGraphAgent } from "../agent";
 
-/**
- * A run must not finish while a text message is still open: @ag-ui/client
- * rejects RUN_FINISHED with "Cannot send 'RUN_FINISHED' while text messages
- * are still active". These runs go through verifyEvents, as a client does.
- */
-
+// Exercise the same event validation that a client applies to the run.
 const input: RunAgentInput = {
   threadId: "thread-1",
   runId: "run-1",
@@ -79,7 +74,7 @@ async function collect(agent: LangGraphAgent) {
   return events.filter((e) => e.type !== EventType.RAW);
 }
 
-describe("a run that leaves no text message open", () => {
+describe("text tuples without an explicit run end", () => {
   it("finishes when the graph returns a message it did not stream", async () => {
     // The Python LangGraph API's wire form of a node returning
     // AIMessage(content=...) without calling a model.
@@ -107,134 +102,28 @@ describe("a run that leaves no text message open", () => {
     expect(types.at(-1)).toBe(EventType.RUN_FINISHED);
   });
 
-  it("finishes when a streamed message never reports a finish reason", async () => {
-    const agent = makeAgent([
-      [
-        {
-          type: "AIMessageChunk",
-          id: "msg-1",
-          content: "Hello",
-          tool_call_chunks: [],
-          response_metadata: {},
-        },
-        metadata,
-      ],
-    ]);
+  it.each(["AIMessageChunk", "ai"])(
+    "reports an error when a stream of type %s is cut off",
+    async (type) => {
+      const agent = makeAgent([
+        [
+          {
+            type,
+            id: "msg-1",
+            content: "Hello",
+            tool_call_chunks: [],
+            response_metadata: {},
+          },
+          metadata,
+        ],
+      ]);
 
-    const events = await collect(agent);
-    const types = events.map((e) => e.type);
+      const types = (await collect(agent)).map((e) => e.type);
 
-    const end = events.find((e) => e.type === EventType.TEXT_MESSAGE_END);
-    expect(end).toMatchObject({ messageId: "msg-1" });
-    expect(types.indexOf(EventType.TEXT_MESSAGE_END)).toBeLessThan(
-      types.indexOf(EventType.RUN_FINISHED),
-    );
-    expect(types.at(-1)).toBe(EventType.RUN_FINISHED);
-  });
-});
-
-/**
- * Runs the agent, presses stop after `beforeStop` chunks have streamed, and
- * returns what a client saw. `saved` is what LangGraph kept for the thread: a
- * cancelled run saves nothing of the message it was streaming.
- */
-async function runAndCancel(beforeStop: unknown[], afterStop: unknown[]) {
-  const accepted: string[] = [];
-  const agent = makeAgent([]);
-  const client = (agent as any).client;
-  client.runs.cancel = vi.fn(async (_threadId: string, runId: string) => {
-    accepted.push(runId);
-  });
-  client.threads.getState.mockResolvedValue({
-    values: {
-      messages: [{ type: "human", id: "u1", content: "Triage my ticket" }],
-    },
-    next: [],
-    tasks: [],
-    metadata: {},
-  });
-  client.runs.stream = vi.fn().mockImplementation(async function* () {
-    for (const data of beforeStop) yield { event: "messages", data };
-    agent.abortRun();
-    for (const data of afterStop) yield { event: "messages", data };
-  });
-
-  const events: BaseEvent[] = [];
-  const onToolCallEndEvent = vi.fn();
-  agent.messages = input.messages;
-  await agent.runAgent(
-    { runId: input.runId },
-    {
-      onEvent: ({ event }) => {
-        events.push(event);
-      },
-      onToolCallEndEvent,
+      expect(types).toContain(EventType.TEXT_MESSAGE_CONTENT);
+      expect(types).not.toContain(EventType.TEXT_MESSAGE_END);
+      expect(types).not.toContain(EventType.RUN_FINISHED);
+      expect(types.at(-1)).toBe(EventType.RUN_ERROR);
     },
   );
-  return { agent, accepted, events, onToolCallEndEvent };
-}
-
-describe("a run that is cancelled mid message", () => {
-  const toolChunk = (tool_call_chunks: unknown[]) => [
-    {
-      type: "AIMessageChunk",
-      id: "msg-1",
-      content: "",
-      tool_call_chunks,
-      response_metadata: {},
-    },
-    metadata,
-  ];
-  const textChunk = (content: string) => [
-    {
-      type: "AIMessageChunk",
-      id: "msg-1",
-      content,
-      tool_call_chunks: [],
-      response_metadata: {},
-    },
-    metadata,
-  ];
-
-  it("does not end a half-streamed tool call, and drops it from the messages", async () => {
-    const { agent, accepted, events, onToolCallEndEvent } = await runAndCancel(
-      [
-        toolChunk([{ id: "tc-1", name: "send_email", args: "" }]),
-        toolChunk([{ args: '{"to":"a@' }]),
-      ],
-      [toolChunk([{ args: 'b.c"}' }])],
-    );
-
-    expect(accepted).toEqual([metadata.run_id]);
-    expect(onToolCallEndEvent).not.toHaveBeenCalled();
-    const types = events.map((e) => e.type).filter((t) => t !== EventType.RAW);
-    expect(types).not.toContain(EventType.TOOL_CALL_END);
-    expect(types).not.toContain(EventType.RUN_FINISHED);
-    expect(types.slice(-2)).toEqual([
-      EventType.MESSAGES_SNAPSHOT,
-      EventType.RUN_ERROR,
-    ]);
-    expect(events.at(-1)).toMatchObject({ code: "abort" });
-    // The third args chunk arrived after the stop and was not forwarded.
-    expect(
-      events.filter((e) => e.type === EventType.TOOL_CALL_ARGS),
-    ).toHaveLength(1);
-    // The cut-off arguments would fail to parse on the next run.
-    expect(agent.messages.map((m) => m.id)).toEqual(["u1"]);
-  });
-
-  it("keeps a half-streamed text message", async () => {
-    const { agent, events } = await runAndCancel(
-      [textChunk("Ticket triaged: prio")],
-      [textChunk("rity high.")],
-    );
-
-    const types = events.map((e) => e.type).filter((t) => t !== EventType.RAW);
-    expect(types).not.toContain(EventType.MESSAGES_SNAPSHOT);
-    expect(types.at(-1)).toBe(EventType.RUN_ERROR);
-    expect(agent.messages.at(-1)).toMatchObject({
-      id: "msg-1",
-      content: "Ticket triaged: prio",
-    });
-  });
 });

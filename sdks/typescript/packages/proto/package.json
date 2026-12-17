@@ -1,7 +1,7 @@
 {
   "name": "@ag-ui/proto",
   "author": "Markus Ecker <markus.ecker@gmail.com>",
-  "version": "1.0.3",
+  "version": "1.0.5",
   "agui": {
     "protocolVersion": "1.0"
   },
@@ -17,9 +17,6 @@
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
-  "config": {
-    "protocVersion": "35.1"
-  },
   "scripts": {
     "build": "tsdown",
     "dev": "tsdown --watch",
@@ -36,8 +33,7 @@
   },
   "dependencies": {
     "@ag-ui/core": "workspace:*",
-    "@bufbuild/protobuf": "^2.2.5",
-    "@protobuf-ts/protoc": "^2.11.1"
+    "@bufbuild/protobuf": "^2.2.5"
   },
   "peerDependencies": {
     "zod": "^3.25.18 || ^4.0.0"
@@ -47,6 +43,7 @@
     "eslint": "^9.37.0",
     "publint": "^0.3.12",
     "@arethetypeswrong/cli": "^0.17.4",
+    "protoc": "35.1.0",
     "vitest": "^4.0.18",
     "ts-proto": "^2.7.0",
     "tsdown": "^0.20.1",

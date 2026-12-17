@@ -165,7 +165,7 @@ void main() {
     });
 
     test('values list contains all event types', () {
-      expect(EventType.values.length, equals(34));
+      expect(EventType.values.length, equals(37));
 
       // Verify specific important event types are included
       expect(EventType.values, contains(EventType.textMessageStart));
@@ -225,7 +225,7 @@ void main() {
     test('enum supports index property', () {
       expect(EventType.textMessageStart.index, equals(0));
       expect(
-        EventType.reasoningEncryptedValue.index,
+        EventType.subagentError.index,
         equals(EventType.values.length - 1),
       );
     });

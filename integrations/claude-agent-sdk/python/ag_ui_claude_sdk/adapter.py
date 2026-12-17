@@ -71,6 +71,8 @@ from .session import SessionWorker
 from .loopback_mcp import LoopbackMcpServer
 from .utils import recovery_user_messages
 from .recovery import unresolved_tool_uses, historical_tool_results, SessionBinding, RecoveryRun
+from .run_guidance import append_prompt, prepare_run_guidance
+from . import prompt_files
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +105,7 @@ class ClaudeAgentAdapter:
         execution_profile: str = "default",
         defer_tools: tuple[str, ...] = (),
         native_child_recovery=None,
+        run_guidance: bool = False,
     ):
         self.name = name
         self.description = description
@@ -116,6 +119,7 @@ class ClaudeAgentAdapter:
         self._execution_profile = execution_profile
         self._defer_tools = defer_tools
         self._native_child_recovery = native_child_recovery
+        self._run_guidance = run_guidance
         self._max_workers = max_workers
         self._worker_ttl_seconds = worker_ttl_seconds
         self._query_timeout_seconds = query_timeout_seconds
@@ -277,9 +281,15 @@ class ClaudeAgentAdapter:
         self._per_thread_state.pop(thread_id, None)
         self._drop_thread_results(thread_id)
 
-    async def run(self, input_data: RunAgentInput) -> AsyncIterator[BaseEvent]:
-        """Run the agent and yield AG-UI events."""
+    async def run(
+        self, input_data: RunAgentInput, *, trusted_guidance: bool = False,
+    ) -> AsyncIterator[BaseEvent]:
+        """Run the agent. Only a host that has authorized this run may set trusted_guidance."""
         from .utils import process_messages
+
+        guidance = ""
+        if self._run_guidance:
+            input_data, guidance = prepare_run_guidance(input_data, trusted=trusted_guidance)
 
         thread_id = input_data.thread_id or str(uuid.uuid4())
         run_id = input_data.run_id or str(uuid.uuid4())
@@ -346,6 +356,12 @@ class ClaudeAgentAdapter:
         recovery = None
         recovery_prompts = []
         loopback = None
+        # Options this run built, and the ones it handed to a SessionWorker. A
+        # worker removes its own prompt file when it ends; options that never
+        # reached one (an early return, an error, a cancellation, or the native
+        # path, whose process ends with the run) are released in ``finally``.
+        built_options = None
+        worker_options = None
 
         # Task tool calls with an AG-UI activity still open. ``_stream_claude_sdk``
         # fills this and drains it on every path it survives, but a timeout or an
@@ -358,8 +374,6 @@ class ClaudeAgentAdapter:
         try:
             if self._native_child_recovery is not None:
                 from .native_recovery import NativeChildRecovery
-                if input_data.tools:
-                    raise ValueError("Native child recovery currently supports configured native tools, not frontend MCP tools")
                 binding = await self._session_binding_store.load(thread_id) if self._session_binding_store else self._memory_bindings.get(thread_id)
                 requested = (input_data.forwarded_props or {}).get("resume")
                 if binding and requested and requested != binding.session_id:
@@ -367,13 +381,23 @@ class ClaudeAgentAdapter:
                 profile = binding.profile if binding else self._execution_profile
                 profile_options = await self._resolve_profile(profile) if self._resolve_profile else {}
                 options = self.build_options(input_data, thread_id=thread_id, profile_options=profile_options)
+                built_options = options
+                if self._run_guidance:
+                    self._apply_run_guidance(options, guidance)
                 options.resume = binding.session_id if binding else (requested or options.resume)
                 options.session_id = None if options.resume else (options.session_id or str(uuid.uuid4()))
-                native = NativeChildRecovery(self._native_child_recovery)
+                proxy = options.mcp_servers.get(AG_UI_MCP_SERVER_NAME) if isinstance(options.mcp_servers, dict) else None
+                if isinstance(proxy, dict) and proxy.get('type') == 'sdk':
+                    loopback = LoopbackMcpServer(proxy)
+                    options.mcp_servers = {**options.mcp_servers, AG_UI_MCP_SERVER_NAME: await loopback.start()}
+                async def execute_state(call):
+                    result = await create_state_management_tool().handler(call['input'])
+                    return dict(content='\n'.join(b['text'] for b in result['content']), is_error=bool(result.get('isError')))
+                native = NativeChildRecovery(self._native_child_recovery, {STATE_MANAGEMENT_TOOL_FULL_NAME: execute_state})
                 yield RunStartedEvent(type=EventType.RUN_STARTED, thread_id=thread_id, run_id=run_id)
                 try:
                     async with asyncio.timeout(self._query_timeout_seconds):
-                        async for event in self._stream_claude_sdk(native.run(input_data, options, prompt), thread_id, run_id, input_data, set(), open_task_activities):
+                        async for event in self._stream_claude_sdk(native.run(input_data, options, prompt), thread_id, run_id, input_data, {t.name for t in input_data.tools}, open_task_activities):
                             yield event
                 finally:
                     native.stop()
@@ -384,7 +408,10 @@ class ClaudeAgentAdapter:
                     raise RuntimeError(result.get("result") or "SDK run failed")
                 yield RunFinishedEvent(type=EventType.RUN_FINISHED, thread_id=thread_id, run_id=run_id, **({"outcome": native.outcome} if native.outcome else {}))
                 return
-            if (self._session_binding_store is not None or input_data.tools or self._defer_tools
+            # A live ClaudeSDKClient cannot change its startup prompt. Use the
+            # existing fresh-worker resume path even for runs without tools.
+            if (self._run_guidance or self._session_binding_store is not None
+                    or input_data.tools or self._defer_tools
                     or thread_id in self._memory_bindings or getattr(input_data, 'resume', None)
                     or (input_data.messages and input_data.messages[-1].role == 'tool')):
                 from copy import deepcopy
@@ -410,6 +437,9 @@ class ClaudeAgentAdapter:
                 restored_input = input_data.model_copy(update={'tools': [Tool.model_validate(tool) for tool in tools]})
                 options = self.build_options(restored_input, thread_id=thread_id, profile_options=profile_options,
                                              resolve_frontend_result=lambda name, args: recovery.resolve_frontend_result(name, args))
+                built_options = options
+                if self._run_guidance:
+                    self._apply_run_guidance(options, guidance)
                 native_history = None
                 async def load_native_history():
                     from claude_agent_sdk import get_session_messages, get_session_messages_from_store
@@ -529,7 +559,9 @@ class ClaudeAgentAdapter:
             if entry is None:
                 if recovery is None:
                     options = self.build_options(input_data, thread_id=thread_id)
+                    built_options = options
                 worker = SessionWorker(thread_id, options)
+                worker_options = options
                 await worker.start()
                 # ``active_runs`` is a refcount of in-flight run() invocations
                 # sharing this worker. A plain ``active`` bool wedged on
@@ -715,9 +747,15 @@ class ClaudeAgentAdapter:
                     finally:
                         await loopback.close()
             finally:
-                self._per_run_result.pop(result_key, None)
-                run_lock.release()
-                self._evict_memory_bindings()
+                try:
+                    if built_options is not None and built_options is not worker_options:
+                        prompt_files.release(built_options)
+                finally:
+                    # Whatever cleanup above does, the thread's next run must
+                    # not wait forever on this lock.
+                    self._per_run_result.pop(result_key, None)
+                    run_lock.release()
+                    self._evict_memory_bindings()
 
     async def _resume_with_user_input(self, worker, stream, recovery, thread_id, profile, prompts):
         # Drain the original tool's response first. Each subsequent query is a
@@ -762,6 +800,29 @@ class ClaudeAgentAdapter:
                 recovery.assert_supported()
             yield message
 
+    @staticmethod
+    def _apply_run_guidance(options: Any, guidance: str) -> None:
+        """Add this run's guidance to the system prompt, rebuilt on every request.
+
+        A preset, custom or string prompt takes the guidance through
+        ``append_prompt`` with ``snapshot`` off. A prompt file stays a file, so a
+        large one never becomes a single command-line argument: the guidance is
+        written into a file of the adapter's own, and since the SDK carries
+        ``snapshot`` only for preset and custom prompts, the CLI is told directly
+        to rebuild it on every request.
+        """
+        prompt = options.system_prompt
+        if not (isinstance(prompt, dict) and prompt.get("type") == "file"):
+            options.system_prompt = append_prompt(prompt, guidance, cwd=options.cwd, refresh=True)
+            return
+        if guidance:
+            text = append_prompt(prompt, guidance, cwd=options.cwd)["prompt"]
+            written = prompt_files.materialize(text, user=getattr(options, "user", None))
+            # The file build_options wrote, if any, is superseded before any process reads it.
+            prompt_files.release(options)
+            options.system_prompt = written
+        options.extra_args = {**(options.extra_args or {}), "system-prompt-snapshot": "off"}
+
     def build_options(self, input_data: Optional[RunAgentInput] = None, thread_id: Optional[str] = None, profile_options=None, resolve_frontend_result=None) -> "ClaudeAgentOptions":
         """Build ClaudeAgentOptions from base config + RunAgentInput."""
         from claude_agent_sdk import ClaudeAgentOptions, create_sdk_mcp_server
@@ -805,12 +866,27 @@ class ClaudeAgentAdapter:
         if profile_options is not None:
             merged_kwargs.update(profile_options if isinstance(profile_options, dict) else vars(profile_options))
 
+        # Text for a prompt file of the adapter's own, written at the end.
+        prompt_file_text: Optional[str] = None
         # Append state and context to the system prompt (not the user message).
         if input_data:
             addendum = build_state_context_addendum(input_data)
             if addendum:
-                base = merged_kwargs.get("system_prompt", "") or ""
-                merged_kwargs["system_prompt"] = f"{base}\n\n{addendum}" if base else addendum
+                base = merged_kwargs.get("system_prompt")
+                cwd = merged_kwargs.get("cwd")
+                if isinstance(base, dict) and base.get("type") == "file":
+                    # Keep a prompt file a file: as one --system-prompt argument
+                    # the combined text could pass Linux's 128 KiB limit on a
+                    # single argument and stop the CLI from starting. It is
+                    # written once the rest of the options are built, below.
+                    prompt_file_text = append_prompt(base, addendum, cwd=cwd)["prompt"]
+                elif self._run_guidance or isinstance(base, dict):
+                    # A preset or custom prompt is extended in its own field;
+                    # formatting it into a string would send its settings to
+                    # Claude as text and drop the preset.
+                    merged_kwargs["system_prompt"] = append_prompt(base, addendum, cwd=cwd)
+                else:
+                    merged_kwargs["system_prompt"] = f"{base}\n\n{addendum}" if base else addendum
                 logger.debug(f"Appended state/context ({len(addendum)} chars) to system_prompt")
         
         # Ensure ag_ui tools are always allowed (frontend tools + state management)
@@ -915,8 +991,16 @@ class ClaudeAgentAdapter:
                 )
                 merged_kwargs.pop(k, None)
 
+        prompt_file = None
+        if prompt_file_text is not None:
+            prompt_file = prompt_files.materialize(prompt_file_text, user=merged_kwargs.get("user"))
+            merged_kwargs["system_prompt"] = prompt_file
         logger.debug(f"Creating ClaudeAgentOptions with merged kwargs: {merged_kwargs}")
-        return ClaudeAgentOptions(**merged_kwargs)
+        try:
+            return ClaudeAgentOptions(**merged_kwargs)
+        except BaseException:
+            prompt_files.release_prompt(prompt_file)
+            raise
 
     async def _stream_claude_sdk(
         self,
@@ -1045,8 +1129,6 @@ class ClaudeAgentAdapter:
                             if not has_streamed_text:
                                 yield TextMessageStartEvent(
                                     type=EventType.TEXT_MESSAGE_START,
-                                    thread_id=thread_id,
-                                    run_id=run_id,
                                     message_id=current_message_id,
                                     role="assistant",
                                 )
@@ -1056,8 +1138,6 @@ class ClaudeAgentAdapter:
 
                             yield TextMessageContentEvent(
                                 type=EventType.TEXT_MESSAGE_CONTENT,
-                                thread_id=thread_id,
-                                run_id=run_id,
                                 message_id=current_message_id,
                                 delta=text_chunk,
                             )
@@ -1086,8 +1166,6 @@ class ClaudeAgentAdapter:
                             safe_delta = fix_surrogates(partial_json)
                             yield ToolCallArgsEvent(
                                 type=EventType.TOOL_CALL_ARGS,
-                                thread_id=thread_id,
-                                run_id=run_id,
                                 tool_call_id=current_tool_call_id,
                                 delta=safe_delta,
                             )
@@ -1119,8 +1197,6 @@ class ClaudeAgentAdapter:
                             
                             yield ToolCallStartEvent(
                                 type=EventType.TOOL_CALL_START,
-                                thread_id=thread_id,
-                                run_id=run_id,
                                 tool_call_id=current_tool_call_id,
                                 tool_call_name=current_tool_display_name,
                                 parent_message_id=current_message_id,
@@ -1208,8 +1284,6 @@ class ClaudeAgentAdapter:
                         # Emit TOOL_CALL_END for regular backend tools
                         yield ToolCallEndEvent(
                             type=EventType.TOOL_CALL_END,
-                            thread_id=thread_id,
-                            run_id=run_id,
                             tool_call_id=current_tool_call_id,
                         )
 
@@ -1253,8 +1327,6 @@ class ClaudeAgentAdapter:
                     if current_message_id and has_streamed_text:
                         yield TextMessageEndEvent(
                             type=EventType.TEXT_MESSAGE_END,
-                            thread_id=thread_id,
-                            run_id=run_id,
                             message_id=current_message_id,
                         )
                     current_message_id = None
@@ -1360,12 +1432,17 @@ class ClaudeAgentAdapter:
                 self._per_run_result[(thread_id, run_id)] = run_result
 
                 if not has_streamed_text and result_text and not is_error:
-                    result_msg_id = str(uuid.uuid4())
-                    yield TextMessageStartEvent(type=EventType.TEXT_MESSAGE_START, thread_id=thread_id, run_id=run_id, message_id=result_msg_id, role="assistant")
-                    yield TextMessageContentEvent(type=EventType.TEXT_MESSAGE_CONTENT, thread_id=thread_id, run_id=run_id, message_id=result_msg_id, delta=result_text)
-                    yield TextMessageEndEvent(type=EventType.TEXT_MESSAGE_END, thread_id=thread_id, run_id=run_id, message_id=result_msg_id)
+                    # ResultMessage repeats the final AssistantMessage when
+                    # partial streaming is disabled. Reuse that message only,
+                    # never deduplicate distinct turns by their text.
+                    last_assistant = next((m for m in reversed(run_messages) if getattr(m, 'role', None) == 'assistant'), None)
+                    matching_assistant = last_assistant if last_assistant is not None and last_assistant.content == result_text else None
+                    result_msg_id = matching_assistant.id if matching_assistant is not None else str(uuid.uuid4())
+                    yield TextMessageStartEvent(type=EventType.TEXT_MESSAGE_START, message_id=result_msg_id, role="assistant")
+                    yield TextMessageContentEvent(type=EventType.TEXT_MESSAGE_CONTENT, message_id=result_msg_id, delta=result_text)
+                    yield TextMessageEndEvent(type=EventType.TEXT_MESSAGE_END, message_id=result_msg_id)
 
-                    upsert_message(AguiAssistantMessage(
+                    upsert_message(matching_assistant if matching_assistant is not None else AguiAssistantMessage(
                         id=result_msg_id,
                         role="assistant",
                         content=result_text,
@@ -1379,8 +1456,6 @@ class ClaudeAgentAdapter:
             logger.debug(f"Cleanup: closing hanging TOOL_CALL_START for {current_tool_call_id}")
             yield ToolCallEndEvent(
                 type=EventType.TOOL_CALL_END,
-                thread_id=thread_id,
-                run_id=run_id,
                 tool_call_id=current_tool_call_id,
             )
             current_tool_call_id = None
@@ -1402,8 +1477,6 @@ class ClaudeAgentAdapter:
             logger.debug(f"Cleanup: closing hanging TEXT_MESSAGE_START for {current_message_id}")
             yield TextMessageEndEvent(
                 type=EventType.TEXT_MESSAGE_END,
-                thread_id=thread_id,
-                run_id=run_id,
                 message_id=current_message_id,
             )
 

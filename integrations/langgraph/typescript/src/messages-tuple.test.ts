@@ -62,6 +62,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-1",
           content: "Hello",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -96,6 +97,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-1",
           content: "Hello",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -195,10 +197,14 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-1",
           content: "Hello",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
       ]);
+      expect(events.map((e) => e.type)).not.toContain(
+        EventType.TEXT_MESSAGE_END,
+      );
       agent.handleSingleEvent([
         {
           type: AI_CHUNK_TYPE,
@@ -353,6 +359,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-1",
           content: [{ type: "text", text: "Hello from array" }],
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -373,10 +380,15 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-1",
           content: "Let me search",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
       ]);
+
+      expect(events.map((e) => e.type)).not.toContain(
+        EventType.TEXT_MESSAGE_END,
+      );
 
       // Tool call starts — should end the text message first
       agent.handleSingleEvent([
@@ -412,6 +424,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-1",
           content: "Let me search",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -446,6 +459,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-2",
           content: "The result is 42",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -610,6 +624,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-a",
           content: "First",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -640,6 +655,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-b",
           content: "Second",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -670,6 +686,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-c",
           content: "Third",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -705,6 +722,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "run1-chunk",
           content: "Hello",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -729,6 +747,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "run2-chunk",
           content: "World",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -757,6 +776,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-sup",
           content: "Routing to billing",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -785,6 +805,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-bil",
           content: "Here's your invoice",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -812,6 +833,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "chunk-1",
           content: "Let me search",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -841,6 +863,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "chunk-2",
           content: "The answer is 42",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -894,6 +917,7 @@ describe("messages-tuple stream mode", () => {
     );
     expect(start).toBeDefined();
     expect(content?.delta).toBe("Hello");
+    expect(events.map((e) => e.type)).not.toContain(EventType.TEXT_MESSAGE_END);
   });
 
   describe.each([
@@ -908,6 +932,7 @@ describe("messages-tuple stream mode", () => {
           id: "msg-1",
           type: chunkType,
           content: "Hello",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -944,6 +969,7 @@ describe("messages-tuple stream mode", () => {
           id: "msg-2",
           type: chunkType,
           content: "Hello",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -1000,6 +1026,7 @@ describe("messages-tuple stream mode", () => {
           id: "msg-2",
           type: AI_CHUNK_TYPE,
           content: "The result is 42",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},

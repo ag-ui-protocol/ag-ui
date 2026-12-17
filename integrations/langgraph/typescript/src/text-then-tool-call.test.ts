@@ -311,4 +311,18 @@ describe("LangGraphAgent text followed by a tool call in one message", () => {
     ]);
     expect(agent.getMessageInProgress("run-1")).toBeNull();
   });
+
+  it("streams text from a chunk without response_metadata", () => {
+    const { agent, events } = createAgent();
+    agent.handleSingleEvent({
+      event: "on_chat_model_stream",
+      metadata: {},
+      data: { chunk: { id: "msg-1", content: "Hello" } },
+    });
+
+    expect(events).toMatchObject([
+      { type: EventType.TEXT_MESSAGE_START, messageId: "msg-1" },
+      { type: EventType.TEXT_MESSAGE_CONTENT, delta: "Hello" },
+    ]);
+  });
 });
