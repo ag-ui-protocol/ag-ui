@@ -257,12 +257,12 @@ class Validators {
 
   /// Validates tool result content (plain text or multipart parts).
   ///
-  /// Mirrors [validateUserMessageContent]: plain text is always valid;
-  /// multipart content must have a non-empty list of parts, and each part
-  /// must satisfy its protocol invariants (re-checked here because the
-  /// constructor `assert`s are stripped in release builds). Decode stays
-  /// tolerant of an empty list (canonical TS `z.array` accepts `[]`); the
-  /// non-empty invariant is enforced here, on the send side only.
+  /// Plain text is always valid. Multipart content may be an empty list
+  /// of parts (the 1.0 schema is `string | ContentPart[]`, canonical TS
+  /// `z.array` with no minimum, so a received `content: []` can be resent
+  /// as history unchanged); each part present must satisfy its protocol
+  /// invariants (re-checked here because the constructor `assert`s are
+  /// stripped in release builds).
   static void validateToolResultContent(ToolResultContent content) {
     switch (content) {
       case TextToolResultContent():
