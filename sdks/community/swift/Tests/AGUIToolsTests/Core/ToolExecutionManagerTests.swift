@@ -591,6 +591,45 @@ final class ToolExecutionManagerTests: XCTestCase {
         }
     }
 
+    /// A call to an unregistered (server-side) tool emits no lifecycle events: only the
+    /// registered call after it does.
+    func test_executionEvents_unregisteredTool_emitsNothing() async throws {
+        // Given
+        let registry = DefaultToolRegistry()
+        try await registry.register(executor: CapturingToolExecutor(name: "tool"))
+        let manager = makeManager(registry: registry)
+
+        let execEventsStream = await manager.executionEvents
+        let eventsTask = Task<[ToolExecutionEvent], Never> {
+            var collected: [ToolExecutionEvent] = []
+            for await event in execEventsStream {
+                collected.append(event)
+                if collected.count == 3 { break }
+            }
+            return collected
+        }
+
+        // When: a server-side call, then a client-side one
+        try await drain(
+            await manager.processEventStream(
+                makeStream(toolCallEvents(id: "server", name: "missing") + toolCallEvents(id: "client", name: "tool")),
+                threadId: nil, runId: nil
+            )
+        )
+
+        // Then: the three events are all the registered call's
+        let received = await eventsTask.value
+        let ids: [String] = received.map { event in
+            switch event {
+            case .started(let id, _): return id
+            case .executing(let id, _): return id
+            case .succeeded(let id, _, _): return id
+            default: return "other: \(event)"
+            }
+        }
+        XCTAssertEqual(ids, ["client", "client", "client"])
+    }
+
     /// A failed tool call (non-retryable error = immediate fail) emits .started → .executing → .failed.
     func test_executionEvents_failedTool_emitsStartedExecutingFailed() async throws {
         // Given: a registered tool that fails validation → immediate fail (not retryable)
