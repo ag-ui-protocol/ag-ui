@@ -1,15 +1,16 @@
 // Copyright (c) 2025 Perfect Aduh. MIT License. See LICENSE for details.
 
 import AGUICore
+@testable import AGUITools
 import Foundation
 import XCTest
-@testable import AGUITools
 
 /// The descriptions reach the agent as failed tool results ("Error: <description>").
 final class ToolExecutionErrorDescriptionTests: XCTestCase {
-
     private struct Underlying: LocalizedError {
-        var errorDescription: String? { "disk full" }
+        var errorDescription: String? {
+            "disk full"
+        }
     }
 
     func test_validationFailed_isTheMessage() {
@@ -32,16 +33,17 @@ final class ToolExecutionErrorDescriptionTests: XCTestCase {
         // Given: an executor whose validation fails
         struct Rejecting: ToolExecutor {
             let tool = Tool(name: "weather", description: "", parameters: Data("{}".utf8))
-            func validate(toolCall: ToolCall) -> ToolValidationResult {
+            func validate(toolCall _: ToolCall) -> ToolValidationResult {
                 .invalid(errors: ["Missing required field 'city'."])
             }
-            func execute(context: ToolExecutionContext) async throws -> ToolExecutionResult {
+
+            func execute(context _: ToolExecutionContext) async throws -> ToolExecutionResult {
                 .success(content: "")
             }
         }
         actor Capture: ToolResponseHandler {
             var contents: [String] = []
-            func sendToolResponse(_ message: ToolMessage, threadId: String?, runId: String?) async throws {
+            func sendToolResponse(_ message: ToolMessage, threadId _: String?, runId _: String?) async throws {
                 contents.append(message.content)
             }
         }

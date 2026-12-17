@@ -12,7 +12,7 @@ import Foundation
 actor ToolResultCollector: ToolResponseHandler {
     private var resultsByRun: [String: [ToolMessage]] = [:]
 
-    func sendToolResponse(_ message: ToolMessage, threadId: String?, runId: String?) async throws {
+    func sendToolResponse(_ message: ToolMessage, threadId _: String?, runId: String?) async throws {
         resultsByRun[runId ?? "", default: []].append(message)
     }
 

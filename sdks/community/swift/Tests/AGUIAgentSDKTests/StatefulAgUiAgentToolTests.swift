@@ -1,10 +1,10 @@
 // Copyright (c) 2025 Perfect Aduh. MIT License. See LICENSE for details.
 
+@testable import AGUIAgentSDK
 import AGUIClient
 import AGUICore
 import AGUITools
 import XCTest
-@testable import AGUIAgentSDK
 
 // MARK: - Test doubles
 
@@ -22,7 +22,9 @@ private actor ScriptedTransport: AgentTransport {
         AsyncThrowingStream { continuation in
             let task = Task {
                 let events = await self.next(for: input)
-                for event in events { continuation.yield(event) }
+                for event in events {
+                    continuation.yield(event)
+                }
                 continuation.finish()
             }
             continuation.onTermination = { _ in task.cancel() }
@@ -54,14 +56,18 @@ private actor RecordingChartTool: ToolExecutor {
         return result
     }
 
-    nonisolated func validate(toolCall: ToolCall) -> ToolValidationResult { .valid }
-    nonisolated func maximumExecutionTime() -> Duration? { nil }
+    nonisolated func validate(toolCall _: ToolCall) -> ToolValidationResult {
+        .valid
+    }
+
+    nonisolated func maximumExecutionTime() -> Duration? {
+        nil
+    }
 }
 
 // MARK: - StatefulAgUiAgentToolTests
 
 final class StatefulAgUiAgentToolTests: XCTestCase {
-
     // MARK: Event scripts
 
     private let chartArgs = #"{"title":"Tasks by status"}"#
@@ -105,14 +111,16 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
     @discardableResult
     private func drain(_ stream: AsyncThrowingStream<any AGUIEvent, Error>) async throws -> [any AGUIEvent] {
         var events: [any AGUIEvent] = []
-        for try await event in stream { events.append(event) }
+        for try await event in stream {
+            events.append(event)
+        }
         return events
     }
 
     // MARK: - Default
 
-    func test_toolResultMode_defaultsToFollowUpRun() {
-        let config = StatefulAgUiAgentConfig(baseURL: URL(string: "https://placeholder.local")!)
+    func test_toolResultMode_defaultsToFollowUpRun() throws {
+        let config = try StatefulAgUiAgentConfig(baseURL: XCTUnwrap(URL(string: "https://placeholder.local")))
         XCTAssertEqual(config.toolResultMode, .followUpRun)
     }
 
@@ -123,9 +131,9 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         let tool = RecordingChartTool()
         let (agent, transport) = try await makeAgent(
             scripts: [run("r1",
-                toolCall("s1", "aggregate", args: #"{"by":"status"}"#)
-                + [ToolCallResultEvent(messageId: "m1", toolCallId: "s1", content: #"{"total":3}"#)]
-                + text("a1", "There are 3."))],
+                          toolCall("s1", "aggregate", args: #"{"by":"status"}"#)
+                              + [ToolCallResultEvent(messageId: "m1", toolCallId: "s1", content: #"{"total":3}"#)]
+                              + text("a1", "There are 3."))],
             tool: tool
         )
 
