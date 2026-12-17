@@ -289,6 +289,67 @@ describe("two demos", () => {
     handover(rec, rec2());
     assert.deepEqual(JSON.parse(fs.readFileSync(rec2(), "utf8")), { path: settings, state: "value", raw: "false" });
   });
+  it("reports failure when a record cannot be read, parsed or written, and changes nothing", () => {
+    write(JSON.stringify({ [KEY]: false }));
+    record(settings, rec); // demo 1: false
+    record(settings, rec2()); // demo 2: false
+    caoWrites();
+    record(settings, rec2()); // demo 2 again, now seeing true
+    const other = fs.readFileSync(rec2(), "utf8");
+    const mine = fs.readFileSync(rec, "utf8");
+    // this demo's record is missing, unparseable, or not one of ours
+    for (const bad of [null, "garbage", "{}", JSON.stringify({ state: "elsewhere" }), "[]"]) {
+      if (bad === null) fs.rmSync(rec);
+      else fs.writeFileSync(rec, bad);
+      const r = handover(rec, rec2());
+      assert.equal(r.ok, false, String(bad));
+      assert.match(r.message, /this demo's record/);
+      assert.equal(fs.readFileSync(rec2(), "utf8"), other);
+    }
+    fs.writeFileSync(rec, mine);
+    // the other demo's record is missing or unparseable
+    for (const bad of [null, "garbage", "{}"]) {
+      if (bad === null) fs.rmSync(rec2());
+      else fs.writeFileSync(rec2(), bad);
+      const r = handover(rec, rec2());
+      assert.equal(r.ok, false, String(bad));
+      assert.match(r.message, /the other demo's record/);
+      assert.equal(fs.readFileSync(rec, "utf8"), mine);
+    }
+    fs.writeFileSync(rec2(), other);
+    assert.equal(handover(rec, rec2()).ok, true);
+  });
+  it("reports failure when the other record cannot be written, and leaves both records", { skip: process.getuid && process.getuid() === 0 }, () => {
+    write(JSON.stringify({ model: "haiku" }));
+    record(settings, rec); // demo 1: no-key
+    caoWrites();
+    record(settings, rec2()); // demo 2: true
+    const mine = fs.readFileSync(rec, "utf8");
+    const other = fs.readFileSync(rec2(), "utf8");
+    fs.chmodSync(path.dirname(settings), 0o500);
+    let r;
+    try {
+      r = handover(rec, rec2());
+    } finally {
+      fs.chmodSync(path.dirname(settings), 0o700);
+    }
+    assert.equal(r.ok, false);
+    assert.match(r.message, /cannot write the other demo's record/);
+    assert.equal(fs.readFileSync(rec, "utf8"), mine);
+    assert.equal(fs.readFileSync(rec2(), "utf8"), other);
+    assert.deepEqual(fs.readdirSync(path.dirname(settings)).sort(), ["before.json", "before2.json", "settings.json"]);
+    // and works once the directory is writable again
+    assert.equal(handover(rec, rec2()).ok, true);
+    assert.equal(JSON.parse(fs.readFileSync(rec2(), "utf8")).state, "no-key");
+  });
+  it("having nothing to hand over is success", () => {
+    write(JSON.stringify({ [KEY]: false }));
+    record(settings, rec);
+    record(settings, rec2()); // also false: nothing to hand over
+    const other = fs.readFileSync(rec2(), "utf8");
+    assert.deepEqual(handover(rec, rec2()), { ok: true });
+    assert.equal(fs.readFileSync(rec2(), "utf8"), other);
+  });
   it("a demo whose own before was true hands nothing over", () => {
     write(`{"${KEY}": true}`);
     record(settings, rec);
@@ -325,6 +386,25 @@ describe("the command line", () => {
     assert.equal(q.status, 2);
     assert.match(q.stdout, /delete the line/);
     assert.equal(run("key", settings).stdout.trim(), "unreadable");
+  });
+  it("handover exits 2 with a short reason when a record cannot be read, 0 otherwise", () => {
+    write("{}");
+    record(settings, rec);
+    const r = run("handover", rec, path.join(path.dirname(settings), "missing.json"));
+    assert.equal(r.status, 2);
+    assert.match(r.stdout, /cannot read the other demo's record \(ENOENT\)/);
+    fs.copyFileSync(rec, path.join(path.dirname(settings), "same.json"));
+    assert.equal(run("handover", rec, path.join(path.dirname(settings), "same.json")).status, 0);
+  });
+  it("works when it is started through a symlink to its directory", () => {
+    const link = path.join(root, `link${n}`);
+    fs.symlinkSync(path.dirname(SCRIPT), link);
+    write(JSON.stringify({ model: "haiku" }));
+    const viaLink = path.join(link, path.basename(SCRIPT));
+    const r = spawnSync(process.execPath, [viaLink, "record", settings, rec], { encoding: "utf8", timeout: 20_000 });
+    assert.equal(r.status, 0);
+    assert.equal(fs.existsSync(rec), true, "record was not written: the command did nothing");
+    assert.equal(spawnSync(process.execPath, [viaLink, "key", settings], { encoding: "utf8" }).stdout.trim(), "no-key");
   });
   it("prints usage for anything else", () => {
     assert.equal(run().status, 1);
