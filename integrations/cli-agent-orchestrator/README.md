@@ -107,8 +107,10 @@ answer was ignored.
    Code added during the run is undone too. Other settings you change while the demo runs stay. CAO
    rewrites the file when it sets the key, so its indentation may differ afterwards. If the file
    isn't valid JSON, the script won't start, because those CAO versions would replace it. If
-   `--down` can't restore the key, it says so and prints the line to fix by hand. With two demos
-   running, the last one to stop restores it.
+   `--down` can't restore the key, or can't hand it to another demo that is still running, it says
+   so, keeps the run directory so you can run `--down` on it again, and, when the file is the
+   problem, prints the line to fix by hand. With two demos running, the last one to stop restores
+   it.
 
 3. **Watch the agent** (optional, in another terminal):
 

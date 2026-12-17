@@ -63,11 +63,19 @@ kill_tree() {
 cleanup() {
   status=$?
   down_failed=0
+  # An INT, TERM or HUP that reaches only this script while run-local.sh runs is handled after
+  # run-local.sh has finished and before RUN_DIR is set. The demo it started is named in its log,
+  # which is removed after every successful teardown, so it never names a demo that is already gone.
+  if [ -z "$RUN_DIR" ] && [ -f "$LOG_DIR/run-local.log" ]; then
+    RUN_DIR="$(sed -n 's/^RUN_DIR=//p' "$LOG_DIR/run-local.log" 2>/dev/null || true)"
+  fi
   if [ -n "$RUN_DIR" ]; then
     if ! "$RUN_LOCAL" --down "$RUN_DIR" >"$LOG_DIR/down.log" 2>&1; then
       down_failed=1
       cat "$LOG_DIR/down.log" >&2
       echo "e2e-local: teardown of $RUN_DIR failed; its server may still be running. Retry: $RUN_LOCAL --down $RUN_DIR" >&2
+    else
+      rm -f "$LOG_DIR/run-local.log"
     fi
   fi
   if [ -n "$DOJO_PID" ]; then kill_tree "$DOJO_PID"; fi
@@ -82,7 +90,7 @@ cleanup() {
 # directory behind; cleanup removes it from here on.
 LOG_DIR="$(mktemp -d "$TMP_ROOT/cao-agui-e2e.XXXXXX")"
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT TERM HUP
 
 echo "== starting the Dojo (loopback only) on $DOJO_URL (log: $LOG_DIR/dojo.log)"
 (cd "$REPO_ROOT/apps/dojo" && CAO_URL="$CAO_URL" PORT="$DOJO_PORT" exec pnpm dev -H 127.0.0.1) >"$LOG_DIR/dojo.log" 2>&1 &
@@ -128,6 +136,7 @@ fresh_demo() {
     # RUN_DIR stays set if this fails, so the exit cleanup retries it.
     "$RUN_LOCAL" --down "$RUN_DIR" >&2 || die "teardown of the previous demo failed ($RUN_DIR); retry: $RUN_LOCAL --down $RUN_DIR"
     RUN_DIR=""
+    rm -f "$LOG_DIR/run-local.log"
   fi
   "$RUN_LOCAL" >"$LOG_DIR/run-local.log" 2>&1 || { cat "$LOG_DIR/run-local.log" >&2; die "run-local.sh failed"; }
   RUN_DIR="$(sed -n 's/^RUN_DIR=//p' "$LOG_DIR/run-local.log")"

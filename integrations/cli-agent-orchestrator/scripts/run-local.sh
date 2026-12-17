@@ -84,7 +84,12 @@ restore_setting() {
     opid="$(cat "$other/server.pid" 2>/dev/null || true)"
     [ -n "$opid" ] && running "$opid" && is_our_server "$opid" "$other" || continue
     others=1
-    node "$SETTING_HELPER" handover "$rec" "$other/claude-setting.before" || true
+    # If the hand-over fails, this run's record is the only one that knows the original, so keep it.
+    if ! msg="$(node "$SETTING_HELPER" handover "$rec" "$other/claude-setting.before" 2>&1)"; then
+      echo "run-local: could not hand skipDangerousModePermissionPrompt over to the demo in $other: $msg" >&2
+      echo "run-local: run '$0 --down $1' again; run dir $1 kept" >&2
+      return 1
+    fi
   done
   if [ "$others" -eq 1 ]; then
     echo "run-local: another demo is still running; it puts skipDangerousModePermissionPrompt back when it stops"
