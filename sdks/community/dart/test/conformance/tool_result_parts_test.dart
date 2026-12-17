@@ -710,5 +710,76 @@ void main() {
         throwsA(isA<AGUIValidationError>()),
       );
     });
+
+    test(
+        'public encoder rejects a legacy binary tool result instead of '
+        'emitting a frame the decoder refuses (#3606)', () {
+      final event = ToolCallResultEvent.multipart(
+        messageId: 'binary-m1',
+        toolCallId: 'binary-c1',
+        parts: const [
+          BinaryInputContent(
+            mimeType: 'application/pdf',
+            data: 'JVBERi0x',
+          ),
+        ],
+      );
+      expect(
+        () => EventEncoder().encodeSSE(event),
+        throwsA(
+          isA<AGUIValidationError>()
+              .having((e) => e.field, 'field', 'content[0].type'),
+        ),
+      );
+      // Direct ToolMessage serialization uses the same serializer.
+      expect(
+        () => ToolMessage.multipart(
+          id: 'binary-m1',
+          toolCallId: 'binary-c1',
+          parts: const [
+            BinaryInputContent(
+              mimeType: 'application/pdf',
+              data: 'JVBERi0x',
+            ),
+          ],
+        ).toJson(),
+        throwsA(isA<AGUIValidationError>()),
+      );
+    });
+
+    test('public SSE round-trips plain text, empty, and file parts (#3606)',
+        () {
+      final encoder = EventEncoder();
+      final decoder = EventDecoder();
+      final events = <ToolCallResultEvent>[
+        ToolCallResultEvent(
+          messageId: 'm-text',
+          toolCallId: 'c1',
+          content: 'plain result',
+        ),
+        ToolCallResultEvent.multipart(
+          messageId: 'm-empty',
+          toolCallId: 'c1',
+          parts: const [],
+        ),
+        ToolCallResultEvent.multipart(
+          messageId: 'm-file',
+          toolCallId: 'c1',
+          parts: const [
+            DocumentInputContent(
+              source: FileSource(value: 'files/abc123'),
+            ),
+          ],
+        ),
+      ];
+      for (final event in events) {
+        final decoded = decoder.decodeSSE(encoder.encodeSSE(event));
+        expect(decoded, isA<ToolCallResultEvent>());
+        expect(
+          (decoded as ToolCallResultEvent).content.toJson(),
+          equals(event.content.toJson()),
+        );
+      }
+    });
   });
 }

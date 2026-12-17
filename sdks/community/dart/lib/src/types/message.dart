@@ -664,8 +664,25 @@ class PartsToolResultContent extends ToolResultContent {
   const PartsToolResultContent(this.parts);
 
   @override
-  List<Map<String, dynamic>> toJson() =>
-      parts.map((part) => part.toJson()).toList();
+  List<Map<String, dynamic>> toJson() {
+    // The 1.0 `ContentPart` union has no `binary` arm, so a legacy
+    // [BinaryInputContent] part must not serialize into a tool result:
+    // the decoder rejects that same frame on receipt. Reject here, at
+    // the shared serializer, so every outbound path (SSE encoding,
+    // ToolMessage history, snapshots) fails the same way instead of
+    // emitting a frame no conforming peer can read. Constructors stay
+    // permissive and legacy binary user messages are unaffected.
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i] is BinaryInputContent) {
+        throw AGUIValidationError(
+          message: 'Binary content is not a 1.0 tool-result part',
+          field: 'content[$i].type',
+          value: 'binary',
+        );
+      }
+    }
+    return parts.map((part) => part.toJson()).toList();
+  }
 }
 
 /// Tool message with tool call result.
