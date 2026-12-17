@@ -4,6 +4,7 @@
   "include": [
     "src/tool-approval.test.ts",
     "src/tool-approval.cao-contract.test.ts",
-    "src/tool-approval-panel.test.tsx"
+    "src/tool-approval-panel.test.tsx",
+    "src/lib/integration-availability.test.ts"
   ]
 }

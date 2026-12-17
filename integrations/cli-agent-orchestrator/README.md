@@ -29,6 +29,11 @@ The card shows the prompt type, the CLI and the terminal id, but not the prompt'
 puts only metadata on the AG-UI wire, never terminal output, so the tmux pane is where you see
 what is being asked.
 
+**Limit: two browsers, one prompt.** If you open the demo in two browsers, the first answer wins.
+CAO keeps it and ignores a later, different answer sent from the other browser's old card. CAO
+answers that request as a success, so nothing in its reply tells the second browser that its
+answer was ignored.
+
 ## Prerequisites
 
 - macOS or Linux, with `tmux`, `curl` and [`uv`](https://docs.astral.sh/uv/)
@@ -91,6 +96,20 @@ what is being asked.
    repository, and prints `RUN_DIR`, `CAO_URL` and `SESSION`. Keep the `RUN_DIR` line: teardown
    needs it.
 
+   **The demo can change one setting of yours.** CAO 2.5.5 and 2.6.0 set
+   `skipDangerousModePermissionPrompt` to `true` in `~/.claude/settings.json` every time they
+   launch Claude Code, whatever the permission mode
+   ([CAO issue #1781](https://github.com/awslabs/cli-agent-orchestrator/issues/1781)). A CAO that
+   writes the key only when it launches Claude Code with `--dangerously-skip-permissions` would not
+   touch your file with this demo, which uses the default permission mode. `run-local.sh` records
+   that one key before CAO starts (never the rest of the file). `--down` sets it back to what it was
+   when the key is `true` at that moment and was not `true` before, so a `true` that you or Claude
+   Code added during the run is undone too. Other settings you change while the demo runs stay. CAO
+   rewrites the file when it sets the key, so its indentation may differ afterwards. If the file
+   isn't valid JSON, the script won't start, because those CAO versions would replace it. If
+   `--down` can't restore the key, it says so and prints the line to fix by hand. With two demos
+   running, the last one to stop restores it.
+
 3. **Watch the agent** (optional, in another terminal):
 
    ```bash
@@ -101,7 +120,7 @@ what is being asked.
    seconds, longer if your own Claude Code hooks are slow to start.
 
 4. **Start the Dojo** in dev mode. Local-only integrations appear in the picker only in
-   development:
+   development, and outside development the Dojo serves this one only when `CAO_URL` is set:
 
    ```bash
    cd /path/to/your/ag-ui/checkout
