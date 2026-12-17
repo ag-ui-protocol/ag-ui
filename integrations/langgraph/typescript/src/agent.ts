@@ -330,6 +330,7 @@ export class LangGraphAgent extends AbstractAgent {
   // read inside the fallback branch — removing it would cause duplicate messages
   // on LangGraph Platform deployments that emit both stream modes simultaneously.
   private eventsStreamActive: boolean = false;
+  private receivedWholeMessage = false;
   private usageRunIds = new Set<string>();
   // @ts-expect-error no need to initialize subscriber right now
   subscriber: Subscriber<ProcessedEvents>;
@@ -627,6 +628,7 @@ export class LangGraphAgent extends AbstractAgent {
     this.cancelSent = false;
     this.pendingCancel = undefined;
     this.eventsStreamActive = false;
+    this.receivedWholeMessage = false;
     this.usageRunIds = new Set();
     this.subscriber = subscriber;
     if (!this.assistant) {
@@ -1706,13 +1708,34 @@ export class LangGraphAgent extends AbstractAgent {
 
       // A cancel can be accepted while the run is already ending, so an end
       // event that reports success wins over it.
-      const stopped =
+      let stopped =
         stoppedByServer ||
         (this.cancelRequested && this.cancelSent && endStatus !== "success");
       // Unless the run stopped or reported its end, text, a tool call or
       // reasoning still open means the stream ended before the run did.
       // RUN_FINISHED would report that run as a success.
-      if (!stopped && !ended && this.hasOpenSpans()) {
+      let truncated = !stopped && !ended && this.hasOpenSpans();
+      let finalState: ThreadState<State> | undefined;
+      if (!ended && !stopped && !truncated && this.receivedWholeMessage) {
+        // A whole reply completes its message, not necessarily the graph.
+        // A static breakpoint also leaves a next node with no task interrupt,
+        // so only ask the server about this run in that ambiguous case.
+        const run = this.activeRun!;
+        finalState = await this.client.threads.getState(threadId);
+        if (subscriber.closed || this.activeRun !== run) return;
+        if (
+          finalState.next.length &&
+          !finalState.tasks?.some((task) => task.interrupts?.length)
+        ) {
+          const status = run.serverRunIdKnown
+            ? (await this.client.runs.get(threadId, run.id)).status
+            : undefined;
+          if (subscriber.closed || this.activeRun !== run) return;
+          stopped = status === "interrupted";
+          truncated = !stopped && status !== "success";
+        }
+      }
+      if (truncated) {
         this.dispatchEvent({
           type: EventType.RUN_ERROR,
           message: "LangGraph run stream ended before the run finished",
@@ -1728,7 +1751,7 @@ export class LangGraphAgent extends AbstractAgent {
       if (stopped) {
         // The run stopped where it was, so there is no next node to announce.
         this.handleNodeChange(undefined);
-        state = await this.client.threads.getState(threadId);
+        state = finalState ?? (await this.client.threads.getState(threadId));
         await this.getStateAndMessagesSnapshots(threadId, state.values, true);
         const interrupts = (state.tasks ?? []).flatMap(
           (t: any) => t.interrupts ?? [],
@@ -1772,7 +1795,7 @@ export class LangGraphAgent extends AbstractAgent {
         return subscriber.complete();
       }
 
-      state = await this.client.threads.getState(threadId);
+      state = finalState ?? (await this.client.threads.getState(threadId));
       const tasks = state.tasks;
       // Collect interrupts from ALL tasks, not just tasks[0] (fixes #1409)
       const interrupts = (tasks ?? []).flatMap(
@@ -2543,6 +2566,7 @@ export class LangGraphAgent extends AbstractAgent {
       // Both runtimes send tool_call_chunks (even []) on streamed chunks.
       // A node's whole AIMessage has no array and no later finish chunk.
       if (!currentStream && chunk.type === "ai" && toolCallChunks == null) {
+        this.receivedWholeMessage = true;
         this.dispatchEvent({ type: EventType.TEXT_MESSAGE_END, messageId });
         this.messagesInProcess[this.activeRun!.id] = null;
       }
