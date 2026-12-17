@@ -19,6 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ToolMessage.content` is now nullable (`String?`): it projects the text
   for plain-text results and is `null` for multipart content. Use
   `messageContent` (`ToolResultContent`) for the full union.
+  `ToolCallResultEvent.content` is likewise now a `ToolResultContent`
+  (was `String`), and `ToolCallResultEvent.copyWith(content: …)` takes a
+  `ToolResultContent` — wrap plain text in `TextToolResultContent(...)`.
+  `ToolMessage.copyWith(messageContent: …)` similarly takes a
+  `ToolResultContent`; there is no `content:` parameter. A legacy
+  `BinaryInputContent` part is not a valid tool result (it remains valid
+  in user messages): `runAgent` rejects it before making a request.
 
 ### Added
 - Add `SubagentStartedEvent`, `SubagentFinishedEvent`, and `SubagentErrorEvent`

@@ -262,7 +262,11 @@ class Validators {
   /// `z.array` with no minimum, so a received `content: []` can be resent
   /// as history unchanged); each part present must satisfy its protocol
   /// invariants (re-checked here because the constructor `assert`s are
-  /// stripped in release builds).
+  /// stripped in release builds). The legacy [BinaryInputContent] arm is
+  /// not a 1.0 tool-result part — the decoder rejects it on receipt, so
+  /// it is rejected here too, before any request is made. (Legacy binary
+  /// parts remain valid in user messages; see
+  /// [validateUserMessageContent].)
   static void validateToolResultContent(ToolResultContent content) {
     switch (content) {
       case TextToolResultContent():
@@ -273,6 +277,15 @@ class Validators {
         // `content: []`, and ToolMessage.toJson() preserves it, so outbound
         // validation must not reject the same typed history on resend.
         for (var i = 0; i < parts.length; i++) {
+          if (parts[i] is BinaryInputContent) {
+            throw ValidationError(
+              'Binary content is not a 1.0 tool-result part '
+              '(content[$i])',
+              field: 'content[$i].type',
+              constraint: 'no-legacy-binary-tool-result-part',
+              value: 'binary',
+            );
+          }
           _validateInputContentPart(parts[i], i);
         }
     }

@@ -452,7 +452,6 @@ void main() {
       expect(sentTool['content'], equals(<Object>[]));
     });
 
-
     test('a minimal file source stays minimal', () {
       final message = ToolMessage.fromJson({
         'id': 'm1',
@@ -602,6 +601,96 @@ void main() {
         }),
         throwsA(isA<AGUIValidationError>()),
       );
+    });
+
+    test(
+        'public client rejects a well-formed legacy binary tool result '
+        'before any request (#3606)', () async {
+      var requests = 0;
+      final mock = _MockStreamingClient((_) async {
+        requests++;
+        return http.StreamedResponse(
+          const Stream<List<int>>.empty(),
+          200,
+          headers: {'content-type': 'text/event-stream'},
+        );
+      });
+      final client = AgUiClient(
+        config: AgUiClientConfig(baseUrl: 'https://api.example.com'),
+        httpClient: mock,
+      );
+      addTearDown(client.close);
+      final history = ToolMessage.multipart(
+        id: 'binary-t1',
+        toolCallId: 'binary-c1',
+        parts: const [
+          BinaryInputContent(
+            mimeType: 'application/pdf',
+            data: 'JVBERi0x',
+          ),
+        ],
+      );
+      await expectLater(
+        client
+            .runAgent(
+              'test_endpoint',
+              SimpleRunAgentInput(messages: [history]),
+            )
+            .drain<void>(),
+        throwsA(isA<ValidationError>()),
+      );
+      expect(requests, 0, reason: 'rejection happens before any request');
+    });
+
+    test('legacy binary user content still sends (#3606)', () async {
+      var requests = 0;
+      String? sentBody;
+      final mock = _MockStreamingClient((request) async {
+        requests++;
+        sentBody = (request as http.Request).body;
+        return http.StreamedResponse(
+          Stream.fromIterable([
+            utf8.encode(
+              'data: ${json.encode({
+                    'type': 'RUN_FINISHED',
+                    'threadId': 't-binary-user',
+                    'runId': 'r-1',
+                  })}\n\n',
+            ),
+          ]),
+          200,
+          headers: {'content-type': 'text/event-stream'},
+        );
+      });
+      final client = AgUiClient(
+        config: AgUiClientConfig(baseUrl: 'https://api.example.com'),
+        httpClient: mock,
+      );
+      addTearDown(client.close);
+      await client
+          .runAgent(
+            'test_endpoint',
+            SimpleRunAgentInput(
+              messages: [
+                UserMessage.multimodal(
+                  id: 'binary-u1',
+                  parts: const [
+                    BinaryInputContent(
+                      mimeType: 'application/pdf',
+                      data: 'JVBERi0x',
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          )
+          .drain<void>();
+      expect(requests, 1);
+      final sent = json.decode(sentBody!) as Map<String, dynamic>;
+      final sentUser = (sent['messages'] as List)
+          .cast<Map<String, dynamic>>()
+          .singleWhere((m) => m['role'] == 'user');
+      expect((sentUser['content'] as List).single['type'], 'binary');
     });
 
     test('a legacy binary part is not a 1.0 tool-result part', () {

@@ -631,10 +631,10 @@ sealed class ToolResultContent {
           );
         }
       }
-      // Decode is tolerant: an empty list is a structurally valid
-      // PartsToolResultContent (mirrors canonical TS `z.array`, which
-      // accepts []). The non-empty invariant is enforced on the send side
-      // by `Validators.validateToolResultContent`.
+      // An empty list is a structurally valid PartsToolResultContent
+      // (mirrors canonical TS `z.array`, which accepts []), and it
+      // replays unchanged: `Validators.validateToolResultContent` accepts
+      // empty parts on resend too.
       return PartsToolResultContent(parts);
     }
     throw AGUIValidationError(

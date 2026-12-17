@@ -351,9 +351,15 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
         ..addAll(event.messages);
       for (final message in event.messages) {
         if (message is ToolMessage) {
+          // Project the full union, not the nullable text getter: for
+          // multipart content `message.content` is null, which _updateTool
+          // reads as "keep the previous result" and would leave stale
+          // streamed text on the row. toolResultText yields '' for empty
+          // parts, clearing the row. The typed parts themselves stay in
+          // _history above for replay.
           _updateTool(
             message.toolCallId,
-            result: message.content,
+            result: ChatMessage.toolResultText(message.messageContent),
             isStreaming: false,
           );
         }
@@ -654,7 +660,8 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
       content: [
         '🔧 Tool: $toolName',
         if (toolArgs.isNotEmpty) 'Arguments: $toolArgs',
-        if (toolResult != null) 'Result: $toolResult',
+        if (toolResult != null && toolResult.isNotEmpty)
+          'Result: $toolResult',
       ].join('\n'),
       timestamp: previous?.timestamp ?? DateTime.now(),
       isStreaming: isStreaming ?? previous?.isStreaming ?? false,
