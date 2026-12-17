@@ -39,28 +39,37 @@ what is being asked.
   before you start the demo. Being logged in is not enough; on a clean machine the demo agent
   otherwise stops at that setup and never reaches the permission prompt. The demo uses the
   `haiku` model and costs a few hundred tokens.
+- **Claude Code 2.1.334.** Current Claude Code (2.1.351) rewords its permission prompt, and CAO
+  2.5.5 and 2.6.0 do not recognise the new wording: the agent waits at its prompt and no card
+  appears. Use 2.1.334 until a CAO release after 2.6.0 says it supports the new wording, for
+  example with `npm install -g @anthropic-ai/claude-code@2.1.334`, and check `claude --version`
+  before you start.
 
 ## Run it
 
 1. **Install CAO.** The demo needs CAO fixes (the run finishing after a decision, detecting Claude
    Code's permission prompt, and starting current Claude Code versions) that were first released in
-   CAO 2.5.5:
+   CAO 2.5.5. This is the version this integration was checked with, together with Claude Code
+   2.1.334:
 
    ```bash
    uv tool install 'cli-agent-orchestrator[agui]==2.5.5'
    ```
 
-   To try CAO's unreleased `main` instead, install the commit this integration was last checked
-   against:
+   CAO 2.6.0 is the newest release on PyPI. It contains the commit below, but this integration
+   hasn't been checked with CAO 2.6.0 and Claude Code 2.1.334 together.
+
+   To try a later CAO, install the commit this integration was last checked against. It is part of
+   CAO 2.6.0:
 
    ```bash
    uv tool install 'cli-agent-orchestrator[agui] @ git+https://github.com/awslabs/cli-agent-orchestrator@13a73beb7b3f5372f98ede3bacc5da4730b44aba'
    ```
 
-   Both report version 2.5.5, and both work the same way here. With Claude Code 2.1.334, the
-   card names the prompt `claude-code:unknown_prompt` on 2.5.5 and
-   `claude-code:permission_request` on `main`, which classifies Claude Code's prompt from its raw
-   output
+   That commit reports version 2.5.5 in its metadata, the same as the release above, and the two
+   work the same way here. With Claude Code 2.1.334, the card names the prompt
+   `claude-code:unknown_prompt` on 2.5.5 and `claude-code:permission_request` on that commit,
+   which classifies Claude Code's prompt from its raw output
    ([cli-agent-orchestrator#1515](https://github.com/awslabs/cli-agent-orchestrator/pull/1515)).
    Approve and Reject behave the same on both.
 
@@ -182,7 +191,9 @@ integrations/cli-agent-orchestrator/scripts/e2e-local.sh
   message again. A message sent while nothing is pending just finishes with no card.
 - **The agent waits at a prompt, but no card appears.** CAO detects permission prompts by their
   on-screen layout. If a Claude Code update changes that layout, CAO raises no interrupt and the
-  agent waits at its prompt in tmux. Check with `tmux attach -t <SESSION>`.
+  agent waits at its prompt in tmux. Check with `tmux attach -t <SESSION>`. Current Claude Code
+  (2.1.351) does exactly this with CAO 2.5.5 and 2.6.0, because it rewords its permission prompt;
+  use Claude Code 2.1.334 (see [Prerequisites](#prerequisites)).
 - **`port 9898 is already in use`.** Something else listens there, or an earlier run is still up.
   Tear that run down with its `RUN_DIR`, or set `CAO_PORT` to a free port (and use the same port in
   the Dojo's `CAO_URL`).
