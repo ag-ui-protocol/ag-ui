@@ -4,7 +4,7 @@
   "publishConfig": {
     "access": "public"
   },
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "AG-UI integration for the OpenAI Agents SDK — thin TypeScript client for the companion Python integration (ag-ui-openai-agents)",
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.10 — 2026-12-08
+
+- Implements `getCapabilities()` to declare `identity.type`, letting hosts identify the adapter's framework (e.g. in CopilotKit usage telemetry).
+
+### Breaking changes
+
+None.
+
 ## 0.0.9 — 2026-11-11
 
 - Fixed `clone()` of `ClaudeAgentAdapter`, which previously lacked state maps and threw "Cannot read properties of undefined (reading 'has')" in hosts that clone agents per request, such as CopilotKit runtime.

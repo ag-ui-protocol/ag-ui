@@ -39,6 +39,7 @@ from .utils import (
     agui_messages_to_langchain,
     DEFAULT_SCHEMA_KEYS,
     filter_object_by_schema_keys,
+    filter_forwarded_props,
     get_stream_payload_input,
     langchain_messages_to_agui,
     resolve_reasoning_content,
@@ -47,7 +48,9 @@ from .utils import (
     camel_to_snake,
     json_safe_stringify,
     make_json_safe,
-    normalize_tool_content
+    normalize_tool_content,
+    tool_message_metadata,
+    validate_forwarded_props_for_unresolved_schema
 )
 
 from ag_ui.core import (
@@ -168,7 +171,8 @@ def _command_update_tool_messages(messages: Any) -> List[ToolMessage]:
               and (entry.get("type") == "tool" or entry.get("role") == "tool")):
             tool_messages.append(ToolMessage(content=entry.get("content") or "",
                                              tool_call_id=entry["tool_call_id"],
-                                             name=entry.get("name"), id=entry.get("id")))
+                                             name=entry.get("name"), id=entry.get("id"),
+                                             artifact=entry.get("artifact")))
     return tool_messages
 
 
@@ -555,6 +559,46 @@ def _changed_input_keys(update, current, channels=None) -> List[str]:
         elif value not in (None, [], {}):
             changed.append(key)
     return changed
+
+
+def _resolve_schema_properties(schema: Any) -> Optional[List[str]]:
+    """Extract the declared property names from a JSON schema.
+
+    A recursive Pydantic model can put its fields behind a top-level
+    ``$ref`` (``{"$ref": "#/$defs/Model", "$defs": {...}}``) instead of
+    top-level ``properties``. Reading only top-level ``properties`` there
+    yields an empty declared-key list — for the input schema the
+    forwardedProps filter would then silently drop declared inputs, and for
+    the output schema the state-snapshot filter would silently skip
+    filtering and leak internal state (regressions reported in review).
+    This resolves the reference into the schema's shared definitions and
+    reads the referenced model's properties.
+
+    Returns ``None`` when the shape cannot be resolved — no properties, a
+    dangling or non-local ``$ref`` — so each caller decides its own
+    fallback: the input path treats the introspection as failed and the
+    existing clear schema error surfaces instead of a silent drop, while
+    the output path falls back to the constant keys so state snapshots
+    stay filtered to ``messages``/``tools``.
+    """
+    if not isinstance(schema, dict):
+        # Preserve the pre-existing contract: an unexpected schema shape is
+        # an introspection error (TypeError), handled by the caller.
+        raise TypeError(f"unexpected input schema shape: {type(schema).__name__}")
+    if "properties" in schema:
+        return list(schema["properties"].keys())
+    ref = schema.get("$ref")
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return None
+    node: Any = schema
+    for raw_part in ref[2:].split("/"):
+        part = raw_part.replace("~1", "/").replace("~0", "~")
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    if isinstance(node, dict) and "properties" in node:
+        return list(node["properties"].keys())
+    return None
 
 
 def _pending_tool_calls_are_all_task(messages) -> bool:
@@ -1668,6 +1712,9 @@ class LangGraphAgent:
                 "content": event.content or "",
                 "tool_call_id": event.tool_call_id,
                 "subagent_run_id": event.subagent_run_id,
+                # The tool's artifact. The snapshot rebuilds this message from
+                # the entry, so without it the streamed artifact would vanish.
+                "metadata": getattr(event, "metadata", None),
             }
 
     async def run(self, input: RunAgentInput) -> AsyncGenerator[ProcessedEvents, None]:
@@ -2572,7 +2619,33 @@ class LangGraphAgent:
                 state=state,
                 schema_keys=self.active_run["schema_keys"],
             )
-            stream_input = {**forwarded_props, **payload_input} if payload_input else None
+            # Apply the same input-schema trust boundary to forwardedProps as
+            # to state: without this, a client could write any state channel
+            # (internal flags, tool intermediates) via forwardedProps on start
+            # runs. Reserved keys the integration consumes survive the filter.
+            #
+            # When the input schema could not be introspected there is no
+            # declared key list to filter against; filtering would silently
+            # drop client-supplied settings the graph would otherwise receive
+            # (regression reported in review), so surface a clear error
+            # instead. Runs without client forwardedProps keep the fallback
+            # behavior.
+            run_schema_keys = self.active_run.get("schema_keys") or {}
+            if self.active_run["mode"] == "start":
+                validate_forwarded_props_for_unresolved_schema(forwarded_props, run_schema_keys)
+                filtered_forwarded_props = filter_forwarded_props(
+                    forwarded_props, run_schema_keys
+                )
+                stream_input = {**filtered_forwarded_props, **payload_input} if payload_input else None
+            else:
+                # A continue run streams no input (``payload_input`` is None
+                # and forwardedProps never reach the graph), so there is
+                # nothing to validate or filter here — raising on an
+                # unresolved input schema would fail continue runs whose
+                # forwardedProps could not reach the graph anyway (review
+                # regression). A continue promoted to "start" by changed
+                # input keys is validated on the start path above.
+                stream_input = None
 
 
         subgraphs_stream_enabled = input.forwarded_props.get('stream_subgraphs', True) if input.forwarded_props else True
@@ -2746,74 +2819,144 @@ class LangGraphAgent:
         return any(bool(v) for v in lanes.values())
 
     def get_schema_keys(self, config: RunnableConfig) -> SchemaKeys:
+        # Introspect each schema independently: a failure in the output or
+        # config introspection must not discard input keys that already
+        # computed — the input keys gate the forwardedProps/state filter, so
+        # an all-or-nothing fallback would silently drop declared input keys
+        # (e.g. ``retrieval_results``) for the whole run. The full fallback
+        # below only triggers when the *input* introspection itself fails.
+        #
+        # The exception tuple is intentionally narrow and shared by all four
+        # introspections:
+        #   AttributeError      — graph doesn't implement schema introspection
+        #     (older LangGraph versions, custom graph classes, or Pydantic v1/v2
+        #     `.schema()` vs `.model_json_schema()` skew).
+        #   TypeError           — a schema call returned an unexpected shape
+        #     (e.g. not a mapping, so `"properties" in ...` / `.keys()` blows up).
+        #   KeyError            — expected keys missing from an otherwise-dict schema.
+        #   ValueError          — Pydantic v2 raises this (via PydanticUserError/
+        #     PydanticSchemaGenerationError, both ValueError subclasses) when
+        #     `.schema()` / `.model_json_schema()` can't be generated for a
+        #     given config or context schema.
+        #   NotImplementedError — custom graph classes sometimes advertise a
+        #     schema API but raise from the stub implementation.
+        # Other exceptions (RuntimeError, I/O, asyncio, etc.) indicate real bugs
+        # and are allowed to propagate rather than being silently swallowed.
+        introspection_errors = (AttributeError, TypeError, KeyError, ValueError, NotImplementedError)
+
+        input_schema_keys: List[str] = []
+        input_failed = False
         try:
             input_schema = self.graph.get_input_jsonschema(config)
-            output_schema = self.graph.get_output_jsonschema(config)
-            if hasattr(self.graph, "get_config_jsonschema"):
-                config_schema = self.graph.get_config_jsonschema()
+            resolved_keys = _resolve_schema_properties(input_schema)
+            if resolved_keys is None:
+                # A recursive Pydantic input model hides its fields behind a
+                # top-level ``$ref``; reading only top-level ``properties``
+                # there yields an empty declared-key list and the filter
+                # silently drops declared inputs (regression reported in
+                # review). Treat an unresolvable shape like a failed
+                # introspection so the clear schema error surfaces instead.
+                input_failed = True
+                logger.warning(
+                    "get_schema_keys: input schema has no resolvable "
+                    "properties (top-level $ref could not be resolved); "
+                    "falling back to default schema keys"
+                )
             else:
-                config_schema = self.graph.config_schema().schema()
-
-            input_schema_keys = list(input_schema["properties"].keys()) if "properties" in input_schema else []
-            output_schema_keys = list(output_schema["properties"].keys()) if "properties" in output_schema else []
-            config_schema_keys = list(config_schema["properties"].keys()) if "properties" in config_schema else []
-
-            # context_schema introspection is best-effort and independent of the
-            # input/output/config triple above — if it raises, keep the keys we
-            # already computed rather than falling back all four to defaults.
-            # NOTE: the exception tuple is intentionally kept in sync with the
-            # outer except below so a ValueError / NotImplementedError raised
-            # from context_schema does not escape and trigger the outer fallback
-            # (which would discard input/output/config keys that did compute).
-            context_schema_keys: List[str] = []
-            if hasattr(self.graph, "context_schema") and self.graph.context_schema is not None:
-                try:
-                    if hasattr(self.graph, "get_context_jsonschema"):
-                        context_schema = self.graph.get_context_jsonschema()
-                    else:
-                        context_schema = self.graph.context_schema().schema()
-                    if context_schema is not None:
-                        context_schema_keys = list(context_schema["properties"].keys()) if "properties" in context_schema else []
-                except (AttributeError, TypeError, KeyError, ValueError, NotImplementedError) as ctx_exc:
-                    logger.warning(
-                        "get_schema_keys: context_schema introspection failed (%s: %s); "
-                        "falling back to empty context keys while keeping input/output/config",
-                        type(ctx_exc).__name__, ctx_exc,
-                    )
-
-            return {
-                "input": [*input_schema_keys, *self.constant_schema_keys],
-                "output": [*output_schema_keys, *self.constant_schema_keys],
-                "config": config_schema_keys,
-                "context": context_schema_keys,
-            }
-        except (AttributeError, TypeError, KeyError, ValueError, NotImplementedError) as exc:
-            # Legitimate fallback cases:
-            #   AttributeError      — graph doesn't implement schema introspection
-            #     (older LangGraph versions, custom graph classes, or Pydantic v1/v2
-            #     `.schema()` vs `.model_json_schema()` skew).
-            #   TypeError           — a schema call returned an unexpected shape
-            #     (e.g. not a mapping, so `"properties" in ...` / `.keys()` blows up).
-            #   KeyError            — expected keys missing from an otherwise-dict schema.
-            #   ValueError          — Pydantic v2 raises this (via PydanticUserError/
-            #     PydanticSchemaGenerationError, both ValueError subclasses) when
-            #     `.schema()` / `.model_json_schema()` can't be generated for a
-            #     given config or context schema.
-            #   NotImplementedError — custom graph classes sometimes advertise a
-            #     schema API but raise from the stub implementation.
-            # Other exceptions (RuntimeError, I/O, asyncio, etc.) indicate real bugs
-            # and are allowed to propagate rather than being silently swallowed.
+                input_schema_keys = resolved_keys
+        except introspection_errors as exc:
+            input_failed = True
             logger.warning(
-                "get_schema_keys: falling back to default schema keys due to %s: %s",
+                "get_schema_keys: input schema introspection failed (%s: %s); "
+                "falling back to default schema keys",
                 type(exc).__name__,
                 exc,
             )
+
+        if input_failed:
             return {
                 "input": self.constant_schema_keys,
                 "output": self.constant_schema_keys,
                 "config": [],
                 "context": [],
+                "input_resolved": False,
             }
+
+        output_schema_keys: List[str] = []
+        try:
+            output_schema = self.graph.get_output_jsonschema(config)
+            resolved_output_keys = _resolve_schema_properties(output_schema)
+            if resolved_output_keys is not None:
+                output_schema_keys = resolved_output_keys
+            else:
+                # A recursive Pydantic output model hides its fields behind a
+                # top-level ``$ref``. An empty key list here would make the
+                # state-snapshot filter skip filtering entirely and leak
+                # internal state (regression reported in review), so fall
+                # back to the constant keys only: snapshots are filtered to
+                # ``messages``/``tools`` and no declared output keys are
+                # fabricated from the dangling reference.
+                logger.warning(
+                    "get_schema_keys: output schema has no resolvable "
+                    "properties (top-level $ref could not be resolved); "
+                    "filtering state snapshots to ``messages`` and ``tools``"
+                )
+        except introspection_errors as out_exc:
+            logger.warning(
+                "get_schema_keys: output schema introspection failed (%s: %s); "
+                "keeping computed input keys and falling back to default output keys",
+                type(out_exc).__name__,
+                out_exc,
+            )
+
+        config_schema_keys: List[str] = []
+        try:
+            if hasattr(self.graph, "get_config_jsonschema"):
+                config_schema = self.graph.get_config_jsonschema()
+            else:
+                config_schema = self.graph.config_schema().schema()
+            resolved_config_keys = _resolve_schema_properties(config_schema)
+            config_schema_keys = resolved_config_keys if resolved_config_keys is not None else []
+        except introspection_errors as cfg_exc:
+            logger.warning(
+                "get_schema_keys: config schema introspection failed (%s: %s); "
+                "keeping computed input/output keys and falling back to empty config keys",
+                type(cfg_exc).__name__,
+                cfg_exc,
+            )
+
+        # context_schema introspection is best-effort and independent of the
+        # input/output/config triple above — if it raises, keep the keys we
+        # already computed rather than falling back all four to defaults.
+        context_schema_keys: List[str] = []
+        # The attribute lookup itself is guarded: ``context_schema`` may be a
+        # property whose getter raises (e.g. ValueError on some graph
+        # classes), and an unguarded access would escape the introspection
+        # handling and fail the whole run (regression reported in review).
+        try:
+            graph_context_schema = getattr(self.graph, "context_schema", None)
+            if graph_context_schema is not None:
+                if hasattr(self.graph, "get_context_jsonschema"):
+                    context_schema = self.graph.get_context_jsonschema()
+                else:
+                    context_schema = graph_context_schema().schema()
+                if context_schema is not None:
+                    resolved_context_keys = _resolve_schema_properties(context_schema)
+                    context_schema_keys = resolved_context_keys if resolved_context_keys is not None else []
+        except introspection_errors as ctx_exc:
+                logger.warning(
+                    "get_schema_keys: context_schema introspection failed (%s: %s); "
+                    "falling back to empty context keys while keeping input/output/config",
+                    type(ctx_exc).__name__, ctx_exc,
+                )
+
+        return {
+            "input": [*input_schema_keys, *self.constant_schema_keys],
+            "output": [*output_schema_keys, *self.constant_schema_keys],
+            "config": config_schema_keys,
+            "context": context_schema_keys,
+            "input_resolved": True,
+        }
 
     def _filter_reserved_input_messages(self, messages: List[BaseMessage]) -> List[BaseMessage]:
         return messages
@@ -4113,7 +4256,8 @@ class LangGraphAgent:
                 # Resolved through the same lane map as the START above.
                 message_id=self._resolve_public_message_id(result_message_id),
                 content=normalize_tool_content(tool_msg.content),
-                role="tool"
+                role="tool",
+                metadata=tool_message_metadata(tool_msg)
             )
         )
 
@@ -5029,6 +5173,7 @@ class LangGraphAgent:
                         content=entry["content"],
                         tool_call_id=entry["tool_call_id"],
                         subagent_run_id=entry["subagent_run_id"],
+                        metadata=entry.get("metadata"),
                     )
                 )
                 existing_ids.add(entry["id"])

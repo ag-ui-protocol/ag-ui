@@ -126,6 +126,7 @@ const PINNED = [
     job: "aws-strands-typescript-latest",
     leg: { sdk: "declared-floor" },
   },
+  { workflow: TS, job: "langgraph-typescript-declared-floor", leg: null },
   { workflow: TS, job: "typescript", leg: null },
 ];
 
