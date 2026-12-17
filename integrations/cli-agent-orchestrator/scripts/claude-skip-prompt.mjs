@@ -19,8 +19,8 @@
 // other settings the user changed while the demo ran stay. The file's mode is kept, the write is a rename of a complete file, and a
 // file that cannot be read as a JSON object is never written.
 //
-// Exit status: 0 done or nothing to do, 2 could not restore (message on stdout), 3 record refused
-// (message on stderr), 1 bad usage.
+// Exit status: 0 done or nothing to do, 2 could not restore or hand over (message on stdout), 3 record
+// refused (message on stderr), 1 bad usage.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -175,8 +175,17 @@ function writeAtomic(file, text, mode) {
 
 function writeRecord(file, record) {
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(record)}\n`, { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // nothing to remove
+    }
+    throw error;
+  }
 }
 
 /** Note the key's state before CAO starts. Refuses (ok: false) if CAO would overwrite a file it cannot read. */
@@ -277,22 +286,38 @@ export function restore(recordFile) {
   return { ok: false, message: `${rec.path} kept changing while it was restored. To undo the demo's change by hand, ${handFix(rec)}.` };
 }
 
+const STATES = ["no-file", "no-key", "value"];
+
+function readRecord(file, whose) {
+  let rec;
+  try {
+    rec = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    return { message: `cannot read ${whose} record (${error.code || error.message})` };
+  }
+  if (rec === null || typeof rec !== "object" || !STATES.includes(rec.state)) {
+    return { message: `${whose} record is not one this script wrote` };
+  }
+  return { rec };
+}
+
 /**
  * A demo that stops while another demo still runs hands its "before" to that demo, if that demo
  * recorded the key after this one changed it (its "before" is `true`). Then the last demo to stop
- * puts back the original.
+ * puts back the original. Returns {ok: false, message} if a record cannot be read, parsed or
+ * written, so the caller keeps its own record; having nothing to hand over is success.
  */
 export function handover(fromFile, toFile) {
-  let from;
-  let to;
-  try {
-    from = JSON.parse(fs.readFileSync(fromFile, "utf8"));
-    to = JSON.parse(fs.readFileSync(toFile, "utf8"));
-  } catch {
-    return { ok: true };
-  }
-  if (to.state === "value" && to.raw === "true" && !(from.state === "value" && from.raw === "true")) {
-    writeRecord(toFile, from);
+  const from = readRecord(fromFile, "this demo's");
+  if (!from.rec) return { ok: false, message: from.message };
+  const to = readRecord(toFile, "the other demo's");
+  if (!to.rec) return { ok: false, message: to.message };
+  if (to.rec.state === "value" && to.rec.raw === "true" && !(from.rec.state === "value" && from.rec.raw === "true")) {
+    try {
+      writeRecord(toFile, from.rec);
+    } catch (error) {
+      return { ok: false, message: `cannot write the other demo's record (${error.code || error.message})` };
+    }
   }
   return { ok: true };
 }
@@ -313,7 +338,11 @@ function main(argv) {
     return r.ok ? 0 : 2;
   }
   if (command === "handover" && a && b) {
-    handover(a, b);
+    const r = handover(a, b);
+    if (!r.ok) {
+      console.log(r.message);
+      return 2;
+    }
     return 0;
   }
   if (command === "key" && a) {
@@ -325,6 +354,16 @@ function main(argv) {
   return 1;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
+// Compare real paths: import.meta.url is the real path, argv[1] is as typed, and when the checkout
+// is reached through a symlink (macOS's /tmp, or a linked projects directory) they differ. Without
+// this the command would do nothing and exit 0.
+const isMain = (() => {
+  try {
+    return Boolean(process.argv[1]) && fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+})();
+if (isMain) {
   process.exitCode = main(process.argv.slice(2));
 }

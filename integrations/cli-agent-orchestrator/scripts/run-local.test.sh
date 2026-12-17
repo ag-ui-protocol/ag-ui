@@ -108,6 +108,7 @@ world() {
 [ "$1" = shutdown ] && [ -n "$STUB_SHUTDOWN_HANGS" ] && exec sleep 300
 case "$1" in
   install) exit "${STUB_INSTALL_STATUS:-0}";;
+  shutdown) [ -e "$TMPDIR/port.$CAO_API_PORT" ] || exit 1; exit 0;;   # like the real one: nothing to shut down without a server
   launch) name=""; prev=""; for a in "$@"; do [ "$prev" = --session-name ] && name="cao-$a"; prev="$a"; done
     printf "%s\n%s-backup\n" "$name" "$name" >>"$TMPDIR/tmux.sessions"
     node "'"$ROOT"'/cao-writes-key.mjs" || exit 9
@@ -612,6 +613,75 @@ up 9898; D1="$UP_DIR"
 up 9899; D2="$UP_DIR"
 down "$D1"; down "$D2"
 check "a key that was true stays true after two demos" test "$(key_now)" = true
+
+# A node that fails once, for the hand-over call only; every other call goes to the real node.
+mkdir -p "$ROOT/nodebin"
+REAL_NODE="$(command -v node)"
+cat >"$ROOT/nodebin/node" <<NODE
+#!/bin/sh
+if [ "\$2" = handover ] && [ -n "\$STUB_NODE_FAIL_ONCE" ] && [ ! -e "\$STUB_NODE_FAIL_ONCE" ]; then
+  : >"\$STUB_NODE_FAIL_ONCE"; echo "node: simulated failure" >&2; exit 1
+fi
+exec "$REAL_NODE" "\$@"
+NODE
+chmod +x "$ROOT/nodebin/node"
+
+# handover_case <write|node> <false|none> <running|stopped>
+# Two demos; the first, whose key was <false|none> before, stops while the second runs, and the hand-over
+# fails. The first demo's run dir and record must be kept. Then it is retried either while the second
+# demo still runs (hand over again) or after the second demo has stopped (restore directly).
+handover_case() {
+  how="$1"; before="$2"; order="$3"
+  echo "== setting: the hand-over fails ($how), key $before before, retry with the other demo $order"
+  world; reset_home; mkdir -p "$HOME/.claude"
+  if [ "$before" = false ]; then printf '%s' "{\"$KEYNAME\":false,\"model\":\"haiku\"}" >"$SETTINGS"
+  else printf '%s' '{"model":"haiku"}' >"$SETTINGS"; fi
+  up 9898; D1="$UP_DIR"
+  up 9899; D2="$UP_DIR"
+  rm -f "$ROOT/node.failed"
+  if [ "$how" = write ]; then
+    chmod 500 "$D2"
+    down "$D1"
+    chmod 700 "$D2"
+  else
+    PATH="$ROOT/nodebin:$PATH" STUB_NODE_FAIL_ONCE="$ROOT/node.failed" down "$D1"
+  fi
+  check "the first --down failed" test "$DOWN_RC" -ne 0
+  check "it says the hand-over failed, and why" grep -q "could not hand $KEYNAME over to the demo in $D2: .*" "$ROOT/down.out"
+  check "it says to run --down again" grep -qF -- "--down $D1' again" "$ROOT/down.out"
+  check "the first run dir and its record are kept" test -f "$D1/claude-setting.before"
+  check "its server is stopped" test ! -e "$TMPDIR/port.9898"
+  check "the second demo's server still runs" test -e "$TMPDIR/port.9899"
+  check "the key is still true" test "$(key_now)" = true
+  check "the second demo's record was not changed" grep -q '"raw":"true"' "$D2/claude-setting.before"
+  if [ "$order" = running ]; then
+    down "$D1"
+    check "the retry succeeded while the other demo runs" test "$DOWN_RC" -eq 0 -a ! -e "$D1"
+    check "it handed over: another demo is still running" grep -q "another demo is still running" "$ROOT/down.out"
+    check "the key is still true" test "$(key_now)" = true
+    down "$D2"
+    check "the second demo's stop succeeded" test "$DOWN_RC" -eq 0 -a ! -e "$D2"
+  else
+    down "$D2"
+    check "the second demo stopped: the kept, stopped first run is not counted as running" test "$DOWN_RC" -eq 0 -a ! -e "$D2" -a -z "$(grep 'another demo is still running' "$ROOT/down.out")"
+    check "the key is still true until the first demo's retry" test "$(key_now)" = true
+    down "$D1"
+    check "the retry succeeded although its session and server are gone" test "$DOWN_RC" -eq 0 -a ! -e "$D1"
+  fi
+  if [ "$before" = false ]; then
+    check "the original state is back: key false, other setting unchanged" test "$(key_now)" = false -a "$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).model)' "$SETTINGS")" = haiku
+  else
+    check "the original state is back: no key, other setting unchanged" test "$(key_now)" = no-key -a "$(tr -d ' \n' <"$SETTINGS")" = '{"model":"haiku"}'
+  fi
+}
+for how in write node; do
+  for before in false none; do
+    for order in running stopped; do
+      if [ "$how" = write ] && [ "$(id -u)" = 0 ]; then continue; fi
+      handover_case "$how" "$before" "$order"
+    done
+  done
+done
 
 echo "== setting: an older run directory with no record is torn down as before"
 world; reset_home; mkdir -p "$HOME/.claude"; printf '%s' "{\"$KEYNAME\":true}" >"$SETTINGS"
