@@ -325,12 +325,24 @@ test("retry with no evidence A was delivered: A stays in the batch with its lock
 });
 
 test("an interrupt never sent in a batch stays changeable", async () => {
-  const { host } = fakeHost(["ok"]);
+  const { host, resumes } = fakeHost(["ok"]);
   const session = new ApprovalSession(host, agent);
   const two = [{ id: "a" }, { id: "b" }];
   assert.equal(await session.answer(two, "a", true), "waiting");
   assert.equal(await session.answer(two, "a", false), "waiting");
   assert.equal(session.sentAnswers().size, 0);
+  // Answering B completes the batch, and A goes out with the answer it was last given.
+  assert.deepEqual(await session.answer(two, "b", true), { ok: true });
+  assert.deepEqual(
+    (resumes[0] as { interruptId: string; payload: unknown }[]).map((e) => [
+      e.interruptId,
+      e.payload,
+    ]),
+    [
+      ["a", { approved: false }],
+      ["b", { approved: true }],
+    ],
+  );
 });
 
 const APPROVED = {

@@ -23,7 +23,10 @@ ROOT="$(mktemp -d "${TMPDIR:-/tmp}/run-local-test.XXXXXX")" || { echo "cannot cr
 ROOT="$(cd "$ROOT" && pwd -P)" || exit 1
 STUBS="$ROOT/bin"
 export TMPDIR="$ROOT/tmp"
-mkdir -p "$STUBS" "$TMPDIR" || exit 1
+# A throwaway HOME. run-local.sh records and restores one key of $HOME/.claude/settings.json, and this
+# test must never look at the real one. world() empties TMPDIR, so HOME lives beside it.
+export HOME="$ROOT/home"
+mkdir -p "$STUBS" "$TMPDIR" "$HOME" || exit 1
 export PATH="$STUBS:$PATH"
 FAILS=0
 # Every stub server records its pid here, outside TMPDIR, so no reset of the
@@ -74,6 +77,22 @@ check() { # check <description> <command...>
   desc="$1"; shift
   if "$@"; then echo "PASS $desc"; else echo "FAIL $desc"; FAILS=$((FAILS + 1)); fi
 }
+# What CAO 2.5.5 and 2.6.0 do on every Claude Code launch: read $HOME/.claude/settings.json (an
+# unreadable file counts as empty), set skipDangerousModePermissionPrompt to true, and write the
+# file back with a two-space indent, keeping its mode (0600 for a new file).
+cat >"$ROOT/cao-writes-key.mjs" <<'JS'
+import fs from "node:fs";
+import path from "node:path";
+const file = path.join(process.env.HOME, ".claude", "settings.json");
+let settings = {};
+let mode = 0o600;
+try { mode = fs.statSync(file).mode & 0o7777; settings = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
+if (settings.skipDangerousModePermissionPrompt === true) process.exit(0);
+settings.skipDangerousModePermissionPrompt = true;
+fs.mkdirSync(path.dirname(file), { recursive: true });
+fs.writeFileSync(file, JSON.stringify(settings, null, 2), { mode });
+fs.chmodSync(file, mode);
+JS
 stub() { printf '#!/bin/sh\n%s\n' "$2" >"$STUBS/$1"; chmod +x "$STUBS/$1"; }
 field() { sed -n "s/^$1=//p" "$2" | head -n 1; }
 
@@ -90,15 +109,17 @@ world() {
 case "$1" in
   install) exit "${STUB_INSTALL_STATUS:-0}";;
   launch) name=""; prev=""; for a in "$@"; do [ "$prev" = --session-name ] && name="cao-$a"; prev="$a"; done
-    printf "%s\n%s-backup\n" "$name" "$name" >>"$TMPDIR/tmux.sessions"; exit "${STUB_LAUNCH_STATUS:-0}";;
+    printf "%s\n%s-backup\n" "$name" "$name" >>"$TMPDIR/tmux.sessions"
+    node "'"$ROOT"'/cao-writes-key.mjs" || exit 9
+    exit "${STUB_LAUNCH_STATUS:-0}";;
 esac; exit 0'
   stub cao-server 'port=""; while [ $# -gt 0 ]; do [ "$1" = --port ] && port="$2"; shift; done
 f="$TMPDIR/port.$port"
 [ -n "$STUB_SERVER_FAILS" ] && { echo "boom: cannot bind" >&2; exit 1; }
 [ -e "$f" ] && exit 1
-touch "$f"
-echo "$$ $(ps -o lstart= -p $$ | sed "s/^ *//; s/ *$//")" >>"$STUB_PIDS"
 if [ -n "$STUB_IGNORE_STOP" ]; then trap "" TERM; else trap "rm -f \"$f\"; exit 0" TERM; fi
+touch "$f"
+echo "$$ $(command -p ps -o lstart= -p $$ | sed "s/^ *//; s/ *$//")" >>"$STUB_PIDS"
 while :; do sleep 1 & wait $!; done'
   # tmux models session matching: "=name" is exact; a bare name is an exact
   # match, else a unique prefix match, else it fails. kill-session removes the
@@ -390,6 +411,217 @@ check "the server is a zombie before --down" is_zombie "$Z_PID"
 CAO_STOP_TIMEOUT=2 "$RUN_LOCAL" --down "$Z_DIR" >"$ROOT/z2.out" 2>&1; rz2=$?
 check "--down succeeded" test "$rz2" -eq 0
 check "the run directory was removed" test ! -e "$Z_DIR"
+
+# ---- startup interrupted between the server's launch and its record -----------------------------
+# A `ps` that, the first time run-local.sh asks it for a start time, either fails (so the start time is
+# never recorded), or makes a directory named server.pid (so the pid cannot be recorded next), or
+# signals the script. Every other call goes to the real ps.
+mkdir -p "$ROOT/psbin"
+cat >"$ROOT/psbin/ps" <<'PS'
+#!/bin/sh
+case "$*" in *lstart=*)
+  if [ ! -e "$TMPDIR/ps.once" ] && { [ -n "$STUB_PS_BREAK" ] || [ -n "$STUB_PS_SIGNAL" ]; }; then
+    : >"$TMPDIR/ps.once"
+    [ "$STUB_PS_BREAK" = start ] && exit 1
+    if [ "$STUB_PS_BREAK" = pid ]; then for d in "$TMPDIR"/cao-agui-run.*; do mkdir "$d/server.pid"; done; fi
+    if [ -n "$STUB_PS_SIGNAL" ]; then
+      n=0; while [ ! -s "$STUB_SCRIPT_PID_FILE" ] && [ "$n" -lt 50 ]; do n=$((n + 1)); sleep 0.1; done
+      kill -"$STUB_PS_SIGNAL" "$(cat "$STUB_SCRIPT_PID_FILE")"
+    fi
+  fi;;
+esac
+if [ -x /bin/ps ]; then exec /bin/ps "$@"; else exec /usr/bin/ps "$@"; fi
+PS
+chmod +x "$ROOT/psbin/ps"
+
+for broken in start pid; do
+  echo "== startup: recording the $broken fails after the server was launched; the server is stopped, nothing is left"
+  world; reset_home 2>/dev/null || { rm -rf "$HOME"; mkdir -p "$HOME"; }
+  PATH="$ROOT/psbin:$PATH" STUB_PS_BREAK="$broken" CAO_PORT=9898 "$RUN_LOCAL" >"$ROOT/ib.out" 2>&1; rib=$?
+  ib_pid="$(tail -n 1 "$STUB_PIDS" | cut -d ' ' -f 1)"
+  check "the run failed" test "$rib" -ne 0
+  check "the server this run launched is gone" pid_gone "$ib_pid"
+  check "its port is free again" test ! -e "$TMPDIR/port.9898"
+  check "no run directory is left behind" test -z "$(rundirs)"
+done
+
+# A job started with `&`, or under nohup, inherits SIGINT or SIGHUP as ignored, and a shell cannot trap a
+# signal that was ignored when it started. python3 puts the default handling back, then becomes the script
+# (same pid), so these cases behave as they do for a script started from a terminal.
+default_signals() {
+  exec python3 -c 'import os, signal, sys
+for s in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+    signal.signal(s, signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])' "$@"
+}
+for sig in INT TERM HUP; do
+  echo "== startup: SIG$sig arrives while the server is being handed over; it is held, then everything is stopped"
+  world; rm -rf "$HOME"; mkdir -p "$HOME"
+  : >"$ROOT/script.pid"
+  PATH="$ROOT/psbin:$PATH" STUB_PS_SIGNAL="$sig" STUB_SCRIPT_PID_FILE="$ROOT/script.pid" CAO_PORT=9898 default_signals "$RUN_LOCAL" >"$ROOT/is.out" 2>&1 &
+  echo $! >"$ROOT/script.pid"
+  wait "$!"; ris=$?
+  is_pid="$(tail -n 1 "$STUB_PIDS" | cut -d ' ' -f 1)"
+  check "the run ended with 130" test "$ris" -eq 130
+  check "the server it launched is gone" pid_gone "$is_pid"
+  check "its port is free again" test ! -e "$TMPDIR/port.9898"
+  check "no run directory is left behind" test -z "$(rundirs)"
+done
+
+# ---- the Claude Code setting that CAO's provider changes ($HOME/.claude/settings.json) ----------
+SETTINGS="$HOME/.claude/settings.json"
+KEYNAME=skipDangerousModePermissionPrompt
+HELPER="$SCRIPT_DIR/claude-skip-prompt.mjs"
+key_now() { node "$HELPER" key "$SETTINGS"; }
+reset_home() { rm -rf "$HOME"; mkdir -p "$HOME"; }
+up() { # up <port>: start a demo, set UP_DIR
+  CAO_PORT="$1" "$RUN_LOCAL" >"$ROOT/up.out" 2>&1; UP_RC=$?
+  UP_DIR="$(field RUN_DIR "$ROOT/up.out")"
+}
+down() { "$RUN_LOCAL" --down "$1" >"$ROOT/down.out" 2>&1; DOWN_RC=$?; }
+
+echo "== setting: no settings file before; the run says so, then --down removes the file CAO made"
+world; reset_home
+up 9898
+check "the run said it will change the setting" grep -q "note: CAO 2.5.5 and 2.6.0 set $KEYNAME in $SETTINGS" "$ROOT/up.out"
+check "CAO's launch created the file with the key true" test "$(key_now)" = true
+check "the record holds the key's state and not the file" test "$(cat "$UP_DIR/claude-setting.before")" = "{\"path\":\"$SETTINGS\",\"state\":\"no-file\"}"
+down "$UP_DIR"
+check "--down succeeded" test "$DOWN_RC" -eq 0
+check "it removed the settings file the demo created" test ! -e "$SETTINGS"
+check "the run directory is gone" test ! -e "$UP_DIR"
+
+echo "== setting: a file without the key; only the key goes, the rest stays, the mode stays"
+world; reset_home; mkdir -p "$HOME/.claude"
+printf '%s' '{"model":"haiku","env":{"A":"1"},"2":"x","1":"y"}' >"$SETTINGS"; chmod 640 "$SETTINGS"
+up 9898
+check "the key is true during the run" test "$(key_now)" = true
+cp "$SETTINGS" "$ROOT/during.json"
+down "$UP_DIR"
+check "--down succeeded" test "$DOWN_RC" -eq 0
+check "the file is what CAO left, minus the key, byte for byte" test "$(cat "$SETTINGS")" = "$(node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));delete s.skipDangerousModePermissionPrompt;process.stdout.write(JSON.stringify(s,null,2))' "$ROOT/during.json")"
+check "the key is gone" test "$(key_now)" = no-key
+check "the mode is kept" test "$(file_mode "$SETTINGS")" = 640
+check "the other settings are as before" test "$(node -e 'console.log(JSON.stringify(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))))' "$SETTINGS")" = '{"1":"y","2":"x","model":"haiku","env":{"A":"1"}}'
+check "no temp file was left in ~/.claude" test "$(ls -A "$HOME/.claude")" = settings.json
+
+echo "== setting: key true before; the file is not written at all"
+world; reset_home; mkdir -p "$HOME/.claude"
+printf '{\n    "model":   "haiku",\n    "%s": true\n}\n' "$KEYNAME" >"$SETTINGS"
+cp "$SETTINGS" "$ROOT/orig.json"; touch -t 200001010000 "$SETTINGS"; before_m="$(file_mode "$SETTINGS")"
+up 9898; down "$UP_DIR"
+check "--down succeeded" test "$DOWN_RC" -eq 0
+check "the file is byte for byte as it was" cmp -s "$SETTINGS" "$ROOT/orig.json"
+check "its modification time was not touched" test -n "$(find "$SETTINGS" ! -newermt '2001-01-01')"
+check "its mode is the same" test "$(file_mode "$SETTINGS")" = "$before_m"
+
+echo "== setting: key false before; it goes back to false"
+world; reset_home; mkdir -p "$HOME/.claude"
+printf '%s' "{\"$KEYNAME\":false,\"model\":\"haiku\"}" >"$SETTINGS"
+up 9898
+check "the key is true during the run" test "$(key_now)" = true
+down "$UP_DIR"
+check "--down succeeded" test "$DOWN_RC" -eq 0
+check "the key is false again" test "$(key_now)" = false
+check "the other setting is unchanged" test "$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).model)' "$SETTINGS")" = haiku
+
+echo "== setting: changes made during the run"
+world; reset_home; mkdir -p "$HOME/.claude"
+printf '%s' '{"model":"haiku"}' >"$SETTINGS"
+up 9898
+node -e 'const fs=require("fs"),f=process.argv[1],s=JSON.parse(fs.readFileSync(f,"utf8"));s.theme="dark";s.model="opus";fs.writeFileSync(f,JSON.stringify(s,null,2))' "$SETTINGS"
+down "$UP_DIR"
+check "a setting added and one changed during the run both stay, only the key goes" test "$(node -e 'console.log(JSON.stringify(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))))' "$SETTINGS")" = '{"model":"opus","theme":"dark"}'
+world; reset_home; mkdir -p "$HOME/.claude"
+printf '%s' '{"model":"haiku"}' >"$SETTINGS"
+up 9898
+node -e 'const fs=require("fs"),f=process.argv[1],s=JSON.parse(fs.readFileSync(f,"utf8"));s.skipDangerousModePermissionPrompt=false;fs.writeFileSync(f,JSON.stringify(s,null,2))' "$SETTINGS"
+cp "$SETTINGS" "$ROOT/user-set.json"
+down "$UP_DIR"
+check "a key the user set to false during the run is left as false" cmp -s "$SETTINGS" "$ROOT/user-set.json"
+world; reset_home; mkdir -p "$HOME/.claude"
+printf '%s' '{"model":"haiku"}' >"$SETTINGS"
+up 9898
+printf '%s' '{"model":"haiku"}' >"$SETTINGS"
+down "$UP_DIR"
+check "a key the user removed during the run is not put back" test "$(cat "$SETTINGS")" = '{"model":"haiku"}'
+
+echo "== setting: a file CAO would overwrite stops the demo before it starts"
+for bad in '{not json' '' '[1]'; do
+  world; reset_home; mkdir -p "$HOME/.claude"; printf '%s' "$bad" >"$SETTINGS"
+  up 9898
+  check "refused for '$bad'" test "$UP_RC" -ne 0
+  check "it says why" grep -q "would replace it with a file holding only $KEYNAME (CAO issue 1781)" "$ROOT/up.out"
+  check "the file was not touched" test "$(cat "$SETTINGS")" = "$bad"
+  check "no cao launch ran, no run directory or server is left" test -z "$(grep '^launch' "$TMPDIR/cao.calls")" -a -z "$(rundirs)" -a ! -e "$TMPDIR/port.9898"
+done
+world; reset_home; mkdir -p "$HOME/.claude"; printf '{}' >"$SETTINGS"; chmod 000 "$SETTINGS"
+up 9898
+chmod 600 "$SETTINGS"
+check "an unreadable file is refused too" test "$UP_RC" -ne 0 -a -z "$(rundirs)"
+
+echo "== setting: the file becomes invalid during the run; --down leaves it, says how to fix it, keeps the run"
+world; reset_home; mkdir -p "$HOME/.claude"; printf '%s' '{"model":"haiku"}' >"$SETTINGS"
+up 9898
+printf '%s' '{broken' >"$SETTINGS"
+down "$UP_DIR"
+check "--down failed" test "$DOWN_RC" -ne 0
+check "the file is untouched" test "$(cat "$SETTINGS")" = '{broken'
+check "it prints the one line to fix by hand" grep -q "delete the line \"$KEYNAME\": true from $SETTINGS" "$ROOT/down.out"
+check "it says how to retry" grep -qF -- "--down $UP_DIR' again" "$ROOT/down.out"
+check "the server is stopped but the run directory is kept" test -d "$UP_DIR" -a ! -e "$TMPDIR/port.9898"
+printf '%s' "{\"model\":\"haiku\",\"$KEYNAME\":true}" >"$SETTINGS"
+down "$UP_DIR"
+check "once the file is valid --down finishes and removes the key" test "$DOWN_RC" -eq 0 -a "$(key_now)" = no-key -a ! -e "$UP_DIR"
+
+echo "== setting: a run that fails to start puts the setting back"
+world; reset_home; mkdir -p "$HOME/.claude"; printf '%s' '{"model":"haiku"}' >"$SETTINGS"
+CAO_PORT=9898 STUB_INSTALL_STATUS=3 "$RUN_LOCAL" >"$ROOT/fail.out" 2>&1
+check "the setting file has no key" test "$(key_now)" = no-key
+check "its other content is unchanged" test "$(node -e 'console.log(JSON.stringify(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))))' "$SETTINGS")" = '{"model":"haiku"}'
+world; reset_home
+CAO_PORT=9898 STUB_LAUNCH_STATUS=1 "$RUN_LOCAL" >"$ROOT/fail2.out" 2>&1
+check "a failed launch that already wrote the key leaves no settings file behind" test ! -e "$SETTINGS"
+
+echo "== setting: two demos at once"
+world; reset_home; mkdir -p "$HOME/.claude"; printf '%s' '{"model":"haiku"}' >"$SETTINGS"
+up 9898; D1="$UP_DIR"
+up 9899; D2="$UP_DIR"
+check "the second demo saw the key already true" grep -q '"raw":"true"' "$D2/claude-setting.before"
+down "$D1"
+check "the first demo stopped, and the key is still true for the second" test "$DOWN_RC" -eq 0 -a "$(key_now)" = true
+check "it said another demo will put it back" grep -q "another demo is still running" "$ROOT/down.out"
+check "the second demo now holds the original state" grep -q '"state":"no-key"' "$D2/claude-setting.before"
+down "$D2"
+check "the second demo's stop puts it back" test "$DOWN_RC" -eq 0 -a "$(key_now)" = no-key
+check "the settings are as before" test "$(cat "$SETTINGS" | tr -d ' \n')" = '{"model":"haiku"}'
+world; reset_home; mkdir -p "$HOME/.claude"; printf '%s' '{"model":"haiku"}' >"$SETTINGS"
+up 9898; D1="$UP_DIR"
+up 9899; D2="$UP_DIR"
+down "$D2"
+check "the later demo stops first: the key stays for the first" test "$DOWN_RC" -eq 0 -a "$(key_now)" = true
+down "$D1"
+check "the first demo's stop puts it back" test "$DOWN_RC" -eq 0 -a "$(key_now)" = no-key
+world; reset_home; mkdir -p "$HOME/.claude"; printf '%s' "{\"$KEYNAME\":false}" >"$SETTINGS"
+up 9898; D1="$UP_DIR"
+up 9899; D2="$UP_DIR"
+down "$D1"; down "$D2"
+check "the original value false comes back after two demos" test "$(key_now)" = false
+world; reset_home; mkdir -p "$HOME/.claude"; printf '%s' "{\"$KEYNAME\":true,\"model\":\"haiku\"}" >"$SETTINGS"
+up 9898; D1="$UP_DIR"
+up 9899; D2="$UP_DIR"
+down "$D1"; down "$D2"
+check "a key that was true stays true after two demos" test "$(key_now)" = true
+
+echo "== setting: an older run directory with no record is torn down as before"
+world; reset_home; mkdir -p "$HOME/.claude"; printf '%s' "{\"$KEYNAME\":true}" >"$SETTINGS"
+up 9898
+rm -f "$UP_DIR/claude-setting.before"
+down "$UP_DIR"
+check "--down succeeded and left the setting alone" test "$DOWN_RC" -eq 0 -a "$(key_now)" = true -a ! -e "$UP_DIR"
+
+echo "== setting: the real HOME was never used"
+check "HOME in this test is the fixture" test "$HOME" = "$ROOT/home"
 
 if [ "$FAILS" -eq 0 ]; then echo "RESULT: PASS all"; else echo "RESULT: FAIL $FAILS"; fi
 [ "$FAILS" -eq 0 ]

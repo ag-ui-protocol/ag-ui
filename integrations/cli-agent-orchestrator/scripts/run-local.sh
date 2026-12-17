@@ -15,6 +15,16 @@
 #   CAO_PORT   default 9898. Loopback only: cao-server has no authentication.
 #   PORT       used when CAO_PORT is not set, as the Dojo scripts do.
 #
+# The demo can change one setting of yours. CAO 2.5.5 and 2.6.0 write
+# "skipDangerousModePermissionPrompt": true into ~/.claude/settings.json every time they launch
+# Claude Code, whatever the permission mode (this demo uses the default one). Before CAO starts,
+# this script records what that one key was (claude-skip-prompt.mjs; it keeps the key and nothing
+# else of the file). --down restores it when the key is true at that moment and was not true
+# before, so a true that you or Claude Code added during the run is undone too. It leaves the rest
+# of the file as it is at that moment. If it can't, it says so and prints the one line to fix.
+# CAO issue 1781 (https://github.com/awslabs/cli-agent-orchestrator/issues/1781) is about this write;
+# a CAO that writes the key only with --dangerously-skip-permissions would not touch the file here.
+#
 # Written for bash 3.2, which is what macOS ships.
 set -euo pipefail
 
@@ -24,6 +34,8 @@ PORT="${CAO_PORT:-${PORT:-9898}}"
 PROFILE="agui-approver"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROFILE_FILE="$SCRIPT_DIR/../agui-approver.md"
+SETTING_HELPER="$SCRIPT_DIR/claude-skip-prompt.mjs"
+CLAUDE_SETTINGS="${HOME:-}/.claude/settings.json"   # where CAO 2.5.5 and 2.6.0 write the key
 TMP_ROOT="${TMPDIR:-/tmp}"
 TMP_ROOT="${TMP_ROOT%/}"
 START_TIMEOUT="${CAO_START_TIMEOUT:-60}"   # seconds to wait for cao-server /health
@@ -55,12 +67,45 @@ running() {
   [ "${state#Z}" = "$state" ]
 }
 
+# Put back the one Claude Code setting this run's CAO changed (see the top of this file). Returns 1 if
+# it could not, after saying why and how to fix it by hand; the caller then keeps the run dir, so
+# this can be retried with --down once the file is readable.
+#
+# If another demo is still running, this one leaves the key to it: the other demo puts it back when
+# it stops, and gets this run's "before" if it recorded the key after this run changed it. A run
+# counts as running while its server is ours and it is not itself stopping.
+restore_setting() {
+  rec="$1/claude-setting.before"
+  [ -f "$rec" ] || return 0
+  others=0
+  for other in "$(dirname "$1")"/cao-agui-run.*; do
+    [ "$other" != "$1" ] && [ -f "$other/.cao-agui-run" ] && [ ! -L "$other" ] && [ -O "$other" ] || continue
+    [ -f "$other/claude-setting.before" ] && [ ! -e "$other/stopping" ] || continue
+    opid="$(cat "$other/server.pid" 2>/dev/null || true)"
+    [ -n "$opid" ] && running "$opid" && is_our_server "$opid" "$other" || continue
+    others=1
+    node "$SETTING_HELPER" handover "$rec" "$other/claude-setting.before" || true
+  done
+  if [ "$others" -eq 1 ]; then
+    echo "run-local: another demo is still running; it puts skipDangerousModePermissionPrompt back when it stops"
+    return 0
+  fi
+  if msg="$(node "$SETTING_HELPER" restore "$rec" 2>&1)"; then
+    [ -z "$msg" ] || echo "run-local: $msg"
+    return 0
+  fi
+  echo "run-local: could not put skipDangerousModePermissionPrompt back: $msg" >&2
+  echo "run-local: fix the file, then run '$0 --down $1' again; run dir $1 kept" >&2
+  return 1
+}
+
 # Stop exactly what run dir $1 recorded: its tmux session and its server, then
 # remove the run dir (which holds the workdir). If the server does not exit in time, keep the run dir (and its pid
 # file) and return 1, so the stop can be retried.
 stop_run() {
   dir="$1"
   [ -f "$dir/.cao-agui-run" ] && [ ! -L "$dir" ] && [ -O "$dir" ] || die "$dir is not a run directory made by this script"
+  : >"$dir/stopping"
   session="$(cat "$dir/session" 2>/dev/null || true)"
   if [ -n "$session" ]; then
     # `cao shutdown` has no timeout of its own, so give it a deadline and move
@@ -84,6 +129,7 @@ stop_run() {
       return 1
     fi
   fi
+  restore_setting "$dir" || return 1
   # The agent's work dir lives inside the run dir, so this removes it too.
   rm -rf "$dir"
 }
@@ -96,10 +142,11 @@ if [ "${1:-}" = "--down" ]; then
 fi
 [ $# -eq 0 ] || die "unknown argument: $1 (use --down RUN_DIR to tear down)"
 
-for cmd in cao cao-server tmux claude curl; do
+for cmd in cao cao-server tmux claude curl node; do
   command -v "$cmd" >/dev/null 2>&1 || die "'$cmd' is not on PATH (see the README prerequisites)"
 done
 [ -f "$PROFILE_FILE" ] || die "profile not found at $PROFILE_FILE"
+[ -n "${HOME:-}" ] || die "HOME is not set"
 case "$PORT" in "" | *[!0-9]*) die "CAO_PORT must be a number" ;; esac
 
 # Refuse a taken port: curl exits 7 when nothing is listening.
@@ -119,10 +166,22 @@ export CAO_HOME_DIR="$RUN_DIR/home" CAO_API_HOST=127.0.0.1 CAO_API_PORT="$PORT"
 # On failure, stop what this run started (bounded, same as --down), keep the
 # original error status, and print the server log, which goes with the run dir.
 OK=0
+# The server this run started, until the run directory records it (see where it is launched). Until
+# then this shell is the only thing that knows the server exists, so on_exit stops it by pid. That is
+# safe because it is this shell's own child: its pid cannot be reused before the shell reaps it.
+SERVER_PID=""
+HANDED_OVER=0
+INTERRUPTED=""
 on_exit() {
   status=$?
   if [ "$OK" -ne 1 ]; then
     echo "run-local: failed, undoing what this run started" >&2
+    if [ -n "$SERVER_PID" ] && [ "$HANDED_OVER" -ne 1 ]; then
+      kill "$SERVER_PID" 2>/dev/null || true
+      i=0
+      while running "$SERVER_PID" && [ "$i" -lt "$STOP_TIMEOUT" ]; do i=$((i + 1)); sleep 1; done
+      if running "$SERVER_PID"; then kill -9 "$SERVER_PID" 2>/dev/null || true; fi
+    fi
     if [ -s "$RUN_DIR/server.log" ]; then
       echo "run-local: last lines of the cao-server log:" >&2
       tail -n 20 "$RUN_DIR/server.log" >&2 || true
@@ -138,12 +197,25 @@ on_exit() {
   exit "$status"
 }
 trap on_exit EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT TERM HUP
+
+# Record the one setting that CAO 2.5.5 and 2.6.0 are about to write, before anything starts.
+node "$SETTING_HELPER" record "$CLAUDE_SETTINGS" "$RUN_DIR/claude-setting.before" || exit 1
+echo "note: CAO 2.5.5 and 2.6.0 set skipDangerousModePermissionPrompt in $CLAUDE_SETTINGS; --down sets it back if it is true then and was not true before"
 
 echo "starting cao-server at $BASE (run dir: $RUN_DIR)"
+# Hand the server over to the run directory: its start time first, then its pid, so a pid file always
+# comes with the start time that --down checks it against (a pid with no start time is refused as not
+# ours, and the server it names would be left running). Interrupts are held until both are written;
+# a failure in between is cleaned up by on_exit through SERVER_PID.
+trap 'INTERRUPTED=130' INT TERM HUP
 CAO_AGUI_ENABLED=1 nohup cao-server --host 127.0.0.1 --port "$PORT" >"$RUN_DIR/server.log" 2>&1 &
-echo $! >"$RUN_DIR/server.pid"
-proc_start "$!" >"$RUN_DIR/server.start"
+SERVER_PID=$!
+proc_start "$SERVER_PID" >"$RUN_DIR/server.start"
+echo "$SERVER_PID" >"$RUN_DIR/server.pid"
+HANDED_OVER=1
+trap 'exit 130' INT TERM HUP
+[ -z "$INTERRUPTED" ] || exit "$INTERRUPTED"
 i=0
 until server_up && sleep 1 && kill -0 "$(cat "$RUN_DIR/server.pid")" 2>/dev/null; do
   kill -0 "$(cat "$RUN_DIR/server.pid")" 2>/dev/null || die "cao-server exited at startup (port $PORT taken?)"
