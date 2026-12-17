@@ -165,4 +165,40 @@ final class ToolExecutionResultTests: XCTestCase {
         XCTAssertTrue(result.success)
         XCTAssertEqual(result.result, largeData)
     }
+
+    // MARK: - Response content
+
+    func testContentDefaultsToNil() {
+        XCTAssertNil(ToolExecutionResult.success().content)
+        XCTAssertNil(ToolExecutionResult.failure(message: "x").content)
+        XCTAssertNil(ToolExecutionResult(success: true, result: nil, message: "m").content)
+    }
+
+    func testSuccessWithEmptyContentIsSentAsEmpty() {
+        // Given: a UI-only tool reporting success with nothing to say
+        let result = ToolExecutionResult.success(content: "")
+
+        // Then: the response content is exactly empty, not the "true" fallback
+        XCTAssertTrue(result.success)
+        XCTAssertEqual(result.content, "")
+        XCTAssertEqual(result.responseContent, "")
+    }
+
+    func testContentTakesPrecedenceOverDataAndMessage() {
+        let result = ToolExecutionResult(
+            success: true,
+            result: Data(#"{"a":1}"#.utf8),
+            message: "done",
+            content: "exact"
+        )
+        XCTAssertEqual(result.responseContent, "exact")
+    }
+
+    func testResponseContentFallbackOrderIsUnchanged() {
+        // Data first, then message, then "true"/"false"
+        XCTAssertEqual(ToolExecutionResult.success(result: Data(#"{"a":1}"#.utf8), message: "m").responseContent, #"{"a":1}"#)
+        XCTAssertEqual(ToolExecutionResult.success(message: "m").responseContent, "m")
+        XCTAssertEqual(ToolExecutionResult.success().responseContent, "true")
+        XCTAssertEqual(ToolExecutionResult(success: false).responseContent, "false")
+    }
 }

@@ -9,7 +9,9 @@ import Foundation
 /// `ToolExecutionManager` acts as middleware in the event pipeline:
 /// - All events from the upstream source are forwarded unchanged.
 /// - Tool call events (`ToolCallStartEvent`, `ToolCallArgsEvent`, `ToolCallEndEvent`) are
-///   intercepted and used to drive tool execution.
+///   intercepted and used to drive tool execution — but only for tools registered in the
+///   ``ToolRegistry``. Calls to any other tool are the agent's own (server-side) tools and
+///   are left alone: they are forwarded like every other event and never executed here.
 /// - Tool execution happens concurrently with event forwarding.
 /// - Execution lifecycle notifications are published via `executionEvents`.
 ///
@@ -142,6 +144,12 @@ public actor ToolExecutionManager {
     private func handleEvent(_ event: any AGUIEvent, threadId: String?, runId: String?) async {
         switch event {
         case let e as ToolCallStartEvent:
+            // Only calls to tools this client registered are client-side (frontend) tools.
+            // Any other name belongs to a tool the agent runs itself (a backend tool, whose
+            // result arrives as TOOL_CALL_RESULT): ignore it entirely — no buffering, no
+            // execution, no lifecycle event and no response sent back to the agent.
+            // Its ARGS/END events are then ignored too, because nothing is buffered for its id.
+            guard await toolRegistry.isToolRegistered(toolName: e.toolCallName) else { return }
             toolCallBuffer[e.toolCallId] = ToolCallBuilder(id: e.toolCallId, name: e.toolCallName)
             eventsContinuation?.yield(.started(toolCallId: e.toolCallId, toolName: e.toolCallName))
 
@@ -182,18 +190,9 @@ public actor ToolExecutionManager {
                 let result = try await toolRegistry.execute(context: context)
                 await handler.recordSuccess()
 
-                let content: String
-                if let data = result.result, let decoded = String(data: data, encoding: .utf8), !decoded.isEmpty {
-                    content = decoded
-                } else if let msg = result.message, !msg.isEmpty {
-                    content = msg
-                } else {
-                    content = result.success ? "true" : "false"
-                }
-
                 let toolMessage = ToolMessage(
                     id: "msg_\(UUID().uuidString)",
-                    content: content,
+                    content: result.responseContent,
                     toolCallId: toolCallId
                 )
                 // Issue 26: surface delivery failures instead of silently discarding them.

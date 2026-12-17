@@ -49,20 +49,32 @@ public struct ToolExecutionResult: Sendable, Equatable {
     /// For failed executions, this typically contains an error message.
     public let message: String?
 
+    /// The exact content of the tool message sent back to the agent, when set.
+    ///
+    /// When `nil` (the default), the content is derived as before: the UTF-8 `result`
+    /// data, else `message`, else `"true"`/`"false"`. Set it to control the content
+    /// verbatim — including an empty string, which some agents treat as
+    /// "the tool ran and has nothing to report" (for example, a UI-only tool that
+    /// rendered a chart).
+    public let content: String?
+
     /// Creates a new tool execution result.
     ///
     /// - Parameters:
     ///   - success: Whether the execution was successful
     ///   - result: Optional result data (typically JSON)
     ///   - message: Optional human-readable message
+    ///   - content: Optional exact tool-message content; see ``content``
     public init(
         success: Bool,
         result: Data? = nil,
-        message: String? = nil
+        message: String? = nil,
+        content: String? = nil
     ) {
         self.success = success
         self.result = result
         self.message = message
+        self.content = content
     }
 
     /// Creates a successful execution result.
@@ -76,6 +88,32 @@ public struct ToolExecutionResult: Sendable, Equatable {
         message: String? = nil
     ) -> ToolExecutionResult {
         ToolExecutionResult(success: true, result: result, message: message)
+    }
+
+    /// Creates a successful execution result whose tool-message content is exactly `content`.
+    ///
+    /// ```swift
+    /// // A UI-only tool: report success with an empty result, as web clients do.
+    /// return .success(content: "")
+    /// ```
+    ///
+    /// - Parameter content: The content sent back to the agent, verbatim (may be empty).
+    /// - Returns: A successful execution result
+    public static func success(content: String) -> ToolExecutionResult {
+        ToolExecutionResult(success: true, content: content)
+    }
+
+    /// The content of the tool message to send back to the agent for this result.
+    ///
+    /// ``content`` when set; otherwise the UTF-8 `result` data, then `message`,
+    /// then `"true"` or `"false"`.
+    public var responseContent: String {
+        if let content { return content }
+        if let data = result, let decoded = String(data: data, encoding: .utf8), !decoded.isEmpty {
+            return decoded
+        }
+        if let message, !message.isEmpty { return message }
+        return success ? "true" : "false"
     }
 
     /// Creates a failed execution result.

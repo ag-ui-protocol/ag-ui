@@ -396,7 +396,9 @@ final class ToolExecutionManagerTests: XCTestCase {
 
     // MARK: - Feature: Failure path
 
-    func test_processEventStream_toolNotFound_sendsErrorResponse() async throws {
+    /// A call to a tool this client didn't register is the agent's own (server-side) tool:
+    /// it must not be executed and no response may be sent for it.
+    func test_processEventStream_unregisteredTool_sendsNoResponse() async throws {
         // Given: no tools registered
         let registry = DefaultToolRegistry()
         let handler = CapturingResponseHandler()
@@ -410,14 +412,41 @@ final class ToolExecutionManagerTests: XCTestCase {
             )
         )
 
-        // Then: one error response sent for the missing tool
+        // Then: nothing is sent back for a tool the client doesn't own
         let messages = await handler.sentMessages
-        XCTAssertEqual(messages.count, 1)
-        XCTAssertEqual(messages[0].toolCallId, "c1")
-        XCTAssertTrue(
-            messages[0].content.hasPrefix("Error:"),
-            "Expected error message, got: \(messages[0].content)"
+        XCTAssertTrue(messages.isEmpty, "Expected no response, got: \(messages)")
+        let active = await manager.activeExecutionCount()
+        XCTAssertEqual(active, 0)
+    }
+
+    /// In a run that mixes a server-side tool call with a registered client-side tool call,
+    /// only the registered tool is executed and answered.
+    func test_processEventStream_mixedCalls_onlyRegisteredToolExecuted() async throws {
+        // Given: only "chart" is registered; "aggregate" is a server-side tool
+        let registry = DefaultToolRegistry()
+        let executor = CapturingToolExecutor(name: "chart")
+        try await registry.register(executor: executor)
+        let handler = CapturingResponseHandler()
+        let manager = makeManager(registry: registry, responseHandler: handler)
+
+        // When
+        let events = try await drain(
+            await manager.processEventStream(
+                makeStream(
+                    toolCallEvents(id: "server1", name: "aggregate", args: #"{"by":"status"}"#)
+                        + [ToolCallResultEvent(messageId: "m1", toolCallId: "server1", content: "{}")]
+                        + toolCallEvents(id: "client1", name: "chart", args: #"{"title":"T"}"#)
+                ),
+                threadId: "t1", runId: "r1"
+            )
         )
+
+        // Then: every event is forwarded, the client tool ran once, only it was answered
+        XCTAssertEqual(events.count, 7)
+        let count = await executor.executionCount
+        XCTAssertEqual(count, 1)
+        let messages = await handler.sentMessages
+        XCTAssertEqual(messages.map(\.toolCallId), ["client1"])
     }
 
     func test_processEventStream_toolNotFound_streamCompletesNormally() async throws {
@@ -459,6 +488,55 @@ final class ToolExecutionManagerTests: XCTestCase {
             messages[0].content.hasPrefix("Error:"),
             "Expected error message, got: \(messages[0].content)"
         )
+    }
+
+    // MARK: - Feature: Result content
+
+    /// `.success(content: "")` sends an empty tool message, not the "true" fallback.
+    func test_processEventStream_resultContent_isSentVerbatim() async throws {
+        // Given
+        let registry = DefaultToolRegistry()
+        let executor = CapturingToolExecutor(name: "chart")
+        await executor.setResult(.success(content: ""))
+        try await registry.register(executor: executor)
+        let handler = CapturingResponseHandler()
+        let manager = makeManager(registry: registry, responseHandler: handler)
+
+        // When
+        try await drain(
+            await manager.processEventStream(
+                makeStream(toolCallEvents(id: "c1", name: "chart")),
+                threadId: nil, runId: nil
+            )
+        )
+
+        // Then
+        let messages = await handler.sentMessages
+        XCTAssertEqual(messages.count, 1)
+        XCTAssertEqual(messages[0].content, "")
+    }
+
+    /// Without explicit content, the existing fallback ("true" for a bare success) is unchanged.
+    func test_processEventStream_noResultContent_keepsFallback() async throws {
+        // Given
+        let registry = DefaultToolRegistry()
+        let executor = CapturingToolExecutor(name: "tool")
+        await executor.setResult(.success())
+        try await registry.register(executor: executor)
+        let handler = CapturingResponseHandler()
+        let manager = makeManager(registry: registry, responseHandler: handler)
+
+        // When
+        try await drain(
+            await manager.processEventStream(
+                makeStream(toolCallEvents(id: "c1", name: "tool")),
+                threadId: nil, runId: nil
+            )
+        )
+
+        // Then
+        let messages = await handler.sentMessages
+        XCTAssertEqual(messages.first?.content, "true")
     }
 
     // MARK: - Feature: Execution events stream
@@ -513,10 +591,13 @@ final class ToolExecutionManagerTests: XCTestCase {
         }
     }
 
-    /// A failed tool call (tool not found = immediate fail) emits .started → .executing → .failed.
+    /// A failed tool call (non-retryable error = immediate fail) emits .started → .executing → .failed.
     func test_executionEvents_failedTool_emitsStartedExecutingFailed() async throws {
-        // Given: no tools registered → ToolRegistryError.toolNotFound → immediate fail (not retryable)
+        // Given: a registered tool that fails validation → immediate fail (not retryable)
         let registry = DefaultToolRegistry()
+        let executor = CapturingToolExecutor(name: "missing")
+        await executor.setError(ToolExecutionError.validationFailed(message: "bad args"))
+        try await registry.register(executor: executor)
         let manager = makeManager(registry: registry)
 
         let execEventsStream = await manager.executionEvents
