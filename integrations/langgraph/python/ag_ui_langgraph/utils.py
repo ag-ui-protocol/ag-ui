@@ -902,13 +902,29 @@ def langchain_messages_to_agui(messages: List[BaseMessage]) -> List[AGUIMessage]
             # streaming-event ordering), so a client with no persistent
             # checkpoint can round-trip them back to the model.
             if isinstance(message.content, list):
+                # Blocks that share a provider id are parts of one reasoning
+                # item, such as the summary parts of an OpenAI reasoning item
+                # when each part has its own block. Two messages cannot share
+                # an id, so the parts become one message, joined the way
+                # _reasoning_block_summary_text joins the parts of one block.
+                reasoning_by_id: Dict[str, AGUIReasoningMessage] = {}
                 for index, block in enumerate(message.content):
                     if isinstance(block, dict) and block.get("type") == "reasoning":
                         reasoning_msg = _reasoning_block_to_agui_message(
                             block, str(message.id), index
                         )
-                        if reasoning_msg is not None:
+                        if reasoning_msg is None:
+                            continue
+                        existing = reasoning_by_id.get(reasoning_msg.id)
+                        if existing is None:
+                            reasoning_by_id[reasoning_msg.id] = reasoning_msg
                             agui_messages.append(reasoning_msg)
+                            continue
+                        existing.content = "\n".join(
+                            filter(None, [existing.content, reasoning_msg.content])
+                        )
+                        if reasoning_msg.encrypted_value:
+                            existing.encrypted_value = reasoning_msg.encrypted_value
 
             tool_calls = None
             if message.tool_calls:
@@ -1791,9 +1807,11 @@ def resolve_reasoning_content(chunk: Any) -> LangGraphReasoning | None:
         # id — the id the snapshot converter
         # (_reasoning_block_to_agui_message) emits for the same block;
         # handle_reasoning_event stashes the id without opening a message, so
-        # summary-less (store=true) items still render nothing. Only the
-        # first summary part takes the id: later parts belong to the same
-        # item, and reusing its id would mint two messages with one id.
+        # summary-less (store=true) items still render nothing. A part with
+        # neither text nor id is surfaced too: a chunk that is not reasoning
+        # closes the open reasoning message, which an earlier part of the same
+        # item may have opened. Only the first summary part takes the id,
+        # since later parts continue that message.
         if block_type == "reasoning" and isinstance(block.get("summary"), list):
             summaries = block["summary"]
             if not summaries and block.get("id"):
@@ -1805,15 +1823,15 @@ def resolve_reasoning_content(chunk: Any) -> LangGraphReasoning | None:
                 )
             if summaries and isinstance(summaries[0], dict):
                 data = summaries[0]
-                if data.get("text") or block.get("id"):
-                    result = LangGraphReasoning(
-                        type="text",
-                        text=data.get("text") or "",
-                        index=data.get("index", 0)
-                    )
-                    if block.get("id") and data.get("index", 0) == 0:
-                        result["id"] = str(block["id"])
-                    return result
+                result = LangGraphReasoning(
+                    type="text",
+                    text=data.get("text") or "",
+                    index=data.get("index", 0),
+                    summary_part=True,
+                )
+                if block.get("id") and data.get("index", 0) == 0:
+                    result["id"] = str(block["id"])
+                return result
 
         # Bedrock Converse API format: { type: "reasoning_content", reasoning_content: { type: "text", text: "..." } }
         if block_type == "reasoning_content" and isinstance(block.get("reasoning_content"), dict):
@@ -1825,19 +1843,21 @@ def resolve_reasoning_content(chunk: Any) -> LangGraphReasoning | None:
                     index=inner.get("index", 0)
                 )
 
-    # OpenAI legacy format via additional_kwargs
+    # OpenAI legacy format via additional_kwargs. A part without text, from
+    # the summary_part.added event, is surfaced for the same reason as above.
     additional_kwargs = _dual_get(chunk, "additional_kwargs")
     if isinstance(additional_kwargs, dict):
         reasoning = additional_kwargs.get("reasoning", {})
         summary = reasoning.get("summary", []) if isinstance(reasoning, dict) else []
         if summary:
             data = summary[0]
-            if not data or not data.get("text"):
+            if not isinstance(data, dict):
                 return None
             return LangGraphReasoning(
                 type="text",
-                text=data["text"],
-                index=data.get("index", 0)
+                text=data.get("text") or "",
+                index=data.get("index", 0),
+                summary_part=True,
             )
 
         # DeepSeek / Qwen / xAI format: additional_kwargs.reasoning_content is a string
