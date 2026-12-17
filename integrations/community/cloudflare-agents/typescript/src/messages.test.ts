@@ -5,6 +5,7 @@ import {
   CANCELLED,
   INTERRUPTED,
   REJECTED,
+  approvalResponseSchema,
   convertMessages,
   toModelMessages,
 } from "./messages";
@@ -388,12 +389,195 @@ describe("convertMessages: open tool calls", () => {
     ]);
   });
 
-  it("rejects a payload that is not a decision", () => {
+  it.each([
+    ["a bare value", { chosen_label: "Mon 10:00" }],
+    ["a value without a decision", { value: { chosen_label: "Mon 10:00" } }],
+    ["a string", "yes"],
+    ["null", null],
+    ["an approved that is not a boolean", { approved: "false" }],
+    ["a misspelled decision", { aproved: false }],
+  ])("refuses %s as an answer", (_name, payload) => {
+    const result = convertMessages(paused, { resume: [{ interruptId: "tc1", status: "resolved", payload }] });
+    expect(result.resumeErrors).toEqual(['Resume for interrupt "tc1" needs a payload of { approved: boolean }.']);
+    expect(result.resumed).toEqual([]);
+  });
+
+  it("refuses a resolved answer without a payload", () => {
+    const result = convertMessages(paused, { resume: [{ interruptId: "tc1", status: "resolved" }] });
+    expect(result.resumeErrors).toEqual(['Resume for interrupt "tc1" needs a payload of { approved: boolean }.']);
+    expect(result.resumed).toEqual([]);
+  });
+
+  it("keeps the value sent beside an approval, with the call's tool", () => {
+    const value = { chosen_label: "Mon 10:00" };
     const result = convertMessages(paused, {
-      resume: [{ interruptId: "tc1", status: "resolved", payload: { yes: 1 } }],
+      resume: [{ interruptId: "tc1", status: "resolved", payload: { approved: true, value } }],
     });
-    expect(result.resumeErrors).toEqual([
-      'Resume for interrupt "tc1" needs a payload of { approved: boolean }.',
+    expect(result.resumeErrors).toEqual([]);
+    expect(result.resumed).toEqual(["tc1"]);
+    expect(result.answers).toEqual(new Map([["tc1", { toolName: "issue_refund", value }]]));
+  });
+
+  it("records an approval that carries no value", () => {
+    const result = convertMessages(paused, { resume: [approve] });
+    expect(result.answers).toEqual(new Map([["tc1", { toolName: "issue_refund" }]]));
+    expect("value" in result.answers.get("tc1")!).toBe(false);
+  });
+
+  it("keeps no value for a denied call", () => {
+    const result = convertMessages(paused, {
+      resume: [{ interruptId: "tc1", status: "resolved", payload: { approved: false, value: { chosen_label: "x" } } }],
+    });
+    expect(result.resumed).toEqual(["tc1"]);
+    expect(result.answers).toEqual(new Map());
+    expect(result.denials).toEqual(new Map([["tc1", REJECTED]]));
+  });
+});
+
+describe("approvalResponseSchema", () => {
+  /** Follows a local `$ref` (a JSON Pointer) from the schema's root. */
+  const resolve = (root: unknown, ref: string) =>
+    ref
+      .replace(/^#/, "")
+      .split("/")
+      .slice(1)
+      .map((token) => token.replace(/~1/g, "/").replace(/~0/g, "~"))
+      .reduce((node: any, token) => node?.[token], root);
+
+  it("keeps a value schema's references pointing at its own definitions", () => {
+    const schema: any = approvalResponseSchema({
+      $ref: "#/definitions/Slot",
+      definitions: { Slot: { type: "string" } },
+    });
+
+    expect(resolve(schema, schema.anyOf[1].properties.value.$ref)).toEqual({ type: "string" });
+  });
+
+  it("applies the value schema only to an approval, so a denial may carry any value", () => {
+    const schema: any = approvalResponseSchema({ type: "string" });
+
+    expect(schema.properties).toEqual({ approved: { type: "boolean" } });
+    expect(schema.anyOf).toEqual([
+      { properties: { approved: { enum: [false] } } },
+      { properties: { approved: { enum: [true] }, value: { type: "string" } }, required: ["value"] },
     ]);
+  });
+
+  it("asks for the value in words every draft from 4 on knows", () => {
+    // A draft-4 or draft-6 validator, reduced to the keywords those drafts
+    // define. It skips the ones it does not know, `if` and `then` among them.
+    const accepts = (schema: any, data: any): boolean => {
+      const isObject = typeof data === "object" && data !== null && !Array.isArray(data);
+      if (schema.type === "object" && !isObject) return false;
+      if (schema.type === "string" && typeof data !== "string") return false;
+      if (schema.type === "boolean" && typeof data !== "boolean") return false;
+      if (schema.enum && !schema.enum.includes(data)) return false;
+      if (isObject && schema.required?.some((key: string) => !(key in data))) return false;
+      if (isObject && Object.entries(schema.properties ?? {}).some(([key, sub]) => key in data && !accepts(sub, data[key]))) {
+        return false;
+      }
+      if (schema.anyOf && !schema.anyOf.some((sub: unknown) => accepts(sub, data))) return false;
+      return true;
+    };
+    const draft6 = "http://json-schema.org/draft-06/schema#";
+    const schema: any = approvalResponseSchema({ $schema: draft6, type: "string" });
+
+    expect(schema.$schema).toBe(draft6);
+    expect(accepts(schema, { approved: true, value: "Mon 10:00" })).toBe(true);
+    expect(accepts(schema, { approved: true })).toBe(false);
+    expect(accepts(schema, { approved: true, value: 10 })).toBe(false);
+    expect(accepts(schema, { approved: false })).toBe(true);
+    expect(accepts(schema, { approved: false, value: 10 })).toBe(true);
+    expect(accepts(schema, { value: "Mon 10:00" })).toBe(false);
+  });
+
+  it("declares the value schema's dialect on the response schema", () => {
+    const draft7 = "http://json-schema.org/draft-07/schema#";
+    const schema: any = approvalResponseSchema({ $schema: draft7, type: "string" });
+
+    expect(schema.$schema).toBe(draft7);
+    expect(schema.anyOf[1].properties.value).toEqual({ type: "string" });
+  });
+
+  it("moves the references inside draft-7 dependencies", () => {
+    const schema: any = approvalResponseSchema({
+      type: "object",
+      dependencies: { default: { $ref: "#/definitions/Slot" } },
+      definitions: { Slot: { type: "string" } },
+    });
+
+    expect(resolve(schema, schema.anyOf[1].properties.value.dependencies.default.$ref)).toEqual({ type: "string" });
+  });
+
+  it("leaves the references inside a value schema with its own $id as they are", () => {
+    const value = {
+      $id: "urn:slot",
+      type: "object",
+      properties: { label: { $ref: "#/definitions/Label" } },
+      definitions: { Label: { type: "string" } },
+    };
+    const schema: any = approvalResponseSchema(value);
+    const slot = schema.anyOf[1].properties.value;
+
+    // The value is its own resource: its references resolve within it.
+    expect(resolve(slot, slot.properties.label.$ref)).toEqual({ type: "string" });
+  });
+
+  it("leaves the references inside a draft-4 value schema with its own id as they are", () => {
+    const value = {
+      $schema: "http://json-schema.org/draft-04/schema#",
+      id: "urn:slot",
+      type: "object",
+      properties: { label: { $ref: "#/definitions/Label" } },
+      definitions: { Label: { type: "string" } },
+    };
+    const schema: any = approvalResponseSchema(value);
+    const slot = schema.anyOf[1].properties.value;
+
+    expect(resolve(slot, slot.properties.label.$ref)).toEqual({ type: "string" });
+  });
+
+  it("treats id as a plain keyword after draft 4", () => {
+    const schema: any = approvalResponseSchema({
+      id: "urn:slot",
+      type: "object",
+      properties: { label: { $ref: "#/definitions/Label" } },
+      definitions: { Label: { type: "string" } },
+    });
+
+    expect(resolve(schema, schema.anyOf[1].properties.value.properties.label.$ref)).toEqual({ type: "string" });
+  });
+
+  it("moves references around a nested resource, and leaves the ones inside it", () => {
+    const schema: any = approvalResponseSchema({
+      type: "object",
+      properties: {
+        label: {
+          $id: "urn:label",
+          type: "object",
+          properties: { text: { $ref: "#/definitions/Text" } },
+          definitions: { Text: { type: "string" } },
+        },
+        count: { $ref: "#/definitions/Count" },
+      },
+      definitions: { Count: { type: "number" } },
+    });
+    const { label, count } = schema.anyOf[1].properties.value.properties;
+
+    expect(resolve(label, label.properties.text.$ref)).toEqual({ type: "string" });
+    expect(resolve(schema, count.$ref)).toEqual({ type: "number" });
+  });
+
+  it("points a value schema's reference to itself at the value", () => {
+    const value = {
+      type: "object",
+      properties: { next: { $ref: "#" }, tag: { const: { $ref: "#" } } },
+    };
+    const schema: any = approvalResponseSchema(value);
+
+    expect(resolve(schema, schema.anyOf[1].properties.value.properties.next.$ref)).toBe(schema.anyOf[1].properties.value);
+    // A value in `const` is data, not a schema: it stays as it was.
+    expect(schema.anyOf[1].properties.value.properties.tag).toEqual({ const: { $ref: "#" } });
+    expect(value.properties.next.$ref).toBe("#");
   });
 });

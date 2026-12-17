@@ -353,6 +353,47 @@ class TestSnapshotIncludesSubagentMessages(unittest.TestCase):
         self.assertEqual(reasoning[0].encrypted_value, "sig-abc")
         self.assertEqual(reasoning[0].subagent_run_id, "tools:s1")
 
+    def test_subagent_tool_result_keeps_its_metadata_through_the_snapshot(self):
+        # The streamed TOOL_CALL_RESULT carries the tool's artifact as metadata. The
+        # snapshot rebuilds this message from the accumulator, and the client replaces
+        # the streamed copy with it, so leaving metadata out made the artifact vanish.
+        agent = self._agent_with_active_run(current_subagent_run_id="tools:s1")
+        metadata = {"langgraph": {"artifact": {"chart": {"config": {"axis": "y"}}}}}
+        agent._dispatch_event(
+            ToolCallResultEvent(
+                type=EventType.TOOL_CALL_RESULT,
+                message_id="tool-msg-1",
+                tool_call_id="tc-1",
+                content="chart",
+                role="tool",
+                metadata=metadata,
+            )
+        )
+
+        snap = self._snapshot(agent)
+        tools = [m for m in snap.messages if m.role == "tool"]
+        self.assertEqual(len(tools), 1)
+        self.assertEqual(tools[0].id, "tool-msg-1")
+        self.assertEqual(tools[0].subagent_run_id, "tools:s1")
+        self.assertEqual(tools[0].metadata, metadata)
+
+    def test_subagent_tool_result_without_metadata_has_none_in_the_snapshot(self):
+        agent = self._agent_with_active_run(current_subagent_run_id="tools:s1")
+        agent._dispatch_event(
+            ToolCallResultEvent(
+                type=EventType.TOOL_CALL_RESULT,
+                message_id="tool-msg-1",
+                tool_call_id="tc-1",
+                content="done",
+                role="tool",
+            )
+        )
+
+        snap = self._snapshot(agent)
+        tools = [m for m in snap.messages if m.role == "tool"]
+        self.assertEqual(len(tools), 1)
+        self.assertIsNone(tools[0].metadata)
+
     def test_empty_subagent_reasoning_not_appended(self):
         # Same rule as an empty assistant turn: no content, no bubble.
         agent = self._agent_with_active_run(current_subagent_run_id="tools:s1")

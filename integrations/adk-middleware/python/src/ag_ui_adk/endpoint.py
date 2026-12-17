@@ -7,6 +7,7 @@ import uuid
 import warnings
 from contextlib import aclosing
 from collections.abc import Sequence
+from inspect import isawaitable
 from typing import Any, Awaitable, Callable, Coroutine, List, Mapping, Optional
 
 from anyio import CancelScope
@@ -39,7 +40,8 @@ from sse_starlette.sse import EventSourceResponse, ServerSentEvent
 
 from .adk_agent import ADKAgent
 from .event_translator import adk_events_to_messages
-from .session_manager import _is_processed_message_state_key
+from .run_guidance import without_reserved_context
+from .session_manager import CONTEXT_STATE_KEY, _is_processed_message_state_key
 
 logger = logging.getLogger(__name__)
 
@@ -260,7 +262,9 @@ class _ClosingStreamingResponse(StreamingResponse):
                 await self.body_iterator.aclose()
 
 
-async def _sse_stream(agent: "ADKAgent", input_data: RunAgentInput):
+async def _sse_stream(
+    agent: "ADKAgent", input_data: RunAgentInput, *, trusted_guidance: bool = False
+):
     """Yield ``ServerSentEvent``s for an SSE consumer.
 
     Wire format is byte-identical to the pre-PR ``EventEncoder`` output: each
@@ -270,7 +274,12 @@ async def _sse_stream(agent: "ADKAgent", input_data: RunAgentInput):
     always sees a structured stream tail.
     """
     try:
-        async with aclosing(agent.run(input_data)) as events:
+        run = (
+            agent.run(input_data, trusted_guidance=True)
+            if trusted_guidance
+            else agent.run(input_data)
+        )
+        async with aclosing(run) as events:
             async for event in events:
                 try:
                     encoded = event.model_dump_json(by_alias=True)
@@ -312,7 +321,11 @@ async def _sse_stream(agent: "ADKAgent", input_data: RunAgentInput):
 
 
 async def _legacy_stream(
-    agent: "ADKAgent", input_data: RunAgentInput, encoder: EventEncoder
+    agent: "ADKAgent",
+    input_data: RunAgentInput,
+    encoder: EventEncoder,
+    *,
+    trusted_guidance: bool = False,
 ):
     """Yield encoded byte-strings for a non-SSE ``StreamingResponse`` consumer.
 
@@ -324,7 +337,12 @@ async def _legacy_stream(
     encoder later doesn't require a separate endpoint change.
     """
     try:
-        async with aclosing(agent.run(input_data)) as events:
+        run = (
+            agent.run(input_data, trusted_guidance=True)
+            if trusted_guidance
+            else agent.run(input_data)
+        )
+        async with aclosing(run) as events:
             async for event in events:
                 try:
                     encoded = encoder.encode(event)
@@ -453,6 +471,9 @@ def add_adk_fastapi_endpoint(
     extract_headers: Optional[List[str]] = None,
     extract_state_from_request: Optional[Callable[[Request, RunAgentInput], Coroutine[dict[str,Any], Any, Any]]] = None,
     agent_resolver: Optional[AgentResolver] = None,
+    *,
+    authorize_guidance: Optional[Callable[[Request], bool | Awaitable[bool]]] = None,
+    trusted_ingress: bool = False,
     **kwargs: Any,
 ):
     """Add ADK middleware endpoint to FastAPI app.
@@ -469,6 +490,12 @@ def add_adk_fastapi_endpoint(
         agent_resolver: Optional async function that can select an ``ADKAgent``
             for the request after state extraction. Returning ``None`` uses
             the default agent.
+        authorize_guidance: Host authorization for run, capabilities, and state
+            requests. Return True to authorize instruction-level run guidance,
+            False for anonymous handling, or raise HTTPException to reject the
+            request. Takes precedence over ``trusted_ingress``.
+        trusted_ingress: Set only when deployment access controls restrict this
+            endpoint to authorized callers.
         **kwargs: Forwarded to ``app.post`` for the agent route (``name``,
             ``tags``, ``operation_id``, ``dependencies``, ``include_in_schema``,
             ...). ``dependencies`` also guards ``/capabilities`` and
@@ -544,6 +571,14 @@ def add_adk_fastapi_endpoint(
     if "dependencies" in kwargs:
         guard_kwargs["dependencies"] = kwargs["dependencies"]
 
+    async def guidance_is_trusted(request: Request) -> bool:
+        if authorize_guidance is None:
+            return trusted_ingress is True
+        authorized = authorize_guidance(request)
+        if isawaitable(authorized):
+            authorized = await authorized
+        return authorized is True
+
     @app.post(path, **kwargs)
     async def adk_endpoint(input_data: RunAgentInput, request: Request):
         """ADK middleware endpoint.
@@ -563,6 +598,7 @@ def add_adk_fastapi_endpoint(
           continue to work without keep-alive pings (which are SSE-specific).
         """
 
+        trusted = await guidance_is_trusted(request)
         try:
             input_data = await _merge_extractor_state(
                 input_data, request, extract_state_fn
@@ -572,6 +608,7 @@ def add_adk_fastapi_endpoint(
         agent = await _resolve_agent(
             default_agent, request, input_data, agent_resolver
         )
+        trusted = trusted and getattr(agent, "_enable_run_guidance", False) is True
 
         # ``EventEncoder`` types ``accept`` as ``str`` (not ``Optional[str]``);
         # pass an empty string when the client didn't send an ``Accept`` header
@@ -581,9 +618,11 @@ def add_adk_fastapi_endpoint(
         content_type = encoder.get_content_type()
 
         if content_type == "text/event-stream":
-            return _ClosingEventSourceResponse(_sse_stream(agent, input_data))
+            return _ClosingEventSourceResponse(
+                _sse_stream(agent, input_data, trusted_guidance=trusted)
+            )
         return _ClosingStreamingResponse(
-            _legacy_stream(agent, input_data, encoder),
+            _legacy_stream(agent, input_data, encoder, trusted_guidance=trusted),
             media_type=content_type,
         )
 
@@ -599,6 +638,7 @@ def add_adk_fastapi_endpoint(
         input so selection only depends on request/extractor context. Returns
         an empty object when no capabilities are configured.
         """
+        await guidance_is_trusted(request)
         try:
             synthetic_input = RunAgentInput(
                 thread_id="capabilities",
@@ -658,6 +698,7 @@ def add_adk_fastapi_endpoint(
         """
         thread_id = request_data.threadId
 
+        await guidance_is_trusted(request)
         try:
             synthetic_input = RunAgentInput(
                 thread_id=thread_id,
@@ -787,6 +828,17 @@ def add_adk_fastapi_endpoint(
                         thread_id,
                     )
                     return _session_read_error_response(thread_id)
+
+            if (
+                CONTEXT_STATE_KEY in state
+                and getattr(agent, "_enable_run_guidance", False) is True
+            ):
+                state = {
+                    **state,
+                    CONTEXT_STATE_KEY: without_reserved_context(
+                        state[CONTEXT_STATE_KEY]
+                    ),
+                }
 
             # Get messages from session events
             messages = []

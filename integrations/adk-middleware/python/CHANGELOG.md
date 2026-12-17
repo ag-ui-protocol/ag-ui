@@ -53,6 +53,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added OpenBot run guidance v1 for standalone `LlmAgent` wrappers. Use
+  `enable_run_guidance` on `ADKAgent` or `ADKAgent.from_app()` and pass
+  `trusted_guidance` to `run()` after authorizing an in-process caller. The
+  FastAPI helpers accept `authorize_guidance` and `trusted_ingress`.
+  The stock FastAPI chat enables the feature by default, including in the
+  Dojo. Caller system messages require authorization to reach the model as
+  instructions. Anonymous callers receive the role as ordinary user guidance.
+  See [OpenBot run guidance](README.md#openbot-run-guidance) for the opt-out,
+  legacy message ordering, and custom run-config capability declaration.
 - `emit_interrupt_outcome` option on `ADKAgent` and `ADKAgent.from_app()`
   (default `False`). When on, `RUN_FINISHED` carries an interrupt outcome
   (`outcome.type == "interrupt"`) when a run pauses for a human decision: an ADK
@@ -321,6 +330,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with their exact bytes, MIME type and `metadata.filename`, in their original
   order. Previously only URL attachments came back, without a filename, and a
   user message that held only attachments was dropped from the history.
+
+## 0.15.1 — 2026-12-01
+
+- Show validated partial A2UI surfaces during Express streaming as referenced children and binding data arrive. Final validation and retries still use the full surface.
+- Keep established repeating lists visible during streamed updates when their data and component subtree are ready. New repeating templates wait for the final snapshot.
+
+### Breaking changes
+
+None.
+
+## 0.15.0 — 2026-12-01
+
+- Added OpenBot run guidance v1 for standalone Python ADK agents. Authorized callers get the current role and tool guidance on each model request, including tool hand-backs and native resume. Custom wrappers can opt in with `enable_run_guidance=True`. Wrappers with a custom run config factory must declare the capability explicitly when supported.
+- Enabled run guidance by default in the stock FastAPI chat example and Dojo. Anonymous callers receive their OpenBot role as user text. Their raw system messages and tool guidance are omitted. Set `AG_UI_RUN_GUIDANCE=false` to restore the stock example's legacy behavior.
+- If clearing stored legacy guidance fails, the run returns a retryable error and leaves the pending tool result available for retry.
+
+### Breaking changes
+
+None for existing library integrations.
 
 ## 0.14.0 — 2026-11-21
 

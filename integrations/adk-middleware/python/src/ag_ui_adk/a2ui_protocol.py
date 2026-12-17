@@ -101,7 +101,15 @@ def validate_v1_components(
                 ],
             }
 
-    errors = []
+    errors = v1_binding_errors(components, data, location="components")
+    return {"valid": not errors, "errors": errors}
+
+
+def v1_binding_errors(
+    value: Any, data: Optional[dict], *, location: str
+) -> list[dict[str, str]]:
+    """Check native 1.0 bindings independently of graph completeness."""
+    errors: list[dict[str, str]] = []
 
     def bindings(node: Any, location: str) -> None:
         if isinstance(node, list):
@@ -132,8 +140,8 @@ def validate_v1_components(
             for key, value in node.items():
                 bindings(value, f"{location}.{key}")
 
-    bindings(components, "components")
-    return {"valid": not errors, "errors": errors}
+    bindings(value, location)
+    return errors
 
 
 def run_v1_generation_with_recovery(

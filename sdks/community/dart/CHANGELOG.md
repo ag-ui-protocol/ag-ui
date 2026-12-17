@@ -5,6 +5,39 @@ All notable changes to the AG-UI Dart SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Add `SubagentStartedEvent`, `SubagentFinishedEvent`, and `SubagentErrorEvent`
+  with canonical linkage fields, metadata, and success or suspended outcomes.
+  Child terminal events leave the parent run's HTTP stream open. The HTTP client
+  rejects unknown terminals, repeated announcements, unfinished children, and
+  conflicting entity ownership while accepting attribution without announcements.
+  Receivers drop extra protocol properties and unknown optional outcome variants;
+  malformed known fields still fail validation.
+- Preserve decoder redaction through indexed batch errors, honor canonical tool
+  aliases when seeding ownership, and validate encrypted-value target ownership.
+  A second run cannot start while the earlier root or its children remain active.
+  A mismatched root finish fails before changing lifecycle or response cleanup.
+- Bind injected client adapters to one wire object at a time, requiring exactly
+  one returned event and preserving batch order with indexed, redacted failures.
+- Compact chunks currently pass through without lane expansion. Subagent lane
+  closure before a child terminal is tracked in ag-ui-protocol/ag-ui#3563.
+- Add `EventType.subagentStarted`, `EventType.subagentFinished`, and
+  `EventType.subagentError`. Existing enum values retain their indexes.
+  Exhaustive switches over `EventType` or `BaseEvent` must handle the new cases.
+  Existing constructors and legacy thinking events remain available.
+
+### Fixed
+
+- Bound incremental SSE byte-to-line framing before a terminator or end of
+  stream. `SseParser` and `SseClient` now accept `maxLineCodeUnits`, derived
+  from `maxDataCodeUnits + 7` when omitted. Oversized lines and malformed
+  UTF-8 cancel the input once, discard partial fields, and report a
+  content-free `FormatException` without flushing a partial message.
+- Forward synchronous SSE source subscription failures through the returned
+  stream with their original stack, then close without an uncaught zone error.
+
 ## [0.3.0]
 
 ### Breaking Changes (review-fix pass)
