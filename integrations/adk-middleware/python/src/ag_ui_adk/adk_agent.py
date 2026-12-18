@@ -735,12 +735,15 @@ class ADKAgent:
         We detect the Workflow class by attribute lookup so this stays
         compatible with ADK 1.x (where the class doesn't exist) without
         importing it at module top level. The import is wrapped in
-        try/except so ADK 1.x continues to load.
+        try/except so ADK 1.x continues to load. A Workflow attached as a
+        NodeTool on the root's ``tools`` is treated the same as a Workflow
+        root (ag-ui#2674). Workflows under ``sub_agents`` or ``graph.nodes``
+        are not.
 
         Returns:
-            True iff the root agent (or App.root_agent) is an instance of
-            ``google.adk.workflow.Workflow``. False on ADK 1.x or any
-            non-Workflow root.
+            True iff the root is a ``Workflow`` or exposes one as a NodeTool
+            on its ``tools`` (ADK >= 2.8). False on ADK 1.x or any other
+            tree.
         """
         try:
             from google.adk.workflow import Workflow  # type: ignore[import-not-found]
@@ -753,7 +756,269 @@ class ADKAgent:
             root = getattr(self._app, 'root_agent', None)
         if root is None:
             return False
-        return isinstance(root, Workflow)
+        return ADKAgent._agent_tree_contains_workflow(root)
+
+    def _resume_targets_workflow(self, session: Any, tool_call_id: str) -> bool:
+        """Return True if a tool result resumes a Workflow, so it must go in ``new_message``.
+
+        A Workflow root always does. A root that only exposes a Workflow as a
+        NodeTool does only when the answered FunctionCall was authored by a
+        node inside that Workflow. The root's own frontend tools, calls from
+        ordinary sub-agents, and calls whose FunctionCall event can't be found
+        keep the #1534 pre-append.
+        """
+        if not self._root_agent_is_workflow():
+            return False
+        root = self._adk_agent
+        if root is None and self._app is not None:
+            root = getattr(self._app, 'root_agent', None)
+        from google.adk.workflow import Workflow  # type: ignore[import-not-found]
+        if isinstance(root, Workflow):
+            return True
+        author = self._find_function_call_author(session, tool_call_id)
+        return author is not None and author in self._exposed_workflow_node_names(root)
+
+    @classmethod
+    def _exposed_workflow_node_names(cls, root: Any) -> set:
+        """Names of the Workflows the root exposes as NodeTools, and of every node inside them."""
+        try:
+            from google.adk.workflow import Workflow  # type: ignore[import-not-found]
+        except ImportError:
+            return set()
+        names: set = set()
+        seen: set = set()
+
+        def walk(node: Any) -> None:
+            if node is None or id(node) in seen:
+                return
+            seen.add(id(node))
+            name = getattr(node, 'name', None)
+            if isinstance(name, str) and name:
+                names.add(name)
+            for child in cls._seq(getattr(getattr(node, 'graph', None), 'nodes', None)):
+                walk(child)
+            for child in cls._seq(getattr(node, 'sub_agents', None)):
+                walk(child)
+            for tool in cls._seq(getattr(node, 'tools', None)):
+                walk(cls._unwrap_tool_agent(tool))
+            for child in cls._wrapped_workflow_children(node):
+                walk(child)
+
+        for tool in cls._seq(getattr(root, 'tools', None)):
+            if cls._is_node_tool(tool):
+                wrapped = cls._unwrap_tool_agent(tool)
+                if isinstance(wrapped, Workflow):
+                    walk(wrapped)
+        return names
+
+    @staticmethod
+    def _wrapped_workflow_children(node: Any) -> list:
+        """Nodes that an ADK 2.x wrapper node holds outside graph/sub_agents/tools.
+
+        ``node(x, parallel_worker=True)`` returns a ``_ParallelWorker`` that keeps
+        ``x`` on ``_node``, and a ``Node`` subclass built with
+        ``parallel_worker=True`` keeps its worker on ``_inner_node``. ADK also
+        reports these through ``_iter_static_children()``, which is read when
+        present. Only real ``BaseNode`` instances are followed, so ADK 1.x (no
+        ``BaseNode``) and Mock trees yield nothing.
+        """
+        try:
+            from google.adk.workflow import BaseNode  # type: ignore[import-not-found]
+        except ImportError:
+            return []
+        if not isinstance(node, BaseNode):
+            return []
+        children: list = []
+        for attr in ('_node', '_inner_node'):
+            try:
+                child = getattr(node, attr, None)
+            except Exception:
+                child = None
+            if isinstance(child, BaseNode):
+                children.append(child)
+        iter_children = getattr(node, '_iter_static_children', None)
+        if callable(iter_children):
+            try:
+                children.extend(c for c in iter_children() if isinstance(c, BaseNode))
+            except Exception:
+                pass
+        return children
+
+    @staticmethod
+    def _unwrap_tool_agent(tool: Any) -> Any:
+        """Return the agent/node a tool wraps, or None.
+
+        ADK >= 2.8 ``NodeTool`` stores the wrapped node on ``.node``.
+        Apps also pass a ``Workflow`` (or other ``BaseAgent``) directly
+        in ``LlmAgent.tools``; ADK auto-wraps that at runtime, but the
+        object we walk may still be the bare agent.
+        """
+        if tool is None:
+            return None
+        try:
+            from google.adk.tools._node_tool import NodeTool
+        except ImportError:
+            NodeTool = None
+        if NodeTool is not None and isinstance(tool, NodeTool):
+            return getattr(tool, "node", None) or getattr(tool, "agent", None)
+        try:
+            from google.adk.workflow import Workflow  # type: ignore[import-not-found]
+        except ImportError:
+            Workflow = None
+        if Workflow is not None and isinstance(tool, Workflow):
+            return tool
+        if isinstance(tool, BaseAgent):
+            return tool
+        return None
+
+    @staticmethod
+    def _seq(value: Any) -> list:
+        """Iterate only real sequences. A Mock agent.sub_agents is truthy but not a list."""
+        if isinstance(value, (list, tuple)):
+            return list(value)
+        return []
+
+    @staticmethod
+    def _is_node_tool(tool: Any) -> bool:
+        """True when *tool* is a NodeTool or a Workflow used as a tool."""
+        if tool is None:
+            return False
+        try:
+            from google.adk.tools._node_tool import NodeTool
+        except ImportError:
+            NodeTool = None
+        if NodeTool is not None and isinstance(tool, NodeTool):
+            return True
+        try:
+            from google.adk.workflow import Workflow  # type: ignore[import-not-found]
+        except ImportError:
+            return False
+        return isinstance(tool, Workflow)
+
+    @classmethod
+    def _agent_tree_contains_workflow(cls, agent: Any) -> bool:
+        """True for a Workflow root, or a Workflow exposed as a NodeTool on the root.
+
+        Only the root's own ``tools`` are inspected (ag-ui#2674). A Workflow
+        that is a plain ``sub_agents`` or ``graph.nodes`` entry does not count,
+        so those apps keep the #1534 pre-append workaround on HITL resume.
+        """
+        try:
+            from google.adk.workflow import Workflow  # type: ignore[import-not-found]
+        except ImportError:
+            return False
+        if agent is None:
+            return False
+        if isinstance(agent, Workflow):
+            return True
+        for tool in cls._seq(getattr(agent, "tools", None)):
+            if not cls._is_node_tool(tool):
+                continue
+            if isinstance(cls._unwrap_tool_agent(tool), Workflow):
+                return True
+        return False
+
+    @classmethod
+    def _collect_node_tool_names(cls, agent: Any, seen: Optional[set] = None) -> set:
+        """Names of NodeTool (or Workflow-as-tool) invocations. Not client-answerable."""
+        names: set = set()
+        if agent is None:
+            return names
+        if seen is None:
+            seen = set()
+        ident = id(agent)
+        if ident in seen:
+            return names
+        seen.add(ident)
+        tools = getattr(agent, "tools", None)
+        for tool in cls._seq(tools):
+            if cls._is_node_tool(tool):
+                tool_name = getattr(tool, "name", None)
+                if tool_name:
+                    names.add(tool_name)
+            nested = cls._unwrap_tool_agent(tool)
+            if nested is not None:
+                names |= cls._collect_node_tool_names(nested, seen)
+        for sub in cls._seq(getattr(agent, "sub_agents", None)):
+            names |= cls._collect_node_tool_names(sub, seen)
+        graph = getattr(agent, "graph", None)
+        for node in cls._seq(getattr(graph, "nodes", None)):
+            names |= cls._collect_node_tool_names(node, seen)
+        return names
+
+    @classmethod
+    def _collect_node_tool_names_by_agent(
+        cls, agent: Any, result: Optional[Dict[str, set]] = None, seen: Optional[set] = None
+    ) -> Dict[str, set]:
+        """Map each agent name in the tree to the NodeTool names on its own ``tools``.
+
+        ADK resolves a function call against the tools of the agent that made
+        it, so a NodeTool on one agent must not turn a same-named
+        client-answerable tool on another agent into a backend call.
+        Every visited agent gets an entry, even with no NodeTools.
+        """
+        if result is None:
+            result = {}
+        if seen is None:
+            seen = set()
+        if agent is None or id(agent) in seen:
+            return result
+        seen.add(id(agent))
+        own: set = set()
+        nested_agents = []
+        for tool in cls._seq(getattr(agent, "tools", None)):
+            if cls._is_node_tool(tool):
+                tool_name = getattr(tool, "name", None)
+                if tool_name:
+                    own.add(tool_name)
+            nested = cls._unwrap_tool_agent(tool)
+            if nested is not None:
+                nested_agents.append(nested)
+        agent_name = getattr(agent, "name", None)
+        if isinstance(agent_name, str) and agent_name:
+            result.setdefault(agent_name, set()).update(own)
+        for nested in nested_agents:
+            cls._collect_node_tool_names_by_agent(nested, result, seen)
+        for sub in cls._seq(getattr(agent, "sub_agents", None)):
+            cls._collect_node_tool_names_by_agent(sub, result, seen)
+        graph = getattr(agent, "graph", None)
+        for node in cls._seq(getattr(graph, "nodes", None)):
+            cls._collect_node_tool_names_by_agent(node, result, seen)
+        return result
+
+    @staticmethod
+    def _backend_node_tool_call_ids(
+        adk_event: Any,
+        node_tool_names: set,
+        node_tool_names_by_agent: Dict[str, set],
+    ) -> set:
+        """IDs of NodeTool calls on *adk_event* that ADK runs server-side.
+
+        Names are matched against the calling agent's own NodeTools (the
+        event author). If the author is not an agent we know about, fall
+        back to every NodeTool name in the tree.
+        """
+        if not node_tool_names:
+            return set()
+        content = getattr(adk_event, "content", None)
+        parts = getattr(content, "parts", None) if content is not None else None
+        if not parts:
+            return set()
+        author = getattr(adk_event, "author", None)
+        if isinstance(author, str) and author in node_tool_names_by_agent:
+            names = node_tool_names_by_agent[author]
+        else:
+            names = node_tool_names
+        if not names:
+            return set()
+        ids = set()
+        for part in parts:
+            func = getattr(part, "function_call", None)
+            func_name = getattr(func, "name", None) if func else None
+            func_id = getattr(func, "id", None) if func else None
+            if func_id and func_name in names:
+                ids.add(func_id)
+        return ids
 
     def _root_agent_needs_invocation_id(self) -> bool:
         """Check if the agent topology requires invocation_id for HITL resumption.
@@ -786,7 +1051,7 @@ class ADKAgent:
             return True
 
         def _has_composite_descendant(agent):
-            for sub in getattr(agent, 'sub_agents', None) or []:
+            for sub in ADKAgent._seq(getattr(agent, 'sub_agents', None)):
                 if isinstance(sub, composite_types):
                     return True
                 if _has_composite_descendant(sub):
@@ -817,6 +1082,17 @@ class ADKAgent:
                 fc_id = getattr(fc, "id", None) if fc else None
                 if fc_id and fc_id == tool_call_id:
                     return getattr(event, "invocation_id", None)
+        return None
+
+    @staticmethod
+    def _find_function_call_author(session, tool_call_id: str) -> Optional[str]:
+        """Return the author of the event that holds the FunctionCall ``tool_call_id``, or None."""
+        for event in reversed(getattr(session, "events", None) or []):
+            content = getattr(event, "content", None)
+            for part in (getattr(content, "parts", None) or []) if content else []:
+                fc = getattr(part, "function_call", None)
+                if fc is not None and getattr(fc, "id", None) == tool_call_id:
+                    return getattr(event, "author", None)
         return None
 
     @staticmethod
@@ -3519,7 +3795,9 @@ class ADKAgent:
         }
 
     @staticmethod
-    def _collect_output_schema_agent_names(agent: Any, result: Optional[set] = None) -> set:
+    def _collect_output_schema_agent_names(
+        agent: Any, result: Optional[set] = None, seen: Optional[set] = None
+    ) -> set:
         """Walk the agent tree and collect names of LlmAgents with output_schema.
 
         These agents produce structured output (e.g. a classifier returning
@@ -3529,17 +3807,29 @@ class ADKAgent:
         """
         if result is None:
             result = set()
+        if seen is None:
+            seen = set()
+        # A node reachable under several aliases is walked once.
+        if id(agent) in seen:
+            return result
+        seen.add(id(agent))
         if isinstance(agent, LlmAgent) and getattr(agent, 'output_schema', None):
             result.add(agent.name)
         sub_agents = getattr(agent, 'sub_agents', None)
         if isinstance(sub_agents, (list, tuple)):
             for sub in sub_agents:
-                ADKAgent._collect_output_schema_agent_names(sub, result)
+                ADKAgent._collect_output_schema_agent_names(sub, result, seen)
         graph = getattr(agent, 'graph', None)
         graph_nodes = getattr(graph, 'nodes', None)
         if isinstance(graph_nodes, (list, tuple)):
             for node in graph_nodes:
-                ADKAgent._collect_output_schema_agent_names(node, result)
+                ADKAgent._collect_output_schema_agent_names(node, result, seen)
+        tools = getattr(agent, 'tools', None)
+        if isinstance(tools, (list, tuple)):
+            for tool in tools:
+                nested = ADKAgent._unwrap_tool_agent(tool)
+                if nested is not None:
+                    ADKAgent._collect_output_schema_agent_names(nested, result, seen)
         return result
 
     @staticmethod
@@ -3925,6 +4215,33 @@ class ADKAgent:
         # never happens. See issue #1754 (same shape as #1732, different
         # writer that PR #1735's consumer-side fix can't reach).
         pending_lro_id_remap: Dict[str, str] = {}
+        node_tool_names = ADKAgent._collect_node_tool_names(adk_agent)
+        node_tool_names_by_agent = ADKAgent._collect_node_tool_names_by_agent(adk_agent)
+
+        def _hitl_lro_ids(adk_event: Any) -> set:
+            """LRO ids on *adk_event* minus server-side NodeTool calls (#2674).
+
+            NodeTool invocations are executed by ADK. The client never
+            answers them, so they must not join pending_tool_calls or the
+            HITL deferral set. They are registered as backend ids so the
+            translator emits their START/ARGS/END before RESULT. Runs for
+            every event that can carry LRO ids, including the persisted
+            event in the LRO drain, whose call IDs may differ from the
+            partial event's.
+            """
+            lro_ids = set(getattr(adk_event, 'long_running_tool_ids', []) or [])
+            if not lro_ids:
+                return lro_ids
+            # Not intersected with lro_ids: ADK 2.15 no longer tags NodeTool
+            # calls as long-running, but a call sharing an event with a
+            # client call still takes the LRO-only route and must be
+            # registered to be emitted there.
+            backend_ids = ADKAgent._backend_node_tool_call_ids(
+                adk_event, node_tool_names, node_tool_names_by_agent
+            )
+            if backend_ids:
+                event_translator.backend_tool_ids.update(backend_ids)
+            return lro_ids - backend_ids
         logger.debug(f"[BG_EXEC] _run_adk_in_background called for thread={input.thread_id}")
         logger.debug(f"[BG_EXEC]   tool_results={len(tool_results) if tool_results else 0}, message_batch={len(message_batch) if message_batch else 0}")
         try:
@@ -4211,7 +4528,13 @@ class ADKAgent:
                 if (
                     _ADK_OVERRIDES_INVOCATION_ID
                     and self._is_adk_resumable()
-                    and not self._root_agent_is_workflow()
+                    and not self._resume_targets_workflow(
+                        session,
+                        lro_id_remap.get(
+                            active_tool_results[0]['message'].tool_call_id,
+                            active_tool_results[0]['message'].tool_call_id,
+                        ),
+                    )
                     and not is_confirmation_resume
                 ):
                     # ADK with _resolve_invocation_id (~1.28+) routing, non-Workflow root:
@@ -4486,9 +4809,7 @@ class ADKAgent:
                         # suppresses calls already emitted from complete previews.
                         # Final calls may have new IDs. Register them before END
                         # reaches the queue so pending HITL state is persisted.
-                        long_running_tool_ids.update(
-                            getattr(adk_event, 'long_running_tool_ids', []) or []
-                        )
+                        long_running_tool_ids.update(_hitl_lro_ids(adk_event))
                         async for ag_ui_event in event_translator.translate_lro_function_calls(
                             adk_event
                         ):
@@ -4535,7 +4856,7 @@ class ADKAgent:
                 # Prefer LRO routing when a long-running tool call is present
                 has_lro_function_call = False
                 try:
-                    lro_ids = set(getattr(adk_event, 'long_running_tool_ids', []) or [])
+                    lro_ids = _hitl_lro_ids(adk_event)
                     # Mark every LRO id from the ADK event as HITL on the
                     # shared execution set. Synchronous mutation before any
                     # downstream `await event_queue.put(...)` of this event's
