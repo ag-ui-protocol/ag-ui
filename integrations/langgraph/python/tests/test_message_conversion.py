@@ -819,6 +819,25 @@ class TestReasoningRoundTrip(unittest.TestCase):
         assert len(reasoning_msgs) == 2
         assert reasoning_msgs[0].id != reasoning_msgs[1].id
 
+    def test_reasoning_blocks_sharing_an_id_become_one_message(self):
+        msg = AIMessage(
+            id="a1",
+            content=[
+                {"type": "reasoning", "id": "rs_same", "summary": [{"type": "summary_text", "text": "First"}]},
+                {
+                    "type": "reasoning",
+                    "id": "rs_same",
+                    "summary": [{"type": "summary_text", "text": "Second"}],
+                    "encrypted_content": "ENC",
+                },
+                {"type": "text", "text": "Done."},
+            ],
+        )
+        reasoning_msgs = [m for m in langchain_messages_to_agui([msg]) if m.role == "reasoning"]
+        assert [(m.id, m.content, m.encrypted_value) for m in reasoning_msgs] == [
+            ("rs_same", "First\nSecond", "ENC")
+        ]
+
     def test_two_reasoning_blocks_fold_onto_one_assistant(self):
         """Two reasoning messages buffered before a single assistant both fold
         onto it (exercises multi-block accumulation, not just one)."""

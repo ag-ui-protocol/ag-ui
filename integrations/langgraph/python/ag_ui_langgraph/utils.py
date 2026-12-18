@@ -104,10 +104,73 @@ AGUIContentItem = Union[
 
 DEFAULT_SCHEMA_KEYS = ["tools"]
 
+# forwardedProps keys consumed by the integration itself (after camelCase →
+# snake_case conversion). They are read from ``input.forwarded_props`` /
+# the converted dict elsewhere (node steering, resume commands, subgraph
+# streaming, A2UI tool injection) and must survive the input-schema filter
+# in ``filter_forwarded_props``.
+RESERVED_FORWARDED_PROPS_KEYS = frozenset(
+    {"node_name", "command", "stream_subgraphs", "inject_a2_u_i_tool"}
+)
+
 def filter_object_by_schema_keys(obj: Dict[str, Any], schema_keys: List[str]) -> Dict[str, Any]:
     if not obj:
         return {}
     return {k: v for k, v in obj.items() if k in schema_keys}
+
+def filter_forwarded_props(forwarded_props: Dict[str, Any], schema_keys: SchemaKeys) -> Dict[str, Any]:
+    """Filter forwardedProps against the graph's input schema before they are
+    merged into the LangGraph stream input.
+
+    ``RunAgentInput.state`` is filtered by ``filter_object_by_schema_keys`` so
+    clients can only write channels the graph's input schema declares.
+    ``forwardedProps`` went through unfiltered, letting a client write any
+    state channel — including internal flags and tool intermediates the input
+    schema never declares. This applies the same trust boundary: only keys in
+    the input schema (plus the integration's own reserved keys) pass through.
+
+    Matching is alias-aware: client keys are normalized to snake_case before
+    reaching this filter, while the graph's input schema may expose Pydantic
+    field aliases in their original camelCase form (LangGraph surfaces aliases
+    in its JSON schema). Each declared input key is therefore accepted both in
+    its declared form and in its snake_case normalization, so alias-declared
+    inputs survive the filter without widening the boundary to undeclared
+    properties.
+    """
+    if not forwarded_props:
+        return {}
+    input_keys = schema_keys.get("input") or []
+    allowed = RESERVED_FORWARDED_PROPS_KEYS | set(input_keys) | {camel_to_snake(k) for k in input_keys}
+    return {k: v for k, v in forwarded_props.items() if k in allowed}
+
+
+def validate_forwarded_props_for_unresolved_schema(
+    forwarded_props: Dict[str, Any],
+    schema_keys: SchemaKeys,
+) -> None:
+    """Raise a clear error when forwardedProps cannot be validated.
+
+    When the graph's input schema could not be introspected there is no
+    declared key list to filter against; silently filtering would drop
+    client-supplied settings the graph would otherwise receive. Reserved
+    integration keys are exempt — the integration consumes them itself, so
+    they never needed the graph's input schema to be resolvable.
+    """
+    if schema_keys.get("input_resolved") is not False:
+        return
+    non_reserved = {
+        k: v for k, v in forwarded_props.items()
+        if k not in RESERVED_FORWARDED_PROPS_KEYS
+    }
+    if non_reserved:
+        raise ValueError(
+            "Cannot validate forwardedProps keys "
+            f"{sorted(non_reserved)}: the graph's input schema could not be "
+            "introspected, so there is no declared input list to filter "
+            "against. Declare these properties in the graph's input schema "
+            "or remove them from forwardedProps."
+        )
+
 
 def get_stream_payload_input(
     *,
@@ -839,13 +902,29 @@ def langchain_messages_to_agui(messages: List[BaseMessage]) -> List[AGUIMessage]
             # streaming-event ordering), so a client with no persistent
             # checkpoint can round-trip them back to the model.
             if isinstance(message.content, list):
+                # Blocks that share a provider id are parts of one reasoning
+                # item, such as the summary parts of an OpenAI reasoning item
+                # when each part has its own block. Two messages cannot share
+                # an id, so the parts become one message, joined the way
+                # _reasoning_block_summary_text joins the parts of one block.
+                reasoning_by_id: Dict[str, AGUIReasoningMessage] = {}
                 for index, block in enumerate(message.content):
                     if isinstance(block, dict) and block.get("type") == "reasoning":
                         reasoning_msg = _reasoning_block_to_agui_message(
                             block, str(message.id), index
                         )
-                        if reasoning_msg is not None:
+                        if reasoning_msg is None:
+                            continue
+                        existing = reasoning_by_id.get(reasoning_msg.id)
+                        if existing is None:
+                            reasoning_by_id[reasoning_msg.id] = reasoning_msg
                             agui_messages.append(reasoning_msg)
+                            continue
+                        existing.content = "\n".join(
+                            filter(None, [existing.content, reasoning_msg.content])
+                        )
+                        if reasoning_msg.encrypted_value:
+                            existing.encrypted_value = reasoning_msg.encrypted_value
 
             tool_calls = None
             if message.tool_calls:
@@ -1728,9 +1807,11 @@ def resolve_reasoning_content(chunk: Any) -> LangGraphReasoning | None:
         # id — the id the snapshot converter
         # (_reasoning_block_to_agui_message) emits for the same block;
         # handle_reasoning_event stashes the id without opening a message, so
-        # summary-less (store=true) items still render nothing. Only the
-        # first summary part takes the id: later parts belong to the same
-        # item, and reusing its id would mint two messages with one id.
+        # summary-less (store=true) items still render nothing. A part with
+        # neither text nor id is surfaced too: a chunk that is not reasoning
+        # closes the open reasoning message, which an earlier part of the same
+        # item may have opened. Only the first summary part takes the id,
+        # since later parts continue that message.
         if block_type == "reasoning" and isinstance(block.get("summary"), list):
             summaries = block["summary"]
             if not summaries and block.get("id"):
@@ -1742,15 +1823,15 @@ def resolve_reasoning_content(chunk: Any) -> LangGraphReasoning | None:
                 )
             if summaries and isinstance(summaries[0], dict):
                 data = summaries[0]
-                if data.get("text") or block.get("id"):
-                    result = LangGraphReasoning(
-                        type="text",
-                        text=data.get("text") or "",
-                        index=data.get("index", 0)
-                    )
-                    if block.get("id") and data.get("index", 0) == 0:
-                        result["id"] = str(block["id"])
-                    return result
+                result = LangGraphReasoning(
+                    type="text",
+                    text=data.get("text") or "",
+                    index=data.get("index", 0),
+                    summary_part=True,
+                )
+                if block.get("id") and data.get("index", 0) == 0:
+                    result["id"] = str(block["id"])
+                return result
 
         # Bedrock Converse API format: { type: "reasoning_content", reasoning_content: { type: "text", text: "..." } }
         if block_type == "reasoning_content" and isinstance(block.get("reasoning_content"), dict):
@@ -1762,19 +1843,21 @@ def resolve_reasoning_content(chunk: Any) -> LangGraphReasoning | None:
                     index=inner.get("index", 0)
                 )
 
-    # OpenAI legacy format via additional_kwargs
+    # OpenAI legacy format via additional_kwargs. A part without text, from
+    # the summary_part.added event, is surfaced for the same reason as above.
     additional_kwargs = _dual_get(chunk, "additional_kwargs")
     if isinstance(additional_kwargs, dict):
         reasoning = additional_kwargs.get("reasoning", {})
         summary = reasoning.get("summary", []) if isinstance(reasoning, dict) else []
         if summary:
             data = summary[0]
-            if not data or not data.get("text"):
+            if not isinstance(data, dict):
                 return None
             return LangGraphReasoning(
                 type="text",
-                text=data["text"],
-                index=data.get("index", 0)
+                text=data.get("text") or "",
+                index=data.get("index", 0),
+                summary_part=True,
             )
 
         # DeepSeek / Qwen / xAI format: additional_kwargs.reasoning_content is a string

@@ -82,4 +82,33 @@ describe("LangGraph usage wiring", () => {
     const agent = makeAgent();
     expect(agent.collectRunUsage()).toBeUndefined();
   });
+
+  const callUsage = { input_tokens: 11, output_tokens: 10, total_tokens: 21 };
+  it.each([
+    ["a message dict", { usage_metadata: callUsage }],
+    [
+      "a LangChain-serialized message",
+      { lc: 1, type: "constructor", kwargs: { usage_metadata: callUsage } },
+    ],
+  ])(
+    "counts final output usage from %s once per model call",
+    (_shape, output) => {
+      const agent = makeAgent();
+      const modelEnd = (run_id: string) => ({
+        event: LangGraphEventTypes.OnChatModelEnd,
+        run_id,
+        metadata: { ls_provider: "openai", ls_model_name: "gpt-4o" },
+        data: { output },
+      });
+
+      agent.handleSingleEvent(modelEnd("not-streamed"));
+      agent.handleSingleEvent({
+        ...finishChunkEvent(callUsage, "openai", "gpt-4o"),
+        run_id: "streamed",
+      });
+      agent.handleSingleEvent(modelEnd("streamed"));
+
+      expect(agent.collectRunUsage()).toMatchObject([{ totalTokens: 42 }]);
+    },
+  );
 });

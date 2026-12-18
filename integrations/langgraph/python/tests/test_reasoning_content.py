@@ -160,13 +160,17 @@ class TestResolveReasoningContent(unittest.TestCase):
         )
         assert resolve_reasoning_content(chunk) is None
 
-    def test_additional_kwargs_summary_entry_without_text_returns_none(self):
-        """OpenAI legacy summary entry with no text key should return None."""
+    def test_additional_kwargs_summary_entry_without_text_is_a_textless_part(self):
         chunk = FakeChunk(
             content=[],
             additional_kwargs={"reasoning": {"summary": [{"index": 0}]}},
         )
-        assert resolve_reasoning_content(chunk) is None
+        assert resolve_reasoning_content(chunk) == {
+            "type": "text",
+            "text": "",
+            "index": 0,
+            "summary_part": True,
+        }
 
     # DeepSeek / Qwen / xAI: additional_kwargs.reasoning_content as a plain string
     def test_deepseek_reasoning_content_string(self):
