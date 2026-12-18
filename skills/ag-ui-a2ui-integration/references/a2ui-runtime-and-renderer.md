@@ -54,6 +54,26 @@ Do not apply the middleware twice to the same agent. If an integration needs
 per-agent middleware because only some agents should get `injectA2UITool`,
 exclude those agents from runtime-level A2UI config.
 
+## Direct Emission from Non-Tool Agents
+
+An agent that constructs A2UI itself — no `render_a2ui` call and no
+`a2ui_operations` tool result — emits the surfaces directly as
+`ACTIVITY_SNAPSHOT` events (`activityType: "a2ui-surface"`,
+`content.a2ui_operations`). The middleware forwards them unchanged (only
+`TOOL_CALL_RESULT` results are auto-detected and folded), so the producer owns
+the replay contract:
+
+- reuse one `messageId` per thread + logical surface across runs, so
+  `replace: true` updates the same card instead of creating a duplicate;
+- send one cumulative, self-contained snapshot per changed surface
+  (`createSurface` first — A2UI requires it before updates — then the latest
+  components and data);
+- emit only on change; nothing downstream deduplicates direct snapshots.
+
+Random or time-derived ids, and update-only snapshots, replay as duplicate or
+blank surfaces. The `@ag-ui/a2ui-middleware` README ("Direct emission from
+non-tool agents") carries the full contract, including the version rules.
+
 ## Fixed Schema Mode
 
 Use fixed schema mode when the app already knows the component tree. Backend
