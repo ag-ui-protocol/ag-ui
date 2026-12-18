@@ -44,7 +44,7 @@ public static class AGUIChatMessageExtensions
     /// <returns>A sequence of <see cref="ChatMessage"/> instances.</returns>
     public static IEnumerable<ChatMessage> AsChatMessages(this IEnumerable<AGUIMessage> aguiMessages)
     {
-        // Accumulates a run of consecutive assistant messages that carry tool calls. Clients such
+        // Accumulates the tool calls and interleaved reasoning from one assistant turn. Clients such
         // as @ag-ui/client split a single parallel-tool-call turn into one assistant message per
         // call, producing assistant(call_1), assistant(call_2), tool(call_1), tool(call_2).
         // Providers (e.g. OpenAI) reject that: an assistant tool_calls message must be immediately
@@ -81,12 +81,7 @@ public static class AGUIChatMessageExtensions
 
         foreach (var message in aguiMessages)
         {
-            // Activity messages are frontend-only: the spec says they are "never forwarded to
-            // the agent", so a client that sends one anyway is ignored rather than rejected.
-            // Dropped BEFORE the tool-call bookkeeping below, because an interleaved activity
-            // must not split a run of assistant tool-call messages that is mid-coalesce — it
-            // carries nothing the agent could consume, and treating it as a run boundary would
-            // produce exactly the provider-invalid shape this method exists to repair.
+            // Frontend-only activity must not interrupt a pending tool-call run.
             if (message is AGUIActivityMessage)
             {
                 continue;
@@ -125,7 +120,32 @@ public static class AGUIChatMessageExtensions
                 continue;
             }
 
-            // Any non-(assistant-with-tool-calls) message ends the current run; flush it first.
+            if (message is AGUIReasoningMessage reasoningMessage)
+            {
+                // Match the response mapping for ReasoningEncryptedValueEvent in
+                // sdks/dotnet/src/AGUI.Client/Internal/EventStreamConverter.cs.
+                var reasoning = new TextReasoningContent(reasoningMessage.Content)
+                {
+                    ProtectedData = reasoningMessage.EncryptedValue
+                };
+
+                // Keep reasoning in wire order within the same assistant turn. Flushing
+                // here would separate parallel calls from each other and their results.
+                if (pendingToolCallContents is not null)
+                {
+                    pendingToolCallContents.Add(reasoning);
+                }
+                else
+                {
+                    yield return WithSubagentRunId(
+                        new ChatMessage(ChatRole.Assistant, [reasoning]) { MessageId = message.Id },
+                        message.SubagentRunId);
+                }
+
+                continue;
+            }
+
+            // All other messages end the current tool-call run.
             if (pendingToolCallContents is not null)
             {
                 yield return WithSubagentRunId(
@@ -135,31 +155,6 @@ public static class AGUIChatMessageExtensions
                 pendingToolCallId = null;
                 pendingToolCallSubagentRunId = null;
                 pendingToolCallOwnerCaptured = false;
-            }
-
-            // Reasoning is the agent's own chain of thought, and the protocol requires clients
-            // to send it back for further processing on subsequent turns. Materialise it as an
-            // assistant message carrying TextReasoningContent — how Microsoft.Extensions.AI
-            // models the same concept, and the shape AGUI.Client's EventStreamConverter reads
-            // back — with `encryptedValue` in ProtectedData so an encrypted chain of thought
-            // keeps its continuity across turns. It must not fall through to the branches
-            // below: the plain-text arm would keep the role but lose the reasoning-specific
-            // content type and the encrypted value.
-            if (message is AGUIReasoningMessage reasoningMessage)
-            {
-                yield return WithSubagentRunId(
-                    new ChatMessage(ChatRole.Assistant,
-                    [
-                        new TextReasoningContent(reasoningMessage.Content)
-                        {
-                            ProtectedData = reasoningMessage.EncryptedValue
-                        }
-                    ])
-                    {
-                        MessageId = message.Id
-                    },
-                    message.SubagentRunId);
-                continue;
             }
 
             var role = MapChatRole(message.Role);

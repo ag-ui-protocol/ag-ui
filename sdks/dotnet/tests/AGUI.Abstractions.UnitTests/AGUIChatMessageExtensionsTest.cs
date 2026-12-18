@@ -962,9 +962,7 @@ public sealed class AGUIChatMessageExtensionsTest
     [Fact]
     public void AsChatMessages_ReasoningMessageWithEncryptedValue_MapsToProtectedData()
     {
-        // `encryptedValue` is the continuation handle for a provider's encrypted chain of
-        // thought; MEAI's documented home for that opaque blob is ProtectedData — the same
-        // mapping AGUI.Client's EventStreamConverter applies in the response direction.
+        // A provider may need the opaque continuation value even when reasoning text is present.
         var aguiMessages = new AGUIMessage[]
         {
             new AGUIReasoningMessage
@@ -1084,6 +1082,45 @@ public sealed class AGUIChatMessageExtensionsTest
                 .SelectMany(message => message.Contents.OfType<FunctionResultContent>())
                 .Select(result => result.CallId)
                 .ToList());
+    }
+
+    [Fact]
+    public void AsChatMessages_ReasoningBetweenParallelToolCalls_PreservesOrderInOneAssistantTurn()
+    {
+        const string json = """
+        {
+          "threadId": "t-1",
+          "runId": "r-2",
+          "messages": [
+            { "id": "asst-1", "role": "assistant", "toolCalls": [
+              { "id": "tc_1", "type": "function", "function": { "name": "weather", "arguments": "{}" } }
+            ] },
+            { "id": "r1", "role": "reasoning", "content": "Check local time too.", "encryptedValue": "enc-blob" },
+            { "id": "asst-2", "role": "assistant", "toolCalls": [
+              { "id": "tc_2", "type": "function", "function": { "name": "time", "arguments": "{}" } }
+            ] },
+            { "id": "tool-1", "role": "tool", "toolCallId": "tc_1", "content": "Sunny" },
+            { "id": "tool-2", "role": "tool", "toolCallId": "tc_2", "content": "18:30" }
+          ]
+        }
+        """;
+        var input = JsonSerializer.Deserialize(json, AGUIJsonSerializerContext.Default.RunAgentInput)!;
+
+        var messages = input.Messages.AsChatMessages().ToList();
+
+        Assert.Equal([ChatRole.Assistant, ChatRole.Tool, ChatRole.Tool], messages.Select(m => m.Role));
+        Assert.Equal("asst-1", messages[0].MessageId);
+        Assert.Collection(messages[0].Contents,
+            first => Assert.Equal("tc_1", Assert.IsType<FunctionCallContent>(first).CallId),
+            middle =>
+            {
+                var reasoning = Assert.IsType<TextReasoningContent>(middle);
+                Assert.Equal("Check local time too.", reasoning.Text);
+                Assert.Equal("enc-blob", reasoning.ProtectedData);
+            },
+            last => Assert.Equal("tc_2", Assert.IsType<FunctionCallContent>(last).CallId));
+        Assert.Equal("tc_1", Assert.IsType<FunctionResultContent>(Assert.Single(messages[1].Contents)).CallId);
+        Assert.Equal("tc_2", Assert.IsType<FunctionResultContent>(Assert.Single(messages[2].Contents)).CallId);
     }
 
     [Theory]
