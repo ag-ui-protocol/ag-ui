@@ -601,8 +601,13 @@ describe("RunStartedEvent with input.messages", () => {
     const stored = agent.messages[0];
     expect(echo).toEqual(inputMessage);
     expect(stored).toEqual(echo);
-    expect(stored.content).not.toBe(echo?.content);
-    expect(stored.content?.[0]).not.toBe(echo?.content?.[0]);
+    const storedContent = stored.content;
+    const echoContent = echo?.content;
+    if (!Array.isArray(storedContent) || !Array.isArray(echoContent)) {
+      throw new Error("Expected structured content in both messages");
+    }
+    expect(storedContent).not.toBe(echoContent);
+    expect(storedContent[0]).not.toBe(echoContent[0]);
     expect(stored.metadata?.details).not.toBe(echo?.metadata?.details);
   });
 });
