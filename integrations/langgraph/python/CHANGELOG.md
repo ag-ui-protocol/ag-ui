@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `ResumeEntry.metadata` is no longer dropped on the way into the graph: the cancelled sentinel and each `__agui_resume_map__` entry carry a `metadata` key when the client sent one, and `LangGraphAgent(resume_metadata=True)` opts a single resolved entry into `{status, payload, metadata}` (default off, so the bare-payload shape is unchanged).
+
 ## 0.1.0 — 2026-11-27
 
 - The packaged and Dojo FastAPI chat factories enable per-run guidance by default. Existing `LangGraphAgent` endpoints retain their current prompt handling. To enable run guidance on an existing LangChain chat graph, rebuild it with `RunGuidanceMiddleware` and serve it through an adapter with `RunGuidanceAgentMixin`. See [Run guidance for existing graphs](https://github.com/ag-ui-protocol/ag-ui/blob/82fd365149f9a8b696587bc0a597dba67f354e9b/integrations/langgraph/python/README.md#run-guidance-for-existing-graphs).
