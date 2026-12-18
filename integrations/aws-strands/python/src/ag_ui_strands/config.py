@@ -330,7 +330,8 @@ class StrandsAgentConfig:
     wrapped agent — no manual ``get_a2ui_tools()`` needed. Keys:
 
     - ``inject_a2ui_tool`` — opt in without the runtime flag; a string also
-      names the injected render tool to drop.
+      names the injected render tool to drop. ``False`` turns auto-injection
+      off even when a request forwards the flag.
     - ``default_catalog_id`` — catalog id stamped into auto-injected surfaces
       (must match the host renderer's catalog).
     - ``guidelines`` — ``{"composition_guide": ...}`` teaches the sub-agent the

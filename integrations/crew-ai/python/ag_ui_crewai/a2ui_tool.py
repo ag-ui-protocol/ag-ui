@@ -753,6 +753,13 @@ def plan_a2ui_injection(
     """
     log = log or logger
     config = config or {}
+
+    # An explicit backend opt-out wins even over a forwarded ``True``: the flag
+    # comes from ``forwardedProps``, which is client input when the endpoint is
+    # exposed directly.
+    if config.get("inject_a2ui_tool") is False:
+        return None
+
     ag_ui = state.get("ag-ui") if isinstance(state, Mapping) else None
     ag_ui = ag_ui if isinstance(ag_ui, dict) else {}
 
