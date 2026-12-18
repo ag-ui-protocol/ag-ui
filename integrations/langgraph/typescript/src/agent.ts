@@ -1723,12 +1723,12 @@ export class LangGraphAgent extends AbstractAgent {
       // reasoning still open means the stream ended before the run did.
       // RUN_FINISHED would report that run as a success.
       let truncated = !stopped && !ended && this.hasOpenSpans();
+      const run = this.activeRun!;
       let finalState: ThreadState<State> | undefined;
       if (!ended && !stopped && !truncated && this.receivedWholeMessage) {
         // A checkpoint can predate this run (exit durability) or still show
         // the interrupt being resumed. Check the run first so a new interrupt
         // reached during the lookup is visible in the final state below.
-        const run = this.activeRun!;
         const serverRunId =
           streamRunId || (run.serverRunIdKnown ? run.id : undefined);
         if (serverRunId) {
@@ -1740,6 +1740,25 @@ export class LangGraphAgent extends AbstractAgent {
         if (!truncated) {
           finalState = await this.client.threads.getState(threadId);
           if (subscriber.closed || this.activeRun !== run) return;
+          // Another run may already have advanced the same thread.
+          const checkpointRunId = finalState.metadata?.run_id;
+          if (
+            serverRunId &&
+            checkpointRunId &&
+            checkpointRunId !== serverRunId
+          ) {
+            const [owned] = await this.client.threads.getHistory(threadId, {
+              limit: 1,
+              metadata: { run_id: serverRunId },
+            });
+            if (subscriber.closed || this.activeRun !== run) return;
+            if (owned?.metadata?.run_id !== serverRunId) {
+              throw new Error(
+                "No matching checkpoint for the completed LangGraph run",
+              );
+            }
+            finalState = owned;
+          }
           // Only fall back to the checkpoint if neither source gave a run ID.
           truncated =
             !serverRunId &&
@@ -1765,6 +1784,7 @@ export class LangGraphAgent extends AbstractAgent {
         this.handleNodeChange(undefined);
         state = finalState ?? (await this.client.threads.getState(threadId));
         await this.getStateAndMessagesSnapshots(threadId, state.values, true);
+        if (subscriber.closed || this.activeRun !== run) return;
         const interrupts = (state.tasks ?? []).flatMap(
           (t: any) => t.interrupts ?? [],
         ) as LangGraphInterrupt[];
@@ -1829,7 +1849,13 @@ export class LangGraphAgent extends AbstractAgent {
       // Immediately turn off new step
       this.handleNodeChange(undefined);
 
-      await this.getStateAndMessagesSnapshots(threadId);
+      // Keep snapshots and interrupts on the same verified checkpoint.
+      await this.getStateAndMessagesSnapshots(
+        threadId,
+        finalState?.values,
+        !!finalState,
+      );
+      if (subscriber.closed || this.activeRun !== run) return;
 
       if (interrupts.length) {
         this.dispatchInterruptFinish({

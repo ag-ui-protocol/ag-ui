@@ -163,18 +163,53 @@ describe("run completion after a text tuple", () => {
       });
       agent.emitInterruptOutcome = true;
       client.runs.get.mockImplementation(async () => {
-        client.threads.getState.mockResolvedValue(pausedState);
+        client.threads.getState.mockClear().mockResolvedValue(pausedState);
         return { status };
       });
 
       const events = await collect(agent);
 
+      // The snapshot and interrupt must come from a single final read.
+      expect(client.threads.getState).toHaveBeenCalledTimes(1);
       expect(events.at(-1)).toMatchObject({
         type: EventType.RUN_FINISHED,
         outcome: { type: "interrupt", interrupts: [{ id: interrupt.id }] },
       });
     },
   );
+
+  it("uses this run's checkpoint if a successor has already paused the thread", async () => {
+    const { agent, client } = makeAgent([[whole, metadata]]);
+    agent.emitInterruptOutcome = true;
+    client.runs.get.mockImplementation(async () => {
+      client.threads.getState.mockResolvedValue({
+        ...pausedState,
+        metadata: { run_id: "successor" },
+      });
+      client.threads.getHistory.mockResolvedValue([
+        {
+          metadata: { run_id: metadata.run_id },
+          values: { messages: [whole] },
+          next: [],
+          tasks: [],
+        },
+      ]);
+      return { status: "success" };
+    });
+
+    const events = await collect(agent);
+
+    expect(client.threads.getHistory).toHaveBeenCalledWith(input.threadId, {
+      limit: 1,
+      metadata: { run_id: metadata.run_id },
+    });
+    expect(events.at(-2)).toMatchObject({
+      type: EventType.MESSAGES_SNAPSHOT,
+      messages: [{ content: whole.content }],
+    });
+    expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+    expect(events.at(-1)).not.toHaveProperty("outcome");
+  });
 
   it("does not ask for the same answer again while the resume is running", async () => {
     const { agent, client } = makeAgent([[whole, metadata]], {
