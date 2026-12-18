@@ -178,7 +178,7 @@ describe("run completion after a text tuple", () => {
     },
   );
 
-  it("uses this run's checkpoint if a successor has already paused the thread", async () => {
+  it("keeps this run's messages without replaying an interrupt answered by a successor", async () => {
     const { agent, client } = makeAgent([[whole, metadata]]);
     agent.emitInterruptOutcome = true;
     client.runs.get.mockImplementation(async () => {
@@ -190,8 +190,8 @@ describe("run completion after a text tuple", () => {
         {
           metadata: { run_id: metadata.run_id },
           values: { messages: [whole] },
-          next: [],
-          tasks: [],
+          next: ["first"],
+          tasks: [{ interrupts: [{ id: "answered", value: "Ready?" }] }],
         },
       ]);
       return { status: "success" };
@@ -209,6 +209,46 @@ describe("run completion after a text tuple", () => {
     });
     expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
     expect(events.at(-1)).not.toHaveProperty("outcome");
+  });
+
+  it.each([EventType.STATE_SNAPSHOT, EventType.RUN_FINISHED])(
+    "leaves a successor started synchronously from %s intact",
+    async (boundary) => {
+      const { agent, client } = makeAgent([[whole, metadata]]);
+      const events = await new Promise<BaseEvent[]>((resolve, reject) => {
+        const first = agent.run(input).subscribe({
+          next(event) {
+            if (event.type !== boundary || !client.runs.get.mock.calls.length)
+              return;
+            first.unsubscribe();
+            resolve(collect(agent, { ...input, runId: "successor" }));
+          },
+          error: reject,
+        });
+      });
+
+      expect(
+        events.filter((e) => e.type === EventType.MESSAGES_SNAPSHOT),
+      ).toHaveLength(1);
+      expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+    },
+  );
+
+  it("releases the active run when detached during the final state read", async () => {
+    const { agent, client } = makeAgent([[whole, metadata]]);
+    client.runs.get.mockImplementation(async () => {
+      client.threads.getState.mockImplementationOnce(async () => {
+        subscription.unsubscribe();
+        return pausedState;
+      });
+      return { status: "success" };
+    });
+    const subscription = agent.run(input).subscribe();
+
+    await vi.waitFor(() => {
+      expect(subscription.closed).toBe(true);
+      expect(agent.activeRun).toBeUndefined();
+    });
   });
 
   it("does not ask for the same answer again while the resume is running", async () => {
