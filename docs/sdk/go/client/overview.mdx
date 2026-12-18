@@ -10,7 +10,10 @@ The AG-UI Go SDK client package provides Server-Sent Events (SSE) connectivity f
 ## Package Import
 
 ```go
-import "github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/client/sse"
+import (
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/client/sse"
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
+)
 ```
 
 ## SSE Client Introduction
@@ -19,7 +22,7 @@ The SSE (Server-Sent Events) client provides a robust connection mechanism for s
 
 Key features:
 - Real-time event streaming from agents
-- Automatic connection management
+- HTTP connection setup and cleanup
 - Context-based cancellation support
 - Configurable timeouts and buffer sizes
 - Built-in authentication support
@@ -30,95 +33,94 @@ The client is highly configurable to adapt to different deployment scenarios:
 
 ```go
 client := sse.NewClient(sse.Config{
-    Endpoint:       "https://api.example.com/agent",
-    APIKey:         "your-api-key",
-    ConnectTimeout: 30 * time.Second,
-    ReadTimeout:    5 * time.Minute,
-    BufferSize:     100,
+	Endpoint:       "https://api.example.com/agent",
+	APIKey:         "your-api-key",
+	ConnectTimeout: 30 * time.Second,
+	ReadTimeout:    5 * time.Minute,
+	BufferSize:     100,
 })
 
 // Start streaming with context and payload
 frames, errors, err := client.Stream(sse.StreamOptions{
-    Context: context.Background(),
-    Payload: map[string]interface{}{
-        "threadId": "thread_123",
-        "messages": []interface{}{
-            map[string]string{
-                "role":    "user",
-                "content": "Hello, agent!",
-            },
-        },
-    },
+	Context: context.Background(),
+	Payload: types.RunAgentInput{
+		ThreadID: "thread_123", RunID: "run_123",
+		State: map[string]any{},
+		Messages: []types.Message{{ID: "msg_1", Role: types.RoleUser, Content: "Hello, agent!"}},
+		Tools: []types.Tool{}, Context: []types.Context{},
+		ForwardedProps: map[string]any{},
+	},
 })
 ```
 
 ## Quick Example
 
-Here's a complete example showing how to connect to an agent and process events:
+The SDK JSON decoder below handles modeled events, including tool-call chunks.
+This example allows unknown fields and skips model validation.
 
 ```go
 package main
 
 import (
-    "context"
-    "fmt"
-    "log"
-    
-    "github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/client/sse"
-    "github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/events"
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/client/sse"
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/events"
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/encoding"
+	jsoncodec "github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/encoding/json"
 )
 
 func main() {
-    // Create SSE client
-    client := sse.NewClient(sse.Config{
-        Endpoint: "https://api.example.com/agent",
-        APIKey:   "your-api-key",
-    })
-    
-    // Start streaming
-    ctx := context.Background()
-    frames, errors, err := client.Stream(sse.StreamOptions{
-        Context: ctx,
-        Payload: map[string]interface{}{
-            "threadId": "thread_123",
-            "messages": []interface{}{
-                map[string]string{
-                    "role":    "user",
-                    "content": "What is the weather today?",
-                },
-            },
-        },
-    })
-    
-    if err != nil {
-        log.Fatal("Failed to start stream:", err)
-    }
-    
-    // Process events
-    decoder := events.NewEventDecoder()
-    for {
-        select {
-        case frame := <-frames:
-            event, err := decoder.Decode(frame.Data)
-            if err != nil {
-                log.Printf("Decode error: %v", err)
-                continue
-            }
-            
-            // Handle different event types
-            switch e := event.(type) {
-            case *events.TextMessageContentEvent:
-                fmt.Print(e.Delta)
-            case *events.RunFinishedEvent:
-                fmt.Println("\nAgent finished processing")
-                return
-            }
-            
-        case err := <-errors:
-            log.Printf("Stream error: %v", err)
-            return
-        }
-    }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := sse.NewClient(sse.Config{Endpoint: "http://localhost:8080/agentic"})
+	defer client.Close()
+	decoder := jsoncodec.NewJSONDecoder(&encoding.DecodingOptions{
+		Strict: false, ValidateEvents: false, AllowUnknownFields: true,
+	})
+	frames, streamErrors, err := client.Stream(sse.StreamOptions{
+		Context: ctx,
+		Payload: types.RunAgentInput{
+			ThreadID: "thread_123", RunID: "run_123",
+			State: map[string]any{},
+			Tools: []types.Tool{}, Context: []types.Context{},
+			ForwardedProps: map[string]any{},
+			Messages:       []types.Message{{ID: "msg_1", Role: types.RoleUser, Content: "Hello, agent!"}},
+		},
+	})
+	if err != nil {
+		log.Print(err)
+		return
+	}
+	for frames != nil || streamErrors != nil {
+		select {
+		case frame, ok := <-frames:
+			if !ok {
+				frames = nil
+				continue
+			}
+			event, err := decoder.Decode(ctx, frame.Data)
+			if err != nil {
+				log.Printf("decode error: %v", err)
+				return
+			}
+			switch e := event.(type) {
+			case *events.TextMessageContentEvent:
+				fmt.Print(e.Delta)
+			case *events.RunErrorEvent:
+				log.Printf("agent run error: %s", e.Message)
+			}
+		case err, ok := <-streamErrors:
+			if !ok {
+				streamErrors = nil
+				continue
+			}
+			log.Printf("stream error: %v", err)
+		}
+	}
 }
 ```
 
