@@ -1,6 +1,6 @@
 # AG-UI Flutter Dojo
 
-A Flutter example using the parent Dart SDK and the paired [Go example server](../../../go/example/server). The application replaces the previous CLI example. This first import preserves the source features; the following integration slices repair lifecycle, protocol reconciliation, and deterministic verification.
+A Flutter example using the local [Dart SDK](../) and paired [Go example server](../../go/example/server). Its ten destinations demonstrate streaming chat, client tools, state updates, and media. It replaces the previous CLI example.
 
 ## Toolchain and installation
 
