@@ -333,6 +333,29 @@ describe("messages-tuple stream mode", () => {
       });
     });
 
+    it("joins visible text blocks in order and skips a leading thought", () => {
+      const { agent, events } = createAgent();
+
+      agent.handleSingleEvent([
+        {
+          type: "ai",
+          id: "msg-1",
+          content: [
+            { type: "text", text: "private", thought: true },
+            { type: "text", text: "Let me look. " },
+            { type: "text", text: "The status is OK." },
+          ],
+        },
+        {},
+      ]);
+
+      expect(
+        events
+          .filter((event) => event.type === EventType.TEXT_MESSAGE_CONTENT)
+          .map((event) => event.delta),
+      ).toEqual(["Let me look. The status is OK."]);
+    });
+
     it("ends text message when tool call starts mid-stream", () => {
       const { agent, events } = createAgent();
 

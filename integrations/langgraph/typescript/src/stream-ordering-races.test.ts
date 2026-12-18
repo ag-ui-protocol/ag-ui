@@ -194,6 +194,13 @@ describe("load-dependent stream ordering", () => {
           },
         );
       }
+      yield eventChunk(
+        "on_chat_model_end",
+        { langgraph_node: "model" },
+        {
+          output: { id: "a", content },
+        },
+      );
     }
     vi.spyOn(agent, "prepareStream").mockResolvedValue({
       streamResponse: streamResponse(),
