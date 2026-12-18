@@ -76,9 +76,9 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         [RunStartedEvent(threadId: "t1", runId: id)] + body + [RunFinishedEvent(threadId: "t1", runId: id)]
     }
 
-    private func toolCall(_ id: String, _ name: String, args: String) -> [any AGUIEvent] {
+    private func toolCall(_ id: String, _ name: String, args: String, parent: String? = nil) -> [any AGUIEvent] {
         [
-            ToolCallStartEvent(toolCallId: id, toolCallName: name),
+            ToolCallStartEvent(toolCallId: id, toolCallName: name, parentMessageId: parent),
             ToolCallArgsEvent(toolCallId: id, delta: args),
             ToolCallEndEvent(toolCallId: id),
         ]
@@ -351,6 +351,44 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         // Then
         let inputs = await transport.inputs
         XCTAssertEqual(try json(inputs[1].state), ["mode": "server"])
+    }
+
+    // MARK: - Parent message
+
+    func test_toolCallWithParentMessageId_isAddedToThatRecordedMessage() async throws {
+        // Given: text message a1 ends, then a client-side call names a1 as its parent
+        let (agent, _) = try await makeAgent(
+            scripts: [run("r1", text("a1", "Here it is.") + toolCall("c1", "barChart", args: chartArgs, parent: "a1"))],
+            configure: { $0.toolResultMode = .recordOnly }
+        )
+
+        // When
+        try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+        // Then: a1 holds its text and the call; the result follows it
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool])
+        let message = try XCTUnwrap(history[1] as? AssistantMessage)
+        XCTAssertEqual(message.id, "a1")
+        XCTAssertEqual(message.content, "Here it is.")
+        XCTAssertEqual(message.toolCalls?.map(\.id), ["c1"])
+        XCTAssertEqual((history[2] as? ToolMessage)?.toolCallId, "c1")
+    }
+
+    func test_toolCallWithNewParentMessageId_usesThatId() async throws {
+        // Given: a call whose parent message has no text
+        let (agent, _) = try await makeAgent(
+            scripts: [run("r1", toolCall("c1", "barChart", args: chartArgs, parent: "m1"))],
+            configure: { $0.toolResultMode = .recordOnly }
+        )
+
+        // When
+        try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+        // Then: the call is recorded under the id the server gave
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool])
+        XCTAssertEqual(history[1].id, "m1")
     }
 
     // MARK: - Messages snapshot

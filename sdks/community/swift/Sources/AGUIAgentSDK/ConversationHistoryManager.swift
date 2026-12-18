@@ -56,6 +56,36 @@ actor ConversationHistoryManager {
         threadHistories[threadId, default: []].append(message)
     }
 
+    /// Records an assistant message. When the thread already has an assistant message with the
+    /// same ID (a tool call can name an earlier message as its parent), the two are merged in
+    /// place: the recorded content is kept unless it is empty, and new tool calls are added
+    /// after the recorded ones. Otherwise the message is appended.
+    ///
+    /// - Parameters:
+    ///   - message: The assistant message to record
+    ///   - threadId: The thread identifier
+    func record(_ message: AssistantMessage, to threadId: String) {
+        var messages = threadHistories[threadId] ?? []
+        guard let index = messages.lastIndex(where: { $0.id == message.id }),
+              let recorded = messages[index] as? AssistantMessage
+        else {
+            messages.append(message)
+            threadHistories[threadId] = messages
+            return
+        }
+        let recordedCalls = recorded.toolCalls ?? []
+        let newCalls = (message.toolCalls ?? []).filter { call in !recordedCalls.contains { $0.id == call.id } }
+        let calls = recordedCalls + newCalls
+        messages[index] = AssistantMessage(
+            id: recorded.id,
+            content: (recorded.content ?? "").isEmpty ? message.content : recorded.content,
+            name: recorded.name ?? message.name,
+            toolCalls: calls.isEmpty ? nil : calls,
+            encryptedValue: recorded.encryptedValue
+        )
+        threadHistories[threadId] = messages
+    }
+
     /// Records a tool result directly after the assistant message that made the call
     /// (and after any results already recorded for that message), so every call is
     /// immediately followed by its results — the order LLM providers expect.

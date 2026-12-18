@@ -418,6 +418,8 @@ public final class StatefulAgUiAgent: Sendable {
         var runState = state
         var endedWithError = false
         var currentAssistantMessage: AssistantMessage?
+        // The text message between TEXT_MESSAGE_START and TEXT_MESSAGE_END, if any.
+        var openTextMessageId: String?
         let patchApplicator = PatchApplicator()
 
         for try await event in stream {
@@ -434,8 +436,9 @@ public final class StatefulAgUiAgent: Sendable {
                 // call, which gets no TOOL_CALL_RESULT from the server) is complete once the
                 // agent starts writing text: record it instead of overwriting it.
                 if let pending = currentAssistantMessage, !(pending.toolCalls ?? []).isEmpty {
-                    await self.historyManager.append(message: pending, to: threadId)
+                    await self.historyManager.record(pending, to: threadId)
                 }
+                openTextMessageId = start.messageId
                 currentAssistantMessage = AssistantMessage(
                     id: start.messageId,
                     content: ""
@@ -454,8 +457,11 @@ public final class StatefulAgUiAgent: Sendable {
 
             case let end as TextMessageEndEvent:
                 if let msg = currentAssistantMessage, msg.id == end.messageId {
-                    await self.historyManager.append(message: msg, to: threadId)
+                    await self.historyManager.record(msg, to: threadId)
                     currentAssistantMessage = nil
+                }
+                if openTextMessageId == end.messageId {
+                    openTextMessageId = nil
                 }
 
             // MARK: Tool calls
@@ -465,7 +471,17 @@ public final class StatefulAgUiAgent: Sendable {
                     id: start.toolCallId,
                     function: FunctionCall(name: start.toolCallName, arguments: "")
                 )
-                if let msg = currentAssistantMessage {
+                if let parentId = start.parentMessageId,
+                   currentAssistantMessage?.id != parentId,
+                   currentAssistantMessage == nil || currentAssistantMessage?.id != openTextMessageId {
+                    // The server named the message that holds this call; it may already be in
+                    // the history (recording merges into it). Anything pending is complete.
+                    // A text message still streaming keeps the call, as when there's no parent.
+                    if let pending = currentAssistantMessage {
+                        await self.historyManager.record(pending, to: threadId)
+                    }
+                    currentAssistantMessage = AssistantMessage(id: parentId, content: nil, toolCalls: [newCall])
+                } else if let msg = currentAssistantMessage {
                     var calls = msg.toolCalls ?? []
                     calls.append(newCall)
                     currentAssistantMessage = AssistantMessage(
@@ -517,7 +533,7 @@ public final class StatefulAgUiAgent: Sendable {
                 // tool result. This handles turns where ToolCallStart/End events fire
                 // without a surrounding TextMessageStart/End envelope.
                 if let msg = currentAssistantMessage {
-                    await self.historyManager.append(message: msg, to: threadId)
+                    await self.historyManager.record(msg, to: threadId)
                     currentAssistantMessage = nil
                 }
                 let toolMessage = ToolMessage(
@@ -566,7 +582,7 @@ public final class StatefulAgUiAgent: Sendable {
         // where a client-side tool call lands: it ends the run with no TEXT_MESSAGE_END or
         // TOOL_CALL_RESULT after it, and used to be dropped from the history.
         if let pending = currentAssistantMessage {
-            await historyManager.append(message: pending, to: threadId)
+            await historyManager.record(pending, to: threadId)
         }
         return RunOutcome(state: runState, endedWithError: endedWithError)
     }
