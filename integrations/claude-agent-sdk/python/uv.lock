@@ -27,7 +27,7 @@ dev = [
 requires-dist = [
     { name = "ag-ui-protocol", specifier = ">=1.0.0" },
     { name = "anthropic", specifier = ">=0.68.0" },
-    { name = "claude-agent-sdk", specifier = "==0.2.170" },
+    { name = "claude-agent-sdk", specifier = "==0.2.197" },
     { name = "fastapi", specifier = ">=0.100.0" },
     { name = "mcp", specifier = ">=1.25.0,<3" },
     { name = "pydantic", specifier = ">=2.0.0" },
@@ -193,7 +193,7 @@ wheels = [
 
 [[package]]
 name = "claude-agent-sdk"
-version = "0.2.170"
+version = "0.2.197"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -201,13 +201,13 @@ dependencies = [
     { name = "mcp" },
     { name = "sniffio" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/00/a1/7c0d4bab286f8e0596f07a559cd72891201fc77a9e310f9c0902ca599da9/claude_agent_sdk-0.2.170.tar.gz", hash = "sha256:6ea39c6e24abe55da4249e615c57c7c4e0fa33f8d5d08633bd642e334adb17b5", size = 398731, upload-time = "2026-10-21T04:13:53.919Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a5/21/e30f2814816dc29e1038e35c11d590cb3a1c146620325dfc333b47259eed/claude_agent_sdk-0.2.197.tar.gz", hash = "sha256:b9b86cb9e912b6fea70179d3167a69413a16f25ebf2f66b0be1b06067087f837", size = 457328, upload-time = "2026-12-16T20:28:35.936Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/16/c2/dabe988c2e878d0eeb5f2590e3a2624c92d91e88f9e961bc5f895b85bda9/claude_agent_sdk-0.2.170-py3-none-macosx_11_0_arm64.whl", hash = "sha256:9b0dc968f766668457841f6b857a3e9d5c961c7ca1620bbed04e2a37f8a51404", size = 115188854, upload-time = "2026-10-21T04:13:58.701Z" },
-    { url = "https://files.pythonhosted.org/packages/c8/3f/091769a0416217686162a0b1e4f7b1e7c74cea9c1b77efafb571f6d39aab/claude_agent_sdk-0.2.170-py3-none-macosx_11_0_x86_64.whl", hash = "sha256:74df61cd936f9828b9383009d1e51d22de7a07e0603a75dbe881205caceccb9d", size = 120847283, upload-time = "2026-10-21T04:14:02.945Z" },
-    { url = "https://files.pythonhosted.org/packages/94/59/367a9211e6e549c1c0d27b338065d3ae967b9ded0baf9dbdd40528b5be10/claude_agent_sdk-0.2.170-py3-none-manylinux_2_17_aarch64.whl", hash = "sha256:a4863693c4053ede147802ce457b86d9885b584731c2cfbaa9b03440d833902b", size = 124930363, upload-time = "2026-10-21T04:14:07.806Z" },
-    { url = "https://files.pythonhosted.org/packages/5e/8e/740bd78be8fc90b70764a136efe529eae76c3992df0b1b94b795cdbafded/claude_agent_sdk-0.2.170-py3-none-manylinux_2_17_x86_64.whl", hash = "sha256:ecd49d21e5858c5fda46dfcca82ce1ec753df88439d99bdc459b616bac26cf98", size = 125275525, upload-time = "2026-10-21T04:14:12.241Z" },
-    { url = "https://files.pythonhosted.org/packages/f4/17/d547ffc0b2fd469945e8c27c46ceb4c752de6d1e5fbdd3f3d0867d2c2b43/claude_agent_sdk-0.2.170-py3-none-win_amd64.whl", hash = "sha256:4eb76b304035fda04851fb1354cf4959c2e90c10f792c26e97aa086aac4b2584", size = 128721862, upload-time = "2026-10-21T04:14:16.97Z" },
+    { url = "https://files.pythonhosted.org/packages/a2/ee/cb1f40c0833dfe656390eadf6a979479dc995d7e6357488095b42e7a1c17/claude_agent_sdk-0.2.197-py3-none-macosx_11_0_arm64.whl", hash = "sha256:891004b5353d2dd0c6f97b870975a320eef7919d3065a769d59c82fd77a67ac2", size = 146761071, upload-time = "2026-12-16T20:28:51.225Z" },
+    { url = "https://files.pythonhosted.org/packages/40/a7/0d95bbec5c63d2fc7b6842c414c3d47df5d77658911e0351adef3d6cc7bd/claude_agent_sdk-0.2.197-py3-none-macosx_11_0_x86_64.whl", hash = "sha256:602893f70da89a3b0480d0081b18ac4da68ee0d254e7d5e66d0c6e1956cf0867", size = 148048896, upload-time = "2026-12-16T20:29:03.136Z" },
+    { url = "https://files.pythonhosted.org/packages/71/84/aa25f9721317f7fe8c474cdd76e685e81e82e6c9935b5c8b120dff30211f/claude_agent_sdk-0.2.197-py3-none-manylinux_2_17_aarch64.whl", hash = "sha256:102fcee0409945720796179704c611804863441bdbc6dd39231193df3e66b60d", size = 155814543, upload-time = "2026-12-16T20:29:29.66Z" },
+    { url = "https://files.pythonhosted.org/packages/14/b2/c9f9ec754a9457faadc844ea31ac34bbcaa12f8e30a41e2b314247e59780/claude_agent_sdk-0.2.197-py3-none-manylinux_2_17_x86_64.whl", hash = "sha256:e3707574e05b53e3c90929e49a4268f993de1ee28d26dee83e3af5e362448985", size = 153796632, upload-time = "2026-12-16T20:29:40.805Z" },
+    { url = "https://files.pythonhosted.org/packages/97/49/e1190a4724c786016812c5ffab0c17bd056994e557ecec6cc0b3463198ca/claude_agent_sdk-0.2.197-py3-none-win_amd64.whl", hash = "sha256:f9a8562be61f7fcd5f4eaabc5fe39fb507936b5a04b75f1a3367350eafbd0525", size = 156424280, upload-time = "2026-12-16T20:29:55.859Z" },
 ]
 
 [[package]]

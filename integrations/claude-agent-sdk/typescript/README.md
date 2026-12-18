@@ -5,7 +5,7 @@ Implementation of the AG-UI protocol for the Anthropic Claude Agent SDK (TypeScr
 ## Installation
 
 ```bash
-npm install @ag-ui/claude-agent-sdk @anthropic-ai/claude-agent-sdk zod
+npm install @ag-ui/claude-agent-sdk @anthropic-ai/claude-agent-sdk@0.3.350 zod
 ```
 
 ## Usage
@@ -122,8 +122,8 @@ the original UUID without forking, preserves the original call ID, and leaves
 actual execution/result persistence to the SDK. Existing host hooks still apply;
 do not configure a second unconditional deferral hook for the same call.
 
-The tested baseline is Agent SDK **0.3.296**, its bundled CLI **2.1.296**, and
-AG-UI **1.0**. Recovery requires the CLI `--await-initialize` barrier, which the
+The pinned Agent SDK **0.3.350** bundles CLI **2.1.350**.
+Recovery requires the CLI `--await-initialize` barrier, which the
 adapter sets before resume, so SDK hooks exist before a saved call can execute.
 A held, empty input stream avoids enqueueing an extra user/model turn. Custom
 CLI binaries older than 2.1.261 do not support that barrier. For local transcript
@@ -139,7 +139,11 @@ original frontend tool declarations (`frontendTools` in TypeScript,
 `ToolMessage` with `tools: []` can resume the original call after restart.
 Tool errors retain their native failure flag. Other host-provided in-process SDK
 MCP deferrals remain guarded because those servers register too late for replay.
-Durable deferral supports **one tool call at a time**, not parallel calls.
+Durable deferral keeps **one tool call pending at a time**. When several
+calls are deferred in one streamed response, the [bundled CLI](https://code.claude.com/docs/en/hooks#defer-several-tool-calls-in-one-response)
+refuses the extra calls and asks Claude to request them again. A retry has
+a new ID and needs its own authorization. Wait for the final pending IDs
+before executing frontend calls. A streamed tool call can still be refused.
 
 Focused tests cover binding restoration, allow/deny mapping, missing sessions,
 identity mismatches and callback-history rejection. Run
@@ -184,7 +188,7 @@ SDK-error and transport-exception endings, using a JSON-serializing binding stor
 and mocked SDK queries. They verify a new user turn through a fresh adapter and do
 not call a hosted model or repair already-stale persisted bindings.
 
-If several calls are deferred before a result is available, the adapter saves
+If several calls remain unresolved at the end of the run, the adapter saves
 all observed original IDs, names and arguments in
 `SessionBinding.unsupportedPendingTools`, retains the SDK's `pending` call, and
 emits `RUN_ERROR`. Persist this optional field in custom binding stores. A new
@@ -237,8 +241,13 @@ starting the SDK or making a model request. Answer with `resume` containing the
 original `interruptId`, `status: "resolved"`, and `payload: { behavior: "allow" }`
 (or `"deny"`). Cancellation is also treated as denial.
 
-This mode requires a local POSIX runtime and bundled CLI **2.1.306**. It
-reconstructs parallel root and child calls, including nested and background
+This mode requires a local POSIX runtime and bundled CLI **2.1.350**.
+It can resume interrupted sessions from **2.1.306** and read histories
+containing both versions. Upgrade every writer for a session together.
+Once the new connector writes a 2.1.350 record, the previous connector
+will reject that session. Other CLI history versions are unsupported.
+
+It reconstructs parallel root and child calls, including nested and background
 children linked through native `.meta.json` files. Ambiguous identities,
 remote/SessionStore, forked, and rewound sessions fail closed. Default single-call
 `defer` recovery and its safeguards remain unchanged.
