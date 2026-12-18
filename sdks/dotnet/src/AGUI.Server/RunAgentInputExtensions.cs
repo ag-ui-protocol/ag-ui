@@ -353,7 +353,7 @@ public static class RunAgentInputExtensions
             return null;
         }
 
-        var interruptCallId = resume.InterruptId[approvalIdPrefix.Length..];
+        var interruptCallId = resume.InterruptId.Substring(approvalIdPrefix.Length);
 
         if (element.TryGetProperty("toolCallId", out var toolCallIdElement)
             && toolCallIdElement.ValueKind is JsonValueKind.String
