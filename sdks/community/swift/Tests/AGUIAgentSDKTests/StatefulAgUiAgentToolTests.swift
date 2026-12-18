@@ -81,7 +81,8 @@ private actor ClearingChartTool: ToolExecutor {
     func execute(context _: ToolExecutionContext) async throws -> ToolExecutionResult {
         for _ in 0 ..< 1000 {
             if let agent = await box.agent,
-               await agent.history(for: "t1").contains(where: { ($0 as? AssistantMessage)?.toolCalls != nil }) {
+               await agent.history(for: "t1").contains(where: { ($0 as? AssistantMessage)?.toolCalls != nil })
+            {
                 await agent.clearHistory(threadId: "t1")
                 break
             }
@@ -360,7 +361,9 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
                 // Wait until the tool's result reached the collector.
                 for _ in 0 ..< 1000 {
                     let count = await box.agent?.toolResultCollector?.resultCount(runId: input.runId) ?? 0
-                    if count > 0 { return }
+                    if count > 0 {
+                        return
+                    }
                     try? await Task.sleep(nanoseconds: 1_000_000)
                 }
             }
