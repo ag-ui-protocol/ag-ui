@@ -94,6 +94,7 @@ import {
   type AttachmentFilename,
   type DroppedMedia,
   type MediaConversionOptions,
+  withAguiMessageIds,
 } from "./utils";
 import type { SeenToolCall } from "./types";
 import {
@@ -3293,6 +3294,9 @@ export class StrandsAgent {
       let droppedMedia: DroppedMedia[] = [];
       // Filenames the client gave this turn's attachments.
       let promptFilenames: AttachmentFilename[] = [];
+      // The client's user message the prompt is built from. A prompt built
+      // from tool results has none, so a hook cannot take it for a question.
+      let promptMessageId: string | undefined;
       // Trailing tool results this derivation could not name. Whether that is
       // fatal depends on which prompt the run ends up sending, which is only
       // settled once `invokeArgs` is, so the report waits until then.
@@ -3361,6 +3365,7 @@ export class StrandsAgent {
             (msg.role === "user" || msg.role === "tool") &&
             msg.content != null
           ) {
+            if (msg.role === "user" && msg.id) promptMessageId = msg.id;
             if (Array.isArray(msg.content)) {
               const hasMedia = _contentHasMedia(msg.content);
               if (hasMedia) {
@@ -3450,6 +3455,9 @@ export class StrandsAgent {
       // Per-run state.
       let messageId = uuid();
       let messageStarted = false;
+      // The text messages the current model message has streamed as, recorded
+      // on it once the model finishes it.
+      let streamedTextMessageIds: string[] = [];
       let accumulatedText = "";
       // Citations belong to the message that was open when they arrived, so
       // this is drained at every message boundary. It counts its own text
@@ -4014,15 +4022,19 @@ export class StrandsAgent {
         );
       }
 
-      // A named attachment goes in as a whole user message, so the filenames
-      // ride on its metadata into the session store.
-      if (
-        !resumeSubmitted &&
-        promptFilenames.length > 0 &&
-        Array.isArray(invokeArgs)
-      ) {
-        const content = invokeArgs as ContentBlock[];
-        const metadata = attachmentMetadata(content, promptFilenames);
+      // The prompt goes in as a whole user message when there is something to
+      // record on it, so it rides on the message's metadata into the session
+      // store and reaches `MessageAddedEvent` hooks: the client's filenames,
+      // and the id of the client message it was built from.
+      if (!resumeSubmitted && invokeArgs !== undefined) {
+        const content =
+          typeof invokeArgs === "string"
+            ? [new TextBlock(invokeArgs)]
+            : (invokeArgs as ContentBlock[]);
+        const attachments = attachmentMetadata(content, promptFilenames);
+        const metadata = promptMessageId
+          ? withAguiMessageIds(attachments, [promptMessageId])
+          : attachments;
         if (metadata) {
           invokeArgs = [
             new StrandsMessage({ role: "user", content, metadata }),
@@ -4119,6 +4131,23 @@ export class StrandsAgent {
           const event = unwrapStrandsEvent(next.value);
           const kind = getEventKind(event);
 
+          // Each model call starts its own message, so a failed call's ids do
+          // not carry over to the retry.
+          if (kind === "beforeModelCallEvent") streamedTextMessageIds = [];
+
+          // The finished model message, after Strands' `ModelMessageEvent`
+          // hooks and before it appends the message and fires
+          // `MessageAddedEvent`. Ahead of every halt below, since the text it
+          // streamed is on the wire whatever happens to the rest of the run.
+          if (kind === "modelMessageEvent") {
+            const message = (event as { message?: StrandsMessage }).message;
+            if (message) {
+              // `metadata` is readonly in the SDK's types, not at runtime.
+              (message as { metadata?: StrandsMessage["metadata"] }).metadata =
+                withAguiMessageIds(message.metadata, streamedTextMessageIds);
+            }
+          }
+
           // End of the tool batch, and so the frontend halt's latch point: it
           // arrives once every tool in the batch has produced its result, so a
           // backend sibling of the frontend call still reaches the wire below.
@@ -4169,6 +4198,11 @@ export class StrandsAgent {
                   role: "assistant",
                 };
                 messageStarted = true;
+              }
+              // A text message can stay open into the next model message, so
+              // its id is recorded on each message it streams text into.
+              if (streamedTextMessageIds.at(-1) !== messageId) {
+                streamedTextMessageIds.push(messageId);
               }
               accumulatedText += delta.text;
               citations.advance(delta.text);
