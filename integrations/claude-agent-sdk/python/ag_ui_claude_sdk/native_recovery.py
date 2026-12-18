@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Awaitable, Callable
 from claude_agent_sdk import ClaudeSDKClient, HookMatcher, ResultMessage, SystemMessage, UserMessage, ToolResultBlock
 from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
-from .native_history import NativeHistory
+from .native_history import NATIVE_CLI_VERSION, NativeHistory
 from .utils import build_agui_tool_message
 
 MESSAGE = 'Continue the original task using the recorded tool results. Do not repeat completed tools.'
@@ -330,8 +330,8 @@ class NativeChildRecovery:
                             self.completed = not self.stopped
                             if self.gate_held:
                                 self.stop()
-                        if isinstance(message, SystemMessage) and message.subtype == 'init' and message.data.get('claude_code_version') != '2.1.306':
-                            raise RuntimeError('Native child recovery requires CLI 2.1.306')
+                        if isinstance(message, SystemMessage) and message.subtype == 'init' and message.data.get('claude_code_version') != NATIVE_CLI_VERSION:
+                            raise RuntimeError(f'Native child recovery requires CLI {NATIVE_CLI_VERSION}')
                         if not self.bridge or getattr(message, 'parent_tool_use_id', None):
                             yield message
                         if not self.bridge and isinstance(message, ResultMessage):
