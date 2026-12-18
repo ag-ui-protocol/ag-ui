@@ -1,6 +1,7 @@
 package json
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -122,6 +123,14 @@ func (d *JSONDecoder) Decode(ctx context.Context, data []byte) (events.Event, er
 
 	// Validate the event if requested
 	if d.options.ValidateEvents {
+		if err := validatePayloadPresence(data, events.EventType(typeWrapper.Type)); err != nil {
+			return nil, &encoding.DecodingError{
+				Format:  "json",
+				Data:    data,
+				Message: "event validation failed",
+				Cause:   err,
+			}
+		}
 		if err := event.Validate(); err != nil {
 			return nil, &encoding.DecodingError{
 				Format:  "json",
@@ -534,4 +543,39 @@ func (d *JSONDecoder) Reset(options *encoding.DecodingOptions) {
 		}
 	}
 	d.options = options
+}
+
+// validatePayloadPresence distinguishes valid zero values from omitted wire members.
+func validatePayloadPresence(data []byte, eventType events.EventType) error {
+	var field string
+	var nullable bool
+	switch eventType {
+	case events.EventTypeTextMessageContent, events.EventTypeReasoningMessageContent,
+		events.EventTypeThinkingTextMessageContent, events.EventTypeToolCallArgs,
+		events.EventTypeStateDelta:
+		field = "delta"
+	case events.EventTypeToolCallResult:
+		field = "content"
+	case events.EventTypeActivityDelta:
+		field = "patch"
+	case events.EventTypeStateSnapshot:
+		field, nullable = "snapshot", true
+	case events.EventTypeRaw:
+		field, nullable = "event", true
+	default:
+		return nil
+	}
+
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return err
+	}
+	value, present := payload[field]
+	if !present {
+		return fmt.Errorf("%s field is required", field)
+	}
+	if !nullable && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+		return fmt.Errorf("%s field must not be null", field)
+	}
+	return nil
 }
