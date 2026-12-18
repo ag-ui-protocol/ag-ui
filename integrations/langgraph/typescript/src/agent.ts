@@ -1248,6 +1248,7 @@ export class LangGraphAgent extends AbstractAgent {
     let stoppedByServer = false;
     let ended = false;
     let endStatus: string | undefined;
+    let streamRunId: string | undefined;
 
     try {
       this.dispatchEvent({
@@ -1312,6 +1313,13 @@ export class LangGraphAgent extends AbstractAgent {
           (Array.isArray(streamModes) ? streamModes : [streamModes]).includes(
             "messages-tuple" as StreamMode,
           );
+
+        // The server sends metadata outside the requested stream modes.
+        // Message tuples can omit the run ID needed at EOF.
+        if (streamResponseChunk.event === "metadata") {
+          streamRunId = streamResponseChunk.data?.run_id;
+          continue;
+        }
 
         // The last event of a run stream carries the run's final status.
         // Without it, a run that failed or was stopped from outside this
@@ -1717,22 +1725,26 @@ export class LangGraphAgent extends AbstractAgent {
       let truncated = !stopped && !ended && this.hasOpenSpans();
       let finalState: ThreadState<State> | undefined;
       if (!ended && !stopped && !truncated && this.receivedWholeMessage) {
-        // A whole reply completes its message, not necessarily the graph.
-        // A static breakpoint also leaves a next node with no task interrupt,
-        // so only ask the server about this run in that ambiguous case.
+        // A checkpoint can predate this run (exit durability) or still show
+        // the interrupt being resumed. Check the run first so a new interrupt
+        // reached during the lookup is visible in the final state below.
         const run = this.activeRun!;
-        finalState = await this.client.threads.getState(threadId);
-        if (subscriber.closed || this.activeRun !== run) return;
-        if (
-          finalState.next.length &&
-          !finalState.tasks?.some((task) => task.interrupts?.length)
-        ) {
-          const status = run.serverRunIdKnown
-            ? (await this.client.runs.get(threadId, run.id)).status
-            : undefined;
+        const serverRunId =
+          streamRunId || (run.serverRunIdKnown ? run.id : undefined);
+        if (serverRunId) {
+          const { status } = await this.client.runs.get(threadId, serverRunId);
           if (subscriber.closed || this.activeRun !== run) return;
           stopped = status === "interrupted";
           truncated = !stopped && status !== "success";
+        }
+        if (!truncated) {
+          finalState = await this.client.threads.getState(threadId);
+          if (subscriber.closed || this.activeRun !== run) return;
+          // Only fall back to the checkpoint if neither source gave a run ID.
+          truncated =
+            !serverRunId &&
+            finalState.next.length > 0 &&
+            !finalState.tasks?.some((task) => task.interrupts?.length);
         }
       }
       if (truncated) {

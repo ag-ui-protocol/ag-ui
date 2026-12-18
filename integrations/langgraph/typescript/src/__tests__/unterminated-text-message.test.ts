@@ -21,6 +21,15 @@ const metadata = {
   langgraph_checkpoint_ns: "triage:1",
 };
 
+const whole = { type: "ai", id: "msg-1", content: "Hello" };
+const interrupt = { id: "confirm", value: "Proceed?" };
+const pausedState = {
+  values: { messages: [] },
+  next: ["second"],
+  tasks: [{ interrupts: [interrupt] }],
+  metadata: {},
+};
+
 function makeAgent(
   tuples: unknown[][],
   { next = [], status = "success" }: { next?: string[]; status?: string } = {},
@@ -60,14 +69,14 @@ function makeAgent(
     },
   };
   Object.assign(agent, { client });
-  return agent;
+  return { agent, client };
 }
 
-async function collect(agent: LangGraphAgent) {
+async function collect(agent: LangGraphAgent, request = input) {
   const events: BaseEvent[] = [];
   await new Promise<void>((resolve, reject) =>
     agent
-      .run(input)
+      .run(request)
       .pipe(verifyEvents(false))
       .subscribe({
         next: (event) => events.push(event),
@@ -78,11 +87,11 @@ async function collect(agent: LangGraphAgent) {
   return events.filter((e) => e.type !== EventType.RAW);
 }
 
-describe("text tuples without an explicit run end", () => {
+describe("run completion after a text tuple", () => {
   it("finishes when the graph returns a message it did not stream", async () => {
     // The Python LangGraph API's wire form of a node returning
     // AIMessage(content=...) without calling a model.
-    const agent = makeAgent([
+    const { agent } = makeAgent([
       [
         {
           type: "ai",
@@ -104,7 +113,99 @@ describe("text tuples without an explicit run end", () => {
       types.indexOf(EventType.RUN_FINISHED),
     );
     expect(types.at(-1)).toBe(EventType.RUN_FINISHED);
-    expect(agent.client.runs.get).not.toHaveBeenCalled();
+    expect(agent.client.runs.get).toHaveBeenCalledWith(
+      input.threadId,
+      metadata.run_id,
+    );
+  });
+
+  it("checks the run even when exit durability leaves a completed checkpoint", async () => {
+    const { agent } = makeAgent([[whole, metadata]], { status: "running" });
+    agent.durability = "exit";
+
+    const events = await collect(agent);
+
+    expect(events.at(-1)?.type).toBe(EventType.RUN_ERROR);
+  });
+
+  it("uses the stream metadata at a breakpoint when the tuple has no run ID", async () => {
+    const { agent, client } = makeAgent([], { next: ["second"] });
+    client.runs.stream.mockImplementation(async function* () {
+      yield { event: "metadata", data: { run_id: metadata.run_id } };
+      yield { event: "messages", data: [whole, { langgraph_node: "triage" }] };
+    });
+
+    const events = await collect(agent);
+
+    expect(client.runs.get).toHaveBeenCalledWith(
+      input.threadId,
+      metadata.run_id,
+    );
+    expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+  });
+
+  it("never looks up a client-generated ID when both sources omit the server ID", async () => {
+    const { agent, client } = makeAgent([
+      [whole, { langgraph_node: "triage" }],
+    ]);
+
+    const events = await collect(agent);
+
+    expect(client.runs.get).not.toHaveBeenCalled();
+    expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+  });
+
+  it.each(["success", "interrupted"])(
+    "keeps an interrupt reached while the server is reporting %s",
+    async (status) => {
+      const { agent, client } = makeAgent([[whole, metadata]], {
+        next: ["second"],
+      });
+      agent.emitInterruptOutcome = true;
+      client.runs.get.mockImplementation(async () => {
+        client.threads.getState.mockResolvedValue(pausedState);
+        return { status };
+      });
+
+      const events = await collect(agent);
+
+      expect(events.at(-1)).toMatchObject({
+        type: EventType.RUN_FINISHED,
+        outcome: { type: "interrupt", interrupts: [{ id: interrupt.id }] },
+      });
+    },
+  );
+
+  it("does not ask for the same answer again while the resume is running", async () => {
+    const { agent, client } = makeAgent([[whole, metadata]], {
+      status: "running",
+    });
+    client.threads.getState.mockResolvedValue(pausedState);
+
+    const events = await collect(agent, {
+      ...input,
+      resume: [
+        { interruptId: interrupt.id, status: "resolved", payload: true },
+      ],
+    });
+
+    expect(events.at(-1)?.type).toBe(EventType.RUN_ERROR);
+    expect(events).not.toContainEqual(
+      expect.objectContaining({ name: "on_interrupt" }),
+    );
+  });
+
+  it("trusts an explicit end without a run lookup", async () => {
+    const { agent, client } = makeAgent([]);
+    client.runs.stream.mockImplementation(async function* () {
+      yield { event: "messages", data: [whole, metadata] };
+      yield { event: "end", data: { status: "success" } };
+    });
+
+    const events = await collect(agent);
+
+    expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+    expect(client.runs.get).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -112,14 +213,14 @@ describe("text tuples without an explicit run end", () => {
     ["success", EventType.RUN_FINISHED],
     ["interrupted", EventType.RUN_FINISHED],
   ] as const)(
-    "checks a %s run when a whole reply is followed by a pending node",
+    "handles status %s when a whole reply is followed by a pending node",
     async (status, terminal) => {
       // A static breakpoint and a disconnect can both leave the next node
       // scheduled without any task interrupts.
-      const agent = makeAgent(
-        [[{ type: "ai", id: "msg-1", content: "Hello" }, metadata]],
-        { next: ["second"], status },
-      );
+      const { agent } = makeAgent([[whole, metadata]], {
+        next: ["second"],
+        status,
+      });
 
       const events = await collect(agent);
 
@@ -142,7 +243,7 @@ describe("text tuples without an explicit run end", () => {
   it.each(["AIMessageChunk", "ai"])(
     "reports an error when a stream of type %s is cut off",
     async (type) => {
-      const agent = makeAgent([
+      const { agent } = makeAgent([
         [
           {
             type,
