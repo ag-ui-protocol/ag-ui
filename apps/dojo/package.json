@@ -25,6 +25,7 @@
     "generate-content-json": "npx tsx scripts/generate-content-json.ts",
     "test:a2a-run-guidance": "tsx --tsconfig e2e/tsconfig.event-trace.json --test src/lib/a2a-run-guidance.test.ts",
     "test:crewai-config": "tsx --test src/crewai.test.ts",
+    "test:pi-config": "tsx --test src/env.test.ts",
     "run-everything": "./scripts/prep-dojo-everything.js && ./scripts/run-dojo-everything.js",
     "local-install": "bash scripts/local-install.sh",
     "test:a2ui-config": "tsx --tsconfig e2e/tsconfig.event-trace.json --test src/a2ui-config.test.ts e2e/generative-ui-fixtures.test.ts",

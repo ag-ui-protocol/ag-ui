@@ -39,6 +39,18 @@ The desktop/web default is `http://127.0.0.1:8080`. For a different Go `PORT` or
 
 Web and macOS are the required validation targets for this migration; build and interactive results will be recorded after integration. Android, iOS, Linux and Windows runners are retained and currently unverified. Physical devices need a reachable host and explicit Go bind address; Android emulators generally need their host bridge address. No mobile HTTP support is claimed.
 
+### Use Pi for Agentic Chat and Tool-based UI
+
+The [Pi TypeScript example](../../../../integrations/community/pi/typescript/README.md) serves `/agentic_chat` and `/tool_based_generative_ui`. Start its server, then run the Flutter app with its base URL:
+
+```sh
+flutter run -d chrome --dart-define=AG_UI_BASE_URL=http://127.0.0.1:8032
+```
+
+The Pi server binds to `127.0.0.1` by default. For a physical device, explicitly start Pi with `HOST` set to a reachable interface address and use that address in `AG_UI_BASE_URL`. The example server has no authentication; restrict access to trusted clients.
+
+Open **Agentic Chat** and ask the model to use `calculate` for `6 * 7`. Flutter executes the tool and sends its result back to Pi. In **Tool-based UI**, ask for a card titled *Pi Test*. After Flutter renders it, the server accepts the acknowledgment and ends the turn. Ask for another card to start a fresh turn. Use the paired Go server for the other demos.
+
 ## Source provenance
 
 | Source | Revision | Disposition |
