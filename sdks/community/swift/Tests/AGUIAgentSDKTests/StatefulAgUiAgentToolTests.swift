@@ -68,6 +68,37 @@ private actor AgentBox {
 
 private struct StreamFailure: Error, Equatable {}
 
+/// A client-side tool that clears its thread once its call is in the history, as a user
+/// clearing the chat while the tool runs.
+private actor ClearingChartTool: ToolExecutor {
+    let tool = Tool(name: "barChart", description: "Shows a bar chart", parameters: Data("{}".utf8))
+    private let box: AgentBox
+
+    init(box: AgentBox) {
+        self.box = box
+    }
+
+    func execute(context _: ToolExecutionContext) async throws -> ToolExecutionResult {
+        for _ in 0 ..< 1000 {
+            if let agent = await box.agent,
+               await agent.history(for: "t1").contains(where: { ($0 as? AssistantMessage)?.toolCalls != nil }) {
+                await agent.clearHistory(threadId: "t1")
+                break
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+        return .success(content: "")
+    }
+
+    nonisolated func validate(toolCall _: ToolCall) -> ToolValidationResult {
+        .valid
+    }
+
+    nonisolated func maximumExecutionTime() -> Duration? {
+        nil
+    }
+}
+
 /// A client-side tool that records the arguments it was called with.
 private actor RecordingChartTool: ToolExecutor {
     let tool = Tool(
@@ -356,6 +387,31 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         // And nothing is left in the collector for that run
         let isEmpty = await agent.toolResultCollector?.isEmpty
         XCTAssertEqual(isEmpty, true)
+    }
+
+    func test_clearedThread_dropsTheOrphanedResult_andSendsNoFollowUp() async throws {
+        // Given: the thread is cleared after the call is recorded, while the tool runs
+        let registry = DefaultToolRegistry()
+        let box = AgentBox()
+        try await registry.register(executor: ClearingChartTool(box: box))
+        var config = try StatefulAgUiAgentConfig(baseURL: XCTUnwrap(URL(string: "https://placeholder.local")))
+        config.toolRegistry = registry
+        let transport = ScriptedTransport([
+            run("r1", toolCall("c1", "barChart", args: chartArgs) + text("a1", "Done.")),
+            run("r2", text("a2", "More.")),
+        ])
+        let agent = StatefulAgUiAgent(transport: transport, config: config)
+        await box.set(agent)
+
+        // When
+        try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+        // Then: the result of a call that is no longer in the history is dropped
+        let history = await agent.history(for: "t1")
+        XCTAssertFalse(history.contains { $0.role == .tool })
+        // And no follow-up run is sent for it
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 1)
     }
 
     // MARK: - Follow-up state

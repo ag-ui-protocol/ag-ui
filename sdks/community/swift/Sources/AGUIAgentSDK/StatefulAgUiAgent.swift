@@ -629,14 +629,18 @@ public final class StatefulAgUiAgent: Sendable {
     /// Records the results of client-side tools executed during run `runId`, each right after
     /// the assistant message that made the call.
     ///
-    /// - Returns: `true` when the run produced at least one tool result.
+    /// A result whose call is no longer in the history is dropped.
+    ///
+    /// - Returns: `true` when at least one tool result was recorded.
     private func recordToolResults(runId: String, threadId: String) async -> Bool {
         guard let collector = toolResultCollector else { return false }
-        let results = await collector.takeResults(runId: runId)
-        for result in results {
-            await historyManager.insertToolResult(result, to: threadId)
+        var recorded = false
+        for result in await collector.takeResults(runId: runId) {
+            if await historyManager.insertToolResult(result, to: threadId) {
+                recorded = true
+            }
         }
-        return !results.isEmpty
+        return recorded
     }
 }
 
