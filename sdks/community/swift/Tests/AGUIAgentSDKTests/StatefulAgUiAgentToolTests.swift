@@ -329,6 +329,48 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual(try json(inputs[1].state), ["mode": "server"])
     }
 
+    // MARK: - Messages snapshot
+
+    func test_messagesSnapshotWithThePendingCall_keepsOneCopy() async throws {
+        // Given: the server's snapshot already holds the client-side call
+        let call = ToolCall(id: "c1", function: FunctionCall(name: "barChart", arguments: chartArgs))
+        let snapshot = MessagesSnapshotEvent(messages: [
+            UserMessage(id: "u1", content: "Chart"),
+            AssistantMessage(id: "a1", toolCalls: [call]),
+        ])
+        let (agent, _) = try await makeAgent(
+            scripts: [run("r1", toolCall("c1", "barChart", args: chartArgs) + [snapshot])],
+            configure: { $0.toolResultMode = .recordOnly }
+        )
+
+        // When
+        try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+        // Then: the snapshot's copy of the call, then its result
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool])
+        XCTAssertEqual(history[1].id, "a1")
+        XCTAssertEqual((history[2] as? ToolMessage)?.toolCallId, "c1")
+    }
+
+    func test_messagesSnapshotWithoutThePendingCall_keepsTheCall() async throws {
+        // Given: the snapshot doesn't hold the client-side call yet
+        let snapshot = MessagesSnapshotEvent(messages: [UserMessage(id: "u1", content: "Chart")])
+        let (agent, _) = try await makeAgent(
+            scripts: [run("r1", toolCall("c1", "barChart", args: chartArgs) + [snapshot])],
+            configure: { $0.toolResultMode = .recordOnly }
+        )
+
+        // When
+        try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+        // Then: the call is kept after the snapshot, with its result
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool])
+        XCTAssertEqual((history[1] as? AssistantMessage)?.toolCalls?.map(\.id), ["c1"])
+        XCTAssertEqual((history[2] as? ToolMessage)?.toolCallId, "c1")
+    }
+
     // MARK: - (c) History with text after a client-side tool call
 
     func test_toolCallFollowedByText_keepsCallAndPutsResultRightAfterIt() async throws {

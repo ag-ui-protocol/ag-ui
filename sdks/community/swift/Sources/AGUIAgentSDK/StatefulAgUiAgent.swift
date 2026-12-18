@@ -543,6 +543,11 @@ public final class StatefulAgUiAgent: Sendable {
                 for msg in msgSnapshot.messages {
                     await self.historyManager.append(message: msg, to: threadId)
                 }
+                // Calls the snapshot already holds are kept as the snapshot has them: drop
+                // them from the pending message, so they aren't recorded a second time.
+                if let pending = currentAssistantMessage {
+                    currentAssistantMessage = Self.removingCalls(in: msgSnapshot.messages, from: pending)
+                }
 
             default:
                 break
@@ -556,6 +561,23 @@ public final class StatefulAgUiAgent: Sendable {
             await historyManager.append(message: pending, to: threadId)
         }
         return runState
+    }
+
+    /// Returns `pending` without the tool calls that `messages` already hold, or `nil` when
+    /// it held only tool calls and all of them are there.
+    private static func removingCalls(in messages: [any Message], from pending: AssistantMessage) -> AssistantMessage? {
+        let calls = pending.toolCalls ?? []
+        let knownIds = Set(messages.flatMap { ($0 as? AssistantMessage)?.toolCalls?.map(\.id) ?? [] })
+        let remaining = calls.filter { !knownIds.contains($0.id) }
+        guard remaining.count != calls.count else { return pending }
+        // A message with nil content was opened by a tool call, not by TEXT_MESSAGE_START.
+        if remaining.isEmpty, pending.content == nil { return nil }
+        return AssistantMessage(
+            id: pending.id,
+            content: pending.content,
+            name: pending.name,
+            toolCalls: remaining.isEmpty ? nil : remaining
+        )
     }
 
     /// Records the results of client-side tools executed during run `runId`, each right after
