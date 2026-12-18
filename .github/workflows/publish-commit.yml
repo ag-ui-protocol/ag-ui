@@ -14,6 +14,11 @@ permissions:
 
 jobs:
   build:
+    # A branch in this repo fires both push and pull_request for the same
+    # commit. The push run publishes the previews; the pull_request run would
+    # then fail with a 409 because commit previews are immutable. Run on
+    # pull_request only for forks, which get no push run here.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     permissions:
       contents: read
