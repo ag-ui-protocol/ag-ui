@@ -1,20 +1,5 @@
 # Changelog
 
-## 0.3.2 — 2026-12-18
-
-- Requires the bundled Claude Code CLI (2.1.350) at runtime; SDKs upgraded with native recovery checks.
-- Reads both verified history formats and marks newly appended records with the current version.
-- Rejects unverified history records before rewriting them.
-- Fixes dict/preset system prompts being stringified when appending state or context, which previously discarded preset settings.
-- Writes large or file-based system prompts (with context or guidance) to a private temp file to avoid the Linux 128 KiB single-argument limit.
-- Stages prompts for a CLI launched as another user in a reachable 0711 directory, using the child's inherited groups and a resolved staging root.
-
-### Breaking changes
-
-- Bundled CLI (2.1.350) is now required at runtime.
-- Session upgrade is one-way; records are upgraded in place and legacy unverified records are rejected.
-- Default deferral behavior changed; re-verify deferred tool retry assumptions.
-
 ## 0.3.1 — 2026-12-18
 
 - Requires the bundled Claude Code CLI 2.1.350 at runtime; upgrades Python and TypeScript Agent SDKs together.
