@@ -82,6 +82,16 @@ def confirmation_interrupt(function_call: Any) -> Interrupt:
 _THOUGHT_SUPPORT_CHECKED = False
 _HAS_THOUGHT_SUPPORT = False
 
+def _event_message_id(adk_event: Any) -> Optional[str]:
+    # From ADK 2.6.0 every partial chunk and the final replay of a model step
+    # share one event id, and adk_events_to_messages uses it as the
+    # AssistantMessage id, so live tool calls land in the same message as after
+    # a reload. ADK 1.28.1 to 2.5.0 give every yielded event a new id: there a
+    # streamed START carries the partial event's id, which history never sees
+    event_id = getattr(adk_event, 'id', None)
+    return event_id if isinstance(event_id, str) and event_id else None
+
+
 def _check_thought_support() -> bool:
     """Check if the google-genai SDK supports the part.thought attribute.
 
@@ -486,7 +496,9 @@ class EventTranslator:
                         fc_id = getattr(func_call, 'id', None)
                         if fc_id in lro_ids or fc_id in self._client_emitted_tool_call_ids:
                             continue
-                        async for event in self._translate_streaming_function_call(func_call):
+                        async for event in self._translate_streaming_function_call(
+                            func_call, parent_message_id=_event_message_id(adk_event)
+                        ):
                             yield event
 
             # Handle complete (non-partial) function calls
@@ -539,7 +551,9 @@ class EventTranslator:
                             yield event
 
                         # Yield only non-LRO function call events
-                        async for event in self._translate_function_calls(non_lro_calls):
+                        async for event in self._translate_function_calls(
+                            non_lro_calls, parent_message_id=_event_message_id(adk_event)
+                        ):
                             yield event
 
                     # Emit REASONING_ENCRYPTED_VALUE for thought signatures attached to
@@ -1019,7 +1033,7 @@ class EventTranslator:
                             type=EventType.TOOL_CALL_START,
                             tool_call_id=fc.id,
                             tool_call_name=fc.name,
-                            parent_message_id=None
+                            parent_message_id=_event_message_id(adk_event)
                         )
                         if hasattr(fc, 'args') and fc.args:
                             args_str = serialize_tool_args(fc.args)
@@ -1102,21 +1116,20 @@ class EventTranslator:
     async def _translate_function_calls(
         self,
         function_calls: list[types.FunctionCall],
+        parent_message_id: Optional[str] = None,
     ) -> AsyncGenerator[BaseEvent, None]:
         """Translate function calls from ADK event to AG-UI tool call events.
 
         Args:
             adk_event: The ADK event containing function calls
             function_calls: List of function calls from the event
+            parent_message_id: ID of the assistant message that owns the calls
             thread_id: The AG-UI thread ID
             run_id: The AG-UI run ID
 
         Yields:
             Tool call events (START, ARGS, END) and optionally PredictState CustomEvent
         """
-        # Since we're not tracking streaming messages, use None for parent message
-        parent_message_id = None
-
         for func_call in function_calls:
             tool_call_id = getattr(func_call, 'id', str(uuid.uuid4()))
             tool_name = func_call.name
@@ -1198,7 +1211,9 @@ class EventTranslator:
                         type=EventType.TOOL_CALL_START,
                         tool_call_id=confirm_tool_call_id,
                         tool_call_name=CONFIRM_CHANGES_TOOL_NAME,
-                        parent_message_id=parent_message_id
+                        # Emitted right before RUN_FINISHED, long after the step
+                        # that triggered it: must not attach to that step's message
+                        parent_message_id=None
                     ))
 
                     self._deferred_confirm_events.append(ToolCallArgsEvent(
@@ -1224,6 +1239,7 @@ class EventTranslator:
     async def _translate_streaming_function_call(
         self,
         func_call: Any,
+        parent_message_id: Optional[str] = None,
     ) -> AsyncGenerator[BaseEvent, None]:
         """Translate a streaming function call chunk to AG-UI tool call events.
 
@@ -1240,6 +1256,7 @@ class EventTranslator:
 
         Args:
             func_call: A FunctionCall from a partial ADK event.
+            parent_message_id: ID of the assistant message that owns the call.
 
         Yields:
             TOOL_CALL_START, TOOL_CALL_ARGS (incremental JSON), TOOL_CALL_END
@@ -1277,7 +1294,7 @@ class EventTranslator:
                 type=EventType.TOOL_CALL_START,
                 tool_call_id=self._active_streaming_fc_id,
                 tool_call_name=tool_name,
-                parent_message_id=None,
+                parent_message_id=parent_message_id,
             )
             self.emitted_tool_call_ids.add(self._active_streaming_fc_id)
             logger.debug(f"Streaming FC started: tool={tool_name}, id={self._active_streaming_fc_id}")
