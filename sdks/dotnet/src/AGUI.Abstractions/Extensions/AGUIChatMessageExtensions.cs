@@ -42,6 +42,11 @@ public static class AGUIChatMessageExtensions
     /// </summary>
     /// <param name="aguiMessages">The AG-UI messages to convert.</param>
     /// <returns>A sequence of <see cref="ChatMessage"/> instances.</returns>
+    /// <remarks>
+    /// Reasoning is attached to the next answer or tool call from the same owner, or to a
+    /// matching tool-call turn in progress. Unmatched reasoning stays in the original input.
+    /// Emitting it alone would leave an empty assistant message on clients that ignore reasoning.
+    /// </remarks>
     public static IEnumerable<ChatMessage> AsChatMessages(this IEnumerable<AGUIMessage> aguiMessages)
     {
         // Accumulates the tool calls and interleaved reasoning from one assistant turn. Clients such
@@ -72,12 +77,7 @@ public static class AGUIChatMessageExtensions
         // non-subagent parallel calls as well, so it is a deliberate decision rather than a
         // drive-by fix. PNI-293 carries the analysis.
         string? pendingToolCallSubagentRunId = null;
-        // Whether the run's owner has been captured yet. A separate flag rather than
-        // "pendingToolCallSubagentRunId is still null", because the PARENT is an owner too
-        // and its owner IS null: capturing the first non-null value promoted a later
-        // subagent onto a run the parent opened, attributing the parent's own tool call to
-        // it.
-        var pendingToolCallOwnerCaptured = false;
+        List<AGUIReasoningMessage>? pendingReasoning = null;
 
         foreach (var message in aguiMessages)
         {
@@ -87,17 +87,48 @@ public static class AGUIChatMessageExtensions
                 continue;
             }
 
+            if (message is AGUIReasoningMessage reasoning)
+            {
+                if (pendingToolCallContents is not null && reasoning.SubagentRunId == pendingToolCallSubagentRunId)
+                {
+                    // Keep the calls together and retain the order of their content.
+                    pendingToolCallContents.Add(ToReasoningContent(reasoning));
+                }
+                else
+                {
+                    (pendingReasoning ??= []).Add(reasoning);
+                }
+
+                continue;
+            }
+
+            // Only the next answer or first tool call can take leading reasoning. A user
+            // message, tool result or other boundary ends the group.
+            List<AIContent>? leadingContents = null;
+            if (pendingReasoning is not null && message is AGUIAssistantMessage nextAssistant &&
+                (pendingToolCallContents is null || nextAssistant.ToolCalls is not { Count: > 0 }))
+            {
+                foreach (var source in pendingReasoning)
+                {
+                    // The parent (null) and an empty subagent id are distinct owners.
+                    if (source.SubagentRunId == message.SubagentRunId)
+                    {
+                        (leadingContents ??= []).Add(ToReasoningContent(source));
+                    }
+                }
+            }
+
+            pendingReasoning = null;
+
             if (message is AGUIAssistantMessage toolCallAssistant && toolCallAssistant.ToolCalls is { Count: > 0 })
             {
-                pendingToolCallContents ??= new List<AIContent>();
-                pendingToolCallId ??= message.Id;
-                // First owner in the run wins, whoever that is. Splitting the run when the
-                // owner changes was tried and reverted: see the note on
-                // pendingToolCallSubagentRunId.
-                if (!pendingToolCallOwnerCaptured)
+                // The first call owns the merged turn. Never put another owner's reasoning
+                // on it, even when a later call belongs to that other owner.
+                if (pendingToolCallContents is null)
                 {
+                    pendingToolCallContents = leadingContents ?? [];
+                    pendingToolCallId = message.Id;
                     pendingToolCallSubagentRunId = message.SubagentRunId;
-                    pendingToolCallOwnerCaptured = true;
                 }
 
                 if (!string.IsNullOrEmpty(toolCallAssistant.Content))
@@ -120,31 +151,6 @@ public static class AGUIChatMessageExtensions
                 continue;
             }
 
-            if (message is AGUIReasoningMessage reasoningMessage)
-            {
-                // Match the response mapping for ReasoningEncryptedValueEvent in
-                // sdks/dotnet/src/AGUI.Client/Internal/EventStreamConverter.cs.
-                var reasoning = new TextReasoningContent(reasoningMessage.Content)
-                {
-                    ProtectedData = reasoningMessage.EncryptedValue
-                };
-
-                // Keep reasoning in wire order within the same assistant turn. Flushing
-                // here would separate parallel calls from each other and their results.
-                if (pendingToolCallContents is not null)
-                {
-                    pendingToolCallContents.Add(reasoning);
-                }
-                else
-                {
-                    yield return WithSubagentRunId(
-                        new ChatMessage(ChatRole.Assistant, [reasoning]) { MessageId = message.Id },
-                        message.SubagentRunId);
-                }
-
-                continue;
-            }
-
             // All other messages end the current tool-call run.
             if (pendingToolCallContents is not null)
             {
@@ -154,12 +160,24 @@ public static class AGUIChatMessageExtensions
                 pendingToolCallContents = null;
                 pendingToolCallId = null;
                 pendingToolCallSubagentRunId = null;
-                pendingToolCallOwnerCaptured = false;
             }
 
             var role = MapChatRole(message.Role);
 
-            if (message is AGUIUserMessage userMessage && userMessage.Content.Count > 0)
+            if (message is AGUIAssistantMessage assistantMessage && leadingContents is not null)
+            {
+                if (string.IsNullOrEmpty(assistantMessage.Content))
+                {
+                    // A placeholder without text or calls would still be a reasoning-only turn.
+                    continue;
+                }
+
+                leadingContents.Add(new TextContent(assistantMessage.Content));
+                yield return WithSubagentRunId(
+                    new ChatMessage(role, leadingContents) { MessageId = message.Id },
+                    message.SubagentRunId);
+            }
+            else if (message is AGUIUserMessage userMessage && userMessage.Content.Count > 0)
             {
                 var authorName = userMessage.Name;
                 var contents = new List<AIContent>();
@@ -215,6 +233,11 @@ public static class AGUIChatMessageExtensions
                 pendingToolCallSubagentRunId);
         }
     }
+
+    // Match ReasoningEncryptedValueEvent in sdks/dotnet/src/AGUI.Client/Internal/EventStreamConverter.cs.
+    // The containing ChatMessage uses the answer or first tool call's id, so keep the source here.
+    private static TextReasoningContent ToReasoningContent(AGUIReasoningMessage message) =>
+        new(message.Content) { ProtectedData = message.EncryptedValue, RawRepresentation = message };
 
     private static AIContent ConvertMediaInputContent(AGUIMediaInputContent mediaInput)
     {
@@ -563,14 +586,9 @@ public static class AGUIChatMessageExtensions
     /// <param name="role">The AG-UI role string.</param>
     /// <returns>The corresponding <see cref="ChatRole"/>.</returns>
     /// <remarks>
-    /// Every role <see cref="AGUIRoles"/> declares and <see cref="AGUIMessageJsonConverter"/>
-    /// deserializes is either mapped here or deliberately never routed through this method.
-    /// Reasoning is the agent's own chain of thought and maps to <see cref="ChatRole.Assistant"/>,
-    /// as Microsoft.Extensions.AI models it with <see cref="TextReasoningContent"/>. Activity has
-    /// no <see cref="ChatRole"/> equivalent and is frontend-only, so AsChatMessages skips it
-    /// instead of calling this method. The remaining throw therefore only guards
-    /// programmatically-constructed messages: the deserialization path rejects unknown role
-    /// discriminators with a <see cref="JsonException"/> before reaching here.
+    /// Reasoning belongs to the assistant in message history. Activity has no chat role
+    /// and is skipped by <see cref="AsChatMessages"/>. Streamed text has a narrower set
+    /// of valid roles than message history.
     /// </remarks>
     public static ChatRole MapChatRole(string role) =>
         string.Equals(role, AGUIRoles.System, StringComparison.OrdinalIgnoreCase) ? ChatRole.System :

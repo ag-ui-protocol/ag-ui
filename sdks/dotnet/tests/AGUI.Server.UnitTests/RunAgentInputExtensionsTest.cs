@@ -8,6 +8,51 @@ namespace AGUI.Server.UnitTests;
 
 public sealed class RunAgentInputExtensionsTest
 {
+    [Theory]
+    [InlineData("a", "b", "a")]
+    [InlineData("a", "b", "b")]
+    [InlineData(null, "b", null)]
+    [InlineData("a", null, "a")]
+    [InlineData("", null, "")]
+    public void ToChatRequestContext_ForeignReasoning_StaysOnOriginalInputBetweenParallelCalls(
+        string? firstOwner, string? reasoningOwner, string? secondOwner)
+    {
+        static AGUIAssistantMessage Call(string id, string? owner) => new()
+        {
+            Id = id, SubagentRunId = owner,
+            ToolCalls = [new AGUIToolCall { Id = id, Function = new AGUIToolCallFunction { Name = "search" } }]
+        };
+
+        var input = new RunAgentInput
+        {
+            Messages =
+            [
+                Call("tc1", firstOwner),
+                new AGUIReasoningMessage
+                {
+                    Id = "r1", SubagentRunId = reasoningOwner, Content = "Other invocation", EncryptedValue = "opaque"
+                },
+                Call("tc2", secondOwner),
+                new AGUIToolMessage { Id = "t1", ToolCallId = "tc1", Content = "one" },
+                new AGUIToolMessage { Id = "t2", ToolCallId = "tc2", Content = "two" }
+            ]
+        };
+
+        var context = input.ToChatRequestContext(AGUIJsonSerializerContext.Default.Options);
+
+        Assert.Equal([ChatRole.Assistant, ChatRole.Tool, ChatRole.Tool], context.Messages.Select(m => m.Role));
+        var assistant = context.Messages[0];
+        Assert.Equal(firstOwner, assistant.AdditionalProperties?["agui.subagentRunId"]);
+        Assert.Collection(assistant.Contents,
+            first => Assert.Equal("tc1", Assert.IsType<FunctionCallContent>(first).CallId),
+            last => Assert.Equal("tc2", Assert.IsType<FunctionCallContent>(last).CallId));
+        Assert.True(context.ChatOptions.TryGetRunAgentInput(out var original));
+        var reasoning = Assert.IsType<AGUIReasoningMessage>(original.Messages[1]);
+        Assert.Equal("r1", reasoning.Id);
+        Assert.Equal(reasoningOwner, reasoning.SubagentRunId);
+        Assert.Equal("opaque", reasoning.EncryptedValue);
+    }
+
     [Fact]
     public void TryGetRunAgentState_NoInput_ReturnsFalse()
     {

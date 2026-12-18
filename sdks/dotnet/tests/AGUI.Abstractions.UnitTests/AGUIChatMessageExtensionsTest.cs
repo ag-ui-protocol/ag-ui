@@ -937,67 +937,82 @@ public sealed class AGUIChatMessageExtensionsTest
         Assert.Equal(ChatRole.Assistant, AGUIChatMessageExtensions.MapChatRole(AGUIRoles.Reasoning));
     }
 
-    [Fact]
-    public void AsChatMessages_ReasoningMessage_MapsToAssistantWithTextReasoningContent()
+    [Theory]
+    [InlineData("why", "enc-blob")]
+    [InlineData("", "enc-blob")]
+    [InlineData("why", null)]
+    public void AsChatMessages_ReasoningBeforeAnswer_PreservesSourceAndProtectedData(string text, string? encrypted)
     {
-        var aguiMessages = new AGUIMessage[]
+        var source = new AGUIReasoningMessage
         {
-            new AGUIReasoningMessage
-            {
-                Id = "reasoning-1",
-                Content = "**Counting objectives** ... 4 items."
-            }
+            Id = "r1", Content = text, EncryptedValue = encrypted, SubagentRunId = "s1"
         };
+        AGUIMessage[] history =
+        [
+            source,
+            new AGUIActivityMessage { Id = "progress", ActivityType = "progress" },
+            new AGUIAssistantMessage { Id = "a1", Content = "Answer", SubagentRunId = "s1" }
+        ];
 
-        var chatMessages = aguiMessages.AsChatMessages().ToList();
+        var answer = Assert.Single(history.AsChatMessages());
 
-        var message = Assert.Single(chatMessages);
-        Assert.Equal(ChatRole.Assistant, message.Role);
-        Assert.Equal("reasoning-1", message.MessageId);
-        var reasoning = Assert.Single(message.Contents.OfType<TextReasoningContent>());
-        Assert.Equal("**Counting objectives** ... 4 items.", reasoning.Text);
-        Assert.Null(reasoning.ProtectedData);
+        Assert.Equal("a1", answer.MessageId);
+        Assert.Equal("s1", answer.AdditionalProperties?["agui.subagentRunId"]);
+        Assert.Equal("Answer", answer.Text);
+        Assert.Collection(answer.Contents,
+            first =>
+            {
+                var reasoning = Assert.IsType<TextReasoningContent>(first);
+                Assert.Same(source, reasoning.RawRepresentation);
+                Assert.Equal(text, reasoning.Text);
+                Assert.Equal(encrypted, reasoning.ProtectedData);
+            },
+            last => Assert.Equal("Answer", Assert.IsType<TextContent>(last).Text));
     }
 
     [Fact]
-    public void AsChatMessages_ReasoningMessageWithEncryptedValue_MapsToProtectedData()
+    public void AsChatMessages_LeadingReasoning_PreservesOrderBeforeToolCalls()
     {
-        // A provider may need the opaque continuation value even when reasoning text is present.
-        var aguiMessages = new AGUIMessage[]
-        {
-            new AGUIReasoningMessage
+        AGUIMessage[] history =
+        [
+            new AGUIReasoningMessage { Id = "r1", Content = "First" },
+            new AGUIReasoningMessage { Id = "r2", Content = "Second" },
+            new AGUIAssistantMessage
             {
-                Id = "reasoning-1",
-                Content = "internal thought",
-                EncryptedValue = "enc-blob"
-            }
-        };
+                Id = "a1",
+                ToolCalls = [new AGUIToolCall { Id = "tc1", Function = new AGUIToolCallFunction { Name = "weather" } }]
+            },
+            new AGUIToolMessage { Id = "t1", ToolCallId = "tc1", Content = "Sunny" }
+        ];
 
-        var chatMessages = aguiMessages.AsChatMessages().ToList();
+        var messages = history.AsChatMessages().ToList();
 
-        var reasoning = Assert.Single(Assert.Single(chatMessages).Contents.OfType<TextReasoningContent>());
-        Assert.Equal("internal thought", reasoning.Text);
-        Assert.Equal("enc-blob", reasoning.ProtectedData);
+        Assert.Equal([ChatRole.Assistant, ChatRole.Tool], messages.Select(m => m.Role));
+        Assert.Equal("a1", messages[0].MessageId);
+        Assert.Collection(messages[0].Contents,
+            first => Assert.Equal("First", Assert.IsType<TextReasoningContent>(first).Text),
+            second => Assert.Equal("Second", Assert.IsType<TextReasoningContent>(second).Text),
+            last => Assert.Equal("tc1", Assert.IsType<FunctionCallContent>(last).CallId));
     }
 
     [Fact]
-    public void AsChatMessages_ReasoningMessageWithoutText_PreservesEncryptedValueOnly()
+    public void AsChatMessages_UnmatchedReasoning_DoesNotCrossTurnsOrCreateEmptyReplies()
     {
-        var aguiMessages = new AGUIMessage[]
-        {
-            new AGUIReasoningMessage
-            {
-                Id = "reasoning-1",
-                Content = string.Empty,
-                EncryptedValue = "enc-blob"
-            }
-        };
+        AGUIMessage[] history =
+        [
+            new AGUIReasoningMessage { Id = "r1", Content = "Previous turn" },
+            new AGUIUserMessage { Id = "u1", Content = [new AGUITextInputContent { Text = "Question" }] },
+            new AGUIReasoningMessage { Id = "r2", Content = "Other agent", SubagentRunId = "other" },
+            new AGUIAssistantMessage { Id = "a1", Content = "Answer" },
+            new AGUIReasoningMessage { Id = "placeholder", Content = "No answer yet" },
+            new AGUIAssistantMessage { Id = "a2", Content = "" },
+            new AGUIReasoningMessage { Id = "r3", Content = "Unfinished" }
+        ];
 
-        var chatMessages = aguiMessages.AsChatMessages().ToList();
+        var messages = history.AsChatMessages().ToList();
 
-        var reasoning = Assert.Single(Assert.Single(chatMessages).Contents.OfType<TextReasoningContent>());
-        Assert.Empty(reasoning.Text);
-        Assert.Equal("enc-blob", reasoning.ProtectedData);
+        Assert.Equal([ChatRole.User, ChatRole.Assistant], messages.Select(m => m.Role));
+        Assert.Equal("Answer", Assert.IsType<TextContent>(Assert.Single(messages[1].Contents)).Text);
     }
 
     [Fact]
@@ -1115,6 +1130,7 @@ public sealed class AGUIChatMessageExtensionsTest
             middle =>
             {
                 var reasoning = Assert.IsType<TextReasoningContent>(middle);
+                Assert.Equal("r1", Assert.IsType<AGUIReasoningMessage>(reasoning.RawRepresentation).Id);
                 Assert.Equal("Check local time too.", reasoning.Text);
                 Assert.Equal("enc-blob", reasoning.ProtectedData);
             },
@@ -1129,7 +1145,7 @@ public sealed class AGUIChatMessageExtensionsTest
     [InlineData("""{"id":"3","role":"assistant","content":"a"}""", 1)]
     [InlineData("""{"id":"4","role":"developer","content":"d"}""", 1)]
     [InlineData("""{"id":"5","role":"tool","toolCallId":"tc_1","content":"result"}""", 1)]
-    [InlineData("""{"id":"6","role":"reasoning","content":"why"}""", 1)]
+    [InlineData("""{"id":"6","role":"reasoning","content":"why"}""", 0)]
     [InlineData("""{"id":"7","role":"activity","activityType":"progress","content":{"percent":50}}""", 0)]
     public void AsChatMessages_EveryRoleTheConverterDeserializes_IsConsumed(
         string messageJson,
@@ -1174,13 +1190,11 @@ public sealed class AGUIChatMessageExtensionsTest
 
         var chatMessages = input.Messages.AsChatMessages().ToList();
 
-        Assert.Equal(4, chatMessages.Count);
-        Assert.Equal(ChatRole.User, chatMessages[0].Role);
-        Assert.Equal(ChatRole.Assistant, chatMessages[1].Role);
+        Assert.Equal([ChatRole.User, ChatRole.Assistant, ChatRole.User], chatMessages.Select(m => m.Role));
+        Assert.Equal("3", chatMessages[1].MessageId);
+        Assert.Equal("There are 4 objectives listed.", chatMessages[1].Text);
         var reasoning = Assert.Single(chatMessages[1].Contents.OfType<TextReasoningContent>());
         Assert.Equal("**Counting objectives** ... 4 items.", reasoning.Text);
-        Assert.Equal(ChatRole.Assistant, chatMessages[2].Role);
-        Assert.Equal(ChatRole.User, chatMessages[3].Role);
     }
 
     private static AGUIMediaInputContent CreateMediaInputContent(
