@@ -81,6 +81,7 @@ public static class AGUIChatMessageExtensions
         // Interleaved subagents can answer independently. A null id (the parent) and
         // an empty subagent id are distinct owners.
         Dictionary<(bool IsParent, string? RunId), List<AIContent>>? pendingReasoning = null;
+        Dictionary<string, (bool IsParent, string? RunId)>? pendingCallOwners = null;
         bool followsReasoning = false;
 
         foreach (var message in aguiMessages)
@@ -125,19 +126,32 @@ public static class AGUIChatMessageExtensions
 
             followsReasoning = false;
             List<AIContent>? leadingContents = null;
-            if (pendingReasoning is { Count: > 0 })
+            if (message is AGUIAssistantMessage)
             {
-                if (message is AGUIAssistantMessage or AGUIToolMessage)
+                if (pendingReasoning?.TryGetValue(owner, out leadingContents) == true)
                 {
-                    // Only the matching owner advances. A tool result ends its turn.
-                    pendingReasoning.TryGetValue(owner, out leadingContents);
                     pendingReasoning.Remove(owner);
+                }
+            }
+            else if (message is AGUIToolMessage result)
+            {
+                // The result belongs to the executor, but ends the caller's turn.
+                // A partial history may omit the call, so keep the old fallback there.
+                if (result.ToolCallId is { } callId && pendingCallOwners?.TryGetValue(callId, out var caller) == true)
+                {
+                    pendingCallOwners.Remove(callId);
+                    pendingReasoning?.Remove(caller);
                 }
                 else
                 {
-                    // A new user request or instruction starts a fresh turn for everyone.
-                    pendingReasoning.Clear();
+                    pendingReasoning?.Remove(owner);
                 }
+            }
+            else
+            {
+                // A new user request or instruction starts a fresh turn for everyone.
+                pendingReasoning?.Clear();
+                pendingCallOwners?.Clear();
             }
 
             if (message is AGUIAssistantMessage toolCallAssistant && toolCallAssistant.ToolCalls is { Count: > 0 })
@@ -158,6 +172,9 @@ public static class AGUIChatMessageExtensions
 
                 foreach (var toolCall in toolCallAssistant.ToolCalls)
                 {
+                    // Each call keeps its own caller even when the merged message has a different owner.
+                    pendingCallOwners ??= new(StringComparer.Ordinal);
+                    pendingCallOwners[toolCall.Id] = owner;
                     pendingToolCallContents.Add(new FunctionCallContent(
                         toolCall.Id,
                         toolCall.Function.Name,
