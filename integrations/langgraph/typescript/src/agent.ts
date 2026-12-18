@@ -330,6 +330,7 @@ export class LangGraphAgent extends AbstractAgent {
   // read inside the fallback branch — removing it would cause duplicate messages
   // on LangGraph Platform deployments that emit both stream modes simultaneously.
   private eventsStreamActive: boolean = false;
+  private receivedWholeMessage = false;
   private usageRunIds = new Set<string>();
   // @ts-expect-error no need to initialize subscriber right now
   subscriber: Subscriber<ProcessedEvents>;
@@ -472,6 +473,7 @@ export class LangGraphAgent extends AbstractAgent {
     const aguiInterrupts: AGUIInterrupt[] = this.interruptsToAGUI(lgInterrupts);
 
     if (this.enableLegacyOnInterruptEvent) {
+      const subscriber = this.subscriber;
       for (const lg of lgInterrupts) {
         this.dispatchEvent({
           type: EventType.CUSTOM,
@@ -480,6 +482,7 @@ export class LangGraphAgent extends AbstractAgent {
             typeof lg.value === "string" ? lg.value : JSON.stringify(lg.value),
           rawEvent: lg,
         });
+        if (subscriber?.closed || this.subscriber !== subscriber) return;
       }
     }
 
@@ -627,6 +630,7 @@ export class LangGraphAgent extends AbstractAgent {
     this.cancelSent = false;
     this.pendingCancel = undefined;
     this.eventsStreamActive = false;
+    this.receivedWholeMessage = false;
     this.usageRunIds = new Set();
     this.subscriber = subscriber;
     if (!this.assistant) {
@@ -1246,6 +1250,20 @@ export class LangGraphAgent extends AbstractAgent {
     let stoppedByServer = false;
     let ended = false;
     let endStatus: string | undefined;
+    let streamRunId: string | undefined;
+    const run = this.activeRun!;
+    // A callback can detach this run and start another on the same adapter.
+    const detached = () => subscriber.closed || this.activeRun !== run;
+    const release = () => {
+      if (this.activeRun !== run) return;
+      this.cancelRequested = false;
+      this.cancelSent = false;
+      this.activeRun = undefined;
+    };
+    const finish = () => {
+      release();
+      return subscriber.complete();
+    };
 
     try {
       this.dispatchEvent({
@@ -1311,6 +1329,13 @@ export class LangGraphAgent extends AbstractAgent {
             "messages-tuple" as StreamMode,
           );
 
+        // The server sends metadata outside the requested stream modes.
+        // Message tuples can omit the run ID needed at EOF.
+        if (streamResponseChunk.event === "metadata") {
+          streamRunId = streamResponseChunk.data?.run_id;
+          continue;
+        }
+
         // The last event of a run stream carries the run's final status.
         // Without it, a run that failed or was stopped from outside this
         // adapter with no `error` event would finish as a success.
@@ -1324,8 +1349,7 @@ export class LangGraphAgent extends AbstractAgent {
               message: `LangGraph run ended with status "${status}"`,
               rawEvent: streamResponseChunk,
             });
-            this.activeRun = undefined;
-            return subscriber.complete();
+            return finish();
           }
           ended = true;
           endStatus = status;
@@ -1381,8 +1405,7 @@ export class LangGraphAgent extends AbstractAgent {
                   : "Unknown error",
             rawEvent: streamResponseChunk,
           });
-          this.activeRun = undefined;
-          return subscriber.complete();
+          return finish();
         }
 
         if (streamResponseChunk.event === "updates") {
@@ -1674,6 +1697,7 @@ export class LangGraphAgent extends AbstractAgent {
         });
 
         this.handleSingleEvent(chunkData);
+        if (detached()) return finish();
       }
 
       // EOF can arrive before the response to abortRun()'s cancel request.
@@ -1683,7 +1707,6 @@ export class LangGraphAgent extends AbstractAgent {
         !this.cancelSent &&
         this.pendingCancel
       ) {
-        const run = this.activeRun;
         let timer: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
           this.pendingCancel,
@@ -1692,35 +1715,65 @@ export class LangGraphAgent extends AbstractAgent {
           }),
         ]);
         clearTimeout(timer);
-        // The caller can detach this run while it waits and start the next
-        // one, which then owns activeRun and the subscriber dispatchEvent uses.
-        if (subscriber.closed) {
-          if (this.activeRun === run) {
-            this.cancelRequested = false;
-            this.cancelSent = false;
-            this.activeRun = undefined;
-          }
-          return;
-        }
       }
+      if (detached()) return finish();
 
       // A cancel can be accepted while the run is already ending, so an end
       // event that reports success wins over it.
-      const stopped =
+      let stopped =
         stoppedByServer ||
         (this.cancelRequested && this.cancelSent && endStatus !== "success");
       // Unless the run stopped or reported its end, text, a tool call or
       // reasoning still open means the stream ended before the run did.
       // RUN_FINISHED would report that run as a success.
-      if (!stopped && !ended && this.hasOpenSpans()) {
+      let truncated = !stopped && !ended && this.hasOpenSpans();
+      let finalState: ThreadState<State> | undefined;
+      if (!ended && !stopped && !truncated && this.receivedWholeMessage) {
+        // A checkpoint can predate this run (exit durability) or still show
+        // the interrupt being resumed. Check the run first so a new interrupt
+        // reached during the lookup is visible in the final state below.
+        const serverRunId =
+          streamRunId || (run.serverRunIdKnown ? run.id : undefined);
+        // Without a server ID or an explicit end, even an empty checkpoint
+        // can belong to a previous run.
+        const status = serverRunId
+          ? (await this.client.runs.get(threadId, serverRunId)).status
+          : undefined;
+        if (detached()) return finish();
+        stopped = status === "interrupted";
+        truncated = !stopped && status !== "success";
+        if (!truncated) {
+          finalState = await this.client.threads.getState(threadId);
+          if (detached()) return finish();
+          // Another run may already have advanced the same thread.
+          const checkpointRunId = finalState.metadata?.run_id;
+          if (
+            serverRunId &&
+            checkpointRunId &&
+            checkpointRunId !== serverRunId
+          ) {
+            const [owned] = await this.client.threads.getHistory(threadId, {
+              limit: 1,
+              metadata: { run_id: serverRunId },
+            });
+            if (detached()) return finish();
+            if (owned?.metadata?.run_id !== serverRunId) {
+              throw new Error(
+                "No matching checkpoint for the completed LangGraph run",
+              );
+            }
+            // Historical messages belong to this run. Only the live thread
+            // can still accept an answer to an interrupt.
+            finalState = { ...owned, tasks: [] };
+          }
+        }
+      }
+      if (truncated) {
         this.dispatchEvent({
           type: EventType.RUN_ERROR,
           message: "LangGraph run stream ended before the run finished",
         });
-        this.cancelRequested = false;
-        this.cancelSent = false;
-        this.activeRun = undefined;
-        return subscriber.complete();
+        return finish();
       }
 
       this.closeOpenSpans();
@@ -1728,8 +1781,10 @@ export class LangGraphAgent extends AbstractAgent {
       if (stopped) {
         // The run stopped where it was, so there is no next node to announce.
         this.handleNodeChange(undefined);
-        state = await this.client.threads.getState(threadId);
+        state = finalState ?? (await this.client.threads.getState(threadId));
+        if (detached()) return finish();
         await this.getStateAndMessagesSnapshots(threadId, state.values, true);
+        if (detached()) return finish();
         const interrupts = (state.tasks ?? []).flatMap(
           (t: any) => t.interrupts ?? [],
         ) as LangGraphInterrupt[];
@@ -1766,13 +1821,11 @@ export class LangGraphAgent extends AbstractAgent {
             ...(usage ? { usage } : {}),
           });
         }
-        this.cancelRequested = false;
-        this.cancelSent = false;
-        this.activeRun = undefined;
-        return subscriber.complete();
+        return finish();
       }
 
-      state = await this.client.threads.getState(threadId);
+      state = finalState ?? (await this.client.threads.getState(threadId));
+      if (detached()) return finish();
       const tasks = state.tasks;
       // Collect interrupts from ALL tasks, not just tasks[0] (fixes #1409)
       const interrupts = (tasks ?? []).flatMap(
@@ -1794,7 +1847,14 @@ export class LangGraphAgent extends AbstractAgent {
       // Immediately turn off new step
       this.handleNodeChange(undefined);
 
-      await this.getStateAndMessagesSnapshots(threadId);
+      if (detached()) return finish();
+      // Keep snapshots and interrupts on the same verified checkpoint.
+      await this.getStateAndMessagesSnapshots(
+        threadId,
+        finalState?.values,
+        !!finalState,
+      );
+      if (detached()) return finish();
 
       if (interrupts.length) {
         this.dispatchInterruptFinish({
@@ -1812,12 +1872,9 @@ export class LangGraphAgent extends AbstractAgent {
         });
       }
 
-      // Reset cancel flags when run completes
-      this.cancelRequested = false;
-      this.cancelSent = false;
-      this.activeRun = undefined;
-      return subscriber.complete();
+      return finish();
     } catch (e) {
+      release();
       return subscriber.error(e);
     }
   }
@@ -1829,6 +1886,8 @@ export class LangGraphAgent extends AbstractAgent {
     boundaryCheckpointStep?: number,
     durability: Durability = "async",
   ): Promise<ThreadState<State>["values"]> {
+    const subscriber = this.subscriber;
+    const detached = () => subscriber?.closed || this.subscriber !== subscriber;
     let state: ThreadState<State>;
     if (hasOrderedStateValues) {
       state = { values: orderedStateValues ?? {} } as ThreadState<State>;
@@ -1863,12 +1922,14 @@ export class LangGraphAgent extends AbstractAgent {
     } else {
       state = await this.client.threads.getState(threadId);
     }
+    if (detached()) return state.values;
     this.dispatchEvent({
       type: EventType.STATE_SNAPSHOT,
       snapshot: this.getStateSnapshot(state),
     });
     const checkpointMessages: LangGraphMessage[] =
       (state.values as State).messages ?? [];
+    if (detached()) return state.values;
     this.dispatchEvent({
       type: EventType.MESSAGES_SNAPSHOT,
       messages: langchainMessagesToAgui(checkpointMessages),
@@ -2521,8 +2582,9 @@ export class LangGraphAgent extends AbstractAgent {
 
     // Handle text content streaming
     if (content) {
+      const messageId =
+        currentStream?.id ?? this.getOrPinTextMessageId(chunk.id);
       if (!currentStream) {
-        const messageId = this.getOrPinTextMessageId(chunk.id);
         this.dispatchEvent({
           type: EventType.TEXT_MESSAGE_START,
           role: "assistant",
@@ -2536,11 +2598,16 @@ export class LangGraphAgent extends AbstractAgent {
       }
       this.dispatchEvent({
         type: EventType.TEXT_MESSAGE_CONTENT,
-        messageId: (
-          this.getMessageInProgress(this.activeRun!.id) ?? { id: chunk.id }
-        ).id,
+        messageId,
         delta: content,
       });
+      // Both runtimes send tool_call_chunks (even []) on streamed chunks.
+      // A node's whole AIMessage has no array and no later finish chunk.
+      if (!currentStream && chunk.type === "ai" && toolCallChunks == null) {
+        this.receivedWholeMessage = true;
+        this.messagesInProcess[this.activeRun!.id] = null;
+        this.dispatchEvent({ type: EventType.TEXT_MESSAGE_END, messageId });
+      }
     }
   }
 
