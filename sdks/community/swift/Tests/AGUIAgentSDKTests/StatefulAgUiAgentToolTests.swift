@@ -260,6 +260,30 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual(inputs.count, 1 + StatefulAgUiAgent.maxToolFollowUpRuns)
     }
 
+    func test_runError_sendsNoFollowUp_andForwardsTheError() async throws {
+        // Given: the run calls the client-side tool, then ends with RUN_ERROR
+        let (agent, transport) = try await makeAgent(
+            scripts: [
+                [RunStartedEvent(threadId: "t1", runId: "r1")]
+                    + toolCall("c1", "barChart", args: chartArgs)
+                    + [RunErrorEvent(message: "Model unavailable")],
+                run("r2", text("a2", "Done.")),
+            ]
+        )
+
+        // When
+        let events = try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+        // Then: no follow-up; the caller still gets RUN_ERROR
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 1)
+        XCTAssertEqual(events.compactMap { ($0 as? RunErrorEvent)?.message }, ["Model unavailable"])
+
+        // And the tool that did run is in the history with its result
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool])
+    }
+
     // MARK: - Follow-up state
 
     private func json(_ data: Data) throws -> NSDictionary {

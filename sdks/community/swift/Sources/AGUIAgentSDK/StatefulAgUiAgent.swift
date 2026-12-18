@@ -367,11 +367,14 @@ public final class StatefulAgUiAgent: Sendable {
                     var state = state
                     var followUpRuns = 0
                     while true {
-                        state = try await self.trackRun(
+                        let outcome = try await self.trackRun(
                             stream: stream, threadId: threadId, state: state, continuation: continuation
                         )
+                        state = outcome.state
                         let hasToolResults = await self.recordToolResults(runId: input.runId, threadId: threadId)
+                        // A run that ended with RUN_ERROR is not continued.
                         guard hasToolResults,
+                              !outcome.endedWithError,
                               self.config.toolResultMode == .followUpRun,
                               followUpRuns < Self.maxToolFollowUpRuns,
                               !Task.isCancelled
@@ -404,14 +407,16 @@ public final class StatefulAgUiAgent: Sendable {
     /// Does not finish `continuation`: the caller may continue with a follow-up run.
     ///
     /// - Parameter state: The state the run was sent with.
-    /// - Returns: `state` updated by the run's `STATE_SNAPSHOT` and `STATE_DELTA` events.
+    /// - Returns: The run's outcome: `state` updated by its `STATE_SNAPSHOT` and `STATE_DELTA`
+    ///   events, and whether it ended with `RUN_ERROR`.
     private func trackRun(
         stream: AsyncThrowingStream<any AGUIEvent, Error>,
         threadId: String,
         state: State,
         continuation: AsyncThrowingStream<any AGUIEvent, Error>.Continuation
-    ) async throws -> State {
+    ) async throws -> RunOutcome {
         var runState = state
+        var endedWithError = false
         var currentAssistantMessage: AssistantMessage?
         let patchApplicator = PatchApplicator()
 
@@ -537,6 +542,9 @@ public final class StatefulAgUiAgent: Sendable {
                     runState = newRunState
                 }
 
+            case is RunErrorEvent:
+                endedWithError = true
+
             case let msgSnapshot as MessagesSnapshotEvent:
                 // Replace the thread history with the authoritative snapshot.
                 await self.historyManager.clear(threadId: threadId)
@@ -560,7 +568,7 @@ public final class StatefulAgUiAgent: Sendable {
         if let pending = currentAssistantMessage {
             await historyManager.append(message: pending, to: threadId)
         }
-        return runState
+        return RunOutcome(state: runState, endedWithError: endedWithError)
     }
 
     /// Returns `pending` without the tool calls that `messages` already hold, or `nil` when
@@ -592,6 +600,16 @@ public final class StatefulAgUiAgent: Sendable {
         }
         return !results.isEmpty
     }
+}
+
+// MARK: - RunOutcome
+
+/// How one run ended, as ``StatefulAgUiAgent`` tracked it.
+private struct RunOutcome {
+    /// The state the run was sent with, updated by its state events.
+    let state: State
+    /// Whether the run ended with `RUN_ERROR`.
+    let endedWithError: Bool
 }
 
 // MARK: - StateManager
