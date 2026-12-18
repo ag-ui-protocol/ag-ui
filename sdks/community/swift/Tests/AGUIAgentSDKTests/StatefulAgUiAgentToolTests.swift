@@ -37,6 +37,37 @@ private actor ScriptedTransport: AgentTransport {
     }
 }
 
+/// Sends `events`, waits for `beforeFailing`, then ends the stream with `error`.
+private struct FailingTransport: AgentTransport {
+    let events: [any AGUIEvent]
+    let error: any Error
+    let beforeFailing: @Sendable (RunAgentInput) async -> Void
+
+    func run(input: RunAgentInput) -> AsyncThrowingStream<any AGUIEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                for event in events {
+                    continuation.yield(event)
+                }
+                await beforeFailing(input)
+                continuation.finish(throwing: error)
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
+/// Holds the agent under test, for test doubles created before it.
+private actor AgentBox {
+    var agent: StatefulAgUiAgent?
+
+    func set(_ agent: StatefulAgUiAgent) {
+        self.agent = agent
+    }
+}
+
+private struct StreamFailure: Error, Equatable {}
+
 /// A client-side tool that records the arguments it was called with.
 private actor RecordingChartTool: ToolExecutor {
     let tool = Tool(
@@ -282,6 +313,49 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         // And the tool that did run is in the history with its result
         let history = await agent.history(for: "t1")
         XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool])
+    }
+
+    func test_streamError_recordsCompletedResults_andRethrows() async throws {
+        // Given: the stream fails after the client-side tool has sent its result
+        let registry = DefaultToolRegistry()
+        try await registry.register(executor: RecordingChartTool())
+        var config = try StatefulAgUiAgentConfig(baseURL: XCTUnwrap(URL(string: "https://placeholder.local")))
+        config.toolRegistry = registry
+        let box = AgentBox()
+        let transport = FailingTransport(
+            events: [RunStartedEvent(threadId: "t1", runId: "r1")] + toolCall("c1", "barChart", args: chartArgs),
+            error: StreamFailure(),
+            beforeFailing: { input in
+                // Wait until the tool's result reached the collector.
+                for _ in 0 ..< 1000 {
+                    let count = await box.agent?.toolResultCollector?.resultCount(runId: input.runId) ?? 0
+                    if count > 0 { return }
+                    try? await Task.sleep(nanoseconds: 1_000_000)
+                }
+            }
+        )
+        let agent = StatefulAgUiAgent(transport: transport, config: config)
+        await box.set(agent)
+
+        // When
+        var thrown: (any Error)?
+        do {
+            try await drain(agent.chat(message: "Chart", threadId: "t1"))
+        } catch {
+            thrown = error
+        }
+
+        // Then: the original error reaches the caller
+        XCTAssertEqual(thrown as? StreamFailure, StreamFailure())
+
+        // The call and its completed result are in the history
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool])
+        XCTAssertEqual((history.last as? ToolMessage)?.toolCallId, "c1")
+
+        // And nothing is left in the collector for that run
+        let isEmpty = await agent.toolResultCollector?.isEmpty
+        XCTAssertEqual(isEmpty, true)
     }
 
     // MARK: - Follow-up state

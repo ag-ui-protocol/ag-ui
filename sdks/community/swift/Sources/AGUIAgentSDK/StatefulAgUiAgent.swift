@@ -80,7 +80,7 @@ public final class StatefulAgUiAgent: Sendable {
     private let toolExecutionManager: ToolExecutionManager?
 
     /// Collects the results of client-side tools per run. Set together with `toolExecutionManager`.
-    private let toolResultCollector: ToolResultCollector?
+    let toolResultCollector: ToolResultCollector?
 
     /// The most follow-up runs sent in a row for one message in ``ToolResultMode/followUpRun``
     /// mode. Stops an agent that keeps calling client-side tools from looping forever.
@@ -345,6 +345,7 @@ public final class StatefulAgUiAgent: Sendable {
             }
         }
         guard let manager = toolExecutionManager else { return rawStream }
+        await toolResultCollector?.begin(runId: input.runId)
         return await manager.processEventStream(rawStream, threadId: input.threadId, runId: input.runId)
     }
 
@@ -367,9 +368,17 @@ public final class StatefulAgUiAgent: Sendable {
                     var state = state
                     var followUpRuns = 0
                     while true {
-                        let outcome = try await self.trackRun(
-                            stream: stream, threadId: threadId, state: state, continuation: continuation
-                        )
+                        let outcome: RunOutcome
+                        do {
+                            outcome = try await self.trackRun(
+                                stream: stream, threadId: threadId, state: state, continuation: continuation
+                            )
+                        } catch {
+                            // Keep the results of tools that completed, stop collecting this
+                            // run, and report the stream's own error.
+                            _ = await self.recordToolResults(runId: input.runId, threadId: threadId)
+                            throw error
+                        }
                         state = outcome.state
                         let hasToolResults = await self.recordToolResults(runId: input.runId, threadId: threadId)
                         // A run that ended with RUN_ERROR is not continued.
@@ -422,7 +431,20 @@ public final class StatefulAgUiAgent: Sendable {
         var openTextMessageId: String?
         let patchApplicator = PatchApplicator()
 
-        for try await event in stream {
+        var events = stream.makeAsyncIterator()
+        while true {
+            let next: (any AGUIEvent)?
+            do {
+                next = try await events.next()
+            } catch {
+                // The run failed: still record the message it was building, then rethrow.
+                if let pending = currentAssistantMessage {
+                    await historyManager.record(pending, to: threadId)
+                }
+                throw error
+            }
+            guard let event = next else { break }
+
             // Yield the event downstream
             continuation.yield(event)
 
