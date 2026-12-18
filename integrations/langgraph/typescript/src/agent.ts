@@ -2496,12 +2496,7 @@ export class LangGraphAgent extends AbstractAgent {
       return;
     }
 
-    const content =
-      typeof chunk.content === "string"
-        ? chunk.content
-        : Array.isArray(chunk.content)
-          ? chunk.content.find((c: any) => c.type === "text")?.text
-          : null;
+    const content = resolveMessageContent(chunk.content);
     const toolCallChunks = chunk.tool_call_chunks;
     // A turn is over when the provider says so, and the providers disagree on
     // both the name and the place. OpenAI reports finish_reason in

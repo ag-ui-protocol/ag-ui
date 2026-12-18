@@ -5,7 +5,11 @@
 
 import { Message as LangGraphMessage } from "@langchain/langgraph-sdk";
 import { Message, ReasoningMessage } from "@ag-ui/client";
-import { aguiMessagesToLangChain, langchainMessagesToAgui } from "./utils";
+import {
+  aguiMessagesToLangChain,
+  langchainMessagesToAgui,
+  resolveMessageContent,
+} from "./utils";
 
 // Runtime shape of a reasoning content block on a LangChain assistant message
 // (not part of the LangGraph SDK's typed content union).
@@ -26,6 +30,157 @@ const aiMessageWithBlocks = (id: string, content: unknown[]): LangGraphMessage =
   ({ id, type: "ai", content }) as unknown as LangGraphMessage;
 const contentBlocksOf = (message: LangGraphMessage): ReasoningBlock[] =>
   message.content as unknown as ReasoningBlock[];
+
+describe("ordinary text blocks", () => {
+  it.each([
+    ["plain", "plain"],
+    ["", null],
+    [undefined, null],
+    [[], null],
+    [[{ type: "text", text: "one" }], "one"],
+    [[{ type: "text", text: "" }], ""],
+    [
+      [
+        { type: "text", text: "" },
+        { type: "text", text: "later" },
+      ],
+      "later",
+    ],
+    [
+      [
+        { type: "text", text: "sta" },
+        { type: "text", text: "tus" },
+      ],
+      "status",
+    ],
+    [[{ type: "image_url", image_url: "image" }], null],
+    [[null, "ignored", { type: "text" }, { type: "text", text: 7 }], null],
+    [[{ type: "text", text: "private", thought: true }], null],
+    [[{ type: "text", text: "visible", thought: false }], "visible"],
+    [[{ type: "text", text: "visible", thought: "true" }], "visible"],
+  ])("resolves %j to %j", (content, expected) => {
+    expect(resolveMessageContent(content as LangGraphMessage["content"])).toBe(
+      expected,
+    );
+  });
+
+  it("joins shared message content without changing tool metadata", () => {
+    const content = [
+      { type: "text", text: "Let me look. " },
+      { type: "text", text: "The status is OK." },
+    ];
+    const messages = [
+      { type: "system", id: "s", content },
+      {
+        type: "ai",
+        id: "a",
+        content,
+        tool_calls: [{ id: "call", name: "check", args: {} }],
+      },
+      {
+        type: "tool",
+        id: "t",
+        content,
+        tool_call_id: "call",
+        status: "error",
+        artifact: { detail: 42 },
+      },
+      { type: "generic", id: "g", content },
+    ] as unknown as LangGraphMessage[];
+    const converted = langchainMessagesToAgui(messages);
+    expect(converted.map((message) => message.id)).toEqual([
+      "s",
+      "a",
+      "t",
+      "g",
+    ]);
+    expect(converted.map((message) => message.content)).toEqual(
+      Array(4).fill("Let me look. The status is OK."),
+    );
+    expect(converted[1]).toMatchObject({ toolCalls: [{ id: "call" }] });
+    expect(converted[2]).toMatchObject({
+      toolCallId: "call",
+      error: "error",
+      metadata: { langgraph: { artifact: { detail: 42 } } },
+    });
+  });
+
+  it.each(["ai", "generic"])(
+    "keeps reasoning separate from %s text and skips malformed blocks",
+    (type) => {
+      const message = {
+        ...aiMessageWithBlocks("a", [
+          { type: "text", text: null },
+          { type: "text", text: " Let " },
+          { type: "text", text: "private", thought: true },
+          {
+            type: "reasoning",
+            id: "reason",
+            summary: [{ type: "summary_text", text: "Separate reasoning" }],
+          },
+          { type: "text", text: ["invalid"] },
+          {
+            type: "image_url",
+            image_url: { url: "https://example.com/image.png" },
+          },
+          { type: "text", text: "me\nlook. " },
+        ]),
+        type,
+      } as LangGraphMessage;
+      const converted = langchainMessagesToAgui([message]);
+      expect(converted.map((item) => item.role)).toEqual([
+        "reasoning",
+        "assistant",
+      ]);
+      expect(converted[0].content).toBe("Separate reasoning");
+      expect(converted[1]).toMatchObject({
+        id: "a",
+        content: " Let me\nlook. ",
+      });
+    },
+  );
+
+  it.each([
+    ["", "null"],
+    [[], "null"],
+    [[{ type: "text", text: "" }], ""],
+    [[{ type: "image_url", image_url: "image" }], "null"],
+  ])("preserves each caller's empty fallback for %j", (content, expected) => {
+    const messages = [
+      { type: "system", id: "s", content },
+      { type: "ai", id: "a", content },
+      { type: "tool", id: "t", content, tool_call_id: "call" },
+      { type: "generic", id: "g", content },
+    ] as LangGraphMessage[];
+    expect(
+      langchainMessagesToAgui(messages).map((message) => message.content),
+    ).toEqual([expected, "", expected, ""]);
+  });
+
+  it("leaves human multimodal blocks separate", () => {
+    const message: LangGraphMessage = {
+      id: "u",
+      type: "human",
+      content: [
+        { type: "text", text: "Before " },
+        {
+          type: "image_url",
+          image_url: { url: "https://example.com/image.png" },
+        },
+        { type: "text", text: "after" },
+      ],
+    };
+    const converted = langchainMessagesToAgui([message])[0];
+    expect(converted.content).toEqual([
+      { type: "text", text: "Before " },
+      {
+        type: "image",
+        source: { type: "url", value: "https://example.com/image.png" },
+      },
+      { type: "text", text: "after" },
+    ]);
+  });
+});
 
 describe("Message Conversion - All Types", () => {
   describe("aguiMessagesToLangChain", () => {

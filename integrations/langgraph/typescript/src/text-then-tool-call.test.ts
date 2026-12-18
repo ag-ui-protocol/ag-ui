@@ -45,6 +45,43 @@ function streamChunk(
 }
 
 describe("LangGraphAgent text followed by a tool call in one message", () => {
+  it.each(["", undefined, []])(
+    "joins a multi-block chunk and retains empty/end behavior for %j",
+    (endContent) => {
+      const { agent, events } = createAgent();
+      agent.handleSingleEvent(
+        streamChunk([
+          { type: "text", text: "sta" },
+          { type: "text", text: "private", thought: true },
+          { type: "text", text: 7 },
+          { type: "text", text: "tus" },
+        ]),
+      );
+      agent.handleSingleEvent({
+        event: "on_chat_model_stream",
+        metadata: { "emit-messages": true },
+        data: {
+          chunk: {
+            id: "msg-1",
+            content: endContent,
+            tool_call_chunks: [],
+            response_metadata: {},
+          },
+        },
+      });
+      expect(events.map((event) => event.type)).toEqual([
+        EventType.TEXT_MESSAGE_START,
+        EventType.TEXT_MESSAGE_CONTENT,
+        EventType.TEXT_MESSAGE_END,
+      ]);
+      expect(
+        events
+          .filter((event) => event.type === EventType.TEXT_MESSAGE_CONTENT)
+          .map((event) => event.delta),
+      ).toEqual(["status"]);
+    },
+  );
+
   it("starts the tool call carried by the chunk that ends the streamed text", () => {
     const { agent, events } = createAgent();
 
