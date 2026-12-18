@@ -3,6 +3,8 @@ title: AG-UI Overview
 description: 
 ---
 
+import { OpenBotCard } from "/snippets/openbot-card.jsx";
+
 # The Agent–User Interaction (AG-UI) Protocol
 
 
@@ -18,6 +20,8 @@ Built for simplicity and flexibility, it standardizes how agent state, UI intent
   <img className="block dark:hidden" src="/images/ag-ui-overview-with-partners.png" alt="AG-UI Overview" style={{maxWidth: '100%', height: 'auto', borderRadius: '8px'}} />
   <img className="hidden dark:block" src="/images/ag-ui-overview-with-partners-dark.png" alt="AG-UI Overview" style={{maxWidth: '100%', height: 'auto', borderRadius: '8px'}} />
 </div>
+
+<OpenBotCard variant="intro" />
 
 ---
 
@@ -272,8 +276,9 @@ AG-UI was born from CopilotKit's initial **partnership** with LangChain and Crew
 | [Claude Agent SDK](https://github.com/ag-ui-protocol/ag-ui/tree/main/integrations/claude-agent-sdk) | Supported | [Demos](https://dojo.ag-ui.com/claude-agent-sdk-python/feature/shared_state) |
 | [Claude Managed Agents SDK](https://platform.claude.com/docs/en/managed-agents/overview) | Supported | [Integration](https://github.com/ag-ui-protocol/ag-ui/tree/main/integrations/claude-managed-agents), [Demos](https://dojo.ag-ui.com/claude-managed-agents-python/feature/tool_based_generative_ui) |
 | [Langroid](https://github.com/ag-ui-protocol/ag-ui/tree/main/integrations/langroid) | Supported | [Demos](https://dojo.ag-ui.com/langroid/feature/shared_state) |
-| [OpenAI Agent SDK](https://openai.github.io/openai-agents-python/) | In Progress | – |
-| [Cloudflare Agents](https://developers.cloudflare.com/agents/) | In Progress | – |
+| [Omnara](https://omnara.com) | Supported | [Quickstart](/integrations/omnara), [Integration](https://github.com/ag-ui-protocol/ag-ui/tree/main/integrations/community/omnara/typescript), [Demos](https://dojo.ag-ui.com/omnara/feature/tool_based_generative_ui) |
+| [OpenAI Agents SDK](https://openai.github.io/openai-agents-python/) | Supported | [Integration](https://github.com/ag-ui-protocol/ag-ui/tree/main/integrations/openai-agents), [Demos](https://dojo.ag-ui.com/openai-agents-python/feature/tool_based_generative_ui) |
+| [Cloudflare Agents](https://developers.cloudflare.com/agents/) | Supported | [Integration](https://github.com/ag-ui-protocol/ag-ui/tree/main/integrations/community/cloudflare-agents) |
 
 ### Agent Interaction Protocols
 
@@ -323,6 +328,7 @@ AG-UI was born from CopilotKit's initial **partnership** with LangChain and Crew
 | [Terminal + Agent]() | Supported | [Getting Started](https://docs.ag-ui.com/quickstart/clients) | Community |
 | Chat platforms (Slack, Microsoft Teams) | Supported | [Channels SDK](https://github.com/CopilotKit/channels-sdk), [OpenTag example](https://github.com/CopilotKit/OpenTag) | 1st Party |
 | [React Native](https://reactnative.dev/) | Supported | [Example](https://github.com/CopilotKit/CopilotKit/tree/main/examples/v2/react-native/demo) | 1st Party |
+| [OpenBot](/openbot) | Supported | [Getting Started](/openbot), [Source](https://github.com/CopilotKit/OpenBot) | 1st Party |
 
 An AG-UI client does not have to be a web application. The protocol describes an
 event stream rather than a rendering target, so a terminal, a mobile app, or a
@@ -335,6 +341,12 @@ is a complete application built on it: a Python LangGraph agent served over AG-U
 into Slack and Microsoft Teams. In that application the agent and its runtime are
 self-hosted, while platform credentials and message delivery are handled by
 CopilotKit Intelligence — a hosted service, not part of the protocol.
+
+[OpenBot](/openbot) is a complete application on the client side of the
+protocol: an open agent workspace for AI coworkers that connects to any AG-UI
+agent endpoint. Each coworker can get a computer of its own, with a browser,
+files and tools, and every action it takes is checked against the deployment's
+policy before it runs. See [OpenBot](/openbot).
 
 ---
 
@@ -387,7 +399,7 @@ Dive deeper into AG-UI's core concepts and capabilities:
     color="#3B82F6"
     href="/concepts/architecture"
   >
-    Understand how AG-UI connects agents, protocols, and front-ends
+    Understand how AG-UI connects agents, protocols, and frontends
   </Card>
 
   <Card

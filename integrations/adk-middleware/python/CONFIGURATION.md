@@ -63,51 +63,76 @@ agent = ADKAgent(
 
 ### Dynamic Identification
 
-Recommended for multi-tenant applications:
+Recommended for multi-tenant applications. Do not trust client-supplied context
+or state for identity: the client controls them. Take the user ID from the
+authenticated request instead:
 
 ```python
+from fastapi import FastAPI, HTTPException, Request
 from ag_ui.core import RunAgentInput
-
-def extract_app(input: RunAgentInput) -> str:
-    """Extract app name from request context."""
-    for ctx in input.context:
-        if ctx.description == "app":
-            return ctx.value
-    return "default_app"
-
-def extract_user(input: RunAgentInput) -> str:
-    """Extract user ID from request context."""
-    for ctx in input.context:
-        if ctx.description == "user":
-            return ctx.value
-    return f"anonymous_{input.thread_id}"
-
-agent = ADKAgent(
-    adk_agent=my_agent,
-    app_name_extractor=extract_app,
-    user_id_extractor=extract_user
-)
-```
-
-### Using Extracted Headers
-
-When combined with `extract_headers` (see [Header Extraction](#header-extraction)), extractors can use HTTP headers for identification:
-
-```python
-from fastapi import FastAPI
 from ag_ui_adk import ADKAgent, add_adk_fastapi_endpoint
 
+
+async def extract_identity(request: Request, input_data: RunAgentInput) -> dict:
+    """Take the user ID from a header set by your authenticating gateway."""
+    user_id = request.headers.get("x-user-id")
+    if not user_id:
+        raise HTTPException(status_code=401)
+    return {"user_id": user_id}
+
+
 agent = ADKAgent(
     adk_agent=my_agent,
-    user_id_extractor=lambda input: input.state.get("headers", {}).get("user_id", "anonymous"),
+    app_name="my_app",
+    user_id_extractor=lambda input: input.state["user_id"],
 )
 
 app = FastAPI()
 add_adk_fastapi_endpoint(
     app, agent, "/chat",
-    extract_headers=["x-user-id"]  # x-user-id header becomes state.headers.user_id
+    extract_state_from_request=extract_identity,
 )
 ```
+
+### Using Request Headers for Identity
+
+To take the user ID from a trusted request header (for example one set by an
+authenticating gateway), read it from `request.headers` in a custom
+`extract_state_from_request` and write it as a top-level state key. Values that
+the extractor returns replace client-supplied state keys with the same name.
+If the header is missing, reject the request so that the run never falls back
+to a shared or client-supplied identity:
+
+```python
+from fastapi import FastAPI, HTTPException, Request
+from ag_ui.core import RunAgentInput
+from ag_ui_adk import ADKAgent, add_adk_fastapi_endpoint
+
+
+async def extract_identity(request: Request, input_data: RunAgentInput) -> dict:
+    # The request header is the only source of the user ID.
+    user_id = request.headers.get("x-user-id")
+    if not user_id:
+        raise HTTPException(status_code=401)
+    return {"user_id": user_id}
+
+
+agent = ADKAgent(
+    adk_agent=my_agent,
+    user_id_extractor=lambda input: input.state["user_id"],
+)
+
+app = FastAPI()
+add_adk_fastapi_endpoint(
+    app, agent, "/chat",
+    extract_state_from_request=extract_identity,
+)
+```
+
+Do not read identity or authorization data from client-supplied run state. With
+`extract_headers` (see [Header Extraction](#header-extraction)), only the
+`state.headers` keys of the configured headers come from the request; all other
+`state.headers` keys are client-supplied.
 
 ## Session Management
 
@@ -136,6 +161,38 @@ agent = ADKAgent(
 
 Cleanup and eviction never delete a session without the `_ag_ui_thread_id` stamp (one created outside the middleware, or by a version before the 0.4.1 release of 2026-01-06); they only stop tracking it. Only sessions this process tracks expire: those `SessionManager.get_or_create_session()` returned in this process, which includes every session a run creates. A session a run continues (for example, after a restart) is not tracked by that process, unless the run found it after the session cached for the thread was gone.
 
+### Disabling Cleanup and Session Tracking
+
+The cleanup task reads every tracked session from the session service on each
+interval. With a persistent session service (for example `DatabaseSessionService`)
+where sessions should be kept, that is load on the database for nothing. Two
+options turn it off:
+
+```python
+agent = ADKAgent(
+    adk_agent=my_agent,
+    app_name="my_app",
+    user_id="user123",
+    session_service=DatabaseSessionService(db_url="postgresql://..."),
+
+    # Sessions never expire: the cleanup task is never started.
+    # Sessions are still tracked in memory, so max_sessions_per_user keeps working.
+    session_timeout_seconds=None,
+
+    # Or go further: no in-memory session index and no cleanup task.
+    track_sessions=False,
+)
+```
+
+With `track_sessions=False`, `max_sessions_per_user` cannot be set (a `ValueError`
+is raised), and `SessionManager.get_session_count()`, `get_user_session_count()`
+and `bulk_update_user_state()` see no sessions. Sessions stay in the session
+service until something else deletes them. Per-run behaviour is unchanged:
+session lookup, state updates and processed-message tracking still work.
+
+If you pass your own `session_manager=`, set these options on the `SessionManager`
+instead; `ADKAgent` ignores its own session-cleanup arguments in that case.
+
 ### State and Session Mapping
 
 #### Thread ID → Session ID
@@ -150,6 +207,17 @@ The `state` field in `RunAgentInput` initializes and synchronizes session state:
 - **Existing Session**: `state` is merged with existing session state on each request
 
 This enables passing frontend context (user preferences, selected items, UI state) to the backend agent before execution begins.
+
+#### Initial History
+
+`RunAgentInput.messages` is the complete history the client shows. On the first run of a thread that has no ADK session yet, the messages before the latest user message are written into the new session, so the model sees them and later runs keep them. This covers a conversation started from something that happened elsewhere, such as a greeting or earlier turns imported from another system.
+
+- Assistant turns are attributed to the root agent.
+- A tool call is kept only together with its result, since Gemini rejects one without the other.
+- ADK protocol calls (`adk_request_confirmation`, `adk_request_credential`, `adk_request_input`) and the middleware's `confirm_changes` are left out, as are system, developer, reasoning and activity messages.
+- An existing session is the source of truth: history sent for a thread that already has a session is not written into it.
+
+Set `seed_first_run_history=False` to start a new session from the latest user message only.
 
 ## Service Configuration
 
@@ -363,6 +431,14 @@ add_adk_fastapi_endpoint(app, general_agent, path="/agents/general")
 add_adk_fastapi_endpoint(app, technical_agent, path="/agents/technical")
 ```
 
+> **Note:** If you call `add_adk_fastapi_endpoint` several times on one app,
+> give every call the same `dependencies`. The helper registers
+> `POST /agents/state` at a fixed path, and FastAPI uses only the first
+> registration of a path. If the calls pass different `dependencies`, the guard
+> of the first call (or the absence of a guard) applies to `/agents/state` for
+> all agents. The same applies to `/capabilities` when two calls use the same
+> `path`.
+
 ### Endpoint Agent Resolver
 
 Configure `agent_resolver` when one endpoint needs to dispatch to different
@@ -407,9 +483,9 @@ tool-history messages or arbitrary run-body state.
 
 For trusted tenant, authorization, or data-boundary routing, read from
 `request.headers` directly or use a custom `extract_state_from_request` that
-writes authoritative top-level routing keys. Do not route from `state.headers`
-when using legacy `extract_headers`; client-provided `state.headers` values take
-precedence over extracted header values for backwards compatibility.
+writes authoritative top-level routing keys. With legacy `extract_headers`, a
+configured header decides its `state.headers` key and a value the run body sent
+under that key is dropped; other `state.headers` keys remain client-supplied.
 
 This is useful for tenant routing, request-header routing, and agent registries
 where each target owns a separate middleware configuration. It does not replace
@@ -463,23 +539,12 @@ add_adk_fastapi_endpoint(
 - `x-` prefix is stripped: `x-user-id` → `user_id`
 - Hyphens converted to underscores: `x-tenant-id` → `tenant_id`
 - Missing headers are silently skipped
-- Client-provided `state.headers` values take precedence
+- A configured header decides its key: a `state.headers` value the client sent under that key is dropped, also when the header is missing
 
-**Example with user_id extractor:**
-
-```python
-from ag_ui_adk import ADKAgent, add_adk_fastapi_endpoint
-
-agent = ADKAgent(
-    adk_agent=my_agent,
-    user_id_extractor=lambda input: input.state.get("headers", {}).get("user_id", "anonymous"),
-)
-
-add_adk_fastapi_endpoint(
-    app, agent, "/chat",
-    extract_headers=["x-user-id", "x-tenant-id"]
-)
-```
+To take the user ID from a request header, do not read it from `state.headers`
+in a `user_id_extractor`. Use a custom `extract_state_from_request` that reads
+`request.headers` and writes a top-level `user_id` key, as shown in
+[Using Request Headers for Identity](#using-request-headers-for-identity).
 
 Client request:
 ```

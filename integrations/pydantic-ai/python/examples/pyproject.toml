@@ -14,6 +14,7 @@ dependencies = [
     "pydantic-ai-slim[openai,ag-ui]>=2,<3",
     # Below 0.1.15 the multimodal path is silently skipped (lazy import gate).
     "ag-ui-protocol>=0.1.15",
+    "httpx>=0.28",
     "dotenv>=0.9.9"
 ]
 authors = []

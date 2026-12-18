@@ -19,7 +19,7 @@ wheels = [
 
 [[package]]
 name = "ag-ui-crewai"
-version = "0.3.1"
+version = "1.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "ag-ui-a2ui-toolkit" },
@@ -38,6 +38,7 @@ tools = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "chromadb" },
     { name = "crewai-agui-dojo" },
     { name = "hatchling" },
     { name = "httpx" },
@@ -51,7 +52,7 @@ dev = [
 requires-dist = [
     { name = "ag-ui-a2ui-toolkit", specifier = ">=0.0.4" },
     { name = "ag-ui-protocol", specifier = ">=1.0.0" },
-    { name = "crewai", specifier = ">=1.0,<2" },
+    { name = "crewai", specifier = ">=1.15.7,<2" },
     { name = "crewai-tools", marker = "extra == 'tools'", specifier = ">=0.38.1" },
     { name = "fastapi", specifier = ">=0.115.12,<0.116.0" },
     { name = "litellm", specifier = ">=1.70.4,<2" },
@@ -62,6 +63,7 @@ provides-extras = ["tools"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "chromadb", specifier = ">=1.1.1,<2" },
     { name = "crewai-agui-dojo", editable = "examples" },
     { name = "hatchling", specifier = "==1.32.0" },
     { name = "httpx", specifier = ">=0.27,<0.29" },
@@ -662,7 +664,7 @@ dependencies = [
 requires-dist = [
     { name = "ag-ui-a2ui-toolkit", specifier = ">=0.0.4" },
     { name = "ag-ui-crewai", editable = "." },
-    { name = "crewai", specifier = ">=1.0,<2" },
+    { name = "crewai", specifier = ">=1.15.7,<2" },
     { name = "fastapi", specifier = ">=0.115.12,<0.116.0" },
     { name = "litellm", specifier = ">=1.60.2" },
     { name = "pydantic", specifier = ">=2.0,<3" },

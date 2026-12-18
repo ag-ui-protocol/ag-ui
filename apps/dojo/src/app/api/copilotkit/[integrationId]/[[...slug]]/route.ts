@@ -16,6 +16,7 @@ import {
 import { IntegrationId } from "@/menu";
 import { getPostHogClient } from "@/lib/posthog-server";
 import { ensureSseUtf8 } from "@/lib/ensure-sse-utf8";
+import { a2aAgentsForRequest } from "@/lib/a2a-run-guidance";
 
 type RouteParams = {
   params: Promise<{
@@ -37,7 +38,7 @@ async function getHandler(integrationId: string) {
     return null;
   }
 
-  const agents = await getAgents();
+  const agents = (await getAgents()) as Record<string, AbstractAgent>;
 
   // The LangGraph a2ui demos rely on the runtime forwarding `injectA2UITool`
   // integration-wide (their tools are defined in-backend but the dojo demos
@@ -86,8 +87,14 @@ async function getHandler(integrationId: string) {
   );
 
   const runtime = new CopilotRuntime({
-    agents: agents as Record<string, AbstractAgent>,
+    agents:
+      integrationId === "a2a"
+        ? ({ request }) => a2aAgentsForRequest(agents, request)
+        : agents,
     runner: new InMemoryAgentRunner(),
+    // The generative UI tool demo gets the render_ui tool; the markdown demo
+    // needs none (the agent writes ```a2ui fences).
+    generativeUI: { agents: ["generative_ui_tool"] },
     a2ui: {
       agents: a2uiAgents,
       // Catalog used when creating a surface from a STREAMED render_a2ui call.

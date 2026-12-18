@@ -199,6 +199,33 @@ describe("Message Conversion - All Types", () => {
       expect(result[0].error).toBe("error");
     });
 
+    it("should map a tool message artifact onto metadata.langgraph.artifact", () => {
+      const msg = {
+        id: "t1",
+        type: "tool",
+        content: "2 rows",
+        tool_call_id: "tc1",
+        artifact: { rows: [1, 2] },
+        additional_kwargs: { secret: "x" },
+      } as any as LangGraphMessage;
+      const result: any[] = langchainMessagesToAgui([msg]);
+      expect(result[0].metadata).toEqual({
+        langgraph: { artifact: { rows: [1, 2] } },
+      });
+    });
+
+    it("should not set metadata for a tool message with a null artifact", () => {
+      const msg = {
+        id: "t1",
+        type: "tool",
+        content: "result",
+        tool_call_id: "tc1",
+        artifact: null,
+      } as any as LangGraphMessage;
+      const result: any[] = langchainMessagesToAgui([msg]);
+      expect("metadata" in result[0]).toBe(false);
+    });
+
     it("should handle generic (ChatMessage) type as assistant", () => {
       const msg = {
         id: "g1",
@@ -436,6 +463,33 @@ describe("Message Conversion - All Types", () => {
       const reasoning = langchainMessagesToAgui([msg]).filter((m) => m.role === "reasoning");
       expect(reasoning).toHaveLength(2);
       expect(reasoning[0].id).not.toBe(reasoning[1].id);
+    });
+
+    it("should merge reasoning blocks that share a provider id into one message", () => {
+      const msg = aiMessageWithBlocks("a1", [
+        {
+          type: "reasoning",
+          id: "rs_same",
+          summary: [{ type: "summary_text", text: "First" }],
+        },
+        {
+          type: "reasoning",
+          id: "rs_same",
+          summary: [{ type: "summary_text", text: "Second" }],
+          encrypted_content: "ENC",
+        },
+        { type: "text", text: "Done." },
+      ]);
+      expect(
+        langchainMessagesToAgui([msg]).filter((m) => m.role === "reasoning"),
+      ).toEqual([
+        {
+          id: "rs_same",
+          role: "reasoning",
+          content: "First\nSecond",
+          encryptedValue: "ENC",
+        },
+      ]);
     });
 
     it("should fold two buffered reasoning messages onto one assistant", () => {

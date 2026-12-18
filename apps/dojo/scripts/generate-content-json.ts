@@ -100,6 +100,20 @@ async function getFeatureFrontendFiles(featureId: string) {
 const integrationsFolderPath = "../../../integrations";
 const middlewaresFolderPath = "../../../middlewares";
 const sdksFolderPath = "../../../sdks";
+function getLangGraphPythonAgentFiles(agentId: string) {
+  const agentDir = path.join(
+    __dirname,
+    integrationsFolderPath,
+    "/langgraph/python/examples/agents",
+    agentId,
+  );
+  const files = [path.join(agentDir, "agent.py")];
+  if (agentId === "agentic_chat") {
+    files.push(path.join(agentDir, "fastapi.py"));
+  }
+  return files;
+}
+
 const agentFilesMapper: Record<
   string,
   (agentKeys: string[]) => Record<string, string[]>
@@ -158,6 +172,16 @@ const agentFilesMapper: Record<
         __dirname,
         integrationsFolderPath,
         `/mastra/typescript/examples/src/mastra/agents/agentic-chat.ts`,
+      ),
+      path.join(
+        __dirname,
+        integrationsFolderPath,
+        "/mastra/typescript/examples/src/mastra/index.ts",
+      ),
+      path.join(
+        __dirname,
+        integrationsFolderPath,
+        "/mastra/typescript/examples/src/mastra/run-guidance.ts",
       ),
     ],
     backend_tool_rendering: [
@@ -274,11 +298,7 @@ const agentFilesMapper: Record<
       (acc, agentId) => ({
         ...acc,
         [agentId]: [
-          path.join(
-            __dirname,
-            integrationsFolderPath,
-            `/langgraph/python/examples/agents/${agentId}/agent.py`,
-          ),
+          ...getLangGraphPythonAgentFiles(agentId),
           path.join(
             __dirname,
             integrationsFolderPath,
@@ -294,11 +314,7 @@ const agentFilesMapper: Record<
       (acc, agentId) => ({
         ...acc,
         [agentId]: [
-          path.join(
-            __dirname,
-            integrationsFolderPath,
-            `/langgraph/python/examples/agents/${agentId}/agent.py`,
-          ),
+          ...getLangGraphPythonAgentFiles(agentId),
           path.join(
             __dirname,
             integrationsFolderPath,
@@ -313,13 +329,7 @@ const agentFilesMapper: Record<
     return agentKeys.reduce(
       (acc, agentId) => ({
         ...acc,
-        [agentId]: [
-          path.join(
-            __dirname,
-            integrationsFolderPath,
-            `/langgraph/python/examples/agents/${agentId}/agent.py`,
-          ),
-        ],
+        [agentId]: getLangGraphPythonAgentFiles(agentId),
       }),
       {},
     );
@@ -491,6 +501,35 @@ const agentFilesMapper: Record<
       {},
     );
   },
+  // Every harness demo is built in one file, from the plain demo beside it.
+  "aws-strands-harness": (agentKeys: string[]) => {
+    return agentKeys.reduce(
+      (acc, agentId) => ({
+        ...acc,
+        [agentId]: [
+          path.join(
+            __dirname,
+            integrationsFolderPath,
+            "/aws-strands/python/examples/server/harness.py",
+          ),
+          ...(agentId === "tool_approval"
+            ? []
+            : [
+                path.join(
+                  __dirname,
+                  integrationsFolderPath,
+                  `/aws-strands/python/examples/server/api/${
+                    agentId.startsWith("generative_ui_")
+                      ? "agentic_chat"
+                      : agentId
+                  }.py`,
+                ),
+              ]),
+        ],
+      }),
+      {},
+    );
+  },
   "aws-strands-typescript": (agentKeys: string[]) => {
     // TS example filenames use hyphens — map underscore keys (agentic_chat)
     // to hyphenated filenames (agentic-chat.ts).
@@ -633,6 +672,21 @@ const agentFilesMapper: Record<
       {},
     );
   },
+  "openai-agents-python": (agentKeys: string[]) => {
+    return agentKeys.reduce(
+      (acc, agentId) => ({
+        ...acc,
+        [agentId]: [
+          path.join(
+            __dirname,
+            integrationsFolderPath,
+            `/openai-agents/python/examples/agents_examples/${agentId}.py`,
+          ),
+        ],
+      }),
+      {},
+    );
+  },
   // claude-managed-agents serves every feature from one server per language,
   // driven by the shared agent specs.
   "claude-managed-agents-dotnet": (agentKeys: string[]) => {
@@ -721,6 +775,40 @@ const agentFilesMapper: Record<
       ),
     ],
   }),
+  "cloudflare-agents": (agentKeys: string[]) =>
+    agentKeys.reduce(
+      (acc, agentId) => ({
+        ...acc,
+        [agentId]: [
+          path.join(
+            __dirname,
+            integrationsFolderPath,
+            `/community/cloudflare-agents/typescript/examples/src/index.ts`,
+          ),
+          path.join(
+            __dirname,
+            integrationsFolderPath,
+            `/community/cloudflare-agents/typescript/examples/src/agents.ts`,
+          ),
+        ],
+      }),
+      {},
+    ),
+  // omnara runs one in-process OmnaraAgent per feature (defined in src/agents.ts)
+  // — no per-feature server files
+  omnara: (agentKeys: string[]) =>
+    Object.fromEntries(
+      agentKeys.map((agentId) => [
+        agentId,
+        [
+          path.join(
+            __dirname,
+            integrationsFolderPath,
+            `/community/omnara/typescript/src/agent.ts`,
+          ),
+        ],
+      ]),
+    ),
   langroid: (agentKeys: string[]) => {
     return agentKeys.reduce(
       (acc, agentId) => ({
