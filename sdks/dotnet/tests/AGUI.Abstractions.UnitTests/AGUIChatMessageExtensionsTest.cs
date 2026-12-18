@@ -995,6 +995,86 @@ public sealed class AGUIChatMessageExtensionsTest
             last => Assert.Equal("tc1", Assert.IsType<FunctionCallContent>(last).CallId));
     }
 
+    [Theory]
+    [InlineData("a", "b")]
+    [InlineData("A", "a")]
+    [InlineData(null, "")]
+    public void AsChatMessages_InterleavedReasoning_FollowsEachOwner(string? first, string? second)
+    {
+        AGUIMessage[] history =
+        [
+            new AGUIReasoningMessage { Id = "r1", SubagentRunId = first, Content = "Plan A" },
+            new AGUIReasoningMessage { Id = "r2", SubagentRunId = second, Content = "", EncryptedValue = "opaque" },
+            new AGUIAssistantMessage { Id = "a1", SubagentRunId = first, Content = "Answer A" },
+            new AGUIAssistantMessage { Id = "a2", SubagentRunId = second, Content = "Answer B" }
+        ];
+
+        var messages = history.AsChatMessages().ToList();
+
+        Assert.Equal(2, messages.Count);
+        Assert.Collection(messages[0].Contents,
+            part => Assert.Equal("Plan A", Assert.IsType<TextReasoningContent>(part).Text),
+            part => Assert.Equal("Answer A", Assert.IsType<TextContent>(part).Text));
+        Assert.Collection(messages[1].Contents,
+            part =>
+            {
+                var reasoning = Assert.IsType<TextReasoningContent>(part);
+                Assert.Same(history[1], reasoning.RawRepresentation);
+                Assert.Equal("opaque", reasoning.ProtectedData);
+            },
+            part => Assert.Equal("Answer B", Assert.IsType<TextContent>(part).Text));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public void AsChatMessages_EmptyAssistant_SkipsOnlyReasoningPlaceholders(string? content)
+    {
+        AGUIMessage[] history =
+        [
+            new AGUIAssistantMessage { Id = "original", Content = content },
+            new AGUIReasoningMessage { Id = "r1", SubagentRunId = "s1", Content = "Plan" },
+            new AGUIAssistantMessage { Id = "placeholder", Content = content },
+            new AGUIAssistantMessage { Id = "answer", SubagentRunId = "s1", Content = "Done" }
+        ];
+
+        var messages = history.AsChatMessages().ToList();
+
+        Assert.Equal(["original", "answer"], messages.Select(m => m.MessageId));
+        Assert.Equal("Plan", Assert.IsType<TextReasoningContent>(messages[1].Contents[0]).Text);
+    }
+
+    [Fact]
+    public void AsChatMessages_ParallelCalls_PreserveAnotherOwnersPendingReasoning()
+    {
+        static AGUIAssistantMessage Call(string id) => new()
+        {
+            Id = id, SubagentRunId = "a",
+            ToolCalls = [new AGUIToolCall { Id = id, Function = new AGUIToolCallFunction { Name = "lookup" } }]
+        };
+
+        AGUIMessage[] history =
+        [
+            new AGUIReasoningMessage { Id = "r1", SubagentRunId = "b", Content = "Plan B" },
+            Call("tc1"),
+            new AGUIReasoningMessage { Id = "r2", SubagentRunId = "a", Content = "Check again" },
+            new AGUIAssistantMessage { Id = "placeholder", SubagentRunId = "a", Content = "" },
+            Call("tc2"),
+            new AGUIToolMessage { Id = "t1", SubagentRunId = "a", ToolCallId = "tc1", Content = "one" },
+            new AGUIToolMessage { Id = "t2", SubagentRunId = "a", ToolCallId = "tc2", Content = "two" },
+            new AGUIAssistantMessage { Id = "answer", SubagentRunId = "b", Content = "Done" }
+        ];
+
+        var messages = history.AsChatMessages().ToList();
+
+        Assert.Equal(["tc1", "t1", "t2", "answer"], messages.Select(m => m.MessageId));
+        Assert.Collection(messages[0].Contents,
+            part => Assert.Equal("tc1", Assert.IsType<FunctionCallContent>(part).CallId),
+            part => Assert.Equal("Check again", Assert.IsType<TextReasoningContent>(part).Text),
+            part => Assert.Equal("tc2", Assert.IsType<FunctionCallContent>(part).CallId));
+        Assert.Equal("Plan B", Assert.IsType<TextReasoningContent>(messages[3].Contents[0]).Text);
+    }
+
     [Fact]
     public void AsChatMessages_UnmatchedReasoning_DoesNotCrossTurnsOrCreateEmptyReplies()
     {

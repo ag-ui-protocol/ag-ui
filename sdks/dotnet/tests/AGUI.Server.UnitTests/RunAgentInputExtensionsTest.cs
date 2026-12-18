@@ -54,6 +54,47 @@ public sealed class RunAgentInputExtensionsTest
     }
 
     [Fact]
+    public void ToChatRequestContext_MixedToolContinuation_PreservesAssistantMetadataAndReasoning()
+    {
+        using var parameters = JsonDocument.Parse("""{"type":"object","properties":{}}""");
+        var input = new RunAgentInput
+        {
+            Tools = [new AGUITool { Name = "ui", Parameters = parameters.RootElement }],
+            Messages =
+            [
+                new AGUIReasoningMessage
+                {
+                    Id = "r1", SubagentRunId = "s1", Content = "Plan", EncryptedValue = "opaque"
+                },
+                new AGUIAssistantMessage
+                {
+                    Id = "a1", SubagentRunId = "s1",
+                    ToolCalls =
+                    [
+                        new AGUIToolCall { Id = "tc1", Function = new AGUIToolCallFunction { Name = "ui" } },
+                        new AGUIToolCall { Id = "tc2", Function = new AGUIToolCallFunction { Name = "server" } }
+                    ]
+                },
+                new AGUIToolMessage { Id = "t1", ToolCallId = "tc1", Content = "done" }
+            ]
+        };
+
+        var context = input.ToChatRequestContext(AIJsonUtilities.DefaultOptions);
+
+        var assistant = Assert.Single(context.Messages, m => m.Role == ChatRole.Assistant);
+        Assert.Equal("a1", assistant.MessageId);
+        Assert.Equal("s1", assistant.AdditionalProperties?["agui.subagentRunId"]);
+        Assert.Collection(assistant.Contents,
+            first => Assert.Equal("opaque", Assert.IsType<TextReasoningContent>(first).ProtectedData),
+            second => Assert.Equal("tc1", Assert.IsType<FunctionCallContent>(second).CallId),
+            last =>
+            {
+                var request = Assert.IsType<ToolApprovalRequestContent>(last);
+                Assert.Equal("tc2", Assert.IsType<FunctionCallContent>(request.ToolCall).CallId);
+            });
+    }
+
+    [Fact]
     public void TryGetRunAgentState_NoInput_ReturnsFalse()
     {
         var options = new ChatOptions();

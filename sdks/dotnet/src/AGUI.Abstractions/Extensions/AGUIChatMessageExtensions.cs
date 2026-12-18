@@ -77,7 +77,11 @@ public static class AGUIChatMessageExtensions
         // non-subagent parallel calls as well, so it is a deliberate decision rather than a
         // drive-by fix. PNI-293 carries the analysis.
         string? pendingToolCallSubagentRunId = null;
-        List<AGUIReasoningMessage>? pendingReasoning = null;
+
+        // Interleaved subagents can answer independently. A null id (the parent) and
+        // an empty subagent id are distinct owners.
+        Dictionary<(bool IsParent, string? RunId), List<AIContent>>? pendingReasoning = null;
+        bool followsReasoning = false;
 
         foreach (var message in aguiMessages)
         {
@@ -87,8 +91,10 @@ public static class AGUIChatMessageExtensions
                 continue;
             }
 
+            var owner = (message.SubagentRunId is null, message.SubagentRunId);
             if (message is AGUIReasoningMessage reasoning)
             {
+                followsReasoning = true;
                 if (pendingToolCallContents is not null && reasoning.SubagentRunId == pendingToolCallSubagentRunId)
                 {
                     // Keep the calls together and retain the order of their content.
@@ -96,29 +102,43 @@ public static class AGUIChatMessageExtensions
                 }
                 else
                 {
-                    (pendingReasoning ??= []).Add(reasoning);
+                    pendingReasoning ??= [];
+                    if (!pendingReasoning.TryGetValue(owner, out var parts))
+                    {
+                        pendingReasoning[owner] = parts = [];
+                    }
+
+                    parts.Add(ToReasoningContent(reasoning));
                 }
 
                 continue;
             }
 
-            // Only the next answer or first tool call can take leading reasoning. A user
-            // message, tool result or other boundary ends the group.
-            List<AIContent>? leadingContents = null;
-            if (pendingReasoning is not null && message is AGUIAssistantMessage nextAssistant &&
-                (pendingToolCallContents is null || nextAssistant.ToolCalls is not { Count: > 0 }))
+            // An empty placeholder after reasoning is neither an answer nor a tool-call
+            // boundary. Leave unrelated empty assistant messages alone.
+            if (message is AGUIAssistantMessage { ToolCalls: not { Count: > 0 } } placeholder &&
+                string.IsNullOrEmpty(placeholder.Content) &&
+                (followsReasoning || pendingReasoning?.ContainsKey(owner) == true))
             {
-                foreach (var source in pendingReasoning)
-                {
-                    // The parent (null) and an empty subagent id are distinct owners.
-                    if (source.SubagentRunId == message.SubagentRunId)
-                    {
-                        (leadingContents ??= []).Add(ToReasoningContent(source));
-                    }
-                }
+                continue;
             }
 
-            pendingReasoning = null;
+            followsReasoning = false;
+            List<AIContent>? leadingContents = null;
+            if (pendingReasoning is { Count: > 0 })
+            {
+                if (message is AGUIAssistantMessage or AGUIToolMessage)
+                {
+                    // Only the matching owner advances. A tool result ends its turn.
+                    pendingReasoning.TryGetValue(owner, out leadingContents);
+                    pendingReasoning.Remove(owner);
+                }
+                else
+                {
+                    // A new user request or instruction starts a fresh turn for everyone.
+                    pendingReasoning.Clear();
+                }
+            }
 
             if (message is AGUIAssistantMessage toolCallAssistant && toolCallAssistant.ToolCalls is { Count: > 0 })
             {
@@ -166,12 +186,6 @@ public static class AGUIChatMessageExtensions
 
             if (message is AGUIAssistantMessage assistantMessage && leadingContents is not null)
             {
-                if (string.IsNullOrEmpty(assistantMessage.Content))
-                {
-                    // A placeholder without text or calls would still be a reasoning-only turn.
-                    continue;
-                }
-
                 leadingContents.Add(new TextContent(assistantMessage.Content));
                 yield return WithSubagentRunId(
                     new ChatMessage(role, leadingContents) { MessageId = message.Id },

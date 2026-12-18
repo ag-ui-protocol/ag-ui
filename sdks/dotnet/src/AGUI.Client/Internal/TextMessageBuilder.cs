@@ -19,10 +19,10 @@ internal sealed class TextMessageBuilder
 
     public void AddTextStart(TextMessageStartEvent textStart)
     {
-        // TextMessageRole is narrower than the history roles accepted by MapChatRole.
-        // Reasoning has its own events and must never surface as ordinary answer text.
+        // The .NET server can stream plain text for ChatRole.Tool. Keep the existing
+        // case-insensitive role mapping, but never expose reasoning as answer text.
         var textRole = textStart.Role ?? AGUIRoles.Assistant;
-        if (textRole is not (AGUIRoles.Assistant or AGUIRoles.User or AGUIRoles.System or AGUIRoles.Developer))
+        if (string.Equals(textRole, AGUIRoles.Reasoning, StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException($"Invalid TEXT_MESSAGE_START role: {textRole}");
         }

@@ -126,7 +126,7 @@ public sealed class ConcurrentBuilderTest
     [InlineData(AGUIRoles.Reasoning)]
     [InlineData("Reasoning")]
     [InlineData(AGUIRoles.Activity)]
-    [InlineData(AGUIRoles.Tool)]
+    [InlineData("unknown")]
     public void TextBuilder_InvalidTextRole_RejectsStartBeforeContent(string role)
     {
         var builder = new TextMessageBuilder();
@@ -140,6 +140,9 @@ public sealed class ConcurrentBuilderTest
     [Theory]
     [InlineData(null, "assistant")]
     [InlineData("developer", "developer")]
+    [InlineData("Assistant", "assistant")]
+    [InlineData("tool", "tool")]
+    [InlineData("TOOL", "tool")]
     public void TextBuilder_ValidTextRole_EmitsText(string? role, string expected)
     {
         var builder = new TextMessageBuilder();

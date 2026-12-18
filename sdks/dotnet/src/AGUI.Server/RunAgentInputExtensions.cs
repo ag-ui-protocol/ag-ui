@@ -341,7 +341,8 @@ public static class RunAgentInputExtensions
                 }
             }
 
-            chatMessages[i] = new ChatMessage(msg.Role, newContents);
+            // Keep the original message id and subagent attribution when resuming the turn.
+            msg.Contents = newContents;
             break; // Only process the last assistant message with unresolved tool calls
         }
 
