@@ -144,15 +144,29 @@ describe("run completion after a text tuple", () => {
     expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
   });
 
-  it("never looks up a client-generated ID when both sources omit the server ID", async () => {
+  it("does not trust a completed checkpoint or the client ID when both server IDs are missing", async () => {
     const { agent, client } = makeAgent([
       [whole, { langgraph_node: "triage" }],
     ]);
 
+    agent.durability = "exit";
     const events = await collect(agent);
 
     expect(client.runs.get).not.toHaveBeenCalled();
-    expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+    expect(events.at(-1)?.type).toBe(EventType.RUN_ERROR);
+  });
+
+  it("releases the failed run when the status lookup rejects", async () => {
+    const { agent, client } = makeAgent([[whole, metadata]]);
+    client.runs.get.mockRejectedValueOnce(new Error("Status unavailable"));
+
+    const events = await collect(agent);
+
+    expect(events.at(-1)).toMatchObject({
+      type: EventType.RUN_ERROR,
+      message: "Status unavailable",
+    });
+    expect(agent.activeRun).toBeUndefined();
   });
 
   it.each(["success", "interrupted"])(
@@ -211,14 +225,40 @@ describe("run completion after a text tuple", () => {
     expect(events.at(-1)).not.toHaveProperty("outcome");
   });
 
-  it.each([EventType.STATE_SNAPSHOT, EventType.RUN_FINISHED])(
+  it.each([
+    EventType.TEXT_MESSAGE_END,
+    EventType.STATE_SNAPSHOT,
+    EventType.CUSTOM,
+    EventType.RUN_FINISHED,
+  ])(
     "leaves a successor started synchronously from %s intact",
     async (boundary) => {
       const { agent, client } = makeAgent([[whole, metadata]]);
+      if (boundary === EventType.TEXT_MESSAGE_END) {
+        client.runs.stream.mockImplementationOnce(async function* () {
+          yield { event: "messages", data: [whole, metadata] };
+          yield { event: "error", data: { message: "First run failed" } };
+        });
+      }
+      if (boundary === EventType.CUSTOM) {
+        client.runs.get.mockImplementationOnce(async () => {
+          client.threads.getState.mockResolvedValueOnce(pausedState);
+          return { status: "success" };
+        });
+      }
       const events = await new Promise<BaseEvent[]>((resolve, reject) => {
         const first = agent.run(input).subscribe({
           next(event) {
-            if (event.type !== boundary || !client.runs.get.mock.calls.length)
+            if (event.type !== boundary) return;
+            if (
+              event.type === EventType.STATE_SNAPSHOT &&
+              !client.runs.get.mock.calls.length
+            )
+              return;
+            if (
+              event.type === EventType.CUSTOM &&
+              event.name !== "on_interrupt"
+            )
               return;
             first.unsubscribe();
             resolve(collect(agent, { ...input, runId: "successor" }));

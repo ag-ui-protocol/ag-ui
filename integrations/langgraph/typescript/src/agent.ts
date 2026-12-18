@@ -473,6 +473,7 @@ export class LangGraphAgent extends AbstractAgent {
     const aguiInterrupts: AGUIInterrupt[] = this.interruptsToAGUI(lgInterrupts);
 
     if (this.enableLegacyOnInterruptEvent) {
+      const subscriber = this.subscriber;
       for (const lg of lgInterrupts) {
         this.dispatchEvent({
           type: EventType.CUSTOM,
@@ -481,6 +482,7 @@ export class LangGraphAgent extends AbstractAgent {
             typeof lg.value === "string" ? lg.value : JSON.stringify(lg.value),
           rawEvent: lg,
         });
+        if (subscriber?.closed || this.subscriber !== subscriber) return;
       }
     }
 
@@ -1250,6 +1252,18 @@ export class LangGraphAgent extends AbstractAgent {
     let endStatus: string | undefined;
     let streamRunId: string | undefined;
     const run = this.activeRun!;
+    // A callback can detach this run and start another on the same adapter.
+    const detached = () => subscriber.closed || this.activeRun !== run;
+    const release = () => {
+      if (this.activeRun !== run) return;
+      this.cancelRequested = false;
+      this.cancelSent = false;
+      this.activeRun = undefined;
+    };
+    const finish = () => {
+      release();
+      return subscriber.complete();
+    };
 
     try {
       this.dispatchEvent({
@@ -1335,8 +1349,7 @@ export class LangGraphAgent extends AbstractAgent {
               message: `LangGraph run ended with status "${status}"`,
               rawEvent: streamResponseChunk,
             });
-            this.activeRun = undefined;
-            return subscriber.complete();
+            return finish();
           }
           ended = true;
           endStatus = status;
@@ -1392,8 +1405,7 @@ export class LangGraphAgent extends AbstractAgent {
                   : "Unknown error",
             rawEvent: streamResponseChunk,
           });
-          this.activeRun = undefined;
-          return subscriber.complete();
+          return finish();
         }
 
         if (streamResponseChunk.event === "updates") {
@@ -1685,19 +1697,8 @@ export class LangGraphAgent extends AbstractAgent {
         });
 
         this.handleSingleEvent(chunkData);
+        if (detached()) return finish();
       }
-
-      // A subscriber can detach or start a successor during any final
-      // callback. Release only the run that still owns this adapter.
-      const detached = () => subscriber.closed || this.activeRun !== run;
-      const finish = () => {
-        if (this.activeRun === run) {
-          this.cancelRequested = false;
-          this.cancelSent = false;
-          this.activeRun = undefined;
-        }
-        return subscriber.complete();
-      };
 
       // EOF can arrive before the response to abortRun()'s cancel request.
       if (
@@ -1733,12 +1734,14 @@ export class LangGraphAgent extends AbstractAgent {
         // reached during the lookup is visible in the final state below.
         const serverRunId =
           streamRunId || (run.serverRunIdKnown ? run.id : undefined);
-        if (serverRunId) {
-          const { status } = await this.client.runs.get(threadId, serverRunId);
-          if (detached()) return finish();
-          stopped = status === "interrupted";
-          truncated = !stopped && status !== "success";
-        }
+        // Without a server ID or an explicit end, even an empty checkpoint
+        // can belong to a previous run.
+        const status = serverRunId
+          ? (await this.client.runs.get(threadId, serverRunId)).status
+          : undefined;
+        if (detached()) return finish();
+        stopped = status === "interrupted";
+        truncated = !stopped && status !== "success";
         if (!truncated) {
           finalState = await this.client.threads.getState(threadId);
           if (detached()) return finish();
@@ -1763,11 +1766,6 @@ export class LangGraphAgent extends AbstractAgent {
             // can still accept an answer to an interrupt.
             finalState = { ...owned, tasks: [] };
           }
-          // Only fall back to the checkpoint if neither source gave a run ID.
-          truncated =
-            !serverRunId &&
-            finalState.next.length > 0 &&
-            !finalState.tasks?.some((task) => task.interrupts?.length);
         }
       }
       if (truncated) {
@@ -1876,6 +1874,7 @@ export class LangGraphAgent extends AbstractAgent {
 
       return finish();
     } catch (e) {
+      release();
       return subscriber.error(e);
     }
   }
@@ -2606,8 +2605,8 @@ export class LangGraphAgent extends AbstractAgent {
       // A node's whole AIMessage has no array and no later finish chunk.
       if (!currentStream && chunk.type === "ai" && toolCallChunks == null) {
         this.receivedWholeMessage = true;
-        this.dispatchEvent({ type: EventType.TEXT_MESSAGE_END, messageId });
         this.messagesInProcess[this.activeRun!.id] = null;
+        this.dispatchEvent({ type: EventType.TEXT_MESSAGE_END, messageId });
       }
     }
   }
