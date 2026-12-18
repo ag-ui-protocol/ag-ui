@@ -260,6 +260,75 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual(inputs.count, 1 + StatefulAgUiAgent.maxToolFollowUpRuns)
     }
 
+    // MARK: - Follow-up state
+
+    private func json(_ data: Data) throws -> NSDictionary {
+        try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? NSDictionary)
+    }
+
+    func test_followUpRun_sendsTheStateThisMessageUsed() async throws {
+        // Given: a message sent with its own state, and a client-side tool call
+        let (agent, transport) = try await makeAgent(
+            scripts: [
+                run("r1", toolCall("c1", "barChart", args: chartArgs)),
+                run("r2", text("a2", "Done.")),
+            ]
+        )
+        let explicitState = Data(#"{"mode":"explicit"}"#.utf8)
+
+        // When
+        try await drain(agent.sendMessage(
+            message: "Chart", threadId: "t1", state: explicitState, includeSystemPrompt: false
+        ))
+
+        // Then: the follow-up carries the same state, not the agent-wide one
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 2)
+        XCTAssertEqual(try json(inputs[1].state), ["mode": "explicit"])
+    }
+
+    func test_followUpRun_stateIncludesTheRunsStateDelta() async throws {
+        // Given: the first run patches the state before calling the tool
+        let delta = Data(#"[{"op":"add","path":"/step","value":1}]"#.utf8)
+        let (agent, transport) = try await makeAgent(
+            scripts: [
+                run("r1", [StateDeltaEvent(delta: delta)] + toolCall("c1", "barChart", args: chartArgs)),
+                run("r2", text("a2", "Done.")),
+            ]
+        )
+
+        // When
+        try await drain(agent.sendMessage(
+            message: "Chart", threadId: "t1",
+            state: Data(#"{"mode":"explicit"}"#.utf8), includeSystemPrompt: false
+        ))
+
+        // Then: the patch is applied to this message's state
+        let inputs = await transport.inputs
+        XCTAssertEqual(try json(inputs[1].state), ["mode": "explicit", "step": 1])
+    }
+
+    func test_followUpRun_stateIsTheRunsStateSnapshot() async throws {
+        // Given: the first run replaces the state
+        let snapshot = Data(#"{"mode":"server"}"#.utf8)
+        let (agent, transport) = try await makeAgent(
+            scripts: [
+                run("r1", [StateSnapshotEvent(snapshot: snapshot)] + toolCall("c1", "barChart", args: chartArgs)),
+                run("r2", text("a2", "Done.")),
+            ]
+        )
+
+        // When
+        try await drain(agent.sendMessage(
+            message: "Chart", threadId: "t1",
+            state: Data(#"{"mode":"explicit"}"#.utf8), includeSystemPrompt: false
+        ))
+
+        // Then
+        let inputs = await transport.inputs
+        XCTAssertEqual(try json(inputs[1].state), ["mode": "server"])
+    }
+
     // MARK: - (c) History with text after a client-side tool call
 
     func test_toolCallFollowedByText_keepsCallAndPutsResultRightAfterIt() async throws {

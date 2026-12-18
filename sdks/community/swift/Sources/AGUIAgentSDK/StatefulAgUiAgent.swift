@@ -259,7 +259,7 @@ public final class StatefulAgUiAgent: Sendable {
 
         // Start the request now, so connection errors are still thrown from this call.
         let stream = try await startRun(input)
-        return runConversation(firstInput: input, firstStream: stream, threadId: threadId)
+        return runConversation(firstInput: input, firstStream: stream, threadId: threadId, state: stateToUse)
     }
 
     /// Retrieves the conversation history for a thread.
@@ -350,19 +350,26 @@ public final class StatefulAgUiAgent: Sendable {
 
     /// Delivers the events of the first run and, in ``ToolResultMode/followUpRun`` mode, of
     /// the follow-up runs that send client-side tool results back, all on one stream.
+    ///
+    /// `state` is the state the first run was sent with. Each follow-up run is sent with that
+    /// state as the previous run's `STATE_SNAPSHOT` and `STATE_DELTA` events left it.
     private func runConversation(
         firstInput: RunAgentInput,
         firstStream: AsyncThrowingStream<any AGUIEvent, Error>,
-        threadId: String
+        threadId: String,
+        state: State
     ) -> AsyncThrowingStream<any AGUIEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
                     var input = firstInput
                     var stream = firstStream
+                    var state = state
                     var followUpRuns = 0
                     while true {
-                        try await self.trackRun(stream: stream, threadId: threadId, continuation: continuation)
+                        state = try await self.trackRun(
+                            stream: stream, threadId: threadId, state: state, continuation: continuation
+                        )
                         let hasToolResults = await self.recordToolResults(runId: input.runId, threadId: threadId)
                         guard hasToolResults,
                               self.config.toolResultMode == .followUpRun,
@@ -378,7 +385,7 @@ public final class StatefulAgUiAgent: Sendable {
                             runId: "run_\(UUID().uuidString)",
                             parentRunId: input.runId,
                             messages: await self.historyManager.history(for: threadId),
-                            state: await self.stateManager.currentState()
+                            state: state
                         )
                         stream = try await self.startRun(input)
                     }
@@ -395,11 +402,16 @@ public final class StatefulAgUiAgent: Sendable {
     /// assistant messages, tool calls and state updates in the thread history.
     ///
     /// Does not finish `continuation`: the caller may continue with a follow-up run.
+    ///
+    /// - Parameter state: The state the run was sent with.
+    /// - Returns: `state` updated by the run's `STATE_SNAPSHOT` and `STATE_DELTA` events.
     private func trackRun(
         stream: AsyncThrowingStream<any AGUIEvent, Error>,
         threadId: String,
+        state: State,
         continuation: AsyncThrowingStream<any AGUIEvent, Error>.Continuation
-    ) async throws {
+    ) async throws -> State {
+        var runState = state
         var currentAssistantMessage: AssistantMessage?
         let patchApplicator = PatchApplicator()
 
@@ -514,11 +526,15 @@ public final class StatefulAgUiAgent: Sendable {
 
             case let snapshot as StateSnapshotEvent:
                 await self.stateManager.updateState(snapshot.snapshot)
+                runState = snapshot.snapshot
 
             case let delta as StateDeltaEvent:
                 let currentState = await self.stateManager.currentState()
                 if let newState = try? patchApplicator.apply(patch: delta.delta, to: currentState) {
                     await self.stateManager.updateState(newState)
+                }
+                if let newRunState = try? patchApplicator.apply(patch: delta.delta, to: runState) {
+                    runState = newRunState
                 }
 
             case let msgSnapshot as MessagesSnapshotEvent:
@@ -539,6 +555,7 @@ public final class StatefulAgUiAgent: Sendable {
         if let pending = currentAssistantMessage {
             await historyManager.append(message: pending, to: threadId)
         }
+        return runState
     }
 
     /// Records the results of client-side tools executed during run `runId`, each right after
