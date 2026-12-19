@@ -791,6 +791,29 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual((history[1] as? AssistantMessage)?.toolCalls?.first?.function.arguments, chartArgs)
     }
 
+    func test_textAfterAMessagesSnapshot_isKept() async throws {
+        // Given: a1 streams "Hello", a snapshot records that prefix, then " world" arrives
+        let events: [any AGUIEvent] = [
+            TextMessageStartEvent(messageId: "a1"),
+            TextMessageContentEvent(messageId: "a1", delta: "Hello"),
+            MessagesSnapshotEvent(messages: [
+                UserMessage(id: "u1", content: "Hi"),
+                AssistantMessage(id: "a1", content: "Hello"),
+            ]),
+            TextMessageContentEvent(messageId: "a1", delta: " world"),
+            TextMessageEndEvent(messageId: "a1"),
+        ]
+        let (agent, _) = try await makeAgent(scripts: [run("r1", events)])
+
+        // When
+        try await drain(agent.chat(message: "Hi", threadId: "t1"))
+
+        // Then: one a1, with the whole text
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.id), ["u1", "a1"])
+        XCTAssertEqual((history[1] as? AssistantMessage)?.content, "Hello world")
+    }
+
     func test_messagesSnapshotWithoutThePendingCall_keepsTheCall() async throws {
         // Given: the snapshot doesn't hold the client-side call yet
         let snapshot = MessagesSnapshotEvent(messages: [UserMessage(id: "u1", content: "Chart")])

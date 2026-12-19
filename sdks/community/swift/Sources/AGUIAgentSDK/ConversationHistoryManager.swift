@@ -91,9 +91,11 @@ actor ConversationHistoryManager {
     }
 
     /// Records an assistant message. When the thread already has an assistant message with the
-    /// same ID (a tool call can name an earlier message as its parent), the two are merged in
-    /// place: the recorded content is kept unless it is empty, and new tool calls are added
-    /// after the recorded ones. Otherwise the message is appended.
+    /// same ID (a tool call can name an earlier message as its parent, or a messages snapshot
+    /// recorded a message that is still streaming), the two are merged in place: `message`'s
+    /// content replaces the recorded one unless it is empty (a tool-call-only update keeps the
+    /// recorded text, while streamed text holds everything since the message started), and new
+    /// tool calls are added after the recorded ones. Otherwise the message is appended.
     ///
     /// - Parameters:
     ///   - message: The assistant message to record
@@ -116,7 +118,7 @@ actor ConversationHistoryManager {
         let calls = recordedCalls + newCalls
         messages[index] = AssistantMessage(
             id: recorded.id,
-            content: (recorded.content ?? "").isEmpty ? message.content : recorded.content,
+            content: (message.content ?? "").isEmpty ? recorded.content : message.content,
             name: recorded.name ?? message.name,
             toolCalls: calls.isEmpty ? nil : calls,
             encryptedValue: recorded.encryptedValue
