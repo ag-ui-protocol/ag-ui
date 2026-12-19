@@ -20,6 +20,34 @@ def test_reconstruct_and_answer(tmp_path):
     history.answer(checkpoint, {'question':{'content':'ACTUAL RESULT','is_error':False}})
     assert NativeHistory(tmp_path,SESSION,['Read']).inspect()['pending']==[]
     with pytest.raises(ValueError):history.answer(checkpoint,{'question':{'content':'duplicate'}})
+
+
+def test_upgrade_resumes_legacy_child_and_preserves_prior_rows(tmp_path):
+    path, history = fixture(tmp_path)
+    original = json.loads(path.read_text())
+    checkpoint = history.inspect()
+    history.answer(checkpoint, {'question': {'content': 'approved once'}})
+    call, result = map(json.loads, path.read_text().splitlines())
+    assert call == original
+    assert result['version'] == '2.1.350'
+    assert result['sourceToolAssistantUUID'] == original['uuid']
+    restarted = NativeHistory(tmp_path, SESSION, ['Read'])
+    assert restarted.inspect()['pending'] == []
+    assert restarted.result(checkpoint, 'question')['content'] == 'approved once'
+
+
+@pytest.mark.parametrize('version', ['2.1.349', '2.1.351'])
+def test_reject_unverified_row_before_updating_legacy_history(tmp_path, version):
+    path, history = fixture(tmp_path)
+    checkpoint = history.inspect()
+    with path.open('a') as stream:
+        stream.write(json.dumps({'type': 'user', 'version': version}) + '\n')
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match='verified CLI history'):
+        history.answer(checkpoint, {'question': {'content': 'unverified'}})
+    assert path.read_bytes() == before
+
+
 def test_ambiguous_children(tmp_path):
     path, history=fixture(tmp_path)
     path.with_name('agent-def456.jsonl').write_bytes(path.read_bytes())

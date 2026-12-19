@@ -79,6 +79,41 @@ it("reconstructs unanswered questions without event storage and persists actual 
     history.answer(first!, { question: { content: "duplicate" } }),
   ).rejects.toThrow();
 });
+it("resumes a legacy child and preserves its original row across the upgrade", async () => {
+  const { root, path, history } = await fixture();
+  const original = JSON.parse(await readFile(path, "utf8"));
+  const checkpoint = (await history.inspect())!;
+  await history.answer(checkpoint, { question: { content: "approved once" } });
+  const [call, result] = (await readFile(path, "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  expect(call).toEqual(original);
+  expect(result).toMatchObject({
+    version: "2.1.350",
+    sourceToolAssistantUUID: original.uuid,
+  });
+  const restarted = new NativeHistory(root, session, ["Read"]);
+  expect((await restarted.inspect())?.pending).toEqual([]);
+  expect((await restarted.result(checkpoint, "question"))?.content).toBe(
+    "approved once",
+  );
+});
+it.each(["2.1.349", "2.1.351"])(
+  "rejects a %s row before updating legacy history",
+  async (version) => {
+    const { path, history } = await fixture();
+    const checkpoint = (await history.inspect())!;
+    await writeFile(path, JSON.stringify({ type: "user", version }) + "\n", {
+      flag: "a",
+    });
+    const before = await readFile(path, "utf8");
+    await expect(
+      history.answer(checkpoint, { question: { content: "unverified" } }),
+    ).rejects.toThrow(/verified CLI history/);
+    expect(await readFile(path, "utf8")).toBe(before);
+  },
+);
 it("does not mistake an interrupted result for an answer", async () => {
   const { path, history } = await fixture();
   await writeFile(

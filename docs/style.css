@@ -30,3 +30,621 @@ img[src$="/logo/dotnet.svg"] {
 .dark .group:hover img[src$="/logo/dotnet.svg"] {
   background-color: rgb(206, 206, 206) !important; /* hover (dark) — matches the label */
 }
+
+/* Figtree, OpenBot's typeface, used only for the OpenBot wordmark below.
+   Self-hosted (latin subset, variable weight) from @fontsource-variable/figtree,
+   SIL Open Font License 1.1. The browser only fetches it on pages that show
+   the wordmark. */
+@font-face {
+  font-family: "Figtree";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 300 900;
+  src: url("/fonts/figtree-latin-wght.woff2") format("woff2-variations");
+}
+
+/* OpenBot announcement banner (docs.json "banner").
+   Noticeable but quiet: a slim dark strip with a faint, static CopilotKit
+   pixel texture, a thin violet line along the bottom, a violet "New" label,
+   OpenBot's lockup, one line of copy and a small outlined button that goes to
+   the in-docs OpenBot page. No glow, no motion.
+
+   Mintlify renders the banner content as markdown and strips class names, so
+   the pieces are targeted by structure:
+     #banner > div > p
+       ::before                    -> "New" label
+       [data-streamdown="strong"]  -> OpenBot lockup (orb drawn with ::before)
+       (text node)                 -> one-line description
+       a                           -> "Learn more" button
+   Mintlify measures the banner and sets --banner-height, so the navbar and
+   sidebar follow its height on their own.
+
+   Mintlify's [&_*]:text-white/95! utility lives in a cascade layer, and a
+   layered !important beats any unlayered !important, so `color` cannot be
+   overridden. -webkit-text-fill-color paints the glyphs instead (supported in
+   all current browsers, Firefox included). */
+#banner {
+  height: 48px !important;
+  min-height: 48px;
+  padding-top: 0;
+  padding-bottom: 0;
+  overflow: hidden;
+  isolation: isolate;
+  background: #0e0e12 !important;
+  box-shadow: none;
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+/* Faint pixel texture, strongest at the edges, clear behind the text. */
+#banner::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  pointer-events: none;
+  background: url("/images/pixel-texture.png") repeat 0 0 / 380px 380px;
+  opacity: 0.32;
+  -webkit-mask-image: linear-gradient(90deg, #000, transparent 32%, transparent 68%, #000);
+  mask-image: linear-gradient(90deg, #000, transparent 32%, transparent 68%, #000);
+}
+/* A thin line in OpenBot's violet along the bottom edge, fading out at the
+   ends. */
+#banner::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, rgba(118, 96, 197, 0.15), rgba(160, 140, 240, 0.75) 50%, rgba(118, 96, 197, 0.15));
+}
+/* The whole strip opens the link: the wrapper stays unpositioned so the
+   link's cover below spans the full bar, and the close button stays on top. */
+#banner > div {
+  position: static;
+}
+#banner p {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0 10px;
+  margin: 0;
+  line-height: 48px;
+  -webkit-text-fill-color: #d4d4d8;
+}
+/* "New" is a plain text label in OpenBot's violet, so the button is the only
+   outlined shape in the strip. */
+#banner p::before {
+  content: "New";
+  font-size: 12px;
+  font-weight: 600;
+  -webkit-text-fill-color: #b8a6ff;
+}
+/* The product name in OpenBot's wordmark style: Figtree 600, tight tracking. */
+#banner [data-streamdown="strong"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: "Figtree", ui-sans-serif, system-ui, sans-serif;
+  font-size: 15px;
+  font-weight: 600 !important;
+  letter-spacing: -0.04em;
+  -webkit-text-fill-color: #fff;
+}
+#banner [data-streamdown="strong"]::before {
+  content: "";
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  background: url("/images/openbot-orb.svg") no-repeat center / contain;
+}
+#banner a:not(.ob-banner-stars) {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.36);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 26px;
+  text-decoration: none !important;
+  -webkit-text-fill-color: #fff;
+  transition: background-color 160ms ease-out;
+}
+#banner a:not(.ob-banner-stars)::before {
+  content: "";
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  cursor: pointer;
+}
+#banner:hover a:not(.ob-banner-stars) {
+  background: rgba(255, 255, 255, 0.16);
+}
+#banner:hover a:not(.ob-banner-stars)::after {
+  transform: translateX(2px);
+}
+#banner a:not(.ob-banner-stars)::after {
+  content: "→";
+  transition: transform 160ms ease-out;
+}
+#banner a:not(.ob-banner-stars):hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+#banner a:not(.ob-banner-stars):hover::after {
+  transform: translateX(2px);
+}
+#banner > button {
+  z-index: 2;
+}
+#banner > button:hover {
+  background: rgba(255, 255, 255, 0.1) !important;
+}
+/* Small screens: 2 lines. The first holds OpenBot and the button;
+   the second holds the message. The message is a bare text node, which flex
+   layout gives order 0, so the other pieces move ahead of it with negative
+   orders, and the gap between the lines comes from row-gap. Mintlify
+   re-measures the taller strip and moves the page down to match. The copy in
+   docs.json uses a non-breaking hyphen in AG-UI so it never splits. */
+/* Desktop: a taller, brighter strip with larger type, so it reads as a
+   real announcement rather than a footnote above the header. */
+@media (min-width: 641px) {
+  #banner {
+    height: 56px !important;
+    min-height: 56px;
+    background: linear-gradient(90deg, #0e0e12, #1a1530 50%, #0e0e12) !important;
+  }
+  #banner::after {
+    background: linear-gradient(90deg, rgba(118, 96, 197, 0.2), rgba(184, 166, 255, 0.95) 50%, rgba(118, 96, 197, 0.2));
+  }
+  /* Stronger pixels: twice as visible at the edges, and a faint trace
+     behind the text instead of none. */
+  #banner::before {
+    opacity: 0.7;
+    -webkit-mask-image: linear-gradient(90deg, #000, rgba(0, 0, 0, 0.25) 34%, rgba(0, 0, 0, 0.25) 66%, #000);
+    mask-image: linear-gradient(90deg, #000, rgba(0, 0, 0, 0.25) 34%, rgba(0, 0, 0, 0.25) 66%, #000);
+  }
+  #banner p {
+    gap: 0 12px;
+    font-size: 14.5px;
+    line-height: 56px;
+    -webkit-text-fill-color: #e4e4e7;
+  }
+  #banner p::before { font-size: 13px; }
+  #banner [data-streamdown="strong"] { gap: 8px; font-size: 17px; }
+  #banner [data-streamdown="strong"]::before { width: 21px; height: 21px; }
+  #banner a:not(.ob-banner-stars) {
+    height: 30px;
+    padding: 0 14px;
+    font-size: 13.5px;
+    line-height: 30px;
+  }
+}
+@media (max-width: 640px) {
+  /* Mintlify pads the strip 40px on both sides for its close button. Keep
+     the right side clear of the button and give the left back, so the
+     message fits on one line down to 360px wide screens. */
+  #banner {
+    height: auto !important;
+    padding: 8px 44px 8px 12px !important;
+  }
+  #banner p {
+    row-gap: 4px;
+    font-size: 12px;
+    line-height: 18px;
+    text-align: center;
+  }
+  /* The strip is already new; on phones "New" only costs room on line 1. */
+  #banner p::before { display: none; }
+  #banner [data-streamdown="strong"] { order: -3; }
+  #banner a:not(.ob-banner-stars) { order: -1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #banner a:not(.ob-banner-stars), #banner a:not(.ob-banner-stars)::after { transition: none; }
+}
+
+/* OpenBot's GitHub stars: a gold star and the live count as plain text, right
+   after the OpenBot name. openbot-stars.js appends it at the end of the line
+   (React owns the rest), so flex order moves "New", the name and the stars
+   ahead of the message. It is not a link: like the rest of the bar, clicking
+   it opens the OpenBot page. */
+#banner p::before { order: -4; }
+#banner [data-streamdown="strong"] { order: -3; }
+#banner .ob-banner-stars {
+  order: -2;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  -webkit-text-fill-color: #d4d4d8;
+}
+#banner .ob-banner-stars::before {
+  content: "";
+  width: 13px;
+  height: 13px;
+  background: url("/images/star.svg") no-repeat center / contain;
+}
+@media (min-width: 641px) {
+  #banner .ob-banner-stars { font-size: 13.5px; }
+  #banner .ob-banner-stars::before { width: 14px; height: 14px; }
+}
+
+/* OpenBot feature card (snippets/openbot-card.jsx), used on the introduction
+   and OpenBot pages. The look follows CopilotKit's current site: a dark
+   surface, the shared pixel texture at low opacity with a slow glisten
+   (CSS only, paused for reduced motion) and a violet glow in OpenBot's
+   accent. OpenBot's name and mark use OpenBot's own lockup (.ob-lockup). */
+.ob-card {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 32px;
+  margin: 32px 0;
+  padding: 36px;
+  overflow: hidden;
+  border-radius: 16px;
+  background: #14151a;
+  color: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), 0 12px 32px -12px rgba(20, 21, 26, 0.35);
+}
+.dark .ob-card {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+.ob-card::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 20% -30% -60% 20%;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse at 60% 55%, #7660c566 0%, #7660c522 30%, transparent 60%),
+    radial-gradient(ellipse at 70% 50%, #4b3a8a55 0%, transparent 65%);
+}
+.ob-card-pixels {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  pointer-events: none;
+  background: url("/images/pixel-texture.png") repeat 0 0 / 380px 380px;
+  opacity: 0.3;
+  -webkit-mask-image: linear-gradient(100deg, transparent 15%, #000 75%);
+  mask-image: linear-gradient(100deg, transparent 15%, #000 75%);
+}
+.ob-card-glisten {
+  position: absolute;
+  inset: 0;
+  -webkit-mask: url("/images/pixel-texture.png") repeat 0 0 / 380px 380px;
+  mask: url("/images/pixel-texture.png") repeat 0 0 / 380px 380px;
+  background:
+    radial-gradient(ellipse at 70% 30%, #fff9, transparent 35%),
+    radial-gradient(ellipse at 90% 75%, #fff8, transparent 30%);
+  animation: ob-glisten 6s ease-in-out infinite alternate;
+}
+@keyframes ob-glisten {
+  from { opacity: 0.12; }
+  to { opacity: 0.85; }
+}
+.ob-card p {
+  margin: 0;
+}
+/* OpenBot's lockup, as in open.bot's header: the orb mark, then the name in
+   Figtree 600 at -0.04em with a raised trademark. */
+.ob-lockup {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+.ob-mark {
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  background: url("/images/openbot-orb.svg") no-repeat center / contain;
+}
+.ob-wordmark {
+  font-family: "Figtree", ui-sans-serif, system-ui, sans-serif;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.04em;
+  line-height: 1;
+  color: #fff;
+}
+.ob-wordmark sup {
+  margin-left: 0.04em;
+  font-size: 0.45em;
+  font-weight: 500;
+  letter-spacing: 0;
+  vertical-align: 0.9em;
+}
+.ob-card-tag {
+  margin-left: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(118, 96, 197, 0.18);
+  box-shadow: inset 0 0 0 1px rgba(166, 154, 195, 0.3);
+  color: #cfc6f2;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+}
+.ob-card-title {
+  margin-top: 20px !important;
+  font-size: 26px;
+  font-weight: 500;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+.ob-card-body {
+  margin-top: 12px !important;
+  max-width: 44ch;
+  color: #a1a1aa;
+  font-size: 15px;
+  line-height: 1.55;
+}
+.ob-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 20px;
+  margin-top: 24px;
+}
+.ob-card a {
+  border: 0 !important;
+  text-decoration: none !important;
+}
+.ob-card-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 999px;
+  background: #fff;
+  color: #14151a !important;
+  font-size: 14px;
+  font-weight: 500;
+  transition: transform 160ms ease-out, background-color 160ms ease-out;
+}
+.ob-card-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #e4e4e7 !important;
+  font-size: 14px;
+  font-weight: 500;
+  transition: color 160ms ease-out;
+}
+.ob-card-arrow {
+  display: inline-block;
+  transition: transform 160ms ease-out;
+}
+@media (hover: hover) {
+  .ob-card-button:hover { transform: translateY(-1px); background: #ecebf5; }
+  .ob-card-button:hover .ob-card-arrow { transform: translateX(2px); }
+  .ob-card-link:hover { color: #fff !important; }
+  .ob-card-link:hover .ob-card-arrow { transform: translate(1px, -1px); }
+}
+.ob-card a:focus-visible {
+  outline: 2px solid #aebaff;
+  outline-offset: 3px;
+}
+/* Both cards are clickable as a whole (.ob-card-cover). The cover
+   sits under the content, the content lets clicks through, and only the
+   card's own links take them back, so each link still opens its own page. */
+.ob-card-cover {
+  position: absolute;
+  z-index: 0;
+  inset: 0;
+  border-radius: inherit;
+  cursor: pointer;
+}
+.ob-card--linked .ob-card-content,
+.ob-card--linked .ob-card-visual {
+  position: relative;
+  z-index: 1;
+  pointer-events: none;
+}
+.ob-card--linked .ob-card-actions a {
+  pointer-events: auto;
+}
+.ob-card--linked {
+  transition: box-shadow 160ms ease-out;
+}
+@media (hover: hover) {
+  .ob-card--linked:hover {
+    box-shadow: inset 0 0 0 1px rgba(184, 166, 255, 0.35), 0 12px 32px -12px rgba(20, 21, 26, 0.35);
+  }
+  .ob-card--linked:hover .ob-card-button { background: #ecebf5; }
+  .ob-card--linked:hover .ob-card-button .ob-card-arrow { transform: translateX(2px); }
+}
+/* The right-hand illustration: the "Connect a custom agent" step in
+   miniature. Decorative; the steps themselves are on the OpenBot page. */
+.ob-card-visual {
+  display: flex;
+  justify-content: center;
+}
+.ob-card-panel {
+  width: 100%;
+  max-width: 280px;
+  padding: 16px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+}
+.ob-card-panel-label {
+  color: #71717a;
+  font-size: 12px;
+}
+/* Agent frameworks as a 4x2 grid of glass tiles. The first is the one
+   connected: a violet ring that breathes slowly (still for reduced motion). */
+.ob-card-agents {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+.ob-card-agent {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 1;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+.ob-card-agent img {
+  width: 62%;
+  height: 62%;
+  margin: 0 !important;
+  border-radius: 0 !important;
+  opacity: 0.85;
+}
+.ob-card-agent.is-on {
+  background: rgba(118, 96, 197, 0.2);
+  box-shadow: inset 0 0 0 1px rgba(184, 166, 255, 0.6), 0 0 18px -4px rgba(118, 96, 197, 0.7);
+  animation: ob-agent-on 3.2s ease-in-out infinite;
+}
+.ob-card-agent.is-on img { opacity: 1; }
+@keyframes ob-agent-on {
+  50% { box-shadow: inset 0 0 0 1px rgba(184, 166, 255, 0.85), 0 0 26px -2px rgba(118, 96, 197, 0.85); }
+}
+.ob-card-bot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.05);
+}
+.ob-card-orb {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  background: url("/images/openbot-orb.svg") no-repeat center / contain;
+}
+.ob-card-bot-name {
+  flex: 1;
+  font-size: 13px;
+  font-weight: 500;
+}
+.ob-card-bot-host {
+  display: block;
+  margin-top: 1px;
+  color: #71717a;
+  font-size: 11.5px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+.ob-card-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #a1a1aa;
+  font-size: 12px;
+}
+.ob-card-status::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #23d5a2;
+  box-shadow: 0 0 0 3px rgba(35, 213, 162, 0.15);
+}
+@media (max-width: 720px) {
+  .ob-card {
+    grid-template-columns: 1fr;
+    padding: 28px 24px;
+  }
+  .ob-card-visual { display: none; }
+  .ob-card-title { font-size: 22px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ob-card-glisten { animation: none; opacity: 0; }
+  .ob-card-button, .ob-card-arrow { transition: none; }
+  .ob-card-agent.is-on { animation: none; }
+}
+
+/* OpenBot page: the capability list in 2 tight columns, so 8 features take
+   the room of 4 lines rather than a grid of cards. */
+.ob-caps ul {
+  columns: 2;
+  column-gap: 32px;
+  margin: 12px 0 20px;
+}
+.ob-caps li {
+  break-inside: avoid;
+  margin: 0 0 6px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+@media (max-width: 640px) {
+  .ob-caps ul { columns: 1; }
+}
+
+/* OpenBot page call to action (snippets/openbot-card.jsx, OpenBotActions):
+   one solid button to open.bot; at the top it also shows OpenBot's GitHub
+   stars inside the button. */
+.ob-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 20px;
+  margin: 20px 0 24px;
+}
+.ob-actions-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  padding: 0 18px;
+  border-radius: 999px;
+  background: #0e0e12;
+  color: #fff !important;
+  font-size: 14.5px;
+  font-weight: 500;
+  text-decoration: none !important;
+  border-bottom: 0 !important;
+  transition: background-color 160ms ease-out;
+}
+.ob-actions-button:hover { background: #2a2540; }
+.ob-actions-button .ob-card-arrow { transition: transform 160ms ease-out; }
+.ob-actions-button:hover .ob-card-arrow { transform: translateX(2px); }
+.dark .ob-actions-button { background: #f4f4f5; color: #0e0e12 !important; }
+.dark .ob-actions-button:hover { background: #fff; }
+/* The star count sits inside the button, after a thin divider, and only
+   once openbot-stars.js has a count. */
+.ob-actions-stars {
+  display: none;
+  align-items: center;
+  gap: 5px;
+  margin-left: 6px;
+  padding-left: 12px;
+  border-left: 1px solid rgba(255, 255, 255, 0.22);
+  font-variant-numeric: tabular-nums;
+}
+.ob-actions-stars:not([data-ob-stars=""]) { display: inline-flex; }
+.ob-actions-stars::before {
+  content: "";
+  width: 14px;
+  height: 14px;
+  background: url("/images/star.svg") no-repeat center / contain;
+}
+.ob-actions-stars::after { content: attr(data-ob-stars); }
+.dark .ob-actions-stars { border-left-color: rgba(14, 14, 18, 0.2); }
+@media (prefers-reduced-motion: reduce) {
+  .ob-actions-button, .ob-actions-button .ob-card-arrow { transition: none; }
+}

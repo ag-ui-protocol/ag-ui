@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.49 — 2026-12-14
+
+- Fixed an issue where interrupted streams could cause incomplete responses to appear finished. The adapter now automatically reconnects to active runs and resumes from the last received event.
+- Raised the minimum versions of `@langchain/langgraph-sdk` to `1.12.10` and `@langchain/core` to `1.3.2`.
+
+### Breaking changes
+
+None.
+
 ## 0.0.48 — 2026-12-08
 
 - Adapter now declares `identity.type`, so hosts can detect the LangGraph framework via `getCapabilities()`.

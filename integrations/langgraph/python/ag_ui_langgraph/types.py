@@ -85,6 +85,7 @@ ThinkingProcess = TypedDict("ThinkingProcess", {
     "message_id": NotRequired[str],
     "type": NotRequired[Optional[str]],
     "signature": NotRequired[Optional[str]],
+    "summary_part": NotRequired[bool],
 })
 
 MessageInProgress = TypedDict("MessageInProgress", {
@@ -312,4 +313,7 @@ LangGraphReasoning = TypedDict("LangGraphReasoning", {
     # message id so the streamed message reconciles with the snapshot copy
     # emitted by ``_reasoning_block_to_agui_message`` under the same id.
     "id": NotRequired[Optional[str]],
+    # A summary part of an OpenAI reasoning item, where ``index`` is the
+    # part's index within the item.
+    "summary_part": NotRequired[bool],
 })
