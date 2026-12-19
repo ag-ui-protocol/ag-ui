@@ -137,13 +137,11 @@ final class SpringAiEventTranslator {
                     }
                 }
             } else if (part instanceof ReasoningPart reasoningPart) {
-                // Native Spring AI reasoning is already typed; flush pending inline
-                // tag parsing before emitting it so mixed part streams keep their order.
-                for (ReasoningSegmenter.Segment segment : segmenter.flush()) {
-                    emitSegment(segment, events);
-                }
                 String reasoning = reasoningPart.text();
+                // Empty native parts must not change the active text/reasoning mode.
                 if (Objects.nonNull(reasoning) && !reasoning.isEmpty()) {
+                    // Keep the segmenter intact: a following TextPart may complete an
+                    // inline tag that was split across this native part.
                     emitSegment(new ReasoningSegmenter.Segment(
                             ReasoningSegmenter.Kind.REASONING, reasoning), events);
                 }

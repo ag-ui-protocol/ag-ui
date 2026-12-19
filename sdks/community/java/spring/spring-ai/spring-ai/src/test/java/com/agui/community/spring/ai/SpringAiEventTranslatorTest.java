@@ -227,6 +227,62 @@ class SpringAiEventTranslatorTest {
     }
 
     @Test
+    void preservesSplitClosingThinkTagAcrossNativeReasoningPart() {
+        List<Event> events = translate(
+                chunk("<think>plan</thi"),
+                partChunk(ReasoningPart.of("native")),
+                chunk("nk>answer"));
+
+        assertEquals(
+                List.of(
+                        EventType.REASONING_START,
+                        EventType.REASONING_MESSAGE_START,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_END,
+                        EventType.REASONING_END,
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END),
+                types(events));
+        assertEquals(
+                List.of("plan", "native"),
+                events.stream()
+                        .filter(ReasoningMessageContentEvent.class::isInstance)
+                        .map(ReasoningMessageContentEvent.class::cast)
+                        .map(ReasoningMessageContentEvent::delta)
+                        .toList());
+        assertEquals("answer",
+                assertInstanceOf(TextMessageContentEvent.class, events.get(7)).delta());
+    }
+
+    @Test
+    void preservesSplitOpeningThinkTagAndSkipsEmptyNativeReasoningPart() {
+        List<Event> events = translate(
+                chunk("<th"),
+                partChunk(ReasoningPart.of("")),
+                partChunk(ReasoningPart.of("native")),
+                chunk("ink>answer"));
+
+        assertEquals(
+                List.of(
+                        EventType.REASONING_START,
+                        EventType.REASONING_MESSAGE_START,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_END,
+                        EventType.REASONING_END),
+                types(events));
+        assertEquals(
+                List.of("native", "answer"),
+                events.stream()
+                        .filter(ReasoningMessageContentEvent.class::isInstance)
+                        .map(ReasoningMessageContentEvent.class::cast)
+                        .map(ReasoningMessageContentEvent::delta)
+                        .toList());
+    }
+
+    @Test
     void interceptsStateToolCallAsStateSnapshot() {
         List<Event> events = translateWithStateTool(
                 toolChunk("call-1", "update_state", "{\"state\":{\"count\":5}}"));
@@ -304,6 +360,11 @@ class SpringAiEventTranslatorTest {
 
     private static ChatResponse chunk(String text) {
         return new ChatResponse(List.of(new Generation(new AssistantMessage(text))));
+    }
+
+    private static ChatResponse partChunk(org.springframework.ai.chat.messages.part.MessagePart part) {
+        AssistantMessage message = AssistantMessage.builder().part(part).build();
+        return new ChatResponse(List.of(new Generation(message)));
     }
 
     private static ChatResponse toolChunk(String id, String name, String arguments) {
