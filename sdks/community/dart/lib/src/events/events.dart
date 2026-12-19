@@ -9,6 +9,7 @@ library;
 
 import 'dart:developer' as developer;
 
+import '../internal/token_usage_codec.dart';
 import '../types/base.dart';
 import '../types/context.dart';
 import '../types/copy_utils.dart';
@@ -16,6 +17,9 @@ import '../types/interrupt_wire.dart' as interrupt_wire;
 import '../types/metadata.dart';
 import '../types/message.dart';
 import '../types/run_outcome.dart';
+import '../types/subagent_outcome.dart';
+import '../types/subagent_wire.dart';
+import '../types/token_usage.dart';
 import '../types/wire_safety.dart';
 import 'event_type.dart';
 
@@ -26,6 +30,7 @@ part 'event_tool_state_models.dart';
 part 'event_activity_models.dart';
 part 'event_lifecycle_models.dart';
 part 'event_reasoning_models.dart';
+part 'event_subagent_models.dart';
 
 // `kUnsetSentinel` (from `base.dart`) is the shared sentinel for all
 // `copyWith` methods in this file. With the default `?? this.field` pattern,
@@ -343,6 +348,12 @@ sealed class BaseEvent extends AGUIModel with TypeDiscriminator {
         return ReasoningEndEvent.fromJson(json);
       case EventType.reasoningEncryptedValue:
         return ReasoningEncryptedValueEvent.fromJson(json);
+      case EventType.subagentStarted:
+        return SubagentStartedEvent.fromJson(json);
+      case EventType.subagentFinished:
+        return SubagentFinishedEvent.fromJson(json);
+      case EventType.subagentError:
+        return SubagentErrorEvent.fromJson(json);
       // No `default` clause — exhaustive switch on the [EventType] enum
       // (analyzer-enforced). A new EventType value will produce a compile
       // error here AND in `EventDecoder.validate`, which is the desired

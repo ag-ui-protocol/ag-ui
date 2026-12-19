@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.0.11 — 2026-12-18
+
+- Upgraded Python and TypeScript Agent SDKs to use Claude Code CLI 2.1.350, with native recovery checks.
+- The bundled CLI is now required at runtime.
+- Reads both verified history formats; newly appended records are marked with the current version.
+- Unverified records are rejected before rewriting.
+- Session upgrade is one-way; tool retries are deferred by default.
+
+### Breaking changes
+
+- Requires the bundled CLI at runtime.
+- Session upgrades are one-way and cannot be reverted.
+- Unverified history records are now rejected.
+
+## 0.0.10 — 2026-12-08
+
+- Implements `getCapabilities()` to declare `identity.type`, letting hosts identify the adapter's framework (e.g. in CopilotKit usage telemetry).
+
+### Breaking changes
+
+None.
+
 ## 0.0.9 — 2026-11-11
 
 - Fixed `clone()` of `ClaudeAgentAdapter`, which previously lacked state maps and threw "Cannot read properties of undefined (reading 'has')" in hosts that clone agents per request, such as CopilotKit runtime.

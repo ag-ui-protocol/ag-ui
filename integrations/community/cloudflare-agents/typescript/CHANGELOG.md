@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1 — 2026-12-08
+
+- Adapter now declares `identity.type` via `getCapabilities()`, letting hosts identify the agent framework (e.g. reported as `framework` in CopilotKit usage telemetry).
+
+### Breaking changes
+
+None.
+
 ## 0.2.0 — 2026-12-03
 
 - Tools can opt in to value-bearing approvals with `approvalValues` and read the validated value with `run.approvalValue(toolCallId)`. The interrupt advertises the value schema. A `jsonSchema()` used with `approvalValues` must provide a runtime `validate` function.

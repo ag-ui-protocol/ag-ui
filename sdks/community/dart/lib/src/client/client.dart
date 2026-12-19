@@ -13,6 +13,8 @@ import '../sse/sse_message.dart';
 import '../types/types.dart';
 import 'config.dart';
 import 'errors.dart';
+import 'stream_adapter_boundary.dart';
+import 'subagent_sequence.dart';
 import 'validators.dart';
 
 /// Main client for interacting with AG-UI servers.
@@ -45,6 +47,12 @@ class AgUiClient {
   final Map<String, SseClient> _activeStreams = {};
   final Map<String, CancelToken> _requestTokens = {};
 
+  /// Creates a client with optional transport and codec overrides.
+  ///
+  /// An injected [streamAdapter] receives each decoded JSON event object
+  /// separately, including entries in SSE batches. It must return exactly one
+  /// event for each object. The client preserves batch order and validates each
+  /// returned event against its corresponding wire object before delivery.
   AgUiClient({
     required this.config,
     http.Client? httpClient,
@@ -54,7 +62,8 @@ class AgUiClient {
   })  : _httpClient = httpClient ?? http.Client(),
         _encoder = encoder ?? const codec.Encoder(),
         _decoder = decoder ?? const codec.Decoder(),
-        _streamAdapter = streamAdapter ?? EventStreamAdapter();
+        _streamAdapter =
+            bindClientStreamAdapter(streamAdapter ?? EventStreamAdapter());
 
   /// Run an agent with the given input and stream the response events.
   ///
@@ -469,6 +478,7 @@ class AgUiClient {
     void Function() onRequestedTerminal,
   ) async* {
     String? activeRunId;
+    final subagents = SubagentSequence();
     await for (final message in sseStream) {
       if (message.data == null || message.data!.isEmpty) {
         continue;
@@ -488,7 +498,8 @@ class AgUiClient {
         // Use the stream adapter to convert to typed events
         final events = _streamAdapter.adaptJsonToEvents(jsonData);
 
-        for (final event in events) {
+        for (var index = 0; index < events.length; index++) {
+          final event = events[index];
           // A byte chunk can already contain several events when cancelled.
           if (cancelToken.isCancelled) {
             throw CancellationError(
@@ -496,6 +507,8 @@ class AgUiClient {
               operation: endpoint,
             );
           }
+          final wire = jsonData is List ? jsonData[index] : jsonData;
+          subagents.validate(event, wire as Map<String, dynamic>);
           if (event is RunStartedEvent) {
             activeRunId = event.runId;
           }

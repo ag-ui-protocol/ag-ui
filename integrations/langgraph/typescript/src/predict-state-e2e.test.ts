@@ -87,6 +87,22 @@ function makeChainEndEvent(nodeName: string) {
   });
 }
 
+function makeTextStreamEvent(text: string) {
+  return makeEventsChunk({
+    event: "on_chat_model_stream",
+    metadata: { langgraph_node: "model" },
+    data: { chunk: { id: "msg-1", content: text, response_metadata: {} } },
+  });
+}
+
+function makeModelEndEvent() {
+  return makeEventsChunk({
+    event: "on_chat_model_end",
+    metadata: { langgraph_node: "model" },
+    data: { output: {} },
+  });
+}
+
 function makeToolEndEvent(toolName: string, toolCallId: string = "tc1") {
   return makeEventsChunk({
     event: "on_tool_end",
@@ -215,6 +231,7 @@ describe("predict_state: no STATE_SNAPSHOT with absent todos during streaming", 
     const chunks = [
       makeEventsChunk({ event: "on_chain_start", metadata: { langgraph_node: "tools" }, data: {} }),
       makeModelStreamEvent("manage_todos", { predict_state: predictStateMeta }),
+      makeModelEndEvent(),
       makeValuesChunk({ messages: [], copilotkit: {} }),
       makeToolEndEvent("manage_todos"),
       makeValuesChunk({ messages: [], copilotkit: {}, todos: [{ id: "real-1" }] }),
@@ -270,6 +287,7 @@ describe("predict_state: no STATE_SNAPSHOT with absent todos during streaming", 
     const chunks = [
       makeEventsChunk({ event: "on_chain_start", metadata: { langgraph_node: "model" }, data: {} }),
       makeModelStreamEvent("manage_todos", { predict_state: predictStateMeta }),
+      makeModelEndEvent(),
       makeToolErrorEvent("manage_todos"),
       // Post-error state update with todos — should emit a snapshot if flag was reset
       makeValuesChunk({ messages: [{ id: "m1" }], copilotkit: {}, todos: [{ id: "real-1" }] }),
@@ -289,6 +307,7 @@ describe("predict_state: no STATE_SNAPSHOT with absent todos during streaming", 
     const chunks = [
       makeEventsChunk({ event: "on_chain_start", metadata: { langgraph_node: "model" }, data: {} }),
       makeModelStreamEvent("manage_todos", { predict_state: predictStateMeta }),
+      makeModelEndEvent(),
       makeCommandToolEndEvent("manage_todos"),
       makeValuesChunk({ messages: [], copilotkit: {}, todos: [{ id: "real-1" }] }),
       makeChainEndEvent("tools"),
@@ -339,5 +358,47 @@ describe("predict_state: no STATE_SNAPSHOT with absent todos during streaming", 
     );
 
     expect(predictStateEvents).toHaveLength(0);
+  });
+});
+
+describe("state-diff STATE_SNAPSHOT", () => {
+  it("emits a snapshot when state values change within one node", async () => {
+    const onModelNode = makeEventsChunk({
+      event: "on_chain_start",
+      metadata: { langgraph_node: "model" },
+      data: {},
+    });
+
+    const dispatched = await runStream([
+      onModelNode,
+      makeValuesChunk({ counter: 1 }),
+      onModelNode,
+      makeValuesChunk({ counter: 2 }),
+      onModelNode,
+    ]);
+
+    expect(
+      stateSnapshots(dispatched).map((s) => (s.snapshot ?? s).counter),
+    ).toEqual([undefined, 1, 2, undefined]);
+  });
+
+  it("sends a change that landed while a message streamed once it ends", async () => {
+    const onModelNode = makeEventsChunk({
+      event: "on_chain_start",
+      metadata: { langgraph_node: "model" },
+      data: {},
+    });
+
+    const dispatched = await runStream([
+      onModelNode,
+      makeTextStreamEvent("Hel"),
+      makeValuesChunk({ counter: 1 }),
+      makeModelEndEvent(),
+      onModelNode,
+    ]);
+
+    expect(
+      stateSnapshots(dispatched).map((s) => (s.snapshot ?? s).counter),
+    ).toEqual([undefined, 1, undefined]);
   });
 });
