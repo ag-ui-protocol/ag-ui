@@ -2,10 +2,10 @@
 
 import asyncio
 import operator
-from typing import Annotated
+from typing import Annotated, Optional
 
 import pytest
-from ag_ui.core import RunAgentInput, UserMessage
+from ag_ui.core import RunAgentInput, Tool, UserMessage
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, MessagesState, StateGraph
@@ -20,6 +20,11 @@ class State(MessagesState):
     notes: Annotated[list, operator.add]
     turns: Annotated[int, operator.add]
     last: str
+    # Optional[list] can't be instantiated, so this channel starts empty.
+    extra: Annotated[Optional[list], operator.add]
+    tools: Annotated[list, operator.add]
+    copilotkit: dict
+    actions_seen: list
 
 
 def node(state):
@@ -29,11 +34,17 @@ def node(state):
         "notes": [text],
         "turns": 1,
         "last": text,
+        "extra": [text],
+        "actions_seen": [a["name"] for a in state["copilotkit"]["actions"]],
     }
 
 
+def tool(name):
+    return Tool(name=name, description=name, parameters={"type": "object", "properties": {}})
+
+
 def run_turns(*turns):
-    """Run each (contents, state) turn on one thread; return the final values."""
+    """Run each (contents, state[, tools]) turn on one thread; return the final values."""
     builder = StateGraph(State)
     builder.add_node("node", node)
     builder.add_edge(START, "node")
@@ -42,14 +53,14 @@ def run_turns(*turns):
     agent = LangGraphAgent(name="test", graph=graph)
 
     async def scenario():
-        for run_id, (contents, state) in enumerate(turns):
+        for run_id, (contents, state, *tools) in enumerate(turns):
             messages = [
                 UserMessage(id=f"u{i}", role="user", content=content)
                 for i, content in enumerate(contents)
             ]
             run_input = RunAgentInput(
                 thread_id="t", run_id=str(run_id), state=state, messages=messages,
-                tools=[], context=[], forwarded_props={},
+                tools=tools[0] if tools else [], context=[], forwarded_props={},
             )
             async for _ in agent.clone().run(run_input):
                 pass
@@ -90,3 +101,38 @@ def test_editing_the_first_message_keeps_state_sent_with_it():
     )
 
     assert values["notes"] == ["seed", "one edited"]
+
+
+def test_reducer_channel_that_starts_empty_keeps_a_list():
+    """An Optional[list] channel holds a value at the fork, never an Overwrite."""
+    values = run_turns(
+        (["one"], {}),
+        (["one", "two"], {}),
+        (["one", "two edited"], {}),
+        (["one", "two edited", "three"], {}),
+    )
+
+    assert values["extra"] == ["one", "two edited", "three"]
+
+
+def test_editing_the_first_message_with_an_empty_reducer_channel():
+    """The fork base predates the channel's first write, so it is not wrapped."""
+    values = run_turns(
+        (["one"], {}),
+        (["one edited"], {}),
+        (["one edited", "two"], {}),
+    )
+
+    assert values["extra"] == ["one edited", "two"]
+
+
+def test_editing_a_message_keeps_checkpoint_tools_in_the_actions():
+    """A tool only the checkpoint holds still reaches copilotkit.actions."""
+    values = run_turns(
+        (["one"], {}, [tool("search")]),
+        (["one", "two"], {}),
+        (["one", "two edited"], {}),
+    )
+
+    assert values["actions_seen"] == ["search"]
+    assert [t["name"] for t in values["tools"]] == ["search"]

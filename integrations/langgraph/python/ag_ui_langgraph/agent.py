@@ -2715,7 +2715,9 @@ class LangGraphAgent:
         # Writing a reducer channel (e.g. operator.add) back would combine the
         # checkpoint's value with what the fork already holds. Overwrite sets it
         # as is, and the run input leaves it out so it is not added again.
-        # Messages stay: add_messages replaces by id.
+        # Messages stay: add_messages replaces by id. Only keys the checkpoint
+        # holds are wrapped, so each wrapped channel already has a value at the
+        # fork and never stores the Overwrite itself as its first value.
         values = time_travel_checkpoint.values
         channels = getattr(self.graph, "channels", {})
         reducer_keys = {
@@ -2748,8 +2750,14 @@ class LangGraphAgent:
         # cancelled-call repair cannot see that result and must stay off.
         self._skip_cancelled_tool_repair = True
         try:
-            replay_values = {k: v for k, v in values.items() if k not in reducer_keys}
-            stream_input = self.langgraph_default_merge_state(replay_values, [message_checkpoint], input)
+            # Merge from the full snapshot so values derived from it (the
+            # ag-ui tools and copilotkit actions lists) still see checkpoint-only
+            # entries, then leave the reducer channels out of the replayed input.
+            stream_input = {
+                k: v
+                for k, v in self.langgraph_default_merge_state(values, [message_checkpoint], input).items()
+                if k not in reducer_keys
+            }
         finally:
             self._skip_cancelled_tool_repair = False
         subgraphs_stream_enabled = input.forwarded_props.get('stream_subgraphs', True) if input.forwarded_props else True
