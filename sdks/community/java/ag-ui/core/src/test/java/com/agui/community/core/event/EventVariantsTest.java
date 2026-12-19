@@ -32,6 +32,9 @@ class EventVariantsTest {
                 Arguments.of(new RunErrorEvent("boom"), EventType.RUN_ERROR),
                 Arguments.of(new StepStartedEvent("step"), EventType.STEP_STARTED),
                 Arguments.of(new StepFinishedEvent("step"), EventType.STEP_FINISHED),
+                Arguments.of(new SubagentStartedEvent("sub", "researcher"), EventType.SUBAGENT_STARTED),
+                Arguments.of(new SubagentFinishedEvent("sub"), EventType.SUBAGENT_FINISHED),
+                Arguments.of(new SubagentErrorEvent("sub", "boom"), EventType.SUBAGENT_ERROR),
                 Arguments.of(new TextMessageStartEvent("m", Role.ASSISTANT), EventType.TEXT_MESSAGE_START),
                 Arguments.of(new TextMessageContentEvent("m", "hi"), EventType.TEXT_MESSAGE_CONTENT),
                 Arguments.of(new TextMessageEndEvent("m"), EventType.TEXT_MESSAGE_END),
@@ -120,6 +123,30 @@ class EventVariantsTest {
         assertThrows(IllegalArgumentException.class, () -> new ReasoningMessageContentEvent("m", ""));
         assertThrows(NullPointerException.class, () -> new ReasoningMessageContentEvent("m", null));
         assertThrows(NullPointerException.class, () -> new ReasoningMessageContentEvent(null, "x"));
+    }
+
+    @Test
+    void reasoningMessageStartDefaultsRoleToReasoning() {
+        ReasoningMessageStartEvent event = new ReasoningMessageStartEvent("m");
+        assertEquals(Role.REASONING, event.role());
+
+        ReasoningMessageStartEvent explicit = new ReasoningMessageStartEvent("m", null, null, null);
+        assertEquals(Role.REASONING, explicit.role());
+    }
+
+    @Test
+    void reasoningMessageStartRejectsNonReasoningRole() {
+        assertThrows(IllegalArgumentException.class,
+                () -> new ReasoningMessageStartEvent("m", Role.ASSISTANT, null, null));
+    }
+
+    @Test
+    void reasoningMessageStartRetainsThreeArgConstructor() {
+        ReasoningMessageStartEvent event = new ReasoningMessageStartEvent("r1", 123L, "original-event");
+        assertEquals("r1", event.messageId());
+        assertEquals(Role.REASONING, event.role());
+        assertEquals(123L, event.timestamp());
+        assertSame("original-event", event.rawEvent());
     }
 
     @Test

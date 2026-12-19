@@ -2,13 +2,14 @@
   {
     "type": "RUN_STARTED",
     "threadId": "thread_Id_2",
-    "runId": "run_Id_2"
+    "runId": "run_Id_2",
+    "protocolVersion": "1.0"
   },
   {
     "type": "TOOL_CALL_START",
-    "parentMessageId": "guid_Id_1",
     "toolCallId": "call_Id_1",
     "toolCallName": "delete_file",
+    "parentMessageId": "guid_Id_1",
     "rawEvent": {
       "role": "assistant",
       "contents": [
@@ -316,6 +317,15 @@
     "runId": "run_Id_2",
     "outcome": {
       "type": "success"
-    }
+    },
+    "usage": [
+      {
+        "inputTokens": 224,
+        "outputTokens": 16,
+        "totalTokens": 240,
+        "reasoningTokens": 0,
+        "cachedInputTokens": 0
+      }
+    ]
   }
 ]

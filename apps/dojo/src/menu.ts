@@ -50,6 +50,12 @@ export const menuIntegrations = [
       "shared_state",
       "tool_based_generative_ui",
       "subgraphs",
+      // NOTE: no "deepagents_subagents" here. That demo needs the SUBAGENT_*
+      // lifecycle events, which only the Python integration (ag_ui_langgraph)
+      // emits. This Platform integration goes through the TypeScript
+      // @ag-ui/langgraph client, which has no subagent support, so the demo
+      // would silently degrade to a plain chat. It is exposed under
+      // langgraph-fastapi only.
       "a2ui_dynamic_schema",
       "a2ui_fixed_schema",
       "a2ui_advanced",
@@ -71,9 +77,12 @@ export const menuIntegrations = [
       "shared_state",
       "tool_based_generative_ui",
       "subgraphs",
+      "deepagents_subagents",
       "a2ui_fixed_schema",
       "a2ui_dynamic_schema",
       "a2ui_advanced",
+      "generative_ui_markdown",
+      "generative_ui_tool",
     ],
   },
   {
@@ -97,14 +106,16 @@ export const menuIntegrations = [
       "a2ui_recovery",
     ],
   },
-  // {
-  //   id: "langchain",
-  //   name: "LangChain",
-  //   features: [
-  //     "agentic_chat",
-  //     "tool_based_generative_ui",
-  //   ],
-  // },
+  {
+    id: "langchain",
+    name: "LangChain",
+    features: [
+      "agentic_chat",
+      "tool_based_generative_ui",
+      "generative_ui_markdown",
+      "generative_ui_tool",
+    ],
+  },
   {
     id: "mastra",
     name: "Mastra",
@@ -122,6 +133,9 @@ export const menuIntegrations = [
       "a2ui_recovery",
       "a2ui_fixed_schema",
       "observational_memory",
+      "tool_approval",
+      "generative_ui_markdown",
+      "generative_ui_tool",
     ],
   },
   {
@@ -140,6 +154,9 @@ export const menuIntegrations = [
       "a2ui_recovery",
       "a2ui_fixed_schema",
       "observational_memory",
+      "tool_approval",
+      "generative_ui_markdown",
+      "generative_ui_tool",
     ],
   },
   {
@@ -151,7 +168,6 @@ export const menuIntegrations = [
       "shared_state",
       "tool_based_generative_ui",
       "human_in_the_loop",
-      "agentic_generative_ui",
     ],
   },
   {
@@ -159,6 +175,7 @@ export const menuIntegrations = [
     name: "Pydantic AI",
     features: [
       "agentic_chat",
+      "agentic_chat_multimodal",
       "v1_agentic_chat",
       "backend_tool_rendering",
       "human_in_the_loop",
@@ -167,6 +184,8 @@ export const menuIntegrations = [
       // "predictive_state_updates",
       "shared_state",
       "tool_based_generative_ui",
+      "generative_ui_markdown",
+      "generative_ui_tool",
     ],
   },
   {
@@ -183,6 +202,40 @@ export const menuIntegrations = [
       "a2ui_fixed_schema",
       "a2ui_dynamic_schema",
       "a2ui_recovery",
+      "interrupt",
+    ],
+  },
+  {
+    id: "antigravity",
+    name: "Google Antigravity",
+    features: [
+      "agentic_chat",
+      "v1_agentic_chat",
+      "agentic_chat_multimodal",
+      "agentic_chat_reasoning",
+      "agentic_generative_ui",
+      "human_in_the_loop",
+      "shared_state",
+      "tool_based_generative_ui",
+      "backend_tool_rendering",
+      "a2ui_fixed_schema",
+      "a2ui_dynamic_schema",
+      "a2ui_advanced",
+      "a2ui_recovery",
+      "interrupt",
+      "subgraphs",
+    ],
+  },
+  {
+    id: "adk-js",
+    name: "Google ADK (JavaScript)",
+    features: [
+      "agentic_chat",
+      "backend_tool_rendering",
+      "tool_based_generative_ui",
+      "shared_state",
+      "interrupt",
+      "multi_agent",
     ],
   },
   {
@@ -198,6 +251,8 @@ export const menuIntegrations = [
       "shared_state",
       "tool_based_generative_ui",
       "subgraphs",
+      "generative_ui_markdown",
+      "generative_ui_tool",
     ],
   },
   {
@@ -216,6 +271,8 @@ export const menuIntegrations = [
       "a2ui_dynamic_schema",
       "a2ui_advanced",
       "a2ui_recovery",
+      "generative_ui_markdown",
+      "generative_ui_tool",
     ],
   },
   {
@@ -223,6 +280,7 @@ export const menuIntegrations = [
     name: "Microsoft Agent Framework (Python)",
     features: [
       "agentic_chat",
+      "agentic_chat_multimodal",
       "v1_agentic_chat",
       "backend_tool_rendering",
       "human_in_the_loop",
@@ -230,6 +288,10 @@ export const menuIntegrations = [
       "predictive_state_updates",
       "shared_state",
       "tool_based_generative_ui",
+      "a2ui_dynamic_schema",
+      "a2ui_advanced",
+      "a2ui_recovery",
+      "a2ui_fixed_schema",
     ],
   },
   {
@@ -238,11 +300,14 @@ export const menuIntegrations = [
     features: [
       "agentic_chat",
       "v1_agentic_chat",
+      "agentic_chat_multimodal",
       "backend_tool_rendering",
       "human_in_the_loop",
       "agentic_generative_ui",
       "shared_state",
       "tool_based_generative_ui",
+      "generative_ui_markdown",
+      "generative_ui_tool",
     ],
   },
   {
@@ -259,6 +324,8 @@ export const menuIntegrations = [
       "predictive_state_updates",
       "shared_state",
       "tool_based_generative_ui",
+      "generative_ui_markdown",
+      "generative_ui_tool",
     ],
   },
   {
@@ -267,6 +334,7 @@ export const menuIntegrations = [
     features: [
       "agentic_chat",
       "v1_agentic_chat",
+      "agentic_chat_multimodal",
       "backend_tool_rendering",
       "human_in_the_loop",
       "agentic_generative_ui",
@@ -320,20 +388,59 @@ export const menuIntegrations = [
     ],
   },
   {
+    id: "a2a",
+    name: "A2A",
+    features: ["a2a_chat"],
+    // Kept out of the hosted picker (it was removed from it in 61700758);
+    // the routes still serve local runs and the a2a-middleware e2e lane.
+    localOnly: true,
+  },
+  {
+    id: "a2a-basic",
+    name: "A2A (Direct)",
+    features: ["vnext_chat"],
+    localOnly: true,
+  },
+  {
     id: "aws-strands",
     name: "AWS Strands (Python)",
     features: [
       "agentic_chat",
       "agentic_chat_reasoning",
+      "agentic_chat_citations",
       "agentic_chat_multimodal",
       "v1_agentic_chat",
       "backend_tool_rendering",
       "agentic_generative_ui",
       "shared_state",
       "human_in_the_loop",
+      "interrupt",
+      "predictive_state_updates",
+      "tool_based_generative_ui",
+      "multi_agent",
       "a2ui_dynamic_schema",
       "a2ui_fixed_schema",
+      "a2ui_advanced",
       "a2ui_recovery",
+      "generative_ui_markdown",
+      "generative_ui_tool",
+    ],
+  },
+  {
+    id: "aws-strands-harness",
+    name: "AWS Strands Harness (Python)",
+    features: [
+      "agentic_chat",
+      "backend_tool_rendering",
+      "agentic_generative_ui",
+      "shared_state",
+      "human_in_the_loop",
+      "interrupt",
+      "tool_approval",
+      "predictive_state_updates",
+      "tool_based_generative_ui",
+      "generative_ui_markdown",
+      "generative_ui_tool",
     ],
   },
   {
@@ -342,16 +449,23 @@ export const menuIntegrations = [
     features: [
       "agentic_chat",
       "agentic_chat_reasoning",
+      "agentic_chat_citations",
       "agentic_chat_multimodal",
       "v1_agentic_chat",
       "backend_tool_rendering",
       "agentic_generative_ui",
       "shared_state",
       "human_in_the_loop",
+      "interrupt",
+      "predictive_state_updates",
       "tool_based_generative_ui",
+      "multi_agent",
       "a2ui_dynamic_schema",
       "a2ui_fixed_schema",
+      "a2ui_advanced",
       "a2ui_recovery",
+      "generative_ui_markdown",
+      "generative_ui_tool",
     ],
   },
   {
@@ -363,6 +477,8 @@ export const menuIntegrations = [
       "shared_state",
       "human_in_the_loop",
       "tool_based_generative_ui",
+      "generative_ui_markdown",
+      "generative_ui_tool",
     ],
   },
   {
@@ -374,6 +490,8 @@ export const menuIntegrations = [
       "shared_state",
       "human_in_the_loop",
       "tool_based_generative_ui",
+      "generative_ui_markdown",
+      "generative_ui_tool",
     ],
   },
   {
@@ -417,8 +535,58 @@ export const menuIntegrations = [
     ],
   },
   {
+    id: "cloudflare-agents",
+    name: "Cloudflare Agents",
+    features: [
+      "agentic_chat",
+      "agentic_chat_multimodal",
+      "agentic_chat_reasoning",
+      "backend_tool_rendering",
+      "human_in_the_loop",
+      "human_in_the_loop_approval",
+      "agentic_generative_ui",
+      "tool_based_generative_ui",
+      "shared_state",
+      "predictive_state_updates",
+      "generative_ui_markdown",
+      "generative_ui_tool",
+    ],
+    // The example is a Worker run locally with `wrangler dev`; nothing is
+    // deployed for the hosted Dojo yet.
+    localOnly: true,
+  },
+  {
     id: "watsonx",
     name: "IBM watsonx orchestrate",
     features: ["agentic_chat", "v1_agentic_chat"],
+  },
+  {
+    id: "omnara",
+    name: "Omnara",
+    features: [
+      "agentic_chat",
+      "agentic_chat_multimodal",
+      "backend_tool_rendering",
+      "human_in_the_loop",
+      "tool_based_generative_ui",
+    ],
+  },
+  {
+    id: "openai-agents-python",
+    name: "OpenAI Agents SDK (Python)",
+    features: [
+      "ag_ui_docs_copilot",
+      "agentic_chat",
+      "backend_tool_rendering",
+      "human_in_the_loop",
+      "human_in_the_loop_approval",
+      "tool_based_generative_ui",
+      "subagents",
+      "custom_lifecycle_events",
+      "dynamic_system_prompt",
+    ],
+    // The example server runs locally (port 8031); nothing is deployed for
+    // the hosted Dojo yet.
+    localOnly: true,
   },
 ] as const satisfies MenuIntegrationConfig[];

@@ -8,7 +8,10 @@ on multi-turn conversations.
 import asyncio
 import logging
 from contextlib import suppress
+from collections.abc import AsyncIterable
 from typing import Any, AsyncIterator, Optional
+
+from . import prompt_files
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +126,8 @@ class SessionWorker:
                 # the type checker (no runtime behavior change).
                 assert output_queue is not None
                 try:
-                    await client.query(prompt, session_id=session_id)
+                    if prompt is not None:
+                        await client.query(prompt, session_id=session_id)
                     async for msg in client.receive_response():
                         if isinstance(msg, SystemMessage):
                             data = getattr(msg, "data", {}) or {}
@@ -152,7 +156,12 @@ class SessionWorker:
             self._fanout_terminal(exc)
         finally:
             self._client = None
-            await self._graceful_disconnect(client)
+            try:
+                await self._graceful_disconnect(client)
+            finally:
+                # The CLI that read this worker's prompt file has exited, on a
+                # normal stop, a failed start or a cancellation alike.
+                prompt_files.release(self._options)
             logger.debug(f"Session worker disconnected for thread={self.thread_id}")
 
     @staticmethod
@@ -162,7 +171,11 @@ class SessionWorker:
         except Exception as exc:
             logger.debug(f"[SessionWorker] Graceful disconnect error (ignored): {exc}")
 
-    async def query(self, prompt: str, session_id: str = "default") -> AsyncIterator[Any]:
+    async def query(
+        self,
+        prompt: str | AsyncIterable[dict[str, Any]] | None,
+        session_id: str = "default",
+    ) -> AsyncIterator[Any]:
         """Send prompt to the worker and yield SDK Message objects."""
         output_queue: asyncio.Queue = asyncio.Queue()
         # Register the output queue in the in-flight set BEFORE enqueuing the

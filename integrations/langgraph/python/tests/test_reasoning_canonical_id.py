@@ -27,8 +27,13 @@ These tests pin that:
 import unittest
 
 from ag_ui.core import EventType
+from langchain_core.messages import AIMessage
 
-from ag_ui_langgraph.utils import resolve_reasoning_content
+from ag_ui_langgraph.types import LangGraphEventTypes
+from ag_ui_langgraph.utils import (
+    langchain_messages_to_agui,
+    resolve_reasoning_content,
+)
 from tests._helpers import make_agent, _record_dispatch
 
 
@@ -99,16 +104,17 @@ class TestResolveReasoningContentCanonicalId(unittest.TestCase):
         chunk = FakeChunk(content=[{"type": "reasoning", "summary": [], "index": 0}])
         self.assertIsNone(resolve_reasoning_content(chunk))
 
-    def test_part_added_with_null_id_dropped(self):
-        """Observed platform wire shape: part.added with `id: null` and empty
-        text — nothing to surface."""
+    def test_part_added_with_null_id_is_a_textless_part(self):
         chunk = FakeChunk(content=[{
             "type": "reasoning",
             "id": None,
             "summary": [{"index": 0, "type": "summary_text", "text": ""}],
             "index": 0,
         }])
-        self.assertIsNone(resolve_reasoning_content(chunk))
+        self.assertEqual(
+            resolve_reasoning_content(chunk),
+            {"type": "text", "text": "", "index": 0, "summary_part": True},
+        )
 
     def test_non_first_summary_part_does_not_reuse_id(self):
         """A second summary part (summary index 1) belongs to the same
@@ -139,8 +145,10 @@ class TestHandleReasoningEventCanonicalId(unittest.TestCase):
         item (id only, no summary ever) must keep rendering nothing."""
         self._events({"type": "text", "text": "", "index": 0, "id": "rs-canonical"})
         self.assertEqual(self.agent.dispatched, [])
+        # pending_reasoning_ids is keyed per subagent lane ("__root__" here).
         self.assertEqual(
-            self.agent.active_run.get("pending_reasoning_id"), "rs-canonical"
+            (self.agent.active_run.get("pending_reasoning_ids") or {}).get("__root__"),
+            "rs-canonical",
         )
 
     def test_first_delta_opens_under_stashed_canonical_id(self):
@@ -152,7 +160,9 @@ class TestHandleReasoningEventCanonicalId(unittest.TestCase):
         self.assertEqual(len(start_events), 1)
         self.assertEqual(start_events[0].message_id, "rs-canonical")
         # consumed: a later id-less reasoning item must not inherit it
-        self.assertIsNone(self.agent.active_run.get("pending_reasoning_id"))
+        self.assertIsNone(
+            (self.agent.active_run.get("pending_reasoning_ids") or {}).get("__root__")
+        )
 
     def test_subsequent_deltas_join_the_canonical_message(self):
         self._events({"type": "text", "text": "", "index": 0, "id": "rs-canonical"})
@@ -178,6 +188,113 @@ class TestHandleReasoningEventCanonicalId(unittest.TestCase):
         self.assertEqual(len(start_events), 1)
         self.assertTrue(start_events[0].message_id)
         self.assertNotEqual(start_events[0].message_id, "rs-canonical")
+
+
+def _part(index, text):
+    return {"index": index, "type": "summary_text", "text": text}
+
+
+def _block(index, text, **fields):
+    return {"type": "reasoning", "summary": [_part(index, text)], "index": 0, **fields}
+
+
+def _kwargs(summary, **fields):
+    return {"additional_kwargs": {"reasoning": {"type": "reasoning", "summary": summary, **fields}}}
+
+
+ITEM_ADDED = {"content": [{"type": "reasoning", "id": "rs_1", "summary": [], "index": 0}]}
+
+
+class TestTwoSummaryPartsStreamAsOneMessage(unittest.IsolatedAsyncioTestCase):
+    SHAPES = {
+        "content blocks, part.added with a null id": [
+            ITEM_ADDED,
+            {"content": [_block(0, "", id=None)]},
+            {"content": [_block(0, "First")]},
+            {"content": [_block(1, "", id=None)]},
+            {"content": [_block(1, "Second")]},
+        ],
+        "content blocks, part.added with the item id": [
+            ITEM_ADDED,
+            {"content": [_block(0, "", id="rs_1")]},
+            {"content": [_block(0, "First")]},
+            {"content": [_block(1, "", id="rs_1")]},
+            {"content": [_block(1, "Second")]},
+        ],
+        "additional_kwargs": [
+            _kwargs([], id="rs_1"),
+            _kwargs([_part(0, "")]),
+            _kwargs([_part(0, "First")]),
+            _kwargs([_part(1, "")]),
+            _kwargs([_part(1, "Second")]),
+        ],
+    }
+
+    async def _stream(self, chunks):
+        agent = _record_dispatch(make_agent())
+        agent.active_run = {
+            "id": "run-1",
+            "thread_id": "t1",
+            "node_name": "agent",
+            "has_function_streaming": False,
+            "model_made_tool_call": False,
+        }
+        answer = {"content": [{"type": "text", "text": "Answer", "index": 1}]}
+        for chunk in [*chunks, answer]:
+            event = {
+                "event": LangGraphEventTypes.OnChatModelStream,
+                "metadata": {"emit-messages": True, "emit-tool-calls": True},
+                "data": {
+                    "chunk": {
+                        "id": "msg-1",
+                        "content": [],
+                        "tool_call_chunks": [],
+                        "response_metadata": {},
+                        **chunk,
+                    }
+                },
+            }
+            async for _ in agent._handle_single_event(event, {}):
+                pass
+        return [e for e in agent.dispatched if e.type.value.startswith("REASONING")]
+
+    async def test_one_message_with_the_snapshot_text(self):
+        snapshot = langchain_messages_to_agui([
+            AIMessage(
+                id="msg-1",
+                content=[{
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [_part(0, "First"), _part(1, "Second")],
+                }],
+            )
+        ])[0]
+        for shape, chunks in self.SHAPES.items():
+            with self.subTest(shape):
+                reasoning = await self._stream(chunks)
+                self.assertEqual(
+                    [e.type for e in reasoning],
+                    [
+                        EventType.REASONING_START,
+                        EventType.REASONING_MESSAGE_START,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_END,
+                        EventType.REASONING_END,
+                    ],
+                )
+                self.assertEqual(
+                    {e.message_id for e in reasoning}, {reasoning[0].message_id}
+                )
+                self.assertEqual(
+                    "".join(
+                        e.delta
+                        for e in reasoning
+                        if e.type == EventType.REASONING_MESSAGE_CONTENT
+                    ),
+                    snapshot.content,
+                )
 
 
 if __name__ == "__main__":

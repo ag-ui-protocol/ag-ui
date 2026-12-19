@@ -9,6 +9,7 @@ import type { NextRequest } from "next/server";
 import type { AbstractAgent } from "@ag-ui/client";
 import { agentsIntegrations } from "@/agents";
 import type { IntegrationId } from "@/menu";
+import { a2aAgentsForRequest } from "@/lib/a2a-run-guidance";
  
 
 type RouteParams = {
@@ -55,7 +56,10 @@ async function createHandler(integrationId: string): Promise<any> {
   }
 
   const runtime = new CopilotRuntime({
-    agents,
+    agents:
+      integrationId === "a2a"
+        ? ({ request }) => a2aAgentsForRequest(agents, request)
+        : agents,
     runner: new InMemoryAgentRunner(),
   });
 
