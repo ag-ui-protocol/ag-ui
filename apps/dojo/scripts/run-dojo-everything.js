@@ -418,6 +418,16 @@ const ALL_SERVICES = {
       env: { PORT: 8030 },
     },
   ],
+  "cli-agent-orchestrator": [
+    {
+      // A stub of cao-server's AG-UI run endpoint, so CI needs no CAO, tmux or
+      // coding CLI. The live check is integrations/cli-agent-orchestrator/scripts/e2e-local.sh.
+      command: "node scripts/ci-stub-server.mjs",
+      name: "CLI Agent Orchestrator (stub)",
+      cwd: path.join(integrationsRoot, "cli-agent-orchestrator"),
+      env: { PORT: 8032 },
+    },
+  ],
   "microsoft-agent-framework-python": [
     {
       command: "uv run dev",
@@ -497,6 +507,7 @@ const ALL_SERVICES = {
         SPRING_AI_URL: "http://localhost:8028",
         CLOUDFLARE_AGENTS_URL: "http://localhost:8030",
         OPENAI_AGENTS_PYTHON_URL: "http://localhost:8031",
+        CAO_URL: "http://127.0.0.1:8032",
         ...adkJsEnv,
         ...watsonxEnv,
         NEXT_PUBLIC_CUSTOM_DOMAIN_TITLE:
@@ -543,6 +554,7 @@ const ALL_SERVICES = {
         SPRING_AI_URL: "http://localhost:8028",
         CLOUDFLARE_AGENTS_URL: "http://localhost:8030",
         OPENAI_AGENTS_PYTHON_URL: "http://localhost:8031",
+        CAO_URL: "http://127.0.0.1:8032",
         ...adkJsEnv,
         ...watsonxEnv,
         NEXT_PUBLIC_CUSTOM_DOMAIN_TITLE:

@@ -24,6 +24,7 @@ type envVars = {
   a2aMiddlewareOrchestratorUrl: string;
   awsStrandsUrl: string;
   awsStrandsTypescriptUrl: string;
+  caoUrl: string;
   awsStrandsHarnessUrl: string;
   claudeAgentSdkPythonUrl: string;
   claudeAgentSdkTypescriptUrl: string;
@@ -95,6 +96,7 @@ export default function getEnvVars(): envVars {
     awsStrandsUrl: process.env.AWS_STRANDS_URL || "http://localhost:8000",
     awsStrandsTypescriptUrl:
       process.env.AWS_STRANDS_TYPESCRIPT_URL || "http://localhost:8022",
+    caoUrl: process.env.CAO_URL || "http://127.0.0.1:9898",
     awsStrandsHarnessUrl:
       process.env.AWS_STRANDS_HARNESS_URL || "http://localhost:8033",
     claudeAgentSdkPythonUrl:

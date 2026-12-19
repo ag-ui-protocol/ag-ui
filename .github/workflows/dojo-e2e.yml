@@ -274,6 +274,12 @@ jobs:
             test_path: tests/cloudflareAgentsTests
             services: ["dojo", "cloudflare-agents"]
             wait_on: http://localhost:9999,http-get://localhost:8030/health
+          # Runs against a stub of cao-server's AG-UI run endpoint
+          # (integrations/cli-agent-orchestrator/scripts/ci-stub-server.mjs).
+          - suite: cli-agent-orchestrator
+            test_path: tests/cliAgentOrchestratorTests
+            services: ["dojo", "cli-agent-orchestrator"]
+            wait_on: http://localhost:9999,http-get://localhost:8032/health
           - suite: crew-ai
             test_path: tests/crewAITests
             services: ["dojo", "crew-ai"]
