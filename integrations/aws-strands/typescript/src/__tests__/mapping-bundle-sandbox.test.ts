@@ -348,13 +348,18 @@ describe("@ag-ui/aws-strands/mapping sandbox safety", () => {
     const aguiCoreCjsPath = hostRequire.resolve("@ag-ui/core");
 
     // Minimal deterministic V8 isolate: NO process, NO Buffer, NO crypto,
-    // NO fetch, NO timers, NO Node built-ins.
+    // NO fetch, NO timers, NO Node built-ins, and any console access throws.
     const sandboxGlobal: Record<string, unknown> = {
-      console: {
-        debug() {},
-        warn() {},
-        error() {},
-      },
+      console: new Proxy(
+        {},
+        {
+          get(_target, prop) {
+            throw new Error(
+              `Sandbox violation: unexpected console.${String(prop)} access`,
+            );
+          },
+        },
+      ),
     };
     sandboxGlobal.globalThis = sandboxGlobal;
     const context = vm.createContext(sandboxGlobal);
@@ -470,6 +475,10 @@ describe("@ag-ui/aws-strands/mapping sandbox safety", () => {
       ...mapper.mapEvent({
         type: "modelMetadataEvent",
         usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      }),
+      ...mapper.mapEvent({
+        type: "agentResultEvent",
+        result: { stopReason: "guardrailIntervened" },
       }),
       ...mapper.finish({
         result: {

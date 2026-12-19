@@ -1163,8 +1163,8 @@ export function buildSnapshotMessages(
   options?: BuildSnapshotMessagesOptions,
 ): AguiMessage[] {
   return buildSnapshotMessagesPure(input_messages, {
-    generateId: uuid,
     ...options,
+    generateId: options?.generateId ?? uuid,
   });
 }
 

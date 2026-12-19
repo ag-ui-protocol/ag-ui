@@ -1486,3 +1486,384 @@ describe("parity between StrandsAgent and StrandsEventMapper", () => {
     expect(normalizeIds(mapperEvents)).toEqual(normalizeIds(agentEvents));
   });
 });
+
+describe("review regression coverage", () => {
+  it("replaces tracked state on toolStreamEvent so terminal STATE_SNAPSHOT keeps latest state without reintroducing removed keys", () => {
+    const mapper = new StrandsEventMapper({
+      threadId: "t-state",
+      runId: "r-state",
+      state: { legacy: "initial", step: 1 },
+      emitMessagesSnapshot: false,
+    });
+
+    expect(mapper.start()).toContainEqual({
+      type: EventType.STATE_SNAPSHOT,
+      snapshot: { legacy: "initial", step: 1 },
+    });
+
+    const firstToolState: Record<string, unknown> = { step: 2, temp: "yes" };
+    expect(
+      mapper.mapEvent({
+        type: "toolStreamUpdateEvent",
+        event: { type: "toolStreamEvent", data: { state: firstToolState } },
+      }),
+    ).toEqual([
+      { type: EventType.STATE_SNAPSHOT, snapshot: { step: 2, temp: "yes" } },
+    ]);
+    // Mutating caller payload must not mutate mapper internal state.
+    firstToolState.step = 999;
+    expect(mapper.state).toEqual({ step: 2, temp: "yes" });
+
+    // Second update removes `temp`; neither `legacy` nor `temp` should return.
+    mapper.mapEvent({
+      type: "toolStreamEvent",
+      data: { state: { step: 3 } },
+    });
+    expect(mapper.state).toEqual({ step: 3 });
+
+    // Non-plain state payloads do not corrupt tracked state.
+    mapper.mapEvent({
+      type: "toolStreamEvent",
+      data: { state: null },
+    });
+    expect(mapper.state).toEqual({ step: 3 });
+
+    const finished = mapper.finish();
+    expect(finished[0]).toEqual({
+      type: EventType.STATE_SNAPSHOT,
+      snapshot: { step: 3 },
+    });
+
+    // Explicit finish({ state }) override still wins.
+    const overridden = mapper.finish({ state: { custom: true } });
+    expect(overridden[0]).toEqual({
+      type: EventType.STATE_SNAPSHOT,
+      snapshot: { custom: true },
+    });
+  });
+
+  it("closes upstream iterator in mapStrandsStream on early consumer exit and on mapping errors while preserving original errors", async () => {
+    // 1. Early consumer break closes upstream iterator.
+    let earlyReturnCalls = 0;
+    const earlyIterable: AsyncIterable<unknown> = {
+      [Symbol.asyncIterator]() {
+        let count = 0;
+        return {
+          async next() {
+            count++;
+            if (count === 1) {
+              return {
+                done: false,
+                value: {
+                  type: "modelContentBlockDeltaEvent",
+                  delta: { type: "textDelta", text: "first" },
+                },
+              };
+            }
+            return {
+              done: false,
+              value: {
+                type: "modelContentBlockDeltaEvent",
+                delta: { type: "textDelta", text: "second" },
+              },
+            };
+          },
+          async return() {
+            earlyReturnCalls++;
+            return { done: true, value: undefined };
+          },
+        };
+      },
+    };
+
+    const collected: BaseEvent[] = [];
+    for await (const ev of mapStrandsStream(earlyIterable, {
+      threadId: "t-early",
+      runId: "r-early",
+      emitMessagesSnapshot: false,
+    })) {
+      collected.push(ev);
+      if (ev.type === EventType.TEXT_MESSAGE_CONTENT) break;
+    }
+    expect(earlyReturnCalls).toBe(1);
+    expect(collected.map((e) => e.type)).toEqual([
+      EventType.RUN_STARTED,
+      EventType.TEXT_MESSAGE_START,
+      EventType.TEXT_MESSAGE_CONTENT,
+    ]);
+
+    // 2. Mapping error closes upstream iterator and preserves original error even if return() throws.
+    let errorReturnCalls = 0;
+    const mappingErrorIterable: AsyncIterable<unknown> = {
+      [Symbol.asyncIterator]() {
+        return {
+          async next() {
+            return {
+              done: false,
+              value: {
+                type: "contentBlockEvent",
+                contentBlock: {
+                  type: "toolUseBlock",
+                  name: "fe_confirm",
+                  toolUseId: "",
+                  input: {},
+                },
+              },
+            };
+          },
+          async return() {
+            errorReturnCalls++;
+            throw new Error("secondary cleanup failure");
+          },
+        };
+      },
+    };
+
+    const errEvents: BaseEvent[] = [];
+    for await (const ev of mapStrandsStream(mappingErrorIterable, {
+      threadId: "t-map-err",
+      runId: "r-map-err",
+      frontendToolNames: ["fe_confirm"],
+      emitMessagesSnapshot: false,
+    })) {
+      errEvents.push(ev);
+    }
+    expect(errorReturnCalls).toBe(1);
+    expect(errEvents[errEvents.length - 1]).toMatchObject({
+      type: EventType.RUN_ERROR,
+      code: "FRONTEND_TOOL_IDENTITY_ERROR",
+    });
+
+    // 3. Normal completion does NOT call return() and forwards return value to finish().
+    let normalReturnCalls = 0;
+    const normalIterable: AsyncIterable<unknown> = {
+      [Symbol.asyncIterator]() {
+        let done = false;
+        return {
+          async next() {
+            if (!done) {
+              done = true;
+              return {
+                done: true,
+                value: {
+                  stopReason: "interrupt",
+                  interrupts: [{ id: "int-ok", name: "confirm" }],
+                },
+              };
+            }
+            return { done: true, value: undefined };
+          },
+          async return() {
+            normalReturnCalls++;
+            return { done: true, value: undefined };
+          },
+        };
+      },
+    };
+
+    const normalEvents: BaseEvent[] = [];
+    for await (const ev of mapStrandsStream(normalIterable, {
+      threadId: "t-norm",
+      runId: "r-norm",
+      emitMessagesSnapshot: false,
+      emitFinalStateSnapshot: false,
+    })) {
+      normalEvents.push(ev);
+    }
+    expect(normalReturnCalls).toBe(0);
+    expect(normalEvents[normalEvents.length - 1]).toMatchObject({
+      type: EventType.RUN_FINISHED,
+      outcome: {
+        type: "interrupt",
+        interrupts: [{ id: "int-ok", reason: "confirm" }],
+      },
+    });
+  });
+
+  it("reserves existing message IDs, nested toolCall IDs, and priorToolCallIds in default mapper ID factory", () => {
+    const create = () =>
+      new StrandsEventMapper({
+        threadId: "t-ids",
+        runId: "r",
+        messages: [
+          { id: "r-1", role: "user", content: "hi" },
+          {
+            id: "r-2",
+            role: "assistant",
+            content: "",
+            toolCalls: [
+              {
+                id: "r-3",
+                type: "function",
+                function: { name: "lookup", arguments: "{}" },
+              },
+            ],
+          },
+          { id: "", role: "user", content: "missing id" },
+        ],
+        priorToolCallIds: ["r-4"],
+      });
+
+    const run = () => {
+      const m = create();
+      const events: BaseEvent[] = [
+        ...m.start(),
+        ...m.mapEvent({
+          type: "modelContentBlockDeltaEvent",
+          delta: { type: "textDelta", text: "Hello" },
+        }),
+        ...m.mapEvent({
+          type: "modelContentBlockStartEvent",
+          start: { type: "toolUseStart", name: "backend_op" },
+        }),
+        ...m.mapEvent({ type: "modelContentBlockStopEvent" }),
+        ...m.finish({ emitFinalStateSnapshot: false }),
+      ];
+      return events;
+    };
+
+    const first = run();
+    const second = run();
+    expect(first).toEqual(second);
+
+    const initialSnap = first.find(
+      (e) => e.type === EventType.MESSAGES_SNAPSHOT,
+    ) as unknown as { messages: Array<{ id: string }> };
+    const textStart = first.find(
+      (e) => e.type === EventType.TEXT_MESSAGE_START,
+    ) as unknown as { messageId: string };
+    const toolStart = first.find(
+      (e) => e.type === EventType.TOOL_CALL_START,
+    ) as unknown as { toolCallId: string };
+
+    // r-1, r-2, r-3 (nested toolCall), and r-4 (priorToolCallIds) are all skipped.
+    expect(initialSnap.messages[2]!.id).toBe("r-5");
+    expect(textStart.messageId).toBe("r-6");
+    expect(toolStart.toolCallId).toBe("r-7");
+  });
+
+  it("rejects non-string JSON.stringify results in serializeToolResultData via ForeignFault", async () => {
+    expect(serializeToolResultData(null)).toBe("");
+    expect(serializeToolResultData(undefined)).toBe("");
+
+    const undefinedToJson = {
+      toJSON() {
+        return undefined;
+      },
+    };
+    expect(() => serializeToolResultData(undefinedToJson)).toThrow(
+      /Tool result is not JSON serializable/,
+    );
+    expect(() => serializeToolResultData(Symbol("opaque"))).toThrow(
+      /Tool result is not JSON serializable/,
+    );
+    expect(() => serializeToolResultData(() => {})).toThrow(
+      /Tool result is not JSON serializable/,
+    );
+
+    // Through mapStrandsStream this classifies as STRANDS_ERROR, never ADAPTER_BUG.
+    async function* badResultStream() {
+      yield {
+        type: "afterToolCallEvent",
+        toolUse: { toolUseId: "tu-bad", name: "bad_tool" },
+        result: { content: [{ json: undefinedToJson }] },
+      };
+    }
+    const events: BaseEvent[] = [];
+    for await (const ev of mapStrandsStream(badResultStream(), {
+      threadId: "t-ser",
+      runId: "r-ser",
+      emitMessagesSnapshot: false,
+    })) {
+      events.push(ev);
+    }
+    expect(events[events.length - 1]).toMatchObject({
+      type: EventType.RUN_ERROR,
+      code: "STRANDS_ERROR",
+    });
+    expect(
+      (events[events.length - 1] as unknown as { message: string }).message,
+    ).toContain("Tool result is not JSON serializable");
+  });
+
+  it("keeps logging silent by default on mapping exports and only logs when a logger is supplied", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const debugSpy = vi.spyOn(console, "debug").mockImplementation(() => {});
+
+    try {
+      // Exercise every warning path without passing a logger.
+      expect(
+        extractToolResultData([{ type: "textBlock", text: "not valid json" }]),
+      ).toBe("not valid json");
+
+      const mapper = new StrandsEventMapper({
+        threadId: "t-silent",
+        runId: "r-silent",
+      });
+      mapper.mapEvent({
+        type: "modelContentBlockStartEvent",
+        start: { type: "toolUseStart", name: "bad_args", toolUseId: "tu-1" },
+      });
+      mapper.mapEvent({
+        type: "modelContentBlockDeltaEvent",
+        delta: { type: "toolUseInputDelta", input: "{not json" },
+      });
+      mapper.mapEvent({ type: "modelContentBlockStopEvent" });
+      mapper.mapEvent({
+        type: "modelContentBlockDeltaEvent",
+        delta: { type: "citationsDelta", citations: [{ title: "orphan.pdf" }] },
+      });
+      mapper.mapEvent({
+        type: "agentResultEvent",
+        result: { stopReason: "guardrailIntervened" },
+      });
+      mapper.mapEvent({
+        type: "nodeStreamUpdateEvent",
+        nodeId: "n1",
+        inner: {
+          event: {
+            type: "agentResultEvent",
+            result: { stopReason: "contentFiltered" },
+          },
+        },
+      });
+      const cyclic: Record<string, unknown> = { type: "customUnserializable" };
+      cyclic.self = cyclic;
+      mapper.mapEvent(cyclic);
+      mapper.flush();
+
+      const acc = new CitationAccumulator();
+      acc.add({ type: "citationsDelta", citations: [null] });
+      acc.add({
+        type: "citationsDelta",
+        citations: [{ title: "dropped.pdf" }],
+      });
+      discardOrphanCitations(acc, "silent-ctx");
+      copyCitationMetadata({
+        citations: [{ textOffset: Number.NaN } as never],
+      });
+      strandsInterruptToAgui({
+        id: "i-unclonable",
+        name: `${TOOL_APPROVAL_NAME_PREFIX}op`,
+        reason: { tool_name: "op", tool_input: { fn: () => {} } },
+      });
+
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(debugSpy).not.toHaveBeenCalled();
+
+      // Opt-in logger receives warnings when explicitly provided.
+      const optIn = silentLogger();
+      extractToolResultData([{ type: "textBlock", text: "not valid json" }], {
+        toolName: "my_tool",
+        logger: optIn.logger,
+      });
+      expect(optIn.warnings.length).toBeGreaterThan(0);
+    } finally {
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+      debugSpy.mockRestore();
+    }
+  });
+});

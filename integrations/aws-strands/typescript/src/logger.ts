@@ -30,6 +30,17 @@ export const DEFAULT_LOGGER: Logger = {
   error: (msg, ...args) => console.error(msg, ...args),
 };
 
+/**
+ * Silent no-op logger used as the default for pure mapping helpers so
+ * `@ag-ui/aws-strands/mapping` performs no console I/O unless the caller
+ * explicitly supplies a `Logger`.
+ */
+export const SILENT_LOGGER: Logger = Object.freeze({
+  debug() {},
+  warn() {},
+  error() {},
+});
+
 /** Return `provided ?? DEFAULT_LOGGER`. */
 export function resolveLogger(provided: Logger | undefined): Logger {
   return provided ?? DEFAULT_LOGGER;

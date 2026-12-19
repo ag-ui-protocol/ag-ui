@@ -33,7 +33,7 @@ import {
   predictStateMappingToPayload,
   type PredictStateMapping,
 } from "./config";
-import { DEFAULT_LOGGER, resolveLogger, type Logger } from "./logger";
+import { SILENT_LOGGER, type Logger } from "./logger";
 import {
   A2UI_STREAM_KEY,
   coerceText,
@@ -513,11 +513,16 @@ function carriedMetadata(msg: unknown): Record<string, unknown> | undefined {
   return jsonRoundTrip(metadata as Record<string, unknown>);
 }
 
-function createDeterministicSnapshotIdFactory(
-  messages: readonly AguiMessage[] | undefined,
+function createDeterministicIdFactory(
+  prefix: string,
+  sources: {
+    messages?: readonly AguiMessage[];
+    priorToolCallIds?: Iterable<string>;
+    pendingToolResultIds?: Iterable<string>;
+  } = {},
 ): () => string {
   const used = new Set<string>();
-  for (const msg of messages ?? []) {
+  for (const msg of sources.messages ?? []) {
     const id = (msg as { id?: unknown } | null)?.id;
     if (typeof id === "string" && id.length > 0) used.add(id);
     const toolCalls = (msg as { toolCalls?: Array<{ id?: unknown }> } | null)
@@ -528,11 +533,17 @@ function createDeterministicSnapshotIdFactory(
       }
     }
   }
+  for (const id of sources.priorToolCallIds ?? []) {
+    if (typeof id === "string" && id.length > 0) used.add(id);
+  }
+  for (const id of sources.pendingToolResultIds ?? []) {
+    if (typeof id === "string" && id.length > 0) used.add(id);
+  }
   let seq = 0;
   return () => {
     let candidate: string;
     do {
-      candidate = `msg-${++seq}`;
+      candidate = `${prefix}-${++seq}`;
     } while (used.has(candidate));
     used.add(candidate);
     return candidate;
@@ -553,7 +564,8 @@ export function buildSnapshotMessages(
   options?: BuildSnapshotMessagesOptions,
 ): AguiMessage[] {
   const nextId =
-    options?.generateId ?? createDeterministicSnapshotIdFactory(inputMessages);
+    options?.generateId ??
+    createDeterministicIdFactory("msg", { messages: inputMessages });
   const coerceId = (value: unknown): string =>
     typeof value === "string" && value.length > 0 ? value : nextId();
 
@@ -645,7 +657,7 @@ export function extractToolResultData(
   contentBlocks: unknown,
   options?: { toolName?: string; logger?: Logger },
 ): unknown {
-  const log = resolveLogger(options?.logger);
+  const log = options?.logger ?? SILENT_LOGGER;
   const toolName = options?.toolName ?? "unknown";
   let resultData: unknown = null;
   const fallbackResultData: unknown[] = [];
@@ -707,7 +719,11 @@ export function extractToolResultData(
 export function serializeToolResultData(resultData: unknown): string {
   if (resultData == null) return "";
   try {
-    return JSON.stringify(resultData);
+    const serialized = JSON.stringify(resultData);
+    if (typeof serialized !== "string") {
+      throw new TypeError("Tool result serialized to undefined");
+    }
+    return serialized;
   } catch (e) {
     throw new _ForeignFault(e, "Tool result is not JSON serializable");
   }
@@ -1022,7 +1038,7 @@ export interface StrandsEventMapperOptions {
    * sandbox) if you prefer UUIDs.
    */
   generateId?: () => string;
-  /** Optional injectable logger (defaults to `DEFAULT_LOGGER`). */
+  /** Optional injectable logger (defaults to a silent no-op logger). */
   logger?: Logger;
   /** Optional callback invoked once whenever a new frontend tool call ID is admitted. */
   onNewFrontendCall?: (toolUseId: string) => void;
@@ -1099,7 +1115,7 @@ export class StrandsEventMapper {
   private readonly _onNewFrontendCall: (toolUseId: string) => void;
 
   private readonly _snapshotMessages: AguiMessage[];
-  private readonly _currentState: Record<string, unknown>;
+  private _currentState: Record<string, unknown>;
   private readonly _citations: CitationAccumulator;
   private readonly _toolCallsSeen = new Map<string, SeenToolCall>();
   private readonly _runUsage: TokenUsage[] = [];
@@ -1126,16 +1142,16 @@ export class StrandsEventMapper {
     this._toolBehaviors = options.toolBehaviors ?? {};
     this._explicitModelIdentity = { ...(options.modelIdentity ?? {}) };
     this._resolvedModelIdentity = { ...this._explicitModelIdentity };
-    this._log = resolveLogger(options.logger ?? DEFAULT_LOGGER);
+    this._log = options.logger ?? SILENT_LOGGER;
     this._onNewFrontendCall = options.onNewFrontendCall ?? (() => {});
 
-    if (options.generateId) {
-      this._generateId = options.generateId;
-    } else {
-      let seq = 0;
-      const prefix = options.runId || "strands";
-      this._generateId = () => `${prefix}-${++seq}`;
-    }
+    this._generateId =
+      options.generateId ??
+      createDeterministicIdFactory(options.runId || "strands", {
+        messages: options.messages,
+        priorToolCallIds: this._priorToolCallIds,
+        pendingToolResultIds: this._pendingToolResultIds,
+      });
 
     this._snapshotMessages = this._emitMessagesSnapshot
       ? buildSnapshotMessages(options.messages ?? [], {
@@ -2002,9 +2018,13 @@ export class StrandsEventMapper {
   ): void {
     const data = stream.data;
     if (data && typeof data === "object" && "state" in data) {
+      const nextState = (data as { state: unknown }).state;
+      if (isPlainStateObject(nextState)) {
+        this._currentState = { ...nextState };
+      }
       out.push({
         type: EventType.STATE_SNAPSHOT,
-        snapshot: (data as { state: Record<string, unknown> }).state,
+        snapshot: nextState as Record<string, unknown>,
       } as BaseEvent);
     } else if (data && typeof data === "object" && A2UI_STREAM_KEY in data) {
       const a2ui = (
@@ -2123,24 +2143,37 @@ export async function* mapStrandsStream(
 
   const iterator = stream[Symbol.asyncIterator]();
   let finalResult: StrandsAgentResultLike | undefined;
+  let sourceDone = false;
   try {
-    while (true) {
-      let next: IteratorResult<unknown, unknown>;
-      try {
-        next = await iterator.next();
-      } catch (err) {
-        // Errors thrown by the underlying Strands stream are foreign faults
-        // rather than adapter bugs.
-        throw new _ForeignFault(err);
-      }
-      if (next.done) {
-        if (next.value && typeof next.value === "object") {
-          finalResult = next.value as StrandsAgentResultLike;
+    try {
+      while (true) {
+        let next: IteratorResult<unknown, unknown>;
+        try {
+          next = await iterator.next();
+        } catch (err) {
+          // Errors thrown by the underlying Strands stream are foreign faults
+          // rather than adapter bugs.
+          throw new _ForeignFault(err);
         }
-        break;
+        if (next.done) {
+          sourceDone = true;
+          if (next.value && typeof next.value === "object") {
+            finalResult = next.value as StrandsAgentResultLike;
+          }
+          break;
+        }
+        for (const ev of mapper.mapEvent(next.value)) {
+          yield ev;
+        }
       }
-      for (const ev of mapper.mapEvent(next.value)) {
-        yield ev;
+    } finally {
+      if (!sourceDone && typeof iterator.return === "function") {
+        try {
+          await iterator.return();
+        } catch {
+          // Closing an interrupted or errored upstream iterator can throw;
+          // never replace the original mapping error or early consumer exit.
+        }
       }
     }
   } catch (err) {
