@@ -13,6 +13,19 @@ const PROTOCOL_STREAM_SETTLE_MS = 10_000;
 
 const PROTOCOL_RECORDER_BINDING = "__aguiProtocolRecord";
 
+type RecordedProtocolStream = ProtocolStream & {
+  ended: boolean;
+  responded: boolean;
+};
+const recordedStreams = new WeakMap<Page, Map<string, RecordedProtocolStream>>();
+
+/** Read live SSE evidence without relying on Chromium's response-body cache. */
+export function getRecordedProtocolStreams(page: Page): RecordedProtocolStream[] {
+  return [...(recordedStreams.get(page)?.values() ?? [])].map((stream) => ({
+    ...stream,
+  }));
+}
+
 type ProtocolRecorderMessage =
   | { kind: "request"; id: string; url: string; requestBody: string | null }
   | { kind: "stream"; id: string }
@@ -347,10 +360,8 @@ export const test = base.extend({
     // Opt-in AG-UI 1.0 version check (PNI-537): record SSE runs for lanes
     // listed in lib/event-trace-protocol-version.ts and assert after the test.
     // Streams are kept in the order their requests were sent.
-    const protocolStreams = new Map<
-      string,
-      ProtocolStream & { ended: boolean; responded: boolean }
-    >();
+    const protocolStreams = new Map<string, RecordedProtocolStream>();
+    recordedStreams.set(page, protocolStreams);
     const protocolLanes = new Set<string>();
     page.on("framenavigated", (frame) => {
       if (frame !== page.mainFrame()) return;

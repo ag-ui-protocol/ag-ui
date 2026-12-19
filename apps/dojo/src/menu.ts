@@ -525,6 +525,18 @@ export const menuIntegrations = [
     ],
   },
   {
+    id: "byteplus-managed-agents-typescript",
+    name: "BytePlus Managed Agents (TypeScript)",
+    features: [
+      "agentic_chat",
+      "backend_tool_rendering",
+      "human_in_the_loop",
+      "tool_based_generative_ui",
+      "shared_state",
+    ],
+    localOnly: true,
+  },
+  {
     id: "langroid",
     name: "Langroid",
     features: [

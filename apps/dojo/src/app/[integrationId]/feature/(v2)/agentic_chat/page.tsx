@@ -6,10 +6,10 @@ import {
   useRenderTool,
   useAgentContext,
   useConfigureSuggestions,
-  CopilotChat,
 } from "@copilotkit/react-core/v2";
 import { z } from "zod";
 import { CopilotKit } from "@copilotkit/react-core";
+import { DojoCopilotChat } from "@/components/byteplus-chat";
 
 /** Shape of the `get_weather` tool result once parsed out of its JSON string. */
 type WeatherResult = {
@@ -36,12 +36,12 @@ const AgenticChat: React.FC<AgenticChatProps> = ({ params }) => {
       showDevConsole={false}
       agent="agentic_chat"
     >
-      <Chat />
+      <Chat integrationId={integrationId} />
     </CopilotKit>
   );
 };
 
-const Chat = () => {
+const Chat = ({ integrationId }: { integrationId: string }) => {
   const [background, setBackground] = useState<string>("--copilot-kit-background-color");
 
   useAgentContext({
@@ -122,7 +122,8 @@ const Chat = () => {
       style={{ background }}
     >
       <div className="h-full w-full md:w-8/10 md:h-8/10 rounded-lg">
-        <CopilotChat
+        <DojoCopilotChat
+          integrationId={integrationId}
           agentId="agentic_chat"
           className="h-full rounded-2xl max-w-6xl mx-auto"
         />
