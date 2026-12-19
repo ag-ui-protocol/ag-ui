@@ -578,11 +578,12 @@ public final class StatefulAgUiAgent: Sendable {
 
         // What is still pending when the run ends is recorded too. This is where a client-side
         // tool call lands: it ends the run with no TEXT_MESSAGE_END or TOOL_CALL_RESULT after
-        // it, and used to be dropped from the history.
+        // it, and used to be dropped from the history. A call that never got TOOL_CALL_END is
+        // left out: it never ran, and its partial arguments would be sent again.
         if let text = textMessage {
             await historyManager.record(text, to: threadId, generation: generation)
         }
-        await recordCalls(calls.takeAll(), threadId: threadId, generation: generation)
+        await recordCalls(calls.takeComplete(), threadId: threadId, generation: generation)
         return RunOutcome(state: runState, canFollowUp: canFollowUp)
     }
 
@@ -675,12 +676,6 @@ private struct ToolCallDrafts {
         let complete = drafts.filter(\.isComplete)
         drafts.removeAll(where: \.isComplete)
         return complete
-    }
-
-    /// Returns and forgets every call.
-    mutating func takeAll() -> [ToolCallDraft] {
-        defer { drafts.removeAll() }
-        return drafts
     }
 }
 

@@ -592,6 +592,27 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual((history.last as? ToolMessage)?.toolCallId, "c1")
     }
 
+    func test_runEndingWithAnUnfinishedCall_doesNotRecordIt() async throws {
+        // Given: c0 completes, c1 never gets TOOL_CALL_END before the run finishes
+        let events = toolCall("c0", "barChart", args: chartArgs) + [
+            ToolCallStartEvent(toolCallId: "c1", toolCallName: "barChart"),
+            ToolCallArgsEvent(toolCallId: "c1", delta: "{"),
+        ]
+        let (agent, _) = try await makeAgent(
+            scripts: [run("r1", events)],
+            configure: { $0.toolResultMode = .recordOnly }
+        )
+
+        // When
+        try await drain(agent.chat(message: "Charts", threadId: "t1"))
+
+        // Then: c0 and its result are recorded, c1 is not
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool])
+        let callIds = history.flatMap { ($0 as? AssistantMessage)?.toolCalls?.map(\.id) ?? [] }
+        XCTAssertEqual(callIds, ["c0"])
+    }
+
     // MARK: - Follow-up state
 
     private func json(_ data: Data) throws -> NSDictionary {
