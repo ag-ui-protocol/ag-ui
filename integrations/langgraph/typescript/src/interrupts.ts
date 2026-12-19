@@ -23,13 +23,10 @@ export function langGraphInterruptToAGUI(
     );
   }
   const id = lg.id;
-  const reason =
-    (dict?.reason as string | undefined) ?? "langgraph:interrupt";
+  const reason = (dict?.reason as string | undefined) ?? "langgraph:interrupt";
 
   const message =
-    typeof raw === "string"
-      ? raw
-      : (dict?.message as string | undefined);
+    typeof raw === "string" ? raw : (dict?.message as string | undefined);
   const toolCallId =
     (dict?.toolCallId as string | undefined) ??
     (dict?.tool_call_id as string | undefined);
@@ -91,8 +88,7 @@ export function langGraphInterruptsToAGUI(
 export function isLegacyCommandResume(input: RunAgentInput): boolean {
   const legacyResume = (input.forwardedProps as Record<string, any> | undefined)
     ?.command?.resume;
-  const hasAguiResume =
-    Array.isArray(input.resume) && input.resume.length > 0;
+  const hasAguiResume = Array.isArray(input.resume) && input.resume.length > 0;
   return legacyResume !== undefined && !hasAguiResume;
 }
 
@@ -122,13 +118,44 @@ export function reconcileLegacyResumeInterrupts(
 export const DEFAULT_RESUME_SENTINEL_CANCELLED = "__agui_cancelled__";
 export const DEFAULT_RESUME_SENTINEL_MAP = "__agui_resume_map__";
 
+// LangGraph mints interrupt ids as 32 lowercase hex characters. Any other id
+// came from a custom `interruptsToAGUI`, so a map keyed by it would be read by
+// LangGraph as one bare resume value rather than a per-interrupt answer.
+const LANGGRAPH_INTERRUPT_ID = /^[0-9a-f]{32}$/;
+
+export function isLanggraphInterruptId(value: unknown): value is string {
+  return typeof value === "string" && LANGGRAPH_INTERRUPT_ID.test(value);
+}
+
 export function buildLgCommandResumeFromAgui(
   entries: readonly ResumeEntry[],
 ): unknown {
+  if (
+    entries.length > 0 &&
+    entries.every((entry) => isLanggraphInterruptId(entry.interruptId))
+  ) {
+    // The only shape LangGraph 1.x reads as per-interrupt answers once more
+    // than one interrupt is open, and the only way to deliver a `None` answer:
+    // a bare `Command(resume=None)` is not read as a resume at all.
+    return Object.fromEntries(
+      entries.map((entry) => [
+        entry.interruptId,
+        entry.status === "resolved"
+          ? (entry.payload ?? null)
+          : {
+              [DEFAULT_RESUME_SENTINEL_CANCELLED]: true,
+              interrupt_id: entry.interruptId,
+            },
+      ]),
+    );
+  }
   if (entries.length === 1) {
     const e = entries[0];
     if (e.status === "resolved") return e.payload;
-    return { [DEFAULT_RESUME_SENTINEL_CANCELLED]: true, interrupt_id: e.interruptId };
+    return {
+      [DEFAULT_RESUME_SENTINEL_CANCELLED]: true,
+      interrupt_id: e.interruptId,
+    };
   }
   return {
     [DEFAULT_RESUME_SENTINEL_MAP]: Object.fromEntries(
@@ -138,4 +165,40 @@ export function buildLgCommandResumeFromAgui(
       ]),
     ),
   };
+}
+
+/**
+ * Shape a legacy `forwardedProps.command.resume` value for LangGraph.
+ *
+ * That channel carries one value and no interrupt id. With a single interrupt
+ * open the value is keyed by that interrupt's id, which is what LangGraph
+ * wants and the only form that delivers a `null` answer. With several open
+ * there is nothing to key it by, so the run stops here with an error naming
+ * the `RunAgentInput.resume[]` channel instead of letting LangGraph's own
+ * RuntimeError escape with no way forward.
+ */
+export function keyLegacyResumeValue(
+  resume: unknown,
+  openInterruptIds: readonly string[],
+): unknown {
+  const alreadyKeyed =
+    isPlainObject(resume) &&
+    Object.keys(resume).length > 0 &&
+    Object.keys(resume).every(isLanggraphInterruptId);
+  if (alreadyKeyed) {
+    return resume;
+  }
+  if (openInterruptIds.length > 1) {
+    throw new Error(
+      "Cannot resume: forwardedProps.command.resume carries one value and no " +
+        `interrupt id, but ${openInterruptIds.length} interrupts are pending on ` +
+        "this thread, so there is no way to tell which one it answers. Send the " +
+        "answers on RunAgentInput.resume[], where each entry names the " +
+        "interrupt_id it resolves, or pass a dict keyed by interrupt id.",
+    );
+  }
+  if (openInterruptIds.length === 1) {
+    return { [openInterruptIds[0]]: resume };
+  }
+  return resume;
 }
