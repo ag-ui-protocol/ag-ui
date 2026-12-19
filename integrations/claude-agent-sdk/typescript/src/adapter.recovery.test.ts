@@ -1368,6 +1368,188 @@ it.each(["assistant-first", "hook-first"] as const)(
   },
 );
 
+it("denies a host-deferred child when its recovery checkpoint cannot be saved", async () => {
+  const decisions: string[] = [];
+  let saveCalls = 0;
+  const child = {
+    id: "child-deferred",
+    name: "Read",
+    input: { file_path: "/deferred" },
+  };
+  const hostHook: HookCallback = async (hookInput) =>
+    hookInput.hook_event_name === "PreToolUse" &&
+    hookInput.tool_use_id === child.id
+      ? {
+          hookSpecificOutput: {
+            hookEventName: "PreToolUse",
+            permissionDecision: "defer",
+          },
+        }
+      : {};
+  sdk.query.mockImplementation(({ options }) =>
+    (async function* () {
+      yield {
+        type: "system",
+        subtype: "init",
+        session_id: "original-session",
+      };
+      yield {
+        type: "assistant",
+        uuid: "child-message",
+        session_id: "original-session",
+        parent_tool_use_id: "parent-agent",
+        message: {
+          id: "child-message",
+          content: [{ type: "tool_use", ...child }],
+        },
+      };
+      for (const matcher of options.hooks.PreToolUse)
+        for (const hook of matcher.hooks) {
+          const output = await hook(
+            {
+              hook_event_name: "PreToolUse",
+              session_id: "original-session",
+              tool_use_id: child.id,
+              tool_name: child.name,
+              tool_input: child.input,
+              agent_id: "child-agent",
+            },
+            child.id,
+            { signal: new AbortController().signal },
+          );
+          const decision = (
+            output as {
+              hookSpecificOutput?: { permissionDecision?: string };
+            }
+          ).hookSpecificOutput?.permissionDecision;
+          if (decision) decisions.push(decision);
+        }
+      throw new Error("stream stopped after checkpoint");
+    })(),
+  );
+  const config = {
+    sessionRecovery: {
+      profile: "test",
+      deferTools: ["AskUserQuestion"],
+      resolveProfile: async () => ({
+        cwd: "/original",
+        hooks: { PreToolUse: [{ hooks: [hostHook] }] },
+      }),
+      store: {
+        load: async () => undefined,
+        save: async () => {
+          if (++saveCalls > 1) throw new Error("disk full");
+        },
+      },
+    },
+  };
+  const events = await collect(new ClaudeAgentAdapter(config), request());
+  expect(decisions).toEqual(["deny"]);
+  expect(events.at(-1)).toMatchObject({
+    type: "RUN_ERROR",
+    message: expect.stringContaining("stream stopped after checkpoint"),
+  });
+});
+
+it("releases admission when cancellation interrupts a pending recovery save", async () => {
+  let saveCalls = 0;
+  let startedSave!: () => void;
+  let releaseSave!: () => void;
+  const saveStarted = new Promise<void>((resolve) => {
+    startedSave = resolve;
+  });
+  const blockedSave = new Promise<void>((resolve) => {
+    releaseSave = resolve;
+  });
+  sdk.query.mockImplementation(() =>
+    (async function* () {
+      yield {
+        type: "system",
+        subtype: "init",
+        session_id: "original-session",
+      };
+      yield {
+        type: "result",
+        subtype: "success",
+        stop_reason: "end_turn",
+        session_id: "original-session",
+        is_error: false,
+      };
+    })(),
+  );
+  const config = {
+    sessionRecovery: {
+      profile: "test",
+      resolveProfile: async () => ({ cwd: "/original" }),
+      store: {
+        load: async () => undefined,
+        save: async () => {
+          saveCalls++;
+          if (saveCalls === 1) {
+            startedSave();
+            await blockedSave;
+          }
+        },
+      },
+    },
+  };
+  const adapter = new ClaudeAgentAdapter(config);
+  const subscription = adapter
+    .run({
+      ...request(),
+      messages: [{ id: "start", role: "user", content: "start" }],
+    })
+    .subscribe();
+  await saveStarted;
+  subscription.unsubscribe();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const next = await collect(adapter, {
+    ...request(),
+    runId: "next-run",
+    messages: [{ id: "next", role: "user", content: "next turn" }],
+  });
+  expect(next.at(-1)?.type).toBe("RUN_FINISHED");
+  expect(sdk.query).toHaveBeenCalledTimes(2);
+  releaseSave();
+});
+
+it("bounds a hanging recovery save with queryTimeoutMs", async () => {
+  sdk.query.mockImplementation(() =>
+    (async function* () {
+      yield {
+        type: "system",
+        subtype: "init",
+        session_id: "original-session",
+      };
+      yield {
+        type: "result",
+        subtype: "success",
+        stop_reason: "end_turn",
+        session_id: "original-session",
+        is_error: false,
+      };
+    })(),
+  );
+  const config = {
+    queryTimeoutMs: 20,
+    sessionRecovery: {
+      profile: "test",
+      resolveProfile: async () => ({ cwd: "/original" }),
+      store: {
+        load: async () => undefined,
+        save: async () => new Promise<void>(() => {}),
+      },
+    },
+  };
+  const events = await collect(new ClaudeAgentAdapter(config), request());
+  expect(events.at(-1)).toMatchObject({
+    type: "RUN_ERROR",
+    message: expect.stringContaining(
+      "Run cancelled before recovery store completed.",
+    ),
+  });
+});
+
 it("retains a saved child diagnostic when deferTools change on a fresh adapter", async () => {
   let saved: SessionBinding | undefined;
   const child = {

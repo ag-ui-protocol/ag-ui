@@ -64,6 +64,33 @@ import {
 import { handleToolUseBlock } from "./handlers";
 import type { AgentCapabilities } from "@ag-ui/core";
 
+function abortableStore<T>(
+  operation: () => Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  if (signal.aborted)
+    return Promise.reject(
+      new Error("Run cancelled before recovery store completed."),
+    );
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () =>
+      reject(new Error("Run cancelled before recovery store completed."));
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve()
+      .then(operation)
+      .then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (error) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(error);
+        },
+      );
+  });
+}
+
 /**
  * AG-UI adapter for the Anthropic Claude Agent SDK.
  *
@@ -199,17 +226,22 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       }
       this.admitted.add(threadId);
       const runInput = input;
+      const runAbort = new AbortController();
 
-      this.translateStream(runInput, subscriber).catch((error) => {
+      this.translateStream(runInput, subscriber, runAbort).catch((error) => {
         subscriber.error(error);
       });
-      return () => this.activeQueries.get(threadId)?.close?.();
+      return () => {
+        runAbort.abort();
+        this.activeQueries.get(threadId)?.close?.();
+      };
     });
   }
 
   private async translateStream(
     input: RunAgentInput,
     subscriber: Subscriber<ProcessedEvent>,
+    runAbort: AbortController,
   ): Promise<void> {
     const queryKey = input.threadId ?? "default";
     const threadId = input.threadId ?? randomUUID();
@@ -243,7 +275,10 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       if (cachedSession) cachedSession.active = true;
       const recoveryConfig = this.config.sessionRecovery;
       let binding = recoveryConfig
-        ? await recoveryConfig.store.load(threadId)
+        ? await abortableStore(
+            () => recoveryConfig.store.load(threadId),
+            runAbort.signal,
+          )
         : this.bindings.get(threadId);
       binding = binding ? structuredClone(binding) : undefined;
       const requested =
@@ -462,16 +497,36 @@ export class ClaudeAgentAdapter extends AbstractAgent {
           if (!recovery.binding) return;
           const snapshot = structuredClone(recovery.binding);
           if (recoveryConfig)
-            await recoveryConfig.store.save(threadId, snapshot);
+            await abortableStore(
+              () => recoveryConfig.store.save(threadId, snapshot),
+              runAbort.signal,
+            );
           this.bindings.set(threadId, snapshot);
         } finally {
           release();
         }
       };
+      const checkpointFailed = () => ({
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse" as const,
+          permissionDecision: "deny" as const,
+          permissionDecisionReason:
+            "Recovery binding could not be persisted; deferred tool call was blocked.",
+        },
+      });
       const durableHook: HookCallback = async (...args) => {
         const output = await recovery.hook(...args);
-        if (recovery.checkpointDeferred(args[0].session_id, profile))
-          await saveRecoveryBinding();
+        if (recovery.checkpointDeferred(args[0].session_id, profile)) {
+          try {
+            await saveRecoveryBinding();
+          } catch (error) {
+            console.error(
+              "[ClaudeAdapter] Failed to persist deferred tool batch:",
+              error,
+            );
+            return checkpointFailed();
+          }
+        }
         return output;
       };
       options.hooks = {
@@ -493,9 +548,17 @@ export class ClaudeAgentAdapter extends AbstractAgent {
                       }
                     ).hookSpecificOutput?.permissionDecision === "defer"
                   ) {
-                    recovery.observeHostDeferral(hookInput.tool_use_id);
-                    recovery.observe(hookInput.session_id, profile);
-                    await saveRecoveryBinding();
+                    try {
+                      recovery.observeHostDeferral(hookInput.tool_use_id);
+                      recovery.observe(hookInput.session_id, profile);
+                      await saveRecoveryBinding();
+                    } catch (error) {
+                      console.error(
+                        "[ClaudeAdapter] Failed to persist host-deferred child recovery:",
+                        error,
+                      );
+                      return checkpointFailed();
+                    }
                   }
                   return output;
                 },
@@ -552,10 +615,10 @@ export class ClaudeAgentAdapter extends AbstractAgent {
         ? new AbortController()
         : undefined;
       if (abortController) {
-        timeoutHandle = setTimeout(
-          () => abortController.abort(),
-          this.config.queryTimeoutMs!,
-        );
+        timeoutHandle = setTimeout(() => {
+          runAbort.abort();
+          abortController.abort();
+        }, this.config.queryTimeoutMs!);
       }
 
       if (subscriber.closed) return;
