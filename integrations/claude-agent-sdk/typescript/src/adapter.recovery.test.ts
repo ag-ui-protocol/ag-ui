@@ -1109,6 +1109,58 @@ it("finishes a parent turn while a background subagent runs a non-deferred tool"
   expect(sdk.query).toHaveBeenCalledTimes(2);
 });
 
+it("recovers a binding poisoned by a legacy non-deferred child tool", async () => {
+  let saved: SessionBinding = {
+    sessionId: "original-session",
+    profile: "test",
+    unsupportedPendingTools: [
+      {
+        id: "legacy-child-read",
+        name: "Read",
+        input: { file_path: "/fixture" },
+        parentToolUseId: "parent-agent",
+      },
+    ],
+  };
+  sdk.query.mockImplementation(() =>
+    (async function* () {
+      yield {
+        type: "system",
+        subtype: "init",
+        session_id: "original-session",
+      };
+      yield {
+        type: "result",
+        subtype: "success",
+        stop_reason: "end_turn",
+        session_id: "original-session",
+        is_error: false,
+      };
+    })(),
+  );
+  const config = {
+    sessionRecovery: {
+      profile: "test",
+      deferTools: ["AskUserQuestion"],
+      resolveProfile: async () => ({ cwd: "/original" }),
+      store: {
+        load: async () => structuredClone(saved),
+        save: async (_id: string, binding: SessionBinding) => {
+          saved = structuredClone(binding);
+        },
+      },
+    },
+  };
+  const events = await collect(new ClaudeAgentAdapter(config), {
+    ...request(),
+    runId: "next-run",
+    messages: [{ id: "next", role: "user", content: "next turn" }],
+  });
+  expect(events.at(-1)?.type).toBe("RUN_FINISHED");
+  expect(saved.unsupportedPendingTools).toBeUndefined();
+  expect(sdk.query).toHaveBeenCalledTimes(1);
+});
+
 it.each([[], ["FINAL"], ["OTHER"], ["FINAL", "FINAL"]])(
   "reuses only the latest matching unstreamed assistant for result fallback: %j",
   async (...texts: string[]) => {

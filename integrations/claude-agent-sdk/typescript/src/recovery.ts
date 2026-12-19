@@ -149,7 +149,6 @@ export class RecoveryRun {
     deferTools: string[] = [],
     historicalResults: ToolMessage[] = [],
   ) {
-    this.assertSupported();
     this.tools = structuredClone(
       binding?.pending && binding.frontendTools
         ? binding.frontendTools
@@ -159,6 +158,20 @@ export class RecoveryRun {
       ...this.tools.map((tool) => `mcp__ag_ui__${tool.name}`),
       ...deferTools,
     ]);
+    if (binding?.unsupportedPendingTools?.length) {
+      const deferrableNames = new Set([
+        ...this.frontendNames,
+        ...(binding.frontendTools ?? []).map(
+          (tool) => `mcp__ag_ui__${tool.name}`,
+        ),
+      ]);
+      const unsupported = binding.unsupportedPendingTools.filter(
+        (tool) => !tool.parentToolUseId || deferrableNames.has(tool.name),
+      );
+      if (unsupported.length) binding.unsupportedPendingTools = unsupported;
+      else delete binding.unsupportedPendingTools;
+    }
+    this.assertSupported();
     const pending = binding?.pending;
     if (pending?.name.startsWith("mcp__ag_ui__")) {
       const results = input.messages.filter(

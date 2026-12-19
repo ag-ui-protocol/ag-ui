@@ -655,6 +655,7 @@ it.each([false, true])(
         new RecoveryRun(
           JSON.parse(JSON.stringify(run.binding)),
           input("allow"),
+          ["Bash"],
         ),
     ).toThrow("child deferral recovery is unsupported");
   },
@@ -694,4 +695,53 @@ it("ignores unresolved non-deferred child tools on parent completion", () => {
   run.observe("native", "profile", {});
   expect(() => run.assertSupported()).not.toThrow();
   expect(run.binding?.unsupportedPendingTools).toBeUndefined();
+});
+
+it("prunes legacy non-deferred child diagnostics before asserting support", () => {
+  const binding = {
+    sessionId: "native",
+    profile: "profile",
+    unsupportedPendingTools: [
+      {
+        id: "legacy-child-read",
+        name: "Read",
+        input: { file_path: "/fixture" },
+        parentToolUseId: "parent-agent",
+      },
+      { ...pending, id: "legacy-parent-batch" },
+    ],
+  };
+  const run = new RecoveryRun(binding, input(), ["AskUserQuestion"]);
+  expect(run.binding?.unsupportedPendingTools).toEqual([
+    { ...pending, id: "legacy-parent-batch" },
+  ]);
+  expect(() => run.assertSupported()).not.toThrow();
+
+  const onlyChild = {
+    sessionId: "native",
+    profile: "profile",
+    unsupportedPendingTools: [
+      {
+        id: "legacy-child-read",
+        name: "Read",
+        input: { file_path: "/fixture" },
+        parentToolUseId: "parent-agent",
+      },
+    ],
+  };
+  expect(
+    new RecoveryRun(onlyChild, input(), ["AskUserQuestion"]).binding
+      ?.unsupportedPendingTools,
+  ).toBeUndefined();
+});
+
+it("still rejects legacy deferrable child diagnostics", () => {
+  const binding = {
+    sessionId: "native",
+    profile: "profile",
+    unsupportedPendingTools: [{ ...pending, parentToolUseId: "parent-agent" }],
+  };
+  expect(() => new RecoveryRun(binding, input(), ["Bash"])).toThrow(
+    "child deferral recovery is unsupported",
+  );
 });
