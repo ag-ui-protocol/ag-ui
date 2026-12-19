@@ -4400,23 +4400,37 @@ class LangGraphAgent:
         if (reasoning_process and
                 reasoning_process.get("index") is not None and
                 reasoning_process["index"] != reasoning_step_index):
-
-            reasoning_message_id = reasoning_process["message_id"]
-            if reasoning_process.get("type"):
+            # The snapshot joins an OpenAI reasoning item's summary parts into
+            # one message with newlines, so the next part continues the
+            # streamed one.
+            if (reasoning_data.get("summary_part") and
+                    reasoning_process.get("summary_part") and
+                    reasoning_step_index > reasoning_process["index"]):
+                reasoning_process["index"] = reasoning_step_index
                 yield self._dispatch_event(
-                    ReasoningMessageEndEvent(
-                        type=EventType.REASONING_MESSAGE_END,
+                    ReasoningMessageContentEvent(
+                        type=EventType.REASONING_MESSAGE_CONTENT,
+                        message_id=reasoning_process["message_id"],
+                        delta="\n",
+                    )
+                )
+            else:
+                reasoning_message_id = reasoning_process["message_id"]
+                if reasoning_process.get("type"):
+                    yield self._dispatch_event(
+                        ReasoningMessageEndEvent(
+                            type=EventType.REASONING_MESSAGE_END,
+                            message_id=reasoning_message_id,
+                        )
+                    )
+                yield self._dispatch_event(
+                    ReasoningEndEvent(
+                        type=EventType.REASONING_END,
                         message_id=reasoning_message_id,
                     )
                 )
-            yield self._dispatch_event(
-                ReasoningEndEvent(
-                    type=EventType.REASONING_END,
-                    message_id=reasoning_message_id,
-                )
-            )
-            self._set_reasoning_process(None, lane)
-            reasoning_process = None
+                self._set_reasoning_process(None, lane)
+                reasoning_process = None
 
         if not reasoning_process:
             # Prefer the provider's canonical reasoning id (e.g. OpenAI
@@ -4447,6 +4461,7 @@ class LangGraphAgent:
             reasoning_process = {
                 "index": reasoning_step_index,
                 "message_id": message_id,
+                "summary_part": bool(reasoning_data.get("summary_part")),
             }
             self._set_reasoning_process(reasoning_process, lane)
 
