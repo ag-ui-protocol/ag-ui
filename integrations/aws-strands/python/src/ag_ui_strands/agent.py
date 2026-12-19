@@ -27,6 +27,7 @@ from typing import (
     Container,
     Dict,
     FrozenSet,
+    Iterable,
     List,
     Mapping,
     Optional,
@@ -506,6 +507,36 @@ _FRONTEND_CALL_IDS_MAX = 512
 # It bounds abandoned entries (tool calls whose result never returns)
 # so state cannot grow without bound.
 _TOOL_CALL_MAP_MAX = 512
+
+
+def _parse_tool_call_input(tool_input_raw: Any) -> tuple[Any, str]:
+    """Parse streamed tool input once for wire snapshots and resume state."""
+    tool_input: Any = {}
+    if isinstance(tool_input_raw, str) and tool_input_raw:
+        try:
+            tool_input = json.loads(tool_input_raw)
+        except json.JSONDecodeError:
+            tool_input = tool_input_raw
+    elif isinstance(tool_input_raw, dict):
+        tool_input = tool_input_raw
+
+    args_str = (
+        dumps_wire(tool_input)
+        if isinstance(tool_input, dict)
+        else str(tool_input)
+    )
+    return tool_input, args_str
+
+
+def _materialize_tool_call_entry(entry: Dict[str, Any]) -> tuple[Any, str]:
+    """Parse ``raw_input`` on demand instead of repeating on every chunk."""
+    if not entry.get("parsed", True):
+        tool_input, args_str = _parse_tool_call_input(entry.get("raw_input", ""))
+        entry["input"] = tool_input
+        entry["args"] = args_str
+        entry["parsed"] = True
+        return tool_input, args_str
+    return entry.get("input", {}), entry.get("args", "")
 
 # Request-scoped model context. A ContextVar keeps concurrent runs isolated;
 # the hook below injects it only for the model call and restores the durable
@@ -6474,7 +6505,7 @@ class StrandsAgent:
             _agent_state = getattr(strands_agent, "state", None)
             if _agent_state is not None:
                 try:
-                    persisted_tool_call_meta = (
+                    persisted_tool_call_meta = dict(
                         _agent_state.get(AG_UI_TOOL_CALL_MAP_STATE_KEY) or {}
                     )
                 except Exception as e:  # noqa: BLE001 - handled by checkpoint state
@@ -6488,6 +6519,37 @@ class StrandsAgent:
                             e,
                             exc_info=True,
                         )
+
+            def _flush_dirty_tool_call_meta(
+                entries: Iterable[tuple[str, Dict[str, Any]]],
+            ) -> None:
+                nonlocal persisted_tool_call_meta
+                wrote = False
+                for _tid, _entry in entries:
+                    if not _entry.get("meta_dirty"):
+                        continue
+                    _tool_input, _args_str = _materialize_tool_call_entry(_entry)
+                    _strands_tid = _entry.get("strands_tool_id")
+                    _tc_key = _strands_tid or _tid
+                    persisted_tool_call_meta[_tc_key] = {
+                        "name": _entry["name"],
+                        "args": _args_str,
+                        "input": _tool_input,
+                        "strands_tool_id": _strands_tid,
+                    }
+                    _entry["meta_dirty"] = False
+                    wrote = True
+                if not wrote:
+                    return
+                if len(persisted_tool_call_meta) > _TOOL_CALL_MAP_MAX:
+                    for _stale in list(persisted_tool_call_meta)[
+                        : len(persisted_tool_call_meta) - _TOOL_CALL_MAP_MAX
+                    ]:
+                        persisted_tool_call_meta.pop(_stale, None)
+                if getattr(strands_agent, "state", None) is not None:
+                    strands_agent.state.set(
+                        AG_UI_TOOL_CALL_MAP_STATE_KEY, persisted_tool_call_meta
+                    )
 
             # Scope: this continuation's just-returned results, plus any earlier
             # frontend call whose placeholder is still uncorrected.
@@ -7548,6 +7610,8 @@ class StrandsAgent:
                             # frontend-skip / behavior branches ensures a
                             # ``stop_streaming_after_result`` early break still
                             # flags this id for prune.
+                            if call_info:
+                                _materialize_tool_call_entry(call_info)
                             processed_result_native_ids.add(result_tool_id)
                             tool_name = call_info.get("name")
                             tool_args = call_info.get("args")
@@ -7759,6 +7823,14 @@ class StrandsAgent:
                         # whose tool-use id was just consumed.
                         # The emission-time size cap (``_TOOL_CALL_MAP_MAX``) is
                         # only a backstop for abandoned entries.
+                        if processed_result_native_ids:
+                            for _tid, _entry in tool_calls_seen.items():
+                                if (
+                                    _tid in processed_result_native_ids
+                                    or _entry.get("strands_tool_id")
+                                    in processed_result_native_ids
+                                ):
+                                    _entry["meta_dirty"] = False
                         if (
                             persisted_tool_call_meta
                             and processed_result_native_ids
@@ -7912,24 +7984,10 @@ class StrandsAgent:
                             else dumps_wire(tool_input_raw, default=str)
                         )
 
-                        # Try to parse as JSON if it looks complete
-                        tool_input = {}
-                        if isinstance(tool_input_raw, str) and tool_input_raw:
-                            try:
-                                tool_input = json.loads(tool_input_raw)
-                            except json.JSONDecodeError:
-                                # Input is still streaming, keep as string
-                                tool_input = tool_input_raw
-                        elif isinstance(tool_input_raw, dict):
-                            tool_input = tool_input_raw
-
-                        args_str = (
-                            dumps_wire(tool_input)
-                            if isinstance(tool_input, dict)
-                            else str(tool_input)
-                        )
-
-                        # Track or update tool call as input streams in
+                        # Track or update tool call as input streams in. Defer
+                        # JSON parsing and AgentState persistence until
+                        # contentBlockStop / consumption so per-chunk streaming
+                        # stays O(chunk) instead of copying the full map.
                         is_new_tool_call = (
                             tool_name and tool_use_id not in tool_calls_seen
                         )
@@ -7947,9 +8005,12 @@ class StrandsAgent:
                             )
                             tool_calls_seen[tool_use_id] = {
                                 "name": tool_name,
-                                "args": args_str,
-                                "input": tool_input,
+                                "args": "",
+                                "input": {},
                                 "raw": raw_str,
+                                "raw_input": tool_input_raw,
+                                "parsed": False,
+                                "meta_dirty": True,
                                 "emitted": False,  # legacy flag (still used by contentBlockStop scan)
                                 "start_emitted": False,
                                 "end_emitted": False,
@@ -7959,34 +8020,6 @@ class StrandsAgent:
                                 "use_streaming": use_streaming,
                                 "strands_tool_id": strands_tool_id,
                             }
-
-                            # Mirror the minimum-sufficient subset into live
-                            # agent state. A SessionManager may persist it, but
-                            # the cached core itself is the same-process native
-                            # checkpoint and must restore callbacks without one.
-                            _tc_meta = dict(
-                                strands_agent.state.get(AG_UI_TOOL_CALL_MAP_STATE_KEY)
-                                or {}
-                            )
-                            # Key by the native ``toolUseId`` — that is what
-                            # arrives on ``toolResult`` and is also the AG-UI
-                            # wire identity for frontend calls.
-                            _tc_key = strands_tool_id or tool_use_id
-                            _tc_meta[_tc_key] = {
-                                "name": tool_name,
-                                "args": args_str,
-                                "input": tool_input,
-                                "strands_tool_id": strands_tool_id,
-                            }
-                            if len(_tc_meta) > _TOOL_CALL_MAP_MAX:
-                                for _stale in list(_tc_meta)[
-                                    : len(_tc_meta) - _TOOL_CALL_MAP_MAX
-                                ]:
-                                    _tc_meta.pop(_stale, None)
-                            strands_agent.state.set(
-                                AG_UI_TOOL_CALL_MAP_STATE_KEY, _tc_meta
-                            )
-                            persisted_tool_call_meta = _tc_meta
 
                             if use_streaming:
                                 # Close any open assistant text turn so the
@@ -8053,28 +8086,14 @@ class StrandsAgent:
                                 )
                                 tool_calls_seen[tool_use_id]["start_emitted"] = True
                         elif tool_name and tool_use_id in tool_calls_seen:
-                            # Update the input and args as they stream in
-                            tool_calls_seen[tool_use_id]["input"] = tool_input
-                            tool_calls_seen[tool_use_id]["args"] = args_str
-                            tool_calls_seen[tool_use_id]["raw"] = raw_str
-
-                            # Keep the persisted meta in sync with the final
-                            # streamed args. Without this refresh, resume runs
-                            # would see the first partial-JSON delta rather
-                            # than the complete args the model emitted.
-                            _tc_meta = dict(
-                                strands_agent.state.get(AG_UI_TOOL_CALL_MAP_STATE_KEY)
-                                or {}
-                            )
-                            _tc_key = strands_tool_id or tool_use_id
-                            _existing = _tc_meta.get(_tc_key)
-                            if _existing is not None:
-                                _existing["input"] = tool_input
-                                _existing["args"] = args_str
-                                strands_agent.state.set(
-                                    AG_UI_TOOL_CALL_MAP_STATE_KEY, _tc_meta
-                                )
-                                persisted_tool_call_meta = _tc_meta
+                            # Update raw streamed input; JSON parsing and
+                            # AgentState persistence happen once at
+                            # contentBlockStop / consumption.
+                            tracked_entry = tool_calls_seen[tool_use_id]
+                            tracked_entry["raw"] = raw_str
+                            tracked_entry["raw_input"] = tool_input_raw
+                            tracked_entry["parsed"] = False
+                            tracked_entry["meta_dirty"] = True
 
                         # Stream incremental ToolCallArgs deltas as the LLM
                         # produces more characters of the JSON args. The FE
@@ -8130,6 +8149,8 @@ class StrandsAgent:
                             # Only process if we found a tool to emit
                             if tool_name and tool_use_id:
                                 entry = tool_calls_seen[tool_use_id]
+                                tool_input, args_str = _materialize_tool_call_entry(entry)
+                                _flush_dirty_tool_call_meta(((tool_use_id, entry),))
                                 # Mark as emitted (legacy compat)
                                 entry["emitted"] = True
                                 entry["end_emitted"] = True
@@ -8485,6 +8506,11 @@ class StrandsAgent:
                             event=raw_payload,
                             source="strands",
                         )
+
+                # Safety flush for streams that emitted current_tool_use
+                # without a following contentBlockStop (or without consuming the
+                # call's result).
+                _flush_dirty_tool_call_meta(tool_calls_seen.items())
 
                 # Defer hand-off (safety flush): if the stream ended without a
                 # backend tool-result message (e.g. a turn with ONLY frontend tool
