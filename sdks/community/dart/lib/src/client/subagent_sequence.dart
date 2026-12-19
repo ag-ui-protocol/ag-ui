@@ -129,19 +129,11 @@ class SubagentSequence {
         if (toolCallId == null) {
           break;
         }
-        var inherited = owner;
-        if (parentMessageId != null && _messages.containsKey(parentMessageId)) {
-          _check(_messages, parentMessageId, owner);
-          inherited = _messages[parentMessageId];
-          if (_tools.containsKey(toolCallId) &&
-              _tools[toolCallId] != inherited) {
-            throw const SubagentSequenceError(
-              'Tool call attribution does not match its parent message',
-              field: 'subagentRunId',
-            );
-          }
-        }
-        _open(_tools, toolCallId, inherited);
+        _open(
+          _tools,
+          toolCallId,
+          toolLane(toolCallId, parentMessageId, owner).owner,
+        );
       case ToolCallArgsEvent(:final toolCallId):
       case ToolCallEndEvent(:final toolCallId):
         _check(_tools, toolCallId, owner);
@@ -173,6 +165,52 @@ class SubagentSequence {
       default:
         break;
     }
+  }
+
+  /// Resolve the lane from already delivered events, without updating sequence
+  /// state. Untagged explicit events keep their original wire shape.
+  String? laneForExplicit(BaseEvent event, Map<String, dynamic> wire) {
+    final owner = _owner(wire);
+    return switch (event) {
+      TextMessageContentEvent(:final messageId) ||
+      TextMessageEndEvent(:final messageId) =>
+        owner ?? _messages[messageId],
+      ReasoningMessageContentEvent(:final messageId) ||
+      ReasoningMessageEndEvent(:final messageId) =>
+        owner ?? _reasoning[messageId],
+      ToolCallStartEvent(:final toolCallId, :final parentMessageId) =>
+        toolLane(toolCallId, parentMessageId, owner).owner,
+      ToolCallArgsEvent(:final toolCallId) ||
+      ToolCallEndEvent(:final toolCallId) ||
+      ToolCallResultEvent(:final toolCallId) =>
+        owner ?? _tools[toolCallId],
+      _ => owner,
+    };
+  }
+
+  /// A known parent-owned message binds to the root lane (null); an unknown
+  /// parent leaves an untagged, ID-less continuation free to infer its lane.
+  ({String? owner, bool bound}) toolLane(
+    String? toolCallId,
+    String? parentMessageId,
+    String? owner,
+  ) {
+    if (parentMessageId != null && _messages.containsKey(parentMessageId)) {
+      _check(_messages, parentMessageId, owner);
+      final inherited = _messages[parentMessageId];
+      if (_tools.containsKey(toolCallId) && _tools[toolCallId] != inherited) {
+        throw const SubagentSequenceError(
+          'Tool call attribution does not match its parent message',
+          field: 'subagentRunId',
+        );
+      }
+      return (owner: inherited, bound: true);
+    }
+    if (toolCallId != null && _tools.containsKey(toolCallId)) {
+      _check(_tools, toolCallId, owner);
+      return (owner: _tools[toolCallId], bound: true);
+    }
+    return (owner: owner, bound: owner != null);
   }
 
   String? _owner(Map<dynamic, dynamic> wire) {

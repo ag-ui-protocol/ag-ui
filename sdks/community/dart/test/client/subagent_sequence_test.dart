@@ -462,7 +462,7 @@ void main() {
     });
 
     test(
-        'multi-event batches preserve one event per entry and each ownership tag',
+        'multi-event batches expand chunks with each originating ownership tag',
         () async {
       final frames = <Map<String, dynamic>>[
         _start('one'),
@@ -485,11 +485,30 @@ void main() {
       ];
       final result = await _consume(frames, batch: true);
       expect(result.errors, isEmpty);
+      expect(result.events.map((event) => event.type), [
+        'SUBAGENT_STARTED',
+        'SUBAGENT_STARTED',
+        'TEXT_MESSAGE_START',
+        'TEXT_MESSAGE_CONTENT',
+        'TEXT_MESSAGE_START',
+        'TEXT_MESSAGE_CONTENT',
+        'TEXT_MESSAGE_END',
+        'SUBAGENT_FINISHED',
+        'TEXT_MESSAGE_END',
+        'SUBAGENT_FINISHED',
+        'RUN_FINISHED',
+      ]);
       expect(
-        result.events.map((event) => event.toJson()),
-        frames.map((frame) => BaseEvent.fromJson(frame).toJson()),
-      );
-      expect(result.events.whereType<TextMessageChunkEvent>(), hasLength(2));
+          result.events
+              .whereType<TextMessageStartEvent>()
+              .map((event) => (event.messageId, event.subagentRunId)),
+          [('m1', 'one'), ('m2', 'two')]);
+      expect(
+          result.events
+              .whereType<TextMessageEndEvent>()
+              .map((event) => (event.messageId, event.subagentRunId)),
+          [('m1', 'one'), ('m2', 'two')]);
+      expect(result.events.whereType<TextMessageChunkEvent>(), isEmpty);
     });
 
     test('canonical null alias fields do not invent owners or entity IDs',
@@ -529,9 +548,22 @@ void main() {
         ),
       ];
       for (final (opener, continuation, key) in aliases) {
-        final result = await _consume([opener, continuation, _runFinished]);
+        final missing = await _consume([opener, continuation, _runFinished]);
+        expect(missing.errors.single, isA<ValidationError>());
+        expect(missing.events, isEmpty);
+        final result = await _consume([
+          {...opener, key: 'existing'},
+          opener,
+          continuation,
+          _runFinished,
+        ]);
         expect(result.errors, isEmpty);
-        expect(result.events.first.toJson().containsKey(key), isFalse);
+        expect(result.events.first.toJson()[key], 'existing');
+        expect(
+            result.events
+                .where((event) => event.type.endsWith('_START'))
+                .any((event) => event.toJson()[key] == 'ghost'),
+            isFalse);
       }
       final attribution = await _consume([
         {
