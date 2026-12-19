@@ -235,6 +235,11 @@ class AgUiClient {
       // Custom encoders may translate an explicit wire ID. Keep cancellation
       // keyed by the caller's local ID, but correlate terminals with the body.
       final body = <String, dynamic>{'runId': runId, ...encodeInput()};
+      if (config.declareProtocolVersion) {
+        body['protocolVersion'] = '1.0';
+      } else {
+        body.remove('protocolVersion');
+      }
       final encodedRunId = body['runId'];
       final expectedRunId = encodedRunId is String ? encodedRunId : runId;
       final uri = Uri.parse(endpoint);

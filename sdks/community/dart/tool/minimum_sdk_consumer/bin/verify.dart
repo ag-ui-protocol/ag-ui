@@ -100,11 +100,15 @@ Future<void> main() async {
         .timeout(const Duration(seconds: 10));
     _check(serverError == null, 'The local server failed: $serverError');
     _check(
-      _jsonEquals(received, input.toJson()),
+      _jsonEquals(received, {...input.toJson(), 'protocolVersion': '1.0'}),
       'The canonical request changed in transit',
     );
     _check(events.length == frames.length, 'Unexpected event count');
     _check(events.first is RunStartedEvent, 'Missing typed run start');
+    _check(
+      _jsonEquals(events.first.toJson(), frames.first),
+      'The legacy run start changed in transit',
+    );
     _check(events[2] is TextMessageContentEvent, 'Missing typed text content');
     _check(
       (events[2] as TextMessageContentEvent).delta == text,
