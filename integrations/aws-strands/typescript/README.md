@@ -85,6 +85,7 @@ Every file under `examples/server/api/*.ts` follows the same pattern: build the 
 The integration has three main layers:
 
 - **StrandsAgent** – wraps `Agent.stream()` from `@strands-agents/sdk`. It translates Strands streaming events into AG-UI events (text chunks, tool calls, PredictState, snapshots, reasoning/thinking, multi-agent steps, etc.).
+- **Sandbox-safe mapping** – `StrandsEventMapper`, `mapStrandsStream`, and pure snapshot/message/citation/usage/interrupt converters live at `@ag-ui/aws-strands/mapping` with zero Node built-ins, zero runtime `@strands-agents/sdk` imports, and zero I/O, so deterministic workflow bundlers (such as Temporal workflows) can map `Agent.stream()` events directly where they are produced.
 - **Configuration** – `StrandsAgentConfig` + `ToolBehavior` + `PredictStateMapping` let you describe tool-specific quirks declaratively (skip message snapshots, emit state, stream args, etc.).
 - **Transport helpers** – `createStrandsApp` and `addStrandsExpressEndpoint` expose the agent via SSE. They are thin shells over the shared `@ag-ui/encoder` `EventEncoder`. Imported from `@ag-ui/aws-strands/server` — kept off the main entry so client-side bundlers (Next.js, Vite) don't pull Express into the browser graph.
 
@@ -119,6 +120,9 @@ recovery loop (three total attempts by default). Exhaustion returns
 | File                       | Description                                                                     |
 | -------------------------- | ------------------------------------------------------------------------------- |
 | `src/agent.ts`             | Core wrapper translating Strands streams into AG-UI events                      |
+| `src/event-mapping.ts`     | Pure, sandbox-safe Strands ↔ AG-UI event, message, and snapshot mapping        |
+| `src/mapping.ts`           | Sandbox-safe mapping entry point (subpath: `@ag-ui/aws-strands/mapping`)        |
+| `src/pure-utils.ts`        | Pure text, tool-result, and base64 utilities shared with the mapping entry      |
 | `src/config.ts`            | Config primitives (`StrandsAgentConfig`, `ToolBehavior`, `PredictStateMapping`) |
 | `src/template-tools.ts`    | Per-request filter over the template agent's tools                              |
 | `src/server.ts`            | `createStrandsApp` + Express transport (subpath: `@ag-ui/aws-strands/server`)   |
@@ -129,6 +133,46 @@ recovery loop (three total attempts by default). Exhaustion returns
 | `src/a2ui-tool.ts`         | A2UI tool injection and the validate-and-retry recovery loop                    |
 | `src/session-reconcile.ts` | Frontend-result reconciliation against a persisted session                      |
 | `examples/server/api/*.ts` | One factory per demo; eleven carry a standalone runner, ten of those scripted   |
+
+## Sandbox-safe mapping (`@ag-ui/aws-strands/mapping`)
+
+Environments that disallow Node.js built-ins or I/O — such as Temporal's
+deterministic workflow bundler (`@temporalio/strands-agents`) or edge V8
+isolates — can import the pure mapping layer from `@ag-ui/aws-strands/mapping`.
+This entry point imports only `@ag-ui/core` at runtime (no Node built-ins, no
+dynamic `import("node:...")`, no runtime `@strands-agents/sdk` imports, and no
+`Buffer` / `process` globals):
+
+```typescript
+import {
+  StrandsEventMapper,
+  mapStrandsStream,
+} from "@ag-ui/aws-strands/mapping";
+
+// Per-event synchronous mapping (pass a deterministic ID generator such as
+// `uuid4` from `@temporalio/workflow`, or omit to use per-run sequential IDs):
+const mapper = new StrandsEventMapper({
+  threadId: input.threadId,
+  runId: input.runId,
+  messages: input.messages,
+  state: input.state,
+});
+
+const opening = mapper.start();
+for await (const rawEvent of agent.stream(prompt)) {
+  const aguiEvents = mapper.mapEvent(rawEvent);
+  // Publish aguiEvents over your own transport / activity.
+}
+const closing = mapper.finish();
+
+// Or wrap any AsyncIterable directly:
+for await (const aguiEvent of mapStrandsStream(agent.stream(prompt), {
+  threadId: input.threadId,
+  runId: input.runId,
+})) {
+  // Handle each AG-UI BaseEvent.
+}
+```
 
 ## Amazon Bedrock AgentCore Considerations
 

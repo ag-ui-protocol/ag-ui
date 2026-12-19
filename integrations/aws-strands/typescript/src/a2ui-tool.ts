@@ -55,8 +55,10 @@ import {
   type A2UIValidationCatalog,
 } from "@ag-ui/a2ui-toolkit";
 
-import { flattenContentToText } from "./utils";
+import { A2UI_STREAM_KEY, flattenContentToText } from "./pure-utils";
 import { DEFAULT_LOGGER, type Logger } from "./logger";
+
+export { A2UI_STREAM_KEY };
 
 export type { A2UIAttemptRecord };
 
@@ -91,15 +93,6 @@ interface GenerateA2UIArgs {
   target_surface_id?: string;
   changes?: string;
 }
-
-/**
- * Marker key on `ToolStreamEvent.data` payloads carrying the sub-agent's
- * render_a2ui streaming progress out of the `generate_a2ui` tool. The adapter
- * (`agent.ts`) translates these into synthetic inner TOOL_CALL_START/ARGS/END
- * events on the AG-UI wire — the shape the a2ui middleware's streaming path
- * needs to drive the "building" skeleton and progressive paint.
- */
-export const A2UI_STREAM_KEY = "__a2uiRenderStream";
 
 // Per-process fallback-id sequence: providers that never stamp toolUseId must
 // not reuse one id across recovery attempts (Date.now() can collide within a
