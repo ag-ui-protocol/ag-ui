@@ -240,6 +240,30 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual((history[2] as? ToolMessage)?.content, #"{"total":3}"#)
     }
 
+    func test_textStreamingAcrossABackendResult_isRecordedInFull() async throws {
+        // Given: text a1 is streaming when the server answers its own tool call
+        let events: [any AGUIEvent] = [
+            TextMessageStartEvent(messageId: "a1"),
+            TextMessageContentEvent(messageId: "a1", delta: "Checking"),
+        ] + toolCall("s1", "lookup", args: "{}") + [
+            ToolCallResultEvent(messageId: "m1", toolCallId: "s1", content: "sunny"),
+            TextMessageContentEvent(messageId: "a1", delta: " the weather."),
+            TextMessageEndEvent(messageId: "a1"),
+        ]
+        let (agent, _) = try await makeAgent(scripts: [run("r1", events)])
+
+        // When
+        try await drain(agent.chat(message: "Weather?", threadId: "t1"))
+
+        // Then: a1 holds the whole text and the call, followed by the result
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool])
+        let message = try XCTUnwrap(history[1] as? AssistantMessage)
+        XCTAssertEqual(message.id, "a1")
+        XCTAssertEqual(message.content, "Checking the weather.")
+        XCTAssertEqual(message.toolCalls?.map(\.id), ["s1"])
+    }
+
     // MARK: - (b) recordOnly
 
     func test_recordOnly_sendsOneRequest_andRecordsCallAndResult() async throws {
