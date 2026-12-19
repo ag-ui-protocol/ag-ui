@@ -64,12 +64,22 @@ public struct ToolExecutionResult: Sendable, Equatable {
     ///   - success: Whether the execution was successful
     ///   - result: Optional result data (typically JSON)
     ///   - message: Optional human-readable message
-    ///   - content: Optional exact tool-message content; see ``content``
+    public init(success: Bool, result: Data? = nil, message: String? = nil) {
+        self.init(success: success, result: result, message: message, content: nil)
+    }
+
+    /// Creates a result with an optional verbatim tool-message override.
+    ///
+    /// - Parameters:
+    ///   - success: Whether the execution was successful
+    ///   - result: Optional result data (typically JSON)
+    ///   - message: Optional human-readable message
+    ///   - content: Exact tool-message content, or `nil` to derive it; see ``content``
     public init(
         success: Bool,
         result: Data? = nil,
         message: String? = nil,
-        content: String? = nil
+        content: String?
     ) {
         self.success = success
         self.result = result

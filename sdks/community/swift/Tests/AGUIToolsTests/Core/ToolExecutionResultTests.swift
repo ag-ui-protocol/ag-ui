@@ -174,6 +174,14 @@ final class ToolExecutionResultTests: XCTestCase {
         XCTAssertNil(ToolExecutionResult(success: true, result: nil, message: "m").content)
     }
 
+    func testOriginalInitializerIsStillAFunctionValue() {
+        // Code written before `content` existed can still reference the initializer.
+        let factory: (Bool, Data?, String?) -> ToolExecutionResult = ToolExecutionResult.init(success:result:message:)
+        let result = factory(true, nil, "done")
+        XCTAssertNil(result.content)
+        XCTAssertEqual(result.responseContent, "done")
+    }
+
     func testSuccessWithEmptyContentIsSentAsEmpty() {
         // Given: a UI-only tool reporting success with nothing to say
         let result = ToolExecutionResult.success(content: "")
