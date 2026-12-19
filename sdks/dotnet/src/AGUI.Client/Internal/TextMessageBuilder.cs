@@ -19,9 +19,15 @@ internal sealed class TextMessageBuilder
 
     public void AddTextStart(TextMessageStartEvent textStart)
     {
-        // An absent role means assistant: the schema states that in prose, since a
-        // validator treats its default as documentation rather than as behaviour.
-        var role = AGUIChatMessageExtensions.MapChatRole(textStart.Role ?? AGUIRoles.Assistant);
+        // The .NET server can stream plain text for ChatRole.Tool. Keep the existing
+        // case-insensitive role mapping, but never expose reasoning as answer text.
+        var textRole = textStart.Role ?? AGUIRoles.Assistant;
+        if (string.Equals(textRole, AGUIRoles.Reasoning, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException($"Invalid TEXT_MESSAGE_START role: {textRole}");
+        }
+
+        var role = AGUIChatMessageExtensions.MapChatRole(textRole);
         if (_activeMessages.ContainsKey(textStart.MessageId))
         {
             throw new InvalidOperationException(

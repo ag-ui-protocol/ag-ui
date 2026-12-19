@@ -55,6 +55,29 @@ public sealed class TextStreamingIntegrationTest : IntegrationTestBase
             });
     }
 
+    // JSON/SSE clients have historically accepted tool text. Protobuf enforces
+    // the narrower TextMessageRole enum before events reach the client.
+    [Fact]
+    public async Task PostRun_JsonToolText_PreservesRoleAndContinuesStreaming()
+    {
+        static async IAsyncEnumerable<ChatResponseUpdate> EmitUpdates()
+        {
+            yield return new ChatResponseUpdate(ChatRole.Assistant, "Before") { MessageId = "a1" };
+            yield return new ChatResponseUpdate(ChatRole.Tool, "Tool output") { MessageId = "t1" };
+            yield return new ChatResponseUpdate(ChatRole.Assistant, "After") { MessageId = "a2" };
+            await Task.CompletedTask.ConfigureAwait(false);
+        }
+
+        var client = CreateClient((messages, options, ct) => EmitUpdates(), TransportFormat.Json);
+
+        var updates = await CollectUpdates(client, [new ChatMessage(ChatRole.User, "Hi")]);
+
+        var text = updates.Where(u => u.RawRepresentation is TextMessageContentEvent).ToList();
+        Assert.Equal([ChatRole.Assistant, ChatRole.Tool, ChatRole.Assistant], text.Select(u => u.Role));
+        Assert.Equal(["Before", "Tool output", "After"], text.Select(u => u.Text));
+        Assert.IsType<RunFinishedEvent>(updates.Last().RawRepresentation);
+    }
+
     [Theory]
     [InlineData(TransportFormat.Json)]
     [InlineData(TransportFormat.Protobuf)]
