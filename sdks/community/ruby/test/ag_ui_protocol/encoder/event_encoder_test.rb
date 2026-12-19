@@ -8,6 +8,17 @@ class EventEncoderTest < Minitest::Test
       assert_equal "text/event-stream", encoder.content_type
     end
 
+    should "return text/event-stream whatever the request accepts" do
+      [
+        "application/vnd.ag-ui.event+proto",
+        "*/*",
+        "text/event-stream, application/json"
+      ].each do |accept|
+        encoder = AgUiProtocol::EventEncoder.new(accept: accept)
+        assert_equal "text/event-stream", encoder.content_type, "accept: #{accept}"
+      end
+    end
+
     should "encode SSE with data prefix and double newline" do
       encoder = AgUiProtocol::EventEncoder.new
       event = AgUiProtocol::Core::Events::TextMessageContentEvent.new(message_id: "m1", delta: "hi")
