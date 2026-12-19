@@ -477,7 +477,27 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       options.hooks = {
         ...options.hooks,
         PreToolUse: [
-          ...(options.hooks?.PreToolUse ?? []),
+          ...(options.hooks?.PreToolUse ?? []).map((matcher) => ({
+            ...matcher,
+            hooks: matcher.hooks.map(
+              (hook): HookCallback =>
+                async (hookInput, toolUseId, hookOptions) => {
+                  const output = await hook(hookInput, toolUseId, hookOptions);
+                  if (
+                    hookInput.hook_event_name === "PreToolUse" &&
+                    (
+                      output as {
+                        hookSpecificOutput?: {
+                          permissionDecision?: string;
+                        };
+                      }
+                    ).hookSpecificOutput?.permissionDecision === "defer"
+                  )
+                    recovery.observeHostDeferral(hookInput.tool_use_id);
+                  return output;
+                },
+            ),
+          })),
           { hooks: [durableHook] },
         ],
       };

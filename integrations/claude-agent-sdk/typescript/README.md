@@ -216,8 +216,9 @@ session, tool configuration, result ownership and approval checks.
 
 Parent completion, an Agent launch result, and task completion notifications do
 not resolve a child's tool call. The adapter tracks observed child tool uses
-that can be deferred (`deferTools` or frontend tools) until a native result
-matches both the tool ID and `parent_tool_use_id`. At parent completion,
+that are deferred by its hook (`deferTools` or frontend tools) or by a host
+`PreToolUse` hook until a native result matches both the tool ID and
+`parent_tool_use_id`. At parent completion,
 unresolved deferred calls are retained in `unsupportedPendingTools` with their
 original ID, name, input and `parentToolUseId`; the run emits `RUN_ERROR`.
 Other tools still running in a background subagent do not block parent

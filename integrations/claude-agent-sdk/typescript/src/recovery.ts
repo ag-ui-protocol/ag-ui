@@ -98,11 +98,27 @@ export class RecoveryRun {
     string,
     SDKDeferredToolUse & { parentToolUseId: string }
   >();
+  private observedChildTools = new Map<
+    string,
+    SDKDeferredToolUse & { parentToolUseId: string }
+  >();
+  private hostDeferredTools = new Set<string>();
   observeChildTool(tool: SDKDeferredToolUse, parentToolUseId: string) {
-    // Only tools that can be deferred require child recovery. Native tools
-    // still running in a background subagent must not block parent completion.
-    if (!this.frontendNames.has(tool.name)) return;
-    this.childTools.set(tool.id, structuredClone({ ...tool, parentToolUseId }));
+    const child = structuredClone({ ...tool, parentToolUseId });
+    this.observedChildTools.set(tool.id, child);
+    // A child only needs recovery when it is deferred by our hook or a host hook.
+    // Ordinary native tools still running in a background subagent do not block
+    // parent completion.
+    if (
+      this.frontendNames.has(tool.name) ||
+      this.hostDeferredTools.has(tool.id)
+    )
+      this.childTools.set(tool.id, structuredClone(child));
+  }
+  observeHostDeferral(toolUseId: string) {
+    this.hostDeferredTools.add(toolUseId);
+    const child = this.observedChildTools.get(toolUseId);
+    if (child) this.childTools.set(toolUseId, structuredClone(child));
   }
   checkpointDeferred(sessionId: string, profile: string): boolean {
     if (this.deferredTools.size < 2) return false;
@@ -149,6 +165,7 @@ export class RecoveryRun {
     deferTools: string[] = [],
     historicalResults: ToolMessage[] = [],
   ) {
+    this.assertSupported();
     this.tools = structuredClone(
       binding?.pending && binding.frontendTools
         ? binding.frontendTools
@@ -158,20 +175,6 @@ export class RecoveryRun {
       ...this.tools.map((tool) => `mcp__ag_ui__${tool.name}`),
       ...deferTools,
     ]);
-    if (binding?.unsupportedPendingTools?.length) {
-      const deferrableNames = new Set([
-        ...this.frontendNames,
-        ...(binding.frontendTools ?? []).map(
-          (tool) => `mcp__ag_ui__${tool.name}`,
-        ),
-      ]);
-      const unsupported = binding.unsupportedPendingTools.filter(
-        (tool) => !tool.parentToolUseId || deferrableNames.has(tool.name),
-      );
-      if (unsupported.length) binding.unsupportedPendingTools = unsupported;
-      else delete binding.unsupportedPendingTools;
-    }
-    this.assertSupported();
     const pending = binding?.pending;
     if (pending?.name.startsWith("mcp__ag_ui__")) {
       const results = input.messages.filter(
@@ -384,12 +387,15 @@ export class RecoveryRun {
     toolUseId: string,
     parentToolUseId?: string | null,
   ): boolean {
-    const child = this.childTools.get(toolUseId);
+    const deferredChild = this.childTools.get(toolUseId);
+    const child = deferredChild ?? this.observedChildTools.get(toolUseId);
     if (child && child.parentToolUseId !== parentToolUseId) return false;
+    this.observedChildTools.delete(toolUseId);
+    this.hostDeferredTools.delete(toolUseId);
     this.childTools.delete(toolUseId);
     // A correlated child result can complete the last outstanding call in a batch.
     const observed =
-      this.deferredTools.delete(toolUseId) || child !== undefined;
+      this.deferredTools.delete(toolUseId) || deferredChild !== undefined;
     const changed = this.observePendingToolResult(toolUseId);
     if (
       observed &&

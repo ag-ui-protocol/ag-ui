@@ -697,51 +697,47 @@ it("ignores unresolved non-deferred child tools on parent completion", () => {
   expect(run.binding?.unsupportedPendingTools).toBeUndefined();
 });
 
-it("prunes legacy non-deferred child diagnostics before asserting support", () => {
-  const binding = {
-    sessionId: "native",
-    profile: "profile",
-    unsupportedPendingTools: [
-      {
-        id: "legacy-child-read",
-        name: "Read",
-        input: { file_path: "/fixture" },
-        parentToolUseId: "parent-agent",
-      },
-      { ...pending, id: "legacy-parent-batch" },
-    ],
+it("retains only host-deferred child calls on parent completion", () => {
+  const ordinary = {
+    id: "child-ordinary",
+    name: "Read",
+    input: { file_path: "/ordinary" },
   };
-  const run = new RecoveryRun(binding, input(), ["AskUserQuestion"]);
+  const deferred = {
+    id: "child-deferred",
+    name: "Read",
+    input: { file_path: "/deferred" },
+  };
+  const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
+  run.observeChildTool(ordinary, "parent-agent");
+  run.observeHostDeferral(deferred.id);
+  run.observeChildTool(deferred, "parent-agent");
+  run.observe("native", "profile", {});
   expect(run.binding?.unsupportedPendingTools).toEqual([
-    { ...pending, id: "legacy-parent-batch" },
+    { ...deferred, parentToolUseId: "parent-agent" },
   ]);
-  expect(() => run.assertSupported()).not.toThrow();
-
-  const onlyChild = {
-    sessionId: "native",
-    profile: "profile",
-    unsupportedPendingTools: [
-      {
-        id: "legacy-child-read",
-        name: "Read",
-        input: { file_path: "/fixture" },
-        parentToolUseId: "parent-agent",
-      },
-    ],
-  };
-  expect(
-    new RecoveryRun(onlyChild, input(), ["AskUserQuestion"]).binding
-      ?.unsupportedPendingTools,
-  ).toBeUndefined();
-});
-
-it("still rejects legacy deferrable child diagnostics", () => {
-  const binding = {
-    sessionId: "native",
-    profile: "profile",
-    unsupportedPendingTools: [{ ...pending, parentToolUseId: "parent-agent" }],
-  };
-  expect(() => new RecoveryRun(binding, input(), ["Bash"])).toThrow(
+  expect(run.binding?.pending).toBeUndefined();
+  expect(() => run.assertSupported()).toThrow(
     "child deferral recovery is unsupported",
   );
+});
+
+it("preserves stored child diagnostics when current deferTools differ", () => {
+  const binding = {
+    sessionId: "native",
+    profile: "profile",
+    unsupportedPendingTools: [
+      {
+        id: "legacy-child-read",
+        name: "Read",
+        input: { file_path: "/fixture" },
+        parentToolUseId: "parent-agent",
+      },
+    ],
+  };
+  const saved = structuredClone(binding);
+  expect(() => new RecoveryRun(binding, input(), ["AskUserQuestion"])).toThrow(
+    "child deferral recovery is unsupported",
+  );
+  expect(binding).toEqual(saved);
 });
