@@ -291,7 +291,11 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
     }
     if (event is ToolCallResultEvent) {
       _rememberToolResult(event);
-      _updateTool(event.toolCallId, result: event.content, isStreaming: false);
+      _updateTool(
+        event.toolCallId,
+        result: ChatMessage.toolResultText(event.content),
+        isStreaming: false,
+      );
     } else if (event is ToolCallStartEvent) {
       _rememberToolStart(event);
       _updateTool(
@@ -347,9 +351,15 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
         ..addAll(event.messages);
       for (final message in event.messages) {
         if (message is ToolMessage) {
+          // Project the full union, not the nullable text getter: for
+          // multipart content `message.content` is null, which _updateTool
+          // reads as "keep the previous result" and would leave stale
+          // streamed text on the row. toolResultText yields '' for empty
+          // parts, clearing the row. The typed parts themselves stay in
+          // _history above for replay.
           _updateTool(
             message.toolCallId,
-            result: message.content,
+            result: ChatMessage.toolResultText(message.messageContent),
             isStreaming: false,
           );
         }
@@ -564,14 +574,14 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
     if (previous != null && previous is! ToolMessage) return;
     final result = previous is ToolMessage
         ? previous.copyWith(
-            content: event.content,
+            messageContent: event.content,
             toolCallId: event.toolCallId,
             metadata: mergeMetadata(previous.metadata, event.metadata),
             subagentRunId: event.subagentRunId ?? previous.subagentRunId,
           )
-        : ToolMessage(
+        : ToolMessage.fromContent(
             id: event.messageId,
-            content: event.content,
+            messageContent: event.content,
             toolCallId: event.toolCallId,
             metadata: event.metadata,
             subagentRunId: event.subagentRunId,
@@ -650,7 +660,8 @@ class ChatPageState extends ChangeNotifier with AgUiEventHandling {
       content: [
         '🔧 Tool: $toolName',
         if (toolArgs.isNotEmpty) 'Arguments: $toolArgs',
-        if (toolResult != null) 'Result: $toolResult',
+        if (toolResult != null && toolResult.isNotEmpty)
+          'Result: $toolResult',
       ].join('\n'),
       timestamp: previous?.timestamp ?? DateTime.now(),
       isStreaming: isStreaming ?? previous?.isStreaming ?? false,

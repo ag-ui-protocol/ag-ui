@@ -312,11 +312,17 @@ enum ToolCallResultRole {
   }
 }
 
-/// Event containing the result of a tool call
+/// Event containing the result of a tool call.
+///
+/// [content] is the 1.0 `string | ContentPart[]` union: plain text or an
+/// ordered list of content parts. The default constructor takes plain
+/// text (wrapping it in [TextToolResultContent]); use
+/// [ToolCallResultEvent.multipart] for parts or
+/// [ToolCallResultEvent.fromContent] for a [ToolResultContent] value.
 final class ToolCallResultEvent extends _SubagentAttributedEvent {
   final String messageId;
   final String toolCallId;
-  final String content;
+  final ToolResultContent content;
 
   /// Optional role discriminator for the tool-call result.
   ///
@@ -324,7 +330,39 @@ final class ToolCallResultEvent extends _SubagentAttributedEvent {
   /// pattern — same as every other nullable field on this event.
   final ToolCallResultRole? role;
 
-  const ToolCallResultEvent({
+  /// Creates a plain-text tool-call result; [content] is wrapped in
+  /// [TextToolResultContent].
+  ///
+  /// Not `const` because it wraps [content] at runtime. For a compile-time
+  /// constant, use [ToolCallResultEvent.fromContent] with a `const`
+  /// [TextToolResultContent].
+  ToolCallResultEvent({
+    required this.messageId,
+    required this.toolCallId,
+    required String content,
+    this.role,
+    super.timestamp,
+    super.metadata,
+    super.subagentRunId,
+    super.rawEvent,
+  })  : content = TextToolResultContent(content),
+        super(eventType: EventType.toolCallResult);
+
+  /// Creates a multipart tool-call result from an ordered list of [parts].
+  ToolCallResultEvent.multipart({
+    required this.messageId,
+    required this.toolCallId,
+    required List<InputContent> parts,
+    this.role,
+    super.timestamp,
+    super.metadata,
+    super.subagentRunId,
+    super.rawEvent,
+  })  : content = PartsToolResultContent(parts),
+        super(eventType: EventType.toolCallResult);
+
+  /// Creates a tool-call result from a [ToolResultContent] union value.
+  const ToolCallResultEvent.fromContent({
     required this.messageId,
     required this.toolCallId,
     required this.content,
@@ -351,7 +389,7 @@ final class ToolCallResultEvent extends _SubagentAttributedEvent {
         role = ToolCallResultRole.tool;
       }
     }
-    return ToolCallResultEvent(
+    return ToolCallResultEvent.fromContent(
       metadata: _readMetadata(json),
       subagentRunId: _readSubagentRunId(json),
       messageId: JsonDecoder.requireEitherField<String>(
@@ -364,7 +402,7 @@ final class ToolCallResultEvent extends _SubagentAttributedEvent {
         'toolCallId',
         'tool_call_id',
       ),
-      content: JsonDecoder.requireField<String>(json, 'content'),
+      content: ToolResultContent.fromJson(json['content']),
       role: role,
       timestamp: JsonDecoder.optionalIntField(json, 'timestamp'),
       rawEvent: _readRawEvent(json),
@@ -376,7 +414,7 @@ final class ToolCallResultEvent extends _SubagentAttributedEvent {
         ...super.toJson(),
         'messageId': messageId,
         'toolCallId': toolCallId,
-        'content': content,
+        'content': content.toJson(),
         if (role != null) 'role': role!.value,
       };
 
@@ -386,12 +424,12 @@ final class ToolCallResultEvent extends _SubagentAttributedEvent {
     Object? subagentRunId = kUnsetSentinel,
     String? messageId,
     String? toolCallId,
-    String? content,
+    ToolResultContent? content,
     Object? role = kUnsetSentinel,
     int? timestamp,
     dynamic rawEvent,
   }) {
-    return ToolCallResultEvent(
+    return ToolCallResultEvent.fromContent(
       metadata: resolveNullableCopy<Metadata>(metadata, this.metadata),
       subagentRunId: resolveNullableCopy<String>(
         subagentRunId,
