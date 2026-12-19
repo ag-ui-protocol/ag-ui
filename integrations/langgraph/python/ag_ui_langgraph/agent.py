@@ -20,6 +20,7 @@ except ImportError:
 from langchain_core.runnables import RunnableConfig, ensure_config
 from langchain_core.runnables.config import merge_configs
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.channels.binop import BinaryOperatorAggregate
 from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
 from pydantic_core import to_jsonable_python
@@ -2706,9 +2707,20 @@ class LangGraphAgent:
                 "forking only at %r (other branches are not replayed)",
                 next_nodes, next_nodes[0],
             )
+        # The fork already holds the checkpoint's state. Writing a reducer
+        # channel (e.g. operator.add) back would combine it with itself. Messages
+        # stay: add_messages replaces by id.
+        channels = getattr(self.graph, "channels", {})
+        replay_values = {
+            key: value
+            for key, value in time_travel_checkpoint.values.items()
+            if key == "messages"
+            or not isinstance(channels.get(key), BinaryOperatorAggregate)
+        }
+
         fork = await self.graph.aupdate_state(
             time_travel_checkpoint.config,
-            time_travel_checkpoint.values,
+            replay_values,
             as_node=next_nodes[0] if next_nodes else "__start__",
         )
 
@@ -2728,7 +2740,7 @@ class LangGraphAgent:
         # cancelled-call repair cannot see that result and must stay off.
         self._skip_cancelled_tool_repair = True
         try:
-            stream_input = self.langgraph_default_merge_state(time_travel_checkpoint.values, [message_checkpoint], input)
+            stream_input = self.langgraph_default_merge_state(replay_values, [message_checkpoint], input)
         finally:
             self._skip_cancelled_tool_repair = False
         subgraphs_stream_enabled = input.forwarded_props.get('stream_subgraphs', True) if input.forwarded_props else True
