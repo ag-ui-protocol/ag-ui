@@ -112,8 +112,11 @@ export class RecoveryRun {
     if (
       this.frontendNames.has(tool.name) ||
       this.hostDeferredTools.has(tool.id)
-    )
+    ) {
       this.childTools.set(tool.id, structuredClone(child));
+      return true;
+    }
+    return false;
   }
   observeHostDeferral(toolUseId: string) {
     this.hostDeferredTools.add(toolUseId);

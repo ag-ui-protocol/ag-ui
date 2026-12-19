@@ -651,16 +651,25 @@ export class ClaudeAgentAdapter extends AbstractAgent {
   ): AsyncIterable<SDKMessage> {
     for await (const message of stream) {
       if (message.type === "assistant" && message.parent_tool_use_id) {
+        let promoted = false;
         for (const block of message.message.content) {
           if (block.type === "tool_use")
-            recovery.observeChildTool(
-              {
-                id: block.id,
-                name: block.name,
-                input: block.input as Record<string, unknown>,
-              },
-              message.parent_tool_use_id,
-            );
+            promoted =
+              recovery.observeChildTool(
+                {
+                  id: block.id,
+                  name: block.name,
+                  input: block.input as Record<string, unknown>,
+                },
+                message.parent_tool_use_id,
+              ) || promoted;
+        }
+        if (promoted) {
+          const sessionId = message.session_id ?? recovery.binding?.sessionId;
+          if (sessionId) {
+            recovery.observe(sessionId, profile);
+            if (recovery.binding) await saveBinding();
+          }
         }
       }
       if (message.type === "user" && Array.isArray(message.message.content)) {
