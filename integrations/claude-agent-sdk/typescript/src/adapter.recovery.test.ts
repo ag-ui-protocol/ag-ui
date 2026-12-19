@@ -1260,6 +1260,106 @@ it("retains only a host-deferred child call among background child tools", async
   expect(saved?.pending).toBeUndefined();
 });
 
+it("persists a host-deferred child diagnostic before a cancelled run ends", async () => {
+  let saved: SessionBinding | undefined;
+  const child = {
+    id: "child-deferred",
+    name: "Read",
+    input: { file_path: "/deferred" },
+  };
+  const hostHook: HookCallback = async (hookInput) =>
+    hookInput.hook_event_name === "PreToolUse"
+      ? {
+          hookSpecificOutput: {
+            hookEventName: "PreToolUse",
+            permissionDecision: "defer",
+          },
+        }
+      : {};
+  let ready!: () => void;
+  let closed!: () => void;
+  const hooksRan = new Promise<void>((resolve) => {
+    ready = resolve;
+  });
+  const finish = new Promise<void>((resolve) => {
+    closed = resolve;
+  });
+  sdk.query.mockImplementation(({ options }) =>
+    Object.assign(
+      (async function* () {
+        yield {
+          type: "system",
+          subtype: "init",
+          session_id: "original-session",
+        };
+        yield {
+          type: "assistant",
+          uuid: "child-message",
+          parent_tool_use_id: "parent-agent",
+          message: {
+            id: "child-message",
+            content: [{ type: "tool_use", ...child }],
+          },
+        };
+        for (const matcher of options.hooks.PreToolUse)
+          for (const hook of matcher.hooks)
+            await hook(
+              {
+                hook_event_name: "PreToolUse",
+                session_id: "original-session",
+                tool_use_id: child.id,
+                tool_name: child.name,
+                tool_input: child.input,
+                agent_id: "child-agent",
+              },
+              child.id,
+              { signal: new AbortController().signal },
+            );
+        ready();
+        await finish;
+      })(),
+      { close: closed },
+    ),
+  );
+  const config = {
+    sessionRecovery: {
+      profile: "test",
+      deferTools: ["AskUserQuestion"],
+      resolveProfile: async () => ({
+        cwd: "/original",
+        hooks: { PreToolUse: [{ hooks: [hostHook] }] },
+      }),
+      store: {
+        load: async () => structuredClone(saved),
+        save: async (_id: string, binding: SessionBinding) => {
+          saved = structuredClone(binding);
+        },
+      },
+    },
+  };
+  const subscription = new ClaudeAgentAdapter(config)
+    .run({
+      ...request(),
+      messages: [{ id: "start", role: "user", content: "start" }],
+    })
+    .subscribe();
+  await hooksRan;
+  subscription.unsubscribe();
+  expect(saved?.unsupportedPendingTools).toEqual([
+    { ...child, parentToolUseId: "parent-agent" },
+  ]);
+  const next = await collect(new ClaudeAgentAdapter(config), {
+    ...request(),
+    runId: "next-run",
+    messages: [{ id: "next", role: "user", content: "next turn" }],
+  });
+  expect(next.at(-1)).toMatchObject({
+    type: "RUN_ERROR",
+    message: expect.stringContaining("child tool calls remain unresolved"),
+  });
+  expect(sdk.query).toHaveBeenCalledTimes(1);
+});
+
 it("retains a saved child diagnostic when deferTools change on a fresh adapter", async () => {
   let saved: SessionBinding | undefined;
   const child = {

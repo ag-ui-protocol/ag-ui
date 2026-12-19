@@ -492,8 +492,11 @@ export class ClaudeAgentAdapter extends AbstractAgent {
                         };
                       }
                     ).hookSpecificOutput?.permissionDecision === "defer"
-                  )
+                  ) {
                     recovery.observeHostDeferral(hookInput.tool_use_id);
+                    recovery.observe(hookInput.session_id, profile);
+                    await saveRecoveryBinding();
+                  }
                   return output;
                 },
             ),

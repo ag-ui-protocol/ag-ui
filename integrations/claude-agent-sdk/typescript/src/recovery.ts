@@ -419,6 +419,14 @@ export class RecoveryRun {
     delete this.binding.pending;
     return true;
   }
+  private recordUnsupportedPendingTools() {
+    this.binding!.unsupportedPendingTools = [
+      ...new Map([...this.deferredTools, ...this.childTools]).values(),
+    ];
+    // Child identities are diagnostic, never parent-session resume targets.
+    if (this.binding!.pending && this.childTools.has(this.binding!.pending.id))
+      delete this.binding!.pending;
+  }
   observe(
     sessionId: string,
     profile: string,
@@ -434,7 +442,10 @@ export class RecoveryRun {
     this.binding ??= { sessionId, profile };
     if (this.tools.length || this.binding.frontendTools)
       this.binding.frontendTools = structuredClone(this.tools);
-    if (!result) return;
+    if (!result) {
+      if (this.childTools.size) this.recordUnsupportedPendingTools();
+      return;
+    }
     if (result.stop_reason === "tool_deferred_unavailable")
       throw new Error(
         "Deferred tool is unavailable. Restore the original tool/MCP configuration before resuming.",
@@ -462,12 +473,7 @@ export class RecoveryRun {
       delete this.binding.pending;
     }
     if (this.deferredTools.size > 1 || this.childTools.size) {
-      this.binding.unsupportedPendingTools = [
-        ...new Map([...this.deferredTools, ...this.childTools]).values(),
-      ];
-      // Child identities are diagnostic, never parent-session resume targets.
-      if (this.binding.pending && this.childTools.has(this.binding.pending.id))
-        delete this.binding.pending;
+      this.recordUnsupportedPendingTools();
     } else if (!result.is_error) delete this.binding.unsupportedPendingTools;
   }
 }
