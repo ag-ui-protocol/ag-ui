@@ -24,7 +24,7 @@ final class ToolExecutionErrorDescriptionTests: XCTestCase {
         XCTAssertEqual(ToolExecutionError.circuitBreakerOpen(toolName: "weather").localizedDescription,
                        "Tool 'weather' is temporarily unavailable.")
         XCTAssertEqual(ToolExecutionError.executionFailed(toolName: "weather", underlyingError: Underlying()).localizedDescription,
-                       "Tool 'weather' failed: disk full")
+                       "Tool 'weather' failed.")
         XCTAssertTrue(ToolExecutionError.timeout(toolName: "weather", duration: .seconds(2)).localizedDescription
             .hasPrefix("Tool 'weather' timed out after"))
     }

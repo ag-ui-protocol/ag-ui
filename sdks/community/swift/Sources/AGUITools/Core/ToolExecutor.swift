@@ -272,8 +272,10 @@ extension ToolExecutionError: LocalizedError {
             return "Tool '\(toolName)' timed out after \(duration)."
         case .toolNotFound(let toolName):
             return "Tool '\(toolName)' is not registered."
-        case .executionFailed(let toolName, let underlyingError):
-            return "Tool '\(toolName)' failed: \(underlyingError.localizedDescription)"
+        case .executionFailed(let toolName, _):
+            // The underlying error can hold local details (paths, internal services) and stays
+            // local; the agent gets a generic message.
+            return "Tool '\(toolName)' failed."
         case .circuitBreakerOpen(let toolName):
             return "Tool '\(toolName)' is temporarily unavailable."
         }
