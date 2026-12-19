@@ -44,6 +44,10 @@ actor ConversationHistoryManager {
     /// Storage for per-thread conversation histories.
     private var threadHistories: [String: [any Message]] = [:]
 
+    /// How many times each thread was cleared, and how many times all threads were.
+    private var threadClears: [String: Int] = [:]
+    private var allClears = 0
+
     /// Creates a new conversation history manager.
     public init() {}
 
@@ -52,8 +56,38 @@ actor ConversationHistoryManager {
     /// - Parameters:
     ///   - message: The message to append
     ///   - threadId: The thread identifier
-    public func append(message: any Message, to threadId: String) {
+    ///   - generation: When set, the message is recorded only if the thread has not been
+    ///     cleared since ``generation(of:)`` returned this value.
+    /// - Returns: `true` when the message was recorded.
+    @discardableResult
+    public func append(message: any Message, to threadId: String, generation: Int? = nil) -> Bool {
+        guard isCurrent(generation, threadId) else { return false }
         threadHistories[threadId, default: []].append(message)
+        return true
+    }
+
+    /// The thread's clear generation: it changes every time the thread is cleared, so a run
+    /// can capture it when it starts and stop writing once the user clears the thread.
+    ///
+    /// - Parameter threadId: The thread identifier
+    /// - Returns: The current generation
+    func generation(of threadId: String) -> Int {
+        allClears + threadClears[threadId, default: 0]
+    }
+
+    /// Replaces a thread's messages (for example with a messages snapshot). Unlike
+    /// ``clear(threadId:)``, this does not change the thread's generation.
+    ///
+    /// - Returns: `true` when the messages were replaced.
+    @discardableResult
+    func replace(_ messages: [any Message], in threadId: String, generation: Int? = nil) -> Bool {
+        guard isCurrent(generation, threadId) else { return false }
+        threadHistories[threadId] = messages
+        return true
+    }
+
+    private func isCurrent(_ generation: Int?, _ threadId: String) -> Bool {
+        generation.map { $0 == self.generation(of: threadId) } ?? true
     }
 
     /// Records an assistant message. When the thread already has an assistant message with the
@@ -64,14 +98,18 @@ actor ConversationHistoryManager {
     /// - Parameters:
     ///   - message: The assistant message to record
     ///   - threadId: The thread identifier
-    func record(_ message: AssistantMessage, to threadId: String) {
+    ///   - generation: When set, recorded only if the thread has not been cleared since
+    /// - Returns: `true` when the message was recorded.
+    @discardableResult
+    func record(_ message: AssistantMessage, to threadId: String, generation: Int? = nil) -> Bool {
+        guard isCurrent(generation, threadId) else { return false }
         var messages = threadHistories[threadId] ?? []
         guard let index = messages.lastIndex(where: { $0.id == message.id }),
               let recorded = messages[index] as? AssistantMessage
         else {
             messages.append(message)
             threadHistories[threadId] = messages
-            return
+            return true
         }
         let recordedCalls = recorded.toolCalls ?? []
         let newCalls = (message.toolCalls ?? []).filter { call in !recordedCalls.contains { $0.id == call.id } }
@@ -84,6 +122,7 @@ actor ConversationHistoryManager {
             encryptedValue: recorded.encryptedValue
         )
         threadHistories[threadId] = messages
+        return true
     }
 
     /// Records a tool result directly after the assistant message that made the call
@@ -96,9 +135,11 @@ actor ConversationHistoryManager {
     /// - Parameters:
     ///   - toolMessage: The tool result to record
     ///   - threadId: The thread identifier
+    ///   - generation: When set, recorded only if the thread has not been cleared since
     /// - Returns: `true` when the result was recorded.
     @discardableResult
-    func insertToolResult(_ toolMessage: ToolMessage, to threadId: String) -> Bool {
+    func insertToolResult(_ toolMessage: ToolMessage, to threadId: String, generation: Int? = nil) -> Bool {
+        guard isCurrent(generation, threadId) else { return false }
         var messages = threadHistories[threadId] ?? []
         guard let callIndex = messages.lastIndex(where: { message in
             (message as? AssistantMessage)?.toolCalls?.contains { $0.id == toolMessage.toolCallId } ?? false
@@ -196,8 +237,10 @@ actor ConversationHistoryManager {
     public func clear(threadId: String? = nil) {
         if let threadId = threadId {
             threadHistories.removeValue(forKey: threadId)
+            threadClears[threadId, default: 0] += 1
         } else {
             threadHistories.removeAll()
+            allClears += 1
         }
     }
 

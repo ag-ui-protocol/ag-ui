@@ -100,6 +100,30 @@ private actor ClearingChartTool: ToolExecutor {
     }
 }
 
+/// A client-side tool whose execution clears its thread right before returning, while its
+/// call is still pending (not yet recorded).
+private actor ClearOnReturnChartTool: ToolExecutor {
+    let tool = Tool(name: "barChart", description: "Shows a bar chart", parameters: Data("{}".utf8))
+    private let box: AgentBox
+
+    init(box: AgentBox) {
+        self.box = box
+    }
+
+    func execute(context _: ToolExecutionContext) async throws -> ToolExecutionResult {
+        await box.agent?.clearHistory(threadId: "t1")
+        return .success(content: "")
+    }
+
+    nonisolated func validate(toolCall _: ToolCall) -> ToolValidationResult {
+        .valid
+    }
+
+    nonisolated func maximumExecutionTime() -> Duration? {
+        nil
+    }
+}
+
 /// A client-side tool that records the arguments it was called with.
 private actor RecordingChartTool: ToolExecutor {
     let tool = Tool(
@@ -495,6 +519,30 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
                 XCTAssertTrue(callIds.contains(result.toolCallId), "Result without its call in \(input.runId)")
             }
         }
+    }
+
+    func test_clearWhileCallIsPending_recordsNothing_andSendsNoFollowUp() async throws {
+        // Given: the thread is cleared while the call is still pending, with no text after it
+        let registry = DefaultToolRegistry()
+        let box = AgentBox()
+        try await registry.register(executor: ClearOnReturnChartTool(box: box))
+        var config = try StatefulAgUiAgentConfig(baseURL: XCTUnwrap(URL(string: "https://placeholder.local")))
+        config.toolRegistry = registry
+        let transport = ScriptedTransport([
+            run("r1", toolCall("c1", "barChart", args: chartArgs)),
+            run("r2", text("a2", "More.")),
+        ])
+        let agent = StatefulAgUiAgent(transport: transport, config: config)
+        await box.set(agent)
+
+        // When
+        try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+        // Then: the cleared thread stays empty and nothing is sent for it
+        let history = await agent.history(for: "t1")
+        XCTAssertTrue(history.isEmpty, "Expected an empty thread, got \(history.map(\.role))")
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 1)
     }
 
     // MARK: - Follow-up state

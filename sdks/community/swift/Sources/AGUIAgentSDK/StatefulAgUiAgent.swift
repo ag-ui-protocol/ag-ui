@@ -257,9 +257,14 @@ public final class StatefulAgUiAgent: Sendable {
             state: stateToUse
         )
 
+        // Writes from this conversation stop once the thread is cleared.
+        let generation = await historyManager.generation(of: threadId)
+
         // Start the request now, so connection errors are still thrown from this call.
         let stream = try await startRun(input)
-        return runConversation(firstInput: input, firstStream: stream, threadId: threadId, state: stateToUse)
+        return runConversation(
+            firstInput: input, firstStream: stream, threadId: threadId, generation: generation, state: stateToUse
+        )
     }
 
     /// Retrieves the conversation history for a thread.
@@ -354,10 +359,14 @@ public final class StatefulAgUiAgent: Sendable {
     ///
     /// `state` is the state the first run was sent with. Each follow-up run is sent with that
     /// state as the previous run's `STATE_SNAPSHOT` and `STATE_DELTA` events left it.
+    ///
+    /// `generation` is the thread's clear generation when the conversation started: once the
+    /// thread is cleared, nothing more is recorded in it and no follow-up run is sent.
     private func runConversation(
         firstInput: RunAgentInput,
         firstStream: AsyncThrowingStream<any AGUIEvent, Error>,
         threadId: String,
+        generation: Int,
         state: State
     ) -> AsyncThrowingStream<any AGUIEvent, Error> {
         AsyncThrowingStream { continuation in
@@ -371,18 +380,23 @@ public final class StatefulAgUiAgent: Sendable {
                         let outcome: RunOutcome
                         do {
                             outcome = try await self.trackRun(
-                                stream: stream, threadId: threadId, state: state, continuation: continuation
+                                stream: stream, threadId: threadId, generation: generation,
+                                state: state, continuation: continuation
                             )
                         } catch {
                             // Keep the results of tools that completed, stop collecting this
                             // run, and report the stream's own error.
-                            _ = await self.recordToolResults(runId: input.runId, threadId: threadId)
+                            _ = await self.recordToolResults(runId: input.runId, threadId: threadId, generation: generation)
                             throw error
                         }
                         state = outcome.state
-                        let hasToolResults = await self.recordToolResults(runId: input.runId, threadId: threadId)
-                        // Only a run that finished successfully is continued.
+                        let hasToolResults = await self.recordToolResults(
+                            runId: input.runId, threadId: threadId, generation: generation
+                        )
+                        let isCleared = await self.historyManager.generation(of: threadId) != generation
+                        // Only a run that finished successfully, in a thread not cleared since, is continued.
                         guard hasToolResults,
+                              !isCleared,
                               outcome.canFollowUp,
                               self.config.toolResultMode == .followUpRun,
                               followUpRuns < Self.maxToolFollowUpRuns,
@@ -424,6 +438,7 @@ public final class StatefulAgUiAgent: Sendable {
     private func trackRun(
         stream: AsyncThrowingStream<any AGUIEvent, Error>,
         threadId: String,
+        generation: Int,
         state: State,
         continuation: AsyncThrowingStream<any AGUIEvent, Error>.Continuation
     ) async throws -> RunOutcome {
@@ -445,7 +460,7 @@ public final class StatefulAgUiAgent: Sendable {
             } catch {
                 // The run failed: still record the message it was building, then rethrow.
                 if let pending = currentAssistantMessage {
-                    await historyManager.record(pending, to: threadId)
+                    await historyManager.record(pending, to: threadId, generation: generation)
                 }
                 throw error
             }
@@ -464,7 +479,7 @@ public final class StatefulAgUiAgent: Sendable {
                 // call, which gets no TOOL_CALL_RESULT from the server) is complete once the
                 // agent starts writing text: record it instead of overwriting it.
                 if let pending = currentAssistantMessage, !(pending.toolCalls ?? []).isEmpty {
-                    await self.historyManager.record(pending, to: threadId)
+                    await self.historyManager.record(pending, to: threadId, generation: generation)
                 }
                 openTextMessageId = start.messageId
                 currentAssistantMessage = AssistantMessage(
@@ -485,7 +500,7 @@ public final class StatefulAgUiAgent: Sendable {
 
             case let end as TextMessageEndEvent:
                 if let msg = currentAssistantMessage, msg.id == end.messageId {
-                    await self.historyManager.record(msg, to: threadId)
+                    await self.historyManager.record(msg, to: threadId, generation: generation)
                     currentAssistantMessage = nil
                 }
                 if openTextMessageId == end.messageId {
@@ -506,7 +521,7 @@ public final class StatefulAgUiAgent: Sendable {
                     // the history (recording merges into it). Anything pending is complete.
                     // A text message still streaming keeps the call, as when there's no parent.
                     if let pending = currentAssistantMessage {
-                        await self.historyManager.record(pending, to: threadId)
+                        await self.historyManager.record(pending, to: threadId, generation: generation)
                     }
                     currentAssistantMessage = AssistantMessage(id: parentId, content: nil, toolCalls: [newCall])
                 } else if let msg = currentAssistantMessage {
@@ -561,7 +576,7 @@ public final class StatefulAgUiAgent: Sendable {
                 // tool result. This handles turns where ToolCallStart/End events fire
                 // without a surrounding TextMessageStart/End envelope.
                 if let msg = currentAssistantMessage {
-                    await self.historyManager.record(msg, to: threadId)
+                    await self.historyManager.record(msg, to: threadId, generation: generation)
                     currentAssistantMessage = nil
                 }
                 let toolMessage = ToolMessage(
@@ -569,7 +584,7 @@ public final class StatefulAgUiAgent: Sendable {
                     content: result.content,
                     toolCallId: result.toolCallId
                 )
-                await self.historyManager.append(message: toolMessage, to: threadId)
+                await self.historyManager.append(message: toolMessage, to: threadId, generation: generation)
 
             // MARK: State events
 
@@ -599,10 +614,7 @@ public final class StatefulAgUiAgent: Sendable {
 
             case let msgSnapshot as MessagesSnapshotEvent:
                 // Replace the thread history with the authoritative snapshot.
-                await self.historyManager.clear(threadId: threadId)
-                for msg in msgSnapshot.messages {
-                    await self.historyManager.append(message: msg, to: threadId)
-                }
+                await self.historyManager.replace(msgSnapshot.messages, in: threadId, generation: generation)
                 // Calls the snapshot already holds are kept as the snapshot has them: drop
                 // them from the pending message, so they aren't recorded a second time.
                 if let pending = currentAssistantMessage {
@@ -618,7 +630,7 @@ public final class StatefulAgUiAgent: Sendable {
         // where a client-side tool call lands: it ends the run with no TEXT_MESSAGE_END or
         // TOOL_CALL_RESULT after it, and used to be dropped from the history.
         if let pending = currentAssistantMessage {
-            await historyManager.record(pending, to: threadId)
+            await historyManager.record(pending, to: threadId, generation: generation)
         }
         return RunOutcome(state: runState, canFollowUp: canFollowUp)
     }
@@ -646,11 +658,11 @@ public final class StatefulAgUiAgent: Sendable {
     /// A result whose call is no longer in the history is dropped.
     ///
     /// - Returns: `true` when at least one tool result was recorded.
-    private func recordToolResults(runId: String, threadId: String) async -> Bool {
+    private func recordToolResults(runId: String, threadId: String, generation: Int) async -> Bool {
         guard let collector = toolResultCollector else { return false }
         var recorded = false
         for result in await collector.takeResults(runId: runId) {
-            if await historyManager.insertToolResult(result, to: threadId) {
+            if await historyManager.insertToolResult(result, to: threadId, generation: generation) {
                 recorded = true
             }
         }
