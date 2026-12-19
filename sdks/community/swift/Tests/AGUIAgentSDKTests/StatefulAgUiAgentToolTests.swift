@@ -756,6 +756,41 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual(inputs.count, 1)
     }
 
+    func test_messagesSnapshotDuringArguments_updatesTheSnapshotsCall() async throws {
+        // Given: a snapshot holds c1 while its arguments are still streaming
+        let partial = #"{"title":"#
+        let snapshot = MessagesSnapshotEvent(messages: [
+            UserMessage(id: "u1", content: "Chart"),
+            AssistantMessage(id: "a1", toolCalls: [
+                ToolCall(id: "c1", function: FunctionCall(name: "barChart", arguments: partial)),
+            ]),
+        ])
+        let events: [any AGUIEvent] = [
+            ToolCallStartEvent(toolCallId: "c1", toolCallName: "barChart"),
+            ToolCallArgsEvent(toolCallId: "c1", delta: partial),
+            snapshot,
+            ToolCallArgsEvent(toolCallId: "c1", delta: #""Tasks by status"}"#),
+            ToolCallEndEvent(toolCallId: "c1"),
+        ]
+        let tool = RecordingChartTool()
+        let (agent, _) = try await makeAgent(
+            scripts: [run("r1", events)],
+            tool: tool,
+            configure: { $0.toolResultMode = .recordOnly }
+        )
+
+        // When
+        try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+        // Then: one entry for c1, the snapshot's, with the arguments the tool ran with
+        let executed = await tool.receivedArguments
+        XCTAssertEqual(executed, [chartArgs])
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool])
+        XCTAssertEqual(history[1].id, "a1")
+        XCTAssertEqual((history[1] as? AssistantMessage)?.toolCalls?.first?.function.arguments, chartArgs)
+    }
+
     func test_messagesSnapshotWithoutThePendingCall_keepsTheCall() async throws {
         // Given: the snapshot doesn't hold the client-side call yet
         let snapshot = MessagesSnapshotEvent(messages: [UserMessage(id: "u1", content: "Chart")])

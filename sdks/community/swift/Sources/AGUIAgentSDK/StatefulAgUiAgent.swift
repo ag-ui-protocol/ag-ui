@@ -561,12 +561,13 @@ public final class StatefulAgUiAgent: Sendable {
             case let msgSnapshot as MessagesSnapshotEvent:
                 // Replace the thread history with the authoritative snapshot.
                 await self.historyManager.replace(msgSnapshot.messages, in: threadId, generation: generation)
-                // Calls the snapshot already holds are kept as the snapshot has them, so they
-                // aren't recorded a second time.
+                // Calls the snapshot already holds keep the snapshot's entry, so they aren't
+                // recorded a second time. Their drafts stay: arguments still streaming update
+                // the snapshot's entry when the call is recorded.
                 let snapshotCallIds = Set(msgSnapshot.messages.flatMap {
                     ($0 as? AssistantMessage)?.toolCalls?.map(\.id) ?? []
                 })
-                calls.remove(snapshotCallIds)
+                calls.markInHistory(snapshotCallIds)
 
             default:
                 break
@@ -585,10 +586,15 @@ public final class StatefulAgUiAgent: Sendable {
 
     /// Records tool calls in their assistant messages, in the order the calls started. A call
     /// joins the message with its ID when the history has one; otherwise a message is added.
+    /// A call the history already holds (from a messages snapshot) is updated in place.
     private func recordCalls(_ drafts: [ToolCallDraft], threadId: String, generation: Int) async {
         var messageIds: [String] = []
         var callsByMessage: [String: [ToolCall]] = [:]
         for draft in drafts {
+            if draft.isInHistory,
+               await historyManager.updateToolCall(draft.call, in: threadId, generation: generation) {
+                continue
+            }
             if callsByMessage[draft.messageId] == nil {
                 messageIds.append(draft.messageId)
             }
@@ -629,6 +635,8 @@ private struct ToolCallDraft {
     var arguments = ""
     /// Whether `TOOL_CALL_END` arrived.
     var isComplete = false
+    /// Whether the history already holds the call (a messages snapshot recorded it).
+    var isInHistory = false
 
     var call: ToolCall {
         ToolCall(id: id, function: FunctionCall(name: name, arguments: arguments))
@@ -653,9 +661,11 @@ private struct ToolCallDrafts {
         drafts[index].isComplete = true
     }
 
-    /// Forgets the calls with these IDs.
-    mutating func remove(_ ids: Set<String>) {
-        drafts.removeAll { ids.contains($0.id) }
+    /// Marks the calls with these IDs as already in the history.
+    mutating func markInHistory(_ ids: Set<String>) {
+        for index in drafts.indices where ids.contains(drafts[index].id) {
+            drafts[index].isInHistory = true
+        }
     }
 
     /// Returns and forgets the complete calls; calls still receiving arguments stay.

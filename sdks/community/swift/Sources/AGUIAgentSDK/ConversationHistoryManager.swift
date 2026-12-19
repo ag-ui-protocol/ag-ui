@@ -125,6 +125,32 @@ actor ConversationHistoryManager {
         return true
     }
 
+    /// Replaces a recorded tool call with `call` (same ID), for example to complete the
+    /// arguments of a call that a messages snapshot recorded while they were still streaming.
+    ///
+    /// - Returns: `true` when the thread holds the call and it was updated.
+    @discardableResult
+    func updateToolCall(_ call: ToolCall, in threadId: String, generation: Int? = nil) -> Bool {
+        guard isCurrent(generation, threadId), var messages = threadHistories[threadId] else { return false }
+        for index in messages.indices.reversed() {
+            guard let message = messages[index] as? AssistantMessage,
+                  var calls = message.toolCalls,
+                  let callIndex = calls.firstIndex(where: { $0.id == call.id })
+            else { continue }
+            calls[callIndex] = call
+            messages[index] = AssistantMessage(
+                id: message.id,
+                content: message.content,
+                name: message.name,
+                toolCalls: calls,
+                encryptedValue: message.encryptedValue
+            )
+            threadHistories[threadId] = messages
+            return true
+        }
+        return false
+    }
+
     /// Records a tool result directly after the assistant message that made the call
     /// (and after any results already recorded for that message), so every call is
     /// immediately followed by its results — the order LLM providers expect.
