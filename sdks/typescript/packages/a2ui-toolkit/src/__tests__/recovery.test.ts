@@ -107,4 +107,28 @@ describe("runA2UIGenerationWithRecovery", () => {
     expect(res.attempts).toHaveLength(2);
     expect(res.attempts[0].ok).toBe(false);
   });
+
+  it("retries when the validate hook rejects, feeding its message back to the sub-agent", async () => {
+    const titled = (variant: string) => ({ ...goodArgs, components: [root, { ...goodCard, variant }] });
+    const invokeSubagent = vi.fn(async (_p: string, attempt: number) => titled(attempt === 1 ? "body1" : "body"));
+    const validate = ({ components }: { components: Array<Record<string, unknown>> }) =>
+      components.some((c) => c.variant === "body1")
+        ? { path: "/components/1/variant", message: "Invalid enum value 'body1'" }
+        : undefined;
+    const res = await runA2UIGenerationWithRecovery({
+      basePrompt: "P",
+      catalog: CATALOG,
+      validate,
+      invokeSubagent,
+      buildEnvelope,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.attempts.map((a) => a.ok)).toEqual([false, true]);
+    expect(res.attempts[0].errors).toEqual([
+      { code: "custom_validation_failed", path: "/components/1/variant", message: "Invalid enum value 'body1'" },
+    ]);
+    expect(invokeSubagent.mock.calls[1][0]).toContain(
+      "- [custom_validation_failed] /components/1/variant: Invalid enum value 'body1'",
+    );
+  });
 });
