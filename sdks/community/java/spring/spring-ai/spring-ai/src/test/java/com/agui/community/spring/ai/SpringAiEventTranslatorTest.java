@@ -21,6 +21,8 @@ import java.util.Objects;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.part.ReasoningPart;
+import org.springframework.ai.chat.messages.part.TextPart;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.Generation;
 
@@ -192,6 +194,36 @@ class SpringAiEventTranslatorTest {
                 .map(e -> ((ReasoningMessageContentEvent) e).delta())
                 .reduce("", String::concat);
         assertEquals("reasoning", reasoning);
+    }
+
+    @Test
+    void mapsNativeReasoningPartsAndTextPartsInOrder() {
+        AssistantMessage message = AssistantMessage.builder()
+                .parts(List.of(
+                        TextPart.of("before"),
+                        ReasoningPart.of("thinking"),
+                        TextPart.of("after")))
+                .build();
+        List<Event> events = translate(new ChatResponse(List.of(new Generation(message))));
+
+        assertEquals(
+                List.of(
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END,
+                        EventType.REASONING_START,
+                        EventType.REASONING_MESSAGE_START,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_END,
+                        EventType.REASONING_END,
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END),
+                types(events));
+        assertEquals("before", assertInstanceOf(TextMessageContentEvent.class, events.get(1)).delta());
+        assertEquals("thinking",
+                assertInstanceOf(ReasoningMessageContentEvent.class, events.get(5)).delta());
+        assertEquals("after", assertInstanceOf(TextMessageContentEvent.class, events.get(9)).delta());
     }
 
     @Test

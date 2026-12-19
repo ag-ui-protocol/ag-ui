@@ -20,6 +20,9 @@ import java.util.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.part.MessagePart;
+import org.springframework.ai.chat.messages.part.ReasoningPart;
+import org.springframework.ai.chat.messages.part.TextPart;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.util.JsonHelper;
 
@@ -37,7 +40,7 @@ import org.springframework.ai.util.JsonHelper;
  * TOOL_CALL_START, TOOL_CALL_ARGS*, TOOL_CALL_END
  * </pre>
  *
- * <p>Reasoning is detected from inline {@code <think>...</think>} tags in the
+ * <p>Reasoning is also detected from inline {@code <think>...</think>} tags in the
  * streamed text via {@link ReasoningSegmenter}; content inside the tags becomes
  * the reasoning sub-stream and content outside becomes text. Switching between
  * text, reasoning and tool calls closes whichever message is currently open
@@ -125,10 +128,25 @@ final class SpringAiEventTranslator {
         }
         AssistantMessage message = response.getResult().getOutput();
 
-        String text = message.getText();
-        if (Objects.nonNull(text) && !text.isEmpty()) {
-            for (ReasoningSegmenter.Segment segment : segmenter.feed(text)) {
-                emitSegment(segment, events);
+        for (MessagePart part : message.getParts()) {
+            if (part instanceof TextPart textPart) {
+                String text = textPart.text();
+                if (Objects.nonNull(text) && !text.isEmpty()) {
+                    for (ReasoningSegmenter.Segment segment : segmenter.feed(text)) {
+                        emitSegment(segment, events);
+                    }
+                }
+            } else if (part instanceof ReasoningPart reasoningPart) {
+                // Native Spring AI reasoning is already typed; flush pending inline
+                // tag parsing before emitting it so mixed part streams keep their order.
+                for (ReasoningSegmenter.Segment segment : segmenter.flush()) {
+                    emitSegment(segment, events);
+                }
+                String reasoning = reasoningPart.text();
+                if (Objects.nonNull(reasoning) && !reasoning.isEmpty()) {
+                    emitSegment(new ReasoningSegmenter.Segment(
+                            ReasoningSegmenter.Kind.REASONING, reasoning), events);
+                }
             }
         }
 
