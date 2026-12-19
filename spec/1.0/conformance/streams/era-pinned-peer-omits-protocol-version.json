@@ -26,6 +26,17 @@
     ]
   },
   "expectOverrides": {
+    "java": {
+      "intentional": "Java speaks 1.0 without peer pinning or legacy translation. Retired event and content types are dropped.",
+      "eventTypes": [
+        "RUN_STARTED",
+        "RUN_FINISHED"
+      ],
+      "requestAbsentPaths": [],
+      "request": {
+        "protocolVersion": "1.0"
+      }
+    },
     "dotnet": {
       "intentional": "The .NET client has no peer-ceiling option: it declares the version it speaks on every request, so there is nothing for this lane to gate. `requestAbsentPaths` is emptied only to displace the base expectation \u2014 an override replaces a key rather than removing it \u2014 and `request` is what pins the declaration that goes out instead.",
       "requestAbsentPaths": [],

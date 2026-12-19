@@ -1,5 +1,6 @@
 package com.agui.community.core.event;
 
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -16,10 +17,19 @@ import java.util.Objects;
  *              {@code null}
  * @param value the value for {@code add}/{@code replace}/{@code test}
  *              operations, or {@code null}
+ * @param extensions additional JSON Patch members, including explicit nulls
  */
-public record JsonPatchOperation(String op, String path, String from, Object value) {
+public record JsonPatchOperation(String op, String path, String from, Object value,
+                                 Map<String, Object> extensions) {
+
+    /** Retains the previous constructor for callers omitting extension members. */
+    public JsonPatchOperation(String op, String path, String from, Object value) {
+        this(op, path, from, value, null);
+    }
 
     public JsonPatchOperation {
+        extensions = extensions == null ? Map.of()
+                : java.util.Collections.unmodifiableMap(new java.util.LinkedHashMap<>(extensions));
         Objects.requireNonNull(op, "op must not be null");
         Objects.requireNonNull(path, "path must not be null");
     }

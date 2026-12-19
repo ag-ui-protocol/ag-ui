@@ -17,6 +17,13 @@ registered tools) and is built over any `ChatModel`.
 |------|---------|
 | [`SpringAiAgent`](src/main/java/com/agui/community/spring/ai/SpringAiAgent.java) | Wraps a `ChatClient`. Maps the `RunAgentInput` conversation onto a Spring AI prompt, streams the response (`Flux<ChatResponse>`), and emits the AG-UI event lifecycle. |
 
+## Protocol 1.0
+
+The adapter declares `1.0` on `RUN_STARTED`. Unanswered client calls appear
+in `SuccessOutcome.pendingToolCallIds()`. Backend interrupt tools produce
+`InterruptOutcome` and accept resume entries. `emitInterruptOutcome` is
+deprecated and has no effect. The text prompt adapter reads text parts only.
+
 ## Event mapping
 
 A run produces the following AG-UI events:

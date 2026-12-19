@@ -109,6 +109,29 @@
     ]
   },
   "expectOverrides": {
+    "java": {
+      "intentional": "Check the content parts delivered to Java applications before reduction.",
+      "eventPaths": {
+        "4.content": [
+          {
+            "type": "text",
+            "text": "Invoice INV-2291 attached."
+          },
+          {
+            "type": "document",
+            "id": "toolparts-doc",
+            "source": {
+              "type": "url",
+              "value": "https://example.com/invoices/INV-2291.pdf",
+              "mimeType": "application/pdf"
+            },
+            "metadata": {
+              "title": "INV-2291"
+            }
+          }
+        ]
+      }
+    },
     "dotnet": {
       "intentional": "the .NET client assembles history through Microsoft.Extensions.AI ChatMessages, and a FunctionResultContent holds one result object: the tool result's parts are flattened to their text (AGUIContent.ToString) and the tool message takes the tool call's id, so the document part does not survive into the assembled messages. The event itself carries the parts \u2014 AGUIToolMessage and ToolCallResultEvent hold AGUIContent \u2014 and a parts-preserving mapping onto MEAI DataContent/UriContent is tracked separately.",
       "messages": [

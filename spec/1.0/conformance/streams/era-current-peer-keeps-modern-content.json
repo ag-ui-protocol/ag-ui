@@ -118,6 +118,48 @@
     }
   },
   "expectOverrides": {
+    "java": {
+      "intentional": "Java speaks 1.0 without peer pinning or legacy translation. Retired event and content types are dropped.",
+      "eventTypes": [
+        "RUN_STARTED",
+        "SUBAGENT_STARTED",
+        "SUBAGENT_FINISHED",
+        "RUN_FINISHED"
+      ],
+      "request": {
+        "messages": [
+          {
+            "id": "eracur-u1",
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "What is in this picture?"
+              },
+              {
+                "type": "image",
+                "source": {
+                  "type": "url",
+                  "value": "https://example.com/cat.png",
+                  "mimeType": "image/png"
+                }
+              }
+            ]
+          },
+          {
+            "id": "eracur-u2",
+            "role": "user",
+            "content": []
+          },
+          {
+            "id": "eracur-a1",
+            "role": "assistant",
+            "content": "Delegated.",
+            "subagentRunId": "eracur-s0"
+          }
+        ]
+      }
+    },
     "dotnet": {
       "intentional": "the .NET client has no era shims to gate; its input-content union is closed, so the retired binary part makes the whole message unrepresentable and it is left out while the modern message and the attributed assistant message survive intact \u2014 pinned here message by message, because asserting only the ids would pass just as happily if every message were dropped or mangled",
       "warnings": [],

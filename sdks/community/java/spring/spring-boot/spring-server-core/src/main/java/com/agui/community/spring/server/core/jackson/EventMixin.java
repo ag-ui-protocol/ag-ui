@@ -1,13 +1,9 @@
 package com.agui.community.spring.server.core.jackson;
 
-import com.fasterxml.jackson.annotation.JsonSubTypes;
-import com.fasterxml.jackson.annotation.JsonSubTypes.Type;
-import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import com.agui.community.core.event.ActivityDeltaEvent;
 import com.agui.community.core.event.ActivitySnapshotEvent;
 import com.agui.community.core.event.CustomEvent;
 import com.agui.community.core.event.MessagesSnapshotEvent;
-import com.agui.community.core.event.MetaEvent;
 import com.agui.community.core.event.RawEvent;
 import com.agui.community.core.event.ReasoningEncryptedValueEvent;
 import com.agui.community.core.event.ReasoningEndEvent;
@@ -23,6 +19,9 @@ import com.agui.community.core.event.StateDeltaEvent;
 import com.agui.community.core.event.StateSnapshotEvent;
 import com.agui.community.core.event.StepFinishedEvent;
 import com.agui.community.core.event.StepStartedEvent;
+import com.agui.community.core.event.SubagentErrorEvent;
+import com.agui.community.core.event.SubagentFinishedEvent;
+import com.agui.community.core.event.SubagentStartedEvent;
 import com.agui.community.core.event.TextMessageChunkEvent;
 import com.agui.community.core.event.TextMessageContentEvent;
 import com.agui.community.core.event.TextMessageEndEvent;
@@ -32,6 +31,9 @@ import com.agui.community.core.event.ToolCallChunkEvent;
 import com.agui.community.core.event.ToolCallEndEvent;
 import com.agui.community.core.event.ToolCallResultEvent;
 import com.agui.community.core.event.ToolCallStartEvent;
+import com.fasterxml.jackson.annotation.JsonSubTypes.Type;
+import com.fasterxml.jackson.annotation.JsonSubTypes;
+import com.fasterxml.jackson.annotation.JsonTypeInfo;
 
 /**
  * Jackson mix-in that maps the {@link com.agui.community.core.event.Event} sealed
@@ -73,7 +75,9 @@ import com.agui.community.core.event.ToolCallStartEvent;
         @Type(value = ActivityDeltaEvent.class, name = "ACTIVITY_DELTA"),
         @Type(value = RawEvent.class, name = "RAW"),
         @Type(value = CustomEvent.class, name = "CUSTOM"),
-        @Type(value = MetaEvent.class, name = "META_EVENT"),
+        @Type(value = SubagentStartedEvent.class, name = "SUBAGENT_STARTED"),
+        @Type(value = SubagentFinishedEvent.class, name = "SUBAGENT_FINISHED"),
+        @Type(value = SubagentErrorEvent.class, name = "SUBAGENT_ERROR"),
 })
 public interface EventMixin {
 }

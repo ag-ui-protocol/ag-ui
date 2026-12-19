@@ -1,6 +1,7 @@
 package com.agui.community.core.event;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -17,12 +18,21 @@ import java.util.Objects;
  *                     {@code null} (optional)
  * @param subagentRunId the producing subagent invocation, or {@code null} for
  *                       output from the parent agent (optional)
+ * @param metadata open application metadata, or null when omitted
  * @see <a href="https://docs.ag-ui.com/concepts/events">AG-UI Events</a>
  */
 public record ActivityDeltaEvent(String messageId, String activityType,
                                  List<JsonPatchOperation> patch, Long timestamp, Object rawEvent,
-                                 String subagentRunId)
+                                 String subagentRunId,
+                                 Map<String, Object> metadata)
         implements Event {
+
+    /** Retains the previous constructor for callers omitting metadata. */
+    public ActivityDeltaEvent(String messageId, String activityType,
+                              List<JsonPatchOperation> patch, Long timestamp, Object rawEvent,
+                              String subagentRunId) {
+        this(messageId, activityType, patch, timestamp, rawEvent, subagentRunId, null);
+    }
 
     public ActivityDeltaEvent {
         Objects.requireNonNull(messageId, "messageId must not be null");
@@ -33,7 +43,7 @@ public record ActivityDeltaEvent(String messageId, String activityType,
 
     /** Creates an event without subagent attribution using the original signature. */
     public ActivityDeltaEvent(String messageId, String activityType, List<JsonPatchOperation> patch,
-            Long timestamp, Object rawEvent) {
+                              Long timestamp, Object rawEvent) {
         this(messageId, activityType, patch, timestamp, rawEvent, null);
     }
 

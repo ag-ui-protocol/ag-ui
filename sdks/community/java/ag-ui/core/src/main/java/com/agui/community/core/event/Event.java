@@ -1,5 +1,7 @@
 package com.agui.community.core.event;
 
+import java.util.Map;
+
 /**
  * A single event emitted by an AG-UI agent.
  *
@@ -19,7 +21,7 @@ public sealed interface Event permits
         ReasoningMessageEndEvent, ReasoningMessageChunkEvent, ReasoningEncryptedValueEvent,
         StateSnapshotEvent, StateDeltaEvent, MessagesSnapshotEvent,
         ActivitySnapshotEvent, ActivityDeltaEvent,
-        RawEvent, CustomEvent, MetaEvent {
+        RawEvent, CustomEvent {
 
     /**
      * @return the discriminator identifying this event's concrete type
@@ -37,4 +39,7 @@ public sealed interface Event permits
      *         {@code null} if not provided (optional)
      */
     Object rawEvent();
+
+    /** Open application metadata. The ag-ui namespace is reserved for the protocol. */
+    Map<String, Object> metadata();
 }

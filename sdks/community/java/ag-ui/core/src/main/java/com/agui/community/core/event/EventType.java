@@ -49,9 +49,8 @@ public enum EventType {
     // Special
     RAW,
     CUSTOM,
-    META_EVENT,
 
-    // Subagent lifecycle (appended to retain existing enum ordinals)
+    // Subagent lifecycle
     SUBAGENT_STARTED,
     SUBAGENT_FINISHED,
     SUBAGENT_ERROR;

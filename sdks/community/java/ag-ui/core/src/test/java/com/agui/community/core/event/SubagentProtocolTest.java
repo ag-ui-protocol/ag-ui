@@ -4,17 +4,9 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
-import com.agui.community.core.message.Role;
-import com.agui.community.core.serialization.SerializationException;
 import com.agui.community.core.serialization.Serializer;
-import com.fasterxml.jackson.annotation.JsonCreator;
-import com.fasterxml.jackson.annotation.JsonInclude;
-import com.fasterxml.jackson.annotation.JsonTypeInfo;
-import com.fasterxml.jackson.annotation.JsonValue;
-import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.jsontype.NamedType;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.io.InputStream;
@@ -69,13 +61,7 @@ class SubagentProtocolTest {
         // fail as behavior assertions, without requiring a new API just to compile.
         Class<? extends Event> eventClass = assertDoesNotThrow(() ->
                 Class.forName(Event.class.getPackageName() + "." + model).asSubclass(Event.class));
-        ObjectMapper mapper = new ObjectMapper()
-                .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
-                .setSerializationInclusion(JsonInclude.Include.NON_NULL);
-        mapper.addMixIn(Event.class, WireEvent.class);
-        mapper.addMixIn(Role.class, WireRole.class);
-        mapper.registerSubtypes(new NamedType(eventClass, frame.path("type").asText()));
-        Serializer serializer = new FixtureSerializer(mapper);
+        Serializer serializer = new com.agui.community.spring.server.core.JacksonSerializer();
 
         Event event = assertDoesNotThrow(() -> serializer.deserialize(frame.toString(), Event.class));
         assertEquals(eventClass, event.getClass());
@@ -83,54 +69,5 @@ class SubagentProtocolTest {
         JsonNode written = JSON.readTree(serializer.serialize(event));
         assertEquals(frame, written, "wire fields must survive both directions without added nulls");
         assertEquals(event, serializer.deserialize(written.toString(), Event.class));
-    }
-
-    @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, include = JsonTypeInfo.As.PROPERTY, property = "type")
-    private interface WireEvent {
-    }
-
-    private abstract static class WireRole {
-        @JsonValue
-        public abstract String value();
-
-        @JsonCreator
-        public static Role fromValue(String value) {
-            return Role.fromValue(value);
-        }
-    }
-
-    private static final class FixtureSerializer implements Serializer {
-        private final ObjectMapper mapper;
-
-        private FixtureSerializer(ObjectMapper mapper) {
-            this.mapper = mapper;
-        }
-
-        @Override
-        public String serialize(Object value) {
-            try {
-                return mapper.writeValueAsString(value);
-            } catch (IOException e) {
-                throw new SerializationException("Cannot serialize fixture", e);
-            }
-        }
-
-        @Override
-        public <T> T deserialize(String json, Class<T> type) {
-            try {
-                return mapper.readValue(json, type);
-            } catch (IOException e) {
-                throw new SerializationException("Cannot deserialize fixture", e);
-            }
-        }
-
-        @Override
-        public <T> List<T> deserializeList(String json, Class<T> elementType) {
-            try {
-                return mapper.readValue(json, mapper.getTypeFactory().constructCollectionType(List.class, elementType));
-            } catch (IOException e) {
-                throw new SerializationException("Cannot deserialize fixture list", e);
-            }
-        }
     }
 }

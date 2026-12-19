@@ -16,6 +16,13 @@ The SDK is built around a few design choices:
 - **Sealed, record-based model.** `Event` and `Message` are sealed interfaces implemented by records, so you can handle them with an exhaustive `switch`.
 - **Transport-neutral server.** The server core does not depend on any HTTP framework. It ships an adapter for the JDK's built-in HTTP server, and separate Spring WebFlux, Spring WebMVC and Spring AI integrations.
 
+<Note>
+The 1.0 protocol changes described here are in the source tree. The published
+0.1.1 SDK predates them. For local testing, run `mvn -B install` in
+`sdks/community/java/ag-ui` and then in `sdks/community/java/spring`.
+See [Migrating Java applications](/migrating-to-1-0#java).
+</Note>
+
 ## Requirements
 
 - Java 17 or later
@@ -94,7 +101,7 @@ dependencies {
 ```java
 import com.agui.community.core.agent.Agent;
 import com.agui.community.core.event.*;
-import com.agui.community.core.message.Role;
+import com.agui.community.core.message.*;
 
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -106,10 +113,15 @@ Agent echoAgent = input -> subscriber -> {
     CompletableFuture.runAsync(() -> {
         try {
             String messageId = UUID.randomUUID().toString();
-            String lastUserMessage = input.messages().isEmpty()
-                    ? "" : input.messages().get(input.messages().size() - 1).content();
+            String lastUserMessage = "";
+            if (!input.messages().isEmpty()
+                    && input.messages().get(input.messages().size() - 1) instanceof UserMessage user
+                    && user.content() instanceof Content.Text text) {
+                lastUserMessage = text.value();
+            }
 
-            publisher.submit(new RunStartedEvent(input.threadId(), input.runId()));
+            publisher.submit(new RunStartedEvent(input.threadId(), input.runId(), input.parentRunId(),
+                    null, null, null, com.agui.community.core.Protocol.PROTOCOL_VERSION));
             publisher.submit(new TextMessageStartEvent(messageId, Role.ASSISTANT));
             publisher.submit(new TextMessageContentEvent(messageId, "You said: " + lastUserMessage));
             publisher.submit(new TextMessageEndEvent(messageId));

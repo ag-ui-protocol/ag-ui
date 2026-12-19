@@ -25,6 +25,12 @@ dependencies**.
 - **Java 17+**
 - **Maven 3.8+**
 
+## Protocol 1.0
+
+Build the SDK from this checkout before building the Spring modules. Use the
+same `ag-ui.version` for all three SDK artifacts. The protocol declaration is
+`1.0` regardless of the Maven version. See the [Java migration notes](../../../../docs/migrating-to-1-0.mdx#java).
+
 ## Building
 
 ```bash
@@ -94,7 +100,7 @@ you need:
 <dependency>
     <groupId>com.ag-ui.community</groupId>
     <artifactId>java-client</artifactId>
-    <version>0.2.0</version>
+    <version>${ag-ui.version}</version>
 </dependency>
 ```
 
