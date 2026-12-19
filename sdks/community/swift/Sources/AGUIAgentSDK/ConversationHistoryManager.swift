@@ -44,6 +44,10 @@ actor ConversationHistoryManager {
     /// Storage for per-thread conversation histories.
     private var threadHistories: [String: [any Message]] = [:]
 
+    /// How many times each thread was cleared, and how many times all threads were.
+    private var threadClears: [String: Int] = [:]
+    private var allClears = 0
+
     /// Creates a new conversation history manager.
     public init() {}
 
@@ -52,8 +56,134 @@ actor ConversationHistoryManager {
     /// - Parameters:
     ///   - message: The message to append
     ///   - threadId: The thread identifier
-    public func append(message: any Message, to threadId: String) {
+    ///   - generation: When set, the message is recorded only if the thread has not been
+    ///     cleared since ``generation(of:)`` returned this value.
+    /// - Returns: `true` when the message was recorded.
+    @discardableResult
+    public func append(message: any Message, to threadId: String, generation: Int? = nil) -> Bool {
+        guard isCurrent(generation, threadId) else { return false }
         threadHistories[threadId, default: []].append(message)
+        return true
+    }
+
+    /// The thread's clear generation: it changes every time the thread is cleared, so a run
+    /// can capture it when it starts and stop writing once the user clears the thread.
+    ///
+    /// - Parameter threadId: The thread identifier
+    /// - Returns: The current generation
+    func generation(of threadId: String) -> Int {
+        allClears + threadClears[threadId, default: 0]
+    }
+
+    /// Replaces a thread's messages (for example with a messages snapshot). Unlike
+    /// ``clear(threadId:)``, this does not change the thread's generation.
+    ///
+    /// - Returns: `true` when the messages were replaced.
+    @discardableResult
+    func replace(_ messages: [any Message], in threadId: String, generation: Int? = nil) -> Bool {
+        guard isCurrent(generation, threadId) else { return false }
+        threadHistories[threadId] = messages
+        return true
+    }
+
+    private func isCurrent(_ generation: Int?, _ threadId: String) -> Bool {
+        generation.map { $0 == self.generation(of: threadId) } ?? true
+    }
+
+    /// Records an assistant message. When the thread already has an assistant message with the
+    /// same ID (a tool call can name an earlier message as its parent, or a messages snapshot
+    /// recorded a message that is still streaming), the two are merged in place: `message`'s
+    /// content replaces the recorded one unless it is empty (a tool-call-only update keeps the
+    /// recorded text, while streamed text holds everything since the message started), and new
+    /// tool calls are added after the recorded ones. Otherwise the message is appended.
+    ///
+    /// - Parameters:
+    ///   - message: The assistant message to record
+    ///   - threadId: The thread identifier
+    ///   - generation: When set, recorded only if the thread has not been cleared since
+    /// - Returns: `true` when the message was recorded.
+    @discardableResult
+    func record(_ message: AssistantMessage, to threadId: String, generation: Int? = nil) -> Bool {
+        guard isCurrent(generation, threadId) else { return false }
+        var messages = threadHistories[threadId] ?? []
+        guard let index = messages.lastIndex(where: { $0.id == message.id }),
+              let recorded = messages[index] as? AssistantMessage
+        else {
+            messages.append(message)
+            threadHistories[threadId] = messages
+            return true
+        }
+        let recordedCalls = recorded.toolCalls ?? []
+        let newCalls = (message.toolCalls ?? []).filter { call in !recordedCalls.contains { $0.id == call.id } }
+        let calls = recordedCalls + newCalls
+        messages[index] = AssistantMessage(
+            id: recorded.id,
+            content: (message.content ?? "").isEmpty ? recorded.content : message.content,
+            name: recorded.name ?? message.name,
+            toolCalls: calls.isEmpty ? nil : calls,
+            encryptedValue: recorded.encryptedValue
+        )
+        threadHistories[threadId] = messages
+        return true
+    }
+
+    /// Replaces a recorded tool call with `call` (same ID), for example to complete the
+    /// arguments of a call that a messages snapshot recorded while they were still streaming.
+    ///
+    /// - Returns: `true` when the thread holds the call and it was updated.
+    @discardableResult
+    func updateToolCall(_ call: ToolCall, in threadId: String, generation: Int? = nil) -> Bool {
+        guard isCurrent(generation, threadId), var messages = threadHistories[threadId] else { return false }
+        for index in messages.indices.reversed() {
+            guard let message = messages[index] as? AssistantMessage,
+                  var calls = message.toolCalls,
+                  let callIndex = calls.firstIndex(where: { $0.id == call.id })
+            else { continue }
+            calls[callIndex] = call
+            messages[index] = AssistantMessage(
+                id: message.id,
+                content: message.content,
+                name: message.name,
+                toolCalls: calls,
+                encryptedValue: message.encryptedValue
+            )
+            threadHistories[threadId] = messages
+            return true
+        }
+        return false
+    }
+
+    /// Records a tool result directly after the assistant message that made the call
+    /// (and after any results already recorded for that message), so every call is
+    /// immediately followed by its results — the order LLM providers expect.
+    /// Drops the result when no message in the thread made the call (for example, the
+    /// thread was cleared while the tool ran): a result without its call is invalid history.
+    /// Also drops it when the call already has a result (for example, from a messages snapshot).
+    ///
+    /// - Parameters:
+    ///   - toolMessage: The tool result to record
+    ///   - threadId: The thread identifier
+    ///   - generation: When set, recorded only if the thread has not been cleared since
+    /// - Returns: `true` when the result was recorded.
+    @discardableResult
+    func insertToolResult(_ toolMessage: ToolMessage, to threadId: String, generation: Int? = nil) -> Bool {
+        guard isCurrent(generation, threadId) else { return false }
+        var messages = threadHistories[threadId] ?? []
+        guard let callIndex = messages.lastIndex(where: { message in
+            (message as? AssistantMessage)?.toolCalls?.contains { $0.id == toolMessage.toolCallId } ?? false
+        }) else {
+            return false
+        }
+        var insertAt = callIndex + 1
+        while insertAt < messages.count, messages[insertAt].role == .tool {
+            if (messages[insertAt] as? ToolMessage)?.toolCallId == toolMessage.toolCallId {
+                return false
+            }
+            insertAt += 1
+        }
+        messages.insert(toolMessage, at: insertAt)
+        threadHistories[threadId] = messages
+        return true
     }
 
     /// Retrieves the conversation history for a thread.
@@ -69,6 +199,10 @@ actor ConversationHistoryManager {
     /// This method preserves the system message (if present) and removes the oldest
     /// messages to fit within `maxLength`. The system message does not count toward
     /// the limit.
+    ///
+    /// An assistant message with tool calls and the tool results after it are kept or removed
+    /// together, so a request never holds a result without its call. When the newest such
+    /// exchange alone exceeds `maxLength` (and `maxLength` is above zero), it is kept whole.
     ///
     /// - Parameters:
     ///   - threadId: The thread identifier
@@ -86,17 +220,33 @@ actor ConversationHistoryManager {
             return
         }
 
-        // Check for system message at the beginning
-        let hasSystemMessage = history.first is SystemMessage
-        if hasSystemMessage && history.count > 1 {
-            // Keep system message + last maxLength messages (system excluded from count)
-            let systemMessage = history.first!
-            let trimmed = Array(history.dropFirst().suffix(maxLength))
-            threadHistories[threadId] = [systemMessage] + trimmed
-        } else {
-            // No system message, just keep last maxLength messages
-            threadHistories[threadId] = Array(history.suffix(maxLength))
+        // The system message at the beginning is kept and not counted.
+        let systemMessage = history.first as? SystemMessage
+        let messages = systemMessage == nil ? history[...] : history.dropFirst()
+
+        // Each group is one message plus the tool results that follow it.
+        var groups: [[any Message]] = []
+        for message in messages {
+            if message.role == .tool, !groups.isEmpty {
+                groups[groups.count - 1].append(message)
+            } else {
+                groups.append([message])
+            }
         }
+
+        // Keep the newest groups that fit.
+        var kept: [[any Message]] = []
+        var count = 0
+        for group in groups.reversed() {
+            let fits = count + group.count <= maxLength
+            guard fits || (kept.isEmpty && maxLength > 0) else { break }
+            kept.insert(group, at: 0)
+            count += group.count
+            if !fits { break }
+        }
+
+        let trimmed = kept.flatMap { $0 }
+        threadHistories[threadId] = systemMessage.map { [$0] + trimmed } ?? trimmed
     }
 
     /// Clears conversation history for one or all threads.
@@ -115,8 +265,10 @@ actor ConversationHistoryManager {
     public func clear(threadId: String? = nil) {
         if let threadId = threadId {
             threadHistories.removeValue(forKey: threadId)
+            threadClears[threadId, default: 0] += 1
         } else {
             threadHistories.removeAll()
+            allClears += 1
         }
     }
 

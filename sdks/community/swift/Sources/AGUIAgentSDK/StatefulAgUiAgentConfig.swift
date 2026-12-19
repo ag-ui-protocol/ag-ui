@@ -5,6 +5,26 @@ import AGUICore
 import AGUITools
 import Foundation
 
+/// What ``StatefulAgUiAgent`` does after a client-side tool from its ``StatefulAgUiAgentConfig/toolRegistry``
+/// has run and produced a result.
+///
+/// In both modes the call and its result are recorded in the thread history, right after the
+/// assistant message that made the call, so the next request carries a complete conversation.
+public enum ToolResultMode: Sendable, Equatable {
+    /// Send the result back to the agent in a follow-up run, so it can continue (for example,
+    /// to comment on the result). The follow-up run carries the full thread history and the
+    /// tool definitions, and its events are delivered on the same stream as the original run.
+    /// Follow-up runs stop after ``StatefulAgUiAgent/maxToolFollowUpRuns`` in a row.
+    ///
+    /// This is the default.
+    case followUpRun
+
+    /// Only record the result in the thread history; send no follow-up request. The agent sees
+    /// the result with the next message. Suits UI-only tools (such as rendering a chart) whose
+    /// result the agent doesn't need to react to straight away.
+    case recordOnly
+}
+
 /// Configuration for ``StatefulAgUiAgent``.
 ///
 /// This struct provides all configuration options for creating a stateful agent,
@@ -70,6 +90,11 @@ public struct StatefulAgUiAgentConfig: Sendable {
     ///
     /// Default: `nil`
     public var toolRegistry: (any ToolRegistry)?
+
+    /// What happens after a tool from ``toolRegistry`` returns a result.
+    ///
+    /// Default: ``ToolResultMode/followUpRun``
+    public var toolResultMode: ToolResultMode
 
     /// Persistent user ID for message attribution.
     ///
@@ -147,6 +172,7 @@ public struct StatefulAgUiAgentConfig: Sendable {
         self.timeout = 120.0
         self.headers = [:]
         self.toolRegistry = nil
+        self.toolResultMode = .followUpRun
         self.userId = nil
         self.context = []
         self.bearerToken = nil

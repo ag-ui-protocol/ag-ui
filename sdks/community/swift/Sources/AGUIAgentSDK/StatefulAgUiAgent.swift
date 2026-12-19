@@ -79,6 +79,13 @@ public final class StatefulAgUiAgent: Sendable {
     /// Optional tool execution manager. Created when `config.toolRegistry` is set.
     private let toolExecutionManager: ToolExecutionManager?
 
+    /// Collects the results of client-side tools per run. Set together with `toolExecutionManager`.
+    let toolResultCollector: ToolResultCollector?
+
+    /// The most follow-up runs sent in a row for one message in ``ToolResultMode/followUpRun``
+    /// mode. Stops an agent that keeps calling client-side tools from looping forever.
+    public static let maxToolFollowUpRuns = 10
+
     /// Creates a new stateful agent with a base URL.
     ///
     /// - Parameter baseURL: The base URL of the AG-UI agent server
@@ -117,14 +124,7 @@ public final class StatefulAgUiAgent: Sendable {
         self.agentTransport = nil
         self.historyManager = ConversationHistoryManager()
         self.stateManager = StateManager(initialState: configuration.initialState)
-        if let registry = configuration.toolRegistry {
-            self.toolExecutionManager = ToolExecutionManager(
-                toolRegistry: registry,
-                responseHandler: ClientToolResponseHandler(httpAgent: agent, endpoint: configuration.endpoint)
-            )
-        } else {
-            self.toolExecutionManager = nil
-        }
+        (self.toolExecutionManager, self.toolResultCollector) = Self.makeToolHandling(configuration)
     }
 
     /// Creates a stateful agent backed by a custom transport (test path).
@@ -138,7 +138,18 @@ public final class StatefulAgUiAgent: Sendable {
         self.agentTransport = transport
         self.historyManager = ConversationHistoryManager()
         self.stateManager = StateManager(initialState: config.initialState)
-        self.toolExecutionManager = nil
+        (self.toolExecutionManager, self.toolResultCollector) = Self.makeToolHandling(config)
+    }
+
+    /// Creates the tool execution manager when a registry is configured. Tool results go to a
+    /// collector rather than being sent one by one: this agent records them in the history and
+    /// sends them back according to ``StatefulAgUiAgentConfig/toolResultMode``.
+    private static func makeToolHandling(
+        _ config: StatefulAgUiAgentConfig
+    ) -> (ToolExecutionManager?, ToolResultCollector?) {
+        guard let registry = config.toolRegistry else { return (nil, nil) }
+        let collector = ToolResultCollector()
+        return (ToolExecutionManager(toolRegistry: registry, responseHandler: collector), collector)
     }
 
     /// Sends a chat message with automatic history management.
@@ -238,80 +249,22 @@ public final class StatefulAgUiAgent: Sendable {
             stateToUse = await stateManager.currentState()
         }
 
-        // Build the base run input
-        let baseInput = try RunAgentInput.builder()
-            .threadId(threadId)
-            .runId("run_\(UUID().uuidString)")
-            .messages(history)
-            .state(stateToUse)
-            .build()
+        let input = try await makeRunInput(
+            threadId: threadId,
+            runId: "run_\(UUID().uuidString)",
+            parentRunId: nil,
+            messages: history,
+            state: stateToUse
+        )
 
-        // Include tool definitions if a registry is configured
-        let inputWithTools: RunAgentInput
-        if let registry = config.toolRegistry {
-            let tools = await registry.allTools()
-            inputWithTools = RunAgentInput(
-                threadId: baseInput.threadId,
-                runId: baseInput.runId,
-                parentRunId: baseInput.parentRunId,
-                state: baseInput.state,
-                messages: baseInput.messages,
-                tools: tools,
-                context: config.context.isEmpty ? baseInput.context : config.context,
-                forwardedProps: baseInput.forwardedProps
-            )
-        } else {
-            inputWithTools = RunAgentInput(
-                threadId: baseInput.threadId,
-                runId: baseInput.runId,
-                parentRunId: baseInput.parentRunId,
-                state: baseInput.state,
-                messages: baseInput.messages,
-                tools: baseInput.tools,
-                context: config.context.isEmpty ? baseInput.context : config.context,
-                forwardedProps: baseInput.forwardedProps
-            )
-        }
+        // Writes from this conversation stop once the thread is cleared.
+        let generation = await historyManager.generation(of: threadId)
 
-        // Execute the run and obtain an event stream
-        let eventStream: AsyncThrowingStream<any AGUIEvent, Error>
-
-        if let transport = agentTransport {
-            // Test path: transport yields events directly
-            let rawStream = transport.run(input: inputWithTools)
-            if let manager = toolExecutionManager {
-                eventStream = await manager.processEventStream(
-                    rawStream,
-                    threadId: inputWithTools.threadId,
-                    runId: inputWithTools.runId
-                )
-            } else {
-                eventStream = rawStream
-            }
-        } else {
-            // Production path: httpAgent performs SSE over HTTP
-            let rawStream = try await httpAgent.run(inputWithTools, endpoint: config.endpoint)
-            if let manager = toolExecutionManager {
-                eventStream = await manager.processEventStream(
-                    rawStream,
-                    threadId: inputWithTools.threadId,
-                    runId: inputWithTools.runId
-                )
-            } else {
-                eventStream = AsyncThrowingStream { continuation in
-                    let task = Task {
-                        do {
-                            for try await event in rawStream { continuation.yield(event) }
-                            continuation.finish()
-                        } catch { continuation.finish(throwing: error) }
-                    }
-                    continuation.onTermination = { _ in task.cancel() }
-                }
-            }
-        }
-
-        // Wrap the stream to track history and state updates
-        return trackHistoryAndState(stream: eventStream, threadId: threadId)
+        // Start the request now, so connection errors are still thrown from this call.
+        let stream = try await startRun(input)
+        return runConversation(
+            firstInput: input, firstStream: stream, threadId: threadId, generation: generation, state: stateToUse
+        )
     }
 
     /// Retrieves the conversation history for a thread.
@@ -348,139 +301,122 @@ public final class StatefulAgUiAgent: Sendable {
 
     // MARK: - Private Helpers
 
-    /// Wraps an event stream to track assistant messages, tool calls, and state updates.
-    private func trackHistoryAndState<S: AsyncSequence>(
-        stream: S,
-        threadId: String
-    ) -> AsyncThrowingStream<any AGUIEvent, Error> where S.Element == any AGUIEvent {
+    /// Builds the input for a run: the given history, the configured context and, when a
+    /// tool registry is configured, its tool definitions.
+    private func makeRunInput(
+        threadId: String,
+        runId: String,
+        parentRunId: String?,
+        messages: [any Message],
+        state: State
+    ) async throws -> RunAgentInput {
+        let baseInput = try RunAgentInput.builder()
+            .threadId(threadId)
+            .runId(runId)
+            .messages(messages)
+            .state(state)
+            .build()
+        let tools = await config.toolRegistry?.allTools() ?? baseInput.tools
+        return RunAgentInput(
+            threadId: baseInput.threadId,
+            runId: baseInput.runId,
+            parentRunId: parentRunId ?? baseInput.parentRunId,
+            state: baseInput.state,
+            messages: baseInput.messages,
+            tools: tools,
+            context: config.context.isEmpty ? baseInput.context : config.context,
+            forwardedProps: baseInput.forwardedProps
+        )
+    }
+
+    /// Sends `input` and returns the run's events, passed through the tool execution
+    /// manager when a tool registry is configured.
+    private func startRun(_ input: RunAgentInput) async throws -> AsyncThrowingStream<any AGUIEvent, Error> {
+        let rawStream: AsyncThrowingStream<any AGUIEvent, Error>
+        if let transport = agentTransport {
+            // Test path: transport yields events directly
+            rawStream = transport.run(input: input)
+        } else {
+            // Production path: httpAgent performs SSE over HTTP
+            let events = try await httpAgent.run(input, endpoint: config.endpoint)
+            rawStream = AsyncThrowingStream { continuation in
+                let task = Task {
+                    do {
+                        for try await event in events { continuation.yield(event) }
+                        continuation.finish()
+                    } catch { continuation.finish(throwing: error) }
+                }
+                continuation.onTermination = { _ in task.cancel() }
+            }
+        }
+        guard let manager = toolExecutionManager else { return rawStream }
+        await toolResultCollector?.begin(runId: input.runId)
+        return await manager.processEventStream(rawStream, threadId: input.threadId, runId: input.runId)
+    }
+
+    /// Delivers the events of the first run and, in ``ToolResultMode/followUpRun`` mode, of
+    /// the follow-up runs that send client-side tool results back, all on one stream.
+    ///
+    /// `state` is the state the first run was sent with. Each follow-up run is sent with that
+    /// state as the previous run's `STATE_SNAPSHOT` and `STATE_DELTA` events left it.
+    ///
+    /// `generation` is the thread's clear generation when the conversation started: once the
+    /// thread is cleared, nothing more is recorded in it and no follow-up run is sent.
+    private func runConversation(
+        firstInput: RunAgentInput,
+        firstStream: AsyncThrowingStream<any AGUIEvent, Error>,
+        threadId: String,
+        generation: Int,
+        state: State
+    ) -> AsyncThrowingStream<any AGUIEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
-                var currentAssistantMessage: AssistantMessage?
-                let patchApplicator = PatchApplicator()
-
                 do {
-                    for try await event in stream {
-                        // Yield the event downstream
-                        continuation.yield(event)
-
-                        // Track assistant messages, tool calls, and state
-                        switch event {
-
-                        // MARK: Text messages
-
-                        case let start as TextMessageStartEvent:
-                            currentAssistantMessage = AssistantMessage(
-                                id: start.messageId,
-                                content: ""
+                    var input = firstInput
+                    var stream = firstStream
+                    var state = state
+                    var followUpRuns = 0
+                    while true {
+                        let outcome: RunOutcome
+                        do {
+                            outcome = try await self.trackRun(
+                                stream: stream, threadId: threadId, generation: generation,
+                                state: state, continuation: continuation
                             )
-
-                        case let content as TextMessageContentEvent:
-                            if let msg = currentAssistantMessage, msg.id == content.messageId {
-                                let updatedContent = (msg.content ?? "") + content.delta
-                                currentAssistantMessage = AssistantMessage(
-                                    id: msg.id,
-                                    content: updatedContent,
-                                    name: msg.name,
-                                    toolCalls: msg.toolCalls
-                                )
-                            }
-
-                        case let end as TextMessageEndEvent:
-                            if let msg = currentAssistantMessage, msg.id == end.messageId {
-                                await self.historyManager.append(message: msg, to: threadId)
-                                currentAssistantMessage = nil
-                            }
-
-                        // MARK: Tool calls
-
-                        case let start as ToolCallStartEvent:
-                            let newCall = ToolCall(
-                                id: start.toolCallId,
-                                function: FunctionCall(name: start.toolCallName, arguments: "")
-                            )
-                            if let msg = currentAssistantMessage {
-                                var calls = msg.toolCalls ?? []
-                                calls.append(newCall)
-                                currentAssistantMessage = AssistantMessage(
-                                    id: msg.id,
-                                    content: msg.content,
-                                    name: msg.name,
-                                    toolCalls: calls
-                                )
-                            } else {
-                                currentAssistantMessage = AssistantMessage(
-                                    id: "asst_\(UUID().uuidString)",
-                                    content: nil,
-                                    toolCalls: [newCall]
-                                )
-                            }
-
-                        case let args as ToolCallArgsEvent:
-                            if let msg = currentAssistantMessage,
-                               let calls = msg.toolCalls,
-                               let idx = calls.firstIndex(where: { $0.id == args.toolCallId }) {
-                                let call = calls[idx]
-                                let updatedCall = ToolCall(
-                                    id: call.id,
-                                    function: FunctionCall(
-                                        name: call.function.name,
-                                        arguments: call.function.arguments + args.delta
-                                    )
-                                )
-                                var updatedCalls = calls
-                                updatedCalls[idx] = updatedCall
-                                currentAssistantMessage = AssistantMessage(
-                                    id: msg.id,
-                                    content: msg.content,
-                                    name: msg.name,
-                                    toolCalls: updatedCalls
-                                )
-                            }
-
-                        case is ToolCallEndEvent:
-                            // Do NOT append the assistant message here. For multi-tool-call sequences
-                            // (ToolCallStart→ToolCallEnd×N), appending at every ToolCallEnd caused N
-                            // duplicates in history. The assistant message is flushed at:
-                            //   • TextMessageEndEvent (text + optional tool calls)
-                            //   • The first ToolCallResultEvent (tool-call-only turns)
-                            break
-
-                        case let result as ToolCallResultEvent:
-                            // Flush a pending tool-call-only assistant message before recording the
-                            // tool result. This handles turns where ToolCallStart/End events fire
-                            // without a surrounding TextMessageStart/End envelope.
-                            if let msg = currentAssistantMessage {
-                                await self.historyManager.append(message: msg, to: threadId)
-                                currentAssistantMessage = nil
-                            }
-                            let toolMessage = ToolMessage(
-                                id: result.messageId,
-                                content: result.content,
-                                toolCallId: result.toolCallId
-                            )
-                            await self.historyManager.append(message: toolMessage, to: threadId)
-
-                        // MARK: State events
-
-                        case let snapshot as StateSnapshotEvent:
-                            await self.stateManager.updateState(snapshot.snapshot)
-
-                        case let delta as StateDeltaEvent:
-                            let currentState = await self.stateManager.currentState()
-                            if let newState = try? patchApplicator.apply(patch: delta.delta, to: currentState) {
-                                await self.stateManager.updateState(newState)
-                            }
-
-                        case let msgSnapshot as MessagesSnapshotEvent:
-                            // Replace the thread history with the authoritative snapshot.
-                            await self.historyManager.clear(threadId: threadId)
-                            for msg in msgSnapshot.messages {
-                                await self.historyManager.append(message: msg, to: threadId)
-                            }
-
-                        default:
-                            break
+                        } catch {
+                            // Keep the results of tools that completed, stop collecting this
+                            // run, and report the stream's own error.
+                            _ = await self.recordToolResults(runId: input.runId, threadId: threadId, generation: generation)
+                            throw error
                         }
+                        state = outcome.state
+                        let hasToolResults = await self.recordToolResults(
+                            runId: input.runId, threadId: threadId, generation: generation
+                        )
+                        let isCleared = await self.historyManager.generation(of: threadId) != generation
+                        // Only a run that finished successfully, in a thread not cleared since, is continued.
+                        guard hasToolResults,
+                              !isCleared,
+                              outcome.canFollowUp,
+                              self.config.toolResultMode == .followUpRun,
+                              followUpRuns < Self.maxToolFollowUpRuns,
+                              !Task.isCancelled
+                        else { break }
+
+                        // Send the results back with the whole conversation and the tools,
+                        // so the agent can continue where it left off.
+                        followUpRuns += 1
+                        if self.config.maxHistoryLength > 0 {
+                            await self.historyManager.trim(threadId: threadId, maxLength: self.config.maxHistoryLength)
+                        }
+                        input = try await self.makeRunInput(
+                            threadId: threadId,
+                            runId: "run_\(UUID().uuidString)",
+                            parentRunId: input.runId,
+                            messages: await self.historyManager.history(for: threadId),
+                            state: state
+                        )
+                        stream = try await self.startRun(input)
                     }
                     continuation.finish()
                 } catch {
@@ -490,6 +426,268 @@ public final class StatefulAgUiAgent: Sendable {
             continuation.onTermination = { _ in task.cancel() }
         }
     }
+
+    /// Consumes one run's event stream: yields every event to `continuation` and records
+    /// assistant messages, tool calls and state updates in the thread history.
+    ///
+    /// Does not finish `continuation`: the caller may continue with a follow-up run.
+    ///
+    /// - Parameter state: The state the run was sent with.
+    /// - Returns: The run's outcome: `state` updated by its `STATE_SNAPSHOT` and `STATE_DELTA`
+    ///   events, and whether its last run finished successfully.
+    private func trackRun(
+        stream: AsyncThrowingStream<any AGUIEvent, Error>,
+        threadId: String,
+        generation: Int,
+        state: State,
+        continuation: AsyncThrowingStream<any AGUIEvent, Error>.Continuation
+    ) async throws -> RunOutcome {
+        var runState = state
+        // True only after RUN_FINISHED with outcome `.success` or none (older servers), and
+        // reset by RUN_STARTED: RUN_ERROR, `.cancelled`, `.interrupt` or a stream that ends
+        // early leave it false.
+        var canFollowUp = false
+        // The text message being streamed (between TEXT_MESSAGE_START and TEXT_MESSAGE_END).
+        var textMessage: AssistantMessage?
+        // Tool calls being received, by call ID, in the order they started. Each is recorded
+        // in its assistant message once complete, at the next point where history is written.
+        var calls = ToolCallDrafts()
+        // The assistant message that tool calls without a parent (or open text) join.
+        var callsMessageId: String?
+        let patchApplicator = PatchApplicator()
+
+        var events = stream.makeAsyncIterator()
+        while true {
+            let next: (any AGUIEvent)?
+            do {
+                next = try await events.next()
+            } catch {
+                // The run failed: still record its text and complete calls (their results are
+                // recorded by the caller), then rethrow. A call whose arguments were cut off
+                // is left out: it never ran, and its partial arguments would be sent again.
+                if let text = textMessage {
+                    await historyManager.record(text, to: threadId, generation: generation)
+                }
+                await recordCalls(calls.takeComplete(), threadId: threadId, generation: generation)
+                throw error
+            }
+            guard let event = next else { break }
+
+            // Yield the event downstream
+            continuation.yield(event)
+
+            // Track assistant messages, tool calls, and state
+            switch event {
+
+            // MARK: Text messages
+
+            case let start as TextMessageStartEvent:
+                // Calls made so far are complete once the agent starts writing text.
+                await recordCalls(calls.takeComplete(), threadId: threadId, generation: generation)
+                callsMessageId = nil
+                textMessage = AssistantMessage(id: start.messageId, content: "")
+
+            case let content as TextMessageContentEvent:
+                if let msg = textMessage, msg.id == content.messageId {
+                    textMessage = AssistantMessage(
+                        id: msg.id,
+                        content: (msg.content ?? "") + content.delta,
+                        name: msg.name
+                    )
+                }
+
+            case let end as TextMessageEndEvent:
+                if let msg = textMessage, msg.id == end.messageId {
+                    await self.historyManager.record(msg, to: threadId, generation: generation)
+                    textMessage = nil
+                    await recordCalls(calls.takeComplete(), threadId: threadId, generation: generation)
+                    callsMessageId = nil
+                }
+
+            // MARK: Tool calls
+
+            case let start as ToolCallStartEvent:
+                // The call belongs to the message the server names; without one, to the text
+                // message being streamed, else to the message the previous calls joined.
+                let messageId = start.parentMessageId ?? textMessage?.id ?? callsMessageId
+                    ?? "asst_\(UUID().uuidString)"
+                if textMessage == nil {
+                    callsMessageId = messageId
+                }
+                calls.start(id: start.toolCallId, name: start.toolCallName, messageId: messageId)
+
+            case let args as ToolCallArgsEvent:
+                calls.append(args.delta, to: args.toolCallId)
+
+            case let end as ToolCallEndEvent:
+                calls.complete(end.toolCallId)
+
+            case let result as ToolCallResultEvent:
+                // The server answered a call: record the complete calls first, so the result
+                // follows its call.
+                await recordCalls(calls.takeComplete(), threadId: threadId, generation: generation)
+                callsMessageId = nil
+                let toolMessage = ToolMessage(
+                    id: result.messageId,
+                    content: result.content,
+                    toolCallId: result.toolCallId
+                )
+                await self.historyManager.append(message: toolMessage, to: threadId, generation: generation)
+
+            // MARK: State events
+
+            case let snapshot as StateSnapshotEvent:
+                await self.stateManager.updateState(snapshot.snapshot)
+                runState = snapshot.snapshot
+
+            case let delta as StateDeltaEvent:
+                let currentState = await self.stateManager.currentState()
+                if let newState = try? patchApplicator.apply(patch: delta.delta, to: currentState) {
+                    await self.stateManager.updateState(newState)
+                }
+                if let newRunState = try? patchApplicator.apply(patch: delta.delta, to: runState) {
+                    runState = newRunState
+                }
+
+            case is RunStartedEvent, is RunErrorEvent:
+                canFollowUp = false
+
+            case let finished as RunFinishedEvent:
+                switch finished.outcome {
+                case .success, nil:
+                    canFollowUp = true
+                case .cancelled, .interrupt:
+                    canFollowUp = false
+                }
+
+            case let msgSnapshot as MessagesSnapshotEvent:
+                // Replace the thread history with the authoritative snapshot.
+                await self.historyManager.replace(msgSnapshot.messages, in: threadId, generation: generation)
+                // Calls the snapshot already holds keep the snapshot's entry, so they aren't
+                // recorded a second time. Their drafts stay: arguments still streaming update
+                // the snapshot's entry when the call is recorded.
+                let snapshotCallIds = Set(msgSnapshot.messages.flatMap {
+                    ($0 as? AssistantMessage)?.toolCalls?.map(\.id) ?? []
+                })
+                calls.markInHistory(snapshotCallIds)
+
+            default:
+                break
+            }
+        }
+
+        // What is still pending when the run ends is recorded too. This is where a client-side
+        // tool call lands: it ends the run with no TEXT_MESSAGE_END or TOOL_CALL_RESULT after
+        // it, and used to be dropped from the history. A call that never got TOOL_CALL_END is
+        // left out: it never ran, and its partial arguments would be sent again.
+        if let text = textMessage {
+            await historyManager.record(text, to: threadId, generation: generation)
+        }
+        await recordCalls(calls.takeComplete(), threadId: threadId, generation: generation)
+        return RunOutcome(state: runState, canFollowUp: canFollowUp)
+    }
+
+    /// Records tool calls in their assistant messages, in the order the calls started. A call
+    /// joins the message with its ID when the history has one; otherwise a message is added.
+    /// A call the history already holds (from a messages snapshot) is updated in place.
+    private func recordCalls(_ drafts: [ToolCallDraft], threadId: String, generation: Int) async {
+        var messageIds: [String] = []
+        var callsByMessage: [String: [ToolCall]] = [:]
+        for draft in drafts {
+            if draft.isInHistory,
+               await historyManager.updateToolCall(draft.call, in: threadId, generation: generation) {
+                continue
+            }
+            if callsByMessage[draft.messageId] == nil {
+                messageIds.append(draft.messageId)
+            }
+            callsByMessage[draft.messageId, default: []].append(draft.call)
+        }
+        for messageId in messageIds {
+            let message = AssistantMessage(id: messageId, content: nil, toolCalls: callsByMessage[messageId])
+            await historyManager.record(message, to: threadId, generation: generation)
+        }
+    }
+
+    /// Records the results of client-side tools executed during run `runId`, each right after
+    /// the assistant message that made the call.
+    ///
+    /// A result whose call is no longer in the history is dropped.
+    ///
+    /// - Returns: `true` when at least one tool result was recorded.
+    private func recordToolResults(runId: String, threadId: String, generation: Int) async -> Bool {
+        guard let collector = toolResultCollector else { return false }
+        var recorded = false
+        for result in await collector.takeResults(runId: runId) {
+            if await historyManager.insertToolResult(result, to: threadId, generation: generation) {
+                recorded = true
+            }
+        }
+        return recorded
+    }
+}
+
+// MARK: - Tool call drafts
+
+/// A tool call being received from the event stream.
+private struct ToolCallDraft {
+    let id: String
+    let name: String
+    /// The assistant message the call belongs to.
+    let messageId: String
+    var arguments = ""
+    /// Whether `TOOL_CALL_END` arrived.
+    var isComplete = false
+    /// Whether the history already holds the call (a messages snapshot recorded it).
+    var isInHistory = false
+
+    var call: ToolCall {
+        ToolCall(id: id, function: FunctionCall(name: name, arguments: arguments))
+    }
+}
+
+/// The tool calls of one run that are not recorded yet, keyed by call ID, in start order.
+private struct ToolCallDrafts {
+    private var drafts: [ToolCallDraft] = []
+
+    mutating func start(id: String, name: String, messageId: String) {
+        drafts.append(ToolCallDraft(id: id, name: name, messageId: messageId))
+    }
+
+    mutating func append(_ delta: String, to id: String) {
+        guard let index = drafts.firstIndex(where: { $0.id == id }) else { return }
+        drafts[index].arguments += delta
+    }
+
+    mutating func complete(_ id: String) {
+        guard let index = drafts.firstIndex(where: { $0.id == id }) else { return }
+        drafts[index].isComplete = true
+    }
+
+    /// Marks the calls with these IDs as already in the history.
+    mutating func markInHistory(_ ids: Set<String>) {
+        for index in drafts.indices where ids.contains(drafts[index].id) {
+            drafts[index].isInHistory = true
+        }
+    }
+
+    /// Returns and forgets the complete calls; calls still receiving arguments stay.
+    mutating func takeComplete() -> [ToolCallDraft] {
+        let complete = drafts.filter(\.isComplete)
+        drafts.removeAll(where: \.isComplete)
+        return complete
+    }
+}
+
+// MARK: - RunOutcome
+
+/// How one run ended, as ``StatefulAgUiAgent`` tracked it.
+private struct RunOutcome {
+    /// The state the run was sent with, updated by its state events.
+    let state: State
+    /// Whether the stream's last run finished successfully, so its tool results can be sent
+    /// back in a follow-up run.
+    let canFollowUp: Bool
 }
 
 // MARK: - StateManager

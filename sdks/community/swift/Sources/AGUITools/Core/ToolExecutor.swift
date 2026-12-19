@@ -257,3 +257,27 @@ public enum ToolExecutionError: Error, Sendable {
     /// - Parameter toolName: Name of the tool whose circuit is open.
     case circuitBreakerOpen(toolName: String)
 }
+
+// MARK: - LocalizedError
+
+extension ToolExecutionError: LocalizedError {
+    /// A readable description. ``ToolExecutionManager`` sends it to the agent as the failed tool
+    /// result (`"Error: <description>"`), so it says what went wrong rather than the generic
+    /// "The operation couldn't be completed" text.
+    public var errorDescription: String? {
+        switch self {
+        case .validationFailed(let message):
+            return message
+        case .timeout(let toolName, let duration):
+            return "Tool '\(toolName)' timed out after \(duration)."
+        case .toolNotFound(let toolName):
+            return "Tool '\(toolName)' is not registered."
+        case .executionFailed(let toolName, _):
+            // The underlying error can hold local details (paths, internal services) and stays
+            // local; the agent gets a generic message.
+            return "Tool '\(toolName)' failed."
+        case .circuitBreakerOpen(let toolName):
+            return "Tool '\(toolName)' is temporarily unavailable."
+        }
+    }
+}
