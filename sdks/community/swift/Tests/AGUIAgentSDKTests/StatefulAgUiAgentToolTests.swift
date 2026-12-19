@@ -652,6 +652,60 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual(history[1].id, "m1")
     }
 
+    func test_interleavedCallsWithDifferentParents_keepTheirArguments() async throws {
+        // Given: c1 (parent a1) and c2 (parent a2) both start before either gets its arguments
+        let secondArgs = #"{"title":"Second"}"#
+        let events: [any AGUIEvent] = [
+            ToolCallStartEvent(toolCallId: "c1", toolCallName: "barChart", parentMessageId: "a1"),
+            ToolCallStartEvent(toolCallId: "c2", toolCallName: "barChart", parentMessageId: "a2"),
+            ToolCallArgsEvent(toolCallId: "c1", delta: chartArgs),
+            ToolCallArgsEvent(toolCallId: "c2", delta: secondArgs),
+            ToolCallEndEvent(toolCallId: "c1"),
+            ToolCallEndEvent(toolCallId: "c2"),
+        ]
+        let (agent, transport) = try await makeAgent(scripts: [run("r1", events), run("r2", text("a3", "Done."))])
+
+        // When
+        try await drain(agent.chat(message: "Two charts", threadId: "t1"))
+
+        // Then: the follow-up sends each call, with its full arguments, under its own parent
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 2)
+        let calls = Dictionary(uniqueKeysWithValues: inputs[1].messages.compactMap { message -> (String, ToolCall)? in
+            guard let call = (message as? AssistantMessage)?.toolCalls?.first else { return nil }
+            return (message.id, call)
+        })
+        XCTAssertEqual(calls["a1"]?.id, "c1")
+        XCTAssertEqual(calls["a1"]?.function.arguments, chartArgs)
+        XCTAssertEqual(calls["a2"]?.id, "c2")
+        XCTAssertEqual(calls["a2"]?.function.arguments, secondArgs)
+    }
+
+    func test_callNamingAnotherParentWhileTextStreams_keepsBothTextAndParent() async throws {
+        // Given: text a2 is streaming when a call names a1 as its parent
+        let events: [any AGUIEvent] = [
+            TextMessageStartEvent(messageId: "a2"),
+            TextMessageContentEvent(messageId: "a2", delta: "Drawing"),
+        ] + toolCall("c1", "barChart", args: chartArgs, parent: "a1") + [
+            TextMessageContentEvent(messageId: "a2", delta: " now."),
+            TextMessageEndEvent(messageId: "a2"),
+        ]
+        let (agent, _) = try await makeAgent(
+            scripts: [run("r1", events)],
+            configure: { $0.toolResultMode = .recordOnly }
+        )
+
+        // When
+        try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+        // Then: a1 holds the call, a2 keeps its whole text
+        let history = await agent.history(for: "t1")
+        let byId = Dictionary(uniqueKeysWithValues: history.compactMap { $0 as? AssistantMessage }.map { ($0.id, $0) })
+        XCTAssertEqual(byId["a1"]?.toolCalls?.map(\.id), ["c1"])
+        XCTAssertEqual(byId["a2"]?.content, "Drawing now.")
+        XCTAssertNil(byId["a2"]?.toolCalls)
+    }
+
     // MARK: - Messages snapshot
 
     func test_messagesSnapshotWithThePendingCall_keepsOneCopy() async throws {

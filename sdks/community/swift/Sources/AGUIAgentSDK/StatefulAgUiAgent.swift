@@ -447,9 +447,13 @@ public final class StatefulAgUiAgent: Sendable {
         // reset by RUN_STARTED: RUN_ERROR, `.cancelled`, `.interrupt` or a stream that ends
         // early leave it false.
         var canFollowUp = false
-        var currentAssistantMessage: AssistantMessage?
-        // The text message between TEXT_MESSAGE_START and TEXT_MESSAGE_END, if any.
-        var openTextMessageId: String?
+        // The text message being streamed (between TEXT_MESSAGE_START and TEXT_MESSAGE_END).
+        var textMessage: AssistantMessage?
+        // Tool calls being received, by call ID, in the order they started. Each is recorded
+        // in its assistant message once complete, at the next point where history is written.
+        var calls = ToolCallDrafts()
+        // The assistant message that tool calls without a parent (or open text) join.
+        var callsMessageId: String?
         let patchApplicator = PatchApplicator()
 
         var events = stream.makeAsyncIterator()
@@ -458,10 +462,11 @@ public final class StatefulAgUiAgent: Sendable {
             do {
                 next = try await events.next()
             } catch {
-                // The run failed: still record the message it was building, then rethrow.
-                if let pending = currentAssistantMessage {
-                    await historyManager.record(pending, to: threadId, generation: generation)
+                // The run failed: still record what it was building, then rethrow.
+                if let text = textMessage {
+                    await historyManager.record(text, to: threadId, generation: generation)
                 }
+                await recordCalls(calls.takeAll(), threadId: threadId, generation: generation)
                 throw error
             }
             guard let event = next else { break }
@@ -475,110 +480,51 @@ public final class StatefulAgUiAgent: Sendable {
             // MARK: Text messages
 
             case let start as TextMessageStartEvent:
-                // A message that so far holds only tool calls (for example a client-side tool
-                // call, which gets no TOOL_CALL_RESULT from the server) is complete once the
-                // agent starts writing text: record it instead of overwriting it.
-                if let pending = currentAssistantMessage, !(pending.toolCalls ?? []).isEmpty {
-                    await self.historyManager.record(pending, to: threadId, generation: generation)
-                }
-                openTextMessageId = start.messageId
-                currentAssistantMessage = AssistantMessage(
-                    id: start.messageId,
-                    content: ""
-                )
+                // Calls made so far are complete once the agent starts writing text.
+                await recordCalls(calls.takeComplete(), threadId: threadId, generation: generation)
+                callsMessageId = nil
+                textMessage = AssistantMessage(id: start.messageId, content: "")
 
             case let content as TextMessageContentEvent:
-                if let msg = currentAssistantMessage, msg.id == content.messageId {
-                    let updatedContent = (msg.content ?? "") + content.delta
-                    currentAssistantMessage = AssistantMessage(
+                if let msg = textMessage, msg.id == content.messageId {
+                    textMessage = AssistantMessage(
                         id: msg.id,
-                        content: updatedContent,
-                        name: msg.name,
-                        toolCalls: msg.toolCalls
+                        content: (msg.content ?? "") + content.delta,
+                        name: msg.name
                     )
                 }
 
             case let end as TextMessageEndEvent:
-                if let msg = currentAssistantMessage, msg.id == end.messageId {
+                if let msg = textMessage, msg.id == end.messageId {
                     await self.historyManager.record(msg, to: threadId, generation: generation)
-                    currentAssistantMessage = nil
-                }
-                if openTextMessageId == end.messageId {
-                    openTextMessageId = nil
+                    textMessage = nil
+                    await recordCalls(calls.takeComplete(), threadId: threadId, generation: generation)
+                    callsMessageId = nil
                 }
 
             // MARK: Tool calls
 
             case let start as ToolCallStartEvent:
-                let newCall = ToolCall(
-                    id: start.toolCallId,
-                    function: FunctionCall(name: start.toolCallName, arguments: "")
-                )
-                if let parentId = start.parentMessageId,
-                   currentAssistantMessage?.id != parentId,
-                   currentAssistantMessage == nil || currentAssistantMessage?.id != openTextMessageId {
-                    // The server named the message that holds this call; it may already be in
-                    // the history (recording merges into it). Anything pending is complete.
-                    // A text message still streaming keeps the call, as when there's no parent.
-                    if let pending = currentAssistantMessage {
-                        await self.historyManager.record(pending, to: threadId, generation: generation)
-                    }
-                    currentAssistantMessage = AssistantMessage(id: parentId, content: nil, toolCalls: [newCall])
-                } else if let msg = currentAssistantMessage {
-                    var calls = msg.toolCalls ?? []
-                    calls.append(newCall)
-                    currentAssistantMessage = AssistantMessage(
-                        id: msg.id,
-                        content: msg.content,
-                        name: msg.name,
-                        toolCalls: calls
-                    )
-                } else {
-                    currentAssistantMessage = AssistantMessage(
-                        id: "asst_\(UUID().uuidString)",
-                        content: nil,
-                        toolCalls: [newCall]
-                    )
+                // The call belongs to the message the server names; without one, to the text
+                // message being streamed, else to the message the previous calls joined.
+                let messageId = start.parentMessageId ?? textMessage?.id ?? callsMessageId
+                    ?? "asst_\(UUID().uuidString)"
+                if textMessage == nil {
+                    callsMessageId = messageId
                 }
+                calls.start(id: start.toolCallId, name: start.toolCallName, messageId: messageId)
 
             case let args as ToolCallArgsEvent:
-                if let msg = currentAssistantMessage,
-                   let calls = msg.toolCalls,
-                   let idx = calls.firstIndex(where: { $0.id == args.toolCallId }) {
-                    let call = calls[idx]
-                    let updatedCall = ToolCall(
-                        id: call.id,
-                        function: FunctionCall(
-                            name: call.function.name,
-                            arguments: call.function.arguments + args.delta
-                        )
-                    )
-                    var updatedCalls = calls
-                    updatedCalls[idx] = updatedCall
-                    currentAssistantMessage = AssistantMessage(
-                        id: msg.id,
-                        content: msg.content,
-                        name: msg.name,
-                        toolCalls: updatedCalls
-                    )
-                }
+                calls.append(args.delta, to: args.toolCallId)
 
-            case is ToolCallEndEvent:
-                // Do NOT append the assistant message here. For multi-tool-call sequences
-                // (ToolCallStart→ToolCallEnd×N), appending at every ToolCallEnd caused N
-                // duplicates in history. The assistant message is flushed at:
-                //   • TextMessageEndEvent (text + optional tool calls)
-                //   • The first ToolCallResultEvent (tool-call-only turns)
-                break
+            case let end as ToolCallEndEvent:
+                calls.complete(end.toolCallId)
 
             case let result as ToolCallResultEvent:
-                // Flush a pending tool-call-only assistant message before recording the
-                // tool result. This handles turns where ToolCallStart/End events fire
-                // without a surrounding TextMessageStart/End envelope.
-                if let msg = currentAssistantMessage {
-                    await self.historyManager.record(msg, to: threadId, generation: generation)
-                    currentAssistantMessage = nil
-                }
+                // The server answered a call: record the complete calls first, so the result
+                // follows its call.
+                await recordCalls(calls.takeComplete(), threadId: threadId, generation: generation)
+                callsMessageId = nil
                 let toolMessage = ToolMessage(
                     id: result.messageId,
                     content: result.content,
@@ -615,41 +561,43 @@ public final class StatefulAgUiAgent: Sendable {
             case let msgSnapshot as MessagesSnapshotEvent:
                 // Replace the thread history with the authoritative snapshot.
                 await self.historyManager.replace(msgSnapshot.messages, in: threadId, generation: generation)
-                // Calls the snapshot already holds are kept as the snapshot has them: drop
-                // them from the pending message, so they aren't recorded a second time.
-                if let pending = currentAssistantMessage {
-                    currentAssistantMessage = Self.removingCalls(in: msgSnapshot.messages, from: pending)
-                }
+                // Calls the snapshot already holds are kept as the snapshot has them, so they
+                // aren't recorded a second time.
+                let snapshotCallIds = Set(msgSnapshot.messages.flatMap {
+                    ($0 as? AssistantMessage)?.toolCalls?.map(\.id) ?? []
+                })
+                calls.remove(snapshotCallIds)
 
             default:
                 break
             }
         }
 
-        // A message still pending when the run ends is recorded too. This is
-        // where a client-side tool call lands: it ends the run with no TEXT_MESSAGE_END or
-        // TOOL_CALL_RESULT after it, and used to be dropped from the history.
-        if let pending = currentAssistantMessage {
-            await historyManager.record(pending, to: threadId, generation: generation)
+        // What is still pending when the run ends is recorded too. This is where a client-side
+        // tool call lands: it ends the run with no TEXT_MESSAGE_END or TOOL_CALL_RESULT after
+        // it, and used to be dropped from the history.
+        if let text = textMessage {
+            await historyManager.record(text, to: threadId, generation: generation)
         }
+        await recordCalls(calls.takeAll(), threadId: threadId, generation: generation)
         return RunOutcome(state: runState, canFollowUp: canFollowUp)
     }
 
-    /// Returns `pending` without the tool calls that `messages` already hold, or `nil` when
-    /// it held only tool calls and all of them are there.
-    private static func removingCalls(in messages: [any Message], from pending: AssistantMessage) -> AssistantMessage? {
-        let calls = pending.toolCalls ?? []
-        let knownIds = Set(messages.flatMap { ($0 as? AssistantMessage)?.toolCalls?.map(\.id) ?? [] })
-        let remaining = calls.filter { !knownIds.contains($0.id) }
-        guard remaining.count != calls.count else { return pending }
-        // A message with nil content was opened by a tool call, not by TEXT_MESSAGE_START.
-        if remaining.isEmpty, pending.content == nil { return nil }
-        return AssistantMessage(
-            id: pending.id,
-            content: pending.content,
-            name: pending.name,
-            toolCalls: remaining.isEmpty ? nil : remaining
-        )
+    /// Records tool calls in their assistant messages, in the order the calls started. A call
+    /// joins the message with its ID when the history has one; otherwise a message is added.
+    private func recordCalls(_ drafts: [ToolCallDraft], threadId: String, generation: Int) async {
+        var messageIds: [String] = []
+        var callsByMessage: [String: [ToolCall]] = [:]
+        for draft in drafts {
+            if callsByMessage[draft.messageId] == nil {
+                messageIds.append(draft.messageId)
+            }
+            callsByMessage[draft.messageId, default: []].append(draft.call)
+        }
+        for messageId in messageIds {
+            let message = AssistantMessage(id: messageId, content: nil, toolCalls: callsByMessage[messageId])
+            await historyManager.record(message, to: threadId, generation: generation)
+        }
     }
 
     /// Records the results of client-side tools executed during run `runId`, each right after
@@ -667,6 +615,60 @@ public final class StatefulAgUiAgent: Sendable {
             }
         }
         return recorded
+    }
+}
+
+// MARK: - Tool call drafts
+
+/// A tool call being received from the event stream.
+private struct ToolCallDraft {
+    let id: String
+    let name: String
+    /// The assistant message the call belongs to.
+    let messageId: String
+    var arguments = ""
+    /// Whether `TOOL_CALL_END` arrived.
+    var isComplete = false
+
+    var call: ToolCall {
+        ToolCall(id: id, function: FunctionCall(name: name, arguments: arguments))
+    }
+}
+
+/// The tool calls of one run that are not recorded yet, keyed by call ID, in start order.
+private struct ToolCallDrafts {
+    private var drafts: [ToolCallDraft] = []
+
+    mutating func start(id: String, name: String, messageId: String) {
+        drafts.append(ToolCallDraft(id: id, name: name, messageId: messageId))
+    }
+
+    mutating func append(_ delta: String, to id: String) {
+        guard let index = drafts.firstIndex(where: { $0.id == id }) else { return }
+        drafts[index].arguments += delta
+    }
+
+    mutating func complete(_ id: String) {
+        guard let index = drafts.firstIndex(where: { $0.id == id }) else { return }
+        drafts[index].isComplete = true
+    }
+
+    /// Forgets the calls with these IDs.
+    mutating func remove(_ ids: Set<String>) {
+        drafts.removeAll { ids.contains($0.id) }
+    }
+
+    /// Returns and forgets the complete calls; calls still receiving arguments stay.
+    mutating func takeComplete() -> [ToolCallDraft] {
+        let complete = drafts.filter(\.isComplete)
+        drafts.removeAll(where: \.isComplete)
+        return complete
+    }
+
+    /// Returns and forgets every call.
+    mutating func takeAll() -> [ToolCallDraft] {
+        defer { drafts.removeAll() }
+        return drafts
     }
 }
 
