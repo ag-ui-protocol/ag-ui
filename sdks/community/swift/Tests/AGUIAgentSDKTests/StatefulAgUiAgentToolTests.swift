@@ -565,7 +565,9 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
                 // Wait until c1's result reached the collector.
                 for _ in 0 ..< 1000 {
                     let count = await box.agent?.toolResultCollector?.resultCount(runId: input.runId) ?? 0
-                    if count > 0 { return }
+                    if count > 0 {
+                        return
+                    }
                     try? await Task.sleep(nanoseconds: 1_000_000)
                 }
             }
