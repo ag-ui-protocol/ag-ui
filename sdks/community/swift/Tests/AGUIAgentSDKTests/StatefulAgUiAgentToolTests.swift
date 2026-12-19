@@ -323,6 +323,58 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual(inputs.count, 1 + StatefulAgUiAgent.maxToolFollowUpRuns)
     }
 
+    func test_cancelledOrInterruptedRun_forwardsFinishWithoutFollowingUp() async throws {
+        let outcomes: [RunFinishedOutcome] = [
+            .cancelled,
+            .interrupt([Interrupt(id: "pending", reason: "input")]),
+        ]
+        for outcome in outcomes {
+            let finish = RunFinishedEvent(threadId: "t1", runId: "r1", outcome: outcome)
+            let first: [any AGUIEvent] = [RunStartedEvent(threadId: "t1", runId: "r1")]
+                + toolCall("c1", "barChart", args: chartArgs)
+                + [finish]
+            let (agent, transport) = try await makeAgent(scripts: [first, run("r2", [])])
+
+            let events = try await drain(agent.chat(message: "Chart", threadId: "t1"))
+            let inputs = await transport.inputs
+            XCTAssertEqual(inputs.count, 1, "Unexpected follow-up for \(outcome)")
+            XCTAssertEqual(events.compactMap { $0 as? RunFinishedEvent }, [finish])
+        }
+    }
+
+    func test_streamEndingWithoutRunFinished_sendsNoFollowUp() async throws {
+        // Given: the stream closes after the tool call, with no RUN_FINISHED
+        let (agent, transport) = try await makeAgent(
+            scripts: [
+                [RunStartedEvent(threadId: "t1", runId: "r1")] + toolCall("c1", "barChart", args: chartArgs),
+                run("r2", text("a2", "Done.")),
+            ]
+        )
+
+        // When
+        try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+        // Then
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 1)
+    }
+
+    func test_runErrorThenSuccessfulRun_followsUpTheSuccessfulRun() async throws {
+        // Given: one stream with a failed run, then a run that calls the tool and finishes
+        let first: [any AGUIEvent] = [
+            RunStartedEvent(threadId: "t1", runId: "r0"),
+            RunErrorEvent(message: "Retrying"),
+        ] + run("r1", toolCall("c1", "barChart", args: chartArgs))
+        let (agent, transport) = try await makeAgent(scripts: [first, run("r2", text("a2", "Done."))])
+
+        // When
+        try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+        // Then: the last run finished successfully, so its result is sent back
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 2)
+    }
+
     func test_runError_sendsNoFollowUp_andForwardsTheError() async throws {
         // Given: the run calls the client-side tool, then ends with RUN_ERROR
         let (agent, transport) = try await makeAgent(
