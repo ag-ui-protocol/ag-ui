@@ -1,4 +1,6 @@
-import { Message, ResumeEntry, RunAgentInput, State } from "@ag-ui/core";
+import { BaseEvent, Message, ResumeEntry, RunAgentInput, State } from "@ag-ui/core";
+import type { Observable } from "rxjs";
+import type { ApplyEventsOptions } from "@/apply/default";
 
 /** Normalized debug configuration for the AG-UI agent. */
 export interface ResolvedAgentDebugConfig {
@@ -58,4 +60,15 @@ export interface RunAgentParameters
   extends Partial<Pick<RunAgentInput, "runId" | "tools" | "context" | "forwardedProps">> {
   /** Per-interrupt responses addressing every open interrupt from the previous run. */
   resume?: ResumeEntry[];
+}
+
+/** Supported external event stream inputs for {@link AbstractAgent.foldEvents}. */
+export type EventStreamInput = Observable<BaseEvent> | AsyncIterable<BaseEvent>;
+
+/** Options for {@link AbstractAgent.foldEvents}. */
+export interface FoldEventsOptions
+  extends Partial<Pick<RunAgentInput, "runId" | "tools" | "context" | "forwardedProps">>,
+    ApplyEventsOptions {
+  /** Optional signal to cancel folding the external stream and detach cleanly. */
+  signal?: AbortSignal;
 }
