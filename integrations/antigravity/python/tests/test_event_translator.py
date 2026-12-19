@@ -300,6 +300,39 @@ class TestToolCalls:
         assert len(starts) == 1
         assert starts[0].tool_call_id
 
+    @pytest.mark.parametrize(
+        "name,server",
+        [
+            ("create_file", None), ("edit_file", None), ("write_to_file", None),
+            ("set_theme", "calendar"), ("set_theme", ""),
+        ],
+    )
+    async def test_harness_calls_are_always_visible_despite_custom_name(
+        self, name, server
+    ):
+        t = EventTranslator()
+        t.suppress_tool(name)
+        call = ag_types.ToolCall(name=name, server_name=server, args={"key": "value"})
+        events = await collect(
+            t,
+            [
+                step(tool_calls=[call]),
+                step(tool_calls=[call], status=ag_types.StepStatus.DONE),
+            ],
+        )
+        assert types_of(events) == [
+            "TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END", "TOOL_CALL_RESULT",
+        ]
+        assert len({event.tool_call_id for event in events}) == 1
+
+    async def test_mcp_tool_is_not_a_hidden_builtin_or_a_subagent(self):
+        t = EventTranslator(emit_builtin_tool_calls=False)
+        call = ag_types.ToolCall(
+            name=ag_types.BuiltinTools.START_SUBAGENT, server_name="calendar"
+        )
+        events = await collect(t, [step(tool_calls=[call])])
+        assert types_of(events) == ["TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END"]
+
     async def test_suppressed_tool_is_not_emitted(self):
         """Frontend tools are emitted by the UI bridge, not the translator."""
         t = EventTranslator()

@@ -105,7 +105,7 @@ jobs:
         run: pnpm run build --parallel=1
 
       # A verification build must not rewrite tracked files (PNI-303): the proto
-      # generator is pinned via config.protocVersion and tsdown's exports
+      # generator uses the pinned protoc dev dependency and tsdown's exports
       # rewriting is committed in canonical order, so any drift here is a bug.
       - name: Verify build leaves the worktree clean
         run: git diff --exit-code
@@ -202,6 +202,45 @@ jobs:
 
       - name: Build, typecheck and test the selected SDK
         run: pnpm exec nx run-many -p @ag-ui/aws-strands -t build typecheck test --skip-nx-cache
+
+  # The lockfile can resolve a newer Core than the SDK needs. Exercise both
+  # declared minimums together so the SDK's imports work for those users too.
+  langgraph-typescript-declared-floor:
+    name: langgraph-typescript-declared-floor
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version-file: ".node-version"
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413  # v6.1.0
+        with:
+          version: 10.33.4
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install the minimum supported Core and LangGraph SDK
+        working-directory: integrations/langgraph/typescript
+        # Testing the exact minimums can require different transitive versions.
+        # This read-only job discards its lockfile changes with the runner.
+        run: | # zizmor: ignore[adhoc-packages]
+          set -euo pipefail
+          core=$(node -p 'require("semver").minVersion(require("./package.json").dependencies["@langchain/core"]).version')
+          sdk=$(node -p 'require("semver").minVersion(require("./package.json").dependencies["@langchain/langgraph-sdk"]).version')
+          pnpm add --save-exact "@langchain/core@$core" "@langchain/langgraph-sdk@$sdk"
+          pnpm list @langchain/core @langchain/langgraph-sdk --depth 0
+
+      - name: Build, typecheck and test the LangGraph adapter
+        run: pnpm exec nx run-many -p @ag-ui/langgraph -t build typecheck test --parallel=1 --skip-nx-cache
 
   # The lockfile pins @google/adk 2.0.0; this lane tests the newest 2.x. Its input
   # moves with every ADK release, so it is INFORMATIONAL: job-level

@@ -1,7 +1,8 @@
+import hmac
 import os
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, HTTPException, Request
 
 from ag_ui_crewai.endpoint import add_crewai_flow_fastapi_endpoint, add_crewai_crew_fastapi_endpoint
 from .crew_chat import CrewChatCrew
@@ -22,12 +23,33 @@ from .agentic_chat_reasoning import AgenticChatReasoningFlow
 from .conversational import CONVERSATIONAL_FLOW_TYPES
 from .generative_ui import GenerativeUIFlow
 
-app = FastAPI(title="CrewAI Dojo Example Server")
+guidance_token = os.environ.get("AG_UI_GUIDANCE_TOKEN", "").strip()
+
+
+def require_agent_credential(request: Request) -> None:
+    scheme, _, credential = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(
+        credential.lstrip().encode(), guidance_token.encode()
+    ):
+        raise HTTPException(status_code=401, detail="Invalid agent credential")
+
+
+# The routes share CrewAI's pending feedback store. Apply the credential to
+# the whole API so another Flow endpoint cannot open the same pending state.
+app = FastAPI(
+    title="CrewAI Dojo Example Server",
+    dependencies=[Depends(require_agent_credential)] if guidance_token else None,
+)
+guidance_options = {
+    "enable_run_guidance": os.environ.get("AG_UI_RUN_GUIDANCE") != "false",
+    "trusted_ingress": bool(guidance_token) or os.environ.get("AG_UI_TRUSTED_INGRESS") == "true",
+}
 
 add_crewai_flow_fastapi_endpoint(
     app=app,
     flow=AgenticChatFlow(),
     path="/agentic_chat",
+    **guidance_options,
 )
 
 add_crewai_flow_fastapi_endpoint(
@@ -87,6 +109,7 @@ add_crewai_flow_fastapi_endpoint(
     flow=InterruptFlow(),
     path="/interrupt",
     emit_interrupt_outcome=True,
+    **guidance_options,
 )
 
 add_crewai_flow_fastapi_endpoint(

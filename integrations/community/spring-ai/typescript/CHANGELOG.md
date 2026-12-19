@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.5 — 2026-12-08
+
+- Added `identity.type` declaration via `getCapabilities()` so hosts can identify the adapter's framework.
+- Hosts like CopilotKit can now report this adapter's framework in usage telemetry.
+
+### Breaking changes
+
+None.
+
 ## 0.0.4 — 2026-10-13
 
 - Requires AG-UI 1.0 (`@ag-ui/core` / `@ag-ui/client` `>=1.0.0`).

@@ -47,6 +47,11 @@ export interface TranslateOptions {
    * for calls still waiting for an answer.
    */
   resumedToolCallIds?: Iterable<string>;
+  /**
+   * The JSON schema of the value each tool's approval carries, by tool name:
+   * its approval interrupt advertises it.
+   */
+  approvalValueSchemas?: ReadonlyMap<string, Record<string, unknown>>;
 }
 
 export type TranslationOutcome =
@@ -401,7 +406,9 @@ class Translation {
     const toolCallId = String(toolCall.toolCallId);
     const toolName = String(toolCall.toolName);
     const approvalId = typeof part.approvalId === "string" ? part.approvalId : toolCallId;
-    this.interrupts.push(approvalInterrupt(toolCallId, toolName, toolCall.input));
+    this.interrupts.push(
+      approvalInterrupt(toolCallId, toolName, toolCall.input, this.options.approvalValueSchemas?.get(toolName)),
+    );
     this.approvals.push({ toolCallId, approvalId, toolName, input: toolCall.input });
 
     const call = this.calls.get(toolCallId);

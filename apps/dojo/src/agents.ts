@@ -36,7 +36,7 @@ import { AntigravityAgent } from "@ag-ui/antigravity";
 import { createADKJSDojoAgents } from "@ag-ui/adk-js-examples";
 import { SpringAiAgent } from "@ag-ui/spring-ai";
 import { HttpAgent } from "@ag-ui/client";
-import { A2AMiddlewareAgent } from "@ag-ui/a2a-middleware";
+import { A2ADojoAgent } from "./lib/a2a-run-guidance";
 import { AWSStrandsAgent } from "@ag-ui/aws-strands";
 import { A2AAgent } from "@ag-ui/a2a";
 import { A2AClient } from "@a2a-js/sdk/client";
@@ -638,7 +638,7 @@ export const agentsIntegrations = {
       url: envVars.a2aMiddlewareOrchestratorUrl,
     });
     return {
-      a2a_chat: new A2AMiddlewareAgent({
+      a2a_chat: new A2ADojoAgent({
         description: "Middleware that connects to remote A2A agents",
         agentUrls,
         orchestrationAgent,
@@ -704,6 +704,33 @@ export const agentsIntegrations = {
     }
     return agents;
   },
+
+  // The Strands harness (`strands-harness`), served by `StrandsHarnessAgent`:
+  // the Python demos of the lane above, each on a harness instead of a plain
+  // agent, plus the harness's own approval gate. Same AG-UI client.
+  "aws-strands-harness": async () => ({
+    ...mapAgents(
+      (path) =>
+        new AWSStrandsAgent({
+          url: `${envVars.awsStrandsHarnessUrl}/${path}/`,
+        }),
+      {
+        agentic_chat: "agentic-chat",
+        // The adapter puts the client's context into the prompt, so the
+        // plain chat agent serves the generative UI demos.
+        generative_ui_markdown: "agentic-chat",
+        generative_ui_tool: "agentic-chat",
+        backend_tool_rendering: "backend-tool-rendering",
+        agentic_generative_ui: "agentic-generative-ui",
+        shared_state: "shared-state",
+        human_in_the_loop: "human-in-the-loop",
+        interrupt: "interrupt",
+        tool_approval: "tool-approval",
+        predictive_state_updates: "predictive-state-updates",
+        tool_based_generative_ui: "tool-based-generative-ui",
+      },
+    ),
+  }),
 
   "aws-strands-typescript": async () => {
     // TS example server mounts every endpoint on hyphenated paths (matching the
