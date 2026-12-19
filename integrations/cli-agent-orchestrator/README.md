@@ -54,29 +54,19 @@ answer was ignored.
 
 1. **Install CAO.** The demo needs CAO fixes (the run finishing after a decision, detecting Claude
    Code's permission prompt, and starting current Claude Code versions) that were first released in
-   CAO 2.5.5. This is the version this integration was checked with, together with Claude Code
-   2.1.334:
+   CAO 2.5.5. CAO 2.6.0, the newest release on PyPI, includes them. This integration was checked
+   with CAO 2.6.0 and Claude Code 2.1.334 on 2026-12-18:
 
    ```bash
-   uv tool install 'cli-agent-orchestrator[agui]==2.5.5'
+   uv tool install 'cli-agent-orchestrator[agui]==2.6.0'
    ```
 
-   CAO 2.6.0 is the newest release on PyPI. It contains the commit below, but this integration
-   hasn't been checked with CAO 2.6.0 and Claude Code 2.1.334 together.
-
-   To try a later CAO, install the commit this integration was last checked against. It is part of
-   CAO 2.6.0:
-
-   ```bash
-   uv tool install 'cli-agent-orchestrator[agui] @ git+https://github.com/awslabs/cli-agent-orchestrator@13a73beb7b3f5372f98ede3bacc5da4730b44aba'
-   ```
-
-   That commit reports version 2.5.5 in its metadata, the same as the release above, and the two
-   work the same way here. With Claude Code 2.1.334, the card names the prompt
-   `claude-code:unknown_prompt` on 2.5.5 and `claude-code:permission_request` on that commit,
-   which classifies Claude Code's prompt from its raw output
+   With that pair, the card names the prompt `claude-code:permission_request`, because CAO 2.6.0
+   classifies Claude Code's prompt from its raw output
    ([cli-agent-orchestrator#1515](https://github.com/awslabs/cli-agent-orchestrator/pull/1515)).
-   Approve and Reject behave the same on both.
+   CAO 2.5.5 also runs the demo, but with Claude Code 2.1.334 its card names the prompt
+   `claude-code:unknown_prompt`. Approve and Reject behave the same on both. That comparison is
+   from an earlier check; 2.5.5 was not part of the 2026-12-18 run.
 
 2. **Start CAO and the agent.** All the commands below use paths relative to **the checkout root**
    (the top-level directory of your ag-ui clone, not a subdirectory such as `apps/dojo`). Start
