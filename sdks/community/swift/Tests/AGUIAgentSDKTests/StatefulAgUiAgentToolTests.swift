@@ -545,6 +545,51 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual(inputs.count, 1)
     }
 
+    func test_streamErrorMidArguments_dropsTheIncompleteCall_keepsTheRest() async throws {
+        // Given: text, a completed call c1, then c2 fails after one argument fragment
+        let registry = DefaultToolRegistry()
+        try await registry.register(executor: RecordingChartTool())
+        var config = try StatefulAgUiAgentConfig(baseURL: XCTUnwrap(URL(string: "https://placeholder.local")))
+        config.toolRegistry = registry
+        let box = AgentBox()
+        let transport = FailingTransport(
+            events: [RunStartedEvent(threadId: "t1", runId: "r1")]
+                + text("a1", "Working on it.")
+                + toolCall("c1", "barChart", args: chartArgs)
+                + [
+                    ToolCallStartEvent(toolCallId: "c2", toolCallName: "barChart"),
+                    ToolCallArgsEvent(toolCallId: "c2", delta: "{"),
+                ],
+            error: StreamFailure(),
+            beforeFailing: { input in
+                // Wait until c1's result reached the collector.
+                for _ in 0 ..< 1000 {
+                    let count = await box.agent?.toolResultCollector?.resultCount(runId: input.runId) ?? 0
+                    if count > 0 { return }
+                    try? await Task.sleep(nanoseconds: 1_000_000)
+                }
+            }
+        )
+        let agent = StatefulAgUiAgent(transport: transport, config: config)
+        await box.set(agent)
+
+        // When
+        do {
+            try await drain(agent.chat(message: "Charts", threadId: "t1"))
+            XCTFail("Expected the stream error")
+        } catch {
+            XCTAssertEqual(error as? StreamFailure, StreamFailure())
+        }
+
+        // Then: the text, c1 and its result are kept; the incomplete c2 is not recorded
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.role), [.user, .assistant, .assistant, .tool])
+        XCTAssertEqual((history[1] as? AssistantMessage)?.content, "Working on it.")
+        let callIds = history.flatMap { ($0 as? AssistantMessage)?.toolCalls?.map(\.id) ?? [] }
+        XCTAssertEqual(callIds, ["c1"])
+        XCTAssertEqual((history.last as? ToolMessage)?.toolCallId, "c1")
+    }
+
     // MARK: - Follow-up state
 
     private func json(_ data: Data) throws -> NSDictionary {

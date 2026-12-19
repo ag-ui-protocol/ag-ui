@@ -462,11 +462,13 @@ public final class StatefulAgUiAgent: Sendable {
             do {
                 next = try await events.next()
             } catch {
-                // The run failed: still record what it was building, then rethrow.
+                // The run failed: still record its text and complete calls (their results are
+                // recorded by the caller), then rethrow. A call whose arguments were cut off
+                // is left out: it never ran, and its partial arguments would be sent again.
                 if let text = textMessage {
                     await historyManager.record(text, to: threadId, generation: generation)
                 }
-                await recordCalls(calls.takeAll(), threadId: threadId, generation: generation)
+                await recordCalls(calls.takeComplete(), threadId: threadId, generation: generation)
                 throw error
             }
             guard let event = next else { break }
