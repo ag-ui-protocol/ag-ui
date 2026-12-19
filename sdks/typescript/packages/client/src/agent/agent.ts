@@ -273,6 +273,7 @@ export abstract class AbstractAgent {
     this._debug = resolveAgentDebugConfig(debug);
     this._debugLogger = createDebugLogger(this._debug);
     this._maxEnforcedEntries = resolveMaxEntries(maxEnforcedEntries);
+    this.bindPublicMethods();
 
     // Resolved ONCE, and checked before it is compared. A subclass ceiling is
     // read through a getter, and this constructor runs before the subclass's
@@ -301,6 +302,27 @@ export abstract class AbstractAgent {
     if (compareVersions(peerCeiling, "0.0.57") <= 0) {
       this.middlewares.unshift(new BackwardCompatibility_0_0_57());
     }
+  }
+
+  /**
+   * Binds the public methods to this instance, so they keep working when
+   * destructured (`const { runAgent } = agent`) or passed as callbacks. Each
+   * lookup resolves through the prototype chain first, so a subclass override
+   * (for example HttpAgent.abortRun) is the one bound. clone() skips the
+   * constructor, so it calls this again for the clone.
+   */
+  private bindPublicMethods() {
+    this.subscribe = this.subscribe.bind(this);
+    this.use = this.use.bind(this);
+    this.runAgent = this.runAgent.bind(this);
+    this.connectAgent = this.connectAgent.bind(this);
+    this.abortRun = this.abortRun.bind(this);
+    this.detachActiveRun = this.detachActiveRun.bind(this);
+    this.clone = this.clone.bind(this);
+    this.addMessage = this.addMessage.bind(this);
+    this.addMessages = this.addMessages.bind(this);
+    this.setMessages = this.setMessages.bind(this);
+    this.setState = this.setState.bind(this);
   }
 
   public subscribe(subscriber: AgentSubscriber) {
@@ -855,6 +877,7 @@ export abstract class AbstractAgent {
     cloned.pendingInterrupts = structuredClone_(this.pendingInterrupts);
     // A fresh guard, not the source's: the clone is not mid-resolution.
     cloned.resolvingPeerCeiling = false;
+    cloned.bindPublicMethods();
 
     return cloned;
   }
