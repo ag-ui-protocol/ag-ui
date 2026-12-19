@@ -539,6 +539,109 @@ final class ToolExecutionManagerTests: XCTestCase {
         XCTAssertEqual(messages.first?.content, "true")
     }
 
+    // MARK: - Feature: Tool calls are scoped to their stream
+
+    /// A registered call left unfinished in one stream (thread A) is not completed by another
+    /// stream's call with the same ID (thread B).
+    func test_unfinishedCallInOneStream_isNotCompletedByAnotherStream() async throws {
+        // Given
+        let registry = DefaultToolRegistry()
+        let executor = CapturingToolExecutor(name: "barChart")
+        try await registry.register(executor: executor)
+        let handler = CapturingResponseHandler()
+        let manager = makeManager(registry: registry, responseHandler: handler)
+
+        // When: thread A starts barChart(c1) and ends with RUN_ERROR before TOOL_CALL_END
+        try await drain(
+            await manager.processEventStream(
+                makeStream([
+                    ToolCallStartEvent(toolCallId: "c1", toolCallName: "barChart"),
+                    RunErrorEvent(message: "Failed"),
+                ]),
+                threadId: "A", runId: "rA"
+            )
+        )
+        // And thread B sends its own backend call c1, answered by the server
+        try await drain(
+            await manager.processEventStream(
+                makeStream(toolCallEvents(id: "c1", name: "backend") + [
+                    ToolCallResultEvent(messageId: "m1", toolCallId: "c1", content: "ok"),
+                ]),
+                threadId: "B", runId: "rB"
+            )
+        )
+
+        // Then: the chart never ran and nothing was sent back
+        let count = await executor.executionCount
+        XCTAssertEqual(count, 0)
+        let sent = await handler.sentMessages
+        XCTAssertTrue(sent.isEmpty, "Unexpected response: \(sent)")
+    }
+
+    /// A stream that fails discards the calls it left unfinished.
+    func test_failedStream_discardsItsUnfinishedCalls() async throws {
+        // Given
+        let registry = DefaultToolRegistry()
+        let executor = CapturingToolExecutor(name: "barChart")
+        try await registry.register(executor: executor)
+        let handler = CapturingResponseHandler()
+        let manager = makeManager(registry: registry, responseHandler: handler)
+        struct StreamFailure: Error {}
+
+        // When: A starts barChart(c1), then its stream throws
+        let failing = AsyncThrowingStream<any AGUIEvent, Error> { continuation in
+            continuation.yield(ToolCallStartEvent(toolCallId: "c1", toolCallName: "barChart"))
+            continuation.finish(throwing: StreamFailure())
+        }
+        _ = try? await drain(await manager.processEventStream(failing, threadId: "A", runId: "rA"))
+        // And B sends args and end for its own c1
+        try await drain(
+            await manager.processEventStream(
+                makeStream(toolCallEvents(id: "c1", name: "backend")), threadId: "B", runId: "rB"
+            )
+        )
+
+        // Then
+        let count = await executor.executionCount
+        XCTAssertEqual(count, 0)
+        let sent = await handler.sentMessages
+        XCTAssertTrue(sent.isEmpty)
+    }
+
+    /// An unregistered call in a concurrent stream doesn't disturb a registered call with the
+    /// same ID that another stream is still receiving.
+    func test_unregisteredStartInAnotherStream_leavesARunningCallAlone() async throws {
+        // Given
+        let registry = DefaultToolRegistry()
+        try await registry.register(executor: CapturingToolExecutor(name: "barChart"))
+        let handler = CapturingResponseHandler()
+        let manager = makeManager(registry: registry, responseHandler: handler)
+        let started = await manager.executionEvents
+        let (streamA, inputA) = AsyncThrowingStream<any AGUIEvent, Error>.makeStream()
+        let drainA = Task { try await self.drain(await manager.processEventStream(streamA, threadId: "A", runId: "rA")) }
+
+        // When: A starts barChart(c1)…
+        inputA.yield(ToolCallStartEvent(toolCallId: "c1", toolCallName: "barChart"))
+        for await event in started {
+            if case .started = event { break }
+        }
+        // …B runs a backend c1 to the end…
+        try await drain(
+            await manager.processEventStream(
+                makeStream(toolCallEvents(id: "c1", name: "backend")), threadId: "B", runId: "rB"
+            )
+        )
+        // …then A finishes its call
+        inputA.yield(ToolCallArgsEvent(toolCallId: "c1", delta: "{}"))
+        inputA.yield(ToolCallEndEvent(toolCallId: "c1"))
+        inputA.finish()
+        try await drainA.value
+
+        // Then: A's call ran once, for A
+        let runIds = await handler.sentRunIds
+        XCTAssertEqual(runIds, ["rA"])
+    }
+
     // MARK: - Feature: Execution events stream
 
     /// A single successful tool call should emit .started → .executing → .succeeded in order.

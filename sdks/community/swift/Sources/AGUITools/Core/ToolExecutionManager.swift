@@ -44,8 +44,10 @@ public actor ToolExecutionManager {
     /// Per-tool error handlers, keyed by tool name.
     /// Each tool gets its own circuit breaker so one tool's failures don't block others.
     private var errorHandlers: [String: ToolErrorHandler] = [:]
-    private var activeExecutions: [String: Task<Void, Never>] = [:]
-    private var toolCallBuffer: [String: ToolCallBuilder] = [:]
+    // Calls being received and executions in progress, keyed by the stream that started them,
+    // so two streams (for example two threads) that reuse a tool call ID don't mix.
+    private var activeExecutions: [StreamCallKey: Task<Void, Never>] = [:]
+    private var toolCallBuffer: [StreamCallKey: ToolCallBuilder] = [:]
 
     // Continuation for the execution events stream
     private var eventsContinuation: AsyncStream<ToolExecutionEvent>.Continuation?
@@ -106,16 +108,21 @@ public actor ToolExecutionManager {
         threadId: String?,
         runId: String?
     ) -> AsyncThrowingStream<any AGUIEvent, Error> where S.Element == any AGUIEvent {
-        AsyncThrowingStream { continuation in
+        let streamId = UUID()
+        return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
                     for try await event in events {
                         continuation.yield(event)
-                        await self.handleEvent(event, threadId: threadId, runId: runId)
+                        await self.handleEvent(event, streamId: streamId, threadId: threadId, runId: runId)
                     }
-                    await self.awaitAllExecutions()
+                    await self.awaitExecutions(of: streamId)
+                    await self.discardUnfinishedCalls(of: streamId)
                     continuation.finish()
                 } catch {
+                    // A call that never got TOOL_CALL_END is not executed, also on failure or
+                    // cancellation.
+                    await self.discardUnfinishedCalls(of: streamId)
                     continuation.finish(throwing: error)
                 }
             }
@@ -136,12 +143,12 @@ public actor ToolExecutionManager {
 
     /// Returns true if a specific tool call is still executing.
     public func isExecuting(toolCallId: String) -> Bool {
-        activeExecutions[toolCallId] != nil
+        activeExecutions.keys.contains { $0.toolCallId == toolCallId }
     }
 
     // MARK: - Private helpers
 
-    private func handleEvent(_ event: any AGUIEvent, threadId: String?, runId: String?) async {
+    private func handleEvent(_ event: any AGUIEvent, streamId: UUID, threadId: String?, runId: String?) async {
         switch event {
         case let e as ToolCallStartEvent:
             // Only calls to tools this client registered are client-side (frontend) tools.
@@ -150,19 +157,21 @@ public actor ToolExecutionManager {
             // execution, no lifecycle event and no response sent back to the agent.
             // Its ARGS/END events are then ignored too, because nothing is buffered for its id.
             guard await toolRegistry.isToolRegistered(toolName: e.toolCallName) else { return }
-            toolCallBuffer[e.toolCallId] = ToolCallBuilder(id: e.toolCallId, name: e.toolCallName)
+            let key = StreamCallKey(streamId: streamId, toolCallId: e.toolCallId)
+            toolCallBuffer[key] = ToolCallBuilder(id: e.toolCallId, name: e.toolCallName)
             eventsContinuation?.yield(.started(toolCallId: e.toolCallId, toolName: e.toolCallName))
 
         case let e as ToolCallArgsEvent:
-            toolCallBuffer[e.toolCallId]?.appendArguments(e.delta)
+            toolCallBuffer[StreamCallKey(streamId: streamId, toolCallId: e.toolCallId)]?.appendArguments(e.delta)
 
         case let e as ToolCallEndEvent:
-            guard let builder = toolCallBuffer.removeValue(forKey: e.toolCallId) else { return }
+            let key = StreamCallKey(streamId: streamId, toolCallId: e.toolCallId)
+            guard let builder = toolCallBuffer.removeValue(forKey: key) else { return }
             let toolCall = builder.build()
             let execTask = Task {
-                await self.executeToolCall(toolCall, threadId: threadId, runId: runId)
+                await self.executeToolCall(toolCall, key: key, threadId: threadId, runId: runId)
             }
-            activeExecutions[e.toolCallId] = execTask
+            activeExecutions[key] = execTask
 
         case is RunFinishedEvent, is RunErrorEvent:
             // Tool execution tasks will be awaited in processEventStream after the loop
@@ -173,11 +182,11 @@ public actor ToolExecutionManager {
         }
     }
 
-    private func executeToolCall(_ toolCall: ToolCall, threadId: String?, runId: String?) async {
+    private func executeToolCall(_ toolCall: ToolCall, key: StreamCallKey, threadId: String?, runId: String?) async {
         let toolCallId = toolCall.id
         let toolName = toolCall.function.name
 
-        defer { activeExecutions.removeValue(forKey: toolCallId) }
+        defer { activeExecutions.removeValue(forKey: key) }
 
         eventsContinuation?.yield(.executing(toolCallId: toolCallId, toolName: toolName))
 
@@ -258,12 +267,24 @@ public actor ToolExecutionManager {
         }
     }
 
-    private func awaitAllExecutions() async {
-        let tasks = Array(activeExecutions.values)
+    /// Waits for the executions started by one stream.
+    private func awaitExecutions(of streamId: UUID) async {
+        let tasks = activeExecutions.filter { $0.key.streamId == streamId }.map(\.value)
         for task in tasks {
             await task.value
         }
     }
+
+    /// Forgets the calls a stream started but never finished.
+    private func discardUnfinishedCalls(of streamId: UUID) {
+        toolCallBuffer = toolCallBuffer.filter { $0.key.streamId != streamId }
+    }
+}
+
+/// Identifies a tool call within the stream that started it.
+private struct StreamCallKey: Hashable {
+    let streamId: UUID
+    let toolCallId: String
 }
 
 // MARK: - ToolCallBuilder
