@@ -10,7 +10,11 @@ const agentConfigs = menuIntegrations.map((integration) => ({
 
 const featureFiles = ["page.tsx", "style.css", "README.mdx"];
 
-async function getFile(_filePath: string | undefined, _fileName?: string) {
+async function getFile(
+  _filePath: string | undefined,
+  _fileName?: string,
+  displayName?: string,
+) {
   if (!_filePath) {
     console.warn(`File path is undefined, skipping.`);
     return {};
@@ -67,7 +71,7 @@ async function getFile(_filePath: string | undefined, _fileName?: string) {
     else if (extension === "toml") language = "toml";
 
     return {
-      name: fileName,
+      name: displayName ?? fileName,
       content,
       language,
       type: "file",
@@ -86,12 +90,25 @@ function resolveFeatureDir(featureId: string): string {
   return path.join(FEATURE_BASE, "(v2)", featureId);
 }
 
-async function getFeatureFrontendFiles(featureId: string) {
+async function getFeatureFrontendFiles(
+  featureId: string,
+  integrationId: string,
+) {
   const featurePath = resolveFeatureDir(featureId);
   const retrievedFiles = [];
 
   for (const fileName of featureFiles) {
-    retrievedFiles.push(await getFile(featurePath, fileName));
+    const opencodeReadme =
+      integrationId === "opencode" &&
+      featureId === "agentic_chat" &&
+      fileName === "README.mdx";
+    retrievedFiles.push(
+      await getFile(
+        featurePath,
+        opencodeReadme ? "README.opencode.mdx" : fileName,
+        fileName,
+      ),
+    );
   }
 
   return retrievedFiles;
@@ -118,6 +135,32 @@ const agentFilesMapper: Record<
   string,
   (agentKeys: string[]) => Record<string, string[]>
 > = {
+  opencode: () => ({
+    agentic_chat: [
+      path.join(
+        __dirname,
+        integrationsFolderPath,
+        "opencode/typescript/examples/agentic-chat/server.ts",
+      ),
+      path.join(
+        __dirname,
+        integrationsFolderPath,
+        "opencode/typescript/src/run-controller.ts",
+      ),
+    ],
+    interrupt: [
+      path.join(
+        __dirname,
+        integrationsFolderPath,
+        "opencode/typescript/examples/agentic-chat/server.ts",
+      ),
+      path.join(
+        __dirname,
+        integrationsFolderPath,
+        "opencode/typescript/src/permissions.ts",
+      ),
+    ],
+  }),
   "middleware-starter": () => ({
     agentic_chat: [
       path.join(
@@ -853,7 +896,7 @@ async function runGenerateContent() {
       const agentFilePathsForFeature = agentFilePaths[featureId] ?? [];
       const allFiles = [
         // Get all frontend files for the feature
-        ...(await getFeatureFrontendFiles(featureId)),
+        ...(await getFeatureFrontendFiles(featureId, agentConfig.id)),
         // Get the agent (python/TS) file
         ...(await Promise.all(
           agentFilePathsForFeature.map(async (f) => await getFile(f)),
