@@ -2141,11 +2141,17 @@ export async function* mapStrandsStream(
   const mapper = new StrandsEventMapper(options);
   for (const ev of mapper.start()) yield ev;
 
-  const iterator = stream[Symbol.asyncIterator]();
   let finalResult: StrandsAgentResultLike | undefined;
   let sourceDone = false;
   try {
+    let iterator: AsyncIterator<unknown> | undefined;
     try {
+      try {
+        iterator = stream[Symbol.asyncIterator]();
+      } catch (err) {
+        // Acquisition failures come from the upstream iterable rather than the adapter.
+        throw new _ForeignFault(err);
+      }
       while (true) {
         let next: IteratorResult<unknown, unknown>;
         try {
@@ -2167,9 +2173,12 @@ export async function* mapStrandsStream(
         }
       }
     } finally {
-      if (!sourceDone && typeof iterator.return === "function") {
+      if (!sourceDone && iterator != null) {
         try {
-          await iterator.return();
+          const returnFn = iterator.return;
+          if (typeof returnFn === "function") {
+            await returnFn.call(iterator);
+          }
         } catch {
           // Closing an interrupted or errored upstream iterator can throw;
           // never replace the original mapping error or early consumer exit.

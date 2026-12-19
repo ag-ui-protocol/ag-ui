@@ -1678,6 +1678,68 @@ describe("review regression coverage", () => {
         interrupts: [{ id: "int-ok", reason: "confirm" }],
       },
     });
+
+    // 4. Synchronous [Symbol.asyncIterator]() throw is wrapped as STRANDS_ERROR.
+    const throwingOpenIterable: AsyncIterable<unknown> = {
+      [Symbol.asyncIterator]() {
+        throw new TypeError("stream init failed");
+      },
+    };
+    const openErrEvents: BaseEvent[] = [];
+    for await (const ev of mapStrandsStream(throwingOpenIterable, {
+      threadId: "t-open-err",
+      runId: "r-open-err",
+      emitMessagesSnapshot: false,
+    })) {
+      openErrEvents.push(ev);
+    }
+    expect(openErrEvents.map((e) => e.type)).toEqual([
+      EventType.RUN_STARTED,
+      EventType.RUN_ERROR,
+    ]);
+    expect(openErrEvents[1]).toMatchObject({
+      type: EventType.RUN_ERROR,
+      code: "STRANDS_ERROR",
+      message: "stream init failed",
+    });
+
+    // 5. Throwing iterator.return getter does not mask original mapping errors.
+    const throwingReturnGetterIterable: AsyncIterable<unknown> = {
+      [Symbol.asyncIterator]() {
+        return {
+          async next() {
+            return {
+              done: false,
+              value: {
+                type: "contentBlockEvent",
+                contentBlock: {
+                  type: "toolUseBlock",
+                  name: "fe_confirm",
+                  toolUseId: "",
+                  input: {},
+                },
+              },
+            };
+          },
+          get return() {
+            throw new Error("return getter exploded");
+          },
+        } as unknown as AsyncIterator<unknown>;
+      },
+    };
+    const getterErrEvents: BaseEvent[] = [];
+    for await (const ev of mapStrandsStream(throwingReturnGetterIterable, {
+      threadId: "t-ret-getter",
+      runId: "r-ret-getter",
+      frontendToolNames: ["fe_confirm"],
+      emitMessagesSnapshot: false,
+    })) {
+      getterErrEvents.push(ev);
+    }
+    expect(getterErrEvents[getterErrEvents.length - 1]).toMatchObject({
+      type: EventType.RUN_ERROR,
+      code: "FRONTEND_TOOL_IDENTITY_ERROR",
+    });
   });
 
   it("reserves existing message IDs, nested toolCall IDs, and priorToolCallIds in default mapper ID factory", () => {

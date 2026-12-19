@@ -147,6 +147,7 @@ dynamic `import("node:...")`, no runtime `@strands-agents/sdk` imports, and no
 import {
   StrandsEventMapper,
   mapStrandsStream,
+  type StrandsAgentResultLike,
 } from "@ag-ui/aws-strands/mapping";
 
 // Per-event synchronous mapping (pass a deterministic ID generator such as
@@ -159,11 +160,23 @@ const mapper = new StrandsEventMapper({
 });
 
 const opening = mapper.start();
-for await (const rawEvent of agent.stream(prompt)) {
-  const aguiEvents = mapper.mapEvent(rawEvent);
+// Drive the iterator manually rather than using `for await` so Strands'
+// terminal AgentResult (including approval interrupts) is preserved for finish().
+const iterator = agent.stream(prompt)[Symbol.asyncIterator]();
+let finalResult: StrandsAgentResultLike | undefined;
+while (true) {
+  const step = await iterator.next();
+  if (step.done) {
+    finalResult =
+      step.value && typeof step.value === "object"
+        ? (step.value as StrandsAgentResultLike)
+        : undefined;
+    break;
+  }
+  const aguiEvents = mapper.mapEvent(step.value);
   // Publish aguiEvents over your own transport / activity.
 }
-const closing = mapper.finish();
+const closing = mapper.finish({ result: finalResult });
 
 // Or wrap any AsyncIterable directly:
 for await (const aguiEvent of mapStrandsStream(agent.stream(prompt), {
