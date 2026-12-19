@@ -13,6 +13,7 @@ import '../sse/sse_message.dart';
 import '../types/types.dart';
 import 'config.dart';
 import 'errors.dart';
+import 'sequence_verifier.dart';
 import 'stream_adapter_boundary.dart';
 import 'subagent_sequence.dart';
 import 'validators.dart';
@@ -479,6 +480,14 @@ class AgUiClient {
   ) async* {
     String? activeRunId;
     final subagents = SubagentSequence();
+    // Per-stream sequence state (open/close discipline + run lifecycle).
+    // Created here, not on the client, so an abruptly-ended stream cannot
+    // leak open entities into the next run on this client. Runs after the
+    // stream adapter — the verification stage of the 1.0 processing order
+    // (chunk expansion → verification → application) — and after the
+    // subagent attribution checks, so a violation in either stage rejects
+    // the event before delivery.
+    final sequence = SequenceVerifier();
     await for (final message in sseStream) {
       if (message.data == null || message.data!.isEmpty) {
         continue;
@@ -509,6 +518,7 @@ class AgUiClient {
           }
           final wire = jsonData is List ? jsonData[index] : jsonData;
           subagents.validate(event, wire as Map<String, dynamic>);
+          sequence.verify(event);
           if (event is RunStartedEvent) {
             activeRunId = event.runId;
           }
