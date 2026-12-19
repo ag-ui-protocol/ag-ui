@@ -99,6 +99,9 @@ export class RecoveryRun {
     SDKDeferredToolUse & { parentToolUseId: string }
   >();
   observeChildTool(tool: SDKDeferredToolUse, parentToolUseId: string) {
+    // Only tools that can be deferred require child recovery. Native tools
+    // still running in a background subagent must not block parent completion.
+    if (!this.frontendNames.has(tool.name)) return;
     this.childTools.set(tool.id, structuredClone({ ...tool, parentToolUseId }));
   }
   checkpointDeferred(sessionId: string, profile: string): boolean {
@@ -372,7 +375,8 @@ export class RecoveryRun {
     if (child && child.parentToolUseId !== parentToolUseId) return false;
     this.childTools.delete(toolUseId);
     // A correlated child result can complete the last outstanding call in a batch.
-    const observed = this.deferredTools.delete(toolUseId) || child !== undefined;
+    const observed =
+      this.deferredTools.delete(toolUseId) || child !== undefined;
     const changed = this.observePendingToolResult(toolUseId);
     if (
       observed &&

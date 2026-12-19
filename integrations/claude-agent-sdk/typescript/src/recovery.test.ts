@@ -630,7 +630,7 @@ it("retains an unresolved batch even when the SDK returns an error", async () =>
 it.each([false, true])(
   "retains unresolved child identity after parent completion (parent deferral=%s)",
   (parentDeferred) => {
-    const run = new RecoveryRun(undefined, input());
+    const run = new RecoveryRun(undefined, input(), ["Bash"]);
     run.observeChildTool(pending, "parent-agent");
     run.observeToolResult("parent-agent"); // Async launch/completion is not the child result.
     run.observeToolResult(pending.id, "wrong-parent");
@@ -661,7 +661,7 @@ it.each([false, true])(
 );
 
 it("allows parent completion only after a correlated child result", () => {
-  const run = new RecoveryRun(undefined, input());
+  const run = new RecoveryRun(undefined, input(), ["Bash"]);
   run.observeChildTool(pending, "parent-agent");
   run.observeToolResult(pending.id, "parent-agent");
   run.observe("native", "profile", {});
@@ -683,4 +683,15 @@ it("never promotes an unresolved child deferral into a parent approval", async (
   expect(() => run.assertSupported()).toThrow(
     "child deferral recovery is unsupported",
   );
+});
+
+it("ignores unresolved non-deferred child tools on parent completion", () => {
+  const run = new RecoveryRun(undefined, input(), ["Bash"]);
+  run.observeChildTool(
+    { id: "child-read", name: "Read", input: { file_path: "/fixture" } },
+    "parent-agent",
+  );
+  run.observe("native", "profile", {});
+  expect(() => run.assertSupported()).not.toThrow();
+  expect(run.binding?.unsupportedPendingTools).toBeUndefined();
 });

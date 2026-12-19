@@ -997,6 +997,7 @@ it.each([false, true])(
           },
         },
         profile: "test",
+        deferTools: ["Read"],
         resolveProfile: async () => ({ cwd: "/original" }),
       },
     };
@@ -1015,6 +1016,98 @@ it.each([false, true])(
     }
   },
 );
+
+it("finishes a parent turn while a background subagent runs a non-deferred tool", async () => {
+  let saved: SessionBinding | undefined;
+  const child = {
+    id: "child-read",
+    name: "Read",
+    input: { file_path: "/fixture" },
+  };
+  sdk.query.mockImplementation(() =>
+    (async function* () {
+      yield {
+        type: "system",
+        subtype: "init",
+        session_id: "original-session",
+      };
+      if (sdk.query.mock.calls.length === 1) {
+        yield {
+          type: "assistant",
+          uuid: "child-message",
+          parent_tool_use_id: "parent-agent",
+          message: {
+            id: "child-message",
+            content: [{ type: "tool_use", ...child }],
+          },
+        };
+        yield {
+          type: "assistant",
+          parent_tool_use_id: null,
+          message: {
+            id: "parent-message",
+            content: [
+              {
+                type: "tool_use",
+                id: "parent-agent",
+                name: "Agent",
+                input: { run_in_background: true },
+              },
+            ],
+          },
+        };
+        yield {
+          type: "user",
+          parent_tool_use_id: null,
+          message: {
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "parent-agent",
+                content: "Agent launched",
+              },
+            ],
+          },
+        };
+      }
+      yield {
+        type: "result",
+        subtype: "success",
+        stop_reason: "end_turn",
+        session_id: "original-session",
+        is_error: false,
+      };
+    })(),
+  );
+  const config = {
+    sessionRecovery: {
+      profile: "test",
+      deferTools: ["AskUserQuestion"],
+      resolveProfile: async () => ({ cwd: "/original" }),
+      store: {
+        load: async () => structuredClone(saved),
+        save: async (_id: string, binding: SessionBinding) => {
+          saved = structuredClone(binding);
+        },
+      },
+    },
+  };
+  const input = {
+    ...request(),
+    messages: [{ id: "start", role: "user" as const, content: "start" }],
+  };
+  const events = await collect(new ClaudeAgentAdapter(config), input);
+  expect(events.at(-1)?.type).toBe("RUN_FINISHED");
+  expect(saved?.unsupportedPendingTools).toBeUndefined();
+  const next = await collect(new ClaudeAgentAdapter(config), {
+    ...input,
+    runId: "next-run",
+    messages: [{ id: "next", role: "user", content: "next turn" }],
+  });
+  expect(next.at(-1)?.type).toBe("RUN_FINISHED");
+  expect(saved?.unsupportedPendingTools).toBeUndefined();
+  expect(sdk.query).toHaveBeenCalledTimes(2);
+});
 
 it.each([[], ["FINAL"], ["OTHER"], ["FINAL", "FINAL"]])(
   "reuses only the latest matching unstreamed assistant for result fallback: %j",
