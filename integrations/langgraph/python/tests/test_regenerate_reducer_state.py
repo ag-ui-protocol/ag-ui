@@ -136,3 +136,30 @@ def test_editing_a_message_keeps_checkpoint_tools_in_the_actions():
 
     assert values["actions_seen"] == ["search"]
     assert [t["name"] for t in values["tools"]] == ["search"]
+
+
+def test_editing_a_message_keeps_empty_channel_state_sent_with_it():
+    """State sent with the edited message is absent from the fork base.
+
+    The channel starts empty there, so it must get the plain value, not an
+    Overwrite it would store as is.
+    """
+    values = run_turns(
+        (["one"], {"extra": ["seed"]}),
+        (["one edited"], {}),
+        (["one edited", "two"], {}),
+    )
+
+    assert values["extra"] == ["seed", "one edited", "two"]
+
+
+def test_editing_a_message_keeps_tools_sent_with_the_edit():
+    """A tool sent with the edit reaches the tools channel once."""
+    values = run_turns(
+        (["one"], {}),
+        (["one", "two"], {}),
+        (["one", "two edited"], {}, [tool("search")]),
+    )
+
+    assert values["actions_seen"] == ["search"]
+    assert [t["name"] for t in values["tools"]] == ["search"]
