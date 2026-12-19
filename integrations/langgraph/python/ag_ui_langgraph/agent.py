@@ -20,9 +20,15 @@ except ImportError:
 from langchain_core.runnables import RunnableConfig, ensure_config
 from langchain_core.runnables.config import merge_configs
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.channels.binop import BinaryOperatorAggregate
 from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
 from pydantic_core import to_jsonable_python
+
+try:
+    from langgraph.types import Overwrite
+except ImportError:  # langgraph < 1.0.2
+    Overwrite = None
 
 from .types import (
     State,
@@ -2706,9 +2712,23 @@ class LangGraphAgent:
                 "forking only at %r (other branches are not replayed)",
                 next_nodes, next_nodes[0],
             )
+        # Writing a reducer channel (e.g. operator.add) back would combine the
+        # checkpoint's value with what the fork already holds. Overwrite sets it
+        # as is, and the run input leaves it out so it is not added again.
+        # Messages stay: add_messages replaces by id.
+        values = time_travel_checkpoint.values
+        channels = getattr(self.graph, "channels", {})
+        reducer_keys = {
+            key
+            for key in values
+            if Overwrite is not None
+            and key != "messages"
+            and isinstance(channels.get(key), BinaryOperatorAggregate)
+        }
+
         fork = await self.graph.aupdate_state(
             time_travel_checkpoint.config,
-            time_travel_checkpoint.values,
+            {k: Overwrite(v) if k in reducer_keys else v for k, v in values.items()},
             as_node=next_nodes[0] if next_nodes else "__start__",
         )
 
@@ -2728,7 +2748,8 @@ class LangGraphAgent:
         # cancelled-call repair cannot see that result and must stay off.
         self._skip_cancelled_tool_repair = True
         try:
-            stream_input = self.langgraph_default_merge_state(time_travel_checkpoint.values, [message_checkpoint], input)
+            replay_values = {k: v for k, v in values.items() if k not in reducer_keys}
+            stream_input = self.langgraph_default_merge_state(replay_values, [message_checkpoint], input)
         finally:
             self._skip_cancelled_tool_repair = False
         subgraphs_stream_enabled = input.forwarded_props.get('stream_subgraphs', True) if input.forwarded_props else True
