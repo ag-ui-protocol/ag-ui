@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.0.50 — 2026-12-19
+
+- Cancelled runs now close open text, tool-call, and reasoning spans and finish with RUN_ERROR (code "abort") instead of EOF cleanup, preventing clients executing tool calls with partial arguments.
+- Runs stopped externally or interrupted by a newer run on the thread now finish as cancelled rather than as success or RUN_ERROR.
+- Added a 5-second cap on waiting for a cancel response after the stream ends; previously a run could hang 15-30 seconds or indefinitely.
+- Detached runs now stop once their cancel response arrives, so they no longer emit RUN_ERROR/RUN_FINISHED to the next run's subscriber.
+- A graph-returned AIMessage with no streaming now has its text message properly ended, avoiding "Cannot send 'RUN_FINISHED' while text messages are still active".
+- OpenAI reasoning item summary parts now stream as one continued message rather than separate messages.
+- STATE_SNAPSHOT now emitted when values change within a node, measured from the last snapshot sent.
+- Whole-reply completion verification now checks the server run and selects the correct checkpoint from history before finishing.
+- Fixed reasoning at index 0 never closing, recursion in getCheckpointByMessage, dropped usage data, duplicated reasoning blocks, and non-string error handling.
+- Preserve all message text blocks and join visible text blocks in the tuple fallback.
+
+### Breaking changes
+
+- The default streamMode no longer requests "updates" chunks. Callers relying on the implicit updates stream mode must pass it explicitly.
+- Cancelled runs now end with RUN_ERROR (code "abort") and externally stopped runs finish as cancelled; consumers depending on prior success/EOF outcomes should re-verify.
+
 ## 0.0.49 — 2026-12-14
 
 - Fixed an issue where interrupted streams could cause incomplete responses to appear finished. The adapter now automatically reconnects to active runs and resumes from the last received event.
