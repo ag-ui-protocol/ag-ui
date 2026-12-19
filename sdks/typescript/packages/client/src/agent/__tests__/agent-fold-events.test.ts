@@ -723,4 +723,99 @@ describe("AbstractAgent.foldEvents", () => {
     expect("coalesce" in (seenInput as Record<string, unknown>)).toBe(false);
     expect("signal" in (seenInput as Record<string, unknown>)).toBe(false);
   });
+
+  it("invokes iterator.return() eagerly on detach for callable AsyncIterable streams", async () => {
+    const agent = new EmptyRunAgent({ threadId: "thread-1", debug: false });
+    let returnCalled = false;
+    let emittedStart = false;
+
+    const callableIterable = Object.assign(() => {}, {
+      [Symbol.asyncIterator](): AsyncIterator<BaseEvent> {
+        return {
+          next: () => {
+            if (!emittedStart) {
+              emittedStart = true;
+              return Promise.resolve({ value: runStarted("callable-run"), done: false });
+            }
+            // Intentionally never settles: eager cleanup must still call return().
+            return new Promise<IteratorResult<BaseEvent>>(() => {});
+          },
+          return: () => {
+            returnCalled = true;
+            return Promise.resolve({ value: undefined, done: true });
+          },
+        };
+      },
+    }) as unknown as AsyncIterable<BaseEvent>;
+
+    const foldPromise = agent.foldEvents(callableIterable);
+    await vi.waitFor(() => expect(emittedStart).toBe(true));
+
+    await agent.detachActiveRun();
+    await foldPromise;
+
+    expect(returnCalled).toBe(true);
+    expect(agent.isRunning).toBe(false);
+  });
+
+  it("does not deadlock when onRunInitialized awaits detachActiveRun across runAgent, connectAgent, and foldEvents", async () => {
+    class TrackedAgent extends AbstractAgent {
+      public ran = false;
+      public connected = false;
+      run(): Observable<BaseEvent> {
+        this.ran = true;
+        return from([runStarted("run-1"), runFinished("run-1")]);
+      }
+      protected connect(): Observable<BaseEvent> {
+        this.connected = true;
+        return from([runStarted("conn-1"), runFinished("conn-1")]);
+      }
+    }
+
+    const runAgentInstance = new TrackedAgent({ threadId: "t-run", debug: false });
+    const runFinalized = vi.fn();
+    await expect(
+      runAgentInstance.runAgent(undefined, {
+        onRunInitialized: async ({ agent }) => {
+          await agent.detachActiveRun();
+        },
+        onRunFinalized: runFinalized,
+      }),
+    ).resolves.toEqual({ result: undefined, newMessages: [] });
+    expect(runAgentInstance.ran).toBe(false);
+    expect(runAgentInstance.isRunning).toBe(false);
+    expect(runFinalized).toHaveBeenCalledTimes(1);
+
+    const connectAgentInstance = new TrackedAgent({ threadId: "t-conn", debug: false });
+    const connectFinalized = vi.fn();
+    await expect(
+      connectAgentInstance.connectAgent(undefined, {
+        onRunInitialized: async ({ agent }) => {
+          await agent.detachActiveRun();
+        },
+        onRunFinalized: connectFinalized,
+      }),
+    ).resolves.toEqual({ result: undefined, newMessages: [] });
+    expect(connectAgentInstance.connected).toBe(false);
+    expect(connectAgentInstance.isRunning).toBe(false);
+    expect(connectFinalized).toHaveBeenCalledTimes(1);
+
+    const foldAgent = new EmptyRunAgent({ threadId: "t-fold", debug: false });
+    const foldSubscribed = vi.fn();
+    const foldFinalized = vi.fn();
+    const lazySource = new Observable<BaseEvent>(() => {
+      foldSubscribed();
+    });
+    await expect(
+      foldAgent.foldEvents(lazySource, {
+        onRunInitialized: async ({ agent }) => {
+          await agent.detachActiveRun();
+        },
+        onRunFinalized: foldFinalized,
+      }),
+    ).resolves.toEqual({ result: undefined, newMessages: [] });
+    expect(foldSubscribed).not.toHaveBeenCalled();
+    expect(foldAgent.isRunning).toBe(false);
+    expect(foldFinalized).toHaveBeenCalledTimes(1);
+  });
 });

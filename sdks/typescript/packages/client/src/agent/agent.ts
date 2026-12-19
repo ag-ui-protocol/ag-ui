@@ -109,7 +109,7 @@ const warnOnProducerDeclaration = (event: unknown): void => {
 
 const isAsyncIterable = (value: unknown): value is AsyncIterable<BaseEvent> =>
   value !== null &&
-  typeof value === "object" &&
+  (typeof value === "object" || typeof value === "function") &&
   typeof (value as AsyncIterable<BaseEvent>)[Symbol.asyncIterator] === "function";
 
 const asyncIterableToObservable = (iterable: AsyncIterable<BaseEvent>): Observable<BaseEvent> =>
@@ -549,12 +549,12 @@ export abstract class AbstractAgent {
         config.subscriber ?? {},
       ];
 
-      // Per-run detachment signal + completion promise
+      // Install detachment signal before initialization so abort/detach during
+      // onInitialize cancels source subscription; defer activeRunCompletionPromise
+      // until after onInitialize so an onRunInitialized callback awaiting
+      // detachActiveRun() does not deadlock waiting on its own completion.
       detach$ = new Subject<void>();
       this.activeRunDetach$ = detach$;
-      this.activeRunCompletionPromise = new Promise<void>((resolve) => {
-        resolveActiveRunCompletion = resolve;
-      });
       detachSub = detach$.subscribe(() => {
         detached = true;
       });
@@ -575,6 +575,12 @@ export abstract class AbstractAgent {
       await this.onInitialize(input, subscribers);
       if (config.signal?.aborted) {
         detached = true;
+      }
+
+      if (this.activeRunDetach$ === detach$) {
+        this.activeRunCompletionPromise = new Promise<void>((resolve) => {
+          resolveActiveRunCompletion = resolve;
+        });
       }
 
       // Enforcement BEFORE expansion: a chunk is an event of its own, so it
@@ -646,19 +652,22 @@ export abstract class AbstractAgent {
         this.activeRunCompletionPromise = undefined;
         this.activeRunDetach$ = undefined;
       }
-      this.isRunning = false;
+      if (!this.activeRunDetach$ || this.activeRunDetach$ === detach$) {
+        this.isRunning = false;
+      }
     }
   }
 
   public abortRun() {}
 
   public async detachActiveRun(): Promise<void> {
-    if (!this.activeRunDetach$) {
+    const detach$ = this.activeRunDetach$;
+    if (!detach$) {
       return;
     }
     const completion = this.activeRunCompletionPromise ?? Promise.resolve();
-    this.activeRunDetach$.next();
-    this.activeRunDetach$?.complete();
+    detach$.next();
+    detach$.complete();
     await completion;
   }
 
