@@ -34,12 +34,11 @@ import Foundation
 ///
 /// ## Error Handling
 ///
-/// - Malformed JSON (`EventDecodingError.invalidJSON`) is skipped — bytes may arrive
-///   truncated and that is not a protocol violation.
-/// - Protocol violations — `unknownEventType`, `missingTypeField`, `decodingFailed`,
-///   `unsupportedEventType` — are re-thrown, terminating the stream. This matches the
-///   TypeScript reference implementation which calls `eventSubject.error(err)` for all
-///   decode failures.
+/// - Every decode failure — `invalidJSON`, `unknownEventType`, `missingTypeField`,
+///   `decodingFailed`, `unsupportedEventType` — is re-thrown, terminating the stream.
+///   The SSE parser only emits complete events, so a frame that fails to decode is
+///   bad data, not a truncated packet. This matches the TypeScript reference
+///   implementation, which calls `eventSubject.error(err)` for all decode failures.
 /// - In tolerant mode (`.returnUnknown` strategy), unknown event types are wrapped in
 ///   `UnknownEvent` by the decoder before reaching this layer, so `unknownEventType` is
 ///   never thrown.
@@ -165,27 +164,19 @@ public struct EventStream<Bytes: AsyncSequence>: AsyncSequence where Bytes.Eleme
                     await lastEventIdBox.set(id)
                 }
 
-                do {
-                    let event = try decoder.decode(Data(sseEvent.data.utf8))
-                    // Yield so callers on the main actor can render between events
-                    // that arrived in a single network packet.
-                    await Task.yield()
-                    return event
-                } catch let error as EventDecodingError {
-                    switch error {
-                    case .invalidJSON:
-                        // Malformed bytes are not a protocol violation — the packet
-                        // may have arrived truncated. Skip and keep the stream alive.
-                        #if DEBUG
-                        print("[EventStream] ⚠ Malformed JSON — skipping: \(sseEvent.data.prefix(200))")
-                        #endif
-                    case .unknownEventType, .missingTypeField, .decodingFailed, .unsupportedEventType:
-                        // Protocol violations: the TypeScript reference implementation
-                        // calls eventSubject.error(err) for all of these — the stream
-                        // terminates. Re-throw to match that behaviour.
-                        throw error
-                    }
-                }
+                // Per the SSE spec, an event whose data buffer is empty is not
+                // dispatched (e.g. a bare `data:` line used as a keep-alive).
+                guard !sseEvent.data.isEmpty else { continue }
+
+                // Any EventDecodingError propagates and terminates the stream, as
+                // the TypeScript reference implementation does. The SSE parser
+                // only emits complete events, so a frame that fails to decode is
+                // bad data rather than a truncated packet.
+                let event = try decoder.decode(Data(sseEvent.data.utf8))
+                // Yield so callers on the main actor can render between events
+                // that arrived in a single network packet.
+                await Task.yield()
+                return event
             }
 
             // No more events

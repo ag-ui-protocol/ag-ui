@@ -143,15 +143,22 @@ final class EventStreamTests: XCTestCase {
 
         let stream = EventStream(bytes: bytes, decoder: decoder)
 
-        var events: [any AGUIEvent] = []
-        for try await event in stream {
-            events.append(event)
+        // The SSE parser only emits complete events, so a frame that is not
+        // valid JSON is bad data, not a truncated packet. Skipping it would let
+        // the run finish with part of its content silently missing. Like the
+        // TypeScript client, the stream must fail instead.
+        var eventsBeforeThrow: [any AGUIEvent] = []
+        do {
+            for try await event in stream {
+                eventsBeforeThrow.append(event)
+            }
+            XCTFail("Expected stream to throw EventDecodingError.invalidJSON")
+        } catch let error as EventDecodingError {
+            XCTAssertEqual(error, .invalidJSON)
+            // Events before the malformed frame are still delivered.
+            XCTAssertEqual(eventsBeforeThrow.count, 1)
+            XCTAssertTrue(eventsBeforeThrow[0] is RunStartedEvent)
         }
-
-        // Should skip malformed event and continue
-        XCTAssertEqual(events.count, 2)
-        XCTAssertTrue(events[0] is RunStartedEvent)
-        XCTAssertTrue(events[1] is RunFinishedEvent)
     }
 
     func testStreamHandlesUnknownEventType() async throws {
