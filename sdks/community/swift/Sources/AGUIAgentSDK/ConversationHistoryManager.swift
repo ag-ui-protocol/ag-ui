@@ -91,6 +91,7 @@ actor ConversationHistoryManager {
     /// immediately followed by its results — the order LLM providers expect.
     /// Drops the result when no message in the thread made the call (for example, the
     /// thread was cleared while the tool ran): a result without its call is invalid history.
+    /// Also drops it when the call already has a result (for example, from a messages snapshot).
     ///
     /// - Parameters:
     ///   - toolMessage: The tool result to record
@@ -106,6 +107,9 @@ actor ConversationHistoryManager {
         }
         var insertAt = callIndex + 1
         while insertAt < messages.count, messages[insertAt].role == .tool {
+            if (messages[insertAt] as? ToolMessage)?.toolCallId == toolMessage.toolCallId {
+                return false
+            }
             insertAt += 1
         }
         messages.insert(toolMessage, at: insertAt)

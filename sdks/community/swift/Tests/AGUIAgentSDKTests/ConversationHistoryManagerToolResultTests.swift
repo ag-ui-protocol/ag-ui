@@ -31,4 +31,17 @@ final class ConversationHistoryManagerToolResultTests: XCTestCase {
         let history = await manager.history(for: "t1")
         XCTAssertTrue(history.isEmpty)
     }
+
+    func test_insertToolResult_whenTheCallIsAlreadyAnswered_isDropped() async {
+        // Given: a history (for example from a snapshot) that already answers the call
+        let manager = ConversationHistoryManager()
+        await manager.append(message: AssistantMessage(id: "a1", toolCalls: [call]), to: "t1")
+        await manager.append(message: ToolMessage(id: "m0", content: "server", toolCallId: "c1"), to: "t1")
+
+        let recorded = await manager.insertToolResult(ToolMessage(id: "m1", content: "", toolCallId: "c1"), to: "t1")
+
+        XCTAssertFalse(recorded)
+        let contents = await manager.history(for: "t1").compactMap { ($0 as? ToolMessage)?.content }
+        XCTAssertEqual(contents, ["server"])
+    }
 }

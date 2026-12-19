@@ -600,6 +600,32 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual((history[2] as? ToolMessage)?.toolCallId, "c1")
     }
 
+    func test_messagesSnapshotWithTheCallsResult_keepsOneResult_andSendsNoFollowUp() async throws {
+        // Given: the snapshot holds the client-side call and already answers it
+        let call = ToolCall(id: "c1", function: FunctionCall(name: "barChart", arguments: chartArgs))
+        let snapshot = MessagesSnapshotEvent(messages: [
+            UserMessage(id: "u1", content: "Chart"),
+            AssistantMessage(id: "a1", toolCalls: [call]),
+            ToolMessage(id: "m1", content: "server", toolCallId: "c1"),
+        ])
+        let (agent, transport) = try await makeAgent(
+            scripts: [
+                run("r1", toolCall("c1", "barChart", args: chartArgs) + [snapshot]),
+                run("r2", text("a2", "Done.")),
+            ]
+        )
+
+        // When (default mode, followUpRun)
+        try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+        // Then: only the snapshot's answer, and nothing left to send back
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool])
+        XCTAssertEqual((history.last as? ToolMessage)?.content, "server")
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 1)
+    }
+
     func test_messagesSnapshotWithoutThePendingCall_keepsTheCall() async throws {
         // Given: the snapshot doesn't hold the client-side call yet
         let snapshot = MessagesSnapshotEvent(messages: [UserMessage(id: "u1", content: "Chart")])
