@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -210,4 +211,21 @@ func assertErrorContains(t *testing.T, err error, want string) {
 	if assert.Error(t, err) {
 		assert.Contains(t, err.Error(), want)
 	}
+}
+
+func TestValidateSequenceSuspendedSubagentCanResume(t *testing.T) {
+	require.NoError(t, ValidateSequence([]Event{
+		NewRunStartedEvent("thread", "run-1"),
+		NewSubagentStartedEvent("sub", "researcher"),
+		NewSubagentFinishedEvent("sub", WithSubagentSuspendedOutcome([]string{"interrupt"})),
+		NewRunFinishedEventWithOptions("thread", "run-1", WithInterruptOutcome([]types.Interrupt{
+			{ID: "interrupt", Reason: "approval", SubagentRunID: "sub"},
+		})),
+		NewRunStartedEvent("thread", "run-2"),
+		NewSubagentStartedEvent("sub", "researcher"),
+		NewSubagentFinishedEvent("sub", WithSubagentSuccessOutcome()),
+		NewRunFinishedEvent("thread", "run-2"),
+	}))
+	// Open prefixes remain valid; sequence validation is not a completion gate.
+	require.NoError(t, ValidateSequence([]Event{NewSubagentStartedEvent("sub", "researcher")}))
 }
