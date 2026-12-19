@@ -392,6 +392,9 @@ public final class StatefulAgUiAgent: Sendable {
                         // Send the results back with the whole conversation and the tools,
                         // so the agent can continue where it left off.
                         followUpRuns += 1
+                        if self.config.maxHistoryLength > 0 {
+                            await self.historyManager.trim(threadId: threadId, maxLength: self.config.maxHistoryLength)
+                        }
                         input = try await self.makeRunInput(
                             threadId: threadId,
                             runId: "run_\(UUID().uuidString)",

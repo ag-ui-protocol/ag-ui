@@ -469,6 +469,34 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual(inputs.count, 1)
     }
 
+    func test_maxHistoryLength_keepsCallsWithTheirResults_inEveryRequest() async throws {
+        // Given: a limit of 2, a frontend call, an empty follow-up, then another message
+        let (agent, transport) = try await makeAgent(
+            scripts: [
+                run("r1", toolCall("c1", "barChart", args: chartArgs)),
+                run("r2", []),
+                run("r3", text("a3", "Hi.")),
+            ],
+            configure: { $0.maxHistoryLength = 2 }
+        )
+
+        // When
+        try await drain(agent.chat(message: "Chart", threadId: "t1"))
+        try await drain(agent.chat(message: "Next", threadId: "t1"))
+
+        // Then: the follow-up respects the limit without splitting the exchange
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 3)
+        XCTAssertEqual(inputs[1].messages.map(\.role), [.assistant, .tool])
+        // And no request sends a result without its call
+        for input in inputs {
+            let callIds = Set(input.messages.flatMap { ($0 as? AssistantMessage)?.toolCalls?.map(\.id) ?? [] })
+            for case let result as ToolMessage in input.messages {
+                XCTAssertTrue(callIds.contains(result.toolCallId), "Result without its call in \(input.runId)")
+            }
+        }
+    }
+
     // MARK: - Follow-up state
 
     private func json(_ data: Data) throws -> NSDictionary {

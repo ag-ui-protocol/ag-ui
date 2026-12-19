@@ -131,6 +131,10 @@ actor ConversationHistoryManager {
     /// messages to fit within `maxLength`. The system message does not count toward
     /// the limit.
     ///
+    /// An assistant message with tool calls and the tool results after it are kept or removed
+    /// together, so a request never holds a result without its call. When the newest such
+    /// exchange alone exceeds `maxLength` (and `maxLength` is above zero), it is kept whole.
+    ///
     /// - Parameters:
     ///   - threadId: The thread identifier
     ///   - maxLength: Maximum number of messages to keep (excluding system message)
@@ -147,17 +151,33 @@ actor ConversationHistoryManager {
             return
         }
 
-        // Check for system message at the beginning
-        let hasSystemMessage = history.first is SystemMessage
-        if hasSystemMessage && history.count > 1 {
-            // Keep system message + last maxLength messages (system excluded from count)
-            let systemMessage = history.first!
-            let trimmed = Array(history.dropFirst().suffix(maxLength))
-            threadHistories[threadId] = [systemMessage] + trimmed
-        } else {
-            // No system message, just keep last maxLength messages
-            threadHistories[threadId] = Array(history.suffix(maxLength))
+        // The system message at the beginning is kept and not counted.
+        let systemMessage = history.first as? SystemMessage
+        let messages = systemMessage == nil ? history[...] : history.dropFirst()
+
+        // Each group is one message plus the tool results that follow it.
+        var groups: [[any Message]] = []
+        for message in messages {
+            if message.role == .tool, !groups.isEmpty {
+                groups[groups.count - 1].append(message)
+            } else {
+                groups.append([message])
+            }
         }
+
+        // Keep the newest groups that fit.
+        var kept: [[any Message]] = []
+        var count = 0
+        for group in groups.reversed() {
+            let fits = count + group.count <= maxLength
+            guard fits || (kept.isEmpty && maxLength > 0) else { break }
+            kept.insert(group, at: 0)
+            count += group.count
+            if !fits { break }
+        }
+
+        let trimmed = kept.flatMap { $0 }
+        threadHistories[threadId] = systemMessage.map { [$0] + trimmed } ?? trimmed
     }
 
     /// Clears conversation history for one or all threads.
