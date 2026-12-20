@@ -7,8 +7,10 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1463,6 +1465,89 @@ TEST(HttpAgentTest, RunAgentHonorsConfiguredMaxJsonDepth) {
     EXPECT_NE(error.find("nesting depth"), std::string::npos) << error;
 }
 
+// Runs one STATE_SNAPSHOT of the given array depth with the given depth limit
+// on a std::thread with default attributes (512 KB of stack on macOS, smaller
+// than a main thread), so the limit must leave real stack margin there.
+static bool runSnapshotOnDefaultThread(size_t snapshotDepth, std::string& error,
+                                       size_t maxDepth = HttpAgent::kDefaultMaxJsonDepth) {
+    bool ok = false;
+    std::thread worker([&]() {
+        auto mock = std::make_unique<MockHttpService>();
+        mock->sseChunks = {
+            "data: {\"type\":\"RUN_STARTED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n",
+            stateSnapshotChunk(nestedArrays(snapshotDepth)),
+            "data: {\"type\":\"RUN_FINISHED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n",
+        };
+        auto agent = HttpAgent::builder()
+            .withUrl("http://mock-host/run")
+            .withAgentId(AgentId("mock_agent"))
+            .withMaxJsonDepth(maxDepth)
+            .build();
+        agent->setHttpService(std::move(mock));
+        RunAgentParams params;
+        params.threadId = "t1";
+        params.runId = "r1";
+        agent->runAgent(
+            params,
+            [&](const RunAgentResult&) { ok = true; },
+            [&](const std::string& e) { error = e; });
+    });
+    worker.join();
+    return ok;
+}
+
+TEST(HttpAgentTest, RunAgentParsesDeepestDefaultSnapshotOnDefaultThread) {
+    // The event object is one level, so a snapshot of depth limit - 1 is the
+    // deepest document the default limit accepts.
+    std::string error;
+    EXPECT_TRUE(runSnapshotOnDefaultThread(HttpAgent::kDefaultMaxJsonDepth - 1, error)) << error;
+}
+
+TEST(HttpAgentTest, RunAgentRejectsSnapshotOneLevelPastDefaultOnDefaultThread) {
+    std::string error;
+    EXPECT_FALSE(runSnapshotOnDefaultThread(HttpAgent::kDefaultMaxJsonDepth, error));
+    EXPECT_NE(error.find("exceeds maximum JSON nesting depth of " +
+                         std::to_string(HttpAgent::kDefaultMaxJsonDepth)),
+              std::string::npos)
+        << error;
+    // A snapshot of depth 511 was accepted by the former default of 512 and
+    // exhausted this thread's stack in Debug builds; it is now rejected.
+    error.clear();
+    EXPECT_FALSE(runSnapshotOnDefaultThread(511, error));
+    EXPECT_NE(error.find("nesting depth"), std::string::npos) << error;
+}
+
+TEST(HttpAgentTest, BuilderRejectsUnboundedMaxJsonDepth) {
+    EXPECT_THROW(HttpAgent::builder().withUrl("http://mock-host/run").withMaxJsonDepth(SIZE_MAX).build(),
+                 AgentError);
+}
+
+TEST(HttpAgentTest, BuilderRejectsMaxJsonDepthAboveAllowedMaximum) {
+    try {
+        HttpAgent::builder()
+            .withUrl("http://mock-host/run")
+            .withMaxJsonDepth(HttpAgent::kMaxAllowedJsonDepth + 1)
+            .build();
+        FAIL() << "build() accepted a depth limit above the maximum";
+    } catch (const AgentError& e) {
+        EXPECT_EQ(e.type(), ErrorType::Validation);
+        EXPECT_NE(std::string(e.what()).find("at most " + std::to_string(HttpAgent::kMaxAllowedJsonDepth)),
+                  std::string::npos)
+            << e.what();
+    }
+}
+
+TEST(HttpAgentTest, RunAgentParsesDeepestAllowedSnapshotOnDefaultThread) {
+    std::string error;
+    EXPECT_TRUE(runSnapshotOnDefaultThread(HttpAgent::kMaxAllowedJsonDepth - 1, error,
+                                           HttpAgent::kMaxAllowedJsonDepth))
+        << error;
+    error.clear();
+    EXPECT_FALSE(runSnapshotOnDefaultThread(HttpAgent::kMaxAllowedJsonDepth, error,
+                                            HttpAgent::kMaxAllowedJsonDepth));
+    EXPECT_NE(error.find("nesting depth"), std::string::npos) << error;
+}
+
 // ─── Accumulated Nesting Depth Tests ─────────────────────────────────────────
 
 // Nesting depth of a JSON value, measured without recursion (scalars are 0).
@@ -1483,7 +1568,9 @@ static size_t testJsonDepth(const nlohmann::json& root) {
     return maxDepth;
 }
 
-static constexpr size_t kLevelsPerDelta = 500;
+// Each patch operation stays within the per-event limit (the event, delta array
+// and operation object add three levels); two of them exceed it.
+static constexpr size_t kLevelsPerDelta = HttpAgent::kDefaultMaxJsonDepth - 8;
 static constexpr size_t kDeltaCount = 200;
 
 // Patch operation k (0-based) adds kLevelsPerDelta nested arrays inside the
@@ -1525,11 +1612,12 @@ TEST(HttpAgentTest, RunAgentRejectsStateDeltaThatExceedsMaxDepthAfterApply) {
 
     EXPECT_FALSE(successCalled);
     EXPECT_TRUE(errorCalled);
-    EXPECT_NE(capturedError.find("Agent state after STATE_DELTA exceeds maximum JSON nesting depth of 512"),
+    EXPECT_NE(capturedError.find("Agent state after STATE_DELTA exceeds maximum JSON nesting depth of " +
+                                 std::to_string(HttpAgent::kDefaultMaxJsonDepth)),
               std::string::npos)
         << capturedError;
-    // The first delta (depth 1 + 500) is within the limit and stays applied;
-    // the second would reach 1001 and is rejected without changing state.
+    // The first delta (depth 1 + kLevelsPerDelta) is within the limit and stays
+    // applied; the second would double that and is rejected without changing state.
     ASSERT_TRUE(agent->state().contains("a"));
     EXPECT_EQ(testJsonDepth(agent->state()), 1 + kLevelsPerDelta);
     EXPECT_LE(testJsonDepth(agent->state()), HttpAgent::kDefaultMaxJsonDepth);
@@ -1573,7 +1661,8 @@ TEST(HttpAgentTest, RunAgentRejectsActivityDeltaThatExceedsMaxDepthAfterApply) {
 
     EXPECT_FALSE(successCalled);
     EXPECT_TRUE(errorCalled);
-    EXPECT_NE(capturedError.find("content of message 'act1' exceeds maximum JSON nesting depth of 512"),
+    EXPECT_NE(capturedError.find("content of message 'act1' exceeds maximum JSON nesting depth of " +
+                                 std::to_string(HttpAgent::kDefaultMaxJsonDepth)),
               std::string::npos)
         << capturedError;
     ASSERT_EQ(agent->messages().size(), 1u);
@@ -1586,7 +1675,8 @@ TEST(HttpAgentTest, RunAgentRejectsActivityDeltaThatExceedsMaxDepthAfterApply) {
 TEST(HttpAgentTest, RunAgentChecksStateDepthAfterEachPatchOperation) {
     // One STATE_DELTA whose copy operations each double the depth of "/a".
     // The limit must hold after every operation, not only after the event.
-    constexpr size_t kInitialDepth = 300;
+    // The snapshot fits the limit; one copy roughly doubles it past the limit.
+    constexpr size_t kInitialDepth = HttpAgent::kDefaultMaxJsonDepth * 5 / 8;
     constexpr size_t kCopyOps = 10;
     std::string ops;
     size_t depth = kInitialDepth;

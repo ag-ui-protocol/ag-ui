@@ -7,9 +7,20 @@
 
 namespace agui {
 
-/// Default maximum JSON nesting depth for documents the SDK keeps (agent
-/// state, activity content). Matches HttpAgent::kDefaultMaxJsonDepth.
-constexpr size_t kDefaultJsonDepthLimit = 512;
+/// Default maximum JSON nesting depth for SSE event payloads and for the
+/// documents the SDK keeps (agent state, activity content). Matches
+/// HttpAgent::kDefaultMaxJsonDepth.
+///
+/// Copying, patching, serializing and destroying a document recurse once per
+/// nesting level. In a Debug (-O0) build on a std::thread with default
+/// attributes (512 KB of stack on macOS), the agent crashed at about 443
+/// levels when measured, so the default stays well below a quarter of that.
+constexpr size_t kDefaultJsonDepthLimit = 64;
+
+/// Largest nesting depth limit a caller can configure. Measured the same way,
+/// it leaves more than three times the observed crash depth as stack margin.
+/// Matches HttpAgent::kMaxAllowedJsonDepth.
+constexpr size_t kMaxJsonDepthLimit = 128;
 
 /**
  * @brief Nesting depth of a JSON value: 0 for a scalar, 1 for a container
