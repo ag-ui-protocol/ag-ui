@@ -1623,14 +1623,97 @@ it("releases admission when cancellation interrupts a pending recovery save", as
   await saveStarted;
   subscription.unsubscribe();
   await new Promise((resolve) => setTimeout(resolve, 0));
-  const next = await collect(adapter, {
+  const nextRun = collect(adapter, {
     ...request(),
     runId: "next-run",
     messages: [{ id: "next", role: "user", content: "next turn" }],
   });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  // Admission is released, but the next run must wait for the abandoned write.
+  expect(sdk.query).toHaveBeenCalledTimes(1);
+  releaseSave();
+  const next = await nextRun;
   expect(next.at(-1)?.type).toBe("RUN_FINISHED");
   expect(sdk.query).toHaveBeenCalledTimes(2);
-  releaseSave();
+});
+
+it("fences a cancelled save so it cannot overwrite a later run's checkpoint", async () => {
+  let saved: SessionBinding | undefined;
+  let saveCalls = 0;
+  let firstSaveStarted!: () => void;
+  let releaseFirstSave!: () => void;
+  const firstSaveReady = new Promise<void>((resolve) => {
+    firstSaveStarted = resolve;
+  });
+  const firstSaveGate = new Promise<void>((resolve) => {
+    releaseFirstSave = resolve;
+  });
+  const bPending = { ...pending, id: "b-pending" };
+  const store = {
+    load: async () => structuredClone(saved),
+    save: async (_id: string, binding: SessionBinding) => {
+      saveCalls++;
+      if (saveCalls === 1) {
+        firstSaveStarted();
+        await firstSaveGate;
+      }
+      saved = structuredClone(binding);
+    },
+  };
+  const adapter = new ClaudeAgentAdapter({
+    sessionRecovery: {
+      profile: "test",
+      resolveProfile: async () => ({ cwd: "/original" }),
+      store,
+    },
+  });
+  let runIndex = 0;
+  sdk.query.mockImplementation(() => {
+    const index = ++runIndex;
+    return (async function* () {
+      yield {
+        type: "system",
+        subtype: "init",
+        session_id: "original-session",
+      };
+      if (index === 1) return;
+      yield {
+        type: "result",
+        subtype: "success",
+        stop_reason: "tool_deferred",
+        deferred_tool_use: bPending,
+        session_id: "original-session",
+        is_error: false,
+      };
+    })();
+  });
+  const subscription = adapter
+    .run({
+      ...request(),
+      messages: [{ id: "start", role: "user", content: "start" }],
+    })
+    .subscribe();
+  await firstSaveReady;
+  subscription.unsubscribe();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const secondRun = lastValueFrom(
+    adapter
+      .run({
+        ...request(),
+        runId: "second-run",
+        messages: [{ id: "next", role: "user", content: "next turn" }],
+      })
+      .pipe(toArray()),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(sdk.query).toHaveBeenCalledTimes(1);
+  releaseFirstSave();
+  const secondEvents = await secondRun;
+  expect(secondEvents.at(-1)).toMatchObject({
+    type: "RUN_FINISHED",
+    outcome: { type: "interrupt", interrupts: [{ id: bPending.id }] },
+  });
+  expect(saved?.pending?.id).toBe(bPending.id);
 });
 
 it("bounds a hanging recovery save with queryTimeoutMs", async () => {

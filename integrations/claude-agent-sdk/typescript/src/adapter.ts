@@ -5,6 +5,7 @@ import {
   unresolvedToolUses,
   historicalToolResults,
   type SessionBinding,
+  type SessionBindingStore,
 } from "./recovery";
 import {
   getSessionInfo,
@@ -89,6 +90,43 @@ function abortableStore<T>(
         },
       );
   });
+}
+
+// A cancelled run can abandon a store write that is still in flight. Keep one
+// write chain per store and thread so a later run's checkpoint can never be
+// overwritten by an earlier, abandoned commit. The store interface has no
+// cancellation or version token, so ordering the underlying saves is the only
+// way to fence them from the adapter side.
+const storeWrites = new WeakMap<
+  SessionBindingStore,
+  Map<string, Promise<void>>
+>();
+
+function pendingStoreWrite(
+  store: SessionBindingStore,
+  threadId: string,
+): Promise<void> {
+  return storeWrites.get(store)?.get(threadId) ?? Promise.resolve();
+}
+
+function fenceStoreWrite<T>(
+  store: SessionBindingStore,
+  threadId: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const writes = storeWrites.get(store) ?? new Map<string, Promise<void>>();
+  storeWrites.set(store, writes);
+  const previous = writes.get(threadId) ?? Promise.resolve();
+  const current = previous.catch(() => undefined).then(operation);
+  const fence = current.then(
+    () => undefined,
+    () => undefined,
+  );
+  writes.set(threadId, fence);
+  fence.then(() => {
+    if (writes.get(threadId) === fence) writes.delete(threadId);
+  });
+  return current;
 }
 
 /**
@@ -276,7 +314,10 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       const recoveryConfig = this.config.sessionRecovery;
       let binding = recoveryConfig
         ? await abortableStore(
-            () => recoveryConfig.store.load(threadId),
+            () =>
+              pendingStoreWrite(recoveryConfig.store, threadId).then(() =>
+                recoveryConfig.store.load(threadId),
+              ),
             runAbort.signal,
           )
         : this.bindings.get(threadId);
@@ -498,7 +539,10 @@ export class ClaudeAgentAdapter extends AbstractAgent {
           const snapshot = structuredClone(recovery.binding);
           if (recoveryConfig)
             await abortableStore(
-              () => recoveryConfig.store.save(threadId, snapshot),
+              () =>
+                fenceStoreWrite(recoveryConfig.store, threadId, () =>
+                  recoveryConfig.store.save(threadId, snapshot),
+                ),
               runAbort.signal,
             );
           this.bindings.set(threadId, snapshot);
