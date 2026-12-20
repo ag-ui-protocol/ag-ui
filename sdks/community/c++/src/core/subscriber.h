@@ -11,6 +11,7 @@
 
 #include "core/error.h"
 #include "core/event.h"
+#include "core/json_depth.h"
 #include "core/session_types.h"
 #include "core/state.h"
 
@@ -223,11 +224,20 @@ public:
     void setResult(const nlohmann::json& result) { m_result = result.dump(); }
     void clearResult() { m_result.clear(); }
 
+    /**
+     * @brief Maximum JSON nesting depth for agent state and activity content
+     *        after a STATE_* or ACTIVITY_* event is applied. An event whose
+     *        result would be deeper is rejected and leaves them unchanged.
+     */
+    void setMaxJsonDepth(size_t depth) { m_maxJsonDepth = depth; }
+    size_t maxJsonDepth() const { return m_maxJsonDepth; }
+
 private:
     std::vector<Message> m_messages;
     std::vector<std::shared_ptr<IAgentSubscriber>> m_subscribers;
     nlohmann::json m_state = nlohmann::json::object();
     std::string m_result;
+    size_t m_maxJsonDepth = kDefaultJsonDepthLimit;
 
     std::map<MessageId, std::string> m_textBuffers;
     std::map<ToolCallId, std::string> m_toolCallArgsBuffers;

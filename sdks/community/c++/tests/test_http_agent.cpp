@@ -6,8 +6,10 @@
  */
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "agent/http_agent.h"
@@ -1459,4 +1461,167 @@ TEST(HttpAgentTest, RunAgentHonorsConfiguredMaxJsonDepth) {
     error.clear();
     EXPECT_FALSE(runWithLimit(10, 10, error));
     EXPECT_NE(error.find("nesting depth"), std::string::npos) << error;
+}
+
+// ─── Accumulated Nesting Depth Tests ─────────────────────────────────────────
+
+// Nesting depth of a JSON value, measured without recursion (scalars are 0).
+static size_t testJsonDepth(const nlohmann::json& root) {
+    size_t maxDepth = 0;
+    std::vector<std::pair<const nlohmann::json*, size_t>> stack{{&root, 0}};
+    while (!stack.empty()) {
+        auto [node, depth] = stack.back();
+        stack.pop_back();
+        if (!node->is_structured()) {
+            continue;
+        }
+        maxDepth = std::max(maxDepth, depth + 1);
+        for (const auto& child : *node) {
+            stack.emplace_back(&child, depth + 1);
+        }
+    }
+    return maxDepth;
+}
+
+static constexpr size_t kLevelsPerDelta = 500;
+static constexpr size_t kDeltaCount = 200;
+
+// Patch operation k (0-based) adds kLevelsPerDelta nested arrays inside the
+// innermost array that operation k - 1 created. Each operation is within the
+// per-event depth limit; only the accumulated document grows past it.
+static std::string deepeningPatchOp(size_t k) {
+    std::string path = "/a";
+    for (size_t i = 0; i < k * kLevelsPerDelta; ++i) {
+        path += "/0";
+    }
+    return "{\"op\":\"add\",\"path\":\"" + path + "\",\"value\":" + nestedArrays(kLevelsPerDelta) + "}";
+}
+
+TEST(HttpAgentTest, RunAgentRejectsStateDeltaThatExceedsMaxDepthAfterApply) {
+    auto mock = std::make_unique<MockHttpService>();
+    mock->sseChunks.push_back("data: {\"type\":\"RUN_STARTED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n");
+    for (size_t k = 0; k < kDeltaCount; ++k) {
+        mock->sseChunks.push_back("data: {\"type\":\"STATE_DELTA\",\"delta\":[" + deepeningPatchOp(k) + "]}\n\n");
+    }
+    mock->sseChunks.push_back("data: {\"type\":\"RUN_FINISHED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n");
+
+    auto agent = makeAgentWithMock(std::move(mock));
+
+    bool successCalled = false;
+    bool errorCalled = false;
+    std::string capturedError;
+
+    RunAgentParams params;
+    params.threadId = "t1";
+    params.runId = "r1";
+
+    agent->runAgent(
+        params,
+        [&](const RunAgentResult&) { successCalled = true; },
+        [&](const std::string& error) {
+            errorCalled = true;
+            capturedError = error;
+        });
+
+    EXPECT_FALSE(successCalled);
+    EXPECT_TRUE(errorCalled);
+    EXPECT_NE(capturedError.find("Agent state after STATE_DELTA exceeds maximum JSON nesting depth of 512"),
+              std::string::npos)
+        << capturedError;
+    // The first delta (depth 1 + 500) is within the limit and stays applied;
+    // the second would reach 1001 and is rejected without changing state.
+    ASSERT_TRUE(agent->state().contains("a"));
+    EXPECT_EQ(testJsonDepth(agent->state()), 1 + kLevelsPerDelta);
+    EXPECT_LE(testJsonDepth(agent->state()), HttpAgent::kDefaultMaxJsonDepth);
+}
+
+TEST(HttpAgentTest, RunAgentRejectsActivityDeltaThatExceedsMaxDepthAfterApply) {
+    auto mock = std::make_unique<MockHttpService>();
+    mock->sseChunks.push_back("data: {\"type\":\"RUN_STARTED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n");
+    for (size_t k = 0; k < kDeltaCount; ++k) {
+        mock->sseChunks.push_back(
+            "data: {\"type\":\"ACTIVITY_DELTA\",\"messageId\":\"act1\",\"activityType\":\"PLAN\",\"patch\":[" +
+            deepeningPatchOp(k) + "]}\n\n");
+    }
+    mock->sseChunks.push_back("data: {\"type\":\"RUN_FINISHED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n");
+
+    Message activity = Message::createWithId("act1", MessageRole::Activity, "{}");
+    activity.setActivityType("PLAN");
+
+    auto agent = HttpAgent::builder()
+        .withUrl("http://mock-host/run")
+        .withAgentId(AgentId("mock_agent"))
+        .withInitialMessages({activity})
+        .build();
+    agent->setHttpService(std::move(mock));
+
+    bool successCalled = false;
+    bool errorCalled = false;
+    std::string capturedError;
+
+    RunAgentParams params;
+    params.threadId = "t1";
+    params.runId = "r1";
+
+    agent->runAgent(
+        params,
+        [&](const RunAgentResult&) { successCalled = true; },
+        [&](const std::string& error) {
+            errorCalled = true;
+            capturedError = error;
+        });
+
+    EXPECT_FALSE(successCalled);
+    EXPECT_TRUE(errorCalled);
+    EXPECT_NE(capturedError.find("content of message 'act1' exceeds maximum JSON nesting depth of 512"),
+              std::string::npos)
+        << capturedError;
+    ASSERT_EQ(agent->messages().size(), 1u);
+    const nlohmann::json content = nlohmann::json::parse(agent->messages()[0].content());
+    ASSERT_TRUE(content.contains("a"));
+    EXPECT_EQ(testJsonDepth(content), 1 + kLevelsPerDelta);
+    EXPECT_LE(testJsonDepth(content), HttpAgent::kDefaultMaxJsonDepth);
+}
+
+TEST(HttpAgentTest, RunAgentChecksStateDepthAfterEachPatchOperation) {
+    // One STATE_DELTA whose copy operations each double the depth of "/a".
+    // The limit must hold after every operation, not only after the event.
+    constexpr size_t kInitialDepth = 300;
+    constexpr size_t kCopyOps = 10;
+    std::string ops;
+    size_t depth = kInitialDepth;
+    for (size_t i = 0; i < kCopyOps; ++i) {
+        std::string path = "/a";
+        for (size_t j = 0; j < depth; ++j) {
+            path += "/0";
+        }
+        ops += (i == 0 ? "" : ",") + std::string("{\"op\":\"copy\",\"from\":\"/a\",\"path\":\"") + path + "\"}";
+        depth *= 2;
+    }
+
+    auto mock = std::make_unique<MockHttpService>();
+    mock->sseChunks = {
+        "data: {\"type\":\"RUN_STARTED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n",
+        stateSnapshotChunk("{\"a\":" + nestedArrays(kInitialDepth) + "}"),
+        "data: {\"type\":\"STATE_DELTA\",\"delta\":[" + ops + "]}\n\n",
+        "data: {\"type\":\"RUN_FINISHED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n",
+    };
+
+    auto agent = makeAgentWithMock(std::move(mock));
+
+    bool successCalled = false;
+    std::string capturedError;
+
+    RunAgentParams params;
+    params.threadId = "t1";
+    params.runId = "r1";
+
+    agent->runAgent(
+        params,
+        [&](const RunAgentResult&) { successCalled = true; },
+        [&](const std::string& error) { capturedError = error; });
+
+    EXPECT_FALSE(successCalled);
+    EXPECT_NE(capturedError.find("nesting depth"), std::string::npos) << capturedError;
+    EXPECT_EQ(testJsonDepth(agent->state()), 1 + kInitialDepth);
 }
