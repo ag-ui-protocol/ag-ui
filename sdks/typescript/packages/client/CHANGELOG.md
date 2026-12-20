@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.6 — 2026-12-19
+
+- Fixed reducer state leaking across subscriptions; each subscription now starts from the agent's messages on subscribe.
+- Fixed loss of collected updates when a stream errors while coalescing events; pending updates now emit before the error.
+- Fixed coalesced error flush to tie emitted updates to finished events, avoiding lost burst changes.
+- Preserved step boundaries, reasoning, and results when snapshot result IDs change or are reordered.
+- Fixed matching of re-keyed tool callers when parallel calls change, keeping snapshot order.
+- Prevented RUN_STARTED messages from aliasing caller input.
+- Switched to tree-shakable Zod imports.
+
+### Breaking changes
+
+None.
+
 ## 1.0.5 — 2026-11-17
 
 - `compactEvents` now preserves message order and snapshot boundaries across overlapping streams, fixing swapped parallel tool calls and deltas overwritten by mid-stream snapshots.
