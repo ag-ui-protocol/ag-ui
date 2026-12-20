@@ -123,6 +123,14 @@ void enforceJsonNestingDepth(const nlohmann::json& value, size_t maxDepth, const
     }
 }
 
+void validateSuppliedStateDepth(const nlohmann::json& state, size_t maxDepth, const std::string& source) {
+    if (jsonNestingDepth(state) > maxDepth) {
+        throw AGUI_ERROR(validation, ErrorCode::ValidationError,
+                         "Agent state from " + source + " exceeds maximum JSON nesting depth of " +
+                             std::to_string(maxDepth));
+    }
+}
+
 nlohmann::json parseJsonWithDepthLimit(const std::string& text, size_t maxDepth, const std::string& subject) {
     // The callback sees the depth of the container about to open (0 for the
     // top-level value), so `depth >= maxDepth` means the result would be

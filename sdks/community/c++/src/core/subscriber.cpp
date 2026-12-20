@@ -384,7 +384,12 @@ AgentStateMutation EventHandler::handleEvent(std::unique_ptr<Event> event) {
     return mergeMutations(genericMutation, specificMutation);
 }
 
-void EventHandler::applyMutation(const AgentStateMutation& mutation) {
+void EventHandler::applyMutation(const AgentStateMutation& mutation, const std::string& stateSource) {
+    // Checked before anything changes, so a rejected mutation applies nothing.
+    if (mutation.state.has_value()) {
+        validateSuppliedStateDepth(mutation.state.value(), m_maxJsonDepth, stateSource);
+    }
+
     if (mutation.messages.has_value()) {
         m_messages = mutation.messages.value();
         rebuildMessageIndex();
