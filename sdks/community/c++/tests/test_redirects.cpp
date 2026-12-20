@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -412,4 +413,93 @@ TEST(RedirectTest, RunRefusesRedirectBeforeReadingDelayedBody) {
     expectRedirectRefused(outcome, 307, server.origin());
     EXPECT_LT(elapsedMs, 850) << "the run waited for the body";
     EXPECT_EQ(server.requests().size(), 1u);
+}
+
+namespace {
+
+// Sets an environment variable (or unsets it, for nullopt) for the lifetime of
+// the guard, and restores the previous value afterwards.
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const std::optional<std::string>& value) : m_name(name) {
+        if (const char* previous = std::getenv(name)) {
+            m_previous = previous;
+        }
+        if (value) {
+            ::setenv(name, value->c_str(), 1);
+        } else {
+            ::unsetenv(name);
+        }
+    }
+    ~ScopedEnv() {
+        if (m_previous) {
+            ::setenv(m_name.c_str(), m_previous->c_str(), 1);
+        } else {
+            ::unsetenv(m_name.c_str());
+        }
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+private:
+    std::string m_name;
+    std::optional<std::string> m_previous;
+};
+
+// Checks a failure caused by an HTTPS proxy that answered CONNECT with 302: the
+// request is refused, the error names the proxy's CONNECT status, and it does
+// not blame the origin the request was for.
+void expectProxyConnectRefused(const std::optional<AgentError>& failure, const std::string& errorMessage) {
+    ASSERT_TRUE(failure.has_value()) << errorMessage;
+    EXPECT_EQ(failure->type(), ErrorType::Network) << errorMessage;
+    EXPECT_EQ(failure->message().find("redirect from"), std::string::npos) << errorMessage;
+    EXPECT_EQ(failure->message().find("agent.example"), std::string::npos) << errorMessage;
+    EXPECT_NE(failure->message().find("proxy CONNECT returned status 302"), std::string::npos) << errorMessage;
+}
+
+}  // namespace
+
+// libcurl takes an HTTPS proxy from the environment. A 3xx answer from that
+// proxy to CONNECT is a proxy failure, not a redirect from the origin.
+TEST(RedirectTest, ProxyConnectRedirectIsNotBlamedOnTheOrigin) {
+    LoopbackServer proxy([](const RecordedRequest& req) {
+        if (req.method == "CONNECT") {
+            return redirectTo(302, "http://portal.example/login");
+        }
+        return sseOk();
+    });
+    ScopedEnv httpsProxy("https_proxy", proxy.origin());
+    ScopedEnv httpsProxyUpper("HTTPS_PROXY", proxy.origin());
+    ScopedEnv noProxy("no_proxy", std::nullopt);
+    ScopedEnv noProxyUpper("NO_PROXY", std::nullopt);
+
+    RunOutcome outcome = runAgainst("https://agent.example/run?key=hidden");
+    EXPECT_FALSE(outcome.success);
+    EXPECT_TRUE(outcome.error);
+    expectProxyConnectRefused(outcome.failure, outcome.errorMessage);
+
+    HttpService service;
+    HttpRequest request;
+    request.url = "https://agent.example/x";
+    request.method = HttpMethod::POST;
+    request.body = "{}";
+    request.timeoutMs = 5000;
+    bool gotResponse = false;
+    std::string errorMessage;
+    std::optional<AgentError> failure;
+    service.sendRequest(
+        request, [&](const HttpResponse&) { gotResponse = true; },
+        [&](const AgentError& e) {
+            errorMessage = e.fullMessage();
+            failure = e;
+        });
+    EXPECT_FALSE(gotResponse);
+    expectProxyConnectRefused(failure, errorMessage);
+
+    const auto reqs = proxy.requests();
+    ASSERT_EQ(reqs.size(), 2u);
+    for (const auto& req : reqs) {
+        EXPECT_EQ(req.method, "CONNECT");
+        EXPECT_EQ(req.path, "agent.example:443");
+    }
 }

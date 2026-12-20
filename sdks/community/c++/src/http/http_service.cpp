@@ -191,6 +191,18 @@ AgentError redirectRefused(const std::string& url, long status) {
                           ": redirects are not followed; configure the final URL instead");
 }
 
+// The error for a failed transfer. When a proxy refused the CONNECT tunnel,
+// the message names the proxy's status, so it is not taken for the origin's.
+std::string curlFailureMessage(CURL* curl, CURLcode res) {
+    std::string message = std::string("CURL error: ") + curl_easy_strerror(res);
+    long connectCode = 0;
+    if (curl_easy_getinfo(curl, CURLINFO_HTTP_CONNECTCODE, &connectCode) == CURLE_OK && connectCode != 0 &&
+        (connectCode < 200 || connectCode >= 300)) {
+        message += " (proxy CONNECT returned status " + std::to_string(connectCode) + ")";
+    }
+    return message;
+}
+
 }  // namespace
 
 HttpService::HttpService() {
@@ -254,9 +266,7 @@ void HttpService::sendRequest(const HttpRequest& request, HttpResponseCallback r
         }
 
         if (res != CURLE_OK) {
-            std::string errorMsg = "CURL error: ";
-            errorMsg += curl_easy_strerror(res);
-            throw std::runtime_error(errorMsg);
+            throw std::runtime_error(curlFailureMessage(curl, res));
         }
 
         long statusCode = 0;  // initialized to 0; check getinfo return to avoid UB on failure
@@ -487,9 +497,8 @@ void HttpService::sendSseOnce(const HttpRequest& current, std::atomic<bool>* can
                 }
             }
         } else {
-            // Other CURL errors (connection failure, timeout, SSL error, etc.)
-            std::string errorMsg = "CURL error: ";
-            errorMsg += curl_easy_strerror(res);
+            // Other CURL errors (connection failure, proxy CONNECT failure, timeout, SSL error, etc.)
+            const std::string errorMsg = curlFailureMessage(curl, res);
             Logger::errorf("[HttpService] ", errorMsg);
             if (errorCallbackFunc) {
                 errorCallbackFunc(AgentError(ErrorType::Network, ErrorCode::NetworkError, errorMsg));
@@ -566,6 +575,10 @@ void HttpService::setupCurlOptions(CURL* curl, const HttpRequest& request, struc
     CURL_CHECK_SETOPT(curl, CURLOPT_USERAGENT, "AG-UI-CPP-SDK/1.0");
     // No redirect is followed: a 3xx fails the request (see isRedirectStatus).
     CURL_CHECK_SETOPT(curl, CURLOPT_FOLLOWLOCATION, 0L);
+    // Keep a proxy's CONNECT response away from the header callbacks: they read
+    // status lines as the origin's. A failed CONNECT fails the transfer, and
+    // curlFailureMessage names the proxy's status.
+    CURL_CHECK_SETOPT(curl, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
 }
 
 // Static Callback Functions
