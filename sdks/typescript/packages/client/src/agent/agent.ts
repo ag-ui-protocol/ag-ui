@@ -608,7 +608,9 @@ export abstract class AbstractAgent {
               error: error instanceof Error ? error.message : String(error),
             });
           }
-          this.isRunning = false;
+          if (!this.activeRunDetach$ || this.activeRunDetach$ === activeDetach) {
+            this.isRunning = false;
+          }
           if (
             config.ignoreConnectNotImplemented &&
             error instanceof AGUIConnectNotImplementedError
@@ -624,7 +626,9 @@ export abstract class AbstractAgent {
               threadId: this.threadId,
             });
           }
-          this.isRunning = false;
+          if (!this.activeRunDetach$ || this.activeRunDetach$ === activeDetach) {
+            this.isRunning = false;
+          }
           void this.onFinalize(input, subscribers);
           resolveActiveRunCompletion?.();
           resolveActiveRunCompletion = undefined;

@@ -862,4 +862,96 @@ describe("AbstractAgent.foldEvents", () => {
     await expect(firstFoldPromise).resolves.toEqual({ result: undefined, newMessages: [] });
     expect(overlapAgent.isRunning).toBe(false);
   });
+
+  it("keeps isRunning true when an earlier overlapping run completes or errors while a newer run is active", async () => {
+    const agent = new EmptyRunAgent({ threadId: "t-overlap-running", debug: false });
+
+    let completeFirst!: () => void;
+    let errorFirst!: (err: Error) => void;
+    let firstReady!: () => void;
+    const firstReadyPromise = new Promise<void>((resolve) => {
+      firstReady = resolve;
+    });
+
+    const firstStream = new Observable<BaseEvent>((subscriber) => {
+      subscriber.next(runStarted("run-1"));
+      completeFirst = () => {
+        subscriber.next(runFinished("run-1"));
+        subscriber.complete();
+      };
+      errorFirst = (err: Error) => subscriber.error(err);
+      firstReady();
+    });
+
+    let completeSecond!: () => void;
+    let secondReady!: () => void;
+    const secondReadyPromise = new Promise<void>((resolve) => {
+      secondReady = resolve;
+    });
+
+    const secondStream = new Observable<BaseEvent>((subscriber) => {
+      subscriber.next(runStarted("run-2"));
+      completeSecond = () => {
+        subscriber.next(runFinished("run-2"));
+        subscriber.complete();
+      };
+      secondReady();
+    });
+
+    const firstPromise = agent.foldEvents(firstStream);
+    await firstReadyPromise;
+    const secondPromise = agent.foldEvents(secondStream);
+    await secondReadyPromise;
+
+    expect(agent.isRunning).toBe(true);
+    completeFirst();
+    await expect(firstPromise).resolves.toEqual({ result: undefined, newMessages: [] });
+    expect(agent.isRunning).toBe(true);
+
+    completeSecond();
+    await expect(secondPromise).resolves.toEqual({ result: undefined, newMessages: [] });
+    expect(agent.isRunning).toBe(false);
+
+    // Also verify when the earlier overlapping run errors instead of completing.
+    let thirdReady!: () => void;
+    const thirdReadyPromise = new Promise<void>((resolve) => {
+      thirdReady = resolve;
+    });
+    const thirdStream = new Observable<BaseEvent>((subscriber) => {
+      subscriber.next(runStarted("run-3"));
+      completeFirst = () => {
+        subscriber.next(runFinished("run-3"));
+        subscriber.complete();
+      };
+      errorFirst = (err: Error) => subscriber.error(err);
+      thirdReady();
+    });
+
+    let fourthReady!: () => void;
+    const fourthReadyPromise = new Promise<void>((resolve) => {
+      fourthReady = resolve;
+    });
+    const fourthStream = new Observable<BaseEvent>((subscriber) => {
+      subscriber.next(runStarted("run-4"));
+      completeSecond = () => {
+        subscriber.next(runFinished("run-4"));
+        subscriber.complete();
+      };
+      fourthReady();
+    });
+
+    const thirdPromise = agent.foldEvents(thirdStream);
+    await thirdReadyPromise;
+    const fourthPromise = agent.foldEvents(fourthStream);
+    await fourthReadyPromise;
+
+    expect(agent.isRunning).toBe(true);
+    errorFirst(new Error("stale stream failed"));
+    await expect(thirdPromise).rejects.toThrow("stale stream failed");
+    expect(agent.isRunning).toBe(true);
+
+    completeSecond();
+    await expect(fourthPromise).resolves.toEqual({ result: undefined, newMessages: [] });
+    expect(agent.isRunning).toBe(false);
+  });
 });
