@@ -583,15 +583,11 @@ export class WatsonxRunsAgent extends AbstractAgent {
   }
 
   private async refreshToken(apiKey: string): Promise<string> {
-    const response = await fetchWithoutRedirects(
-      globalFetch,
-      IAM_TOKEN_URL,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: `grant_type=urn:ibm:params:oauth:grant-type:apikey&apikey=${encodeURIComponent(apiKey)}`,
-      },
-    );
+    const response = await fetchWithoutRedirects(globalFetch, IAM_TOKEN_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: `grant_type=urn:ibm:params:oauth:grant-type:apikey&apikey=${encodeURIComponent(apiKey)}`,
+    });
 
     if (!response.ok) {
       throw new Error(
