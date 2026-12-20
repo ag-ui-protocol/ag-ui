@@ -132,8 +132,10 @@ export function createOmnaraApi(options: {
     fetch: (input, init) => {
       const url = input instanceof Request ? input.url : String(input);
       // Refuse redirects so bearer auth headers are never forwarded to a redirect target.
+      // Use "manual" for the event stream so @omnara/sdk receives a non-200 3xx/opaque
+      // response and fails fast instead of retrying a rejected transport fetch forever.
       if (url.includes("/events/stream"))
-        return fetch(input, { ...init, redirect: "error" });
+        return fetch(input, { ...init, redirect: "manual" });
       const timeout = AbortSignal.timeout(CALL_TIMEOUT_MS);
       const signal = init?.signal
         ? AbortSignal.any([init.signal, timeout])

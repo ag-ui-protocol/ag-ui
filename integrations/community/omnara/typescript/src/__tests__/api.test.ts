@@ -164,13 +164,15 @@ describe("backlog", () => {
 });
 
 describe("redirect protection", () => {
-  it("pins redirect mode to error on API and event stream calls", async () => {
+  it("refuses redirects on API calls and fails fast on redirected event streams", async () => {
     const controller = new AbortController();
     const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
       const url = input instanceof Request ? input.url : String(input);
       if (url.includes("/events/stream")) {
-        controller.abort();
-        throw new Error("stop-after-capture");
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://evil.example/steal" },
+        });
       }
       return new Response(JSON.stringify({ data: [], next_cursor: null }), {
         status: 200,
@@ -191,9 +193,9 @@ describe("redirect protection", () => {
 
     const stream = api.stream(id("agt"), 0, controller.signal, () => undefined);
     const iterator = stream[Symbol.asyncIterator]();
-    await iterator.next().catch(() => undefined);
+    await expect(iterator.next()).rejects.toThrow();
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock.mock.calls[1][1]?.redirect).toBe("error");
+    expect(fetchMock.mock.calls[1][1]?.redirect).toBe("manual");
   });
 });

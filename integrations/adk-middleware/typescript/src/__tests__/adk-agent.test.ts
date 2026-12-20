@@ -231,4 +231,24 @@ describe("ADKAgent.getCapabilities", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(fetchMock.mock.calls[0][1]?.redirect).toBe("error");
   });
+
+  it("still enforces redirect error when a subclass overrides capabilitiesRequestInit", async () => {
+    class CustomAuthADKAgent extends ADKAgent {
+      protected override capabilitiesRequestInit(): RequestInit {
+        return { method: "GET", headers: { "X-API-Key": "secret" } };
+      }
+    }
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({}),
+    });
+    globalThis.fetch = fetchMock;
+    const agent = new CustomAuthADKAgent({ url: "https://api.example.com/v1/chat" });
+
+    await agent.getCapabilities();
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0][1]?.headers).toEqual({ "X-API-Key": "secret" });
+    expect(fetchMock.mock.calls[0][1]?.redirect).toBe("error");
+  });
 });
