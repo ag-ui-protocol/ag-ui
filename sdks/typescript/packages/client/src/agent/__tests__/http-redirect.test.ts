@@ -93,7 +93,35 @@ describe("HttpAgent redirect handling", () => {
     });
   }
 
-  for (const status of [301, 302, 303, 307, 308]) {
+  for (const status of [301, 302, 303]) {
+    it(`follows a same-origin ${status} after the run POST with a GET and no body`, async () => {
+      entry = await startServer((req, res) => {
+        if (req.url === "/start") {
+          res.writeHead(status, { Location: "/run" });
+          res.end();
+          return;
+        }
+        sendSse(res);
+      });
+
+      const agent = new HttpAgent({ url: `${entry.origin}/start`, headers: credentials });
+      await agent.runAgent({ runId: "r1" });
+
+      expect(entry.requests.map((r) => `${r.method} ${r.url}`)).toEqual([
+        "POST /start",
+        "GET /run",
+      ]);
+      expect(JSON.parse(entry.requests[0].body).runId).toBe("r1");
+      const followed = entry.requests[1];
+      expect(followed.body).toBe("");
+      expect(followed.headers["content-type"]).toBeUndefined();
+      expect(followed.headers["content-length"]).toBeUndefined();
+      expect(followed.headers.authorization).toBe("Bearer test-token");
+      expect(followed.headers["x-api-key"]).toBe("test-key");
+    });
+  }
+
+  for (const status of [307, 308]) {
     it(`follows a same-origin ${status} and re-sends the run with its headers`, async () => {
       entry = await startServer((req, res) => {
         if (req.url === "/start") {
