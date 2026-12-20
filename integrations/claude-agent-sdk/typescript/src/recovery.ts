@@ -119,13 +119,14 @@ export class RecoveryRun {
     }
     return false;
   }
-  observeHostDeferral(tool: SDKDeferredToolUse) {
+  observeHostDeferral(tool: SDKDeferredToolUse, childContext = false) {
     this.hostDeferredTools.add(tool.id);
     const observed = this.observedChildTools.get(tool.id);
     if (observed) {
       this.childTools.set(tool.id, structuredClone(observed));
       return;
     }
+    if (!childContext) return;
     // The hook can arrive before its assistant record. Retain the identity from
     // the hook so cancellation cannot lose the child diagnostic.
     const child = structuredClone({

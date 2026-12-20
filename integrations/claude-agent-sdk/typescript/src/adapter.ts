@@ -622,11 +622,17 @@ export class ClaudeAgentAdapter extends AbstractAgent {
                     ).hookSpecificOutput?.permissionDecision === "defer"
                   ) {
                     try {
-                      recovery.observeHostDeferral({
-                        id: hookInput.tool_use_id,
-                        name: hookInput.tool_name,
-                        input: hookInput.tool_input as Record<string, unknown>,
-                      });
+                      recovery.observeHostDeferral(
+                        {
+                          id: hookInput.tool_use_id,
+                          name: hookInput.tool_name,
+                          input: hookInput.tool_input as Record<
+                            string,
+                            unknown
+                          >,
+                        },
+                        Boolean(hookInput.agent_id),
+                      );
                       recovery.observe(hookInput.session_id, profile);
                       await saveRecoveryBinding();
                     } catch (error) {

@@ -1134,6 +1134,78 @@ it("finishes a parent turn while a background subagent runs a non-deferred tool"
   expect(sdk.query.mock.calls[1][0].options.forkSession).toBe(false);
 });
 
+it("keeps a top-level host deferral as a parent approval, not a child diagnostic", async () => {
+  let saved: SessionBinding | undefined;
+  const parentCall = {
+    id: "parent-question",
+    name: "AskUserQuestion",
+    input: { question: "q" },
+  };
+  const hostHook: HookCallback = async (hookInput) =>
+    hookInput.hook_event_name === "PreToolUse" &&
+    hookInput.tool_use_id === parentCall.id
+      ? {
+          hookSpecificOutput: {
+            hookEventName: "PreToolUse",
+            permissionDecision: "defer",
+          },
+        }
+      : {};
+  sdk.query.mockImplementation(({ options }) =>
+    (async function* () {
+      yield {
+        type: "system",
+        subtype: "init",
+        session_id: "original-session",
+      };
+      for (const matcher of options.hooks.PreToolUse)
+        for (const hook of matcher.hooks)
+          await hook(
+            {
+              hook_event_name: "PreToolUse",
+              session_id: "original-session",
+              tool_use_id: parentCall.id,
+              tool_name: parentCall.name,
+              tool_input: parentCall.input,
+            },
+            parentCall.id,
+            { signal: new AbortController().signal },
+          );
+      yield {
+        type: "result",
+        subtype: "success",
+        stop_reason: "tool_deferred",
+        deferred_tool_use: parentCall,
+        session_id: "original-session",
+        is_error: false,
+      };
+    })(),
+  );
+  const config = {
+    sessionRecovery: {
+      profile: "test",
+      deferTools: ["AskUserQuestion"],
+      resolveProfile: async () => ({
+        cwd: "/original",
+        hooks: { PreToolUse: [{ hooks: [hostHook] }] },
+      }),
+      store: {
+        load: async () => structuredClone(saved),
+        save: async (_id: string, binding: SessionBinding) => {
+          saved = structuredClone(binding);
+        },
+      },
+    },
+  };
+  const events = await collect(new ClaudeAgentAdapter(config), request());
+  expect(events.at(-1)).toMatchObject({
+    type: "RUN_FINISHED",
+    outcome: { type: "interrupt", interrupts: [{ id: parentCall.id }] },
+  });
+  expect(saved?.pending).toEqual(parentCall);
+  expect(saved?.unsupportedPendingTools).toBeUndefined();
+});
+
 it("retains only a host-deferred child call among background child tools", async () => {
   let saved: SessionBinding | undefined;
   const ordinary = {

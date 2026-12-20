@@ -710,7 +710,7 @@ it("retains only host-deferred child calls on parent completion", () => {
   };
   const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
   run.observeChildTool(ordinary, "parent-agent");
-  run.observeHostDeferral(deferred);
+  run.observeHostDeferral(deferred, true);
   run.observeChildTool(deferred, "parent-agent");
   run.observe("native", "profile", {});
   expect(run.binding?.unsupportedPendingTools).toEqual([
@@ -729,7 +729,7 @@ it("records a host-deferred child from hook identity before its assistant record
     input: { file_path: "/deferred" },
   };
   const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
-  run.observeHostDeferral(deferred);
+  run.observeHostDeferral(deferred, true);
   run.observe("native", "profile", {});
   expect(run.binding?.unsupportedPendingTools).toEqual([
     { ...deferred, parentToolUseId: "", deferredChild: true },
