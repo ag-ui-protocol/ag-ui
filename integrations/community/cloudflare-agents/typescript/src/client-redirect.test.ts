@@ -17,17 +17,22 @@ interface RecordedRequest {
 }
 
 interface TestServer {
-  server: Server;
+  servers: Server[];
   port: number;
   origin: string;
   requests: RecordedRequest[];
 }
 
+/**
+ * Starts a server on 127.0.0.1, and on ::1 with the same port where it can,
+ * so it answers as localhost too. Each address is bound on its own: a server
+ * on every address could share its port with another test's 127.0.0.1 server.
+ */
 function startServer(
   handler: (req: IncomingMessage, res: ServerResponse) => void,
 ): Promise<TestServer> {
   const requests: RecordedRequest[] = [];
-  const server = createServer((req, res) => {
+  const listener = (req: IncomingMessage, res: ServerResponse) => {
     let body = "";
     req.setEncoding("utf8");
     req.on("data", (chunk: string) => {
@@ -42,22 +47,33 @@ function startServer(
       });
       handler(req, res);
     });
-  });
+  };
+  const ipv4 = createServer(listener);
   return new Promise((resolve) => {
-    // Every local address, so the server answers as 127.0.0.1 and as localhost.
-    server.listen(0, () => {
-      const { port } = server.address() as AddressInfo;
-      resolve({ server, port, origin: `http://127.0.0.1:${port}`, requests });
+    ipv4.listen(0, "127.0.0.1", () => {
+      const { port } = ipv4.address() as AddressInfo;
+      const origin = `http://127.0.0.1:${port}`;
+      const ipv6 = createServer(listener);
+      ipv6.once("error", () =>
+        resolve({ servers: [ipv4], port, origin, requests }),
+      );
+      ipv6.listen(port, "::1", () =>
+        resolve({ servers: [ipv4, ipv6], port, origin, requests }),
+      );
     });
   });
 }
 
-function stopServer(s: TestServer | undefined): Promise<void> {
-  if (!s) return Promise.resolve();
-  return new Promise((resolve) => {
-    s.server.closeAllConnections?.();
-    s.server.close(() => resolve());
-  });
+async function stopServer(s: TestServer): Promise<void> {
+  await Promise.all(
+    s.servers.map(
+      (server) =>
+        new Promise<void>((resolve) => {
+          server.closeAllConnections?.();
+          server.close(() => resolve());
+        }),
+    ),
+  );
 }
 
 function sendSse(res: ServerResponse) {

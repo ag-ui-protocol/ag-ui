@@ -13,16 +13,18 @@ interface RecordedRequest {
 
 interface TestServer {
   server: Server;
+  /** The same server on ::1, when started with `localhost`. */
+  ipv6?: Server;
   origin: string;
   requests: RecordedRequest[];
 }
 
 function startServer(
   handler: (req: IncomingMessage, res: ServerResponse, body: string) => void,
-  options: { anyAddress?: boolean } = {},
+  options: { localhost?: boolean } = {},
 ): Promise<TestServer> {
   const requests: RecordedRequest[] = [];
-  const server = createServer((req, res) => {
+  const listener = (req: IncomingMessage, res: ServerResponse) => {
     let body = "";
     req.setEncoding("utf8");
     req.on("data", (chunk: string) => {
@@ -32,15 +34,23 @@ function startServer(
       requests.push({ method: req.method, url: req.url, headers: req.headers, body });
       handler(req, res, body);
     });
-  });
+  };
+  const server = createServer(listener);
   return new Promise((resolve) => {
-    const ready = () => {
+    server.listen(0, "127.0.0.1", () => {
       const { port } = server.address() as AddressInfo;
-      resolve({ server, origin: `http://127.0.0.1:${port}`, requests });
-    };
-    // anyAddress: every local address, so the server answers as localhost too.
-    if (options.anyAddress) server.listen(0, ready);
-    else server.listen(0, "127.0.0.1", ready);
+      const origin = `http://127.0.0.1:${port}`;
+      if (!options.localhost) {
+        resolve({ server, origin, requests });
+        return;
+      }
+      // Also on ::1 with the same port where it can, so the server answers as
+      // localhost too. Each address is bound on its own: a server on every
+      // address could share its port with another test's 127.0.0.1 server.
+      const ipv6 = createServer(listener);
+      ipv6.once("error", () => resolve({ server, origin, requests }));
+      ipv6.listen(port, "::1", () => resolve({ server, ipv6, origin, requests }));
+    });
   });
 }
 
@@ -53,12 +63,18 @@ async function failure(call: Promise<unknown>): Promise<Error> {
   throw new Error("expected the call to fail");
 }
 
-function stopServer(s: TestServer | undefined): Promise<void> {
-  if (!s) return Promise.resolve();
-  return new Promise((resolve) => {
-    s.server.closeAllConnections?.();
-    s.server.close(() => resolve());
-  });
+async function stopServer(s: TestServer | undefined): Promise<void> {
+  if (!s) return;
+  const servers = s.ipv6 ? [s.server, s.ipv6] : [s.server];
+  await Promise.all(
+    servers.map(
+      (server) =>
+        new Promise<void>((resolve) => {
+          server.closeAllConnections?.();
+          server.close(() => resolve());
+        }),
+    ),
+  );
 }
 
 const sseBody =
@@ -491,8 +507,7 @@ describe("HttpAgent redirect policy (host names), against a real server", () => 
     entry = undefined;
   });
 
-  // The server listens on every local address, so it answers as 127.0.0.1 and
-  // as localhost. A refused redirect sends nothing; a followed one to an https
+  // The server answers as 127.0.0.1 and as localhost. A refused redirect sends nothing; a followed one to an https
   // URL on this plain http server would fail with a fetch error instead.
   const refused: [string, (port: number) => string, (port: number) => string][] = [
     [
@@ -524,7 +539,7 @@ describe("HttpAgent redirect policy (host names), against a real server", () => 
           }
           sendSse(res);
         },
-        { anyAddress: true },
+        { localhost: true },
       );
       port = Number(new URL(entry.origin).port);
 
