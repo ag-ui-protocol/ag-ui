@@ -49,7 +49,7 @@ export class CloudflareAgentsHttpAgent extends HttpAgent {
   run(input: RunAgentInput): Observable<BaseEvent> {
     const url = threadUrl(this.url, input.threadId);
     const events = runHttpRequest(() =>
-      this.fetch(
+      this.fetchSameOrigin(
         url,
         this.requestInit(enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries })),
       ),

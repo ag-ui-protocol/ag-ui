@@ -19,11 +19,15 @@ import {
   type RawEvent,
   PROTOCOL_VERSION,
   contentToText,
+  fetchWithSameOriginRedirects,
 } from "@ag-ui/client";
 import { Observable, type Subscriber } from "rxjs";
 import type { AgentCapabilities } from "@ag-ui/core";
 
 const IAM_TOKEN_URL = "https://iam.cloud.ibm.com/identity/token";
+
+// Resolved at call time, so a replaced global fetch still applies.
+const globalFetch = (url: string, init: RequestInit) => fetch(url, init);
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_BUFFER_SIZE = 1024 * 1024; // 1MB
 const DEFAULT_MAX_THREADS = 5_000;
@@ -581,11 +585,15 @@ export class WatsonxRunsAgent extends AbstractAgent {
   }
 
   private async refreshToken(apiKey: string): Promise<string> {
-    const response = await fetch(IAM_TOKEN_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: `grant_type=urn:ibm:params:oauth:grant-type:apikey&apikey=${encodeURIComponent(apiKey)}`,
-    });
+    const response = await fetchWithSameOriginRedirects(
+      globalFetch,
+      IAM_TOKEN_URL,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: `grant_type=urn:ibm:params:oauth:grant-type:apikey&apikey=${encodeURIComponent(apiKey)}`,
+      },
+    );
 
     if (!response.ok) {
       throw new Error(
@@ -721,7 +729,8 @@ export class WatsonxRunsAgent extends AbstractAgent {
     if (watsonxThreadId) body.thread_id = watsonxThreadId;
 
     const token = await this.getToken();
-    const response = await fetch(
+    const response = await fetchWithSameOriginRedirects(
+      globalFetch,
       `${this.baseUrl}/v1/orchestrate/runs/stream?stream_timeout=${timeoutMs}`,
       {
         method: "POST",

@@ -29,7 +29,7 @@ export class ADKAgent extends HttpAgent {
 
   async getCapabilities(): Promise<AgentCapabilities> {
     const url = this.capabilitiesUrl();
-    const response = await fetch(url, this.capabilitiesRequestInit());
+    const response = await this.fetchSameOrigin(url, this.capabilitiesRequestInit());
 
     if (!response.ok) {
       let body: string;

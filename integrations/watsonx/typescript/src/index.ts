@@ -23,11 +23,15 @@ import {
   PROTOCOL_VERSION,
   contentHasMedia,
   contentToText,
+  fetchWithSameOriginRedirects,
 } from "@ag-ui/client";
 import { Observable } from "rxjs";
 import type { AgentCapabilities } from "@ag-ui/core";
 
 const IAM_TOKEN_URL = "https://iam.cloud.ibm.com/identity/token";
+
+// Resolved at call time, so a replaced global fetch still applies.
+const globalFetch = (url: string, init: RequestInit) => fetch(url, init);
 const FETCH_TIMEOUT_MS = 120_000;
 const MAX_BUFFER_SIZE = 1024 * 1024; // 1MB
 
@@ -109,7 +113,7 @@ export class WatsonxAgent extends AbstractAgent {
   }
 
   private async refreshToken(): Promise<string> {
-    const response = await fetch(IAM_TOKEN_URL, {
+    const response = await fetchWithSameOriginRedirects(globalFetch, IAM_TOKEN_URL, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: `grant_type=urn:ibm:params:oauth:grant-type:apikey&apikey=${encodeURIComponent(this.apiKey!)}`,
@@ -233,7 +237,8 @@ export class WatsonxAgent extends AbstractAgent {
     subscriber.next(stepStarted);
     this.stepInProgress = true;
 
-    const response = await fetch(
+    const response = await fetchWithSameOriginRedirects(
+      globalFetch,
       `${this.baseUrl}/v1/orchestrate/${this.watsonxAgentId}/chat/completions`,
       {
         method: "POST",

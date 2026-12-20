@@ -1,6 +1,6 @@
 import { createServer, IncomingMessage, Server, ServerResponse } from "node:http";
 import { AddressInfo } from "node:net";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HttpAgent } from "../http";
 
 interface RecordedRequest {
@@ -185,6 +185,31 @@ describe("HttpAgent redirect policy (scheme and port)", () => {
       expect(calls).toHaveLength(1);
     });
   }
+
+  describe("with a relative agent URL, resolved against the page", () => {
+    beforeEach(() => {
+      vi.stubGlobal("location", { href: "http://agent.test/app/" });
+    });
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it("follows a redirect within the page's origin", async () => {
+      const { calls, fetch } = redirectThenSse("/v2/run");
+      const agent = new HttpAgent({ url: "/run", fetch });
+      await agent.runAgent({ runId: "r1" });
+      expect(calls.map((c) => c.url)).toEqual(["/run", "http://agent.test/v2/run"]);
+    });
+
+    it("rejects a redirect to another origin", async () => {
+      const { calls, fetch } = redirectThenSse("http://other.test/run");
+      const agent = new HttpAgent({ url: "/run", fetch });
+      await expect(agent.runAgent({ runId: "r1" })).rejects.toThrow(
+        "from http://agent.test to http://other.test",
+      );
+      expect(calls).toHaveLength(1);
+    });
+  });
 
   it("fails closed when the redirect target cannot be inspected", async () => {
     const calls: string[] = [];
