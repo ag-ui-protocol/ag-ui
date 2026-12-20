@@ -15,10 +15,16 @@ vi.mock("@ag-ui/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@ag-ui/client")>();
   // compat.ts defines AGUIError. Importing it (not index.ts, whose re-exports
   // would resolve to the shared modules) with a query loads a second instance.
-  const errorSource = new URL(
-    "../../../../../../sdks/typescript/packages/core/src/compat.ts",
-    import.meta.url,
-  ).pathname;
+  // A file path, not URL.pathname, which keeps characters such as spaces
+  // percent-encoded. Imported here because the factory is hoisted above the
+  // file's imports.
+  const { fileURLToPath } = await import("node:url");
+  const errorSource = fileURLToPath(
+    new URL(
+      "../../../../../../sdks/typescript/packages/core/src/compat.ts",
+      import.meta.url,
+    ),
+  );
   const clientCore: Pick<typeof import("@ag-ui/core"), "AGUIError"> =
     await import(/* @vite-ignore */ `${errorSource}?client-copy`);
   return {
