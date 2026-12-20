@@ -34,7 +34,8 @@ The synchronous behavior is implemented using libcurl's blocking I/O. Events are
 - **CMake** (>= 3.10)
 - **C++17 Compiler** (GCC 7+, Clang 5+, MSVC 2017+)
 - **nlohmann_json** (>= 3.2.0) - JSON library
-- **libcurl** - HTTP client library
+- **libcurl** (>= 7.62.0) - HTTP client library. 7.62.0 added the URL API
+  (`curl_url`) that the SDK uses to name the origin of a refused redirect.
 
 ### Test Dependencies (Optional)
 
