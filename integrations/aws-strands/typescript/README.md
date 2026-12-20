@@ -144,11 +144,18 @@ dynamic `import("node:...")`, no runtime `@strands-agents/sdk` imports, and no
 `Buffer` / `process` globals):
 
 ```typescript
+import type { BaseEvent } from "@ag-ui/core";
 import {
   StrandsEventMapper,
   mapStrandsStream,
   type StrandsAgentResultLike,
 } from "@ag-ui/aws-strands/mapping";
+
+function publishEvents(events: readonly BaseEvent[]): void {
+  for (const event of events) {
+    // Publish each AG-UI BaseEvent over your own transport / activity.
+  }
+}
 
 // Per-event synchronous mapping (pass a deterministic ID generator such as
 // `uuid4` from `@temporalio/workflow`, or omit to use per-run sequential IDs):
@@ -159,48 +166,69 @@ const mapper = new StrandsEventMapper({
   state: input.state,
 });
 
-const opening = mapper.start();
-for (const event of opening) {
-  // Publish each opening AG-UI BaseEvent (e.g. RUN_STARTED).
-}
+publishEvents(mapper.start());
+
 // Drive the iterator manually rather than using `for await` so Strands'
 // terminal AgentResult (including approval interrupts) is preserved for finish().
 let iterator: AsyncIterator<unknown> | undefined;
 let finalResult: StrandsAgentResultLike | undefined;
 let iteratorDone = false;
+let closingEvents: BaseEvent[] | undefined;
+let errorEvents: BaseEvent[] | undefined;
 try {
-  iterator = agent.stream(prompt)[Symbol.asyncIterator]();
-  while (true) {
-    const step = await iterator.next();
-    if (step.done) {
-      iteratorDone = true;
-      finalResult =
-        step.value && typeof step.value === "object"
-          ? (step.value as StrandsAgentResultLike)
-          : undefined;
-      break;
-    }
-    const aguiEvents = mapper.mapEvent(step.value);
-    for (const event of aguiEvents) {
-      // Publish each mapped AG-UI BaseEvent over your own transport / activity.
+  try {
+    iterator = agent.stream(prompt)[Symbol.asyncIterator]();
+  } catch (err) {
+    errorEvents = mapper.error(err, { code: "STRANDS_ERROR" });
+  }
+  if (!errorEvents) {
+    while (true) {
+      let step: IteratorResult<unknown, unknown>;
+      try {
+        step = await iterator!.next();
+      } catch (err) {
+        errorEvents = mapper.error(err, { code: "STRANDS_ERROR" });
+        break;
+      }
+      if (step.done) {
+        iteratorDone = true;
+        finalResult =
+          step.value && typeof step.value === "object"
+            ? (step.value as StrandsAgentResultLike)
+            : undefined;
+        break;
+      }
+      let aguiEvents: BaseEvent[];
+      try {
+        aguiEvents = mapper.mapEvent(step.value);
+      } catch (err) {
+        errorEvents = mapper.error(err);
+        break;
+      }
+      publishEvents(aguiEvents);
     }
   }
-  const closing = mapper.finish({ result: finalResult });
-  for (const event of closing) {
-    // Publish each closing AG-UI BaseEvent (RUN_FINISHED / approval interrupts).
-  }
-} catch (err) {
-  for (const event of mapper.error(err)) {
-    // Publish each error AG-UI BaseEvent (closes open streams + RUN_ERROR).
+  if (!errorEvents) {
+    try {
+      closingEvents = mapper.finish({ result: finalResult });
+    } catch (err) {
+      errorEvents = mapper.error(err);
+    }
   }
 } finally {
   if (iterator && !iteratorDone) {
     try {
       await iterator.return?.();
     } catch {
-      // Preserve the original loop error if closing the iterator also rejects.
+      // Preserve the original loop or transport error if closing the iterator also rejects.
     }
   }
+}
+
+if (errorEvents) {
+  publishEvents(errorEvents);
+} else if (closingEvents) {
+  publishEvents(closingEvents);
 }
 
 // Or wrap any AsyncIterable directly:
