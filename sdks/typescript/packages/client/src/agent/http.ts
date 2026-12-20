@@ -1,6 +1,6 @@
 import { AbstractAgent, RunAgentResult } from "./agent";
 import { runHttpRequest } from "@/run/http-request";
-import { fetchWithSameOriginRedirects } from "@/run/redirects";
+import { fetchWithoutRedirects } from "@/run/redirects";
 import { enforceOutgoingInput } from "@/enforce";
 import { HttpAgentConfig, HttpAgentFetchFn, RunAgentParameters } from "./types";
 import { RunAgentInput, BaseEvent } from "@ag-ui/core";
@@ -64,17 +64,6 @@ export class HttpAgent extends AbstractAgent {
     };
   }
 
-  /**
-   * Sends a request that carries this agent's credentials, through
-   * `this.fetch`, following redirects only within the request's origin (see
-   * fetchWithSameOriginRedirects). An `init.redirect` of "error" or "manual"
-   * is kept and nothing is followed. Subclasses that send their own requests
-   * (another run URL, capability discovery) use this instead of fetch.
-   */
-  protected fetchSameOrigin(url: string, init: RequestInit): Promise<Response> {
-    return fetchWithSameOriginRedirects((u, i) => this.fetch(u, i), url, init);
-  }
-
   public runAgent(
     parameters?: RunHttpAgentConfig,
     subscriber?: AgentSubscriber,
@@ -108,8 +97,10 @@ export class HttpAgent extends AbstractAgent {
     // before requestInit, so a subclass overriding the request shape still
     // transmits enforced input. Unknown material is stripped with a warning;
     // a malformed known field fails the run before a byte leaves the process.
+    // No redirect is followed: a 3xx fails the run (see fetchWithoutRedirects).
     const httpEvents = runHttpRequest(() =>
-      this.fetchSameOrigin(
+      fetchWithoutRedirects(
+        (url: string, init: RequestInit) => this.fetch(url, init),
         this.url,
         this.requestInit(enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries })),
       ),
