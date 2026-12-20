@@ -8,7 +8,11 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -17,6 +21,7 @@
 #include "agent/http_agent.h"
 #include "core/error.h"
 #include "core/event.h"
+#include "core/json_depth.h"
 #include "core/subscriber.h"
 #include "core/session_types.h"
 
@@ -1365,44 +1370,248 @@ static std::string nestedArrays(size_t depth) {
     return std::string(depth, '[') + std::string(depth, ']');
 }
 
+// An object nested @p depth levels: {"a":{"a":...{}}}.
+static std::string nestedObjects(size_t depth) {
+    std::string text;
+    for (size_t i = 1; i < depth; ++i) {
+        text += "{\"a\":";
+    }
+    text += "{}";
+    text += std::string(depth - 1, '}');
+    return text;
+}
+
 static std::string stateSnapshotChunk(const std::string& snapshot) {
     return "data: {\"type\":\"STATE_SNAPSHOT\",\"snapshot\":" + snapshot + "}\n\n";
 }
 
-TEST(HttpAgentTest, RunAgentFailsCleanlyOnDeeplyNestedEventPayload) {
+static std::string stateSnapshotEvent(const std::string& snapshot) {
+    return "{\"type\":\"STATE_SNAPSHOT\",\"snapshot\":" + snapshot + "}";
+}
+
+// Nesting depth of a JSON value, measured without recursion (scalars are 0).
+static size_t testJsonDepth(const nlohmann::json& root) {
+    size_t maxDepth = 0;
+    std::vector<std::pair<const nlohmann::json*, size_t>> stack{{&root, 0}};
+    while (!stack.empty()) {
+        auto [node, depth] = stack.back();
+        stack.pop_back();
+        if (!node->is_structured()) {
+            continue;
+        }
+        maxDepth = std::max(maxDepth, depth + 1);
+        for (const auto& child : *node) {
+            stack.emplace_back(&child, depth + 1);
+        }
+    }
+    return maxDepth;
+}
+
+// Records the AgentError that ends a run, so tests can check its type and code.
+class RunFailureRecorder : public IAgentSubscriber {
+public:
+    std::optional<AgentError> failure;
+
+    void onRunFailed(const AgentError& error, const AgentSubscriberParams&) override { failure = error; }
+};
+
+struct DepthRun {
+    bool success = false;
+    std::string error;                  // text passed to the onError callback
+    std::optional<AgentError> failure;  // error passed to IAgentSubscriber::onRunFailed
+    nlohmann::json state;
+    std::vector<Message> messages;
+};
+
+// Runs RUN_STARTED, each of @p events (one SSE data payload each), RUN_FINISHED.
+// When @p maxDepth is empty the builder default is used.
+static DepthRun runDepthEvents(const std::vector<std::string>& events,
+                               std::optional<size_t> maxDepth = std::nullopt,
+                               const std::vector<Message>& initialMessages = {}) {
     auto mock = std::make_unique<MockHttpService>();
-    mock->sseChunks = {
-        "data: {\"type\":\"RUN_STARTED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n",
-        stateSnapshotChunk(nestedArrays(100000)),
-        "data: {\"type\":\"RUN_FINISHED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n",
-    };
+    mock->sseChunks.push_back("data: {\"type\":\"RUN_STARTED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n");
+    for (const auto& event : events) {
+        mock->sseChunks.push_back("data: " + event + "\n\n");
+    }
+    mock->sseChunks.push_back("data: {\"type\":\"RUN_FINISHED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n");
 
-    auto agent = makeAgentWithMock(std::move(mock));
+    auto builder = HttpAgent::builder();
+    builder.withUrl("http://mock-host/run").withAgentId(AgentId("mock_agent")).withInitialMessages(initialMessages);
+    if (maxDepth) {
+        builder.withMaxJsonDepth(*maxDepth);
+    }
+    auto agent = builder.build();
+    agent->setHttpService(std::move(mock));
+    auto recorder = std::make_shared<RunFailureRecorder>();
+    agent->subscribe(recorder);
 
-    bool successCalled = false;
-    bool errorCalled = false;
-    std::string capturedError;
-
+    DepthRun run;
     RunAgentParams params;
     params.threadId = "t1";
     params.runId = "r1";
-
     agent->runAgent(
         params,
-        [&](const RunAgentResult&) { successCalled = true; },
-        [&](const std::string& error) {
-            errorCalled = true;
-            capturedError = error;
-        });
-
-    EXPECT_FALSE(successCalled);
-    EXPECT_TRUE(errorCalled);
-    EXPECT_NE(capturedError.find("nesting depth"), std::string::npos) << capturedError;
+        [&](const RunAgentResult&) { run.success = true; },
+        [&](const std::string& e) { run.error = e; });
+    run.failure = recorder->failure;
+    run.state = agent->state();
+    run.messages = agent->messages();
+    return run;
 }
 
+// Checks that @p run failed with the nesting depth error for @p limit:
+// type Parse, code ParseJsonError, and a message that names the limit.
+static void expectDepthRejection(const DepthRun& run, size_t limit, const std::string& subject = "") {
+    EXPECT_FALSE(run.success);
+    ASSERT_TRUE(run.failure.has_value()) << "run did not fail; onError text: " << run.error;
+    EXPECT_EQ(run.failure->type(), ErrorType::Parse) << run.failure->what();
+    EXPECT_EQ(run.failure->code(), ErrorCode::ParseJsonError) << run.failure->what();
+    EXPECT_NE(run.failure->message().find(subject + " exceeds maximum JSON nesting depth of " +
+                                          std::to_string(limit)),
+              std::string::npos)
+        << run.failure->message();
+    EXPECT_NE(run.error.find("exceeds maximum JSON nesting depth of " + std::to_string(limit)), std::string::npos)
+        << run.error;
+}
+
+// ─── Child-process runs ──────────────────────────────────────────────────────
+//
+// A payload far deeper than any limit is run in a child process (a gtest death
+// test). The child prints one outcome line and exits with code 0. If a
+// regression lets the payload through and the child runs out of stack, the
+// death test assertion fails ("died by signal") instead of the test binary.
+
+static std::string describeRun(const DepthRun& run) {
+    std::string text = run.success ? "outcome=success" : "outcome=failed";
+    if (run.failure) {
+        text += " type=" + std::to_string(static_cast<int>(run.failure->type())) +
+                " code=" + std::to_string(static_cast<int>(run.failure->code()));
+    } else {
+        text += " type=none code=none";
+    }
+    text += " stateDepth=" + std::to_string(testJsonDepth(run.state));
+    text += " message=" + (run.failure ? run.failure->message() : run.error);
+    return text;
+}
+
+[[noreturn]] static void exitWithOutcome(const std::string& outcome) {
+    std::fprintf(stderr, "%s\n", outcome.c_str());
+    std::fflush(stderr);
+    std::_Exit(0);
+}
+
+// Regex for describeRun() of a run rejected with the depth error for @p limit.
+static std::string depthRejectionPattern(size_t limit, const std::string& stateDepth = "[0-9]+") {
+    return "outcome=failed type=" + std::to_string(static_cast<int>(ErrorType::Parse)) +
+           " code=" + std::to_string(static_cast<int>(ErrorCode::ParseJsonError)) + " stateDepth=" + stateDepth +
+           " message=.*exceeds maximum JSON nesting depth of " + std::to_string(limit);
+}
+
+#define EXPECT_RUN_OUTCOME_IN_CHILD(runExpression, pattern)                                       \
+    do {                                                                                          \
+        GTEST_FLAG_SET(death_test_style, "threadsafe");                                           \
+        EXPECT_EXIT(exitWithOutcome(describeRun(runExpression)), ::testing::ExitedWithCode(0),    \
+                    pattern);                                                                     \
+    } while (false)
+
+TEST(HttpAgentDepthDeathTest, RunAgentFailsCleanlyOnDeeplyNestedArrayPayload) {
+    EXPECT_RUN_OUTCOME_IN_CHILD(runDepthEvents({stateSnapshotEvent(nestedArrays(100000))}),
+                                depthRejectionPattern(64, "1"));
+}
+
+TEST(HttpAgentDepthDeathTest, RunAgentFailsCleanlyOnDeeplyNestedObjectPayload) {
+    EXPECT_RUN_OUTCOME_IN_CHILD(runDepthEvents({stateSnapshotEvent(nestedObjects(100000))}),
+                                depthRejectionPattern(64, "1"));
+}
+
+// ─── Pinned limits ───────────────────────────────────────────────────────────
+
+TEST(HttpAgentTest, DefaultAndMaximumJsonDepthLimitsArePinned) {
+    EXPECT_EQ(HttpAgent::kDefaultMaxJsonDepth, 64u);
+    EXPECT_EQ(HttpAgent::kMaxAllowedJsonDepth, 128u);
+    EXPECT_EQ(kDefaultJsonDepthLimit, 64u);
+    EXPECT_EQ(kMaxJsonDepthLimit, 128u);
+    EXPECT_EQ(EventHandler({}, nlohmann::json::object()).maxJsonDepth(), 64u);
+}
+
+TEST(HttpAgentTest, DefaultBuiltAgentAcceptsDepth64AndRejectsDepth65) {
+    // The event object is one level. Literal depths, so a changed default fails here.
+    DepthRun arraysAtLimit = runDepthEvents({stateSnapshotEvent(nestedArrays(63))});
+    EXPECT_TRUE(arraysAtLimit.success) << arraysAtLimit.error;
+    EXPECT_EQ(testJsonDepth(arraysAtLimit.state), 63u);
+
+    DepthRun objectsAtLimit = runDepthEvents({stateSnapshotEvent(nestedObjects(63))});
+    EXPECT_TRUE(objectsAtLimit.success) << objectsAtLimit.error;
+    EXPECT_EQ(testJsonDepth(objectsAtLimit.state), 63u);
+
+    expectDepthRejection(runDepthEvents({stateSnapshotEvent(nestedArrays(64))}), 64, "SSE event payload");
+    expectDepthRejection(runDepthEvents({stateSnapshotEvent(nestedObjects(64))}), 64, "SSE event payload");
+}
+
+// ─── Object nesting ──────────────────────────────────────────────────────────
+
+TEST(HttpAgentTest, RunAgentRejectsObjectNestingPastConfiguredDepth) {
+    DepthRun within = runDepthEvents({stateSnapshotEvent(nestedObjects(9))}, 10);
+    EXPECT_TRUE(within.success) << within.error;
+    EXPECT_EQ(testJsonDepth(within.state), 9u);
+
+    DepthRun past = runDepthEvents({stateSnapshotEvent(nestedObjects(10))}, 10);
+    expectDepthRejection(past, 10, "SSE event payload");
+    EXPECT_EQ(past.state, nlohmann::json::object()) << "rejected snapshot must not change state";
+}
+
+TEST(HttpAgentTest, RunAgentRejectsObjectsInsideArraysPastDepth) {
+    // Alternating containers count every level, objects and arrays alike.
+    std::string mixed = "1";
+    for (size_t i = 0; i < 32; ++i) {
+        mixed = (i % 2 == 0) ? "[" + mixed + "]" : "{\"k\":" + mixed + "}";
+    }
+    // 32 levels in the snapshot plus the event object: 33.
+    EXPECT_TRUE(runDepthEvents({stateSnapshotEvent(mixed)}, 33).success);
+    expectDepthRejection(runDepthEvents({stateSnapshotEvent(mixed)}, 32), 32, "SSE event payload");
+}
+
+TEST(JsonDepthTest, NestingDepthCountsObjectsAndArrays) {
+    EXPECT_EQ(jsonNestingDepth(nlohmann::json(1)), 0u);
+    EXPECT_EQ(jsonNestingDepth(nlohmann::json::object()), 1u);
+    EXPECT_EQ(jsonNestingDepth(nlohmann::json::array()), 1u);
+    EXPECT_EQ(jsonNestingDepth(nlohmann::json::parse(nestedObjects(70))), 70u);
+    EXPECT_EQ(jsonNestingDepth(nlohmann::json::parse(nestedArrays(70))), 70u);
+    EXPECT_EQ(jsonNestingDepth(nlohmann::json::parse("{\"a\":[{\"b\":[1]}],\"c\":{}}")), 4u);
+}
+
+static void expectDepthError(const std::function<void()>& action, size_t limit, const std::string& subject) {
+    try {
+        action();
+        ADD_FAILURE() << "no error for a document nested past " << limit;
+    } catch (const AgentError& e) {
+        EXPECT_EQ(e.type(), ErrorType::Parse) << e.what();
+        EXPECT_EQ(e.code(), ErrorCode::ParseJsonError) << e.what();
+        EXPECT_EQ(e.message(), subject + " exceeds maximum JSON nesting depth of " + std::to_string(limit));
+    }
+}
+
+TEST(JsonDepthTest, ParseWithDepthLimitRejectsObjectsAndArraysOneLevelPast) {
+    EXPECT_NO_THROW(parseJsonWithDepthLimit(nestedObjects(64), 64, "doc"));
+    EXPECT_NO_THROW(parseJsonWithDepthLimit(nestedArrays(64), 64, "doc"));
+    expectDepthError([] { parseJsonWithDepthLimit(nestedObjects(65), 64, "doc"); }, 64, "doc");
+    expectDepthError([] { parseJsonWithDepthLimit(nestedArrays(65), 64, "doc"); }, 64, "doc");
+}
+
+TEST(JsonDepthTest, EnforceRejectsObjectsAndArraysOneLevelPast) {
+    const nlohmann::json objects65 = nlohmann::json::parse(nestedObjects(65));
+    const nlohmann::json arrays65 = nlohmann::json::parse(nestedArrays(65));
+    EXPECT_NO_THROW(enforceJsonNestingDepth(objects65, 65, "doc"));
+    EXPECT_NO_THROW(enforceJsonNestingDepth(arrays65, 65, "doc"));
+    expectDepthError([&] { enforceJsonNestingDepth(objects65, 64, "doc"); }, 64, "doc");
+    expectDepthError([&] { enforceJsonNestingDepth(arrays65, 64, "doc"); }, 64, "doc");
+}
+
+static void expectBuilderRejectsDepth(size_t depth);
+
 TEST(HttpAgentTest, BuilderRejectsZeroMaxJsonDepth) {
-    EXPECT_THROW(HttpAgent::builder().withUrl("http://mock-host/run").withMaxJsonDepth(0).build(),
-                 AgentError);
+    expectBuilderRejectsDepth(0);
+    EXPECT_NO_THROW(HttpAgent::builder().withUrl("http://mock-host/run").withMaxJsonDepth(1).build());
 }
 
 TEST(HttpAgentTest, RunAgentAcceptsNestingWithinDefaultDepth) {
@@ -1460,66 +1669,51 @@ TEST(HttpAgentTest, RunAgentHonorsConfiguredMaxJsonDepth) {
     std::string error;
     // The event object itself is one level, so a snapshot of depth 9 reaches 10.
     EXPECT_TRUE(runWithLimit(10, 9, error)) << error;
-    error.clear();
-    EXPECT_FALSE(runWithLimit(10, 10, error));
-    EXPECT_NE(error.find("nesting depth"), std::string::npos) << error;
+    EXPECT_TRUE(runDepthEvents({stateSnapshotEvent(nestedArrays(9))}, 10).success);
+    expectDepthRejection(runDepthEvents({stateSnapshotEvent(nestedArrays(10))}, 10), 10, "SSE event payload");
 }
 
 // Runs one STATE_SNAPSHOT of the given array depth with the given depth limit
 // on a std::thread with default attributes (512 KB of stack on macOS, smaller
-// than a main thread), so the limit must leave real stack margin there.
-static bool runSnapshotOnDefaultThread(size_t snapshotDepth, std::string& error,
-                                       size_t maxDepth = HttpAgent::kDefaultMaxJsonDepth) {
-    bool ok = false;
-    std::thread worker([&]() {
-        auto mock = std::make_unique<MockHttpService>();
-        mock->sseChunks = {
-            "data: {\"type\":\"RUN_STARTED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n",
-            stateSnapshotChunk(nestedArrays(snapshotDepth)),
-            "data: {\"type\":\"RUN_FINISHED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n",
-        };
-        auto agent = HttpAgent::builder()
-            .withUrl("http://mock-host/run")
-            .withAgentId(AgentId("mock_agent"))
-            .withMaxJsonDepth(maxDepth)
-            .build();
-        agent->setHttpService(std::move(mock));
-        RunAgentParams params;
-        params.threadId = "t1";
-        params.runId = "r1";
-        agent->runAgent(
-            params,
-            [&](const RunAgentResult&) { ok = true; },
-            [&](const std::string& e) { error = e; });
-    });
+// than a main thread), so the limit must leave real stack margin there. Call
+// it only inside EXPECT_RUN_OUTCOME_IN_CHILD: if the limit stops holding, the
+// thread can run out of stack, and that must fail the death test assertion,
+// not crash the test binary.
+static DepthRun runSnapshotOnDefaultThread(size_t snapshotDepth, std::optional<size_t> maxDepth = std::nullopt) {
+    DepthRun run;
+    std::thread worker([&]() { run = runDepthEvents({stateSnapshotEvent(nestedArrays(snapshotDepth))}, maxDepth); });
     worker.join();
-    return ok;
+    return run;
 }
 
-TEST(HttpAgentTest, RunAgentParsesDeepestDefaultSnapshotOnDefaultThread) {
-    // The event object is one level, so a snapshot of depth limit - 1 is the
-    // deepest document the default limit accepts.
-    std::string error;
-    EXPECT_TRUE(runSnapshotOnDefaultThread(HttpAgent::kDefaultMaxJsonDepth - 1, error)) << error;
+TEST(HttpAgentDepthDeathTest, RunAgentParsesDeepestDefaultSnapshotOnDefaultThread) {
+    // The event object is one level, so a snapshot of depth 63 is the deepest
+    // document the default limit of 64 accepts.
+    EXPECT_RUN_OUTCOME_IN_CHILD(runSnapshotOnDefaultThread(63), "outcome=success type=none code=none stateDepth=63 ");
 }
 
-TEST(HttpAgentTest, RunAgentRejectsSnapshotOneLevelPastDefaultOnDefaultThread) {
-    std::string error;
-    EXPECT_FALSE(runSnapshotOnDefaultThread(HttpAgent::kDefaultMaxJsonDepth, error));
-    EXPECT_NE(error.find("exceeds maximum JSON nesting depth of " +
-                         std::to_string(HttpAgent::kDefaultMaxJsonDepth)),
-              std::string::npos)
-        << error;
+TEST(HttpAgentDepthDeathTest, RunAgentRejectsSnapshotOneLevelPastDefaultOnDefaultThread) {
+    EXPECT_RUN_OUTCOME_IN_CHILD(runSnapshotOnDefaultThread(64), depthRejectionPattern(64, "1"));
     // A snapshot of depth 511 was accepted by the former default of 512 and
     // exhausted this thread's stack in Debug builds; it is now rejected.
-    error.clear();
-    EXPECT_FALSE(runSnapshotOnDefaultThread(511, error));
-    EXPECT_NE(error.find("nesting depth"), std::string::npos) << error;
+    EXPECT_RUN_OUTCOME_IN_CHILD(runSnapshotOnDefaultThread(511), depthRejectionPattern(64, "1"));
+}
+
+// Checks that build() with @p depth throws a Validation/ValidationError AgentError.
+static void expectBuilderRejectsDepth(size_t depth) {
+    try {
+        HttpAgent::builder().withUrl("http://mock-host/run").withMaxJsonDepth(depth).build();
+        ADD_FAILURE() << "build() accepted a depth limit of " << depth;
+    } catch (const AgentError& e) {
+        EXPECT_EQ(e.type(), ErrorType::Validation) << e.what();
+        EXPECT_EQ(e.code(), ErrorCode::ValidationError) << e.what();
+    }
 }
 
 TEST(HttpAgentTest, BuilderRejectsUnboundedMaxJsonDepth) {
-    EXPECT_THROW(HttpAgent::builder().withUrl("http://mock-host/run").withMaxJsonDepth(SIZE_MAX).build(),
-                 AgentError);
+    expectBuilderRejectsDepth(SIZE_MAX);
+    expectBuilderRejectsDepth(129);
+    EXPECT_NO_THROW(HttpAgent::builder().withUrl("http://mock-host/run").withMaxJsonDepth(128).build());
 }
 
 TEST(HttpAgentTest, BuilderRejectsMaxJsonDepthAboveAllowedMaximum) {
@@ -1531,21 +1725,17 @@ TEST(HttpAgentTest, BuilderRejectsMaxJsonDepthAboveAllowedMaximum) {
         FAIL() << "build() accepted a depth limit above the maximum";
     } catch (const AgentError& e) {
         EXPECT_EQ(e.type(), ErrorType::Validation);
+        EXPECT_EQ(e.code(), ErrorCode::ValidationError);
         EXPECT_NE(std::string(e.what()).find("at most " + std::to_string(HttpAgent::kMaxAllowedJsonDepth)),
                   std::string::npos)
             << e.what();
     }
 }
 
-TEST(HttpAgentTest, RunAgentParsesDeepestAllowedSnapshotOnDefaultThread) {
-    std::string error;
-    EXPECT_TRUE(runSnapshotOnDefaultThread(HttpAgent::kMaxAllowedJsonDepth - 1, error,
-                                           HttpAgent::kMaxAllowedJsonDepth))
-        << error;
-    error.clear();
-    EXPECT_FALSE(runSnapshotOnDefaultThread(HttpAgent::kMaxAllowedJsonDepth, error,
-                                            HttpAgent::kMaxAllowedJsonDepth));
-    EXPECT_NE(error.find("nesting depth"), std::string::npos) << error;
+TEST(HttpAgentDepthDeathTest, RunAgentParsesDeepestAllowedSnapshotOnDefaultThread) {
+    EXPECT_RUN_OUTCOME_IN_CHILD(runSnapshotOnDefaultThread(127, 128),
+                                "outcome=success type=none code=none stateDepth=127 ");
+    EXPECT_RUN_OUTCOME_IN_CHILD(runSnapshotOnDefaultThread(128, 128), depthRejectionPattern(128, "1"));
 }
 
 // Runs one agent over RUN_STARTED, @p middleEvent, RUN_FINISHED with the
@@ -1577,13 +1767,18 @@ TEST(HttpAgentTest, RunAgentSkipsUnknownEventTypeNestedPastMaxDepth) {
     std::string error;
     EXPECT_TRUE(runWithMiddleEvent("{\"type\":\"FUTURE_EVENT\",\"data\":" + nestedArrays(600) + "}", error))
         << error;
+    DepthRun objects = runDepthEvents({"{\"type\":\"FUTURE_EVENT\",\"data\":" + nestedObjects(600) + "}"});
+    EXPECT_TRUE(objects.success) << objects.error;
 }
 
-TEST(HttpAgentTest, RunAgentSkipsUnknownEventTypeAtAnyNestingDepth) {
+TEST(HttpAgentDepthDeathTest, RunAgentSkipsUnknownEventTypeAtAnyNestingDepth) {
     // Reading the type of a too-deep event must not recurse per level.
-    std::string error;
-    EXPECT_TRUE(runWithMiddleEvent("{\"type\":\"FUTURE_EVENT\",\"data\":" + nestedArrays(100000) + "}", error))
-        << error;
+    EXPECT_RUN_OUTCOME_IN_CHILD(
+        runDepthEvents({"{\"type\":\"FUTURE_EVENT\",\"data\":" + nestedArrays(100000) + "}"}),
+        "outcome=success type=none code=none stateDepth=1 ");
+    EXPECT_RUN_OUTCOME_IN_CHILD(
+        runDepthEvents({"{\"type\":\"FUTURE_EVENT\",\"data\":" + nestedObjects(100000) + "}"}),
+        "outcome=success type=none code=none stateDepth=1 ");
 }
 
 TEST(HttpAgentTest, RunAgentSkipsUnknownEventTypeThatFollowsDeepField) {
@@ -1593,165 +1788,105 @@ TEST(HttpAgentTest, RunAgentSkipsUnknownEventTypeThatFollowsDeepField) {
 }
 
 TEST(HttpAgentTest, RunAgentFailsForKnownEventTypeNestedPastMaxDepth) {
-    std::string error;
-    EXPECT_FALSE(runWithMiddleEvent("{\"type\":\"STATE_SNAPSHOT\",\"snapshot\":" + nestedArrays(600) + "}", error));
-    EXPECT_NE(error.find("exceeds maximum JSON nesting depth of " +
-                         std::to_string(HttpAgent::kDefaultMaxJsonDepth)),
-              std::string::npos)
-        << error;
+    expectDepthRejection(runDepthEvents({stateSnapshotEvent(nestedArrays(600))}), 64, "SSE event payload");
+    expectDepthRejection(runDepthEvents({stateSnapshotEvent(nestedObjects(600))}), 64, "SSE event payload");
 }
 
 TEST(HttpAgentTest, RunAgentFailsForEventWithoutTypeNestedPastMaxDepth) {
-    std::string error;
-    EXPECT_FALSE(runWithMiddleEvent("{\"data\":" + nestedArrays(600) + "}", error));
-    EXPECT_NE(error.find("nesting depth"), std::string::npos) << error;
+    expectDepthRejection(runDepthEvents({"{\"data\":" + nestedArrays(600) + "}"}), 64, "SSE event payload");
 }
 
 TEST(HttpAgentTest, RunAgentFailsForMalformedUnknownEventNestedPastMaxDepth) {
-    // The closing brace of the event object is missing.
-    std::string error;
-    EXPECT_FALSE(runWithMiddleEvent("{\"type\":\"FUTURE_EVENT\",\"data\":" + nestedArrays(600), error));
-    EXPECT_FALSE(error.empty());
+    // The closing brace of the event object is missing. The payload is rejected
+    // at the depth limit before the parser reaches the missing brace.
+    expectDepthRejection(runDepthEvents({"{\"type\":\"FUTURE_EVENT\",\"data\":" + nestedArrays(600)}), 64,
+                         "SSE event payload");
 }
 
 TEST(HttpAgentTest, RunAgentIgnoresNestedTypeFieldWhenEventIsTooDeep) {
     // Only the top-level "type" names the event; a nested one does not.
-    std::string error;
-    EXPECT_FALSE(runWithMiddleEvent(
-        "{\"type\":\"STATE_SNAPSHOT\",\"snapshot\":{\"type\":\"FUTURE_EVENT\",\"x\":" + nestedArrays(600) + "}}",
-        error));
-    EXPECT_NE(error.find("nesting depth"), std::string::npos) << error;
+    expectDepthRejection(
+        runDepthEvents({"{\"type\":\"STATE_SNAPSHOT\",\"snapshot\":{\"type\":\"FUTURE_EVENT\",\"x\":" +
+                        nestedArrays(600) + "}}"}),
+        64, "SSE event payload");
 }
 
 // ─── Accumulated Nesting Depth Tests ─────────────────────────────────────────
 
-// Nesting depth of a JSON value, measured without recursion (scalars are 0).
-static size_t testJsonDepth(const nlohmann::json& root) {
-    size_t maxDepth = 0;
-    std::vector<std::pair<const nlohmann::json*, size_t>> stack{{&root, 0}};
-    while (!stack.empty()) {
-        auto [node, depth] = stack.back();
-        stack.pop_back();
-        if (!node->is_structured()) {
-            continue;
-        }
-        maxDepth = std::max(maxDepth, depth + 1);
-        for (const auto& child : *node) {
-            stack.emplace_back(&child, depth + 1);
-        }
-    }
-    return maxDepth;
-}
-
 // Each patch operation stays within the per-event limit (the event, delta array
 // and operation object add three levels); two of them exceed it.
-static constexpr size_t kLevelsPerDelta = HttpAgent::kDefaultMaxJsonDepth - 8;
-static constexpr size_t kDeltaCount = 200;
+static constexpr size_t kLevelsPerDelta = 56;
+static_assert(kLevelsPerDelta + 3 <= 64 && 1 + 2 * kLevelsPerDelta > 64,
+              "one delta must fit the default limit and two must not");
+// Few enough deltas that the accumulated document stays shallow (at most
+// 1 + kDeltaCount * kLevelsPerDelta levels) even if the check regresses, so a
+// regression fails an assertion instead of exhausting the stack.
+static constexpr size_t kDeltaCount = 4;
 
-// Patch operation k (0-based) adds kLevelsPerDelta nested arrays inside the
-// innermost array that operation k - 1 created. Each operation is within the
+// Patch operation k (0-based) adds kLevelsPerDelta nested containers inside the
+// innermost container that operation k - 1 created: arrays reached through
+// index 0, or objects reached through key "a". Each operation is within the
 // per-event depth limit; only the accumulated document grows past it.
-static std::string deepeningPatchOp(size_t k) {
+static std::string deepeningPatchOp(size_t k, bool objects = false) {
     std::string path = "/a";
     for (size_t i = 0; i < k * kLevelsPerDelta; ++i) {
-        path += "/0";
+        path += objects ? "/a" : "/0";
     }
-    return "{\"op\":\"add\",\"path\":\"" + path + "\",\"value\":" + nestedArrays(kLevelsPerDelta) + "}";
+    const std::string value = objects ? nestedObjects(kLevelsPerDelta) : nestedArrays(kLevelsPerDelta);
+    return "{\"op\":\"add\",\"path\":\"" + path + "\",\"value\":" + value + "}";
+}
+
+static void expectStateDeltaAccumulationRejected(bool objects) {
+    std::vector<std::string> events;
+    for (size_t k = 0; k < kDeltaCount; ++k) {
+        events.push_back("{\"type\":\"STATE_DELTA\",\"delta\":[" + deepeningPatchOp(k, objects) + "]}");
+    }
+
+    DepthRun run = runDepthEvents(events);
+
+    expectDepthRejection(run, 64, "Agent state after STATE_DELTA");
+    // The first delta (depth 1 + kLevelsPerDelta) is within the limit and stays
+    // applied; the second would double that and is rejected without changing state.
+    ASSERT_TRUE(run.state.contains("a"));
+    EXPECT_EQ(testJsonDepth(run.state), 1 + kLevelsPerDelta);
 }
 
 TEST(HttpAgentTest, RunAgentRejectsStateDeltaThatExceedsMaxDepthAfterApply) {
-    auto mock = std::make_unique<MockHttpService>();
-    mock->sseChunks.push_back("data: {\"type\":\"RUN_STARTED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n");
-    for (size_t k = 0; k < kDeltaCount; ++k) {
-        mock->sseChunks.push_back("data: {\"type\":\"STATE_DELTA\",\"delta\":[" + deepeningPatchOp(k) + "]}\n\n");
-    }
-    mock->sseChunks.push_back("data: {\"type\":\"RUN_FINISHED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n");
+    expectStateDeltaAccumulationRejected(false);
+}
 
-    auto agent = makeAgentWithMock(std::move(mock));
-
-    bool successCalled = false;
-    bool errorCalled = false;
-    std::string capturedError;
-
-    RunAgentParams params;
-    params.threadId = "t1";
-    params.runId = "r1";
-
-    agent->runAgent(
-        params,
-        [&](const RunAgentResult&) { successCalled = true; },
-        [&](const std::string& error) {
-            errorCalled = true;
-            capturedError = error;
-        });
-
-    EXPECT_FALSE(successCalled);
-    EXPECT_TRUE(errorCalled);
-    EXPECT_NE(capturedError.find("Agent state after STATE_DELTA exceeds maximum JSON nesting depth of " +
-                                 std::to_string(HttpAgent::kDefaultMaxJsonDepth)),
-              std::string::npos)
-        << capturedError;
-    // The first delta (depth 1 + kLevelsPerDelta) is within the limit and stays
-    // applied; the second would double that and is rejected without changing state.
-    ASSERT_TRUE(agent->state().contains("a"));
-    EXPECT_EQ(testJsonDepth(agent->state()), 1 + kLevelsPerDelta);
-    EXPECT_LE(testJsonDepth(agent->state()), HttpAgent::kDefaultMaxJsonDepth);
+TEST(HttpAgentTest, RunAgentRejectsObjectStateDeltaThatExceedsMaxDepthAfterApply) {
+    expectStateDeltaAccumulationRejected(true);
 }
 
 TEST(HttpAgentTest, RunAgentRejectsActivityDeltaThatExceedsMaxDepthAfterApply) {
-    auto mock = std::make_unique<MockHttpService>();
-    mock->sseChunks.push_back("data: {\"type\":\"RUN_STARTED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n");
+    std::vector<std::string> events;
     for (size_t k = 0; k < kDeltaCount; ++k) {
-        mock->sseChunks.push_back(
-            "data: {\"type\":\"ACTIVITY_DELTA\",\"messageId\":\"act1\",\"activityType\":\"PLAN\",\"patch\":[" +
-            deepeningPatchOp(k) + "]}\n\n");
+        events.push_back("{\"type\":\"ACTIVITY_DELTA\",\"messageId\":\"act1\",\"activityType\":\"PLAN\",\"patch\":[" +
+                         deepeningPatchOp(k) + "]}");
     }
-    mock->sseChunks.push_back("data: {\"type\":\"RUN_FINISHED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n");
 
     Message activity = Message::createWithId("act1", MessageRole::Activity, "{}");
     activity.setActivityType("PLAN");
 
-    auto agent = HttpAgent::builder()
-        .withUrl("http://mock-host/run")
-        .withAgentId(AgentId("mock_agent"))
-        .withInitialMessages({activity})
-        .build();
-    agent->setHttpService(std::move(mock));
+    DepthRun run = runDepthEvents(events, std::nullopt, {activity});
 
-    bool successCalled = false;
-    bool errorCalled = false;
-    std::string capturedError;
-
-    RunAgentParams params;
-    params.threadId = "t1";
-    params.runId = "r1";
-
-    agent->runAgent(
-        params,
-        [&](const RunAgentResult&) { successCalled = true; },
-        [&](const std::string& error) {
-            errorCalled = true;
-            capturedError = error;
-        });
-
-    EXPECT_FALSE(successCalled);
-    EXPECT_TRUE(errorCalled);
-    EXPECT_NE(capturedError.find("content of message 'act1' exceeds maximum JSON nesting depth of " +
-                                 std::to_string(HttpAgent::kDefaultMaxJsonDepth)),
-              std::string::npos)
-        << capturedError;
-    ASSERT_EQ(agent->messages().size(), 1u);
-    const nlohmann::json content = nlohmann::json::parse(agent->messages()[0].content());
+    // The depth error keeps its own type and code; it is not wrapped as a
+    // StatePatchFailed error.
+    expectDepthRejection(run, 64, "ActivityDeltaEvent: content of message 'act1'");
+    ASSERT_EQ(run.messages.size(), 1u);
+    const nlohmann::json content = nlohmann::json::parse(run.messages[0].content());
     ASSERT_TRUE(content.contains("a"));
     EXPECT_EQ(testJsonDepth(content), 1 + kLevelsPerDelta);
-    EXPECT_LE(testJsonDepth(content), HttpAgent::kDefaultMaxJsonDepth);
 }
 
-TEST(HttpAgentTest, RunAgentChecksStateDepthAfterEachPatchOperation) {
+TEST(HttpAgentDepthDeathTest, RunAgentChecksStateDepthAfterEachPatchOperation) {
     // One STATE_DELTA whose copy operations each double the depth of "/a".
     // The limit must hold after every operation, not only after the event.
     // The snapshot fits the limit; one copy roughly doubles it past the limit.
-    constexpr size_t kInitialDepth = HttpAgent::kDefaultMaxJsonDepth * 5 / 8;
+    // Without a check after each operation the intermediate document reaches
+    // 40 * 2^10 levels, so the run happens in a child process.
+    constexpr size_t kInitialDepth = 40;
     constexpr size_t kCopyOps = 10;
     std::string ops;
     size_t depth = kInitialDepth;
@@ -1764,29 +1899,7 @@ TEST(HttpAgentTest, RunAgentChecksStateDepthAfterEachPatchOperation) {
         depth *= 2;
     }
 
-    auto mock = std::make_unique<MockHttpService>();
-    mock->sseChunks = {
-        "data: {\"type\":\"RUN_STARTED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n",
-        stateSnapshotChunk("{\"a\":" + nestedArrays(kInitialDepth) + "}"),
-        "data: {\"type\":\"STATE_DELTA\",\"delta\":[" + ops + "]}\n\n",
-        "data: {\"type\":\"RUN_FINISHED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n",
-    };
-
-    auto agent = makeAgentWithMock(std::move(mock));
-
-    bool successCalled = false;
-    std::string capturedError;
-
-    RunAgentParams params;
-    params.threadId = "t1";
-    params.runId = "r1";
-
-    agent->runAgent(
-        params,
-        [&](const RunAgentResult&) { successCalled = true; },
-        [&](const std::string& error) { capturedError = error; });
-
-    EXPECT_FALSE(successCalled);
-    EXPECT_NE(capturedError.find("nesting depth"), std::string::npos) << capturedError;
-    EXPECT_EQ(testJsonDepth(agent->state()), 1 + kInitialDepth);
+    EXPECT_RUN_OUTCOME_IN_CHILD(runDepthEvents({stateSnapshotEvent("{\"a\":" + nestedArrays(kInitialDepth) + "}"),
+                                                "{\"type\":\"STATE_DELTA\",\"delta\":[" + ops + "]}"}),
+                                depthRejectionPattern(64, std::to_string(1 + kInitialDepth)));
 }

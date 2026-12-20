@@ -17,12 +17,17 @@
 #include <atomic>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "agent/http_agent.h"
+#include "core/error.h"
+#include "core/subscriber.h"
 #include "http/http_service.h"
 
 using namespace agui;
@@ -188,6 +193,14 @@ struct RunOutcome {
     bool success = false;
     bool error = false;
     std::string errorMessage;
+    std::optional<AgentError> failure;  // error passed to IAgentSubscriber::onRunFailed
+};
+
+class RunFailureRecorder : public IAgentSubscriber {
+public:
+    std::optional<AgentError> failure;
+
+    void onRunFailed(const AgentError& error, const AgentSubscriberParams&) override { failure = error; }
 };
 
 RunOutcome runAgainst(const std::string& url) {
@@ -197,6 +210,8 @@ RunOutcome runAgainst(const std::string& url) {
                      .withAgentId(AgentId("redirect_agent"))
                      .withTimeout(5)
                      .build();
+    auto recorder = std::make_shared<RunFailureRecorder>();
+    agent->subscribe(recorder);
     RunOutcome outcome;
     RunAgentParams params;
     params.threadId = "t1";
@@ -207,7 +222,36 @@ RunOutcome runAgainst(const std::string& url) {
             outcome.error = true;
             outcome.errorMessage = msg;
         });
+    outcome.failure = recorder->failure;
     return outcome;
+}
+
+// Checks that the run ended with a refused redirect: a Network error with
+// code NetworkInvalidResponse whose message names the redirect.
+void expectRedirectRefused(const RunOutcome& outcome) {
+    EXPECT_FALSE(outcome.success);
+    ASSERT_TRUE(outcome.error);
+    ASSERT_TRUE(outcome.failure.has_value()) << outcome.errorMessage;
+    EXPECT_EQ(outcome.failure->type(), ErrorType::Network) << outcome.failure->what();
+    EXPECT_EQ(outcome.failure->code(), ErrorCode::NetworkInvalidResponse) << outcome.failure->what();
+    EXPECT_NE(outcome.failure->message().find("redirect"), std::string::npos) << outcome.failure->message();
+}
+
+// A loopback port with no listener: connections to it are refused.
+int closedLoopbackPort() {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        throw std::runtime_error("bind failed");
+    }
+    socklen_t len = sizeof(addr);
+    ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
+    ::close(fd);
+    return ntohs(addr.sin_port);
 }
 
 }  // namespace
@@ -225,9 +269,7 @@ TEST(RedirectTest, CrossOriginRedirectIsRefusedAndTargetReceivesNothing) {
         EXPECT_FALSE(hasHeader(req, "X-Api-Key: K"));
         EXPECT_TRUE(req.body.empty()) << "target received body: " << req.body;
     }
-    EXPECT_FALSE(outcome.success);
-    ASSERT_TRUE(outcome.error);
-    EXPECT_NE(outcome.errorMessage.find("redirect"), std::string::npos) << outcome.errorMessage;
+    expectRedirectRefused(outcome);
     EXPECT_NE(outcome.errorMessage.find(serverB.origin()), std::string::npos) << outcome.errorMessage;
     EXPECT_EQ(outcome.errorMessage.find("token=secret"), std::string::npos) << outcome.errorMessage;
     EXPECT_EQ(outcome.errorMessage.find("/run"), std::string::npos) << outcome.errorMessage;
@@ -296,11 +338,44 @@ TEST(RedirectTest, MoreThanFiveHopsIsRefused) {
 
     RunOutcome outcome = runAgainst(server.origin() + "/start");
 
-    EXPECT_FALSE(outcome.success);
-    ASSERT_TRUE(outcome.error);
-    EXPECT_NE(outcome.errorMessage.find("redirect"), std::string::npos) << outcome.errorMessage;
+    expectRedirectRefused(outcome);
+    EXPECT_NE(outcome.failure->message().find("Too many redirects"), std::string::npos) << outcome.errorMessage;
     // Original request plus five followed redirects.
     EXPECT_EQ(server.requests().size(), 6u);
+}
+
+TEST(RedirectTest, SameHostDifferentPortIsRefused) {
+    // Same scheme and host, another port: a different origin.
+    LoopbackServer serverB([](const RecordedRequest&) { return sseOk(); });
+    LoopbackServer serverA([&](const RecordedRequest&) {
+        return redirectTo(307, "http://127.0.0.1:" + std::to_string(serverB.port()) + "/run");
+    });
+
+    RunOutcome outcome = runAgainst(serverA.origin() + "/run");
+
+    expectRedirectRefused(outcome);
+    EXPECT_NE(outcome.failure->message().find("Refused cross-origin redirect"), std::string::npos)
+        << outcome.errorMessage;
+    EXPECT_EQ(serverA.requests().size(), 1u);
+    EXPECT_EQ(serverB.requests().size(), 0u) << "a different port must receive no request";
+}
+
+TEST(RedirectTest, HttpToHttpsUpgradeOnDifferentPortIsRefused) {
+    // The http-to-https upgrade is allowed only on the same port. The other
+    // port has no listener, so following the redirect would fail at transport
+    // level instead of with a redirect refusal.
+    const int otherPort = closedLoopbackPort();
+    LoopbackServer server([&](const RecordedRequest&) {
+        return redirectTo(307, "https://127.0.0.1:" + std::to_string(otherPort) + "/secure");
+    });
+    ASSERT_NE(server.port(), otherPort);
+
+    RunOutcome outcome = runAgainst(server.origin() + "/start");
+
+    expectRedirectRefused(outcome);
+    EXPECT_NE(outcome.failure->message().find("Refused cross-origin redirect"), std::string::npos)
+        << outcome.errorMessage;
+    EXPECT_EQ(server.requests().size(), 1u);
 }
 
 TEST(RedirectTest, SameHostDifferentSchemeDowngradeIsRefused) {
@@ -312,9 +387,7 @@ TEST(RedirectTest, SameHostDifferentSchemeDowngradeIsRefused) {
 
     RunOutcome outcome = runAgainst(server.origin() + "/start");
 
-    EXPECT_FALSE(outcome.success);
-    ASSERT_TRUE(outcome.error);
-    EXPECT_NE(outcome.errorMessage.find("redirect"), std::string::npos) << outcome.errorMessage;
+    expectRedirectRefused(outcome);
     EXPECT_EQ(server.requests().size(), 1u);
 }
 
@@ -351,11 +424,19 @@ TEST(RedirectTest, SendRequestRefusesCrossOriginRedirect) {
 
     bool gotResponse = false;
     std::string errorMessage;
+    std::optional<AgentError> failure;
     service.sendRequest(
         request, [&](const HttpResponse&) { gotResponse = true; },
-        [&](const AgentError& e) { errorMessage = e.fullMessage(); });
+        [&](const AgentError& e) {
+            errorMessage = e.fullMessage();
+            failure = e;
+        });
 
     EXPECT_FALSE(gotResponse);
+    ASSERT_TRUE(failure.has_value());
+    EXPECT_EQ(failure->type(), ErrorType::Network) << errorMessage;
+    EXPECT_EQ(failure->code(), ErrorCode::NetworkInvalidResponse) << errorMessage;
+    EXPECT_NE(failure->message().find("Refused cross-origin redirect"), std::string::npos) << errorMessage;
     EXPECT_NE(errorMessage.find("redirect"), std::string::npos) << errorMessage;
     EXPECT_EQ(errorMessage.find("token=secret"), std::string::npos) << errorMessage;
     EXPECT_EQ(serverB.requests().size(), 0u);
