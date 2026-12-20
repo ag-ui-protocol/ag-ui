@@ -74,6 +74,7 @@ final class SpringAiEventTranslator {
     private final String reasoningMessageId;
     private final String stateToolName;
     private final ReasoningSegmenter segmenter = new ReasoningSegmenter();
+    private final List<String> deferredNativeReasoning = new ArrayList<>();
 
     private Mode mode = Mode.NONE;
     private boolean textOpen;
@@ -132,18 +133,17 @@ final class SpringAiEventTranslator {
             if (part instanceof TextPart textPart) {
                 String text = textPart.text();
                 if (Objects.nonNull(text) && !text.isEmpty()) {
-                    for (ReasoningSegmenter.Segment segment : segmenter.feed(text)) {
-                        emitSegment(segment, events);
-                    }
+                    emitTextPart(text, events);
                 }
             } else if (part instanceof ReasoningPart reasoningPart) {
                 String reasoning = reasoningPart.text();
                 // Empty native parts must not change the active text/reasoning mode.
                 if (Objects.nonNull(reasoning) && !reasoning.isEmpty()) {
-                    // Keep the segmenter intact: a following TextPart may complete an
-                    // inline tag that was split across this native part.
-                    emitSegment(new ReasoningSegmenter.Segment(
-                            ReasoningSegmenter.Kind.REASONING, reasoning), events);
+                    if (segmenter.hasPendingTagPrefix()) {
+                        deferredNativeReasoning.add(reasoning);
+                    } else {
+                        emitNativeReasoning(reasoning, events);
+                    }
                 }
             }
         }
@@ -168,6 +168,7 @@ final class SpringAiEventTranslator {
         for (ReasoningSegmenter.Segment segment : segmenter.flush()) {
             emitSegment(segment, events);
         }
+        emitDeferredNativeReasoning(events);
         closeOpenMessage(events);
         for (String id : openToolCalls) {
             events.add(new ToolCallEndEvent(id));
@@ -183,6 +184,56 @@ final class SpringAiEventTranslator {
             }
         }
         return events;
+    }
+
+    private void emitTextPart(String text, List<Event> events) {
+        if (deferredNativeReasoning.isEmpty() || !segmenter.hasPendingTagPrefix()) {
+            for (ReasoningSegmenter.Segment segment : segmenter.feed(text)) {
+                emitSegment(segment, events);
+            }
+            return;
+        }
+
+        int completionLength = segmenter.pendingTagCompletionLength(text);
+        if (completionLength < 0) {
+            // The new text is still only a partial tag; keep the native part queued
+            // until the tag is either completed or disproved.
+            for (ReasoningSegmenter.Segment segment : segmenter.feed(text)) {
+                emitSegment(segment, events);
+            }
+        } else if (completionLength == 0) {
+            // The candidate was ordinary text. Emit the old prefix before the
+            // native part, then parse the new text normally.
+            for (ReasoningSegmenter.Segment segment : segmenter.flushPendingPrefix()) {
+                emitSegment(segment, events);
+            }
+            emitDeferredNativeReasoning(events);
+            for (ReasoningSegmenter.Segment segment : segmenter.feed(text)) {
+                emitSegment(segment, events);
+            }
+        } else {
+            // The candidate was a real tag. Consume just its remaining characters
+            // before the native part, preserving the native part's stream position
+            // relative to any content after the tag.
+            for (ReasoningSegmenter.Segment segment : segmenter.feed(text.substring(0, completionLength))) {
+                emitSegment(segment, events);
+            }
+            emitDeferredNativeReasoning(events);
+            for (ReasoningSegmenter.Segment segment : segmenter.feed(text.substring(completionLength))) {
+                emitSegment(segment, events);
+            }
+        }
+    }
+
+    private void emitNativeReasoning(String reasoning, List<Event> events) {
+        emitSegment(new ReasoningSegmenter.Segment(ReasoningSegmenter.Kind.REASONING, reasoning), events);
+    }
+
+    private void emitDeferredNativeReasoning(List<Event> events) {
+        for (String reasoning : deferredNativeReasoning) {
+            emitNativeReasoning(reasoning, events);
+        }
+        deferredNativeReasoning.clear();
     }
 
     private void emitSegment(ReasoningSegmenter.Segment segment, List<Event> events) {

@@ -72,6 +72,48 @@ final class ReasoningSegmenter {
         return out;
     }
 
+    /**
+     * Whether the current buffer is a possible prefix of the next inline tag.
+     */
+    boolean hasPendingTagPrefix() {
+        return buffer.length() > 0;
+    }
+
+    /**
+     * Returns how many characters from {@code text} complete the pending tag,
+     * {@code -1} when the text is still a possible partial completion, or
+     * {@code 0} when it disproves the pending prefix.
+     */
+    int pendingTagCompletionLength(String text) {
+        if (buffer.length() == 0) {
+            return 0;
+        }
+        String tag = inReasoning ? closeTag : openTag;
+        String pending = buffer.toString();
+        if (!tag.startsWith(pending)) {
+            return 0;
+        }
+        String remaining = tag.substring(pending.length());
+        int comparedLength = Math.min(text.length(), remaining.length());
+        if (!text.regionMatches(0, remaining, 0, comparedLength)) {
+            return 0;
+        }
+        return comparedLength == remaining.length() ? remaining.length() : -1;
+    }
+
+    /**
+     * Emits a pending possible tag prefix literally. Used when a later character
+     * proves that the prefix was ordinary text rather than an inline tag.
+     */
+    List<Segment> flushPendingPrefix() {
+        if (buffer.length() == 0) {
+            return List.of();
+        }
+        Segment segment = new Segment(currentKind(), buffer.toString());
+        buffer.setLength(0);
+        return List.of(segment);
+    }
+
     private void consume(List<Segment> out, boolean flushing) {
         while (true) {
             String tag = inReasoning ? closeTag : openTag;

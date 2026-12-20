@@ -21,6 +21,7 @@ import java.util.Objects;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.part.MessagePart;
 import org.springframework.ai.chat.messages.part.ReasoningPart;
 import org.springframework.ai.chat.messages.part.TextPart;
 import org.springframework.ai.chat.model.ChatResponse;
@@ -283,6 +284,51 @@ class SpringAiEventTranslatorTest {
     }
 
     @Test
+    void emitsPendingNonTagTextBeforeDeferredNativeReasoning() {
+        List<Event> events = translate(
+                chunk("before<"),
+                partChunk(ReasoningPart.of("native")),
+                chunk("x"));
+
+        assertEquals(
+                List.of(
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END,
+                        EventType.REASONING_START,
+                        EventType.REASONING_MESSAGE_START,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_END,
+                        EventType.REASONING_END,
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END),
+                types(events));
+        assertEquals(
+                List.of("before", "<", "x"),
+                events.stream()
+                        .filter(TextMessageContentEvent.class::isInstance)
+                        .map(TextMessageContentEvent.class::cast)
+                        .map(TextMessageContentEvent::delta)
+                        .toList());
+        assertEquals("native",
+                events.stream()
+                        .filter(ReasoningMessageContentEvent.class::isInstance)
+                        .map(ReasoningMessageContentEvent.class::cast)
+                        .map(ReasoningMessageContentEvent::delta)
+                        .findFirst()
+                        .orElseThrow());
+        assertTrue(events.indexOf(events.stream()
+                .filter(e -> e instanceof TextMessageContentEvent text && text.delta().equals("<"))
+                .findFirst()
+                .orElseThrow()) < events.indexOf(events.stream()
+                        .filter(ReasoningMessageContentEvent.class::isInstance)
+                        .findFirst()
+                        .orElseThrow()));
+    }
+
+    @Test
     void interceptsStateToolCallAsStateSnapshot() {
         List<Event> events = translateWithStateTool(
                 toolChunk("call-1", "update_state", "{\"state\":{\"count\":5}}"));
@@ -362,7 +408,7 @@ class SpringAiEventTranslatorTest {
         return new ChatResponse(List.of(new Generation(new AssistantMessage(text))));
     }
 
-    private static ChatResponse partChunk(org.springframework.ai.chat.messages.part.MessagePart part) {
+    private static ChatResponse partChunk(MessagePart part) {
         AssistantMessage message = AssistantMessage.builder().part(part).build();
         return new ChatResponse(List.of(new Generation(message)));
     }
