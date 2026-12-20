@@ -24,17 +24,27 @@ constexpr size_t kMaxJsonDepthLimit = 128;
 
 // The depth limit applies to a VALUE the SDK keeps: the agent state or the
 // content of an activity message. A value nested exactly maxDepth levels is
-// accepted on every path (STATE_SNAPSHOT, STATE_DELTA result, ACTIVITY_SNAPSHOT,
-// ACTIVITY_DELTA result); one level more is rejected with a Parse/ParseJsonError
-// AgentError by enforceJsonNestingDepth.
+// accepted on every path; one level more is rejected (exceedsJsonDepthLimit).
+// A value from an SSE event (STATE_SNAPSHOT, STATE_DELTA result,
+// ACTIVITY_SNAPSHOT, ACTIVITY_DELTA result) is rejected with a
+// Parse/ParseJsonError AgentError. State that the caller or a subscriber
+// supplies (withInitialState(), setState(), a subscriber mutation) is rejected
+// with a Validation/ValidationError AgentError (validateSuppliedStateDepth).
+
+/// The one depth rule. True when a value nested @p depth levels is past
+/// @p maxDepth. Every depth check in the SDK, including the parse-time bound,
+/// uses this predicate.
+constexpr bool exceedsJsonDepthLimit(size_t depth, size_t maxDepth) {
+    return depth > maxDepth;
+}
 
 /// Levels that an SSE event payload can need above the limit to carry a value
 /// at the limit. A snapshot adds one level (the event object). A patch adds
-/// three (the event object, the patch array and the operation) around a value
-/// that is itself at least one level inside the document, because a patch
-/// cannot replace the whole document: {"delta":[{"path":"/a","value":V}]}
-/// with V at limit - 1 levels is limit + 2 levels deep.
-constexpr size_t kEventEnvelopeDepth = 2;
+/// three (the event object, the patch array and the operation), and a patch
+/// can replace the whole document, because the path "/" names the root:
+/// {"delta":[{"op":"replace","path":"/","value":V}]} with V at the limit is
+/// limit + 3 levels deep.
+constexpr size_t kEventEnvelopeDepth = 3;
 
 /// Nesting depth limit for a whole SSE event payload when the values it carries
 /// are limited to @p valueDepthLimit. The payload limit only keeps parsing

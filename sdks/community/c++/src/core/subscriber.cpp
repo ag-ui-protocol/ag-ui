@@ -115,7 +115,7 @@ nlohmann::json applyPatchWithDepthLimit(const nlohmann::json& document, const nl
             enforceJsonNestingDepth(stateManager.currentState(), maxDepth, subject);
             continue;
         }
-        if (levels > maxDepth || jsonNestingDepth(*written) > maxDepth - levels) {
+        if (exceedsJsonDepthLimit(levels + jsonNestingDepth(*written), maxDepth)) {
             throwJsonNestingDepthExceeded(maxDepth, subject);
         }
     }

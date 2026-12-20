@@ -118,13 +118,13 @@ size_t jsonNestingDepth(const nlohmann::json& value) {
 }
 
 void enforceJsonNestingDepth(const nlohmann::json& value, size_t maxDepth, const std::string& subject) {
-    if (jsonNestingDepth(value) > maxDepth) {
+    if (exceedsJsonDepthLimit(jsonNestingDepth(value), maxDepth)) {
         throwJsonNestingDepthExceeded(maxDepth, subject);
     }
 }
 
 void validateSuppliedStateDepth(const nlohmann::json& state, size_t maxDepth, const std::string& source) {
-    if (jsonNestingDepth(state) > maxDepth) {
+    if (exceedsJsonDepthLimit(jsonNestingDepth(state), maxDepth)) {
         throw AGUI_ERROR(validation, ErrorCode::ValidationError,
                          "Agent state from " + source + " exceeds maximum JSON nesting depth of " +
                              std::to_string(maxDepth));
@@ -132,15 +132,15 @@ void validateSuppliedStateDepth(const nlohmann::json& state, size_t maxDepth, co
 }
 
 nlohmann::json parseJsonWithDepthLimit(const std::string& text, size_t maxDepth, const std::string& subject) {
-    // The callback sees the depth of the container about to open (0 for the
-    // top-level value), so `depth >= maxDepth` means the result would be
-    // nested deeper than maxDepth.
+    // The callback sees the number of containers already open around the one
+    // about to open (0 for the top-level value), so the result would be nested
+    // at least depth + 1 levels.
     struct DepthLimitExceeded {};
     const nlohmann::json::parser_callback_t depthGuard =
         [maxDepth](int depth, nlohmann::json::parse_event_t event, nlohmann::json&) {
             if ((event == nlohmann::json::parse_event_t::object_start ||
                  event == nlohmann::json::parse_event_t::array_start) &&
-                static_cast<size_t>(depth) >= maxDepth) {
+                exceedsJsonDepthLimit(static_cast<size_t>(depth) + 1, maxDepth)) {
                 throw DepthLimitExceeded{};
             }
             return true;
