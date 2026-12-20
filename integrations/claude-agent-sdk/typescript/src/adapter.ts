@@ -297,14 +297,16 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       // Start the deadline before any recovery store wait so a later run cannot
       // hang indefinitely behind an abandoned write from a previous run.
       const timeoutMs = this.config.queryTimeoutMs;
-      const deadline =
-        timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
-      const abortController = timeoutMs ? new AbortController() : undefined;
+      const timeoutEnabled = timeoutMs !== undefined && timeoutMs > 0;
+      const deadline = timeoutEnabled ? Date.now() + timeoutMs! : undefined;
+      const abortController = timeoutEnabled
+        ? new AbortController()
+        : undefined;
       if (abortController) {
         timeoutHandle = setTimeout(() => {
           runAbort.abort();
           abortController.abort();
-        }, timeoutMs);
+        }, timeoutMs!);
       }
       if (input.parentRunId) {
         console.debug(
@@ -620,7 +622,11 @@ export class ClaudeAgentAdapter extends AbstractAgent {
                     ).hookSpecificOutput?.permissionDecision === "defer"
                   ) {
                     try {
-                      recovery.observeHostDeferral(hookInput.tool_use_id);
+                      recovery.observeHostDeferral({
+                        id: hookInput.tool_use_id,
+                        name: hookInput.tool_name,
+                        input: hookInput.tool_input as Record<string, unknown>,
+                      });
                       recovery.observe(hookInput.session_id, profile);
                       await saveRecoveryBinding();
                     } catch (error) {

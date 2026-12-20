@@ -710,11 +710,29 @@ it("retains only host-deferred child calls on parent completion", () => {
   };
   const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
   run.observeChildTool(ordinary, "parent-agent");
-  run.observeHostDeferral(deferred.id);
+  run.observeHostDeferral(deferred);
   run.observeChildTool(deferred, "parent-agent");
   run.observe("native", "profile", {});
   expect(run.binding?.unsupportedPendingTools).toEqual([
     { ...deferred, parentToolUseId: "parent-agent" },
+  ]);
+  expect(run.binding?.pending).toBeUndefined();
+  expect(() => run.assertSupported()).toThrow(
+    "child deferral recovery is unsupported",
+  );
+});
+
+it("records a host-deferred child from hook identity before its assistant record", () => {
+  const deferred = {
+    id: "child-deferred",
+    name: "Read",
+    input: { file_path: "/deferred" },
+  };
+  const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
+  run.observeHostDeferral(deferred);
+  run.observe("native", "profile", {});
+  expect(run.binding?.unsupportedPendingTools).toEqual([
+    { ...deferred, parentToolUseId: "", deferredChild: true },
   ]);
   expect(run.binding?.pending).toBeUndefined();
   expect(() => run.assertSupported()).toThrow(
