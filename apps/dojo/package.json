@@ -97,7 +97,7 @@
     "diff": "^7.0.0",
     "embla-carousel-react": "^8.6.0",
     "express": "^4.21.2",
-    "fast-json-patch": "^3.1.1",
+    "fast-json-patch": "^3.2.0",
     "hono": "^4.11.4",
     "lucide-react": "^0.477.0",
     "maplibre-gl": "^5.0.0",
