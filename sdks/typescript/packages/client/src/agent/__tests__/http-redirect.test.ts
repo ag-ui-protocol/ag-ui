@@ -1,5 +1,5 @@
 import { createServer, IncomingMessage, Server, ServerResponse } from "node:http";
-import { AddressInfo } from "node:net";
+import { AddressInfo, Socket } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HttpAgent } from "../http";
 
@@ -168,6 +168,85 @@ describe("HttpAgent redirect handling", () => {
     expect(target!.requests).toHaveLength(1);
     expect(target!.requests[0].method).toBe("POST");
   });
+});
+
+describe("HttpAgent redirect connection release", () => {
+  let entry: TestServer | undefined;
+
+  afterEach(async () => {
+    await stopServer(entry);
+    entry = undefined;
+  });
+
+  // Larger than any socket or stream buffer, so the body cannot be read in
+  // full without a consumer, and the connection stays in use until it is
+  // cancelled.
+  const largeBody = "x".repeat(1 << 20);
+
+  function trackOpenSockets(server: Server): Set<Socket> {
+    const open = new Set<Socket>();
+    server.on("connection", (socket: Socket) => {
+      open.add(socket);
+      socket.on("close", () => open.delete(socket));
+    });
+    return open;
+  }
+
+  async function waitForOpenSocketsAtMost(open: Set<Socket>, limit: number): Promise<number> {
+    const deadline = Date.now() + 2000;
+    while (open.size > limit && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return open.size;
+  }
+
+  const cases: { name: string; location: (path: string) => string; error: RegExp }[] = [
+    {
+      name: "a refused cross-origin redirect",
+      location: () => "http://other.test/run",
+      error: /cross-origin redirect/i,
+    },
+    {
+      name: "too many same-origin redirects",
+      location: (path) => `${path}x`,
+      error: /too many redirects/i,
+    },
+  ];
+
+  for (const { name, location, error } of cases) {
+    it(`releases the connection of each redirect response after ${name}`, async () => {
+      entry = await startServer((req, res) => {
+        res.writeHead(307, {
+          Location: location(req.url ?? "/"),
+          "Content-Type": "text/plain",
+          "Content-Length": String(largeBody.length),
+        });
+        res.end(largeBody);
+      });
+      const open = trackOpenSockets(entry.server);
+
+      // Real fetch to the real server, keeping each response to check later.
+      const responses: Response[] = [];
+      const fetch = async (url: string, init: RequestInit) => {
+        const response = await globalThis.fetch(url, init);
+        responses.push(response);
+        return response;
+      };
+
+      const runs = 3;
+      for (let i = 0; i < runs; i++) {
+        const agent = new HttpAgent({ url: `${entry.origin}/run`, headers: credentials, fetch });
+        await expect(agent.runAgent({ runId: `r${i}` })).rejects.toThrow(error);
+      }
+
+      // Every redirect response's body was cancelled, the refused one included.
+      expect(responses.length).toBeGreaterThanOrEqual(runs);
+      expect(responses.filter((r) => !r.bodyUsed)).toHaveLength(0);
+      // A connection whose redirect body was cancelled is closed or reused.
+      // One left in use per run would keep `runs` sockets open.
+      expect(await waitForOpenSocketsAtMost(open, 1)).toBeLessThanOrEqual(1);
+    });
+  }
 });
 
 describe("HttpAgent redirect policy (scheme and port)", () => {

@@ -94,6 +94,9 @@ function resolveUrl(url: string): URL {
  * A redirect that keeps the body is refused if `init.body` cannot be sent
  * again (a stream or an async iterable). A redirect is also refused if its
  * Location is not a valid URL or carries credentials.
+ *
+ * The body of every redirect response that is not returned is cancelled, so
+ * its connection is released.
  */
 export async function fetchWithSameOriginRedirects(
   fetchFn: HttpAgentFetchFn,
@@ -106,64 +109,81 @@ export async function fetchWithSameOriginRedirects(
   for (let hops = 0; ; hops++) {
     const response = await fetchFn(current, currentInit);
 
-    // Browsers hide the status and Location of a redirect fetched with
-    // redirect: "manual", so the target cannot be checked: fail closed.
-    if (response.type === "opaqueredirect") {
-      throw new AGUIError(
-        `${current} answered with a redirect whose target cannot be inspected; ` +
-          `configure the final URL instead`,
-      );
-    }
-
-    const location = REDIRECT_STATUSES.has(response.status)
-      ? response.headers.get("location")
-      : null;
-    if (location === null) return response;
-
-    const from = resolveUrl(current);
     let to: URL;
+    let nextInit: RequestInit;
     try {
-      to = new URL(location, from);
-    } catch {
-      await response.body?.cancel().catch(() => {});
-      throw new AGUIError(
-        `Cannot follow a ${response.status} redirect from ${from.origin}: ` +
-          `its Location header is not a valid URL`,
-      );
-    }
-    if (!isAllowedRedirect(from, to)) {
-      throw new AGUIError(
-        `Refused cross-origin redirect from ${from.origin} to ${to.origin}; ` +
-          `configure the final URL instead`,
-      );
-    }
-    // fetch rejects a URL with userinfo; name only the origins, never the credentials.
-    if (to.username !== "" || to.password !== "") {
-      await response.body?.cancel().catch(() => {});
-      throw new AGUIError(
-        `Refused redirect from ${from.origin} to ${to.origin}: ` +
-          `the target URL contains credentials`,
-      );
-    }
-    if (hops >= MAX_SAME_ORIGIN_REDIRECTS) {
-      throw new AGUIError(
-        `Too many redirects (more than ${MAX_SAME_ORIGIN_REDIRECTS}) starting at ${url}`,
-      );
-    }
-    // A 307 or 308 sends the body again: never send a consumed body. A redirect
-    // that becomes a GET drops the body, so there is nothing to replay.
-    const nextInit = initForRedirect(response.status, currentInit);
-    if (!isReplayableBody(nextInit.body)) {
-      await response.body?.cancel().catch(() => {});
-      throw new AGUIError(
-        `Cannot follow a ${response.status} redirect from ${from.origin} to ${to.origin}: ` +
-          `the request body cannot be sent again; use a string, ArrayBuffer, Blob, ` +
-          `URLSearchParams or FormData body, or configure the final URL instead`,
-      );
+      // Browsers hide the status and Location of a redirect fetched with
+      // redirect: "manual", so the target cannot be checked: fail closed.
+      if (response.type === "opaqueredirect") {
+        throw new AGUIError(
+          `${current} answered with a redirect whose target cannot be inspected; ` +
+            `configure the final URL instead`,
+        );
+      }
+
+      const location = REDIRECT_STATUSES.has(response.status)
+        ? response.headers.get("location")
+        : null;
+      if (location === null) return response;
+
+      const from = resolveUrl(current);
+      try {
+        to = new URL(location, from);
+      } catch {
+        throw new AGUIError(
+          `Cannot follow a ${response.status} redirect from ${from.origin}: ` +
+            `its Location header is not a valid URL`,
+        );
+      }
+      if (!isAllowedRedirect(from, to)) {
+        throw new AGUIError(
+          `Refused cross-origin redirect from ${from.origin} to ${to.origin}; ` +
+            `configure the final URL instead`,
+        );
+      }
+      // fetch rejects a URL with userinfo; name only the origins, never the credentials.
+      if (to.username !== "" || to.password !== "") {
+        throw new AGUIError(
+          `Refused redirect from ${from.origin} to ${to.origin}: ` +
+            `the target URL contains credentials`,
+        );
+      }
+      if (hops >= MAX_SAME_ORIGIN_REDIRECTS) {
+        throw new AGUIError(
+          `Too many redirects (more than ${MAX_SAME_ORIGIN_REDIRECTS}) starting at ${url}`,
+        );
+      }
+      // A 307 or 308 sends the body again: never send a consumed body. A redirect
+      // that becomes a GET drops the body, so there is nothing to replay.
+      nextInit = initForRedirect(response.status, currentInit);
+      if (!isReplayableBody(nextInit.body)) {
+        throw new AGUIError(
+          `Cannot follow a ${response.status} redirect from ${from.origin} to ${to.origin}: ` +
+            `the request body cannot be sent again; use a string, ArrayBuffer, Blob, ` +
+            `URLSearchParams or FormData body, or configure the final URL instead`,
+        );
+      }
+    } catch (error) {
+      await discardBody(response);
+      throw error;
     }
 
-    await response.body?.cancel().catch(() => {});
+    await discardBody(response);
     current = to.href;
     currentInit = nextInit;
+  }
+}
+
+/**
+ * Cancels the body of a redirect response that will not be read, so the
+ * connection is released (in Node, returned to or dropped from the pool).
+ */
+async function discardBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch (error) {
+    // The caller goes on to throw or to send the next request either way;
+    // a failed cancel only means this connection may not be released.
+    console.warn("Failed to cancel HTTP redirect response body:", error);
   }
 }
