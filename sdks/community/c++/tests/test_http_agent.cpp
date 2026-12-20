@@ -2253,6 +2253,76 @@ TEST(HttpAgentDepthDeathTest, SetStateRejectsDeepStateBeforeCopyingIt) {
         "nesting depth of 64");
 }
 
+// RunAgentParams.state is a third way to supply state. runAgent() checks it
+// against the configured limit before it copies it into the run input, and
+// fails the run without sending a request.
+TEST(HttpAgentTest, RunAgentRejectsParamsStateNestedPastMaxDepth) {
+    auto mock = std::make_unique<MockHttpService>();
+    MockHttpService* mockPtr = mock.get();
+    auto agent = HttpAgent::builder().withUrl("http://mock-host/run").withMaxJsonDepth(10).build();
+    agent->setHttpService(std::move(mock));
+
+    RunAgentParams params;
+    params.state = nlohmann::json::parse(nestedArrays(11));
+    bool succeeded = false;
+    std::string error;
+    agent->runAgent(
+        params, [&](const RunAgentResult&) { succeeded = true; }, [&](const std::string& e) { error = e; });
+
+    EXPECT_FALSE(succeeded);
+    // fullMessage(): a debug build appends a stack trace after the message.
+    const std::string expected =
+        "[Validation] Code: 10001 - Agent state from RunAgentParams.state exceeds maximum JSON nesting depth of 10";
+    EXPECT_EQ(error.substr(0, expected.size()), expected) << error;
+    EXPECT_TRUE(mockPtr->lastSseRequest.url.empty()) << "a rejected run must not send a request";
+}
+
+TEST(HttpAgentTest, RunAgentParamsWithStateRejectsStatePastHardCap) {
+    RunAgentParams params;
+    expectSuppliedStateRejected(
+        [&] { params.withState(nlohmann::json::parse(nestedArrays(HttpAgent::kMaxAllowedJsonDepth + 1))); },
+        HttpAgent::kMaxAllowedJsonDepth, "RunAgentParams::withState()");
+    EXPECT_TRUE(params.state.is_null()) << "a rejected state must not be kept";
+}
+
+TEST(HttpAgentDepthDeathTest, RunAgentRejectsDeepParamsStateBeforeCopyingIt) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            auto mock = std::make_unique<MockHttpService>();
+            MockHttpService* mockPtr = mock.get();
+            auto agent = HttpAgent::builder().withUrl("http://mock-host/run").build();
+            agent->setHttpService(std::move(mock));
+            RunAgentParams params;
+            params.state = deepArraysValue(1000000);
+            std::string error = "none";
+            agent->runAgent(params, nullptr, [&](const std::string& e) { error = e; });
+            exitWithOutcome("outcome=" + std::string(mockPtr->lastSseRequest.url.empty() ? "unsent" : "sent") +
+                            " error=" + error);
+        },
+        ::testing::ExitedWithCode(0),
+        "outcome=unsent error=\\[Validation\\] Code: 10001 - Agent state from RunAgentParams.state exceeds "
+        "maximum JSON nesting depth of 64");
+}
+
+TEST(HttpAgentDepthDeathTest, RunAgentParamsWithStateRejectsDeepStateBeforeCopyingIt) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            const nlohmann::json deep = deepArraysValue(1000000);
+            RunAgentParams params;
+            try {
+                params.withState(deep);
+                exitWithOutcome("outcome=accepted");
+            } catch (const AgentError& e) {
+                exitWithOutcome("outcome=rejected message=" + e.message());
+            }
+        },
+        ::testing::ExitedWithCode(0),
+        "outcome=rejected message=Agent state from RunAgentParams::withState.. exceeds maximum JSON nesting "
+        "depth of 128");
+}
+
 // Returns a state of the given depth from onRunStarted, and a message list
 // alongside it, so a rejected mutation can be shown to change nothing.
 class DeepStateOnRunStartedSubscriber : public IAgentSubscriber {

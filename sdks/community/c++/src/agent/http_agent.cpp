@@ -199,6 +199,20 @@ void HttpAgent::cancelRun() {
 void HttpAgent::runAgent(const RunAgentParams& params, AgentSuccessCallback onSuccess, AgentErrorCallback onError) {
     Logger::info("Starting agent run");
 
+    // Checked before the state is copied into the run input: the copy itself
+    // recurses once per level. A rejected run sends no request.
+    try {
+        validateSuppliedStateDepth(params.state, m_maxJsonDepth, "RunAgentParams.state");
+    } catch (const AgentError& e) {
+        Logger::errorf("Rejected run state: ", e.what());
+        m_eventHandler->notifyRunFailed(e);
+        m_eventHandler->notifyRunFinalized();
+        if (onError) {
+            invokeErrorCallback(onError, e.fullMessage());
+        }
+        return;
+    }
+
     m_runErrorOccurred = false;
     m_runErrorMessage.clear();
     m_runError.reset();
