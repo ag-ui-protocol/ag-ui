@@ -21,6 +21,7 @@ import com.agui.community.core.tool.Tool;
 import com.agui.community.core.tool.ToolParameters;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -106,10 +107,10 @@ import reactor.core.publisher.Flux;
  * success, so an approval omitted from {@code resume} is never silently treated as
  * granted or abandoned. Rejecting rather than reissuing also keeps a partial resume
  * from discarding the answers it did carry: the consumer retries with the complete
- * coverage. (Only the most recent assistant turn is judged: a call followed by a later
- * assistant turn may already have been answered by a resume that leaves no tool
- * result, and a stateless producer cannot tell — the protocol asks nothing of it
- * there.)
+ * coverage. A resume entry that answers an interrupt-tool call is also emitted as that
+ * call's {@code TOOL_CALL_RESULT}, so the answer becomes a tool message in the
+ * conversation history and a later run can tell the answered call apart from a
+ * still-open one.
  *
  * <p>When state sharing is enabled (see {@link #builder(ChatClient)}), the agent
  * advertises an {@code update_state} tool and injects the current state into the
@@ -415,19 +416,16 @@ public final class SpringAiAgent implements Agent {
         Objects.requireNonNull(input, "input must not be null");
         boolean stateAvailable = shareState && Objects.nonNull(input.state());
 
-        // An interrupt-tool call in the trailing assistant turn that neither a tool
-        // result nor a resume entry answers is an interrupt this run can see is still
-        // open. The protocol forbids ending a run as success while such an interrupt
-        // stands unanswered, and forbids reading the omission as approval or
-        // abandonment. Reject the input before the run starts: reissuing a partial set
-        // would drop the answers the resume list did carry, so successive partial
-        // resumes could keep reopening calls that were already answered.
-        List<Interrupt> openInterrupts = findOpenInterrupts(input.messages(), input.resume());
-        if (!openInterrupts.isEmpty()) {
-            String interruptionIds = String.join(", ",
-                    openInterrupts.stream().map(Interrupt::id).toList());
+        // An interrupt-tool call in the history that neither a tool result nor a resume
+        // entry answers is an interrupt this run can see is still open. The protocol
+        // forbids ending a run as success while such an interrupt stands unanswered, and
+        // forbids reading the omission as approval or abandonment. Reject the input before
+        // the run starts: reissuing a partial set would drop the answers the resume list
+        // did carry, so successive partial resumes could keep reopening answered calls.
+        OpenInterrupts open = findOpenInterrupts(input.messages(), input.resume());
+        if (!open.ids().isEmpty()) {
             Flux<Event> rejected = Flux.<Event>just(new RunErrorEvent(
-                    "Unanswered interrupt(s) in the trailing assistant turn: " + interruptionIds
+                    "Unanswered interrupt(s) in the conversation history: " + String.join(", ", open.ids())
                             + ". Supply a resolved or cancelled resume entry, or a tool result, for each.",
                     "uncovered_interrupt", null, null));
             return JdkFlowAdapter.publisherToFlowPublisher(rejected);
@@ -491,6 +489,7 @@ public final class SpringAiAgent implements Agent {
                         stateAvailable
                                 ? Flux.<Event>just(new StateSnapshotEvent(input.state()))
                                 : Flux.<Event>empty(),
+                        resumeResultEvents(open.answered(), produced),
                         runTurn(baseMessages, advertised, backendToolNames, effectiveBackendTools,
                                 stateToolName, emitDeltas, input.state(), 0, outcome, produced),
                         Flux.<Event>defer(() -> Objects.nonNull(produced)
@@ -635,55 +634,86 @@ public final class SpringAiAgent implements Agent {
     }
 
     /**
-     * The interrupt-tool calls in the most recent assistant turn that no tool result
-     * message and no {@code resume} entry answers. These are interrupts the run can
-     * see are still open from the history alone.
+     * The interrupt-tool calls the conversation history leaves unanswered — no tool
+     * result message and no {@code resume} entry answers them — plus the resume entries
+     * that did answer one. These are the interrupts the run can see are still open from
+     * the history alone.
      *
-     * <p>Only the trailing assistant turn is judged. A call followed by a later
-     * assistant turn is ambiguous: the run that produced that turn may have answered
-     * the call via {@code resume}, which leaves no tool result message behind, and a
-     * stateless producer cannot tell those apart — the protocol asks nothing of it in
-     * that case. A trailing call with no answer is unambiguous.
+     * <p>Results are paired with calls in order, per tool-call id, so a result that
+     * answered an earlier turn cannot mask a later call that reuses the same id
+     * (providers reuse ids such as {@code call_0}).
      */
-    private List<Interrupt> findOpenInterrupts(List<Message> messages, List<Resume> resume) {
+    private OpenInterrupts findOpenInterrupts(List<Message> messages, List<Resume> resume) {
         if (interruptToolNames.isEmpty() || Objects.isNull(messages) || messages.isEmpty()) {
-            return List.of();
+            return new OpenInterrupts(List.of(), List.of());
         }
-        int lastAssistantIndex = -1;
-        List<com.agui.community.core.message.ToolCall> calls = new ArrayList<>();
-        for (int i = messages.size() - 1; i >= 0; i--) {
-            if (messages.get(i) instanceof com.agui.community.core.message.AssistantMessage assistant) {
-                lastAssistantIndex = i;
-                if (Objects.nonNull(assistant.toolCalls())) {
-                    calls.addAll(assistant.toolCalls());
+        Map<String, Integer> outstanding = new LinkedHashMap<>();
+        List<String> order = new ArrayList<>();
+        for (Message message : messages) {
+            if (message instanceof com.agui.community.core.message.AssistantMessage assistant) {
+                if (Objects.isNull(assistant.toolCalls())) {
+                    continue;
                 }
-                break;
+                for (com.agui.community.core.message.ToolCall call : assistant.toolCalls()) {
+                    com.agui.community.core.message.FunctionCall function = call.function();
+                    String name = Objects.nonNull(function) ? function.name() : "";
+                    if (!interruptToolNames.contains(name)) {
+                        continue;
+                    }
+                    if (!outstanding.containsKey(call.id())) {
+                        order.add(call.id());
+                    }
+                    outstanding.merge(call.id(), 1, Integer::sum);
+                }
+            } else if (message instanceof com.agui.community.core.message.ToolMessage toolMessage) {
+                if (outstanding.getOrDefault(toolMessage.toolCallId(), 0) > 0) {
+                    outstanding.merge(toolMessage.toolCallId(), -1, Integer::sum);
+                }
             }
         }
-        Set<String> answered = new LinkedHashSet<>();
+        // Both resolved and cancelled resume entries answer the interrupt explicitly.
+        List<Resume> answered = new ArrayList<>();
         for (Resume entry : resume) {
-            // Both resolved and cancelled entries answer the interrupt explicitly.
-            answered.add(entry.interruptId());
-        }
-        // Only a tool result after the trailing assistant turn can answer its calls; an
-        // earlier result may carry a reused id (providers reuse ids such as `call_0`).
-        for (int i = lastAssistantIndex + 1; i < messages.size(); i++) {
-            if (messages.get(i) instanceof com.agui.community.core.message.ToolMessage toolMessage) {
-                answered.add(toolMessage.toolCallId());
+            if (outstanding.getOrDefault(entry.interruptId(), 0) > 0) {
+                outstanding.merge(entry.interruptId(), -1, Integer::sum);
+                answered.add(entry);
             }
         }
-        List<Interrupt> open = new ArrayList<>();
-        Set<String> seen = new LinkedHashSet<>();
-        for (com.agui.community.core.message.ToolCall call : calls) {
-            com.agui.community.core.message.FunctionCall function = call.function();
-            String name = Objects.nonNull(function) ? function.name() : "";
-            if (!interruptToolNames.contains(name) || answered.contains(call.id()) || !seen.add(call.id())) {
-                continue;
+        List<String> open = new ArrayList<>();
+        for (String id : order) {
+            if (outstanding.getOrDefault(id, 0) > 0) {
+                open.add(id);
             }
-            String arguments = Objects.nonNull(function) ? function.arguments() : "";
-            open.add(toInterrupt(call.id(), name, arguments));
         }
-        return open;
+        return new OpenInterrupts(List.copyOf(open), List.copyOf(answered));
+    }
+
+    /** The interrupt ids the history leaves open, and the resume entries that answered one. */
+    private record OpenInterrupts(List<String> ids, List<Resume> answered) {
+    }
+
+    /**
+     * Emits a {@code TOOL_CALL_RESULT} for each resume entry that answered an interrupt
+     * tool call, so the answer becomes a tool message in the conversation history. That
+     * leaves evidence of the answered call for a later run, which can then tell it apart
+     * from a still-open one.
+     */
+    private Flux<Event> resumeResultEvents(List<Resume> answers, List<Message> produced) {
+        if (answers.isEmpty()) {
+            return Flux.empty();
+        }
+        List<Event> events = new ArrayList<>();
+        for (Resume entry : answers) {
+            String messageId = messageIdGenerator.get();
+            String content = resumeContent(entry);
+            events.add(new ToolCallResultEvent(
+                    messageId, entry.interruptId(), content, Role.TOOL, null, null));
+            if (Objects.nonNull(produced)) {
+                produced.add(new com.agui.community.core.message.ToolMessage(
+                        messageId, content, entry.interruptId()));
+            }
+        }
+        return Flux.fromIterable(events);
     }
 
     /**

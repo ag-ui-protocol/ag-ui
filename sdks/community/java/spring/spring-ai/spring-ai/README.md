@@ -86,10 +86,9 @@ entry — the agent does not call the model: it rejects the run before it starts
 `RUN_ERROR` naming the still-open interrupts, so an approval omitted from `resume` is
 never read as granted or abandoned. Partial resumes are rejected for the same reason:
 reissuing only the uncovered calls would discard the answers the list did carry, so
-the consumer retries with complete coverage. Only the most recent assistant turn is
-judged: a call followed by a later assistant turn may already have been answered by a
-resume that leaves no tool result behind, which a stateless adapter cannot tell, so
-that case is left to the model.
+the consumer retries with complete coverage. An answered interrupt-tool call is also
+emitted as that call's `TOOL_CALL_RESULT`, so the answer becomes a tool message in the
+conversation history and a later run does not mistake the call for open.
 
 **Generative UI**: each `TOOL_CALL_RESULT` is emitted as its **own** conversation
 message — a fresh `messageId` (distinct from the assistant turn that made the call)
