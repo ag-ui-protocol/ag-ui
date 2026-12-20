@@ -78,6 +78,16 @@ reconstructs these as Spring AI `AssistantMessage` (carrying the `ToolCall`s) an
 `ToolResponseMessage` — so the model sees that a client tool it requested has
 already run and responds, instead of re-issuing the same call every turn.
 
+**Interrupts and resume**: an interrupt tool (`SpringAiAgent.builder(client).interruptTools(...)`)
+pauses the run with an `InterruptOutcome`, and the human's answer comes back on the
+next run through `RunAgentInput.resume()`. When the history a run is given already
+carries an interrupt-tool call that nothing answers — no tool result and no `resume`
+entry — the agent does not call the model. It reissues the still-open interrupt as
+the run's outcome, so an approval omitted from `resume` is never read as granted or
+abandoned. Only the most recent assistant turn is judged: a call followed by a later
+assistant turn may already have been answered by a resume that leaves no tool result
+behind, which a stateless adapter cannot tell, so that case is left to the model.
+
 **Generative UI**: each `TOOL_CALL_RESULT` is emitted as its **own** conversation
 message — a fresh `messageId` (distinct from the assistant turn that made the call)
 with `role: tool`. Front ends such as CopilotKit key messages by id, so reusing the

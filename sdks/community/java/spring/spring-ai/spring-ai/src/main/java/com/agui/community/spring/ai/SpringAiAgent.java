@@ -99,6 +99,15 @@ import reactor.core.publisher.Flux;
  * {@link Builder#interruptTools(java.util.List)}) are advertised but never executed;
  * a call to one always pauses the run this way, whatever the flag.
  *
+ * <p>If the history the run is given already carries an interrupt-tool call that
+ * nothing answers — no tool result and no {@link RunAgentInput#resume() resume} entry —
+ * the run does not call the model. It reissues the still-open interrupt as the run's
+ * outcome instead of finishing as success, so an approval omitted from {@code resume}
+ * is never silently treated as granted or abandoned. (Only the most recent assistant
+ * turn is judged: a call followed by a later assistant turn may already have been
+ * answered by a resume that leaves no tool result, and a stateless producer cannot
+ * tell — the protocol asks nothing of it there.)
+ *
  * <p>When state sharing is enabled (see {@link #builder(ChatClient)}), the agent
  * advertises an {@code update_state} tool and injects the current state into the
  * prompt; the model's calls to that tool are intercepted and emitted as state
@@ -403,6 +412,25 @@ public final class SpringAiAgent implements Agent {
         Objects.requireNonNull(input, "input must not be null");
         boolean stateAvailable = shareState && Objects.nonNull(input.state());
 
+        // An interrupt-tool call in the trailing assistant turn that neither a tool
+        // result nor a resume entry answers is an interrupt this run can see is still
+        // open. The protocol forbids ending a run as success while such an interrupt
+        // stands unanswered, and forbids reading the omission as approval or
+        // abandonment; so do not run the model — reissue the still-open interrupts for
+        // the consumer to answer.
+        List<Interrupt> openInterrupts = findOpenInterrupts(input.messages(), input.resume());
+        if (!openInterrupts.isEmpty()) {
+            InterruptOutcome reissued = new InterruptOutcome(openInterrupts);
+            Flux<Event> events = Flux.<Event>defer(() -> Flux.concat(
+                    Flux.<Event>just(new RunStartedEvent(input.threadId(), input.runId())),
+                    stateAvailable
+                            ? Flux.<Event>just(new StateSnapshotEvent(input.state()))
+                            : Flux.<Event>empty(),
+                    Flux.<Event>just(new RunFinishedEvent(
+                            input.threadId(), input.runId(), reissued, null, null, null))));
+            return JdkFlowAdapter.publisherToFlowPublisher(events);
+        }
+
         List<org.springframework.ai.chat.messages.Message> baseMessages =
                 toSpringAiMessages(input.messages());
         // Fold any human-in-the-loop answers to the previous run's interrupts back in as
@@ -605,6 +633,58 @@ public final class SpringAiAgent implements Agent {
     }
 
     /**
+     * The interrupt-tool calls in the most recent assistant turn that no tool result
+     * message and no {@code resume} entry answers. These are interrupts the run can
+     * see are still open from the history alone.
+     *
+     * <p>Only the trailing assistant turn is judged. A call followed by a later
+     * assistant turn is ambiguous: the run that produced that turn may have answered
+     * the call via {@code resume}, which leaves no tool result message behind, and a
+     * stateless producer cannot tell those apart — the protocol asks nothing of it in
+     * that case. A trailing call with no answer is unambiguous.
+     */
+    private List<Interrupt> findOpenInterrupts(List<Message> messages, List<Resume> resume) {
+        if (interruptToolNames.isEmpty() || Objects.isNull(messages) || messages.isEmpty()) {
+            return List.of();
+        }
+        int lastAssistantIndex = -1;
+        List<com.agui.community.core.message.ToolCall> calls = new ArrayList<>();
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            if (messages.get(i) instanceof com.agui.community.core.message.AssistantMessage assistant) {
+                lastAssistantIndex = i;
+                if (Objects.nonNull(assistant.toolCalls())) {
+                    calls.addAll(assistant.toolCalls());
+                }
+                break;
+            }
+        }
+        Set<String> answered = new LinkedHashSet<>();
+        for (Resume entry : resume) {
+            // Both resolved and cancelled entries answer the interrupt explicitly.
+            answered.add(entry.interruptId());
+        }
+        // Only a tool result after the trailing assistant turn can answer its calls; an
+        // earlier result may carry a reused id (providers reuse ids such as `call_0`).
+        for (int i = lastAssistantIndex + 1; i < messages.size(); i++) {
+            if (messages.get(i) instanceof com.agui.community.core.message.ToolMessage toolMessage) {
+                answered.add(toolMessage.toolCallId());
+            }
+        }
+        List<Interrupt> open = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+        for (com.agui.community.core.message.ToolCall call : calls) {
+            com.agui.community.core.message.FunctionCall function = call.function();
+            String name = Objects.nonNull(function) ? function.name() : "";
+            if (!interruptToolNames.contains(name) || answered.contains(call.id()) || !seen.add(call.id())) {
+                continue;
+            }
+            String arguments = Objects.nonNull(function) ? function.arguments() : "";
+            open.add(toInterrupt(call.id(), name, arguments));
+        }
+        return open;
+    }
+
+    /**
      * Records an interrupt outcome for the pending calls that paused the run. Emitted when
      * interrupt outcomes are enabled, or whenever a backend interrupt tool is among them
      * (interrupt tools always interrupt).
@@ -623,11 +703,15 @@ public final class SpringAiAgent implements Agent {
 
     private Interrupt toInterrupt(AssistantMessage.ToolCall call) {
         String arguments = Objects.nonNull(call.arguments()) ? call.arguments() : "";
-        boolean isInterruptTool = interruptToolNames.contains(call.name());
+        return toInterrupt(call.id(), call.name(), arguments);
+    }
+
+    private Interrupt toInterrupt(String callId, String callName, String arguments) {
+        boolean isInterruptTool = interruptToolNames.contains(callName);
         String reason = isInterruptTool ? "input_required" : "tool_call";
-        Object responseSchema = isInterruptTool ? interruptToolSchemas.get(call.name()) : null;
-        return new Interrupt(call.id(), reason, call.name(), call.id(), responseSchema, null,
-                Map.of("toolName", call.name(), "arguments", arguments));
+        Object responseSchema = isInterruptTool ? interruptToolSchemas.get(callName) : null;
+        return new Interrupt(callId, reason, callName, callId, responseSchema, null,
+                Map.of("toolName", callName, "arguments", arguments));
     }
 
     /**
