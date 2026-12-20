@@ -23,11 +23,9 @@ import {
 } from "@ag-ui/client";
 import { Observable, type Subscriber } from "rxjs";
 import type { AgentCapabilities } from "@ag-ui/core";
+import { globalFetch } from "./global-fetch";
 
 const IAM_TOKEN_URL = "https://iam.cloud.ibm.com/identity/token";
-
-// Resolved at call time, so a replaced global fetch still applies.
-const globalFetch = (url: string, init: RequestInit) => fetch(url, init);
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_BUFFER_SIZE = 1024 * 1024; // 1MB
 const DEFAULT_MAX_THREADS = 5_000;
