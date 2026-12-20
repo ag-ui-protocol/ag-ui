@@ -160,6 +160,60 @@ describe("HttpAgent redirect handling", () => {
     expect(entry.requests).toHaveLength(6);
   });
 
+  describe("with a fetch that does not honor redirect: manual", () => {
+    // Wraps the real fetch but drops `redirect`, as some custom fetch
+    // implementations and wrappers do; the real fetch then follows redirects.
+    const followingFetch = (url: string, init: RequestInit) => {
+      const { redirect: _dropped, ...rest } = init;
+      return globalThis.fetch(url, rest);
+    };
+
+    for (const status of [302, 307]) {
+      it(`fails the run and returns no data after a ${status} to another origin`, async () => {
+        entry = await startServer((_req, res) => {
+          res.writeHead(status, { Location: `${target!.origin}/run` });
+          res.end();
+        });
+        const events: string[] = [];
+        const agent = new HttpAgent({
+          url: `${entry.origin}/run`,
+          headers: credentials,
+          fetch: followingFetch,
+        });
+
+        const run = agent.runAgent(
+          { runId: "r1" },
+          {
+            onEvent: ({ event }) => {
+              events.push(event.type);
+            },
+          },
+        );
+        await expect(run).rejects.toThrow(/cross-origin redirect/i);
+        await expect(run).rejects.toThrow(target!.origin);
+        expect(events).toEqual([]);
+      });
+    }
+
+    it("fails the run when fetch followed a same-origin redirect itself", async () => {
+      entry = await startServer((req, res) => {
+        if (req.url === "/start") {
+          res.writeHead(307, { Location: "/run" });
+          res.end();
+          return;
+        }
+        sendSse(res);
+      });
+      const agent = new HttpAgent({
+        url: `${entry.origin}/start`,
+        headers: credentials,
+        fetch: followingFetch,
+      });
+
+      await expect(agent.runAgent({ runId: "r1" })).rejects.toThrow(/ignored redirect: "manual"/);
+    });
+  });
+
   it("still completes a run when the server does not redirect", async () => {
     const agent = new HttpAgent({ url: `${target!.origin}/run`, headers: credentials });
 
@@ -314,6 +368,55 @@ describe("HttpAgent redirect policy (scheme and port)", () => {
       await expect(agent.runAgent({ runId: "r1" })).rejects.toThrow(
         "from http://agent.test to http://other.test",
       );
+      expect(calls).toHaveLength(1);
+    });
+  });
+
+  describe("in a browser window", () => {
+    function opaqueRedirect() {
+      // What a browser returns for redirect: "manual".
+      const opaque = new Response(null, { status: 200 });
+      Object.defineProperty(opaque, "type", { value: "opaqueredirect" });
+      Object.defineProperty(opaque, "status", { value: 0 });
+      Object.defineProperty(opaque, "ok", { value: false });
+      return opaque;
+    }
+
+    function browserFetch() {
+      const calls: { url: string; init: RequestInit }[] = [];
+      const fetch = async (url: string, init: RequestInit) => {
+        calls.push({ url, init });
+        if (init.redirect === "manual") return opaqueRedirect();
+        return new Response(sseBody, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      };
+      return { calls, fetch };
+    }
+
+    beforeEach(() => {
+      vi.stubGlobal("document", {});
+      vi.stubGlobal("location", { href: "http://agent.test/app/", origin: "http://agent.test" });
+    });
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it("lets the browser follow a redirect on the page's origin in same-origin mode", async () => {
+      const { calls, fetch } = browserFetch();
+      const agent = new HttpAgent({ url: "/run", fetch });
+      await agent.runAgent({ runId: "r1" });
+      expect(calls.map((c) => [c.url, c.init.redirect, c.init.mode])).toEqual([
+        ["/run", "manual", undefined],
+        ["http://agent.test/run", "follow", "same-origin"],
+      ]);
+    });
+
+    it("still fails closed on an opaque redirect from another origin than the page", async () => {
+      const { calls, fetch } = browserFetch();
+      const agent = new HttpAgent({ url: "http://other.test/run", fetch });
+      await expect(agent.runAgent({ runId: "r1" })).rejects.toThrow(/cannot be inspected/);
       expect(calls).toHaveLength(1);
     });
   });
