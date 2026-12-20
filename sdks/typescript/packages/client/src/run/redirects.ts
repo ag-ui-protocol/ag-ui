@@ -44,6 +44,15 @@ function resolveUrl(url: string): URL {
  * reaches the new location. So does a redirect whose target cannot be read
  * (a browser's opaque redirect).
  *
+ * The caller's `init.redirect` is honored where it is stricter than this
+ * policy:
+ * - "error": passed to fetch unchanged, so no redirect is followed and fetch
+ *   rejects on one.
+ * - "manual": passed to fetch unchanged, and the 3xx response (or a browser's
+ *   opaque redirect) is returned to the caller untouched, which is what
+ *   "manual" means in Fetch. Nothing is followed.
+ * - "follow" or unset: replaced by the same-origin handling above.
+ *
  * `init.body` must be replayable (a string or similar), as it may be sent again.
  */
 export async function fetchWithSameOriginRedirects(
@@ -51,6 +60,10 @@ export async function fetchWithSameOriginRedirects(
   url: string,
   init: RequestInit,
 ): Promise<Response> {
+  if (init.redirect === "error" || init.redirect === "manual") {
+    return fetchFn(url, init);
+  }
+
   const manualInit: RequestInit = { ...init, redirect: "manual" };
   let current = url;
 
