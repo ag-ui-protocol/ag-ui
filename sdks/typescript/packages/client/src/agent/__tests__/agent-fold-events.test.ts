@@ -818,4 +818,48 @@ describe("AbstractAgent.foldEvents", () => {
     expect(foldAgent.isRunning).toBe(false);
     expect(foldFinalized).toHaveBeenCalledTimes(1);
   });
+
+  it("does not wait on an earlier open stream when a newer run detaches during onRunInitialized", async () => {
+    const overlapAgent = new EmptyRunAgent({ threadId: "t-overlap", debug: false });
+    let closeFirstStream!: () => void;
+    let firstSubscribed!: () => void;
+    const firstSubscribedPromise = new Promise<void>((resolve) => {
+      firstSubscribed = resolve;
+    });
+
+    const firstStream = new Observable<BaseEvent>((subscriber) => {
+      subscriber.next(runStarted("run-a"));
+      closeFirstStream = () => {
+        subscriber.next(runFinished("run-a"));
+        subscriber.complete();
+      };
+      firstSubscribed();
+    });
+
+    const firstFoldPromise = overlapAgent.foldEvents(firstStream);
+    await firstSubscribedPromise;
+
+    const secondSubscribed = vi.fn();
+    const secondStream = new Observable<BaseEvent>(() => {
+      secondSubscribed();
+    });
+
+    await expect(
+      Promise.race([
+        overlapAgent.foldEvents(secondStream, {
+          onRunInitialized: async ({ agent }) => {
+            await agent.detachActiveRun();
+          },
+        }),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("timed out waiting on first stream")), 100),
+        ),
+      ]),
+    ).resolves.toEqual({ result: undefined, newMessages: [] });
+    expect(secondSubscribed).not.toHaveBeenCalled();
+
+    closeFirstStream();
+    await expect(firstFoldPromise).resolves.toEqual({ result: undefined, newMessages: [] });
+    expect(overlapAgent.isRunning).toBe(false);
+  });
 });

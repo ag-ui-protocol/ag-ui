@@ -555,6 +555,7 @@ export abstract class AbstractAgent {
       // detachActiveRun() does not deadlock waiting on its own completion.
       detach$ = new Subject<void>();
       this.activeRunDetach$ = detach$;
+      this.activeRunCompletionPromise = undefined;
       detachSub = detach$.subscribe(() => {
         detached = true;
       });
