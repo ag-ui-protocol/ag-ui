@@ -55,15 +55,18 @@ add_executable(test_agent_error test_agent_error.cpp)
 target_link_libraries(test_agent_error PRIVATE ag-ui GTest::gtest GTest::gtest_main)
 add_test(NAME AgentErrorTests COMMAND test_agent_error)
 
-# Test 12: Redirect handling against real loopback HTTP servers
-add_executable(test_redirects test_redirects.cpp)
-target_link_libraries(test_redirects PRIVATE ag-ui GTest::gtest GTest::gtest_main Threads::Threads)
-add_test(NAME RedirectTests COMMAND test_redirects)
+# Test 12: Redirect handling against real loopback HTTP servers.
+# The test server uses POSIX sockets, so the target is built only on non-Windows platforms.
+if(NOT WIN32)
+    add_executable(test_redirects test_redirects.cpp)
+    target_link_libraries(test_redirects PRIVATE ag-ui GTest::gtest GTest::gtest_main Threads::Threads)
+    add_test(NAME RedirectTests COMMAND test_redirects)
 
-set_tests_properties(RedirectTests PROPERTIES
-    TIMEOUT 60
-    LABELS "integration;http;redirect"
-)
+    set_tests_properties(RedirectTests PROPERTIES
+        TIMEOUT 60
+        LABELS "integration;http;redirect"
+    )
+endif()
 
 set_tests_properties(EventParserTests PROPERTIES
     TIMEOUT 30
@@ -134,3 +137,8 @@ message(STATUS "  test_activity_events: Activity events (ACTIVITY_SNAPSHOT/ACTIV
 message(STATUS "  test_event_verifier: Event sequence verifier tests")
 message(STATUS "  test_event_parser: Event parser round-trip tests for all 27 event types")
 message(STATUS "  test_agent_error: AgentError class unit tests")
+if(NOT WIN32)
+    message(STATUS "  test_redirects: Redirect handling against loopback HTTP servers")
+else()
+    message(STATUS "  test_redirects: skipped (needs POSIX sockets, not available on Windows)")
+endif()
