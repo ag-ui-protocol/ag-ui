@@ -1436,6 +1436,25 @@ TEST(EventHandlerTest, StateDeltaRejectsOperationPastLimitThatALaterOperationUnd
     }
 }
 
+TEST(EventHandlerTest, StateDeltaMeasuresCopyOfAncestorAsWritten) {
+    // Copying the root to "/p/q/r/s/t" first creates the objects p..s in the
+    // root, so the copy holds them too: the written value has depth 5, not
+    // the depth 1 the root had before the operation, and the state reaches 10.
+    const nlohmann::json initial = {{"counter", 0}};
+    EventHandler handler({}, initial, {});
+    handler.setMaxJsonDepth(kSmallDepthLimit);
+    auto event = std::make_unique<StateDeltaEvent>();
+    event->delta = nlohmann::json::array({{{"op", "copy"}, {"from", ""}, {"path", "/p/q/r/s/t"}},
+                                          {{"op", "remove"}, {"path", "/p"}}});
+    try {
+        handler.handleEvent(std::move(event));
+        ADD_FAILURE() << "delta was accepted";
+    } catch (const AgentError& e) {
+        expectSmallLimitDepthError(e, "Agent state after STATE_DELTA");
+    }
+    EXPECT_EQ(handler.state(), initial);
+}
+
 TEST(EventHandlerTest, StateDeltaKeepsStateWhenALaterOperationFails) {
     const nlohmann::json initial = depthTestState();
     EventHandler handler({}, initial, {});
