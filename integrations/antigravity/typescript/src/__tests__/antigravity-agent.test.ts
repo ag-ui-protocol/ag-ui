@@ -202,4 +202,17 @@ describe("AntigravityAgent fetch and URL resolution", () => {
       /not absolute and there is no document origin/,
     );
   });
+
+  it("pins redirect mode to error on capabilities requests", async () => {
+    const fetchMock = stubFetch({ ok: true, json: async () => ({}) });
+    const agent = new AntigravityAgent({
+      url: "https://api.example.com/agentic_chat",
+      headers: { Authorization: "Bearer secret-token" },
+    });
+
+    await agent.getCapabilities();
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0][1]?.redirect).toBe("error");
+  });
 });

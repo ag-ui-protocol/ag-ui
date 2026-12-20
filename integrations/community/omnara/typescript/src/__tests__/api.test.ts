@@ -162,3 +162,38 @@ describe("backlog", () => {
     expect(backlog.at(-1)?.input_idempotency_key).toBe("agui:u-1");
   });
 });
+
+describe("redirect protection", () => {
+  it("pins redirect mode to error on API and event stream calls", async () => {
+    const controller = new AbortController();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.includes("/events/stream")) {
+        controller.abort();
+        throw new Error("stop-after-capture");
+      }
+      return new Response(JSON.stringify({ data: [], next_cursor: null }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const api = createOmnaraApi({
+      apiKey: "secret-key",
+      orgId: id("org"),
+      projectId: id("proj"),
+    });
+
+    await api.getProfile("missing").catch(() => undefined);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][1]?.redirect).toBe("error");
+
+    const stream = api.stream(id("agt"), 0, controller.signal, () => undefined);
+    const iterator = stream[Symbol.asyncIterator]();
+    await iterator.next().catch(() => undefined);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][1]?.redirect).toBe("error");
+  });
+});

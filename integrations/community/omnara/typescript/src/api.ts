@@ -131,12 +131,14 @@ export function createOmnaraApi(options: {
     // Every call is bounded, except the event stream, which is meant to stay open.
     fetch: (input, init) => {
       const url = input instanceof Request ? input.url : String(input);
-      if (url.includes("/events/stream")) return fetch(input, init);
+      // Refuse redirects so bearer auth headers are never forwarded to a redirect target.
+      if (url.includes("/events/stream"))
+        return fetch(input, { ...init, redirect: "error" });
       const timeout = AbortSignal.timeout(CALL_TIMEOUT_MS);
       const signal = init?.signal
         ? AbortSignal.any([init.signal, timeout])
         : timeout;
-      return fetch(input, { ...init, signal });
+      return fetch(input, { ...init, signal, redirect: "error" });
     },
   });
   const project = { orgID: options.orgId, projectID: options.projectId };
