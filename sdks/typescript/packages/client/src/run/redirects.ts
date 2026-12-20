@@ -127,12 +127,25 @@ function originForMessage(url: string): string {
  *
  * The body of every redirect response that is not returned is cancelled, so
  * its connection is released.
+ *
+ * The caller's `init.redirect` is honored where it is stricter than this
+ * policy:
+ * - "error": passed to fetch unchanged, so no redirect is followed and fetch
+ *   rejects on one.
+ * - "manual": passed to fetch unchanged, and the 3xx response (or a browser's
+ *   opaque redirect) is returned to the caller untouched, which is what
+ *   "manual" means in Fetch. Nothing is followed.
+ * - "follow" or unset: replaced by the same-origin handling above.
  */
 export async function fetchWithSameOriginRedirects(
   fetchFn: HttpAgentFetchFn,
   url: string,
   init: RequestInit,
 ): Promise<Response> {
+  if (init.redirect === "error" || init.redirect === "manual") {
+    return fetchFn(url, init);
+  }
+
   let currentInit: RequestInit = { ...init, redirect: "manual" };
   let current = url;
 

@@ -67,7 +67,8 @@ export class HttpAgent extends AbstractAgent {
   /**
    * Sends a request that carries this agent's credentials, through
    * `this.fetch`, following redirects only within the request's origin (see
-   * fetchWithSameOriginRedirects). Subclasses that send their own requests
+   * fetchWithSameOriginRedirects). An `init.redirect` of "error" or "manual"
+   * is kept and nothing is followed. Subclasses that send their own requests
    * (another run URL, capability discovery) use this instead of fetch.
    */
   protected fetchSameOrigin(url: string, init: RequestInit): Promise<Response> {
