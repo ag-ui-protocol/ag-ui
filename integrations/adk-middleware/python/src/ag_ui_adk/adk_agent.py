@@ -3379,13 +3379,15 @@ class ADKAgent:
                 # Check if there's an existing execution for this thread+user and wait for it
                 existing_execution = self._active_executions.get(exec_key)
 
-            # If there was an existing execution, wait for it to complete
+            # If there was an existing execution, wait for it to complete without
+            # propagating its cancellation/error or forwarding cancellation to it.
             if existing_execution and not existing_execution.is_complete:
                 logger.debug(f"Waiting for existing execution to complete for thread {input.thread_id}")
-                try:
-                    await existing_execution.task
-                except Exception as e:
-                    logger.debug(f"Previous execution completed with error: {e}")
+                await asyncio.wait({existing_execution.task})
+                if existing_execution.task.cancelled():
+                    logger.debug(f"Previous execution was cancelled for thread {input.thread_id}")
+                elif (exc := existing_execution.task.exception()) is not None:
+                    logger.debug(f"Previous execution completed with error: {exc}")
             
             # Start background execution
             execution = await self._start_background_execution(
