@@ -1368,6 +1368,126 @@ it.each(["assistant-first", "hook-first"] as const)(
   },
 );
 
+it("retains a host-deferred child across a later parent batch checkpoint", async () => {
+  let saved: SessionBinding | undefined;
+  const child = {
+    id: "child-deferred",
+    name: "Read",
+    input: { file_path: "/deferred" },
+  };
+  const parents = [0, 1].map((n) => ({
+    id: `parent-question-${n}`,
+    name: "AskUserQuestion",
+    input: { question: `question-${n}` },
+  }));
+  const hostHook: HookCallback = async (hookInput) =>
+    hookInput.hook_event_name === "PreToolUse" &&
+    hookInput.tool_use_id === child.id
+      ? {
+          hookSpecificOutput: {
+            hookEventName: "PreToolUse",
+            permissionDecision: "defer",
+          },
+        }
+      : {};
+  let ready!: () => void;
+  let closed!: () => void;
+  const hooksDone = new Promise<void>((resolve) => {
+    ready = resolve;
+  });
+  const finish = new Promise<void>((resolve) => {
+    closed = resolve;
+  });
+  sdk.query.mockImplementation(({ options }) =>
+    Object.assign(
+      (async function* () {
+        yield {
+          type: "system",
+          subtype: "init",
+          session_id: "original-session",
+        };
+        yield {
+          type: "assistant",
+          uuid: "child-message",
+          session_id: "original-session",
+          parent_tool_use_id: "parent-agent",
+          message: {
+            id: "child-message",
+            content: [{ type: "tool_use", ...child }],
+          },
+        };
+        const runHooks = async (call: {
+          id: string;
+          name: string;
+          input: Record<string, unknown>;
+        }) => {
+          for (const matcher of options.hooks.PreToolUse)
+            for (const hook of matcher.hooks)
+              await hook(
+                {
+                  hook_event_name: "PreToolUse",
+                  session_id: "original-session",
+                  tool_use_id: call.id,
+                  tool_name: call.name,
+                  tool_input: call.input,
+                  ...(call.id === child.id ? { agent_id: "child-agent" } : {}),
+                },
+                call.id,
+                { signal: new AbortController().signal },
+              );
+        };
+        await runHooks(child);
+        for (const call of parents) await runHooks(call);
+        ready();
+        await finish;
+      })(),
+      { close: closed },
+    ),
+  );
+  const config = {
+    sessionRecovery: {
+      profile: "test",
+      deferTools: ["AskUserQuestion"],
+      resolveProfile: async () => ({
+        cwd: "/original",
+        hooks: { PreToolUse: [{ hooks: [hostHook] }] },
+      }),
+      store: {
+        load: async () => structuredClone(saved),
+        save: async (_id: string, binding: SessionBinding) => {
+          saved = structuredClone(binding);
+        },
+      },
+    },
+  };
+  const subscription = new ClaudeAgentAdapter(config)
+    .run({
+      ...request(),
+      messages: [{ id: "start", role: "user", content: "start" }],
+    })
+    .subscribe();
+  await hooksDone;
+  subscription.unsubscribe();
+  expect(saved?.unsupportedPendingTools).toEqual([
+    parents[0],
+    parents[1],
+    { ...child, parentToolUseId: "parent-agent" },
+  ]);
+  expect(saved?.pending).toBeUndefined();
+  const beforeNextTurn = structuredClone(saved);
+  const next = await collect(new ClaudeAgentAdapter(config), {
+    ...request(),
+    runId: "next-run",
+    messages: [{ id: "next", role: "user", content: "next turn" }],
+  });
+  expect(next.at(-1)).toMatchObject({
+    type: "RUN_ERROR",
+    message: expect.stringContaining("child tool calls remain unresolved"),
+  });
+  expect(sdk.query).toHaveBeenCalledTimes(1);
+  expect(saved).toEqual(beforeNextTurn);
+});
+
 it("denies a host-deferred child when its recovery checkpoint cannot be saved", async () => {
   const decisions: string[] = [];
   let saveCalls = 0;

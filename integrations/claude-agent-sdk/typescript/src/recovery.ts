@@ -128,9 +128,7 @@ export class RecoveryRun {
     if (!sessionId)
       throw new Error("Deferred batch is missing its original session UUID.");
     this.observe(sessionId, profile);
-    this.binding!.unsupportedPendingTools = structuredClone([
-      ...this.deferredTools.values(),
-    ]);
+    this.recordUnsupportedPendingTools();
     return true;
   }
   assertSupported() {
