@@ -6,7 +6,10 @@ import {
 } from "node:http";
 import { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { BaseEvent } from "@ag-ui/core";
+import { OmnaraAgent } from "../agent";
 import { createOmnaraApi } from "../api";
+import { FakeOmnara } from "./fake-omnara";
 
 interface RecordedRequest {
   method?: string;
@@ -136,36 +139,108 @@ describe("Omnara API redirects", () => {
     expect(error.message).toMatch(/Refused redirect/);
   });
 
-  it("does not follow a redirect on the event stream", async () => {
+  /** Reads the stream until it ends or fails, or gives up after `ms`. */
+  async function readStream(
+    frames: AsyncIterable<unknown>,
+    ms: number,
+  ): Promise<{ outcome: "error" | "ended" | "timeout"; error?: Error }> {
+    const timeout = new Promise<{ outcome: "timeout" }>((resolve) =>
+      setTimeout(() => resolve({ outcome: "timeout" }), ms),
+    );
+    const read = (async () => {
+      try {
+        for await (const _frame of frames) {
+          // Frames are not expected from a redirecting server.
+        }
+        return { outcome: "ended" as const };
+      } catch (error) {
+        return { outcome: "error" as const, error: error as Error };
+      }
+    })();
+    return Promise.race([read, timeout]);
+  }
+
+  for (const status of [302, 307]) {
+    it(`ends the event stream with an error on a ${status}, without retrying`, async () => {
+      const target = await sink();
+      const entry = await redirectingTo(status, target);
+      const api = createOmnaraApi({
+        apiKey: "test-key",
+        orgId: ORG,
+        projectId: PROJECT,
+        baseUrl: entry.origin,
+      });
+      const controller = new AbortController();
+
+      const started = Date.now();
+      const result = await readStream(
+        api.stream("agt_x", 0, controller.signal, () => {}),
+        5_000,
+      );
+      controller.abort();
+
+      expect(entry.requests).toHaveLength(1);
+      expect(result.outcome).toBe("error");
+      expect(Date.now() - started).toBeLessThan(2_000);
+      expect(result.error?.message).toMatch(/Refused redirect/);
+      expect(entry.requests[0].url).toContain("/events/stream");
+      expect(entry.requests[0].authorization).toBe("Bearer test-key");
+      expect(target.requests).toEqual([]);
+    }, 10_000);
+  }
+
+  it("fails the run when the event stream is redirected", async () => {
     const target = await sink();
-    const entry = await redirectingTo(307, target);
-    const api = createOmnaraApi({
+    const entry = await redirectingTo(302, target);
+    const real = createOmnaraApi({
       apiKey: "test-key",
       orgId: ORG,
       projectId: PROJECT,
       baseUrl: entry.origin,
     });
+    // Every other call goes to the fake; the event stream goes over HTTP.
+    const fake = new FakeOmnara();
+    fake.stream = (agentId, afterSequence, signal, onConnected) =>
+      real.stream(agentId, afterSequence, signal, onConnected);
+    const onError = vi.fn();
+    const agent = new OmnaraAgent(
+      {
+        orgId: ORG,
+        projectId: PROJECT,
+        definition: { source: "version: v1" },
+        user: { id: "u1", name: "Ada" },
+        onError,
+      },
+      fake,
+    );
+    agent.threadId = "thread-1";
+    agent.addMessage({ id: "u-0", role: "user", content: "hello" });
+    const events: BaseEvent[] = [];
 
-    // The stream may retry on its own; stop it once it has tried at least once.
-    const controller = new AbortController();
-    const consume = (async () => {
-      for await (const _frame of api.stream(
-        "agt_x",
-        0,
-        controller.signal,
-        () => {},
-      )) {
-        break;
-      }
-    })().catch(() => undefined);
-    await vi.waitFor(() => expect(entry.requests.length).toBeGreaterThan(0));
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    controller.abort();
-    await consume;
+    const started = Date.now();
+    await Promise.race([
+      agent
+        .runAgent({ tools: [], context: [] } as never, {
+          onEvent: ({ event }) => void events.push(event),
+        })
+        .catch(() => undefined),
+      new Promise((resolve) => setTimeout(resolve, 5_000)),
+    ]);
+    agent.abortRun();
 
-    expect(entry.requests[0].authorization).toBe("Bearer test-key");
+    const runError = events.find((e) => e.type === "RUN_ERROR") as
+      | { code?: string }
+      | undefined;
+    expect(entry.requests).toHaveLength(1);
+    expect(runError?.code).toBe("run_failed");
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(
+      onError.mock.calls.some(([error]) =>
+        /Refused redirect/.test(String((error as Error)?.message)),
+      ),
+    ).toBe(true);
     expect(target.requests).toEqual([]);
-  });
+  }, 10_000);
 
   it("still sends a request that is not redirected", async () => {
     const target = await sink();

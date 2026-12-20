@@ -119,6 +119,14 @@ export function codeOf(error: unknown): string | undefined {
 const CALL_TIMEOUT_MS = 30_000;
 const PAGE_LIMIT = 100;
 
+/** An Omnara request was answered with a redirect, which is not followed. */
+class RedirectRefusedError extends Error {
+  constructor(message: string, options: { cause: unknown }) {
+    super(message, options);
+    this.name = "RedirectRefusedError";
+  }
+}
+
 /**
  * Sends an Omnara request without following redirects. The request body cannot
  * always be replayed, so a redirect fails the call instead of re-sending the
@@ -137,7 +145,7 @@ async function fetchWithoutRedirects(
       cause.message.includes("redirect")
     ) {
       const url = input instanceof Request ? input.url : String(input);
-      throw new Error(
+      throw new RedirectRefusedError(
         `Refused redirect from Omnara request to ${url}; configure baseUrl as the final URL instead`,
         { cause: error },
       );
@@ -152,14 +160,13 @@ export function createOmnaraApi(options: {
   projectId: string;
   baseUrl?: string;
 }): OmnaraApi {
+  const auth = bearerToken(options.apiKey);
+  // Every call is bounded. The event stream, which is meant to stay open, uses
+  // its own client (see `stream`).
   const client = createOmnaraClient({
     baseUrl: options.baseUrl,
-    auth: bearerToken(options.apiKey),
-    // Every call is bounded, except the event stream, which is meant to stay open.
+    auth,
     fetch: (input, init) => {
-      const url = input instanceof Request ? input.url : String(input);
-      if (url.includes("/events/stream"))
-        return fetchWithoutRedirects(input, init);
       const timeout = AbortSignal.timeout(CALL_TIMEOUT_MS);
       const signal = init?.signal
         ? AbortSignal.any([init.signal, timeout])
@@ -294,15 +301,39 @@ export function createOmnaraApi(options: {
       });
     },
     stream(agentId, afterSequence, signal, onConnected) {
-      return openAgentEventStream({
-        client,
+      // The SDK reconnects after any failed request, a refused redirect
+      // included. A redirect is final, so it stops the stream instead, and the
+      // stream then fails with it.
+      const refusal = new AbortController();
+      let refused: RedirectRefusedError | undefined;
+      const streamClient = createOmnaraClient({
+        baseUrl: options.baseUrl,
+        auth,
+        fetch: async (input, init) => {
+          try {
+            return await fetchWithoutRedirects(input, init);
+          } catch (error) {
+            if (error instanceof RedirectRefusedError) {
+              refused = error;
+              refusal.abort(error);
+            }
+            throw error;
+          }
+        },
+      });
+      const frames = openAgentEventStream({
+        client: streamClient,
         path: agent(agentId),
         query: { after_sequence: afterSequence, stream_deltas: true },
-        signal,
+        signal: AbortSignal.any([signal, refusal.signal]),
         onConnectionStateChange: (state) => {
           if (state.state === "connected") onConnected();
         },
       });
+      return (async function* () {
+        yield* frames;
+        if (refused) throw refused;
+      })();
     },
     async readyCustomCalls(agentId) {
       const { data } = await sdk.listToolCalls({
