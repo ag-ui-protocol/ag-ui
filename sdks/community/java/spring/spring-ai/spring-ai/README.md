@@ -88,7 +88,12 @@ never read as granted or abandoned. Partial resumes are rejected for the same re
 reissuing only the uncovered calls would discard the answers the list did carry, so
 the consumer retries with complete coverage. An answered interrupt-tool call is also
 emitted as that call's `TOOL_CALL_RESULT`, so the answer becomes a tool message in the
-conversation history and a later run does not mistake the call for open.
+conversation history and a later run does not mistake the call for open. A resume entry
+whose call already has a tool result in history is not folded in again, so retries do not
+send two responses for one call. Upgrading from a version that did not record resume
+answers: a transcript that still shows an approval call with no tool result (for example a
+resumed run whose model only updated state) is rejected on its next run — resolve or cancel
+that interrupt explicitly, or supply its tool result, to continue.
 
 **Generative UI**: each `TOOL_CALL_RESULT` is emitted as its **own** conversation
 message — a fresh `messageId` (distinct from the assistant turn that made the call)

@@ -19,8 +19,10 @@ import com.agui.community.core.message.Message;
 import com.agui.community.core.message.Role;
 import com.agui.community.core.tool.Tool;
 import com.agui.community.core.tool.ToolParameters;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -435,7 +437,7 @@ public final class SpringAiAgent implements Agent {
                 toSpringAiMessages(input.messages());
         // Fold any human-in-the-loop answers to the previous run's interrupts back in as
         // tool results, so the model sees the interrupted tool calls as completed.
-        appendResumeResponses(baseMessages, input.resume());
+        appendResumeResponses(baseMessages, input.resume(), answeredToolCallIds(input.messages()));
         if (stateAvailable) {
             // Give the model the current state so it can update it meaningfully.
             String prompt = statePrompt.apply(input.state());
@@ -643,8 +645,12 @@ public final class SpringAiAgent implements Agent {
         if (interruptToolNames.isEmpty() || Objects.isNull(messages) || messages.isEmpty()) {
             return new OpenInterrupts(List.of(), List.of());
         }
-        Map<String, Integer> outstanding = new LinkedHashMap<>();
-        List<String> order = new ArrayList<>();
+        // One stack of outstanding calls per tool-call id, newest first. Every call pushes
+        // whether it targets an interrupt tool; every tool result pops the newest
+        // outstanding call with that id. Tracking non-interrupt calls too keeps a reused id
+        // from being credited to the wrong call: a result meant for a later ordinary call
+        // must not clear an earlier interrupt call that shares the id.
+        Map<String, Deque<Boolean>> outstanding = new LinkedHashMap<>();
         for (Message message : messages) {
             if (message instanceof com.agui.community.core.message.AssistantMessage assistant) {
                 if (Objects.isNull(assistant.toolCalls())) {
@@ -653,32 +659,28 @@ public final class SpringAiAgent implements Agent {
                 for (com.agui.community.core.message.ToolCall call : assistant.toolCalls()) {
                     com.agui.community.core.message.FunctionCall function = call.function();
                     String name = Objects.nonNull(function) ? function.name() : "";
-                    if (!interruptToolNames.contains(name)) {
-                        continue;
-                    }
-                    if (!outstanding.containsKey(call.id())) {
-                        order.add(call.id());
-                    }
-                    outstanding.merge(call.id(), 1, Integer::sum);
+                    outstanding.computeIfAbsent(call.id(), id -> new ArrayDeque<>())
+                            .push(interruptToolNames.contains(name));
                 }
             } else if (message instanceof com.agui.community.core.message.ToolMessage toolMessage) {
-                if (outstanding.getOrDefault(toolMessage.toolCallId(), 0) > 0) {
-                    outstanding.merge(toolMessage.toolCallId(), -1, Integer::sum);
+                Deque<Boolean> calls = outstanding.get(toolMessage.toolCallId());
+                if (Objects.nonNull(calls) && !calls.isEmpty()) {
+                    calls.pop();
                 }
             }
         }
         // Both resolved and cancelled resume entries answer the interrupt explicitly.
         List<Resume> answered = new ArrayList<>();
         for (Resume entry : resume) {
-            if (outstanding.getOrDefault(entry.interruptId(), 0) > 0) {
-                outstanding.merge(entry.interruptId(), -1, Integer::sum);
+            Deque<Boolean> calls = outstanding.get(entry.interruptId());
+            if (Objects.nonNull(calls) && !calls.isEmpty() && calls.pop()) {
                 answered.add(entry);
             }
         }
         List<String> open = new ArrayList<>();
-        for (String id : order) {
-            if (outstanding.getOrDefault(id, 0) > 0) {
-                open.add(id);
+        for (Map.Entry<String, Deque<Boolean>> entry : outstanding.entrySet()) {
+            if (entry.getValue().stream().anyMatch(Boolean::booleanValue)) {
+                open.add(entry.getKey());
             }
         }
         return new OpenInterrupts(List.copyOf(open), List.copyOf(answered));
@@ -745,15 +747,37 @@ public final class SpringAiAgent implements Agent {
     /**
      * Appends each {@code resume} entry as a tool response linked to the interrupt's
      * {@code toolCallId}, so the model sees the interrupted tool call as answered.
+     *
+     * <p>A resume entry whose call already has a tool result in the history is skipped:
+     * a client may resend the answer on a retry after its own transcript already recorded
+     * it (for example when the previous run failed after the answer was applied), and
+     * folding it in twice would put two responses for one call in the prompt.
      */
     private static void appendResumeResponses(List<org.springframework.ai.chat.messages.Message> messages,
-            List<Resume> resume) {
+            List<Resume> resume, Set<String> answeredInHistory) {
         for (Resume entry : resume) {
+            if (answeredInHistory.contains(entry.interruptId())) {
+                continue;
+            }
             messages.add(org.springframework.ai.chat.messages.ToolResponseMessage.builder()
                     .responses(List.of(new org.springframework.ai.chat.messages.ToolResponseMessage.ToolResponse(
                             entry.interruptId(), "", resumeContent(entry))))
                     .build());
         }
+    }
+
+    /** The tool-call ids that already have a tool result message in the history. */
+    private static Set<String> answeredToolCallIds(List<Message> messages) {
+        Set<String> ids = new LinkedHashSet<>();
+        if (Objects.isNull(messages)) {
+            return ids;
+        }
+        for (Message message : messages) {
+            if (message instanceof com.agui.community.core.message.ToolMessage toolMessage) {
+                ids.add(toolMessage.toolCallId());
+            }
+        }
+        return ids;
     }
 
     private static String resumeContent(Resume entry) {

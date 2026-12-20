@@ -1301,6 +1301,76 @@ class SpringAiAgentTest {
                 secondSnapshot.messages().toString());
     }
 
+    @Test
+    void aResultForALaterNonInterruptCallDoesNotClearAnInterruptThatReusesTheId() {
+        // An unanswered request_approval with id call_0, then an ordinary get_weather call
+        // with the same id and a result meant for it. The result must not clear the
+        // approval, which is still open.
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicInteger modelCalls = new AtomicInteger();
+        ChatModel model = new ChatModel() {
+            @Override
+            public ChatResponse call(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return new ChatResponse(List.of());
+            }
+
+            @Override
+            public Flux<ChatResponse> stream(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return Flux.just(chunk("ok"));
+            }
+        };
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund"),
+                        assistantToolCallMessage("a1", "call_0", "request_approval", "{}"),
+                        assistantToolCallMessage("a2", "call_0", "get_weather", "{\"city\":\"Paris\"}"),
+                        new com.agui.community.core.message.ToolMessage("tr1", "sunny", "call_0")),
+                List.of(), List.of(), null, List.of());
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(model))
+                .messageIdGenerator(sequentialIds())
+                .interruptTools(List.of(approval))
+                .build();
+
+        List<Event> events = collect(agent.run(input));
+
+        assertEquals(1, events.size(), events.toString());
+        RunErrorEvent error = assertInstanceOf(RunErrorEvent.class, events.get(0));
+        assertTrue(error.message().contains("call_0"), error.message());
+        assertEquals(0, modelCalls.get());
+    }
+
+    @Test
+    void doesNotDuplicateAResumeAnswerAlreadyRecordedInHistory() {
+        // A retry may carry the answer both in history (as a tool message) and in resume.
+        // The model prompt must contain a single response for the call, not two.
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicReference<Prompt> captured = new AtomicReference<>();
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund"),
+                        assistantToolCallMessage("a1", "c1", "request_approval", "{}"),
+                        new com.agui.community.core.message.ToolMessage(
+                                "tr1", "{\"approved\":true}", "c1")),
+                List.of(), List.of(), null,
+                List.of(new Resume("c1", ResumeStatus.RESOLVED, Map.of("approved", true))));
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(capturingModel(captured)))
+                .messageIdGenerator(() -> "msg-1")
+                .interruptTools(List.of(approval))
+                .build();
+
+        collect(agent.run(input));
+
+        long responsesForC1 = captured.get().getInstructions().stream()
+                .filter(ToolResponseMessage.class::isInstance)
+                .map(ToolResponseMessage.class::cast)
+                .flatMap(message -> message.getResponses().stream())
+                .filter(response -> "c1".equals(response.id()))
+                .count();
+        assertEquals(1, responsesForC1, "the answer must reach the prompt once");
+    }
+
     private static Supplier<String> sequentialIds() {
         AtomicInteger counter = new AtomicInteger();
         return () -> "m" + counter.incrementAndGet();
