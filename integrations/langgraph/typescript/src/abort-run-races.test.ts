@@ -772,6 +772,70 @@ describe("the run stream's end event", () => {
     expectSettled(agent);
   });
 
+  it("finishes a run as succeeded when a late cancel returns 204 with no end event but runs.get reports success", async () => {
+    const cancel = cancelSpy();
+    const getRun = vi.fn(async () => ({ status: "success" }));
+    const client = {
+      runs: { cancel, get: getRun },
+      threads: { getState: vi.fn(async () => threadState()) },
+    };
+    const agent = new LangGraphAgent({
+      deploymentUrl: "http://localhost:2024",
+      graphId: "test-graph",
+      client: client as never,
+    });
+    agent.assistant = TEST_ASSISTANT;
+    agent.threadId = THREAD_ID;
+
+    async function* chunks() {
+      yield modelChunk({ content: "Hel" });
+      yield modelEnd();
+      agent.abortRun();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    useStream(agent, chunks);
+
+    const events = await run(agent);
+
+    expect(cancel.accepted).toEqual([SERVER_RUN_ID]);
+    expect(getRun).toHaveBeenCalledWith(THREAD_ID, SERVER_RUN_ID);
+    expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+    expect(events.at(-1)).not.toHaveProperty("outcome");
+    expectSettled(agent);
+  });
+
+  it("keeps outcome cancelled when a late cancel returns 204 with no end event and runs.get reports interrupted", async () => {
+    const cancel = cancelSpy();
+    const getRun = vi.fn(async () => ({ status: "interrupted" }));
+    const client = {
+      runs: { cancel, get: getRun },
+      threads: { getState: vi.fn(async () => threadState()) },
+    };
+    const agent = new LangGraphAgent({
+      deploymentUrl: "http://localhost:2024",
+      graphId: "test-graph",
+      client: client as never,
+    });
+    agent.assistant = TEST_ASSISTANT;
+    agent.threadId = THREAD_ID;
+
+    async function* chunks() {
+      yield modelChunk({ content: "Hel" });
+      yield modelEnd();
+      agent.abortRun();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    useStream(agent, chunks);
+
+    const events = await run(agent);
+
+    expect(cancel.accepted).toEqual([SERVER_RUN_ID]);
+    expect(getRun).toHaveBeenCalledWith(THREAD_ID, SERVER_RUN_ID);
+    expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+    expect(events.at(-1)).toHaveProperty("outcome", { type: "cancelled" });
+    expectSettled(agent);
+  });
+
   it("sends the next run's stop when the previous run's cancel response arrives late", async () => {
     const cancel = cancelSpy();
     let deliverLateResponse = () => {};
