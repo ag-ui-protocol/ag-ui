@@ -57,35 +57,55 @@ export async function fetchWithSameOriginRedirects(
   for (let hops = 0; ; hops++) {
     const response = await fetchFn(current, manualInit);
 
-    // Browsers hide the status and Location of a redirect fetched with
-    // redirect: "manual", so the target cannot be checked: fail closed.
-    if (response.type === "opaqueredirect") {
-      throw new AGUIError(
-        `${current} answered with a redirect whose target cannot be inspected; ` +
-          `configure the final URL instead`,
-      );
+    let to: URL;
+    try {
+      // Browsers hide the status and Location of a redirect fetched with
+      // redirect: "manual", so the target cannot be checked: fail closed.
+      if (response.type === "opaqueredirect") {
+        throw new AGUIError(
+          `${current} answered with a redirect whose target cannot be inspected; ` +
+            `configure the final URL instead`,
+        );
+      }
+
+      const location = REDIRECT_STATUSES.has(response.status)
+        ? response.headers.get("location")
+        : null;
+      if (location === null) return response;
+
+      const from = resolveUrl(current);
+      to = new URL(location, from);
+      if (!isAllowedRedirect(from, to)) {
+        throw new AGUIError(
+          `Refused cross-origin redirect from ${from.origin} to ${to.origin}; ` +
+            `configure the final URL instead`,
+        );
+      }
+      if (hops >= MAX_SAME_ORIGIN_REDIRECTS) {
+        throw new AGUIError(
+          `Too many redirects (more than ${MAX_SAME_ORIGIN_REDIRECTS}) starting at ${url}`,
+        );
+      }
+    } catch (error) {
+      await discardBody(response);
+      throw error;
     }
 
-    const location = REDIRECT_STATUSES.has(response.status)
-      ? response.headers.get("location")
-      : null;
-    if (location === null) return response;
-
-    const from = resolveUrl(current);
-    const to = new URL(location, from);
-    if (!isAllowedRedirect(from, to)) {
-      throw new AGUIError(
-        `Refused cross-origin redirect from ${from.origin} to ${to.origin}; ` +
-          `configure the final URL instead`,
-      );
-    }
-    if (hops >= MAX_SAME_ORIGIN_REDIRECTS) {
-      throw new AGUIError(
-        `Too many redirects (more than ${MAX_SAME_ORIGIN_REDIRECTS}) starting at ${url}`,
-      );
-    }
-
-    await response.body?.cancel().catch(() => {});
+    await discardBody(response);
     current = to.href;
+  }
+}
+
+/**
+ * Cancels the body of a redirect response that will not be read, so the
+ * connection is released (in Node, returned to or dropped from the pool).
+ */
+async function discardBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch (error) {
+    // The caller goes on to throw or to send the next request either way;
+    // a failed cancel only means this connection may not be released.
+    console.warn("Failed to cancel HTTP redirect response body:", error);
   }
 }
