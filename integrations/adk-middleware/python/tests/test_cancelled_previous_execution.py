@@ -290,3 +290,39 @@ async def test_close_prevents_waiting_run_from_starting_successor():
     assert agent._active_executions == {}
     assert agent._pending_executions == {}
     assert [e.type for e in events] == [EventType.RUN_STARTED, EventType.RUN_ERROR]
+
+
+@pytest.mark.asyncio
+async def test_stale_same_key_execution_cleaned_up_at_capacity():
+    agent = ADKAgent(
+        adk_agent=Agent(name="test_agent", instruction="Test"),
+        app_name="test_app",
+        user_id="test_user",
+        use_in_memory_services=True,
+        max_concurrent_executions=1,
+        execution_timeout_seconds=1,
+    )
+    _attach_next_execution(agent)
+
+    blocked = asyncio.Event()
+
+    async def _hang() -> None:
+        blocked.set()
+        await asyncio.sleep(60)
+
+    stale_task = asyncio.create_task(_hang())
+    await blocked.wait()
+
+    exec_key = ("thread-1", "test_user", "test_app")
+    stale_state = ExecutionState(
+        task=stale_task,
+        thread_id="thread-1",
+        event_queue=asyncio.Queue(),
+    )
+    stale_state.start_time -= 60
+    agent._active_executions[exec_key] = stale_state
+
+    events = [event async for event in agent._start_new_execution(_make_input(run_id="run-after-stale"))]
+
+    assert stale_task.cancelled()
+    assert [e.type for e in events] == [EventType.RUN_STARTED, EventType.RUN_FINISHED]

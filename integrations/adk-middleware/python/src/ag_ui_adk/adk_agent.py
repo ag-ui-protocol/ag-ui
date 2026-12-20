@@ -3378,6 +3378,14 @@ class ADKAgent:
                     if self._closed:
                         raise RuntimeError("ADKAgent is closed; refusing to start execution")
 
+                    if (
+                        len(self._active_executions.keys() | self._pending_executions.keys())
+                        >= self._max_concurrent
+                    ):
+                        # Clean up stale executions before choosing whether to wait
+                        # on an existing same-key run so stale runs still time out.
+                        await self._cleanup_stale_executions()
+
                     existing_execution = self._active_executions.get(exec_key)
                     current_pending = self._pending_executions.get(exec_key)
                     if (
@@ -3397,20 +3405,9 @@ class ADKAgent:
                             )
                             > self._max_concurrent
                         ):
-                            # Clean up stale executions
-                            await self._cleanup_stale_executions()
-
-                            if (
-                                len(
-                                    self._active_executions.keys()
-                                    | self._pending_executions.keys()
-                                    | {exec_key}
-                                )
-                                > self._max_concurrent
-                            ):
-                                raise RuntimeError(
-                                    f"Maximum concurrent executions ({self._max_concurrent}) reached"
-                                )
+                            raise RuntimeError(
+                                f"Maximum concurrent executions ({self._max_concurrent}) reached"
+                            )
 
                         pending_event = asyncio.Event()
                         self._pending_executions[exec_key] = pending_event
