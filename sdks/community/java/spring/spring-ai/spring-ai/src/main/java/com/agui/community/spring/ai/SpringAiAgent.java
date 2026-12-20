@@ -472,33 +472,29 @@ public final class SpringAiAgent implements Agent {
         String stateToolName = shareState ? STATE_TOOL_NAME : null;
         boolean emitDeltas = shareState && stateUpdates == StateUpdates.DELTA;
 
-        // The tool loop records the run outcome (e.g. an interrupt) when it pauses; the
-        // terminal RUN_FINISHED, deferred so it runs after the loop, reads it.
-        AtomicReference<RunOutcome> outcome = new AtomicReference<>();
-
-        // The durable conversation messages produced this run, accumulated as the tool
-        // loop runs so a MESSAGES_SNAPSHOT can be emitted before RUN_FINISHED. Null (and
-        // never populated) unless the snapshot is enabled. Thread-safe for visibility
-        // across the reactive pipeline's sequential steps.
-        List<Message> produced =
-                emitMessagesSnapshot ? Collections.synchronizedList(new ArrayList<>()) : null;
-
-        // Deferred so each subscription runs its own tool loop.
-        Flux<Event> events = Flux.<Event>defer(() -> Flux.concat(
-                        Flux.<Event>just(new RunStartedEvent(input.threadId(), input.runId())),
-                        stateAvailable
-                                ? Flux.<Event>just(new StateSnapshotEvent(input.state()))
-                                : Flux.<Event>empty(),
-                        resumeResultEvents(open.answered(), produced),
-                        runTurn(baseMessages, advertised, backendToolNames, effectiveBackendTools,
-                                stateToolName, emitDeltas, input.state(), 0, outcome, produced),
-                        Flux.<Event>defer(() -> Objects.nonNull(produced)
-                                ? Flux.<Event>just(new MessagesSnapshotEvent(
-                                        snapshotMessages(input.messages(), produced)))
-                                : Flux.<Event>empty()),
-                        Flux.<Event>defer(() -> Flux.<Event>just(new RunFinishedEvent(
-                                input.threadId(), input.runId(), outcome.get(), null, null, null)))))
-                .onErrorResume(throwable -> Flux.just(new RunErrorEvent(describe(throwable))));
+        // Deferred so each subscription runs its own tool loop, with its own outcome and
+        // produced-message list. Allocating those per subscription keeps a resubscribe
+        // (or a second subscriber) from reusing messages the previous one accumulated —
+        // notably the resume-result messages appended below.
+        Flux<Event> events = Flux.<Event>defer(() -> {
+            AtomicReference<RunOutcome> outcome = new AtomicReference<>();
+            List<Message> produced =
+                    emitMessagesSnapshot ? Collections.synchronizedList(new ArrayList<>()) : null;
+            return Flux.concat(
+                    Flux.<Event>just(new RunStartedEvent(input.threadId(), input.runId())),
+                    stateAvailable
+                            ? Flux.<Event>just(new StateSnapshotEvent(input.state()))
+                            : Flux.<Event>empty(),
+                    resumeResultEvents(open.answered(), produced),
+                    runTurn(baseMessages, advertised, backendToolNames, effectiveBackendTools,
+                            stateToolName, emitDeltas, input.state(), 0, outcome, produced),
+                    Flux.<Event>defer(() -> Objects.nonNull(produced)
+                            ? Flux.<Event>just(new MessagesSnapshotEvent(
+                                    snapshotMessages(input.messages(), produced)))
+                            : Flux.<Event>empty()),
+                    Flux.<Event>defer(() -> Flux.<Event>just(new RunFinishedEvent(
+                            input.threadId(), input.runId(), outcome.get(), null, null, null))));
+        }).onErrorResume(throwable -> Flux.just(new RunErrorEvent(describe(throwable))));
 
         return JdkFlowAdapter.publisherToFlowPublisher(events);
     }

@@ -1183,6 +1183,124 @@ class SpringAiAgentTest {
         assertTrue(hasFinalText, messages.toString());
     }
 
+    @Test
+    void rejectsAnUnansweredInterruptCallInAConsecutiveAssistantMessage() {
+        // One assistant turn can be persisted as consecutive assistant messages (text,
+        // then a tool-call message). The scan walks the whole history, so a call in the
+        // earlier message of the trailing turn is still seen.
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicInteger modelCalls = new AtomicInteger();
+        ChatModel model = new ChatModel() {
+            @Override
+            public ChatResponse call(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return new ChatResponse(List.of());
+            }
+
+            @Override
+            public Flux<ChatResponse> stream(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return Flux.just(chunk("ok"));
+            }
+        };
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund"),
+                        new com.agui.community.core.message.AssistantMessage("a1", "Let me check."),
+                        assistantToolCallMessage("a2", "c1", "request_approval", "{}")),
+                List.of(), List.of(), null, List.of());
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(model))
+                .messageIdGenerator(sequentialIds())
+                .interruptTools(List.of(approval))
+                .build();
+
+        List<Event> events = collect(agent.run(input));
+
+        assertEquals(1, events.size(), events.toString());
+        RunErrorEvent error = assertInstanceOf(RunErrorEvent.class, events.get(0));
+        assertTrue(error.message().contains("c1"), error.message());
+        assertEquals(0, modelCalls.get());
+    }
+
+    @Test
+    void aSingleResumeEntryDoesNotAnswerTwoCallsThatReuseAnId() {
+        // Two distinct interrupt calls with the same id are two calls. One resume entry
+        // answers one of them; the other stays open and the run is rejected.
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicInteger modelCalls = new AtomicInteger();
+        ChatModel model = new ChatModel() {
+            @Override
+            public ChatResponse call(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return new ChatResponse(List.of());
+            }
+
+            @Override
+            public Flux<ChatResponse> stream(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return Flux.just(chunk("ok"));
+            }
+        };
+        var assistant = new com.agui.community.core.message.AssistantMessage("a1", "", null,
+                List.of(
+                        new com.agui.community.core.message.ToolCall("call_0",
+                                new com.agui.community.core.message.FunctionCall("request_approval", "{}")),
+                        new com.agui.community.core.message.ToolCall("call_0",
+                                new com.agui.community.core.message.FunctionCall("request_approval", "{}"))));
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund"), assistant), List.of(), List.of(), null,
+                List.of(new Resume("call_0", ResumeStatus.RESOLVED, Map.of("approved", true))));
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(model))
+                .messageIdGenerator(sequentialIds())
+                .interruptTools(List.of(approval))
+                .build();
+
+        List<Event> events = collect(agent.run(input));
+
+        assertEquals(1, events.size(), events.toString());
+        RunErrorEvent error = assertInstanceOf(RunErrorEvent.class, events.get(0));
+        assertTrue(error.message().contains("call_0"), error.message());
+        assertEquals(0, modelCalls.get());
+    }
+
+    @Test
+    void resubscribingDoesNotAccumulateMessagesInTheSnapshot() {
+        // The produced-message list is per subscription, so a second subscription must not
+        // see resume-result messages the first one appended.
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicReference<Prompt> captured = new AtomicReference<>();
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund"),
+                        assistantToolCallMessage("a1", "c1", "request_approval", "{}")),
+                List.of(), List.of(), null,
+                List.of(new Resume("c1", ResumeStatus.RESOLVED, Map.of("approved", true))));
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(capturingModel(captured)))
+                .messageIdGenerator(sequentialIds())
+                .interruptTools(List.of(approval))
+                .emitMessagesSnapshot(true)
+                .build();
+        var publisher = agent.run(input);
+
+        List<Event> first = collect(publisher);
+        List<Event> second = collect(publisher);
+
+        MessagesSnapshotEvent firstSnapshot = (MessagesSnapshotEvent) first.stream()
+                .filter(e -> e.type() == EventType.MESSAGES_SNAPSHOT)
+                .findFirst()
+                .orElseThrow();
+        MessagesSnapshotEvent secondSnapshot = (MessagesSnapshotEvent) second.stream()
+                .filter(e -> e.type() == EventType.MESSAGES_SNAPSHOT)
+                .findFirst()
+                .orElseThrow();
+        // Message ids are generated per subscription, so compare the produced shape
+        // rather than the exact messages: a doubled list would show up as a size mismatch.
+        assertEquals(4, firstSnapshot.messages().size(), firstSnapshot.messages().toString());
+        assertEquals(firstSnapshot.messages().size(), secondSnapshot.messages().size(),
+                secondSnapshot.messages().toString());
+    }
+
     private static Supplier<String> sequentialIds() {
         AtomicInteger counter = new AtomicInteger();
         return () -> "m" + counter.incrementAndGet();
