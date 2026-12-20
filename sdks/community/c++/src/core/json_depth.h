@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <string>
 
 #include <nlohmann/json.hpp>
@@ -44,5 +45,19 @@ void enforceJsonNestingDepth(const nlohmann::json& value, size_t maxDepth, const
  *        nlohmann::json::parse_error as usual.
  */
 nlohmann::json parseJsonWithDepthLimit(const std::string& text, size_t maxDepth, const std::string& subject);
+
+/**
+ * @brief Reads one string member of the top-level object in @p text without
+ *        building the document.
+ *
+ * Use it to classify a document that is too deeply nested to parse. The scan
+ * uses the iterative SAX parser and keeps no values, so it is safe on any
+ * input depth.
+ *
+ * @return The value of @p key when @p text is well-formed JSON, its top level
+ *         is an object, and the last @p key member of that object is a string.
+ *         std::nullopt in all other cases.
+ */
+std::optional<std::string> topLevelStringMember(const std::string& text, const std::string& key);
 
 }  // namespace agui

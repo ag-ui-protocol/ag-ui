@@ -408,12 +408,34 @@ std::unique_ptr<Event> HttpAgent::parseSseEventData(const std::string& eventData
     // serialization) walk the document recursively, so a payload nested
     // without limit would exhaust the stack. The EventHandler applies the same
     // limit to the state and activity content that events build up.
+    //
+    // Unknown event types (e.g. from a newer server) are skipped with a
+    // warning to preserve forward-compatibility. Once the type is known, any
+    // parse or validation error is fatal and must propagate.
+    const auto isUnknownEventType = [](const std::string& typeStr, const char* context) {
+        try {
+            (void)EventParser::parseEventType(typeStr);
+            return false;
+        } catch (const AgentError& e) {
+            Logger::warningf(context, e.what());
+            return true;
+        }
+    };
+
     nlohmann::json eventJson;
     try {
         eventJson = parseJsonWithDepthLimit(eventData, m_maxJsonDepth, "SSE event payload");
     } catch (const nlohmann::json::parse_error& e) {
         throw AGUI_ERROR(parse, ErrorCode::ParseJsonError,
                          std::string("Malformed SSE event payload: ") + e.what());
+    } catch (const AgentError&) {
+        // Too deep to build. A well-formed event of an unknown type is still
+        // skipped; read its top-level type without building the document.
+        const std::optional<std::string> typeStr = topLevelStringMember(eventData, "type");
+        if (typeStr && isUnknownEventType(*typeStr, "skip unknown event type nested past depth limit: ")) {
+            return nullptr;
+        }
+        throw;
     }
 
     if (!eventJson.contains("type") || !eventJson["type"].is_string()) {
@@ -423,13 +445,7 @@ std::unique_ptr<Event> HttpAgent::parseSseEventData(const std::string& eventData
 
     const std::string typeStr = eventJson["type"].get<std::string>();
 
-    // Unknown event types (e.g. from a newer server) are skipped with a
-    // warning to preserve forward-compatibility. Once the type is known, any
-    // parse or validation error is fatal and must propagate.
-    try {
-        (void)EventParser::parseEventType(typeStr);
-    } catch (const AgentError& e) {
-        Logger::warningf("skip unknown event type: ", e.what());
+    if (isUnknownEventType(typeStr, "skip unknown event type: ")) {
         return nullptr;
     }
 
