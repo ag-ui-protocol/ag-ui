@@ -284,6 +284,68 @@ class SpringAiEventTranslatorTest {
     }
 
     @Test
+    void retainsNativePartPositionWhenExtendedPrefixBecomesLiteral() {
+        List<Event> events = translate(
+                chunk("<"),
+                partChunk(ReasoningPart.of("native")),
+                chunk("th"),
+                chunk("x"));
+
+        assertEquals(
+                List.of(
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END,
+                        EventType.REASONING_START,
+                        EventType.REASONING_MESSAGE_START,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_END,
+                        EventType.REASONING_END,
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END),
+                types(events));
+        assertEquals(
+                List.of("<", "th", "x"),
+                events.stream()
+                        .filter(TextMessageContentEvent.class::isInstance)
+                        .map(TextMessageContentEvent.class::cast)
+                        .map(TextMessageContentEvent::delta)
+                        .toList());
+        assertEquals(
+                "native",
+                assertInstanceOf(ReasoningMessageContentEvent.class, events.get(5)).delta());
+    }
+
+    @Test
+    void retainsNativePartPositionWhenExtendedPrefixIsFlushedAtEndOfStream() {
+        List<Event> events = translate(
+                chunk("<"),
+                partChunk(ReasoningPart.of("native")),
+                chunk("th"));
+
+        assertEquals(
+                List.of(
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END,
+                        EventType.REASONING_START,
+                        EventType.REASONING_MESSAGE_START,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_END,
+                        EventType.REASONING_END,
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END),
+                types(events));
+        assertEquals("<", assertInstanceOf(TextMessageContentEvent.class, events.get(1)).delta());
+        assertEquals("native",
+                assertInstanceOf(ReasoningMessageContentEvent.class, events.get(5)).delta());
+        assertEquals("th", assertInstanceOf(TextMessageContentEvent.class, events.get(9)).delta());
+    }
+
+    @Test
     void emitsPendingNonTagTextBeforeDeferredNativeReasoning() {
         List<Event> events = translate(
                 chunk("before<"),
@@ -326,6 +388,33 @@ class SpringAiEventTranslatorTest {
                         .filter(ReasoningMessageContentEvent.class::isInstance)
                         .findFirst()
                         .orElseThrow()));
+    }
+
+    @Test
+    void emitsDeferredNativeReasoningBeforeToolCallEvents() {
+        List<Event> events = translate(
+                chunk("<"),
+                partChunk(ReasoningPart.of("native")),
+                toolChunk("call-1", "lookup", "{}"));
+
+        assertEquals(
+                List.of(
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END,
+                        EventType.REASONING_START,
+                        EventType.REASONING_MESSAGE_START,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_END,
+                        EventType.REASONING_END,
+                        EventType.TOOL_CALL_START,
+                        EventType.TOOL_CALL_ARGS,
+                        EventType.TOOL_CALL_END),
+                types(events));
+        assertEquals("<", assertInstanceOf(TextMessageContentEvent.class, events.get(1)).delta());
+        assertEquals(
+                "native",
+                assertInstanceOf(ReasoningMessageContentEvent.class, events.get(5)).delta());
     }
 
     @Test

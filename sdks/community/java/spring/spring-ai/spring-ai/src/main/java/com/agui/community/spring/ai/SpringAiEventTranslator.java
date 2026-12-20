@@ -74,7 +74,7 @@ final class SpringAiEventTranslator {
     private final String reasoningMessageId;
     private final String stateToolName;
     private final ReasoningSegmenter segmenter = new ReasoningSegmenter();
-    private final List<String> deferredNativeReasoning = new ArrayList<>();
+    private final List<DeferredNativeReasoning> deferredNativeReasoning = new ArrayList<>();
 
     private Mode mode = Mode.NONE;
     private boolean textOpen;
@@ -99,6 +99,9 @@ final class SpringAiEventTranslator {
         ToolCallBuffer(String name) {
             this.name = name;
         }
+    }
+
+    private record DeferredNativeReasoning(String text, int pendingOffset) {
     }
 
     // A call to the state tool is intercepted: its streamed arguments are buffered
@@ -140,7 +143,8 @@ final class SpringAiEventTranslator {
                 // Empty native parts must not change the active text/reasoning mode.
                 if (Objects.nonNull(reasoning) && !reasoning.isEmpty()) {
                     if (segmenter.hasPendingTagPrefix()) {
-                        deferredNativeReasoning.add(reasoning);
+                        deferredNativeReasoning.add(
+                                new DeferredNativeReasoning(reasoning, segmenter.pendingPrefixLength()));
                     } else {
                         emitNativeReasoning(reasoning, events);
                     }
@@ -149,6 +153,10 @@ final class SpringAiEventTranslator {
         }
 
         if (message.hasToolCalls()) {
+            // A tool call ends the assistant content stream. Resolve any pending
+            // inline-tag prefix and native reasoning before emitting tool events,
+            // otherwise finish() would deliver earlier content after tool arguments.
+            flushPendingAndDeferred(events);
             closeOpenMessage(events);
             for (AssistantMessage.ToolCall toolCall : message.getToolCalls()) {
                 handleToolCall(toolCall, events);
@@ -165,10 +173,7 @@ final class SpringAiEventTranslator {
      */
     List<Event> finish() {
         List<Event> events = new ArrayList<>();
-        for (ReasoningSegmenter.Segment segment : segmenter.flush()) {
-            emitSegment(segment, events);
-        }
-        emitDeferredNativeReasoning(events);
+        flushPendingAndDeferred(events);
         closeOpenMessage(events);
         for (String id : openToolCalls) {
             events.add(new ToolCallEndEvent(id));
@@ -183,6 +188,20 @@ final class SpringAiEventTranslator {
                         + "'{}' tool arguments: {}", stateToolName, stateToolArguments);
             }
         }
+        return events;
+    }
+
+    /**
+     * Flushes content buffered before an upstream stream error. Unlike {@link #finish()},
+     * this does not emit state snapshots or close tool calls; it only preserves pending
+     * text/reasoning output and closes the active message lifecycle.
+     *
+     * @return the pending content events, in stream order
+     */
+    List<Event> flushBeforeError() {
+        List<Event> events = new ArrayList<>();
+        flushPendingAndDeferred(events);
+        closeOpenMessage(events);
         return events;
     }
 
@@ -202,12 +221,9 @@ final class SpringAiEventTranslator {
                 emitSegment(segment, events);
             }
         } else if (completionLength == 0) {
-            // The candidate was ordinary text. Emit the old prefix before the
-            // native part, then parse the new text normally.
-            for (ReasoningSegmenter.Segment segment : segmenter.flushPendingPrefix()) {
-                emitSegment(segment, events);
-            }
-            emitDeferredNativeReasoning(events);
+            // The candidate was ordinary text. Emit it with native parts at the
+            // positions where they occurred, then parse the new text normally.
+            flushPendingAndDeferred(events);
             for (ReasoningSegmenter.Segment segment : segmenter.feed(text)) {
                 emitSegment(segment, events);
             }
@@ -230,8 +246,33 @@ final class SpringAiEventTranslator {
     }
 
     private void emitDeferredNativeReasoning(List<Event> events) {
-        for (String reasoning : deferredNativeReasoning) {
-            emitNativeReasoning(reasoning, events);
+        for (DeferredNativeReasoning reasoning : deferredNativeReasoning) {
+            emitNativeReasoning(reasoning.text(), events);
+        }
+        deferredNativeReasoning.clear();
+    }
+
+    private void flushPendingAndDeferred(List<Event> events) {
+        if (deferredNativeReasoning.isEmpty()) {
+            for (ReasoningSegmenter.Segment segment : segmenter.flush()) {
+                emitSegment(segment, events);
+            }
+            return;
+        }
+
+        int emitted = 0;
+        int pendingLength = segmenter.pendingPrefixLength();
+        for (DeferredNativeReasoning reasoning : deferredNativeReasoning) {
+            int offset = Math.max(emitted, Math.min(reasoning.pendingOffset(), pendingLength));
+            for (ReasoningSegmenter.Segment segment : segmenter.flushPendingPrefix(offset - emitted)) {
+                emitSegment(segment, events);
+            }
+            emitNativeReasoning(reasoning.text(), events);
+            emitted = offset;
+        }
+        for (ReasoningSegmenter.Segment segment : segmenter.flushPendingPrefix(
+                pendingLength - emitted)) {
+            emitSegment(segment, events);
         }
         deferredNativeReasoning.clear();
     }

@@ -79,6 +79,10 @@ final class ReasoningSegmenter {
         return buffer.length() > 0;
     }
 
+    int pendingPrefixLength() {
+        return buffer.length();
+    }
+
     /**
      * Returns how many characters from {@code text} complete the pending tag,
      * {@code -1} when the text is still a possible partial completion, or
@@ -105,12 +109,13 @@ final class ReasoningSegmenter {
      * Emits a pending possible tag prefix literally. Used when a later character
      * proves that the prefix was ordinary text rather than an inline tag.
      */
-    List<Segment> flushPendingPrefix() {
-        if (buffer.length() == 0) {
+    List<Segment> flushPendingPrefix(int length) {
+        if (length <= 0 || buffer.length() == 0) {
             return List.of();
         }
-        Segment segment = new Segment(currentKind(), buffer.toString());
-        buffer.setLength(0);
+        int emittedLength = Math.min(length, buffer.length());
+        Segment segment = new Segment(currentKind(), buffer.substring(0, emittedLength));
+        buffer.delete(0, emittedLength);
         return List.of(segment);
     }
 
