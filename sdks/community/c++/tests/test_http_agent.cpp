@@ -1514,14 +1514,17 @@ static std::string depthRejectionPattern(size_t limit, const std::string& stateD
                     pattern);                                                                     \
     } while (false)
 
+// The payload limit for the default value limit of 64 (see kEventEnvelopeDepth).
+static constexpr size_t kDefaultPayloadLimit = 66;
+
 TEST(HttpAgentDepthDeathTest, RunAgentFailsCleanlyOnDeeplyNestedArrayPayload) {
     EXPECT_RUN_OUTCOME_IN_CHILD(runDepthEvents({stateSnapshotEvent(nestedArrays(100000))}),
-                                depthRejectionPattern(64, "1"));
+                                depthRejectionPattern(kDefaultPayloadLimit, "1"));
 }
 
 TEST(HttpAgentDepthDeathTest, RunAgentFailsCleanlyOnDeeplyNestedObjectPayload) {
     EXPECT_RUN_OUTCOME_IN_CHILD(runDepthEvents({stateSnapshotEvent(nestedObjects(100000))}),
-                                depthRejectionPattern(64, "1"));
+                                depthRejectionPattern(kDefaultPayloadLimit, "1"));
 }
 
 // ─── Pinned limits ───────────────────────────────────────────────────────────
@@ -1531,32 +1534,38 @@ TEST(HttpAgentTest, DefaultAndMaximumJsonDepthLimitsArePinned) {
     EXPECT_EQ(HttpAgent::kMaxAllowedJsonDepth, 128u);
     EXPECT_EQ(kDefaultJsonDepthLimit, 64u);
     EXPECT_EQ(kMaxJsonDepthLimit, 128u);
+    EXPECT_EQ(kEventEnvelopeDepth, 2u);
+    EXPECT_EQ(eventPayloadDepthLimit(64), kDefaultPayloadLimit);
+    EXPECT_EQ(eventPayloadDepthLimit(128), 130u);
     EXPECT_EQ(EventHandler({}, nlohmann::json::object()).maxJsonDepth(), 64u);
 }
 
 TEST(HttpAgentTest, DefaultBuiltAgentAcceptsDepth64AndRejectsDepth65) {
-    // The event object is one level. Literal depths, so a changed default fails here.
-    DepthRun arraysAtLimit = runDepthEvents({stateSnapshotEvent(nestedArrays(63))});
+    // The limit is the depth of the state, not of the event that carries it.
+    // Literal depths, so a changed default fails here.
+    DepthRun arraysAtLimit = runDepthEvents({stateSnapshotEvent(nestedArrays(64))});
     EXPECT_TRUE(arraysAtLimit.success) << arraysAtLimit.error;
-    EXPECT_EQ(testJsonDepth(arraysAtLimit.state), 63u);
+    EXPECT_EQ(testJsonDepth(arraysAtLimit.state), 64u);
 
-    DepthRun objectsAtLimit = runDepthEvents({stateSnapshotEvent(nestedObjects(63))});
+    DepthRun objectsAtLimit = runDepthEvents({stateSnapshotEvent(nestedObjects(64))});
     EXPECT_TRUE(objectsAtLimit.success) << objectsAtLimit.error;
-    EXPECT_EQ(testJsonDepth(objectsAtLimit.state), 63u);
+    EXPECT_EQ(testJsonDepth(objectsAtLimit.state), 64u);
 
-    expectDepthRejection(runDepthEvents({stateSnapshotEvent(nestedArrays(64))}), 64, "SSE event payload");
-    expectDepthRejection(runDepthEvents({stateSnapshotEvent(nestedObjects(64))}), 64, "SSE event payload");
+    expectDepthRejection(runDepthEvents({stateSnapshotEvent(nestedArrays(65))}), 64,
+                         "Agent state from STATE_SNAPSHOT");
+    expectDepthRejection(runDepthEvents({stateSnapshotEvent(nestedObjects(65))}), 64,
+                         "Agent state from STATE_SNAPSHOT");
 }
 
 // ─── Object nesting ──────────────────────────────────────────────────────────
 
 TEST(HttpAgentTest, RunAgentRejectsObjectNestingPastConfiguredDepth) {
-    DepthRun within = runDepthEvents({stateSnapshotEvent(nestedObjects(9))}, 10);
+    DepthRun within = runDepthEvents({stateSnapshotEvent(nestedObjects(10))}, 10);
     EXPECT_TRUE(within.success) << within.error;
-    EXPECT_EQ(testJsonDepth(within.state), 9u);
+    EXPECT_EQ(testJsonDepth(within.state), 10u);
 
-    DepthRun past = runDepthEvents({stateSnapshotEvent(nestedObjects(10))}, 10);
-    expectDepthRejection(past, 10, "SSE event payload");
+    DepthRun past = runDepthEvents({stateSnapshotEvent(nestedObjects(11))}, 10);
+    expectDepthRejection(past, 10, "Agent state from STATE_SNAPSHOT");
     EXPECT_EQ(past.state, nlohmann::json::object()) << "rejected snapshot must not change state";
 }
 
@@ -1566,9 +1575,144 @@ TEST(HttpAgentTest, RunAgentRejectsObjectsInsideArraysPastDepth) {
     for (size_t i = 0; i < 32; ++i) {
         mixed = (i % 2 == 0) ? "[" + mixed + "]" : "{\"k\":" + mixed + "}";
     }
-    // 32 levels in the snapshot plus the event object: 33.
-    EXPECT_TRUE(runDepthEvents({stateSnapshotEvent(mixed)}, 33).success);
-    expectDepthRejection(runDepthEvents({stateSnapshotEvent(mixed)}, 32), 32, "SSE event payload");
+    // 32 levels in the snapshot.
+    EXPECT_TRUE(runDepthEvents({stateSnapshotEvent(mixed)}, 32).success);
+    expectDepthRejection(runDepthEvents({stateSnapshotEvent(mixed)}, 31), 31, "Agent state from STATE_SNAPSHOT");
+}
+
+// ─── One value limit on every path ───────────────────────────────────────────
+
+// STATE_DELTA that adds @p value as member "a" of the state. A patch cannot
+// replace the whole document, so this is the deepest value a patch can carry.
+static std::string addStateMemberEvent(const std::string& value) {
+    return "{\"type\":\"STATE_DELTA\",\"delta\":[{\"op\":\"add\",\"path\":\"/a\",\"value\":" + value + "}]}";
+}
+
+static std::string activitySnapshotEvent(const std::string& content) {
+    return "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"act1\",\"activityType\":\"PLAN\",\"content\":" +
+           content + "}";
+}
+
+// ACTIVITY_DELTA that adds @p value at @p path of the content of message act1.
+static std::string addActivityEvent(const std::string& path, const std::string& value) {
+    return "{\"type\":\"ACTIVITY_DELTA\",\"messageId\":\"act1\",\"activityType\":\"PLAN\",\"patch\":[{\"op\":"
+           "\"add\",\"path\":\"" +
+           path + "\",\"value\":" + value + "}]}";
+}
+
+static Message emptyActivityMessage() {
+    Message activity = Message::createWithId("act1", MessageRole::Activity, "{}");
+    activity.setActivityType("PLAN");
+    return activity;
+}
+
+// Depth of the content of the only message of @p run.
+static size_t activityContentDepth(const DepthRun& run) {
+    if (run.messages.size() != 1u) {
+        ADD_FAILURE() << "expected one message, got " << run.messages.size();
+        return 0;
+    }
+    return testJsonDepth(nlohmann::json::parse(run.messages[0].content()));
+}
+
+TEST(HttpAgentTest, StateAtDepthLimitIsAcceptedFromSnapshotAndDelta) {
+    for (const bool objects : {false, true}) {
+        SCOPED_TRACE(objects ? "objects" : "arrays");
+        const std::string atLimit = objects ? nestedObjects(64) : nestedArrays(64);
+
+        DepthRun snapshot = runDepthEvents({stateSnapshotEvent(atLimit)});
+        EXPECT_TRUE(snapshot.success) << snapshot.error;
+        EXPECT_EQ(testJsonDepth(snapshot.state), 64u);
+
+        // The state object holds a value of 63 levels: 64 in all.
+        DepthRun delta = runDepthEvents({addStateMemberEvent(objects ? nestedObjects(63) : nestedArrays(63))});
+        EXPECT_TRUE(delta.success) << delta.error;
+        EXPECT_EQ(testJsonDepth(delta.state), 64u);
+    }
+}
+
+TEST(HttpAgentTest, StateOneLevelPastDepthLimitIsRejectedFromSnapshotAndDelta) {
+    for (const bool objects : {false, true}) {
+        SCOPED_TRACE(objects ? "objects" : "arrays");
+        const std::string pastLimit = objects ? nestedObjects(65) : nestedArrays(65);
+
+        DepthRun snapshot = runDepthEvents({stateSnapshotEvent(pastLimit)});
+        expectDepthRejection(snapshot, 64, "Agent state from STATE_SNAPSHOT");
+        EXPECT_EQ(snapshot.state, nlohmann::json::object());
+
+        // A delta whose own payload is shallow but whose result is 65 deep:
+        // adding 32 levels inside the innermost container of /a (32 levels)
+        // gives 1 + 2 * 32.
+        std::string path = "/a";
+        for (size_t i = 0; i < 32; ++i) {
+            path += objects ? "/a" : "/0";
+        }
+        const std::string half = objects ? nestedObjects(32) : nestedArrays(32);
+        DepthRun deepened = runDepthEvents(
+            {stateSnapshotEvent("{\"a\":" + half + "}"),
+             "{\"type\":\"STATE_DELTA\",\"delta\":[{\"op\":\"add\",\"path\":\"" + path + "\",\"value\":" + half +
+                 "}]}"});
+        expectDepthRejection(deepened, 64, "Agent state after STATE_DELTA");
+        EXPECT_EQ(testJsonDepth(deepened.state), 33u);
+    }
+}
+
+TEST(HttpAgentTest, ActivityContentAtDepthLimitIsAcceptedFromSnapshotAndDelta) {
+    for (const bool objects : {false, true}) {
+        SCOPED_TRACE(objects ? "objects" : "arrays");
+        const std::string atLimit = objects ? nestedObjects(64) : nestedArrays(64);
+
+        DepthRun snapshot = runDepthEvents({activitySnapshotEvent(atLimit)});
+        EXPECT_TRUE(snapshot.success) << snapshot.error;
+        EXPECT_EQ(activityContentDepth(snapshot), 64u);
+
+        DepthRun delta = runDepthEvents({addActivityEvent("/a", objects ? nestedObjects(63) : nestedArrays(63))},
+                                        std::nullopt, {emptyActivityMessage()});
+        EXPECT_TRUE(delta.success) << delta.error;
+        EXPECT_EQ(activityContentDepth(delta), 64u);
+    }
+}
+
+TEST(HttpAgentTest, ActivityContentOneLevelPastDepthLimitIsRejectedFromSnapshotAndDelta) {
+    for (const bool objects : {false, true}) {
+        SCOPED_TRACE(objects ? "objects" : "arrays");
+        const std::string pastLimit = objects ? nestedObjects(65) : nestedArrays(65);
+
+        DepthRun snapshot = runDepthEvents({activitySnapshotEvent(pastLimit)}, std::nullopt, {emptyActivityMessage()});
+        expectDepthRejection(snapshot, 64, "ActivitySnapshotEvent: content of message 'act1'");
+        EXPECT_EQ(activityContentDepth(snapshot), 1u) << "rejected snapshot must not change content";
+
+        // A shallow ACTIVITY_DELTA payload whose result is 65 deep.
+        std::string path = "/a";
+        for (size_t i = 0; i < 32; ++i) {
+            path += objects ? "/a" : "/0";
+        }
+        const std::string half = objects ? nestedObjects(32) : nestedArrays(32);
+        DepthRun delta = runDepthEvents({addActivityEvent("/a", half), addActivityEvent(path, half)}, std::nullopt,
+                                        {emptyActivityMessage()});
+        expectDepthRejection(delta, 64, "ActivityDeltaEvent: content of message 'act1'");
+        EXPECT_EQ(activityContentDepth(delta), 33u);
+    }
+}
+
+TEST(HttpAgentTest, EventPayloadMayAddEnvelopeLevelsAroundTheLimit) {
+    // A CUSTOM event is not a state or activity value, so only the payload
+    // limit applies: 64 + kEventEnvelopeDepth levels in all.
+    auto customEvent = [](size_t valueDepth) {
+        return "{\"type\":\"CUSTOM\",\"name\":\"n\",\"value\":" + nestedArrays(valueDepth) + "}";
+    };
+    DepthRun atPayloadLimit = runDepthEvents({customEvent(kDefaultPayloadLimit - 1)});
+    EXPECT_TRUE(atPayloadLimit.success) << atPayloadLimit.error;
+    expectDepthRejection(runDepthEvents({customEvent(kDefaultPayloadLimit)}), kDefaultPayloadLimit,
+                         "SSE event payload");
+
+    // A STATE_DELTA payload at the payload limit carries a state at the value
+    // limit; one level more fails while parsing.
+    DepthRun added = runDepthEvents({addStateMemberEvent(nestedArrays(63))});
+    EXPECT_TRUE(added.success) << added.error;
+    EXPECT_EQ(testJsonDepth(added.state), 64u);
+    expectDepthRejection(runDepthEvents({addStateMemberEvent(nestedArrays(64))}), kDefaultPayloadLimit,
+                         "SSE event payload");
 }
 
 TEST(JsonDepthTest, NestingDepthCountsObjectsAndArrays) {
@@ -1615,11 +1759,11 @@ TEST(HttpAgentTest, BuilderRejectsZeroMaxJsonDepth) {
 }
 
 TEST(HttpAgentTest, RunAgentAcceptsNestingWithinDefaultDepth) {
-    // Event object (1) + "a" object (2) + arrays (3..limit) reaches the limit exactly.
+    // State object (1) + arrays (2..limit) reaches the limit exactly.
     auto mock = std::make_unique<MockHttpService>();
     mock->sseChunks = {
         "data: {\"type\":\"RUN_STARTED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n",
-        stateSnapshotChunk("{\"a\":" + nestedArrays(HttpAgent::kDefaultMaxJsonDepth - 2) + "}"),
+        stateSnapshotChunk("{\"a\":" + nestedArrays(HttpAgent::kDefaultMaxJsonDepth - 1) + "}"),
         "data: {\"type\":\"RUN_FINISHED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n",
     };
 
@@ -1667,10 +1811,13 @@ TEST(HttpAgentTest, RunAgentHonorsConfiguredMaxJsonDepth) {
     };
 
     std::string error;
-    // The event object itself is one level, so a snapshot of depth 9 reaches 10.
-    EXPECT_TRUE(runWithLimit(10, 9, error)) << error;
-    EXPECT_TRUE(runDepthEvents({stateSnapshotEvent(nestedArrays(9))}, 10).success);
-    expectDepthRejection(runDepthEvents({stateSnapshotEvent(nestedArrays(10))}, 10), 10, "SSE event payload");
+    // The limit is the depth of the state itself.
+    EXPECT_TRUE(runWithLimit(10, 10, error)) << error;
+    EXPECT_FALSE(runWithLimit(10, 11, error));
+    expectDepthRejection(runDepthEvents({stateSnapshotEvent(nestedArrays(11))}, 10), 10,
+                         "Agent state from STATE_SNAPSHOT");
+    // Past the payload limit (10 + kEventEnvelopeDepth) the parser stops first.
+    expectDepthRejection(runDepthEvents({stateSnapshotEvent(nestedArrays(12))}, 10), 12, "SSE event payload");
 }
 
 // Runs one STATE_SNAPSHOT of the given array depth with the given depth limit
@@ -1686,17 +1833,26 @@ static DepthRun runSnapshotOnDefaultThread(size_t snapshotDepth, std::optional<s
     return run;
 }
 
+// Like runSnapshotOnDefaultThread, with a STATE_DELTA that builds a state of
+// the given depth (a payload kEventEnvelopeDepth levels deeper).
+static DepthRun runDeepestDeltaOnDefaultThread(size_t stateDepth, size_t maxDepth) {
+    DepthRun run;
+    std::thread worker(
+        [&]() { run = runDepthEvents({addStateMemberEvent(nestedArrays(stateDepth - 1))}, maxDepth); });
+    worker.join();
+    return run;
+}
+
 TEST(HttpAgentDepthDeathTest, RunAgentParsesDeepestDefaultSnapshotOnDefaultThread) {
-    // The event object is one level, so a snapshot of depth 63 is the deepest
-    // document the default limit of 64 accepts.
-    EXPECT_RUN_OUTCOME_IN_CHILD(runSnapshotOnDefaultThread(63), "outcome=success type=none code=none stateDepth=63 ");
+    // A snapshot of depth 64 is the deepest state the default limit accepts.
+    EXPECT_RUN_OUTCOME_IN_CHILD(runSnapshotOnDefaultThread(64), "outcome=success type=none code=none stateDepth=64 ");
 }
 
 TEST(HttpAgentDepthDeathTest, RunAgentRejectsSnapshotOneLevelPastDefaultOnDefaultThread) {
-    EXPECT_RUN_OUTCOME_IN_CHILD(runSnapshotOnDefaultThread(64), depthRejectionPattern(64, "1"));
+    EXPECT_RUN_OUTCOME_IN_CHILD(runSnapshotOnDefaultThread(65), depthRejectionPattern(64, "1"));
     // A snapshot of depth 511 was accepted by the former default of 512 and
     // exhausted this thread's stack in Debug builds; it is now rejected.
-    EXPECT_RUN_OUTCOME_IN_CHILD(runSnapshotOnDefaultThread(511), depthRejectionPattern(64, "1"));
+    EXPECT_RUN_OUTCOME_IN_CHILD(runSnapshotOnDefaultThread(511), depthRejectionPattern(kDefaultPayloadLimit, "1"));
 }
 
 // Checks that build() with @p depth throws a Validation/ValidationError AgentError.
@@ -1733,9 +1889,12 @@ TEST(HttpAgentTest, BuilderRejectsMaxJsonDepthAboveAllowedMaximum) {
 }
 
 TEST(HttpAgentDepthDeathTest, RunAgentParsesDeepestAllowedSnapshotOnDefaultThread) {
-    EXPECT_RUN_OUTCOME_IN_CHILD(runSnapshotOnDefaultThread(127, 128),
-                                "outcome=success type=none code=none stateDepth=127 ");
-    EXPECT_RUN_OUTCOME_IN_CHILD(runSnapshotOnDefaultThread(128, 128), depthRejectionPattern(128, "1"));
+    EXPECT_RUN_OUTCOME_IN_CHILD(runSnapshotOnDefaultThread(128, 128),
+                                "outcome=success type=none code=none stateDepth=128 ");
+    EXPECT_RUN_OUTCOME_IN_CHILD(runSnapshotOnDefaultThread(129, 128), depthRejectionPattern(128, "1"));
+    // A STATE_DELTA at the largest payload limit (130) also runs on this thread.
+    EXPECT_RUN_OUTCOME_IN_CHILD(runDeepestDeltaOnDefaultThread(128, 128),
+                                "outcome=success type=none code=none stateDepth=128 ");
 }
 
 // Runs one agent over RUN_STARTED, @p middleEvent, RUN_FINISHED with the
@@ -1788,19 +1947,22 @@ TEST(HttpAgentTest, RunAgentSkipsUnknownEventTypeThatFollowsDeepField) {
 }
 
 TEST(HttpAgentTest, RunAgentFailsForKnownEventTypeNestedPastMaxDepth) {
-    expectDepthRejection(runDepthEvents({stateSnapshotEvent(nestedArrays(600))}), 64, "SSE event payload");
-    expectDepthRejection(runDepthEvents({stateSnapshotEvent(nestedObjects(600))}), 64, "SSE event payload");
+    expectDepthRejection(runDepthEvents({stateSnapshotEvent(nestedArrays(600))}), kDefaultPayloadLimit,
+                         "SSE event payload");
+    expectDepthRejection(runDepthEvents({stateSnapshotEvent(nestedObjects(600))}), kDefaultPayloadLimit,
+                         "SSE event payload");
 }
 
 TEST(HttpAgentTest, RunAgentFailsForEventWithoutTypeNestedPastMaxDepth) {
-    expectDepthRejection(runDepthEvents({"{\"data\":" + nestedArrays(600) + "}"}), 64, "SSE event payload");
+    expectDepthRejection(runDepthEvents({"{\"data\":" + nestedArrays(600) + "}"}), kDefaultPayloadLimit,
+                         "SSE event payload");
 }
 
 TEST(HttpAgentTest, RunAgentFailsForMalformedUnknownEventNestedPastMaxDepth) {
     // The closing brace of the event object is missing. The payload is rejected
     // at the depth limit before the parser reaches the missing brace.
-    expectDepthRejection(runDepthEvents({"{\"type\":\"FUTURE_EVENT\",\"data\":" + nestedArrays(600)}), 64,
-                         "SSE event payload");
+    expectDepthRejection(runDepthEvents({"{\"type\":\"FUTURE_EVENT\",\"data\":" + nestedArrays(600)}),
+                         kDefaultPayloadLimit, "SSE event payload");
 }
 
 TEST(HttpAgentTest, RunAgentIgnoresNestedTypeFieldWhenEventIsTooDeep) {
@@ -1808,7 +1970,7 @@ TEST(HttpAgentTest, RunAgentIgnoresNestedTypeFieldWhenEventIsTooDeep) {
     expectDepthRejection(
         runDepthEvents({"{\"type\":\"STATE_SNAPSHOT\",\"snapshot\":{\"type\":\"FUTURE_EVENT\",\"x\":" +
                         nestedArrays(600) + "}}"}),
-        64, "SSE event payload");
+        kDefaultPayloadLimit, "SSE event payload");
 }
 
 // ─── Accumulated Nesting Depth Tests ─────────────────────────────────────────

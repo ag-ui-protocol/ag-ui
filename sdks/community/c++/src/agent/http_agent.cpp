@@ -407,8 +407,9 @@ std::unique_ptr<Event> HttpAgent::parseSseEventData(const std::string& eventData
     //
     // Nesting depth is bounded while parsing: later stages (copies, patching,
     // serialization) walk the document recursively, so a payload nested
-    // without limit would exhaust the stack. The EventHandler applies the same
-    // limit to the state and activity content that events build up.
+    // without limit would exhaust the stack. The depth limit itself applies to
+    // the state and activity content that events carry, and the EventHandler
+    // checks it there; the payload may add the event envelope on top.
     //
     // Unknown event types (e.g. from a newer server) are skipped with a
     // warning to preserve forward-compatibility. Once the type is known, any
@@ -425,7 +426,7 @@ std::unique_ptr<Event> HttpAgent::parseSseEventData(const std::string& eventData
 
     nlohmann::json eventJson;
     try {
-        eventJson = parseJsonWithDepthLimit(eventData, m_maxJsonDepth, "SSE event payload");
+        eventJson = parseJsonWithDepthLimit(eventData, eventPayloadDepthLimit(m_maxJsonDepth), "SSE event payload");
     } catch (const nlohmann::json::parse_error& e) {
         throw AGUI_ERROR(parse, ErrorCode::ParseJsonError,
                          std::string("Malformed SSE event payload: ") + e.what());

@@ -22,8 +22,9 @@ namespace agui {
 
 class HttpAgent : public IAgent {
 public:
-    /// Default maximum nesting depth (objects and arrays) for one SSE event payload,
-    /// and for the agent state and activity content that events build up: 64.
+    /// Default maximum nesting depth (objects and arrays) of the agent state and of
+    /// activity content: 64. An SSE event payload may be kEventEnvelopeDepth (2)
+    /// levels deeper, for the event object and a JSON Patch operation.
     ///
     /// Copying, patching, serializing and destroying a JSON document recurse once
     /// per nesting level. A Debug (-O0) build running on a std::thread with default
@@ -58,11 +59,15 @@ public:
         /// with a Validation/ValidationError AgentError.
         Builder& withInitialState(const nlohmann::json& state);
         /**
-         * @brief Maximum nesting depth (objects and arrays) accepted in one SSE event payload.
+         * @brief Maximum nesting depth (objects and arrays) of the agent state and
+         *        of activity content.
          *
-         * Events nested deeper fail the run with a parse error. The same limit
-         * applies to the agent state and activity content after each STATE_* or
-         * ACTIVITY_* event is applied. Defaults to HttpAgent::kDefaultMaxJsonDepth (64).
+         * A state or activity content of exactly this depth is accepted from
+         * STATE_SNAPSHOT, STATE_DELTA, ACTIVITY_SNAPSHOT and ACTIVITY_DELTA; one
+         * level more fails the run with a Parse/ParseJsonError AgentError. An SSE
+         * event payload may be up to kEventEnvelopeDepth (2) levels deeper, for
+         * the event object and a JSON Patch operation; a deeper payload fails the
+         * run with the same error. Defaults to HttpAgent::kDefaultMaxJsonDepth (64).
          * Must be greater than zero and at most HttpAgent::kMaxAllowedJsonDepth (128);
          * otherwise build() throws a Validation AgentError.
          */
