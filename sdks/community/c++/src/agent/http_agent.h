@@ -22,6 +22,9 @@ namespace agui {
 
 class HttpAgent : public IAgent {
 public:
+    /// Default maximum nesting depth (objects and arrays) for one SSE event payload.
+    static constexpr size_t kDefaultMaxJsonDepth = 512;
+
     class Builder {
     public:
         // Token struct: private constructor means only Builder (friend) can instantiate it,
@@ -41,12 +44,20 @@ public:
         Builder& withAgentId(const AgentId& id);
         Builder& withInitialMessages(const std::vector<Message>& messages);
         Builder& withInitialState(const nlohmann::json& state);
+        /**
+         * @brief Maximum nesting depth (objects and arrays) accepted in one SSE event payload.
+         *
+         * Events nested deeper fail the run with a parse error. Defaults to
+         * HttpAgent::kDefaultMaxJsonDepth. Must be greater than zero.
+         */
+        Builder& withMaxJsonDepth(size_t depth);
         std::unique_ptr<HttpAgent> build();
 
     private:
         std::string m_url;
         std::map<std::string, std::string> m_headers;
         uint32_t m_timeout;
+        size_t m_maxJsonDepth = kDefaultMaxJsonDepth;
         AgentId m_agentId;
         std::vector<Message> m_initialMessages;
         nlohmann::json m_initialState = nlohmann::json::object();
@@ -134,6 +145,7 @@ private:
     std::map<std::string, std::string> m_headers;
     AgentId m_agentId;
     uint32_t m_timeoutSeconds;
+    size_t m_maxJsonDepth = kDefaultMaxJsonDepth;
 
     // Stored after middleware request processing so it can be passed as context.input
     // to MiddlewareContext during SSE streaming and response processing.

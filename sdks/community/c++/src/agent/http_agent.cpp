@@ -58,8 +58,20 @@ std::unique_ptr<HttpAgent> HttpAgent::Builder::build() {
         m_headers["Content-Type"] = "application/json";
     }
 
-    return std::make_unique<HttpAgent>(ConstructorAccess{}, m_url, m_headers, m_agentId,
-                                        m_initialMessages, m_initialState, m_timeout);
+    if (m_maxJsonDepth == 0) {
+        throw AgentError(ErrorType::Validation, ErrorCode::ValidationError,
+                         "Maximum JSON nesting depth must be greater than zero");
+    }
+
+    auto agent = std::make_unique<HttpAgent>(ConstructorAccess{}, m_url, m_headers, m_agentId,
+                                             m_initialMessages, m_initialState, m_timeout);
+    agent->m_maxJsonDepth = m_maxJsonDepth;
+    return agent;
+}
+
+HttpAgent::Builder& HttpAgent::Builder::withMaxJsonDepth(size_t depth) {
+    m_maxJsonDepth = depth;
+    return *this;
 }
 
 HttpAgent::Builder HttpAgent::builder() {
@@ -384,9 +396,30 @@ bool HttpAgent::processSingleEvent(std::unique_ptr<Event> event, MiddlewareConte
 std::unique_ptr<Event> HttpAgent::parseSseEventData(const std::string& eventData) {
     // Parse raw SSE data. Any malformed JSON inside a `data:` payload is a
     // protocol error and must terminate the run instead of being skipped.
+    //
+    // Nesting depth is bounded while parsing: later stages (copies, patching,
+    // serialization) walk the document recursively, so a payload nested
+    // without limit would exhaust the stack. The callback sees the depth of
+    // the container that is about to open (0 for the top-level value).
+    struct DepthLimitExceeded {};
+    const size_t maxDepth = m_maxJsonDepth;
+    const nlohmann::json::parser_callback_t depthGuard =
+        [maxDepth](int depth, nlohmann::json::parse_event_t event, nlohmann::json&) {
+            if ((event == nlohmann::json::parse_event_t::object_start ||
+                 event == nlohmann::json::parse_event_t::array_start) &&
+                static_cast<size_t>(depth) >= maxDepth) {
+                throw DepthLimitExceeded{};
+            }
+            return true;
+        };
+
     nlohmann::json eventJson;
     try {
-        eventJson = nlohmann::json::parse(eventData);
+        eventJson = nlohmann::json::parse(eventData, depthGuard);
+    } catch (const DepthLimitExceeded&) {
+        throw AGUI_ERROR(parse, ErrorCode::ParseJsonError,
+                         "SSE event payload exceeds maximum JSON nesting depth of " +
+                             std::to_string(maxDepth));
     } catch (const nlohmann::json::parse_error& e) {
         throw AGUI_ERROR(parse, ErrorCode::ParseJsonError,
                          std::string("Malformed SSE event payload: ") + e.what());

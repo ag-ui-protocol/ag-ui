@@ -1354,3 +1354,109 @@ TEST(HttpAgentTest, RunAgentNotifiesMiddlewareOnHttpError) {
 
     EXPECT_EQ(errorMW->errorCount, 1);
 }
+
+// ─── JSON Nesting Depth Tests ────────────────────────────────────────────────
+
+static std::string nestedArrays(size_t depth) {
+    return std::string(depth, '[') + std::string(depth, ']');
+}
+
+static std::string stateSnapshotChunk(const std::string& snapshot) {
+    return "data: {\"type\":\"STATE_SNAPSHOT\",\"snapshot\":" + snapshot + "}\n\n";
+}
+
+TEST(HttpAgentTest, RunAgentFailsCleanlyOnDeeplyNestedEventPayload) {
+    auto mock = std::make_unique<MockHttpService>();
+    mock->sseChunks = {
+        "data: {\"type\":\"RUN_STARTED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n",
+        stateSnapshotChunk(nestedArrays(100000)),
+        "data: {\"type\":\"RUN_FINISHED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n",
+    };
+
+    auto agent = makeAgentWithMock(std::move(mock));
+
+    bool successCalled = false;
+    bool errorCalled = false;
+    std::string capturedError;
+
+    RunAgentParams params;
+    params.threadId = "t1";
+    params.runId = "r1";
+
+    agent->runAgent(
+        params,
+        [&](const RunAgentResult&) { successCalled = true; },
+        [&](const std::string& error) {
+            errorCalled = true;
+            capturedError = error;
+        });
+
+    EXPECT_FALSE(successCalled);
+    EXPECT_TRUE(errorCalled);
+    EXPECT_NE(capturedError.find("nesting depth"), std::string::npos) << capturedError;
+}
+
+TEST(HttpAgentTest, BuilderRejectsZeroMaxJsonDepth) {
+    EXPECT_THROW(HttpAgent::builder().withUrl("http://mock-host/run").withMaxJsonDepth(0).build(),
+                 AgentError);
+}
+
+TEST(HttpAgentTest, RunAgentAcceptsNestingWithinDefaultDepth) {
+    // Event object (1) + "a" object (2) + arrays (3..limit) reaches the limit exactly.
+    auto mock = std::make_unique<MockHttpService>();
+    mock->sseChunks = {
+        "data: {\"type\":\"RUN_STARTED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n",
+        stateSnapshotChunk("{\"a\":" + nestedArrays(HttpAgent::kDefaultMaxJsonDepth - 2) + "}"),
+        "data: {\"type\":\"RUN_FINISHED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n",
+    };
+
+    auto agent = makeAgentWithMock(std::move(mock));
+
+    bool successCalled = false;
+    std::string capturedError;
+
+    RunAgentParams params;
+    params.threadId = "t1";
+    params.runId = "r1";
+
+    agent->runAgent(
+        params,
+        [&](const RunAgentResult&) { successCalled = true; },
+        [&](const std::string& error) { capturedError = error; });
+
+    EXPECT_TRUE(successCalled) << capturedError;
+}
+
+TEST(HttpAgentTest, RunAgentHonorsConfiguredMaxJsonDepth) {
+    auto runWithLimit = [](size_t limit, size_t depth, std::string& error) {
+        auto mock = std::make_unique<MockHttpService>();
+        mock->sseChunks = {
+            "data: {\"type\":\"RUN_STARTED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n",
+            stateSnapshotChunk(nestedArrays(depth)),
+            "data: {\"type\":\"RUN_FINISHED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n",
+        };
+        auto agent = HttpAgent::builder()
+            .withUrl("http://mock-host/run")
+            .withAgentId(AgentId("mock_agent"))
+            .withMaxJsonDepth(limit)
+            .build();
+        agent->setHttpService(std::move(mock));
+
+        bool ok = false;
+        RunAgentParams params;
+        params.threadId = "t1";
+        params.runId = "r1";
+        agent->runAgent(
+            params,
+            [&](const RunAgentResult&) { ok = true; },
+            [&](const std::string& e) { error = e; });
+        return ok;
+    };
+
+    std::string error;
+    // The event object itself is one level, so a snapshot of depth 9 reaches 10.
+    EXPECT_TRUE(runWithLimit(10, 9, error)) << error;
+    error.clear();
+    EXPECT_FALSE(runWithLimit(10, 10, error));
+    EXPECT_NE(error.find("nesting depth"), std::string::npos) << error;
+}
