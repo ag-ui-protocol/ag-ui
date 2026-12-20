@@ -63,6 +63,11 @@ std::unique_ptr<HttpAgent> HttpAgent::Builder::build() {
         throw AgentError(ErrorType::Validation, ErrorCode::ValidationError,
                          "Maximum JSON nesting depth must be greater than zero");
     }
+    if (m_maxJsonDepth > kMaxAllowedJsonDepth) {
+        throw AgentError(ErrorType::Validation, ErrorCode::ValidationError,
+                         "Maximum JSON nesting depth must be at most " + std::to_string(kMaxAllowedJsonDepth) +
+                             ", got " + std::to_string(m_maxJsonDepth));
+    }
 
     auto agent = std::make_unique<HttpAgent>(ConstructorAccess{}, m_url, m_headers, m_agentId,
                                              m_initialMessages, m_initialState, m_timeout);

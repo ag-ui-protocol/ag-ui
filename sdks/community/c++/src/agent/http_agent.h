@@ -23,8 +23,18 @@ namespace agui {
 class HttpAgent : public IAgent {
 public:
     /// Default maximum nesting depth (objects and arrays) for one SSE event payload,
-    /// and for the agent state and activity content that events build up.
+    /// and for the agent state and activity content that events build up: 64.
+    ///
+    /// Copying, patching, serializing and destroying a JSON document recurse once
+    /// per nesting level. A Debug (-O0) build running on a std::thread with default
+    /// attributes (512 KB of stack on macOS) crashed at about 443 levels when
+    /// measured. The default stays well below a quarter of that.
     static constexpr size_t kDefaultMaxJsonDepth = kDefaultJsonDepthLimit;
+
+    /// Largest value Builder::withMaxJsonDepth() accepts: 128, which is less than
+    /// a third of the measured crash depth above. A larger value makes build()
+    /// throw a Validation AgentError.
+    static constexpr size_t kMaxAllowedJsonDepth = kMaxJsonDepthLimit;
 
     class Builder {
     public:
@@ -50,8 +60,9 @@ public:
          *
          * Events nested deeper fail the run with a parse error. The same limit
          * applies to the agent state and activity content after each STATE_* or
-         * ACTIVITY_* event is applied. Defaults to HttpAgent::kDefaultMaxJsonDepth.
-         * Must be greater than zero.
+         * ACTIVITY_* event is applied. Defaults to HttpAgent::kDefaultMaxJsonDepth (64).
+         * Must be greater than zero and at most HttpAgent::kMaxAllowedJsonDepth (128);
+         * otherwise build() throws a Validation AgentError.
          */
         Builder& withMaxJsonDepth(size_t depth);
         std::unique_ptr<HttpAgent> build();
