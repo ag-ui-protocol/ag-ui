@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -46,6 +47,9 @@ struct CannedResponse {
     std::string reason = "OK";
     std::vector<std::pair<std::string, std::string>> headers;
     std::string body;
+    // When non-zero, the status line and headers are flushed at once and the
+    // body follows after this delay.
+    int bodyDelayMs = 0;
 };
 
 // Minimal HTTP/1.1 server on 127.0.0.1 with an ephemeral port. Each connection
@@ -152,6 +156,13 @@ private:
         }
         out += "Content-Length: " + std::to_string(resp.body.size()) + "\r\n";
         out += "Connection: close\r\n\r\n";
+        if (resp.bodyDelayMs > 0) {
+            ::send(client, out.data(), out.size(), 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(resp.bodyDelayMs));
+            // The client may have closed the connection already.
+            ::send(client, resp.body.data(), resp.body.size(), MSG_NOSIGNAL);
+            return;
+        }
         out += resp.body;
         ::send(client, out.data(), out.size(), 0);
     }
@@ -343,5 +354,62 @@ TEST(RedirectTest, SendRequestRefusesSameOriginRedirect) {
     EXPECT_EQ(failure->code(), ErrorCode::NetworkInvalidResponse) << errorMessage;
     EXPECT_EQ(failure->message(), refusal(307, server.origin()));
     EXPECT_EQ(errorMessage.find("secret"), std::string::npos) << errorMessage;
+    EXPECT_EQ(server.requests().size(), 1u);
+}
+
+// The redirect is refused from its status line. The headers arrive at once and
+// the body only after the request timeout: a client that waited for the body
+// would time out (NetworkError) instead of refusing the redirect.
+TEST(RedirectTest, SendRequestRefusesRedirectBeforeReadingDelayedBody) {
+    LoopbackServer server([](const RecordedRequest&) {
+        CannedResponse r = redirectTo(307, "/next");
+        r.body = "ok";
+        r.bodyDelayMs = 850;
+        return r;
+    });
+
+    HttpService service;
+    HttpRequest request;
+    request.url = server.origin() + "/x";
+    request.method = HttpMethod::POST;
+    request.body = "{}";
+    request.timeoutMs = 350;
+
+    bool gotResponse = false;
+    std::optional<AgentError> failure;
+    const auto start = std::chrono::steady_clock::now();
+    service.sendRequest(
+        request, [&](const HttpResponse&) { gotResponse = true; },
+        [&](const AgentError& e) { failure = e; });
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - start)
+                               .count();
+
+    EXPECT_FALSE(gotResponse);
+    ASSERT_TRUE(failure.has_value());
+    EXPECT_EQ(failure->type(), ErrorType::Network) << failure->what();
+    EXPECT_EQ(failure->code(), ErrorCode::NetworkInvalidResponse) << failure->what();
+    EXPECT_EQ(failure->message(), refusal(307, server.origin()));
+    EXPECT_LT(elapsedMs, 350) << "the call waited for the body";
+    EXPECT_EQ(server.requests().size(), 1u);
+}
+
+// Same for the SSE run: the refusal comes from the status line, not after the
+// delayed body arrives.
+TEST(RedirectTest, RunRefusesRedirectBeforeReadingDelayedBody) {
+    LoopbackServer server([](const RecordedRequest&) {
+        CannedResponse r = redirectTo(307, "/next");
+        r.bodyDelayMs = 850;
+        return r;
+    });
+
+    const auto start = std::chrono::steady_clock::now();
+    RunOutcome outcome = runAgainst(server.origin() + "/start");
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - start)
+                               .count();
+
+    expectRedirectRefused(outcome, 307, server.origin());
+    EXPECT_LT(elapsedMs, 850) << "the run waited for the body";
     EXPECT_EQ(server.requests().size(), 1u);
 }

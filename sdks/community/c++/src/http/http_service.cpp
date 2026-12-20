@@ -79,6 +79,45 @@ bool isRedirectStatus(long status) {
     return status >= 300 && status < 400;
 }
 
+// Status code of an HTTP status line ("HTTP/x.y NNN reason\r\n"): 0 when the
+// header line is not a status line, -1 when it is one but the code is unreadable.
+int parseStatusLine(const char* buffer, size_t length) {
+    const std::string line(buffer, length);
+    if (line.compare(0, 5, "HTTP/") != 0) {
+        return 0;
+    }
+    const size_t spacePos = line.find(' ');
+    if (spacePos == std::string::npos || spacePos + 4 > line.size()) {
+        return -1;
+    }
+    int status = 0;
+    for (size_t i = spacePos + 1; i < spacePos + 4; ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(line[i]))) {
+            return -1;
+        }
+        status = status * 10 + (line[i] - '0');
+    }
+    return status;
+}
+
+// Header state of a non-streaming request.
+struct ResponseHeaderContext {
+    long redirectStatus = 0;  // the 3xx that stopped the transfer, 0 if none
+};
+
+// Header callback of a non-streaming request. A 3xx status line stops the
+// transfer at once, before any header after it or any body byte is read.
+size_t stopOnRedirectHeader(char* buffer, size_t size, size_t nitems, void* userdata) {
+    const size_t realsize = size * nitems;
+    auto* context = static_cast<ResponseHeaderContext*>(userdata);
+    const int status = parseStatusLine(buffer, realsize);
+    if (isRedirectStatus(status)) {
+        context->redirectStatus = status;
+        return 0;  // any value other than realsize makes libcurl abort the transfer
+    }
+    return realsize;
+}
+
 struct UrlOrigin {
     bool valid = false;
     std::string scheme;
@@ -200,9 +239,19 @@ void HttpService::sendRequest(const HttpRequest& request, HttpResponseCallback r
             throw std::runtime_error(std::string("curl_easy_setopt(WRITEDATA) failed: ") +
                                      curl_easy_strerror(wdRes));
         }
+        ResponseHeaderContext headerContext;
+        CURL_CHECK_SETOPT(curl, CURLOPT_HEADERFUNCTION, stopOnRedirectHeader);
+        CURL_CHECK_SETOPT(curl, CURLOPT_HEADERDATA, &headerContext);
 
         // Execute request
         CURLcode res = curl_easy_perform(curl);
+
+        // The header callback stopped the transfer on a 3xx status line. This
+        // is checked first, so the intentional stop (a write error to libcurl)
+        // is reported as the refused redirect, not as a transfer failure.
+        if (headerContext.redirectStatus != 0) {
+            throw redirectRefused(request.url, headerContext.redirectStatus);
+        }
 
         if (res != CURLE_OK) {
             std::string errorMsg = "CURL error: ";
@@ -365,12 +414,13 @@ void HttpService::sendSseOnce(const HttpRequest& current, std::atomic<bool>* can
                            curl_easy_strerror(rcRes));
         }
 
-        // A 3xx body (if any) aborts the transfer in sseWriteCallback, like any
-        // other non-2xx body, so the redirect is never read in full.
-        const bool finishedOrAbortedForStatus =
-            res == CURLE_OK || (res == CURLE_WRITE_ERROR && context.abortedDueToHttpError);
-        if (finishedOrAbortedForStatus && isRedirectStatus(responseCode)) {
-            const AgentError refused = redirectRefused(current.url, responseCode);
+        // sseHeaderCallback stops the transfer at a 3xx status line, before any
+        // body is read. That intentional stop is checked before the generic
+        // curl error handling below, which would report it as a write error.
+        if (context.abortedForRedirect ||
+            (res == CURLE_OK && isRedirectStatus(responseCode))) {
+            const long status = context.abortedForRedirect ? context.httpStatusCode : responseCode;
+            const AgentError refused = redirectRefused(current.url, status);
             Logger::errorf("[HttpService] ", refused.message());
             if (errorCallbackFunc) {
                 errorCallbackFunc(refused);
@@ -586,21 +636,19 @@ size_t HttpService::sseHeaderCallback(char* buffer, size_t size, size_t nitems, 
     // Parse HTTP status line: "HTTP/x.x NNN reason\r\n"
     // Each new "HTTP/" status line (e.g. after a 1xx interim response) overwrites the
     // previous one, so the final value is correct.
-    std::string headerLine(buffer, realsize);
-    if (headerLine.compare(0, 5, "HTTP/") == 0) {
-        size_t spacePos = headerLine.find(' ');
-        if (spacePos != std::string::npos && spacePos + 3 <= headerLine.size()) {
-            try {
-                context->httpStatusCode = std::stoi(headerLine.substr(spacePos + 1, 3));
-                Logger::debugf("[HttpService] SSE HTTP status code: ", context->httpStatusCode);
-            } catch (const std::invalid_argument&) {
-                Logger::errorf("[HttpService] Failed to parse HTTP status code from header: ", headerLine);
-                // set to -1, triggers error path in sseWriteCallback
-                context->httpStatusCode = -1;
-            } catch (const std::out_of_range&) {
-                Logger::errorf("[HttpService] HTTP status code out of range in header: ", headerLine);
-                context->httpStatusCode = -1;
-            }
+    const int status = parseStatusLine(buffer, realsize);
+    if (status == -1) {
+        Logger::errorf("[HttpService] Failed to parse HTTP status code from header: ",
+                       std::string(buffer, realsize));
+        // -1 triggers the error path in sseWriteCallback
+        context->httpStatusCode = -1;
+    } else if (status != 0) {
+        context->httpStatusCode = status;
+        Logger::debugf("[HttpService] SSE HTTP status code: ", context->httpStatusCode);
+        if (isRedirectStatus(status)) {
+            // Stop at the status line: no further header and no body is read.
+            context->abortedForRedirect = true;
+            return 0;
         }
     }
 
