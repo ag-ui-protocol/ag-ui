@@ -3382,10 +3382,16 @@ class ADKAgent:
             # If there was an existing execution, wait for it to complete
             if existing_execution and not existing_execution.is_complete:
                 logger.debug(f"Waiting for existing execution to complete for thread {input.thread_id}")
-                try:
-                    await existing_execution.task
-                except Exception as e:
-                    logger.debug(f"Previous execution completed with error: {e}")
+                # asyncio.wait, not ``await task``: the previous run may have
+                # been cancelled (a client's Stop) and still be unwinding.
+                # Awaiting the task directly would re-raise its CancelledError
+                # here, a BaseException that ends this new run with no terminal
+                # event; and cancelling this run while it waits would cancel
+                # the previous run's task too. asyncio.wait does neither.
+                await asyncio.wait({existing_execution.task})
+                previous = existing_execution.task
+                if not previous.cancelled() and previous.exception() is not None:
+                    logger.debug(f"Previous execution completed with error: {previous.exception()}")
             
             # Start background execution
             execution = await self._start_background_execution(
