@@ -19,7 +19,7 @@ import {
   type RawEvent,
   PROTOCOL_VERSION,
   contentToText,
-  fetchWithSameOriginRedirects,
+  fetchWithoutRedirects,
 } from "@ag-ui/client";
 import { Observable, type Subscriber } from "rxjs";
 import type { AgentCapabilities } from "@ag-ui/core";
@@ -583,7 +583,7 @@ export class WatsonxRunsAgent extends AbstractAgent {
   }
 
   private async refreshToken(apiKey: string): Promise<string> {
-    const response = await fetchWithSameOriginRedirects(
+    const response = await fetchWithoutRedirects(
       globalFetch,
       IAM_TOKEN_URL,
       {
@@ -727,7 +727,7 @@ export class WatsonxRunsAgent extends AbstractAgent {
     if (watsonxThreadId) body.thread_id = watsonxThreadId;
 
     const token = await this.getToken();
-    const response = await fetchWithSameOriginRedirects(
+    const response = await fetchWithoutRedirects(
       globalFetch,
       `${this.baseUrl}/v1/orchestrate/runs/stream?stream_timeout=${timeoutMs}`,
       {

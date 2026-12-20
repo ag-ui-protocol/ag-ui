@@ -1,4 +1,4 @@
-import { HttpAgent } from "@ag-ui/client";
+import { HttpAgent, fetchWithoutRedirects } from "@ag-ui/client";
 import type { AgentCapabilities } from "@ag-ui/core";
 import { AgentCapabilitiesSchema } from "@ag-ui/core/schemas";
 
@@ -51,10 +51,11 @@ export class AntigravityAgent extends HttpAgent {
 
   async getCapabilities(): Promise<AgentCapabilities> {
     const url = this.capabilitiesUrl();
-    // Through `this.fetch` (via fetchSameOrigin) — not the global — so an
-    // injected fetch (auth, proxy, retry, a Node polyfill) applies to capability
-    // discovery as well as to run(), and the same redirect rule holds.
-    const response = await this.fetchSameOrigin(
+    // Through `this.fetch` — not the global — so an injected fetch (auth,
+    // proxy, retry, a Node polyfill) applies to capability discovery as well as
+    // to run(). Like run(), it follows no redirect.
+    const response = await fetchWithoutRedirects(
+      (input: string, init: RequestInit) => this.fetch(input, init),
       url,
       this.capabilitiesRequestInit(),
     );

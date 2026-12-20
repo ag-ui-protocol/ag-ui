@@ -1,4 +1,4 @@
-import { HttpAgent } from "@ag-ui/client";
+import { HttpAgent, fetchWithoutRedirects } from "@ag-ui/client";
 import type { AgentCapabilities } from "@ag-ui/core";
 import { AgentCapabilitiesSchema } from "@ag-ui/core/schemas";
 
@@ -29,7 +29,9 @@ export class ADKAgent extends HttpAgent {
 
   async getCapabilities(): Promise<AgentCapabilities> {
     const url = this.capabilitiesUrl();
-    const response = await this.fetchSameOrigin(
+    // Through `this.fetch`, and like run(), following no redirect.
+    const response = await fetchWithoutRedirects(
+      (input: string, init: RequestInit) => this.fetch(input, init),
       url,
       this.capabilitiesRequestInit(),
     );

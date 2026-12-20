@@ -17,6 +17,8 @@ import {
   type SubmitToolResultContentBlock,
   type ToolCall,
 } from "@omnara/sdk";
+import { fetchWithoutRedirects } from "@ag-ui/client";
+import { AGUIError } from "@ag-ui/core";
 
 export type {
   Actor,
@@ -119,46 +121,20 @@ export function codeOf(error: unknown): string | undefined {
 const CALL_TIMEOUT_MS = 30_000;
 const PAGE_LIMIT = 100;
 
-/** An Omnara request was answered with a redirect, which is not followed. */
-class RedirectRefusedError extends Error {
-  constructor(message: string, options: { cause: unknown }) {
-    super(message, options);
-    this.name = "RedirectRefusedError";
-  }
-}
-
 /**
- * Sends an Omnara request without following redirects. The request body cannot
- * always be replayed, so a redirect fails the call instead of re-sending the
- * request and its credentials to another URL.
+ * Sends an Omnara request without following redirects: a 3xx fails the call
+ * with an AGUIError instead of re-sending the request and its credentials to
+ * another URL. Resolved at call time, so a replaced global fetch still applies.
  */
-async function fetchWithoutRedirects(
+function sendWithoutRedirects(
   input: RequestInfo | URL,
   init: RequestInit | undefined,
 ): Promise<Response> {
-  try {
-    return await fetch(input, { ...init, redirect: "error" });
-  } catch (error) {
-    const cause = (error as { cause?: { message?: unknown } } | null)?.cause;
-    if (
-      typeof cause?.message === "string" &&
-      cause.message.includes("redirect")
-    ) {
-      // Only the origin: the path and query can carry credentials.
-      const url = input instanceof Request ? input.url : String(input);
-      let origin = "the Omnara API";
-      try {
-        origin = new URL(url).origin;
-      } catch {
-        // Keep the generic name.
-      }
-      throw new RedirectRefusedError(
-        `Refused redirect from Omnara request to ${origin}; configure baseUrl as the final URL instead`,
-        { cause: error },
-      );
-    }
-    throw error;
-  }
+  return fetchWithoutRedirects(
+    (i: RequestInfo | URL, n: RequestInit) => fetch(i, n),
+    input,
+    init,
+  );
 }
 
 export function createOmnaraApi(options: {
@@ -178,7 +154,7 @@ export function createOmnaraApi(options: {
       const signal = init?.signal
         ? AbortSignal.any([init.signal, timeout])
         : timeout;
-      return fetchWithoutRedirects(input, { ...init, signal });
+      return sendWithoutRedirects(input, { ...init, signal });
     },
   });
   const project = { orgID: options.orgId, projectID: options.projectId };
@@ -312,15 +288,17 @@ export function createOmnaraApi(options: {
       // included. A redirect is final, so it stops the stream instead, and the
       // stream then fails with it.
       const refusal = new AbortController();
-      let refused: RedirectRefusedError | undefined;
+      let refused: AGUIError | undefined;
       const streamClient = createOmnaraClient({
         baseUrl: options.baseUrl,
         auth,
         fetch: async (input, init) => {
           try {
-            return await fetchWithoutRedirects(input, init);
+            return await sendWithoutRedirects(input, init);
           } catch (error) {
-            if (error instanceof RedirectRefusedError) {
+            // Only the redirect refusal is an AGUIError here; a network
+            // failure is left to the SDK's reconnect.
+            if (error instanceof AGUIError) {
               refused = error;
               refusal.abort(error);
             }

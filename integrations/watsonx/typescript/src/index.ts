@@ -23,7 +23,7 @@ import {
   PROTOCOL_VERSION,
   contentHasMedia,
   contentToText,
-  fetchWithSameOriginRedirects,
+  fetchWithoutRedirects,
 } from "@ag-ui/client";
 import { Observable } from "rxjs";
 import type { AgentCapabilities } from "@ag-ui/core";
@@ -111,7 +111,7 @@ export class WatsonxAgent extends AbstractAgent {
   }
 
   private async refreshToken(): Promise<string> {
-    const response = await fetchWithSameOriginRedirects(
+    const response = await fetchWithoutRedirects(
       globalFetch,
       IAM_TOKEN_URL,
       {
@@ -239,7 +239,7 @@ export class WatsonxAgent extends AbstractAgent {
     subscriber.next(stepStarted);
     this.stepInProgress = true;
 
-    const response = await fetchWithSameOriginRedirects(
+    const response = await fetchWithoutRedirects(
       globalFetch,
       `${this.baseUrl}/v1/orchestrate/${this.watsonxAgentId}/chat/completions`,
       {

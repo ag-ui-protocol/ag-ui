@@ -8,6 +8,7 @@ import {
   EventType,
   HttpAgent,
   enforceOutgoingInput,
+  fetchWithoutRedirects,
   runHttpRequest,
   transformHttpEventStream,
   type AgentConfig,
@@ -48,8 +49,10 @@ export class CloudflareAgentsHttpAgent extends HttpAgent {
   // `HttpAgent.clone()` keeps the prototype, so clones route by thread too.
   run(input: RunAgentInput): Observable<BaseEvent> {
     const url = threadUrl(this.url, input.threadId);
+    // Like HttpAgent.run(), following no redirect.
     const events = runHttpRequest(() =>
-      this.fetchSameOrigin(
+      fetchWithoutRedirects(
+        (input: string, init: RequestInit) => this.fetch(input, init),
         url,
         this.requestInit(enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries })),
       ),
