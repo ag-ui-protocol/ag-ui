@@ -51,15 +51,19 @@ const sseBody =
   'data: {"type":"RUN_STARTED","threadId":"t1","runId":"r1"}\n\n' +
   'data: {"type":"RUN_FINISHED","threadId":"t1","runId":"r1"}\n\n';
 
+function sendSse(res: ServerResponse) {
+  res.writeHead(200, { "Content-Type": "text/event-stream" });
+  res.end(sseBody);
+}
+
+const credentials = { Authorization: "Bearer test-token", "X-Api-Key": "test-key" };
+
 describe("HttpAgent redirect handling", () => {
   let target: TestServer | undefined;
   let entry: TestServer | undefined;
 
   beforeEach(async () => {
-    target = await startServer((_req, res) => {
-      res.writeHead(200, { "Content-Type": "text/event-stream" });
-      res.end(sseBody);
-    });
+    target = await startServer((_req, res) => sendSse(res));
   });
 
   afterEach(async () => {
@@ -69,19 +73,19 @@ describe("HttpAgent redirect handling", () => {
     target = undefined;
   });
 
-  for (const status of [302, 307, 308]) {
-    it(`does not re-send the run request after a ${status} to another origin`, async () => {
+  for (const status of [301, 302, 303, 307, 308]) {
+    it(`fails the run and sends nothing after a ${status} to another origin`, async () => {
       entry = await startServer((_req, res) => {
         res.writeHead(status, { Location: `${target!.origin}/run` });
         res.end();
       });
 
-      const agent = new HttpAgent({
-        url: `${entry.origin}/run`,
-        headers: { Authorization: "Bearer test-token", "X-Api-Key": "test-key" },
-      });
+      const agent = new HttpAgent({ url: `${entry.origin}/run`, headers: credentials });
 
-      await expect(agent.runAgent({ runId: "r1" })).rejects.toThrow();
+      const run = agent.runAgent({ runId: "r1" });
+      await expect(run).rejects.toThrow(/cross-origin redirect/i);
+      await expect(run).rejects.toThrow(entry.origin);
+      await expect(run).rejects.toThrow(target!.origin);
 
       expect(entry.requests).toHaveLength(1);
       expect(entry.requests[0].headers.authorization).toBe("Bearer test-token");
@@ -89,33 +93,112 @@ describe("HttpAgent redirect handling", () => {
     });
   }
 
-  it("still completes a run when the server does not redirect", async () => {
-    const agent = new HttpAgent({
-      url: `${target!.origin}/run`,
-      headers: { Authorization: "Bearer test-token" },
+  for (const status of [301, 302, 303, 307, 308]) {
+    it(`follows a same-origin ${status} and re-sends the run with its headers`, async () => {
+      entry = await startServer((req, res) => {
+        if (req.url === "/start") {
+          res.writeHead(status, { Location: "/run" });
+          res.end();
+          return;
+        }
+        sendSse(res);
+      });
+
+      const agent = new HttpAgent({ url: `${entry.origin}/start`, headers: credentials });
+      await agent.runAgent({ runId: "r1" });
+
+      expect(entry.requests.map((r) => `${r.method} ${r.url}`)).toEqual([
+        "POST /start",
+        "POST /run",
+      ]);
+      const followed = entry.requests[1];
+      expect(followed.headers.authorization).toBe("Bearer test-token");
+      expect(followed.headers["x-api-key"]).toBe("test-key");
+      expect(followed.body).toBe(entry.requests[0].body);
+      expect(JSON.parse(followed.body).runId).toBe("r1");
     });
+  }
+
+  it("fails cleanly on a same-origin redirect loop after 5 hops", async () => {
+    entry = await startServer((req, res) => {
+      res.writeHead(307, { Location: `/loop-${entry!.requests.length}` });
+      res.end();
+    });
+
+    const agent = new HttpAgent({ url: `${entry.origin}/run`, headers: credentials });
+
+    await expect(agent.runAgent({ runId: "r1" })).rejects.toThrow(/too many redirects/i);
+    // The original request plus at most 5 followed hops.
+    expect(entry.requests).toHaveLength(6);
+  });
+
+  it("still completes a run when the server does not redirect", async () => {
+    const agent = new HttpAgent({ url: `${target!.origin}/run`, headers: credentials });
 
     await agent.runAgent({ runId: "r1" });
 
     expect(target!.requests).toHaveLength(1);
     expect(target!.requests[0].method).toBe("POST");
   });
+});
 
-  it("sets redirect to error in the default request init", () => {
-    class InspectableAgent extends HttpAgent {
-      public init() {
-        return this.requestInit({
-          threadId: "t1",
-          runId: "r1",
-          tools: [],
-          context: [],
-          forwardedProps: {},
-          state: {},
-          messages: [],
-        });
+describe("HttpAgent redirect policy (scheme and port)", () => {
+  function redirectThenSse(location: string) {
+    const calls: { url: string; init: RequestInit }[] = [];
+    const fetch = async (url: string, init: RequestInit) => {
+      calls.push({ url, init });
+      if (calls.length === 1) {
+        return new Response(null, { status: 307, headers: { Location: location } });
       }
-    }
-    const agent = new InspectableAgent({ url: "http://127.0.0.1:1/run" });
-    expect(agent.init().redirect).toBe("error");
+      return new Response(sseBody, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    };
+    return { calls, fetch };
+  }
+
+  it("asks fetch not to follow redirects itself", async () => {
+    const { calls, fetch } = redirectThenSse("/run");
+    const agent = new HttpAgent({ url: "http://agent.test/start", fetch });
+    await agent.runAgent({ runId: "r1" });
+    expect(calls.every((c) => c.init.redirect === "manual")).toBe(true);
+  });
+
+  it("allows an http to https upgrade on the same host", async () => {
+    const { calls, fetch } = redirectThenSse("https://agent.test/run");
+    const agent = new HttpAgent({ url: "http://agent.test/run", fetch });
+    await agent.runAgent({ runId: "r1" });
+    expect(calls.map((c) => c.url)).toEqual(["http://agent.test/run", "https://agent.test/run"]);
+  });
+
+  for (const [from, to] of [
+    ["https://agent.test/run", "http://agent.test/run"],
+    ["http://agent.test/run", "http://agent.test:8080/run"],
+    ["http://agent.test/run", "https://agent.test:8443/run"],
+    ["http://agent.test/run", "http://other.test/run"],
+  ]) {
+    it(`rejects a redirect from ${from} to ${to}`, async () => {
+      const { calls, fetch } = redirectThenSse(to);
+      const agent = new HttpAgent({ url: from, fetch });
+      await expect(agent.runAgent({ runId: "r1" })).rejects.toThrow(/cross-origin redirect/i);
+      expect(calls).toHaveLength(1);
+    });
+  }
+
+  it("fails closed when the redirect target cannot be inspected", async () => {
+    const calls: string[] = [];
+    const fetch = async (url: string) => {
+      calls.push(url);
+      // What a browser returns for redirect: "manual".
+      const opaque = new Response(null, { status: 200 });
+      Object.defineProperty(opaque, "type", { value: "opaqueredirect" });
+      Object.defineProperty(opaque, "status", { value: 0 });
+      Object.defineProperty(opaque, "ok", { value: false });
+      return opaque;
+    };
+    const agent = new HttpAgent({ url: "http://agent.test/run", fetch });
+    await expect(agent.runAgent({ runId: "r1" })).rejects.toThrow(/redirect/i);
+    expect(calls).toHaveLength(1);
   });
 });

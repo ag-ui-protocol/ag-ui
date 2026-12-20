@@ -2,7 +2,7 @@ import { AbstractAgent, RunAgentResult } from "./agent";
 import { runHttpRequest } from "@/run/http-request";
 import { enforceOutgoingInput } from "@/enforce";
 import { HttpAgentConfig, HttpAgentFetchFn, RunAgentParameters } from "./types";
-import { RunAgentInput, BaseEvent } from "@ag-ui/core";
+import { AGUIError, RunAgentInput, BaseEvent } from "@ag-ui/core";
 import { structuredClone_ } from "@/utils";
 import { transformHttpEventStream } from "@/transform/http";
 import { Observable } from "rxjs";
@@ -10,6 +10,23 @@ import { AgentSubscriber } from "./subscriber";
 
 interface RunHttpAgentConfig extends RunAgentParameters {
   abortController?: AbortController;
+}
+
+const MAX_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+/**
+ * A redirect may be followed only to the same origin, or from http to https
+ * on the same host and the same (or both default) port.
+ */
+function isAllowedRedirect(from: URL, to: URL): boolean {
+  if (from.origin === to.origin) return true;
+  return (
+    from.protocol === "http:" &&
+    to.protocol === "https:" &&
+    from.hostname === to.hostname &&
+    from.port === to.port
+  );
 }
 
 /**
@@ -60,11 +77,56 @@ export class HttpAgent extends AbstractAgent {
       },
       body: JSON.stringify(sanitizeOutgoingInput(input)),
       signal: this.abortController.signal,
-      // Never follow redirects: fetch would re-send the run (headers, and the
-      // body on 307/308) to whatever URL the response names. A redirect fails
-      // the run; point the agent at the final URL instead.
-      redirect: "error",
     };
+  }
+
+  /**
+   * Sends the run request and follows redirects only within the agent's own
+   * origin. fetch's own redirect handling is disabled: it would re-send the
+   * run's headers (and, for 307/308, its body) to any URL a response names.
+   * Same-origin redirects, and an http to https upgrade on the same host and
+   * port, are followed by re-sending the original request unchanged, up to
+   * MAX_REDIRECTS hops. Any other redirect fails the run before a request
+   * reaches the new location.
+   */
+  private async fetchRun(requestInit: RequestInit): Promise<Response> {
+    const init: RequestInit = { ...requestInit, redirect: "manual" };
+    let url = this.url;
+
+    for (let hops = 0; ; hops++) {
+      const response = await this.fetch(url, init);
+
+      // Browsers hide the status and Location of a redirect fetched with
+      // redirect: "manual", so the target cannot be checked: fail closed.
+      if (response.type === "opaqueredirect") {
+        throw new AGUIError(
+          `HttpAgent: ${url} answered with a redirect whose target cannot be inspected; ` +
+            `configure the agent with the final URL`,
+        );
+      }
+
+      const location = REDIRECT_STATUSES.has(response.status)
+        ? response.headers.get("location")
+        : null;
+      if (location === null) return response;
+
+      const from = new URL(url);
+      const to = new URL(location, from);
+      if (!isAllowedRedirect(from, to)) {
+        throw new AGUIError(
+          `HttpAgent: refused cross-origin redirect from ${from.origin} to ${to.origin}; ` +
+            `configure the agent with the final URL`,
+        );
+      }
+      if (hops >= MAX_REDIRECTS) {
+        throw new AGUIError(
+          `HttpAgent: too many redirects (more than ${MAX_REDIRECTS}) starting at ${this.url}`,
+        );
+      }
+
+      await response.body?.cancel().catch(() => {});
+      url = to.href;
+    }
   }
 
   public runAgent(
@@ -101,8 +163,7 @@ export class HttpAgent extends AbstractAgent {
     // transmits enforced input. Unknown material is stripped with a warning;
     // a malformed known field fails the run before a byte leaves the process.
     const httpEvents = runHttpRequest(() =>
-      this.fetch(
-        this.url,
+      this.fetchRun(
         this.requestInit(enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries })),
       ),
     );
