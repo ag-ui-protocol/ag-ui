@@ -195,6 +195,51 @@ class SpringAiAgentTest {
     }
 
     @Test
+    void reissueEmitsMessagesSnapshotOfInputHistoryWhenEnabled() {
+        // The replay path must honor emitMessagesSnapshot too: the builder promises a
+        // snapshot before RUN_FINISHED. Replaying produces no new messages, so the
+        // input history is the durable conversation.
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicInteger modelCalls = new AtomicInteger();
+        ChatModel model = new ChatModel() {
+            @Override
+            public ChatResponse call(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return new ChatResponse(List.of());
+            }
+
+            @Override
+            public Flux<ChatResponse> stream(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return Flux.just(chunk("ok"));
+            }
+        };
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund ORD-1001"),
+                        assistantToolCallMessage("a1", "c1", "request_approval", "{}")),
+                List.of(), List.of(), null, List.of());
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(model))
+                .messageIdGenerator(sequentialIds())
+                .interruptTools(List.of(approval))
+                .emitMessagesSnapshot(true)
+                .build();
+
+        List<Event> events = collect(agent.run(input));
+
+        List<EventType> types = events.stream().map(Event::type).toList();
+        assertEquals(1, types.stream().filter(t -> t == EventType.MESSAGES_SNAPSHOT).count());
+        assertTrue(types.indexOf(EventType.MESSAGES_SNAPSHOT) < types.indexOf(EventType.RUN_FINISHED),
+                types.toString());
+        MessagesSnapshotEvent snapshot = (MessagesSnapshotEvent) events.stream()
+                .filter(e -> e.type() == EventType.MESSAGES_SNAPSHOT)
+                .findFirst()
+                .orElseThrow();
+        assertEquals(input.messages(), snapshot.messages());
+        assertEquals(0, modelCalls.get());
+    }
+
+    @Test
     void reissuesOnlyTheInterruptNoResumeEntryAnswers() {
         Tool approval = new Tool("request_approval", "Ask the human to approve",
                 new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));

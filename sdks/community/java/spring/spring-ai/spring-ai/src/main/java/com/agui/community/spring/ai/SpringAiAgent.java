@@ -426,6 +426,13 @@ public final class SpringAiAgent implements Agent {
                     stateAvailable
                             ? Flux.<Event>just(new StateSnapshotEvent(input.state()))
                             : Flux.<Event>empty(),
+                    // Replaying produces no new messages, so the input history is the
+                    // whole durable conversation. Honor emitMessagesSnapshot here too,
+                    // which otherwise only runs on the model-turn path below.
+                    emitMessagesSnapshot
+                            ? Flux.<Event>just(new MessagesSnapshotEvent(
+                                    snapshotMessages(input.messages(), List.of())))
+                            : Flux.<Event>empty(),
                     Flux.<Event>just(new RunFinishedEvent(
                             input.threadId(), input.runId(), reissued, null, null, null))));
             return JdkFlowAdapter.publisherToFlowPublisher(events);
