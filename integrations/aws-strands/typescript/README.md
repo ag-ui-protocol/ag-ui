@@ -165,10 +165,11 @@ for (const event of opening) {
 }
 // Drive the iterator manually rather than using `for await` so Strands'
 // terminal AgentResult (including approval interrupts) is preserved for finish().
-const iterator = agent.stream(prompt)[Symbol.asyncIterator]();
+let iterator: AsyncIterator<unknown> | undefined;
 let finalResult: StrandsAgentResultLike | undefined;
 let iteratorDone = false;
 try {
+  iterator = agent.stream(prompt)[Symbol.asyncIterator]();
   while (true) {
     const step = await iterator.next();
     if (step.done) {
@@ -184,18 +185,22 @@ try {
       // Publish each mapped AG-UI BaseEvent over your own transport / activity.
     }
   }
+  const closing = mapper.finish({ result: finalResult });
+  for (const event of closing) {
+    // Publish each closing AG-UI BaseEvent (RUN_FINISHED / approval interrupts).
+  }
+} catch (err) {
+  for (const event of mapper.error(err)) {
+    // Publish each error AG-UI BaseEvent (closes open streams + RUN_ERROR).
+  }
 } finally {
-  if (!iteratorDone) {
+  if (iterator && !iteratorDone) {
     try {
       await iterator.return?.();
     } catch {
       // Preserve the original loop error if closing the iterator also rejects.
     }
   }
-}
-const closing = mapper.finish({ result: finalResult });
-for (const event of closing) {
-  // Publish each closing AG-UI BaseEvent (RUN_FINISHED / approval interrupts).
 }
 
 // Or wrap any AsyncIterable directly:
