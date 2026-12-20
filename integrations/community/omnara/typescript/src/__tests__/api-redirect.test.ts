@@ -117,6 +117,31 @@ describe("Omnara API redirects", () => {
     });
   }
 
+  it("names only the request origin when it refuses a redirect", async () => {
+    const target = await sink();
+    const entry = await startServer((_req, res) => {
+      res.writeHead(302, { Location: `${target.origin}/x?sig=SECRET456` });
+      res.end();
+    });
+    servers.push(entry);
+    const api = createOmnaraApi({
+      apiKey: "test-key",
+      orgId: ORG,
+      projectId: PROJECT,
+      baseUrl: `${entry.origin}/tenant-SECRET123`,
+    });
+
+    const error = await failure(api.createConfig("name: probe\n", "yaml"));
+
+    expect(entry.requests).toHaveLength(1);
+    expect(entry.requests[0].url).toContain("SECRET123");
+    expect(error.message).toMatch(/Refused redirect/);
+    expect(error.message).toContain(entry.origin);
+    expect(error.message).not.toContain("SECRET123");
+    expect(error.message).not.toContain("SECRET456");
+    expect(error.message).not.toContain(ORG);
+  });
+
   it("does not follow a same-origin redirect either (fails closed)", async () => {
     const entry = await startServer((req, res) => {
       res.writeHead(307, { Location: `/moved${req.url}` });

@@ -136,9 +136,16 @@ async function fetchWithoutRedirects(
       typeof cause?.message === "string" &&
       cause.message.includes("redirect")
     ) {
+      // Only the origin: the path and query can carry credentials.
       const url = input instanceof Request ? input.url : String(input);
+      let origin = "the Omnara API";
+      try {
+        origin = new URL(url).origin;
+      } catch {
+        // Keep the generic name.
+      }
       throw new Error(
-        `Refused redirect from Omnara request to ${url}; configure baseUrl as the final URL instead`,
+        `Refused redirect from Omnara request to ${origin}; configure baseUrl as the final URL instead`,
         { cause: error },
       );
     }
