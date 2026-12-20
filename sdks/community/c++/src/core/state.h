@@ -40,6 +40,12 @@ public:
     void setState(const nlohmann::json& state);
     void applyPatch(const nlohmann::json& patch);
     void applyPatchOp(const JsonPatchOp& op);
+    /**
+     * @brief The value at JSON Pointer @p path, resolved by the same rules as
+     *        the patch operations, or nullptr when the path does not exist.
+     * @throws AgentError for a malformed array index, as applyPatchOp does.
+     */
+    const nlohmann::json* valueAtPath(const std::string& path) const;
     bool validateState() const;
     nlohmann::json createSnapshot() const;
     void restoreFromSnapshot(const nlohmann::json& snapshot);
