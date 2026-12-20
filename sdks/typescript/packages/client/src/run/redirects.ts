@@ -188,15 +188,15 @@ async function assertNotFollowedElsewhere(
  * `redirect: "manual"`.
  *
  * Browsers hide the target of a redirect fetched with `redirect: "manual"`
- * (an opaque redirect). In a browser window, when the request URL is on the
- * page's own origin, the request is sent again with `mode: "same-origin"`
+ * (an opaque redirect). So in a browser window, when the request URL is on
+ * the page's own origin, the request is sent once with `mode: "same-origin"`
  * and `redirect: "follow"`: the browser then follows only same-origin
  * redirects and fails with a network error, before it sends anything, on a
  * hop to another origin. We do not use `redirect: "follow"` with the default
  * CORS mode: there the browser would re-send custom headers (and, for
  * 307/308, the body) to any origin that accepts the CORS preflight, before
  * any check after the response could run. So an opaque redirect from a URL
- * on another origin than the page still fails closed.
+ * on another origin than the page fails closed.
  *
  * The caller's `init.redirect` is honored where it is stricter than this
  * policy:
@@ -220,18 +220,27 @@ export async function fetchWithSameOriginRedirects(
     return response;
   }
 
+  // In a browser window, a request on the page's own origin is sent once, in
+  // same-origin mode. Sending it first with redirect: "manual" would only
+  // return an opaque redirect, and the request would have to be sent again.
+  const pageOrigin = windowOrigin();
+  if (pageOrigin !== undefined) {
+    const target = parseUrl(url);
+    if (target !== undefined && hasTupleOrigin(target) && target.origin === pageOrigin) {
+      return fetchWithinPageOrigin(fetchFn, target, init);
+    }
+  }
+
   let currentInit: RequestInit = { ...init, redirect: "manual" };
   let current = url;
 
   for (let hops = 0; ; hops++) {
     const response = await fetchFn(current, currentInit);
 
+    // Browsers hide the status and Location of a redirect fetched with
+    // redirect: "manual", so the target cannot be checked: fail closed.
     if (response.type === "opaqueredirect") {
       await discardBody(response);
-      const from = resolveUrl(current);
-      if (from.origin === windowOrigin()) {
-        return fetchFollowingSameOriginOnly(fetchFn, from, currentInit);
-      }
       throw new AGUIError(
         `${originForMessage(current)} answered with a redirect whose target cannot be inspected; ` +
           `configure the final URL instead`,
@@ -297,11 +306,12 @@ export async function fetchWithSameOriginRedirects(
 }
 
 /**
- * Re-sends a request whose URL is on the page's origin and lets the browser
+ * Sends a request whose URL is on the page's origin and lets the browser
  * follow its redirects, restricted to that origin by `mode: "same-origin"`.
- * The browser applies its own redirect limit and method rules here.
+ * The browser applies its own redirect limit and method rules here, and
+ * fails with a network error before it sends anything to another origin.
  */
-async function fetchFollowingSameOriginOnly(
+async function fetchWithinPageOrigin(
   fetchFn: HttpAgentFetchFn,
   from: URL,
   init: RequestInit,
@@ -311,9 +321,11 @@ async function fetchFollowingSameOriginOnly(
     response = await fetchFn(from.href, { ...init, mode: "same-origin", redirect: "follow" });
   } catch (error) {
     if ((error as { name?: unknown } | null)?.name === "AbortError") throw error;
+    // The browser reports a refused cross-origin hop and any other network
+    // failure the same way, so the message names both.
     throw new AGUIError(
-      `${from.origin} answered with a redirect that could not be followed within ` +
-        `${from.origin}; configure the final URL instead (${String(error)})`,
+      `Request to ${from.origin} failed; only redirects within ${from.origin} are ` +
+        `followed, so configure the final URL if it redirects elsewhere (${String(error)})`,
     );
   }
   if (response.type === "opaqueredirect") {

@@ -403,14 +403,35 @@ describe("HttpAgent redirect policy (scheme and port)", () => {
       vi.unstubAllGlobals();
     });
 
-    it("lets the browser follow a redirect on the page's origin in same-origin mode", async () => {
+    it("sends a request on the page's origin once, in same-origin mode", async () => {
       const { calls, fetch } = browserFetch();
       const agent = new HttpAgent({ url: "/run", fetch });
       await agent.runAgent({ runId: "r1" });
       expect(calls.map((c) => [c.url, c.init.redirect, c.init.mode])).toEqual([
-        ["/run", "manual", undefined],
         ["http://agent.test/run", "follow", "same-origin"],
       ]);
+    });
+
+    it("keeps an AbortError and names the origin on any other failure", async () => {
+      const abortFetch = async () => {
+        throw new DOMException("aborted", "AbortError");
+      };
+      // The agent treats an AbortError as a cancelled run, not a failure; a
+      // wrapped error would reject the run instead.
+      await expect(
+        new HttpAgent({ url: "/run?token=SECRET", fetch: abortFetch }).runAgent({ runId: "r1" }),
+      ).resolves.toBeDefined();
+
+      const failingFetch = async () => {
+        throw new TypeError("Failed to fetch");
+      };
+      const run = new HttpAgent({ url: "/run?token=SECRET", fetch: failingFetch }).runAgent({
+        runId: "r1",
+      });
+      await expect(run).rejects.toThrow(
+        /^Request to http:\/\/agent\.test failed; only redirects within http:\/\/agent\.test/,
+      );
+      await expect(run).rejects.not.toThrow(/SECRET/);
     });
 
     it("still fails closed on an opaque redirect from another origin than the page", async () => {
