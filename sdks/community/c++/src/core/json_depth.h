@@ -40,6 +40,12 @@ size_t jsonNestingDepth(const nlohmann::json& value);
 void enforceJsonNestingDepth(const nlohmann::json& value, size_t maxDepth, const std::string& subject);
 
 /**
+ * @brief Throws the Parse/ParseJsonError AgentError that
+ *        enforceJsonNestingDepth throws for @p maxDepth and @p subject.
+ */
+[[noreturn]] void throwJsonNestingDepthExceeded(size_t maxDepth, const std::string& subject);
+
+/**
  * @brief Parses @p text and rejects it, without building it, when it is
  *        nested deeper than @p maxDepth. Malformed input throws
  *        nlohmann::json::parse_error as usual.

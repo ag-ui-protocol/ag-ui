@@ -41,18 +41,86 @@ AgentStateMutation mergeMutations(const AgentStateMutation& first, const AgentSt
     return merged;
 }
 
-// Applies a JSON Patch to a copy of `document` one operation at a time and
-// checks the nesting depth after each operation, so no intermediate result
-// grows far past `maxDepth` (a copy or move can double the depth). Throws on
-// failure; `document` itself is never modified.
+// Nesting levels above the value that a patch operation writes at `path`: one
+// per JSON Pointer segment. As in StateManager, "" and "/" name the root.
+size_t patchPathLevels(const std::string& path) {
+    if (path.empty() || path == "/") {
+        return 0;
+    }
+    return static_cast<size_t>(std::count(path.begin(), path.end(), '/'));
+}
+
+// The value an add, replace, copy or move just wrote at `path`. A final "-"
+// segment appends to an array, so the value is that array's last element.
+const nlohmann::json* writtenValue(const StateManager& stateManager, const std::string& path) {
+    const std::string appendSuffix = "/-";
+    if (path.size() >= appendSuffix.size() &&
+        path.compare(path.size() - appendSuffix.size(), appendSuffix.size(), appendSuffix) == 0) {
+        const nlohmann::json* parent = stateManager.valueAtPath(path.substr(0, path.size() - appendSuffix.size()));
+        if (parent != nullptr && parent->is_array()) {
+            return parent->empty() ? nullptr : &parent->back();
+        }
+    }
+    return stateManager.valueAtPath(path);
+}
+
+// Applies one JSON Patch operation to `stateManager`, with the same error
+// mapping as StateManager::applyPatch.
+void applyOneOperation(StateManager& stateManager, const nlohmann::json& opJson) {
+    try {
+        stateManager.applyPatchOp(JsonPatchOp::fromJson(opJson));
+    } catch (const AgentError& e) {
+        Logger::errorf("applyPatchWithDepthLimit: patch operation failed: ", e.what());
+        throw;
+    } catch (const nlohmann::json::exception& e) {
+        Logger::errorf("applyPatchWithDepthLimit: patch JSON error: ", e.what());
+        throw AgentError(ErrorType::State, ErrorCode::StatePatchFailed,
+                         "JSON patch failed: " + std::string(e.what()));
+    } catch (const std::exception& e) {
+        Logger::errorf("applyPatchWithDepthLimit: patch error: ", e.what());
+        throw AgentError(ErrorType::State, ErrorCode::StatePatchFailed,
+                         "Patch operation failed: " + std::string(e.what()));
+    }
+}
+
+// Applies a JSON Patch to one working copy of `document` and checks the
+// nesting depth after each operation, so no intermediate result grows far
+// past `maxDepth` (a copy or move can double the depth). An operation can
+// only deepen the document where it writes, so the check after it measures
+// only the written value plus the levels of its path. The cost is linear in
+// the size of the document plus the size of the patch. Throws on failure;
+// `document` itself is never modified, because the working copy is dropped.
 nlohmann::json applyPatchWithDepthLimit(const nlohmann::json& document, const nlohmann::json& patch,
                                         size_t maxDepth, const std::string& subject) {
-    StateManager stateManager(document);
     if (!patch.is_array()) {
-        stateManager.applyPatch(patch);  // throws the usual "Patch must be an array" error
+        throw AgentError(ErrorType::Validation, ErrorCode::ValidationInvalidArgument, "Patch must be an array");
     }
-    for (const auto& op : patch) {
-        stateManager.applyPatch(nlohmann::json::array({op}));
+    StateManager stateManager(document);
+    for (const auto& opJson : patch) {
+        applyOneOperation(stateManager, opJson);
+
+        // Remove and test cannot deepen the document. Add, replace, copy and
+        // move write one value at "path"; measure that value as written. It
+        // can differ from the given or source value: a copy of an ancestor
+        // also holds the objects that the add created along the path.
+        const std::string opName = opJson["op"].get<std::string>();
+        if (opName != "add" && opName != "replace" && opName != "copy" && opName != "move") {
+            continue;
+        }
+        const std::string path = opJson["path"].get<std::string>();
+        const size_t levels = patchPathLevels(path);
+        const nlohmann::json* written = writtenValue(stateManager, path);
+        if (written == nullptr) {
+            // Not expected after a successful operation; check the whole document.
+            enforceJsonNestingDepth(stateManager.currentState(), maxDepth, subject);
+            continue;
+        }
+        if (levels > maxDepth || jsonNestingDepth(*written) > maxDepth - levels) {
+            throwJsonNestingDepthExceeded(maxDepth, subject);
+        }
+    }
+    // A document that was already too deep stays rejected, as before.
+    if (!patch.empty()) {
         enforceJsonNestingDepth(stateManager.currentState(), maxDepth, subject);
     }
     return stateManager.currentState();

@@ -215,6 +215,11 @@ void StateManager::applyPatchOp(const JsonPatchOp& op) {
     }
 }
 
+const nlohmann::json* StateManager::valueAtPath(const std::string& path) const {
+    // getValueAtPath only reads: it looks up existing keys and indexes.
+    return const_cast<StateManager*>(this)->getValueAtPath(path);
+}
+
 bool StateManager::validateState() const {
     return !m_currentState.is_null();
 }

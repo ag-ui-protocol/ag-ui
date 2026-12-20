@@ -7,12 +7,12 @@
 
 namespace agui {
 
-namespace {
-
-[[noreturn]] void throwDepthExceeded(size_t maxDepth, const std::string& subject) {
+void throwJsonNestingDepthExceeded(size_t maxDepth, const std::string& subject) {
     throw AGUI_ERROR(parse, ErrorCode::ParseJsonError,
                      subject + " exceeds maximum JSON nesting depth of " + std::to_string(maxDepth));
 }
+
+namespace {
 
 // SAX handler for topLevelStringMember. It keeps only a depth counter and the
 // current value of the wanted member, never the document. The parameter types
@@ -119,7 +119,7 @@ size_t jsonNestingDepth(const nlohmann::json& value) {
 
 void enforceJsonNestingDepth(const nlohmann::json& value, size_t maxDepth, const std::string& subject) {
     if (jsonNestingDepth(value) > maxDepth) {
-        throwDepthExceeded(maxDepth, subject);
+        throwJsonNestingDepthExceeded(maxDepth, subject);
     }
 }
 
@@ -141,7 +141,7 @@ nlohmann::json parseJsonWithDepthLimit(const std::string& text, size_t maxDepth,
     try {
         return nlohmann::json::parse(text, depthGuard);
     } catch (const DepthLimitExceeded&) {
-        throwDepthExceeded(maxDepth, subject);
+        throwJsonNestingDepthExceeded(maxDepth, subject);
     }
 }
 
