@@ -954,4 +954,53 @@ describe("AbstractAgent.foldEvents", () => {
     await expect(fourthPromise).resolves.toEqual({ result: undefined, newMessages: [] });
     expect(agent.isRunning).toBe(false);
   });
+
+  it("preserves isRunning and restores detachActiveRun ownership when a newer overlapping run finishes first", async () => {
+    const agent = new EmptyRunAgent({ threadId: "t-overlap-newer-first", debug: false });
+
+    let firstUnsubscribed = false;
+    let firstReady!: () => void;
+    const firstReadyPromise = new Promise<void>((resolve) => {
+      firstReady = resolve;
+    });
+    const firstStream = new Observable<BaseEvent>((subscriber) => {
+      subscriber.next(runStarted("run-older"));
+      firstReady();
+      return () => {
+        firstUnsubscribed = true;
+      };
+    });
+
+    let completeSecond!: () => void;
+    let secondReady!: () => void;
+    const secondReadyPromise = new Promise<void>((resolve) => {
+      secondReady = resolve;
+    });
+    const secondStream = new Observable<BaseEvent>((subscriber) => {
+      subscriber.next(runStarted("run-newer"));
+      completeSecond = () => {
+        subscriber.next(runFinished("run-newer"));
+        subscriber.complete();
+      };
+      secondReady();
+    });
+
+    const firstPromise = agent.foldEvents(firstStream);
+    await firstReadyPromise;
+    const secondPromise = agent.foldEvents(secondStream);
+    await secondReadyPromise;
+
+    expect(agent.isRunning).toBe(true);
+    completeSecond();
+    await expect(secondPromise).resolves.toEqual({ result: undefined, newMessages: [] });
+
+    // Older stream is still open: isRunning must remain true and detachActiveRun() must stop it.
+    expect(agent.isRunning).toBe(true);
+    expect(firstUnsubscribed).toBe(false);
+
+    await agent.detachActiveRun();
+    await expect(firstPromise).resolves.toEqual({ result: undefined, newMessages: [] });
+    expect(firstUnsubscribed).toBe(true);
+    expect(agent.isRunning).toBe(false);
+  });
 });

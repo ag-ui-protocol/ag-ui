@@ -69,6 +69,17 @@ let warnedDeprecatedMaxVersion = false;
  */
 const runInputs = new WeakSet<RunAgentInput>();
 
+type ActiveRunEntry = {
+  detach$: Subject<void>;
+  completionPromise?: Promise<void>;
+};
+
+/**
+ * In-flight runs per agent instance. Module-scoped, like `runInputs`, because
+ * `clone()` uses `Object.create` and skips field initializers.
+ */
+const activeRunsByAgent = new WeakMap<AbstractAgent, ActiveRunEntry[]>();
+
 /**
  * The producer's RUN_STARTED declaration, judged against what this client
  * speaks. Older or absent is the downgrade signal the versioning rules expect
@@ -200,6 +211,23 @@ export abstract class AbstractAgent {
   // Emits to immediately detach from the active run (stop processing its stream)
   private activeRunDetach$?: Subject<void>;
   private activeRunCompletionPromise?: Promise<void>;
+
+  private getActiveRuns(): ActiveRunEntry[] {
+    let runs = activeRunsByAgent.get(this);
+    if (!runs) {
+      runs = [];
+      activeRunsByAgent.set(this, runs);
+    }
+    return runs;
+  }
+
+  private syncActiveRunOwnership(): void {
+    const runs = this.getActiveRuns();
+    const latest = runs[runs.length - 1];
+    this.activeRunDetach$ = latest?.detach$;
+    this.activeRunCompletionPromise = latest?.completionPromise;
+    this.isRunning = runs.length > 0;
+  }
 
   /** Stops a legacy override that forwards to this.maxProtocolVersion. */
   private resolvingPeerCeiling = false;
@@ -517,6 +545,9 @@ export abstract class AbstractAgent {
     let detach$: Subject<void> | undefined;
     let detachSub: { unsubscribe: () => void } | undefined;
     let detached = Boolean(config.signal?.aborted);
+    let releaseRunEntry = () => {
+      this.syncActiveRunOwnership();
+    };
 
     try {
       this.isRunning = true;
@@ -554,8 +585,27 @@ export abstract class AbstractAgent {
       // until after onInitialize so an onRunInitialized callback awaiting
       // detachActiveRun() does not deadlock waiting on its own completion.
       detach$ = new Subject<void>();
-      this.activeRunDetach$ = detach$;
-      this.activeRunCompletionPromise = undefined;
+      const activeRuns = this.getActiveRuns();
+      const runEntry: ActiveRunEntry = {
+        detach$,
+        completionPromise: undefined,
+      };
+      activeRuns.push(runEntry);
+      this.syncActiveRunOwnership();
+      let released = false;
+      releaseRunEntry = () => {
+        if (released) {
+          return;
+        }
+        released = true;
+        resolveActiveRunCompletion?.();
+        resolveActiveRunCompletion = undefined;
+        const index = activeRuns.indexOf(runEntry);
+        if (index !== -1) {
+          activeRuns.splice(index, 1);
+        }
+        this.syncActiveRunOwnership();
+      };
       detachSub = detach$.subscribe(() => {
         detached = true;
       });
@@ -578,10 +628,13 @@ export abstract class AbstractAgent {
         detached = true;
       }
 
-      if (this.activeRunDetach$ === detach$) {
-        this.activeRunCompletionPromise = new Promise<void>((resolve) => {
+      if (activeRuns.includes(runEntry)) {
+        runEntry.completionPromise = new Promise<void>((resolve) => {
           resolveActiveRunCompletion = resolve;
         });
+        if (activeRuns[activeRuns.length - 1] === runEntry) {
+          this.activeRunCompletionPromise = runEntry.completionPromise;
+        }
       }
 
       // Enforcement BEFORE expansion: a chunk is an event of its own, so it
@@ -596,10 +649,9 @@ export abstract class AbstractAgent {
       );
       const verified$ = config.verify ? enforced$.pipe(verifyEvents(this.debugLogger)) : enforced$;
 
-      const activeDetach = detach$;
       const pipeline$ = verified$.pipe(
         // Stop processing immediately when this run is detached
-        takeUntil(activeDetach),
+        takeUntil(detach$),
         (source$) => this.applyBeforeSourceError(input, source$, subscribers, config.applyOptions),
         catchError((error) => {
           if (config.logLifecycle) {
@@ -608,9 +660,7 @@ export abstract class AbstractAgent {
               error: error instanceof Error ? error.message : String(error),
             });
           }
-          if (!this.activeRunDetach$ || this.activeRunDetach$ === activeDetach) {
-            this.isRunning = false;
-          }
+          this.isRunning = activeRuns.some((entry) => entry !== runEntry);
           if (
             config.ignoreConnectNotImplemented &&
             error instanceof AGUIConnectNotImplementedError
@@ -626,16 +676,8 @@ export abstract class AbstractAgent {
               threadId: this.threadId,
             });
           }
-          if (!this.activeRunDetach$ || this.activeRunDetach$ === activeDetach) {
-            this.isRunning = false;
-          }
+          releaseRunEntry();
           void this.onFinalize(input, subscribers);
-          resolveActiveRunCompletion?.();
-          resolveActiveRunCompletion = undefined;
-          if (this.activeRunDetach$ === activeDetach) {
-            this.activeRunCompletionPromise = undefined;
-            this.activeRunDetach$ = undefined;
-          }
         }),
       );
 
@@ -651,15 +693,7 @@ export abstract class AbstractAgent {
       if (config.signal && signalAbortListener) {
         config.signal.removeEventListener("abort", signalAbortListener);
       }
-      resolveActiveRunCompletion?.();
-      resolveActiveRunCompletion = undefined;
-      if (detach$ && this.activeRunDetach$ === detach$) {
-        this.activeRunCompletionPromise = undefined;
-        this.activeRunDetach$ = undefined;
-      }
-      if (!this.activeRunDetach$ || this.activeRunDetach$ === detach$) {
-        this.isRunning = false;
-      }
+      releaseRunEntry();
     }
   }
 
