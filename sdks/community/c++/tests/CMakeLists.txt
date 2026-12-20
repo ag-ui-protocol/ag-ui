@@ -55,6 +55,16 @@ add_executable(test_agent_error test_agent_error.cpp)
 target_link_libraries(test_agent_error PRIVATE ag-ui GTest::gtest GTest::gtest_main)
 add_test(NAME AgentErrorTests COMMAND test_agent_error)
 
+# Test 12: Redirect handling against real loopback HTTP servers
+add_executable(test_redirects test_redirects.cpp)
+target_link_libraries(test_redirects PRIVATE ag-ui GTest::gtest GTest::gtest_main Threads::Threads)
+add_test(NAME RedirectTests COMMAND test_redirects)
+
+set_tests_properties(RedirectTests PROPERTIES
+    TIMEOUT 60
+    LABELS "integration;http;redirect"
+)
+
 set_tests_properties(EventParserTests PROPERTIES
     TIMEOUT 30
     LABELS "unit;event;parser"
