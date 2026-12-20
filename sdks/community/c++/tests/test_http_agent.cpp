@@ -2186,6 +2186,73 @@ TEST(HttpAgentTest, SetStateRejectsStateNestedPastMaxDepth) {
     EXPECT_EQ(testJsonDepth(run.state), 10u);
 }
 
+// Arrays nested @p depth levels, built with moves only, so building the value
+// does not recurse. Copying it does: nlohmann::json's copy constructor recurses
+// once per level.
+static nlohmann::json deepArraysValue(size_t depth) {
+    nlohmann::json value = nlohmann::json::array();
+    for (size_t i = 1; i < depth; ++i) {
+        nlohmann::json wrapper = nlohmann::json::array();
+        wrapper.push_back(std::move(value));
+        value = std::move(wrapper);
+    }
+    return value;
+}
+
+TEST(HttpAgentTest, WithInitialStateRejectsStatePastHardCapBeforeBuild) {
+    // The hard cap is checked when the state is supplied, before the builder
+    // keeps a copy; build() is never reached.
+    expectSuppliedStateRejected(
+        [] {
+            auto builder = HttpAgent::builder().withUrl("http://mock-host/run");
+            builder.withInitialState(nlohmann::json::parse(nestedArrays(HttpAgent::kMaxAllowedJsonDepth + 1)));
+        },
+        HttpAgent::kMaxAllowedJsonDepth, "withInitialState()");
+    // A state within the hard cap is kept, and build() applies the configured limit.
+    auto builder = HttpAgent::builder().withUrl("http://mock-host/run");
+    EXPECT_NO_THROW(builder.withInitialState(nlohmann::json::parse(nestedArrays(HttpAgent::kMaxAllowedJsonDepth))));
+    expectSuppliedStateRejected([&] { builder.build(); }, HttpAgent::kDefaultMaxJsonDepth, "withInitialState()");
+}
+
+// A state far deeper than any limit is rejected before it is copied. Run in a
+// child process: a copy taken before the check overflows the stack, and the
+// death test then fails ("died by signal") instead of the test binary.
+TEST(HttpAgentDepthDeathTest, WithInitialStateRejectsDeepStateBeforeCopyingIt) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            const nlohmann::json deep = deepArraysValue(1000000);
+            auto builder = HttpAgent::builder().withUrl("http://mock-host/run");
+            try {
+                builder.withInitialState(deep);
+                exitWithOutcome("outcome=accepted");
+            } catch (const AgentError& e) {
+                exitWithOutcome("outcome=rejected message=" + e.message());
+            }
+        },
+        ::testing::ExitedWithCode(0),
+        "outcome=rejected message=Agent state from withInitialState.. exceeds maximum JSON nesting depth of 128");
+}
+
+TEST(HttpAgentDepthDeathTest, SetStateRejectsDeepStateBeforeCopyingIt) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            const nlohmann::json deep = deepArraysValue(1000000);
+            auto agent = HttpAgent::builder().withUrl("http://mock-host/run").build();
+            agent->setState({{"kept", 1}});
+            try {
+                agent->setState(deep);
+                exitWithOutcome("outcome=accepted");
+            } catch (const AgentError& e) {
+                exitWithOutcome("outcome=rejected kept=" + agent->state().dump() + " message=" + e.message());
+            }
+        },
+        ::testing::ExitedWithCode(0),
+        "outcome=rejected kept=\\{\"kept\":1\\} message=Agent state from setState.. exceeds maximum JSON "
+        "nesting depth of 64");
+}
+
 // Returns a state of the given depth from onRunStarted, and a message list
 // alongside it, so a rejected mutation can be shown to change nothing.
 class DeepStateOnRunStartedSubscriber : public IAgentSubscriber {

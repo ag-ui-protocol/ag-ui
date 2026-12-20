@@ -45,6 +45,11 @@ HttpAgent::Builder& HttpAgent::Builder::withInitialMessages(const std::vector<Me
 }
 
 HttpAgent::Builder& HttpAgent::Builder::withInitialState(const nlohmann::json& state) {
+    // Copying a document recurses once per level, so the depth is checked
+    // before the builder keeps a copy. The configured limit may still change
+    // (withMaxJsonDepth), so this checks the hard cap; build() checks the
+    // configured limit.
+    validateSuppliedStateDepth(state, kMaxAllowedJsonDepth, "withInitialState()");
     m_initialState = state;
     return *this;
 }
@@ -140,6 +145,9 @@ void HttpAgent::setMessages(const std::vector<Message>& messages) {
 }
 
 void HttpAgent::setState(const nlohmann::json& state) {
+    // Checked before the mutation copies the state: the copy itself recurses
+    // once per level. applyMutation checks the same limit again.
+    validateSuppliedStateDepth(state, m_maxJsonDepth, "setState()");
     AgentStateMutation mutation;
     mutation.withState(state);
     m_eventHandler->applyMutation(mutation, "setState()");

@@ -57,7 +57,9 @@ public:
         Builder& withAgentId(const AgentId& id);
         Builder& withInitialMessages(const std::vector<Message>& messages);
         /// build() rejects a state nested deeper than the maximum JSON depth
-        /// with a Validation/ValidationError AgentError.
+        /// with a Validation/ValidationError AgentError. A state nested deeper
+        /// than kMaxAllowedJsonDepth (128) is rejected here already, with the
+        /// same error, before the builder copies it.
         Builder& withInitialState(const nlohmann::json& state);
         /**
          * @brief Maximum nesting depth (objects and arrays) of the agent state and
