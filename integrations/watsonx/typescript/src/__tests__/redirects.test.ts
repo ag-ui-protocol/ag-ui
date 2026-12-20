@@ -207,9 +207,20 @@ describe.each(iamAgents)("$name IAM token request redirects", ({ create }) => {
     });
     servers.push(s);
     // The IAM URL is fixed; send its requests to the local server instead.
-    vi.stubGlobal("fetch", (url: string, init: RequestInit) =>
-      realFetch(url.replace("https://iam.cloud.ibm.com", s.origin), init),
-    );
+    // The response is copied so it does not report the local server's URL:
+    // the redirect helper refuses a response from another origin than the
+    // one it asked for.
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      const res = await realFetch(
+        url.replace("https://iam.cloud.ibm.com", s.origin),
+        init,
+      );
+      return new Response(res.body, {
+        status: res.status,
+        statusText: res.statusText,
+        headers: res.headers,
+      });
+    });
     return s;
   }
 
