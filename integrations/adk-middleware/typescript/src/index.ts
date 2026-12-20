@@ -24,6 +24,9 @@ export class ADKAgent extends HttpAgent {
         ...this.headers,
         Accept: "application/json",
       },
+      // Refuse redirects so auth headers from this.headers are never forwarded
+      // to a server-chosen redirect target.
+      redirect: "error",
     };
   }
 

@@ -214,4 +214,21 @@ describe("ADKAgent.getCapabilities", () => {
       custom: { predictiveChips: true },
     });
   });
+
+  it("pins redirect mode to error on capabilities requests", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({}),
+    });
+    globalThis.fetch = fetchMock;
+    const agent = new ADKAgent({
+      url: "https://api.example.com/v1/chat",
+      headers: { Authorization: "Bearer secret-token" },
+    });
+
+    await agent.getCapabilities();
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0][1]?.redirect).toBe("error");
+  });
 });

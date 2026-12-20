@@ -176,4 +176,51 @@ describe("Token management", () => {
     expect(token2).toBe("token-2");
     expect(globalThis.fetch).toHaveBeenCalledTimes(2);
   });
+
+  it("pins redirect mode to error on IAM token refresh and stream requests", async () => {
+    const futureExpiration = Math.floor(Date.now() / 1000) + 3600;
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          access_token: "fresh-token",
+          expiration: futureExpiration,
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        body: new ReadableStream({
+          start(controller) {
+            controller.close();
+          },
+        }),
+      });
+    globalThis.fetch = fetchMock;
+
+    const agent = new WatsonxAgent({
+      region: "us-south",
+      instanceId: "inst-1",
+      agentId: "agent-1",
+      apiKey: "secret-api-key",
+    });
+
+    await new Promise<void>((resolve) => {
+      agent
+        .run({
+          threadId: "t-1",
+          runId: "r-1",
+          messages: [],
+          tools: [],
+          context: [],
+          state: {},
+          forwardedProps: {},
+        })
+        .subscribe({ complete: resolve });
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][1]?.redirect).toBe("error");
+    expect(fetchMock.mock.calls[1][1]?.redirect).toBe("error");
+  });
 });
