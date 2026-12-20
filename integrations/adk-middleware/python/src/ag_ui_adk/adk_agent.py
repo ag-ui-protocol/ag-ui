@@ -3371,6 +3371,7 @@ class ADKAgent:
             # Atomically check shutdown state, wait for any active or starting
             # execution on exec_key outside the lock, and reserve exec_key before
             # creating a producer so concurrent waiters cannot overlap.
+            waited = False
             while True:
                 wait_task: Optional[asyncio.Task] = None
                 wait_event: Optional[asyncio.Event] = None
@@ -3382,9 +3383,19 @@ class ADKAgent:
                         len(self._active_executions.keys() | self._pending_executions.keys())
                         >= self._max_concurrent
                     ):
-                        # Clean up stale executions before choosing whether to wait
-                        # on an existing same-key run so stale runs still time out.
-                        await self._cleanup_stale_executions()
+                        # Clean up stale executions in an isolated task before
+                        # choosing whether to wait or reserve so ExecutionState.cancel()
+                        # cannot swallow caller cancellation.
+                        cleanup_task = asyncio.create_task(self._cleanup_stale_executions())
+                        caller_cancelled = False
+                        while not cleanup_task.done():
+                            try:
+                                await asyncio.shield(cleanup_task)
+                            except asyncio.CancelledError:
+                                caller_cancelled = True
+                        cleanup_task.result()
+                        if caller_cancelled:
+                            raise asyncio.CancelledError()
 
                     existing_execution = self._active_executions.get(exec_key)
                     current_pending = self._pending_executions.get(exec_key)
@@ -3413,6 +3424,7 @@ class ADKAgent:
                         self._pending_executions[exec_key] = pending_event
                         break
 
+                waited = True
                 if wait_task is not None:
                     logger.debug(f"Waiting for existing execution to complete for thread {input.thread_id}")
                     await asyncio.wait({wait_task})
@@ -3423,16 +3435,30 @@ class ADKAgent:
                 elif wait_event is not None:
                     logger.debug(f"Waiting for pending execution start for thread {input.thread_id}")
                     await wait_event.wait()
-            
-            # Start background execution
+
+            # If we waited for an earlier execution, recheck fresh session state
+            # while holding the reservation so newly recorded interrupts still
+            # require resume before starting a producer.
+            if waited and self._emit_interrupt_outcome:
+                self._session_manager.stop_session_read_cache(session_cache_token)
+                session_cache_token = self._session_manager.start_session_read_cache()
+                rejection = await self._check_interrupt_resume(input, user_id, app_name=app_name)
+                if rejection is not None:
+                    yield rejection
+                    return
+
+            # Start background execution paused behind start_event until
+            # registration succeeds so rejected starts cannot consume inputs.
+            start_event = asyncio.Event()
             execution = await self._start_background_execution(
                 input,
                 tool_results=tool_results,
                 message_batch=message_batch,
+                start_event=start_event,
                 **({"on_accepted": on_accepted} if on_accepted is not None else {}),
                 **({"history_seed": history_seed} if history_seed else {}),
             )
-            
+
             # Publish execution if close() did not invalidate our reservation
             async with self._execution_lock:
                 still_reserved = (
@@ -3447,6 +3473,7 @@ class ADKAgent:
                     await execution.cancel()
                     raise RuntimeError("ADKAgent is closed; refusing to start execution")
                 self._active_executions[exec_key] = execution
+                start_event.set()
             
             # Stream events and track tool calls
             logger.debug(f"Starting to stream events for execution {execution.thread_id}")
@@ -3643,6 +3670,7 @@ class ADKAgent:
         message_batch: Optional[List[Any]] = None,
         on_accepted: Optional[Callable[[], Awaitable[None]]] = None,
         history_seed: Optional[List[Any]] = None,
+        start_event: Optional[asyncio.Event] = None,
     ) -> ExecutionState:
         """Start ADK execution in background with tool support.
 
@@ -3920,6 +3948,9 @@ class ADKAgent:
         if history_seed:
             run_kwargs["history_seed"] = history_seed
 
+        if start_event is not None:
+            run_kwargs["start_event"] = start_event
+
         task = asyncio.create_task(self._run_adk_in_background(**run_kwargs))
         logger.debug(f"Background task created for thread {input.thread_id}: {task}")
 
@@ -3944,6 +3975,7 @@ class ADKAgent:
         message_batch: Optional[List[Any]] = None,
         on_accepted: Optional[Callable[[], Awaitable[None]]] = None,
         history_seed: Optional[List[Any]] = None,
+        start_event: Optional[asyncio.Event] = None,
     ):
         """Run ADK agent in background, emitting events to queue.
 
@@ -3982,6 +4014,9 @@ class ADKAgent:
         logger.debug(f"[BG_EXEC] _run_adk_in_background called for thread={input.thread_id}")
         logger.debug(f"[BG_EXEC]   tool_results={len(tool_results) if tool_results else 0}, message_batch={len(message_batch) if message_batch else 0}")
         try:
+            if start_event is not None:
+                await start_event.wait()
+
             # Agent is already prepared with tools and SystemMessage instructions (if any)
             # from _start_background_execution, so no additional agent copying needed here
 
