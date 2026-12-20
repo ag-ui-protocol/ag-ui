@@ -1744,13 +1744,26 @@ it("bounds a hanging recovery save with queryTimeoutMs", async () => {
       },
     },
   };
-  const events = await collect(new ClaudeAgentAdapter(config), request());
+  const adapter = new ClaudeAgentAdapter(config);
+  const events = await collect(adapter, request());
   expect(events.at(-1)).toMatchObject({
     type: "RUN_ERROR",
     message: expect.stringContaining(
       "Run cancelled before recovery store completed.",
     ),
   });
+  const followUp = await collect(adapter, {
+    ...request(),
+    runId: "follow-up",
+    messages: [{ id: "next", role: "user", content: "next turn" }],
+  });
+  expect(followUp.at(-1)).toMatchObject({
+    type: "RUN_ERROR",
+    message: expect.stringContaining(
+      "Run cancelled before recovery store completed.",
+    ),
+  });
+  expect(sdk.query).toHaveBeenCalledTimes(1);
 });
 
 it("retains a saved child diagnostic when deferTools change on a fresh adapter", async () => {

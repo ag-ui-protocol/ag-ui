@@ -294,6 +294,17 @@ export class ClaudeAgentAdapter extends AbstractAgent {
     };
 
     try {
+      // Start the deadline before any recovery store wait so a later run cannot
+      // hang indefinitely behind an abandoned write from a previous run.
+      const abortController = this.config.queryTimeoutMs
+        ? new AbortController()
+        : undefined;
+      if (abortController) {
+        timeoutHandle = setTimeout(() => {
+          runAbort.abort();
+          abortController.abort();
+        }, this.config.queryTimeoutMs!);
+      }
       if (input.parentRunId) {
         console.debug(
           `[ClaudeAdapter] Run ${runId.slice(0, 8)}... branched from ${input.parentRunId.slice(0, 8)}...`,
@@ -653,16 +664,6 @@ export class ClaudeAgentAdapter extends AbstractAgent {
           name: "claude:unsupported_input",
           value: notice,
         });
-      }
-
-      const abortController = this.config.queryTimeoutMs
-        ? new AbortController()
-        : undefined;
-      if (abortController) {
-        timeoutHandle = setTimeout(() => {
-          runAbort.abort();
-          abortController.abort();
-        }, this.config.queryTimeoutMs!);
       }
 
       if (subscriber.closed) return;
