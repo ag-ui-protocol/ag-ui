@@ -1766,6 +1766,57 @@ it("bounds a hanging recovery save with queryTimeoutMs", async () => {
   expect(sdk.query).toHaveBeenCalledTimes(1);
 });
 
+it("bounds a direct native-history save with queryTimeoutMs and releases admission", async () => {
+  const calls = [0, 1, 2].map((i) => ({
+    ...pending,
+    id: `batch-${i}`,
+    name: "Bash",
+  }));
+  const saved: SessionBinding = {
+    sessionId: "original-session",
+    profile: "original",
+    pending: calls[2],
+  };
+  sdk.getSessionMessages.mockResolvedValue([
+    {
+      message: {
+        content: calls.map((call) => ({ type: "tool_use", ...call })),
+      },
+    },
+  ]);
+  const config = {
+    queryTimeoutMs: 20,
+    sessionRecovery: {
+      profile: "original",
+      resolveProfile: async () => ({ cwd: "/original" }),
+      store: {
+        load: async () => structuredClone(saved),
+        save: async () => new Promise<void>(() => {}),
+      },
+    },
+  };
+  const adapter = new ClaudeAgentAdapter(config);
+  const first = await collect(adapter, request());
+  expect(first.at(-1)).toMatchObject({
+    type: "RUN_ERROR",
+    message: expect.stringContaining(
+      "Run cancelled before recovery store completed.",
+    ),
+  });
+  const second = await collect(adapter, {
+    ...request(),
+    runId: "second",
+    messages: [{ id: "next", role: "user", content: "next turn" }],
+  });
+  expect(second.at(-1)).toMatchObject({
+    type: "RUN_ERROR",
+    message: expect.stringContaining(
+      "Run cancelled before recovery store completed.",
+    ),
+  });
+  expect(sdk.query).not.toHaveBeenCalled();
+});
+
 it("retains a saved child diagnostic when deferTools change on a fresh adapter", async () => {
   let saved: SessionBinding | undefined;
   const child = {

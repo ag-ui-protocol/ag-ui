@@ -296,14 +296,15 @@ export class ClaudeAgentAdapter extends AbstractAgent {
     try {
       // Start the deadline before any recovery store wait so a later run cannot
       // hang indefinitely behind an abandoned write from a previous run.
-      const abortController = this.config.queryTimeoutMs
-        ? new AbortController()
-        : undefined;
+      const timeoutMs = this.config.queryTimeoutMs;
+      const deadline =
+        timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
+      const abortController = timeoutMs ? new AbortController() : undefined;
       if (abortController) {
         timeoutHandle = setTimeout(() => {
           runAbort.abort();
           abortController.abort();
-        }, this.config.queryTimeoutMs!);
+        }, timeoutMs);
       }
       if (input.parentRunId) {
         console.debug(
@@ -323,6 +324,18 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       const cachedSession = this.sessions.get(threadId);
       if (cachedSession) cachedSession.active = true;
       const recoveryConfig = this.config.sessionRecovery;
+      const persistBinding = async (value: SessionBinding) => {
+        if (!recoveryConfig) return;
+        const store = recoveryConfig.store;
+        const snapshot = structuredClone(value);
+        await abortableStore(
+          () =>
+            fenceStoreWrite(store, threadId, () =>
+              store.save(threadId, snapshot),
+            ),
+          runAbort.signal,
+        );
+      };
       let binding = recoveryConfig
         ? await abortableStore(
             () =>
@@ -405,12 +418,16 @@ export class ClaudeAgentAdapter extends AbstractAgent {
         options.sessionId = options.resume
           ? undefined
           : (options.sessionId ?? randomUUID());
-        if (this.config.queryTimeoutMs)
+        if (deadline !== undefined) {
+          if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
           timeoutHandle = setTimeout(
-            () =>
-              native.abort("SDK query timed out; parent remains unresolved"),
-            this.config.queryTimeoutMs,
+            () => {
+              runAbort.abort();
+              native.abort("SDK query timed out; parent remains unresolved");
+            },
+            Math.max(0, deadline - Date.now()),
           );
+        }
         if (hasState(input.state))
           subscriber.next({
             type: EventType.STATE_SNAPSHOT,
@@ -439,8 +456,8 @@ export class ClaudeAgentAdapter extends AbstractAgent {
         );
         if (native.sessionId) {
           const saved = { sessionId: native.sessionId, profile };
+          await persistBinding(saved);
           this.bindings.set(threadId, saved);
-          if (recoveryConfig) await recoveryConfig.store.save(threadId, saved);
         }
         subscriber.next({
           type: EventType.RUN_FINISHED,
@@ -465,8 +482,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
           unresolved.some((call) => call.id === binding.pending!.id)
         ) {
           binding.unsupportedPendingTools = unresolved;
-          if (recoveryConfig)
-            await recoveryConfig.store.save(threadId, structuredClone(binding));
+          await persistBinding(binding);
           this.bindings.set(threadId, structuredClone(binding));
         }
       }
