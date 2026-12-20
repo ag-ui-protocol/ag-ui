@@ -119,6 +119,33 @@ export function codeOf(error: unknown): string | undefined {
 const CALL_TIMEOUT_MS = 30_000;
 const PAGE_LIMIT = 100;
 
+/**
+ * Sends an Omnara request without following redirects. The request body cannot
+ * always be replayed, so a redirect fails the call instead of re-sending the
+ * request and its credentials to another URL.
+ */
+async function fetchWithoutRedirects(
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+): Promise<Response> {
+  try {
+    return await fetch(input, { ...init, redirect: "error" });
+  } catch (error) {
+    const cause = (error as { cause?: { message?: unknown } } | null)?.cause;
+    if (
+      typeof cause?.message === "string" &&
+      cause.message.includes("redirect")
+    ) {
+      const url = input instanceof Request ? input.url : String(input);
+      throw new Error(
+        `Refused redirect from Omnara request to ${url}; configure baseUrl as the final URL instead`,
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+}
+
 export function createOmnaraApi(options: {
   apiKey: string;
   orgId: string;
@@ -131,12 +158,13 @@ export function createOmnaraApi(options: {
     // Every call is bounded, except the event stream, which is meant to stay open.
     fetch: (input, init) => {
       const url = input instanceof Request ? input.url : String(input);
-      if (url.includes("/events/stream")) return fetch(input, init);
+      if (url.includes("/events/stream"))
+        return fetchWithoutRedirects(input, init);
       const timeout = AbortSignal.timeout(CALL_TIMEOUT_MS);
       const signal = init?.signal
         ? AbortSignal.any([init.signal, timeout])
         : timeout;
-      return fetch(input, { ...init, signal });
+      return fetchWithoutRedirects(input, { ...init, signal });
     },
   });
   const project = { orgID: options.orgId, projectID: options.projectId };
