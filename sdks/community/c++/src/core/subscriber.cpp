@@ -760,7 +760,7 @@ void EventHandler::handleActivityDelta(const ActivityDeltaEvent& event) {
     }
 
     // Both the stored content and the patched result are bounded by the same
-    // nesting depth limit as SSE event payloads.
+    // value nesting depth limit as ACTIVITY_SNAPSHOT content.
     const std::string depthSubject = "ActivityDeltaEvent: content of message '" + event.messageId + "'";
     try {
         // Default to empty object if content is absent, consistent with TypeScript (content ?? {})
