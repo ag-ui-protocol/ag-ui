@@ -1903,3 +1903,158 @@ TEST(HttpAgentDepthDeathTest, RunAgentChecksStateDepthAfterEachPatchOperation) {
                                                 "{\"type\":\"STATE_DELTA\",\"delta\":[" + ops + "]}"}),
                                 depthRejectionPattern(64, std::to_string(1 + kInitialDepth)));
 }
+
+// ─── Supplied State Depth Tests ──────────────────────────────────────────────
+//
+// State that the caller or a subscriber supplies must meet the same nesting
+// depth limit as state that events build. It is checked where it enters, so a
+// later STATE_DELTA is never blamed for it.
+
+static const std::string kShallowStateDelta =
+    "{\"type\":\"STATE_DELTA\",\"delta\":[{\"op\":\"add\",\"path\":\"/flag\",\"value\":true}]}";
+
+// Runs RUN_STARTED, @p events, RUN_FINISHED on an existing agent.
+static DepthRun runEventsOnAgent(HttpAgent& agent, const std::vector<std::string>& events) {
+    auto mock = std::make_unique<MockHttpService>();
+    mock->sseChunks.push_back("data: {\"type\":\"RUN_STARTED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n");
+    for (const auto& event : events) {
+        mock->sseChunks.push_back("data: " + event + "\n\n");
+    }
+    mock->sseChunks.push_back("data: {\"type\":\"RUN_FINISHED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n");
+    agent.setHttpService(std::move(mock));
+    auto recorder = std::make_shared<RunFailureRecorder>();
+
+    DepthRun run;
+    RunAgentParams params;
+    params.threadId = "t1";
+    params.runId = "r1";
+    params.subscribers = {recorder};
+    agent.runAgent(
+        params,
+        [&](const RunAgentResult&) { run.success = true; },
+        [&](const std::string& e) { run.error = e; });
+    run.failure = recorder->failure;
+    run.state = agent.state();
+    run.messages = agent.messages();
+    return run;
+}
+
+// Checks that @p action throws the supplied-state depth error for @p limit:
+// type Validation, code ValidationError, and a message naming @p source.
+static void expectSuppliedStateRejected(const std::function<void()>& action, size_t limit,
+                                        const std::string& source) {
+    try {
+        action();
+        ADD_FAILURE() << "state from " << source << " nested past " << limit << " was accepted";
+    } catch (const AgentError& e) {
+        EXPECT_EQ(e.type(), ErrorType::Validation) << e.what();
+        EXPECT_EQ(e.code(), ErrorCode::ValidationError) << e.what();
+        EXPECT_EQ(e.message(),
+                  "Agent state from " + source + " exceeds maximum JSON nesting depth of " + std::to_string(limit));
+    }
+}
+
+TEST(JsonDepthTest, SuppliedStateDepthRejectsOneLevelPast) {
+    const nlohmann::json objects64 = nlohmann::json::parse(nestedObjects(64));
+    const nlohmann::json arrays65 = nlohmann::json::parse(nestedArrays(65));
+    EXPECT_NO_THROW(validateSuppliedStateDepth(objects64, 64, "src"));
+    EXPECT_NO_THROW(validateSuppliedStateDepth(nlohmann::json(), 1, "src"));
+    expectSuppliedStateRejected([&] { validateSuppliedStateDepth(objects64, 63, "src"); }, 63, "src");
+    expectSuppliedStateRejected([&] { validateSuppliedStateDepth(arrays65, 64, "src"); }, 64, "src");
+}
+
+TEST(HttpAgentTest, BuildRejectsInitialStateNestedPastMaxDepth) {
+    // Rejected by build(), not by the first STATE_DELTA of a later run.
+    expectSuppliedStateRejected(
+        [] {
+            auto agent = HttpAgent::builder()
+                             .withUrl("http://mock-host/run")
+                             .withInitialState(nlohmann::json::parse(nestedObjects(65)))
+                             .build();
+            const DepthRun run = runEventsOnAgent(*agent, {kShallowStateDelta});
+            ADD_FAILURE() << "build() accepted the state; the run then reported: "
+                          << (run.failure ? run.failure->message() : run.error);
+        },
+        64, "withInitialState()");
+
+    // The configured limit applies, whichever order the builder calls come in.
+    expectSuppliedStateRejected(
+        [] {
+            HttpAgent::builder()
+                .withUrl("http://mock-host/run")
+                .withInitialState(nlohmann::json::parse(nestedArrays(11)))
+                .withMaxJsonDepth(10)
+                .build();
+        },
+        10, "withInitialState()");
+}
+
+TEST(HttpAgentTest, InitialStateAtMaxDepthStillAcceptsStateDeltas) {
+    auto agent = HttpAgent::builder()
+                     .withUrl("http://mock-host/run")
+                     .withInitialState(nlohmann::json::parse(nestedObjects(64)))
+                     .build();
+    const DepthRun run = runEventsOnAgent(*agent, {kShallowStateDelta});
+    EXPECT_TRUE(run.success) << run.error;
+    EXPECT_EQ(run.state.value("flag", false), true);
+    EXPECT_EQ(testJsonDepth(run.state), 64u);
+}
+
+TEST(HttpAgentTest, SetStateRejectsStateNestedPastMaxDepth) {
+    auto agent = HttpAgent::builder().withUrl("http://mock-host/run").withMaxJsonDepth(10).build();
+    agent->setState({{"kept", 1}});
+
+    expectSuppliedStateRejected([&] { agent->setState(nlohmann::json::parse(nestedArrays(11))); }, 10, "setState()");
+    EXPECT_EQ(agent->state(), (nlohmann::json{{"kept", 1}})) << "rejected state must not replace the current one";
+
+    // The agent still works: state at the limit is accepted and patched.
+    agent->setState({{"a", nlohmann::json::parse(nestedArrays(9))}});
+    const DepthRun run = runEventsOnAgent(*agent, {kShallowStateDelta});
+    EXPECT_TRUE(run.success) << run.error;
+    EXPECT_EQ(run.state.value("flag", false), true);
+    EXPECT_EQ(testJsonDepth(run.state), 10u);
+}
+
+// Returns a state of the given depth from onRunStarted, and a message list
+// alongside it, so a rejected mutation can be shown to change nothing.
+class DeepStateOnRunStartedSubscriber : public IAgentSubscriber {
+public:
+    explicit DeepStateOnRunStartedSubscriber(size_t depth) : m_depth(depth) {}
+
+    AgentStateMutation onRunStarted(const RunStartedEvent&, const AgentSubscriberParams&) override {
+        AgentStateMutation mutation;
+        mutation.withMessages({Message::createWithId("sub1", MessageRole::User, "from subscriber")});
+        mutation.withState({{"a", nlohmann::json::parse(nestedArrays(m_depth - 1))}});
+        return mutation;
+    }
+
+private:
+    size_t m_depth;
+};
+
+TEST(HttpAgentTest, RunAgentRejectsSubscriberStateNestedPastMaxDepth) {
+    auto agent = HttpAgent::builder().withUrl("http://mock-host/run").withInitialState({{"kept", 1}}).build();
+    agent->subscribe(std::make_shared<DeepStateOnRunStartedSubscriber>(65));
+
+    const DepthRun run = runEventsOnAgent(*agent, {kShallowStateDelta});
+
+    // The run fails on the subscriber's state, not on the shallow STATE_DELTA.
+    EXPECT_FALSE(run.success);
+    ASSERT_TRUE(run.failure.has_value()) << "run did not fail; onError text: " << run.error;
+    EXPECT_EQ(run.failure->type(), ErrorType::Validation) << run.failure->what();
+    EXPECT_EQ(run.failure->code(), ErrorCode::ValidationError) << run.failure->what();
+    EXPECT_EQ(run.failure->message(), "Agent state from a subscriber mutation exceeds maximum JSON nesting depth of 64");
+    EXPECT_EQ(run.state, (nlohmann::json{{"kept", 1}})) << "rejected mutation must not change state";
+    EXPECT_TRUE(run.messages.empty()) << "rejected mutation must not change messages";
+}
+
+TEST(HttpAgentTest, RunAgentAcceptsSubscriberStateAtMaxDepth) {
+    auto agent = HttpAgent::builder().withUrl("http://mock-host/run").build();
+    agent->subscribe(std::make_shared<DeepStateOnRunStartedSubscriber>(64));
+
+    const DepthRun run = runEventsOnAgent(*agent, {kShallowStateDelta});
+
+    EXPECT_TRUE(run.success) << run.error;
+    EXPECT_EQ(run.state.value("flag", false), true);
+    EXPECT_EQ(testJsonDepth(run.state), 64u);
+}

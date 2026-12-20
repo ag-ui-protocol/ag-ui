@@ -68,6 +68,7 @@ std::unique_ptr<HttpAgent> HttpAgent::Builder::build() {
                          "Maximum JSON nesting depth must be at most " + std::to_string(kMaxAllowedJsonDepth) +
                              ", got " + std::to_string(m_maxJsonDepth));
     }
+    validateSuppliedStateDepth(m_initialState, m_maxJsonDepth, "withInitialState()");
 
     auto agent = std::make_unique<HttpAgent>(ConstructorAccess{}, m_url, m_headers, m_agentId,
                                              m_initialMessages, m_initialState, m_timeout);
@@ -141,7 +142,7 @@ void HttpAgent::setMessages(const std::vector<Message>& messages) {
 void HttpAgent::setState(const nlohmann::json& state) {
     AgentStateMutation mutation;
     mutation.withState(state);
-    m_eventHandler->applyMutation(mutation);
+    m_eventHandler->applyMutation(mutation, "setState()");
 
     Logger::info("State updated");
 }
@@ -363,7 +364,7 @@ bool HttpAgent::processSingleEvent(std::unique_ptr<Event> event, MiddlewareConte
 
     AgentStateMutation mutation = m_eventHandler->handleEvent(std::move(event));
     if (mutation.hasChanges()) {
-        m_eventHandler->applyMutation(mutation);
+        m_eventHandler->applyMutation(mutation, "a subscriber mutation");
         middlewareContext.currentMessages = &m_eventHandler->messages();
         middlewareContext.currentState = &m_eventHandler->state();
     }

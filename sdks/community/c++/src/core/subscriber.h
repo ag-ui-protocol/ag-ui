@@ -203,7 +203,16 @@ public:
                  std::vector<std::shared_ptr<IAgentSubscriber>> subscribers = {});
 
     AgentStateMutation handleEvent(std::unique_ptr<Event> event);
-    void applyMutation(const AgentStateMutation& mutation);
+    /**
+     * @brief Applies a state and/or message mutation.
+     *
+     * A mutation whose state is nested deeper than maxJsonDepth() throws a
+     * Validation/ValidationError AgentError and changes nothing.
+     *
+     * @param stateSource Names where the state came from in that error.
+     */
+    void applyMutation(const AgentStateMutation& mutation,
+                       const std::string& stateSource = "a subscriber mutation");
     void addSubscriber(std::shared_ptr<IAgentSubscriber> subscriber);
     void removeSubscriber(std::shared_ptr<IAgentSubscriber> subscriber);
     void clearSubscribers();

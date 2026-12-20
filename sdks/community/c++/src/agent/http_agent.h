@@ -54,6 +54,8 @@ public:
         Builder& withTimeout(uint32_t seconds);
         Builder& withAgentId(const AgentId& id);
         Builder& withInitialMessages(const std::vector<Message>& messages);
+        /// build() rejects a state nested deeper than the maximum JSON depth
+        /// with a Validation/ValidationError AgentError.
         Builder& withInitialState(const nlohmann::json& state);
         /**
          * @brief Maximum nesting depth (objects and arrays) accepted in one SSE event payload.
@@ -109,6 +111,8 @@ public:
     const nlohmann::json& state() const;
     void addMessage(const Message& message);
     void setMessages(const std::vector<Message>& messages);
+    /// Throws a Validation/ValidationError AgentError, and keeps the current
+    /// state, when @p state is nested deeper than the maximum JSON depth.
     void setState(const nlohmann::json& state);
 
     // Subscriber management (delegated to EventHandler)

@@ -40,6 +40,20 @@ size_t jsonNestingDepth(const nlohmann::json& value);
 void enforceJsonNestingDepth(const nlohmann::json& value, size_t maxDepth, const std::string& subject);
 
 /**
+ * @brief Throws a Validation/ValidationError AgentError when agent state that
+ *        the caller or a subscriber supplies is nested deeper than @p maxDepth.
+ *
+ * Every point where such state enters an agent (the initial state, setState(),
+ * a subscriber's state mutation) uses this one check, with the same limit that
+ * state built from STATE_SNAPSHOT and STATE_DELTA events must meet.
+ *
+ * @param source Text that names where the state came from, for example
+ *        "setState()". The message reads "Agent state from <source> exceeds
+ *        maximum JSON nesting depth of <maxDepth>".
+ */
+void validateSuppliedStateDepth(const nlohmann::json& state, size_t maxDepth, const std::string& source);
+
+/**
  * @brief Parses @p text and rejects it, without building it, when it is
  *        nested deeper than @p maxDepth. Malformed input throws
  *        nlohmann::json::parse_error as usual.
