@@ -6,11 +6,26 @@ export const MAX_SAME_ORIGIN_REDIRECTS = 5;
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
+/** True for an http or https URL. Any other scheme has an opaque origin. */
+function hasTupleOrigin(url: URL): boolean {
+  return url.protocol === "http:" || url.protocol === "https:";
+}
+
+/** The origin for an error message: an opaque origin is named by its scheme. */
+function describeOrigin(url: URL): string {
+  return hasTupleOrigin(url) ? url.origin : `an opaque ${url.protocol} origin`;
+}
+
 /**
  * A redirect may be followed only to the same origin, or from http to https
  * on the same host and the same (or both default) port.
+ *
+ * An opaque origin (any scheme other than http or https, whose `origin` is
+ * the string "null") is never the same as any other origin, so a redirect
+ * from or to one is never followed.
  */
 function isAllowedRedirect(from: URL, to: URL): boolean {
+  if (!hasTupleOrigin(from) || !hasTupleOrigin(to)) return false;
   if (from.origin === to.origin) return true;
   return (
     from.protocol === "http:" &&
@@ -131,13 +146,13 @@ export async function fetchWithSameOriginRedirects(
         to = new URL(location, from);
       } catch {
         throw new AGUIError(
-          `Cannot follow a ${response.status} redirect from ${from.origin}: ` +
+          `Cannot follow a ${response.status} redirect from ${describeOrigin(from)}: ` +
             `its Location header is not a valid URL`,
         );
       }
       if (!isAllowedRedirect(from, to)) {
         throw new AGUIError(
-          `Refused cross-origin redirect from ${from.origin} to ${to.origin}; ` +
+          `Refused cross-origin redirect from ${describeOrigin(from)} to ${describeOrigin(to)}; ` +
             `configure the final URL instead`,
         );
       }
