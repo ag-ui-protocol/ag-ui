@@ -20,6 +20,23 @@ function isAllowedRedirect(from: URL, to: URL): boolean {
   );
 }
 
+/**
+ * True when a request body can be sent a second time with the same content:
+ * no body, a string, an ArrayBuffer or view, a Blob, URLSearchParams or
+ * FormData. A stream or async iterable is consumed by the first request.
+ */
+function isReplayableBody(body: RequestInit["body"]): boolean {
+  if (body === undefined || body === null) return true;
+  return (
+    typeof body === "string" ||
+    body instanceof ArrayBuffer ||
+    ArrayBuffer.isView(body) ||
+    (typeof Blob !== "undefined" && body instanceof Blob) ||
+    (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) ||
+    (typeof FormData !== "undefined" && body instanceof FormData)
+  );
+}
+
 /** Resolves a possibly relative URL the way fetch would: against the page, if there is one. */
 function resolveUrl(url: string): URL {
   const base = (globalThis as { location?: { href?: string } }).location?.href;
@@ -44,7 +61,9 @@ function resolveUrl(url: string): URL {
  * reaches the new location. So does a redirect whose target cannot be read
  * (a browser's opaque redirect).
  *
- * `init.body` must be replayable (a string or similar), as it may be sent again.
+ * A redirect is refused if `init.body` cannot be sent again (a stream or an
+ * async iterable), or if the Location is not a valid URL or carries
+ * credentials.
  */
 export async function fetchWithSameOriginRedirects(
   fetchFn: HttpAgentFetchFn,
@@ -72,16 +91,42 @@ export async function fetchWithSameOriginRedirects(
     if (location === null) return response;
 
     const from = resolveUrl(current);
-    const to = new URL(location, from);
+    let to: URL;
+    try {
+      to = new URL(location, from);
+    } catch {
+      await response.body?.cancel().catch(() => {});
+      throw new AGUIError(
+        `Cannot follow a ${response.status} redirect from ${from.origin}: ` +
+          `its Location header is not a valid URL`,
+      );
+    }
     if (!isAllowedRedirect(from, to)) {
       throw new AGUIError(
         `Refused cross-origin redirect from ${from.origin} to ${to.origin}; ` +
           `configure the final URL instead`,
       );
     }
+    // fetch rejects a URL with userinfo; name only the origins, never the credentials.
+    if (to.username !== "" || to.password !== "") {
+      await response.body?.cancel().catch(() => {});
+      throw new AGUIError(
+        `Refused redirect from ${from.origin} to ${to.origin}: ` +
+          `the target URL contains credentials`,
+      );
+    }
     if (hops >= MAX_SAME_ORIGIN_REDIRECTS) {
       throw new AGUIError(
         `Too many redirects (more than ${MAX_SAME_ORIGIN_REDIRECTS}) starting at ${url}`,
+      );
+    }
+    // The original request, body included, is sent again: never send a consumed body.
+    if (!isReplayableBody(init.body)) {
+      await response.body?.cancel().catch(() => {});
+      throw new AGUIError(
+        `Cannot follow a ${response.status} redirect from ${from.origin} to ${to.origin}: ` +
+          `the request body cannot be sent again; use a string, ArrayBuffer, Blob, ` +
+          `URLSearchParams or FormData body, or configure the final URL instead`,
       );
     }
 
