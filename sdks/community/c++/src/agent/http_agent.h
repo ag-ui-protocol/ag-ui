@@ -160,6 +160,8 @@ private:
     bool processNextEvent(MiddlewareContext& middlewareContext);
     RunAgentResult collectResults();
     void invokeErrorCallback(AgentErrorCallback onError, const std::string& errorMessage);
+    // Adds the run's own subscribers to the EventHandler; cleanupPerRunSubscribers() removes them.
+    void addPerRunSubscribers(const std::vector<std::shared_ptr<IAgentSubscriber>>& subscribers);
     // Called from all runAgent() exit paths to prevent per-run subscriber accumulation.
     void cleanupPerRunSubscribers();
     // Returns true if a RunError was detected (caller should break the event loop).

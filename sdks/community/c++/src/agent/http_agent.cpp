@@ -200,13 +200,16 @@ void HttpAgent::runAgent(const RunAgentParams& params, AgentSuccessCallback onSu
     Logger::info("Starting agent run");
 
     // Checked before the state is copied into the run input: the copy itself
-    // recurses once per level. A rejected run sends no request.
+    // recurses once per level. A rejected run sends no request, but its
+    // per-run subscribers still see it fail, as with any other failed run.
     try {
         validateSuppliedStateDepth(params.state, m_maxJsonDepth, "RunAgentParams.state");
     } catch (const AgentError& e) {
         Logger::errorf("Rejected run state: ", e.what());
+        addPerRunSubscribers(params.subscribers);
         m_eventHandler->notifyRunFailed(e);
         m_eventHandler->notifyRunFinalized();
+        cleanupPerRunSubscribers();
         if (onError) {
             invokeErrorCallback(onError, e.fullMessage());
         }
@@ -281,11 +284,7 @@ void HttpAgent::runAgent(const RunAgentParams& params, AgentSuccessCallback onSu
     m_currentRunKey = input.runId;
 
     // Add per-run subscribers to EventHandler (tracked for cleanup after run)
-    m_perRunSubscribers = params.subscribers;
-    for (auto& subscriber : m_perRunSubscribers) {
-        m_eventHandler->addSubscriber(subscriber);
-    }
-    Logger::debugf("Per-run subscribers added: ", m_perRunSubscribers.size());
+    addPerRunSubscribers(params.subscribers);
 
     // Wrapped so serialisation exceptions still clean up subscribers and invoke onError.
     try {
@@ -338,6 +337,14 @@ void HttpAgent::runAgent(const RunAgentParams& params, AgentSuccessCallback onSu
             invokeErrorCallback(onError, std::string("Failed to start agent run: ") + e.what());
         }
     }
+}
+
+void HttpAgent::addPerRunSubscribers(const std::vector<std::shared_ptr<IAgentSubscriber>>& subscribers) {
+    m_perRunSubscribers = subscribers;
+    for (auto& subscriber : m_perRunSubscribers) {
+        m_eventHandler->addSubscriber(subscriber);
+    }
+    Logger::debugf("Per-run subscribers added: ", m_perRunSubscribers.size());
 }
 
 void HttpAgent::cleanupPerRunSubscribers() {

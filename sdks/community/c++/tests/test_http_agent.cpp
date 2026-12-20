@@ -2277,6 +2277,44 @@ TEST(HttpAgentTest, RunAgentRejectsParamsStateNestedPastMaxDepth) {
     EXPECT_TRUE(mockPtr->lastSseRequest.url.empty()) << "a rejected run must not send a request";
 }
 
+// Records the end of a run, for subscribers passed in RunAgentParams.
+class RunEndRecorder : public IAgentSubscriber {
+public:
+    int failedCount = 0;
+    int finalizedCount = 0;
+
+    void onRunFailed(const AgentError&, const AgentSubscriberParams&) override { ++failedCount; }
+    void onRunFinalized(const AgentSubscriberParams&) override { ++finalizedCount; }
+};
+
+// A per-run subscriber observes a run rejected for its state, as it observes
+// any other failed run, and is not kept for the next run.
+TEST(HttpAgentTest, RunAgentRejectedParamsStateNotifiesPerRunSubscribers) {
+    auto mock = std::make_unique<MockHttpService>();
+    auto agent = HttpAgent::builder().withUrl("http://mock-host/run").withMaxJsonDepth(10).build();
+    agent->setHttpService(std::move(mock));
+    auto agentLevel = std::make_shared<RunEndRecorder>();
+    agent->subscribe(agentLevel);
+    auto perRun = std::make_shared<RunEndRecorder>();
+
+    RunAgentParams params;
+    params.state = nlohmann::json::parse(nestedArrays(11));
+    params.addSubscriber(perRun);
+    agent->runAgent(params, nullptr, [](const std::string&) {});
+
+    EXPECT_EQ(perRun->failedCount, 1) << "per-run subscriber must get onRunFailed";
+    EXPECT_EQ(perRun->finalizedCount, 1) << "per-run subscriber must get onRunFinalized";
+    EXPECT_EQ(agentLevel->failedCount, 1);
+    EXPECT_EQ(agentLevel->finalizedCount, 1);
+
+    // The per-run subscriber is removed after the rejected run.
+    RunAgentParams again;
+    again.state = nlohmann::json::parse(nestedArrays(11));
+    agent->runAgent(again, nullptr, [](const std::string&) {});
+    EXPECT_EQ(perRun->failedCount, 1) << "per-run subscriber must not outlive its run";
+    EXPECT_EQ(agentLevel->failedCount, 2);
+}
+
 TEST(HttpAgentTest, RunAgentParamsWithStateRejectsStatePastHardCap) {
     RunAgentParams params;
     expectSuppliedStateRejected(
