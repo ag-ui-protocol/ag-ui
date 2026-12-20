@@ -41,6 +41,23 @@ AgentStateMutation mergeMutations(const AgentStateMutation& first, const AgentSt
     return merged;
 }
 
+// Applies a JSON Patch to a copy of `document` one operation at a time and
+// checks the nesting depth after each operation, so no intermediate result
+// grows far past `maxDepth` (a copy or move can double the depth). Throws on
+// failure; `document` itself is never modified.
+nlohmann::json applyPatchWithDepthLimit(const nlohmann::json& document, const nlohmann::json& patch,
+                                        size_t maxDepth, const std::string& subject) {
+    StateManager stateManager(document);
+    if (!patch.is_array()) {
+        stateManager.applyPatch(patch);  // throws the usual "Patch must be an array" error
+    }
+    for (const auto& op : patch) {
+        stateManager.applyPatch(nlohmann::json::array({op}));
+        enforceJsonNestingDepth(stateManager.currentState(), maxDepth, subject);
+    }
+    return stateManager.currentState();
+}
+
 }  // namespace
 
 // EventHandler implementation
@@ -493,6 +510,7 @@ void EventHandler::handleToolCallChunk(const ToolCallChunkEvent& event) {
 }
 
 void EventHandler::handleStateSnapshot(const StateSnapshotEvent& event) {
+    enforceJsonNestingDepth(event.snapshot, m_maxJsonDepth, "Agent state from STATE_SNAPSHOT");
     m_state = event.snapshot;
     notifyStateChanged();
 }
@@ -500,9 +518,9 @@ void EventHandler::handleStateSnapshot(const StateSnapshotEvent& event) {
 void EventHandler::handleStateDelta(const StateDeltaEvent& event) {
     // Re-throw on failure: a state divergence is a fatal condition. The caller
     // (processAvailableEvents) will catch it and terminate the run with an error.
-    StateManager stateManager(m_state);
-    stateManager.applyPatch(event.delta);
-    m_state = stateManager.currentState();
+    // Each delta is bounded when parsed, but deltas accumulate, so the result
+    // is bounded too; on any failure m_state keeps its previous value.
+    m_state = applyPatchWithDepthLimit(m_state, event.delta, m_maxJsonDepth, "Agent state after STATE_DELTA");
     notifyStateChanged();
 }
 
@@ -710,6 +728,8 @@ void EventHandler::handleToolCallResult(const ToolCallResultEvent& event) {
 }
 
 void EventHandler::handleActivitySnapshot(const ActivitySnapshotEvent& event) {
+    enforceJsonNestingDepth(event.content, m_maxJsonDepth,
+                            "ActivitySnapshotEvent: content of message '" + event.messageId + "'");
     Message* existing = findMessage(event.messageId);
 
     if (!existing) {
@@ -739,22 +759,28 @@ void EventHandler::handleActivityDelta(const ActivityDeltaEvent& event) {
                          "ActivityDeltaEvent: message '" + event.messageId + "' is not an activity message");
     }
 
+    // Both the stored content and the patched result are bounded by the same
+    // nesting depth limit as SSE event payloads.
+    const std::string depthSubject = "ActivityDeltaEvent: content of message '" + event.messageId + "'";
     try {
         // Default to empty object if content is absent, consistent with TypeScript (content ?? {})
         nlohmann::json currentContent = existing->content().empty()
             ? nlohmann::json::object()
-            : nlohmann::json::parse(existing->content());
+            : parseJsonWithDepthLimit(existing->content(), m_maxJsonDepth, depthSubject);
 
         nlohmann::json patchJson = nlohmann::json::array();
         for (const auto& op : event.patch) {
             patchJson.push_back(op.toJson());
         }
 
-        StateManager stateManager(currentContent);
-        stateManager.applyPatch(patchJson);
-        existing->setContent(stateManager.currentState().dump());
+        const nlohmann::json updatedContent =
+            applyPatchWithDepthLimit(currentContent, patchJson, m_maxJsonDepth, depthSubject);
+        existing->setContent(updatedContent.dump());
         existing->setActivityType(event.activityType);  // sync activityType from delta event
     } catch (const AgentError& e) {
+        if (e.code() == ErrorCode::ParseJsonError) {
+            throw;  // nesting depth limit: report it as-is, like the per-event check
+        }
         throw AGUI_ERROR(state, ErrorCode::StatePatchFailed,
                          "ActivityDeltaEvent: failed to update message '" + event.messageId + "': " + e.what());
     } catch (const std::exception& e) {

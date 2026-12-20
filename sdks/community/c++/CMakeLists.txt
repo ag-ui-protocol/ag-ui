@@ -38,6 +38,7 @@ set(AG_UI_SOURCES
     src/core/error.cpp
     src/core/event.cpp
     src/core/event_verifier.cpp
+    src/core/json_depth.cpp
     src/core/logger.cpp
     src/core/state.cpp
     src/core/subscriber.cpp
@@ -55,6 +56,7 @@ set(AG_UI_HEADERS
     src/core/error.h
     src/core/event.h
     src/core/event_verifier.h
+    src/core/json_depth.h
     src/core/logger.h
     src/core/state.h
     src/core/subscriber.h

@@ -22,8 +22,9 @@ namespace agui {
 
 class HttpAgent : public IAgent {
 public:
-    /// Default maximum nesting depth (objects and arrays) for one SSE event payload.
-    static constexpr size_t kDefaultMaxJsonDepth = 512;
+    /// Default maximum nesting depth (objects and arrays) for one SSE event payload,
+    /// and for the agent state and activity content that events build up.
+    static constexpr size_t kDefaultMaxJsonDepth = kDefaultJsonDepthLimit;
 
     class Builder {
     public:
@@ -47,8 +48,10 @@ public:
         /**
          * @brief Maximum nesting depth (objects and arrays) accepted in one SSE event payload.
          *
-         * Events nested deeper fail the run with a parse error. Defaults to
-         * HttpAgent::kDefaultMaxJsonDepth. Must be greater than zero.
+         * Events nested deeper fail the run with a parse error. The same limit
+         * applies to the agent state and activity content after each STATE_* or
+         * ACTIVITY_* event is applied. Defaults to HttpAgent::kDefaultMaxJsonDepth.
+         * Must be greater than zero.
          */
         Builder& withMaxJsonDepth(size_t depth);
         std::unique_ptr<HttpAgent> build();
