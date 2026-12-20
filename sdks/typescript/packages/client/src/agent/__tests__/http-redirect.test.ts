@@ -1,6 +1,7 @@
 import { createServer, IncomingMessage, Server, ServerResponse } from "node:http";
 import { AddressInfo, Socket } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AGUIError } from "@ag-ui/core";
 import { HttpAgent } from "../http";
 
 interface RecordedRequest {
@@ -12,15 +13,18 @@ interface RecordedRequest {
 
 interface TestServer {
   server: Server;
+  /** The same server on ::1, when started with `localhost`. */
+  ipv6?: Server;
   origin: string;
   requests: RecordedRequest[];
 }
 
 function startServer(
   handler: (req: IncomingMessage, res: ServerResponse, body: string) => void,
+  options: { localhost?: boolean } = {},
 ): Promise<TestServer> {
   const requests: RecordedRequest[] = [];
-  const server = createServer((req, res) => {
+  const listener = (req: IncomingMessage, res: ServerResponse) => {
     let body = "";
     req.setEncoding("utf8");
     req.on("data", (chunk: string) => {
@@ -30,21 +34,47 @@ function startServer(
       requests.push({ method: req.method, url: req.url, headers: req.headers, body });
       handler(req, res, body);
     });
-  });
+  };
+  const server = createServer(listener);
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
       const { port } = server.address() as AddressInfo;
-      resolve({ server, origin: `http://127.0.0.1:${port}`, requests });
+      const origin = `http://127.0.0.1:${port}`;
+      if (!options.localhost) {
+        resolve({ server, origin, requests });
+        return;
+      }
+      // Also on ::1 with the same port where it can, so the server answers as
+      // localhost too. Each address is bound on its own: a server on every
+      // address could share its port with another test's 127.0.0.1 server.
+      const ipv6 = createServer(listener);
+      ipv6.once("error", () => resolve({ server, origin, requests }));
+      ipv6.listen(port, "::1", () => resolve({ server, ipv6, origin, requests }));
     });
   });
 }
 
-function stopServer(s: TestServer | undefined): Promise<void> {
-  if (!s) return Promise.resolve();
-  return new Promise((resolve) => {
-    s.server.closeAllConnections?.();
-    s.server.close(() => resolve());
-  });
+async function failure(call: Promise<unknown>): Promise<Error> {
+  try {
+    await call;
+  } catch (error) {
+    return error as Error;
+  }
+  throw new Error("expected the call to fail");
+}
+
+async function stopServer(s: TestServer | undefined): Promise<void> {
+  if (!s) return;
+  const servers = s.ipv6 ? [s.server, s.ipv6] : [s.server];
+  await Promise.all(
+    servers.map(
+      (server) =>
+        new Promise<void>((resolve) => {
+          server.closeAllConnections?.();
+          server.close(() => resolve());
+        }),
+    ),
+  );
 }
 
 const sseBody =
@@ -437,7 +467,12 @@ describe("HttpAgent redirect policy (scheme and port)", () => {
     it("still fails closed on an opaque redirect from another origin than the page", async () => {
       const { calls, fetch } = browserFetch();
       const agent = new HttpAgent({ url: "http://other.test/run", fetch });
-      await expect(agent.runAgent({ runId: "r1" })).rejects.toThrow(/cannot be inspected/);
+      const error = await failure(agent.runAgent({ runId: "r1" }));
+      expect(error).toBeInstanceOf(AGUIError);
+      expect(error.message).toBe(
+        "http://other.test answered with a redirect whose target cannot be inspected; " +
+          "configure the final URL instead",
+      );
       expect(calls).toHaveLength(1);
     });
   });
@@ -454,7 +489,69 @@ describe("HttpAgent redirect policy (scheme and port)", () => {
       return opaque;
     };
     const agent = new HttpAgent({ url: "http://agent.test/run", fetch });
-    await expect(agent.runAgent({ runId: "r1" })).rejects.toThrow(/redirect/i);
+    const error = await failure(agent.runAgent({ runId: "r1" }));
+    expect(error).toBeInstanceOf(AGUIError);
+    expect(error.message).toBe(
+      "http://agent.test answered with a redirect whose target cannot be inspected; " +
+        "configure the final URL instead",
+    );
     expect(calls).toHaveLength(1);
   });
+});
+
+describe("HttpAgent redirect policy (host names), against a real server", () => {
+  let entry: TestServer | undefined;
+
+  afterEach(async () => {
+    await stopServer(entry);
+    entry = undefined;
+  });
+
+  // The server answers as 127.0.0.1 and as localhost. A refused redirect sends nothing; a followed one to an https
+  // URL on this plain http server would fail with a fetch error instead.
+  const refused: [string, (port: number) => string, (port: number) => string][] = [
+    [
+      "another host name on the same port",
+      (port) => `http://127.0.0.1:${port}`,
+      (port) => `http://localhost:${port}`,
+    ],
+    [
+      "https on another host",
+      (port) => `http://127.0.0.1:${port}`,
+      (port) => `https://localhost:${port}`,
+    ],
+    [
+      "https on a subdomain of the host",
+      (port) => `http://localhost:${port}`,
+      (port) => `https://api.localhost:${port}`,
+    ],
+  ];
+
+  for (const [name, from, to] of refused) {
+    it(`refuses a redirect to ${name}`, async () => {
+      let port = 0;
+      entry = await startServer(
+        (req, res) => {
+          if (req.url === "/start") {
+            res.writeHead(307, { Location: `${to(port)}/run` });
+            res.end();
+            return;
+          }
+          sendSse(res);
+        },
+        { localhost: true },
+      );
+      port = Number(new URL(entry.origin).port);
+
+      const agent = new HttpAgent({ url: `${from(port)}/start`, headers: credentials });
+
+      const error = await failure(agent.runAgent({ runId: "r1" }));
+      expect(error).toBeInstanceOf(AGUIError);
+      expect(error.message).toBe(
+        `Refused cross-origin redirect from ${from(port)} to ${to(port)}; ` +
+          `configure the final URL instead`,
+      );
+      expect(entry.requests.map((r) => r.url)).toEqual(["/start"]);
+    });
+  }
 });

@@ -99,7 +99,16 @@ describe("Omnara API redirects", () => {
     throw new Error("expected the call to fail");
   }
 
-  for (const status of [302, 307, 308]) {
+  /** Asserts that `error` is the refusal of a redirect from `origin`. */
+  function expectRefused(error: Error, origin: string) {
+    expect(error.name).toBe("RedirectRefusedError");
+    expect(error.message).toBe(
+      `Refused redirect from Omnara request to ${origin}; ` +
+        `configure baseUrl as the final URL instead`,
+    );
+  }
+
+  for (const status of [301, 302, 303, 307, 308]) {
     it(`does not follow a ${status} to another origin`, async () => {
       const target = await sink();
       const entry = await redirectingTo(status, target);
@@ -115,8 +124,7 @@ describe("Omnara API redirects", () => {
       expect(entry.requests).toHaveLength(1);
       expect(entry.requests[0].authorization).toBe("Bearer test-key");
       expect(target.requests).toEqual([]);
-      expect(error.message).toMatch(/Refused redirect/);
-      expect(error.message).toContain(entry.origin);
+      expectRefused(error, entry.origin);
     });
   }
 
@@ -145,9 +153,30 @@ describe("Omnara API redirects", () => {
     expect(error.message).not.toContain(ORG);
   });
 
-  it("does not follow a same-origin redirect either (fails closed)", async () => {
-    const entry = await startServer((req, res) => {
-      res.writeHead(307, { Location: `/moved${req.url}` });
+  for (const status of [301, 302, 303, 307, 308]) {
+    it(`does not follow a same-origin ${status} either (fails closed)`, async () => {
+      const entry = await startServer((req, res) => {
+        res.writeHead(status, { Location: `/moved${req.url}` });
+        res.end();
+      });
+      servers.push(entry);
+      const api = createOmnaraApi({
+        apiKey: "test-key",
+        orgId: ORG,
+        projectId: PROJECT,
+        baseUrl: entry.origin,
+      });
+
+      const error = await failure(api.createConfig("name: probe\n", "yaml"));
+
+      expect(entry.requests).toHaveLength(1);
+      expectRefused(error, entry.origin);
+    });
+  }
+
+  it("does not follow a same-origin redirect loop past its first hop", async () => {
+    const entry = await startServer((_req, res) => {
+      res.writeHead(307, { Location: `/loop-${entry.requests.length}` });
       res.end();
     });
     servers.push(entry);
@@ -161,31 +190,37 @@ describe("Omnara API redirects", () => {
     const error = await failure(api.createConfig("name: probe\n", "yaml"));
 
     expect(entry.requests).toHaveLength(1);
-    expect(error.message).toMatch(/Refused redirect/);
+    expectRefused(error, entry.origin);
   });
 
-  /** Reads the stream until it ends or fails, or gives up after `ms`. */
-  async function readStream(
-    frames: AsyncIterable<unknown>,
-    ms: number,
-  ): Promise<{ outcome: "error" | "ended" | "timeout"; error?: Error }> {
-    const timeout = new Promise<{ outcome: "timeout" }>((resolve) =>
-      setTimeout(() => resolve({ outcome: "timeout" }), ms),
-    );
-    const read = (async () => {
-      try {
-        for await (const _frame of frames) {
-          // Frames are not expected from a redirecting server.
-        }
-        return { outcome: "ended" as const };
-      } catch (error) {
-        return { outcome: "error" as const, error: error as Error };
-      }
-    })();
-    return Promise.race([read, timeout]);
+  it("does not follow an http to https upgrade on the same host", async () => {
+    const entry = await startServer((req, res) => {
+      const port = (entry.server.address() as AddressInfo).port;
+      res.writeHead(301, { Location: `https://127.0.0.1:${port}${req.url}` });
+      res.end();
+    });
+    servers.push(entry);
+    const api = createOmnaraApi({
+      apiKey: "test-key",
+      orgId: ORG,
+      projectId: PROJECT,
+      baseUrl: entry.origin,
+    });
+
+    const error = await failure(api.createConfig("name: probe\n", "yaml"));
+
+    expect(entry.requests).toHaveLength(1);
+    expectRefused(error, entry.origin);
+  });
+
+  /** Reads the stream to its end; rejects if it fails. */
+  async function drain(frames: AsyncIterable<unknown>): Promise<void> {
+    for await (const _frame of frames) {
+      // Frames are not expected from a redirecting server.
+    }
   }
 
-  for (const status of [302, 307]) {
+  for (const status of [301, 302, 303, 307, 308]) {
     it(`ends the event stream with an error on a ${status}, without retrying`, async () => {
       const target = await sink();
       const entry = await redirectingTo(status, target);
@@ -197,21 +232,19 @@ describe("Omnara API redirects", () => {
       });
       const controller = new AbortController();
 
-      const started = Date.now();
-      const result = await readStream(
-        api.stream("agt_x", 0, controller.signal, () => {}),
-        5_000,
+      // The stream must fail on its own: a stream that retried instead would
+      // never end, and the test would time out.
+      const error = await failure(
+        drain(api.stream("agt_x", 0, controller.signal, () => {})),
       );
       controller.abort();
 
+      expectRefused(error, entry.origin);
       expect(entry.requests).toHaveLength(1);
-      expect(result.outcome).toBe("error");
-      expect(Date.now() - started).toBeLessThan(2_000);
-      expect(result.error?.message).toMatch(/Refused redirect/);
       expect(entry.requests[0].url).toContain("/events/stream");
       expect(entry.requests[0].authorization).toBe("Bearer test-key");
       expect(target.requests).toEqual([]);
-    }, 10_000);
+    });
   }
 
   it("fails the run when the event stream is redirected", async () => {
@@ -242,30 +275,27 @@ describe("Omnara API redirects", () => {
     agent.addMessage({ id: "u-0", role: "user", content: "hello" });
     const events: BaseEvent[] = [];
 
-    const started = Date.now();
-    await Promise.race([
-      agent
-        .runAgent({ tools: [], context: [] } as never, {
-          onEvent: ({ event }) => void events.push(event),
-        })
-        .catch(() => undefined),
-      new Promise((resolve) => setTimeout(resolve, 5_000)),
-    ]);
-    agent.abortRun();
+    // The run must end on its own: a stream that retried instead would never
+    // end, and the test would time out.
+    const outcome = await agent
+      .runAgent({ tools: [], context: [] } as never, {
+        onEvent: ({ event }) => void events.push(event),
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
 
-    const runError = events.find((e) => e.type === "RUN_ERROR") as
-      | { code?: string }
-      | undefined;
+    expect(outcome).toBeUndefined();
+    const runErrors = events.filter((e) => e.type === "RUN_ERROR") as {
+      code?: string;
+    }[];
+    expect(runErrors.map((e) => e.code)).toEqual(["run_failed"]);
     expect(entry.requests).toHaveLength(1);
-    expect(runError?.code).toBe("run_failed");
-    expect(Date.now() - started).toBeLessThan(2_000);
-    expect(
-      onError.mock.calls.some(([error]) =>
-        /Refused redirect/.test(String((error as Error)?.message)),
-      ),
-    ).toBe(true);
+    expect(onError).toHaveBeenCalled();
+    expectRefused(onError.mock.calls[0][0] as Error, entry.origin);
     expect(target.requests).toEqual([]);
-  }, 10_000);
+  });
 
   it("still sends a request that is not redirected", async () => {
     const target = await sink();
