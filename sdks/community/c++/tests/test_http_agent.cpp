@@ -1463,6 +1463,75 @@ TEST(HttpAgentTest, RunAgentHonorsConfiguredMaxJsonDepth) {
     EXPECT_NE(error.find("nesting depth"), std::string::npos) << error;
 }
 
+// Runs one agent over RUN_STARTED, @p middleEvent, RUN_FINISHED with the
+// default depth limit. Returns true when the run succeeds.
+static bool runWithMiddleEvent(const std::string& middleEvent, std::string& error) {
+    auto mock = std::make_unique<MockHttpService>();
+    mock->sseChunks = {
+        "data: {\"type\":\"RUN_STARTED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n",
+        "data: " + middleEvent + "\n\n",
+        "data: {\"type\":\"RUN_FINISHED\",\"threadId\":\"t1\",\"runId\":\"r1\"}\n\n",
+    };
+    auto agent = makeAgentWithMock(std::move(mock));
+
+    bool ok = false;
+    RunAgentParams params;
+    params.threadId = "t1";
+    params.runId = "r1";
+    agent->runAgent(
+        params,
+        [&](const RunAgentResult&) { ok = true; },
+        [&](const std::string& e) { error = e; });
+    return ok;
+}
+
+TEST(HttpAgentTest, RunAgentSkipsUnknownEventTypeNestedPastMaxDepth) {
+    std::string error;
+    EXPECT_TRUE(runWithMiddleEvent("{\"type\":\"FUTURE_EVENT\",\"data\":" + nestedArrays(600) + "}", error))
+        << error;
+}
+
+TEST(HttpAgentTest, RunAgentSkipsUnknownEventTypeAtAnyNestingDepth) {
+    // Reading the type of a too-deep event must not recurse per level.
+    std::string error;
+    EXPECT_TRUE(runWithMiddleEvent("{\"type\":\"FUTURE_EVENT\",\"data\":" + nestedArrays(100000) + "}", error))
+        << error;
+}
+
+TEST(HttpAgentTest, RunAgentSkipsUnknownEventTypeThatFollowsDeepField) {
+    std::string error;
+    EXPECT_TRUE(runWithMiddleEvent("{\"data\":" + nestedArrays(600) + ",\"type\":\"FUTURE_EVENT\"}", error))
+        << error;
+}
+
+TEST(HttpAgentTest, RunAgentFailsForKnownEventTypeNestedPastMaxDepth) {
+    std::string error;
+    EXPECT_FALSE(runWithMiddleEvent("{\"type\":\"STATE_SNAPSHOT\",\"snapshot\":" + nestedArrays(600) + "}", error));
+    EXPECT_NE(error.find("exceeds maximum JSON nesting depth of 512"), std::string::npos) << error;
+}
+
+TEST(HttpAgentTest, RunAgentFailsForEventWithoutTypeNestedPastMaxDepth) {
+    std::string error;
+    EXPECT_FALSE(runWithMiddleEvent("{\"data\":" + nestedArrays(600) + "}", error));
+    EXPECT_NE(error.find("nesting depth"), std::string::npos) << error;
+}
+
+TEST(HttpAgentTest, RunAgentFailsForMalformedUnknownEventNestedPastMaxDepth) {
+    // The closing brace of the event object is missing.
+    std::string error;
+    EXPECT_FALSE(runWithMiddleEvent("{\"type\":\"FUTURE_EVENT\",\"data\":" + nestedArrays(600), error));
+    EXPECT_FALSE(error.empty());
+}
+
+TEST(HttpAgentTest, RunAgentIgnoresNestedTypeFieldWhenEventIsTooDeep) {
+    // Only the top-level "type" names the event; a nested one does not.
+    std::string error;
+    EXPECT_FALSE(runWithMiddleEvent(
+        "{\"type\":\"STATE_SNAPSHOT\",\"snapshot\":{\"type\":\"FUTURE_EVENT\",\"x\":" + nestedArrays(600) + "}}",
+        error));
+    EXPECT_NE(error.find("nesting depth"), std::string::npos) << error;
+}
+
 // ─── Accumulated Nesting Depth Tests ─────────────────────────────────────────
 
 // Nesting depth of a JSON value, measured without recursion (scalars are 0).
