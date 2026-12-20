@@ -160,23 +160,43 @@ const mapper = new StrandsEventMapper({
 });
 
 const opening = mapper.start();
+for (const event of opening) {
+  // Publish each opening AG-UI BaseEvent (e.g. RUN_STARTED).
+}
 // Drive the iterator manually rather than using `for await` so Strands'
 // terminal AgentResult (including approval interrupts) is preserved for finish().
 const iterator = agent.stream(prompt)[Symbol.asyncIterator]();
 let finalResult: StrandsAgentResultLike | undefined;
-while (true) {
-  const step = await iterator.next();
-  if (step.done) {
-    finalResult =
-      step.value && typeof step.value === "object"
-        ? (step.value as StrandsAgentResultLike)
-        : undefined;
-    break;
+let iteratorDone = false;
+try {
+  while (true) {
+    const step = await iterator.next();
+    if (step.done) {
+      iteratorDone = true;
+      finalResult =
+        step.value && typeof step.value === "object"
+          ? (step.value as StrandsAgentResultLike)
+          : undefined;
+      break;
+    }
+    const aguiEvents = mapper.mapEvent(step.value);
+    for (const event of aguiEvents) {
+      // Publish each mapped AG-UI BaseEvent over your own transport / activity.
+    }
   }
-  const aguiEvents = mapper.mapEvent(step.value);
-  // Publish aguiEvents over your own transport / activity.
+} finally {
+  if (!iteratorDone) {
+    try {
+      await iterator.return?.();
+    } catch {
+      // Preserve the original loop error if closing the iterator also rejects.
+    }
+  }
 }
 const closing = mapper.finish({ result: finalResult });
+for (const event of closing) {
+  // Publish each closing AG-UI BaseEvent (RUN_FINISHED / approval interrupts).
+}
 
 // Or wrap any AsyncIterable directly:
 for await (const aguiEvent of mapStrandsStream(agent.stream(prompt), {
