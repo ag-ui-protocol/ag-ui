@@ -75,12 +75,12 @@ public:
 
 private:
     void setupCurlOptions(CURL* curl, const HttpRequest& request, struct curl_slist** headers);
-    // Sends one SSE request hop. Returns true when an allowed redirect updated `current`
-    // and another hop must be sent; false when the request finished (callbacks done).
-    bool sendSseHop(HttpRequest& current, int hops, std::atomic<bool>* cancelFlag,
-                    const SseDataCallback& sseDataCallbackFunc,
-                    const SseCompleteCallback& completeCallbackFunc,
-                    const HttpErrorCallback& errorCallbackFunc);
+    // Sends the SSE request once and reports the outcome through the callbacks.
+    // A 3xx response is refused (no redirect is followed).
+    void sendSseOnce(const HttpRequest& current, std::atomic<bool>* cancelFlag,
+                     const SseDataCallback& sseDataCallbackFunc,
+                     const SseCompleteCallback& completeCallbackFunc,
+                     const HttpErrorCallback& errorCallbackFunc);
     static size_t writeCallback(void* contents, size_t size, size_t nmemb, void* userp);
     static size_t sseWriteCallback(void* contents, size_t size, size_t nmemb, void* userp);
     // Extracts HTTP status code from the response status line.

@@ -70,16 +70,13 @@ struct CurlEasy {
     }
 };
 
-// Redirect policy, matching the TypeScript client: libcurl's own redirect
-// following is disabled because it re-sends custom headers (and, for 307/308,
-// the body) to whatever host a response names. A redirect is followed only to
-// the same origin, or from http to https on the same host and port, for at
-// most kMaxRedirects hops. Any other redirect fails the request before
-// anything is sent to the new location.
-constexpr int kMaxRedirects = 5;
-
+// Redirect policy, matching the TypeScript client: no redirect is followed.
+// libcurl's own redirect following is disabled because it re-sends custom
+// headers (and, for 307/308, the body) to whatever URL a response names. Any
+// 3xx response fails the request; endpoints behind a redirect must be
+// configured with their final URL.
 bool isRedirectStatus(long status) {
-    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+    return status >= 300 && status < 400;
 }
 
 struct UrlOrigin {
@@ -145,69 +142,14 @@ std::string originString(const UrlOrigin& origin) {
     return origin.scheme + "://" + origin.host + (port.empty() ? "" : ":" + port);
 }
 
-bool isAllowedRedirect(const UrlOrigin& from, const UrlOrigin& to) {
-    if (!from.valid || !to.valid) {
-        return false;
-    }
-    if (from.scheme == to.scheme && from.host == to.host && from.port == to.port) {
-        return true;
-    }
-    return from.scheme == "http" && to.scheme == "https" && from.host == to.host &&
-           visiblePort(from) == visiblePort(to);
-}
-
-// Returns true and the absolute target when the response is a redirect with a Location.
-bool redirectTarget(CURL* curl, long status, std::string& target) {
-    if (!isRedirectStatus(status)) {
-        return false;
-    }
-    char* redirectUrl = nullptr;
-    if (curl_easy_getinfo(curl, CURLINFO_REDIRECT_URL, &redirectUrl) != CURLE_OK || !redirectUrl ||
-        redirectUrl[0] == '\0') {
-        return false;
-    }
-    target = redirectUrl;
-    return true;
-}
-
-// Builds the request for the next hop, or throws if the redirect is not allowed.
-// Error messages name origins only, never paths or query strings.
-HttpRequest nextRedirectRequest(const HttpRequest& current, const std::string& target, long status,
-                                int hopsSoFar) {
-    const UrlOrigin from = parseOrigin(current.url);
-    const UrlOrigin to = parseOrigin(target);
-    if (!isAllowedRedirect(from, to)) {
-        throw AgentError(ErrorType::Network, ErrorCode::NetworkInvalidResponse,
-                         "Refused cross-origin redirect from " + originString(from) + " to " +
-                             originString(to) + "; configure the final URL instead");
-    }
-    if (hopsSoFar >= kMaxRedirects) {
-        throw AgentError(ErrorType::Network, ErrorCode::NetworkInvalidResponse,
-                         "Too many redirects (more than " + std::to_string(kMaxRedirects) +
-                             ") at " + originString(from));
-    }
-
-    HttpRequest next = current;
-    next.url = target;
-
-    // Fetch standard: 303 becomes GET (unless GET already), and 301/302 after POST
-    // becomes GET. Both drop the body and its headers. 307/308 keep method and body.
-    const bool becomesGet = (status == 303 && current.method != HttpMethod::GET) ||
-                            ((status == 301 || status == 302) && current.method == HttpMethod::POST);
-    if (becomesGet) {
-        next.method = HttpMethod::GET;
-        next.body.clear();
-        for (auto it = next.headers.begin(); it != next.headers.end();) {
-            const std::string name = toLowerAscii(it->first);
-            if (name == "content-type" || name == "content-encoding" || name == "content-language" ||
-                name == "content-location") {
-                it = next.headers.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
-    return next;
+// The error for a refused redirect. It names the status and the origin of the
+// request only, never its path or query string, which can carry credentials.
+AgentError redirectRefused(const std::string& url, long status) {
+    const UrlOrigin origin = parseOrigin(url);
+    const std::string from = origin.valid ? originString(origin) : "the request URL";
+    return AgentError(ErrorType::Network, ErrorCode::NetworkInvalidResponse,
+                      "Refused a " + std::to_string(status) + " redirect from " + from +
+                          ": redirects are not followed; configure the final URL instead");
 }
 
 }  // namespace
@@ -235,68 +177,61 @@ void HttpService::sendRequest(const HttpRequest& request, HttpResponseCallback r
     // Blocking call: returns only after the full response is received.
     // The caller is responsible for running this on a worker thread if needed.
     HttpResponse response;
-    HttpRequest current = request;
 
     try {
-        // One iteration per hop; allowed redirects are followed by hand (see nextRedirectRequest).
-        // Each hop's handle is released at the end of its iteration, before any callback runs.
-        for (int hops = 0;; ++hops) {
-            CurlEasy easy;
-            if (!easy.curl) {
-                throw std::runtime_error("Failed to initialize CURL");
-            }
-            CURL* curl = easy.curl;
+        // The handle is released at the end of this block, before any callback runs.
+        CurlEasy easy;
+        if (!easy.curl) {
+            throw std::runtime_error("Failed to initialize CURL");
+        }
+        CURL* curl = easy.curl;
 
-            // Set common options
-            setupCurlOptions(curl, current, &easy.headers);
+        // Set common options
+        setupCurlOptions(curl, request, &easy.headers);
 
-            std::string responseBody;
-            CURLcode wfRes = curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
-            if (wfRes != CURLE_OK) {
-                throw std::runtime_error(std::string("curl_easy_setopt(WRITEFUNCTION) failed: ") +
-                                         curl_easy_strerror(wfRes));
-            }
-            CURLcode wdRes = curl_easy_setopt(curl, CURLOPT_WRITEDATA, &responseBody);
-            if (wdRes != CURLE_OK) {
-                throw std::runtime_error(std::string("curl_easy_setopt(WRITEDATA) failed: ") +
-                                         curl_easy_strerror(wdRes));
-            }
+        std::string responseBody;
+        CURLcode wfRes = curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
+        if (wfRes != CURLE_OK) {
+            throw std::runtime_error(std::string("curl_easy_setopt(WRITEFUNCTION) failed: ") +
+                                     curl_easy_strerror(wfRes));
+        }
+        CURLcode wdRes = curl_easy_setopt(curl, CURLOPT_WRITEDATA, &responseBody);
+        if (wdRes != CURLE_OK) {
+            throw std::runtime_error(std::string("curl_easy_setopt(WRITEDATA) failed: ") +
+                                     curl_easy_strerror(wdRes));
+        }
 
-            // Execute request
-            CURLcode res = curl_easy_perform(curl);
+        // Execute request
+        CURLcode res = curl_easy_perform(curl);
 
-            if (res != CURLE_OK) {
-                std::string errorMsg = "CURL error: ";
-                errorMsg += curl_easy_strerror(res);
-                throw std::runtime_error(errorMsg);
-            }
+        if (res != CURLE_OK) {
+            std::string errorMsg = "CURL error: ";
+            errorMsg += curl_easy_strerror(res);
+            throw std::runtime_error(errorMsg);
+        }
 
-            long statusCode = 0;  // initialized to 0; check getinfo return to avoid UB on failure
-            CURLcode infoRes = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &statusCode);
-            if (infoRes != CURLE_OK) {
-                throw std::runtime_error(std::string("curl_easy_getinfo(RESPONSE_CODE) failed: ") +
-                                         curl_easy_strerror(infoRes));
-            }
+        long statusCode = 0;  // initialized to 0; check getinfo return to avoid UB on failure
+        CURLcode infoRes = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &statusCode);
+        if (infoRes != CURLE_OK) {
+            throw std::runtime_error(std::string("curl_easy_getinfo(RESPONSE_CODE) failed: ") +
+                                     curl_easy_strerror(infoRes));
+        }
 
-            std::string target;
-            if (redirectTarget(curl, statusCode, target)) {
-                current = nextRedirectRequest(current, target, statusCode, hops);
-                continue;
-            }
+        if (isRedirectStatus(statusCode)) {
+            throw redirectRefused(request.url, statusCode);
+        }
 
-            response.statusCode = static_cast<int>(statusCode);
-            response.content = responseBody;
+        response.statusCode = static_cast<int>(statusCode);
+        response.content = responseBody;
 
-            // Get actual Content-Type from server response
-            char* contentType = nullptr;
-            CURLcode ctRes = curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &contentType);
-            if (ctRes != CURLE_OK) {
-                // Non-fatal: Content-Type is informational; log and continue.
-                Logger::warningf("curl_easy_getinfo(CONTENT_TYPE) failed: ", curl_easy_strerror(ctRes));
-            } else if (contentType) {
-                response.headers["Content-Type"] = contentType;
-            }
-            break;
+        // Get actual Content-Type from server response
+        char* contentType = nullptr;
+        CURLcode ctRes = curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &contentType);
+        if (ctRes != CURLE_OK) {
+            // Non-fatal: Content-Type is informational; log and continue.
+            Logger::warningf("curl_easy_getinfo(CONTENT_TYPE) failed: ", curl_easy_strerror(ctRes));
+        } else if (contentType) {
+            response.headers["Content-Type"] = contentType;
         }
 
     } catch (const AgentError& e) {
@@ -323,11 +258,9 @@ void HttpService::sendSseRequest(const HttpRequest& request, SseDataCallback sse
                                     SseCompleteCallback completeCallbackFunc, HttpErrorCallback errorCallbackFunc) {
     // Blocking call: streams SSE data synchronously until the connection closes.
     // The caller is responsible for running this on a worker thread if needed.
-    HttpRequest current = request;
-
     // Create a shared cancel flag so that cancelRequest() and the libcurl
-    // write callback operate on the same atomic object. It stays registered
-    // across redirect hops and is released on every exit path.
+    // write callback operate on the same atomic object. It is released on
+    // every exit path.
     auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
     {
         std::lock_guard<std::mutex> lock(m_cancelMutex);
@@ -349,30 +282,15 @@ void HttpService::sendSseRequest(const HttpRequest& request, SseDataCallback sse
         }
     } cancelRegistration{*this, request, cancelFlag};
 
-    // One iteration per hop; allowed redirects are followed by hand (see nextRedirectRequest).
-    for (int hops = 0;; ++hops) {
-        if (hops > 0 && cancelFlag->load()) {
-            Logger::debugf("[HttpService] SSE request was cancelled by user");
-            if (completeCallbackFunc) {
-                HttpResponse cancelledResponse;
-                cancelledResponse.cancelled = true;
-                completeCallbackFunc(cancelledResponse);
-            }
-            return;
-        }
-        if (!sendSseHop(current, hops, cancelFlag.get(), sseDataCallbackFunc, completeCallbackFunc,
-                        errorCallbackFunc)) {
-            break;
-        }
-    }
+    sendSseOnce(request, cancelFlag.get(), sseDataCallbackFunc, completeCallbackFunc, errorCallbackFunc);
 
     Logger::debugf("[HttpService] sendSseRequest finished");
 }
 
-bool HttpService::sendSseHop(HttpRequest& current, int hops, std::atomic<bool>* cancelFlag,
-                             const SseDataCallback& sseDataCallbackFunc,
-                             const SseCompleteCallback& completeCallbackFunc,
-                             const HttpErrorCallback& errorCallbackFunc) {
+void HttpService::sendSseOnce(const HttpRequest& current, std::atomic<bool>* cancelFlag,
+                              const SseDataCallback& sseDataCallbackFunc,
+                              const SseCompleteCallback& completeCallbackFunc,
+                              const HttpErrorCallback& errorCallbackFunc) {
     CurlEasy easy;
     CURL* curl = easy.curl;
     if (!curl) {
@@ -380,7 +298,7 @@ bool HttpService::sendSseHop(HttpRequest& current, int hops, std::atomic<bool>* 
         if (errorCallbackFunc) {
             errorCallbackFunc(AgentError(ErrorType::Network, ErrorCode::NetworkError, "Failed to initialize CURL"));
         }
-        return false;
+        return;
     }
 
     struct curl_slist*& headers = easy.headers;
@@ -447,18 +365,17 @@ bool HttpService::sendSseHop(HttpRequest& current, int hops, std::atomic<bool>* 
                            curl_easy_strerror(rcRes));
         }
 
-        std::string target;
-        if (res == CURLE_OK && redirectTarget(curl, responseCode, target)) {
-            try {
-                current = nextRedirectRequest(current, target, responseCode, hops);
-            } catch (const AgentError& refused) {
-                Logger::errorf("[HttpService] ", refused.message());
-                if (errorCallbackFunc) {
-                    errorCallbackFunc(refused);
-                }
-                return false;
+        // A 3xx body (if any) aborts the transfer in sseWriteCallback, like any
+        // other non-2xx body, so the redirect is never read in full.
+        const bool finishedOrAbortedForStatus =
+            res == CURLE_OK || (res == CURLE_WRITE_ERROR && context.abortedDueToHttpError);
+        if (finishedOrAbortedForStatus && isRedirectStatus(responseCode)) {
+            const AgentError refused = redirectRefused(current.url, responseCode);
+            Logger::errorf("[HttpService] ", refused.message());
+            if (errorCallbackFunc) {
+                errorCallbackFunc(refused);
             }
-            return true;
+            return;
         }
 
         if (res == CURLE_OK) {
@@ -535,8 +452,6 @@ bool HttpService::sendSseHop(HttpRequest& current, int hops, std::atomic<bool>* 
             errorCallbackFunc(AgentError(ErrorType::Network, ErrorCode::NetworkError, e.what()));
         }
     }
-
-    return false;
 }
 
 void HttpService::registerCancelFlag(const std::string& key, const std::shared_ptr<std::atomic<bool>>& flag) {
@@ -599,7 +514,7 @@ void HttpService::setupCurlOptions(CURL* curl, const HttpRequest& request, struc
     CURL_CHECK_SETOPT(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     CURL_CHECK_SETOPT(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     CURL_CHECK_SETOPT(curl, CURLOPT_USERAGENT, "AG-UI-CPP-SDK/1.0");
-    // Redirects are followed by hand under the same-origin policy (see nextRedirectRequest).
+    // No redirect is followed: a 3xx fails the request (see isRedirectStatus).
     CURL_CHECK_SETOPT(curl, CURLOPT_FOLLOWLOCATION, 0L);
 }
 
@@ -623,17 +538,6 @@ size_t HttpService::sseWriteCallback(void* contents, size_t size, size_t nmemb, 
     // Collect error body and abort for non-2xx (or -1: malformed header line)
     // to prevent feeding the error response to the SSE parser.
     int statusCode = context->httpStatusCode;
-    if (isRedirectStatus(statusCode)) {
-        // A redirect body is never SSE data. Keep a little of it for diagnostics
-        // and let the transfer finish so the caller can apply the redirect policy.
-        static constexpr size_t kMaxRedirectBodySize = 8192;
-        if (context->errorBody.size() < kMaxRedirectBodySize) {
-            size_t remaining = kMaxRedirectBodySize - context->errorBody.size();
-            context->errorBody.append(static_cast<char*>(contents),
-                                      realsize < remaining ? realsize : remaining);
-        }
-        return realsize;
-    }
     if (statusCode != 0 && (statusCode < 200 || statusCode >= 300)) {
         // Collect up to 8 KiB of server error body for diagnostics
         static constexpr size_t kMaxErrorBodySize = 8192;
