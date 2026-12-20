@@ -326,10 +326,15 @@ describe("HttpAgent releases the connection of a refused redirect", () => {
       });
       res.end(largeBody);
     });
+    // Only sockets that served a request count. The client's pool can open
+    // extra connections that never carry a request; how many depends on the
+    // Node version, and they say nothing about the refused responses.
     const open = new Set<Socket>();
-    entry.server.on("connection", (socket: Socket) => {
+    entry.server.on("request", (req: IncomingMessage) => {
+      const socket = req.socket;
+      if (open.has(socket) || socket.destroyed) return;
       open.add(socket);
-      socket.on("close", () => open.delete(socket));
+      socket.once("close", () => open.delete(socket));
     });
 
     const responses: Response[] = [];
@@ -348,7 +353,7 @@ describe("HttpAgent releases the connection of a refused redirect", () => {
     expect(responses).toHaveLength(runs);
     expect(responses.filter((r) => !r.bodyUsed)).toHaveLength(0);
     // A connection whose body was cancelled is closed or reused. One left in
-    // use per run would keep `runs` sockets open.
+    // use per run would keep `runs` serving sockets open.
     const deadline = Date.now() + 2000;
     while (open.size > 1 && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 20));
