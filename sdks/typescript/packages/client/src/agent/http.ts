@@ -60,6 +60,10 @@ export class HttpAgent extends AbstractAgent {
       },
       body: JSON.stringify(sanitizeOutgoingInput(input)),
       signal: this.abortController.signal,
+      // Never follow redirects: fetch would re-send the run (headers, and the
+      // body on 307/308) to whatever URL the response names. A redirect fails
+      // the run; point the agent at the final URL instead.
+      redirect: "error",
     };
   }
 
