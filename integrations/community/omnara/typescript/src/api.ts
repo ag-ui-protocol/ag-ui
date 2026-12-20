@@ -17,8 +17,10 @@ import {
   type SubmitToolResultContentBlock,
   type ToolCall,
 } from "@omnara/sdk";
-import { fetchWithoutRedirects } from "@ag-ui/client";
-import { AGUIError } from "@ag-ui/core";
+// AGUIError comes from @ag-ui/client, the module that throws it, not from
+// @ag-ui/core: when core resolves as a separate copy, the class in the client's
+// copy is a different class, and `instanceof` would miss the refusal.
+import { AGUIError, fetchWithoutRedirects } from "@ag-ui/client";
 
 export type {
   Actor,
