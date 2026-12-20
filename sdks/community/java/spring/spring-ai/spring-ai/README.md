@@ -82,11 +82,14 @@ already run and responds, instead of re-issuing the same call every turn.
 pauses the run with an `InterruptOutcome`, and the human's answer comes back on the
 next run through `RunAgentInput.resume()`. When the history a run is given already
 carries an interrupt-tool call that nothing answers — no tool result and no `resume`
-entry — the agent does not call the model. It reissues the still-open interrupt as
-the run's outcome, so an approval omitted from `resume` is never read as granted or
-abandoned. Only the most recent assistant turn is judged: a call followed by a later
-assistant turn may already have been answered by a resume that leaves no tool result
-behind, which a stateless adapter cannot tell, so that case is left to the model.
+entry — the agent does not call the model: it rejects the run before it starts with a
+`RUN_ERROR` naming the still-open interrupts, so an approval omitted from `resume` is
+never read as granted or abandoned. Partial resumes are rejected for the same reason:
+reissuing only the uncovered calls would discard the answers the list did carry, so
+the consumer retries with complete coverage. Only the most recent assistant turn is
+judged: a call followed by a later assistant turn may already have been answered by a
+resume that leaves no tool result behind, which a stateless adapter cannot tell, so
+that case is left to the model.
 
 **Generative UI**: each `TOOL_CALL_RESULT` is emitted as its **own** conversation
 message — a fresh `messageId` (distinct from the assistant turn that made the call)

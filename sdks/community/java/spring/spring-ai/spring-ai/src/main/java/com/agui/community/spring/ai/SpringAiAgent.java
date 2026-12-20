@@ -101,12 +101,15 @@ import reactor.core.publisher.Flux;
  *
  * <p>If the history the run is given already carries an interrupt-tool call that
  * nothing answers — no tool result and no {@link RunAgentInput#resume() resume} entry —
- * the run does not call the model. It reissues the still-open interrupt as the run's
- * outcome instead of finishing as success, so an approval omitted from {@code resume}
- * is never silently treated as granted or abandoned. (Only the most recent assistant
- * turn is judged: a call followed by a later assistant turn may already have been
- * answered by a resume that leaves no tool result, and a stateless producer cannot
- * tell — the protocol asks nothing of it there.)
+ * the run does not call the model. It rejects the input before the run starts with a
+ * {@link RunErrorEvent} naming the still-open interrupts instead of finishing as
+ * success, so an approval omitted from {@code resume} is never silently treated as
+ * granted or abandoned. Rejecting rather than reissuing also keeps a partial resume
+ * from discarding the answers it did carry: the consumer retries with the complete
+ * coverage. (Only the most recent assistant turn is judged: a call followed by a later
+ * assistant turn may already have been answered by a resume that leaves no tool
+ * result, and a stateless producer cannot tell — the protocol asks nothing of it
+ * there.)
  *
  * <p>When state sharing is enabled (see {@link #builder(ChatClient)}), the agent
  * advertises an {@code update_state} tool and injects the current state into the
@@ -416,26 +419,18 @@ public final class SpringAiAgent implements Agent {
         // result nor a resume entry answers is an interrupt this run can see is still
         // open. The protocol forbids ending a run as success while such an interrupt
         // stands unanswered, and forbids reading the omission as approval or
-        // abandonment; so do not run the model — reissue the still-open interrupts for
-        // the consumer to answer.
+        // abandonment. Reject the input before the run starts: reissuing a partial set
+        // would drop the answers the resume list did carry, so successive partial
+        // resumes could keep reopening calls that were already answered.
         List<Interrupt> openInterrupts = findOpenInterrupts(input.messages(), input.resume());
         if (!openInterrupts.isEmpty()) {
-            InterruptOutcome reissued = new InterruptOutcome(openInterrupts);
-            Flux<Event> events = Flux.<Event>defer(() -> Flux.concat(
-                    Flux.<Event>just(new RunStartedEvent(input.threadId(), input.runId())),
-                    stateAvailable
-                            ? Flux.<Event>just(new StateSnapshotEvent(input.state()))
-                            : Flux.<Event>empty(),
-                    // Replaying produces no new messages, so the input history is the
-                    // whole durable conversation. Honor emitMessagesSnapshot here too,
-                    // which otherwise only runs on the model-turn path below.
-                    emitMessagesSnapshot
-                            ? Flux.<Event>just(new MessagesSnapshotEvent(
-                                    snapshotMessages(input.messages(), List.of())))
-                            : Flux.<Event>empty(),
-                    Flux.<Event>just(new RunFinishedEvent(
-                            input.threadId(), input.runId(), reissued, null, null, null))));
-            return JdkFlowAdapter.publisherToFlowPublisher(events);
+            String interruptionIds = String.join(", ",
+                    openInterrupts.stream().map(Interrupt::id).toList());
+            Flux<Event> rejected = Flux.<Event>just(new RunErrorEvent(
+                    "Unanswered interrupt(s) in the trailing assistant turn: " + interruptionIds
+                            + ". Supply a resolved or cancelled resume entry, or a tool result, for each.",
+                    "uncovered_interrupt", null, null));
+            return JdkFlowAdapter.publisherToFlowPublisher(rejected);
         }
 
         List<org.springframework.ai.chat.messages.Message> baseMessages =
