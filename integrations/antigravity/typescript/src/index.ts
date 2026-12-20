@@ -54,7 +54,10 @@ export class AntigravityAgent extends HttpAgent {
     // Through `this.fetch` (via fetchSameOrigin) — not the global — so an
     // injected fetch (auth, proxy, retry, a Node polyfill) applies to capability
     // discovery as well as to run(), and the same redirect rule holds.
-    const response = await this.fetchSameOrigin(url, this.capabilitiesRequestInit());
+    const response = await this.fetchSameOrigin(
+      url,
+      this.capabilitiesRequestInit(),
+    );
 
     if (!response.ok) {
       let body: string;
