@@ -21,15 +21,30 @@ function isAllowedRedirect(from: URL, to: URL): boolean {
 }
 
 /** Resolves a possibly relative URL the way fetch would: against the page, if there is one. */
-function resolveUrl(url: string): URL {
+function parseUrl(url: string): URL | undefined {
   const base = (globalThis as { location?: { href?: string } }).location?.href;
   try {
     return new URL(url, base);
   } catch {
-    throw new AGUIError(
-      `Cannot check a redirect from ${JSON.stringify(url)}: it is not an absolute URL`,
-    );
+    return undefined;
   }
+}
+
+function resolveUrl(url: string): URL {
+  const parsed = parseUrl(url);
+  if (parsed === undefined) {
+    throw new AGUIError("Cannot check a redirect from the request URL: it is not an absolute URL");
+  }
+  return parsed;
+}
+
+/**
+ * Names a URL in an error message by its origin only. The path, query,
+ * fragment and userinfo can carry credentials and are left out.
+ */
+function originForMessage(url: string): string {
+  const origin = parseUrl(url)?.origin;
+  return origin === undefined || origin === "null" ? "the request URL" : origin;
 }
 
 /**
@@ -61,7 +76,7 @@ export async function fetchWithSameOriginRedirects(
     // redirect: "manual", so the target cannot be checked: fail closed.
     if (response.type === "opaqueredirect") {
       throw new AGUIError(
-        `${current} answered with a redirect whose target cannot be inspected; ` +
+        `${originForMessage(current)} answered with a redirect whose target cannot be inspected; ` +
           `configure the final URL instead`,
       );
     }
@@ -81,7 +96,7 @@ export async function fetchWithSameOriginRedirects(
     }
     if (hops >= MAX_SAME_ORIGIN_REDIRECTS) {
       throw new AGUIError(
-        `Too many redirects (more than ${MAX_SAME_ORIGIN_REDIRECTS}) starting at ${url}`,
+        `Too many redirects (more than ${MAX_SAME_ORIGIN_REDIRECTS}) starting at ${originForMessage(url)}`,
       );
     }
 
