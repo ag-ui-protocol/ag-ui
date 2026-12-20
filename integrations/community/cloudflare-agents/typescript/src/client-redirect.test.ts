@@ -9,71 +9,40 @@ import { afterEach, describe, expect, it } from "vitest";
 import { AGUIError } from "@ag-ui/core";
 import { CloudflareAgentsHttpAgent } from "./client";
 
-interface RecordedRequest {
-  method?: string;
-  url?: string;
-  headers: IncomingMessage["headers"];
-  body: string;
-}
-
 interface TestServer {
-  servers: Server[];
-  port: number;
+  server: Server;
   origin: string;
-  requests: RecordedRequest[];
+  requests: {
+    method?: string;
+    url?: string;
+    headers: IncomingMessage["headers"];
+  }[];
 }
 
-/**
- * Starts a server on 127.0.0.1, and on ::1 with the same port where it can,
- * so it answers as localhost too. Each address is bound on its own: a server
- * on every address could share its port with another test's 127.0.0.1 server.
- */
 function startServer(
   handler: (req: IncomingMessage, res: ServerResponse) => void,
 ): Promise<TestServer> {
-  const requests: RecordedRequest[] = [];
-  const listener = (req: IncomingMessage, res: ServerResponse) => {
-    let body = "";
-    req.setEncoding("utf8");
-    req.on("data", (chunk: string) => {
-      body += chunk;
-    });
+  const requests: TestServer["requests"] = [];
+  const server = createServer((req, res) => {
+    req.resume();
     req.on("end", () => {
-      requests.push({
-        method: req.method,
-        url: req.url,
-        headers: req.headers,
-        body,
-      });
+      requests.push({ method: req.method, url: req.url, headers: req.headers });
       handler(req, res);
     });
-  };
-  const ipv4 = createServer(listener);
+  });
   return new Promise((resolve) => {
-    ipv4.listen(0, "127.0.0.1", () => {
-      const { port } = ipv4.address() as AddressInfo;
-      const origin = `http://127.0.0.1:${port}`;
-      const ipv6 = createServer(listener);
-      ipv6.once("error", () =>
-        resolve({ servers: [ipv4], port, origin, requests }),
-      );
-      ipv6.listen(port, "::1", () =>
-        resolve({ servers: [ipv4, ipv6], port, origin, requests }),
-      );
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as AddressInfo;
+      resolve({ server, origin: `http://127.0.0.1:${port}`, requests });
     });
   });
 }
 
-async function stopServer(s: TestServer): Promise<void> {
-  await Promise.all(
-    s.servers.map(
-      (server) =>
-        new Promise<void>((resolve) => {
-          server.closeAllConnections?.();
-          server.close(() => resolve());
-        }),
-    ),
-  );
+function stopServer(s: TestServer): Promise<void> {
+  return new Promise((resolve) => {
+    s.server.closeAllConnections?.();
+    s.server.close(() => resolve());
+  });
 }
 
 function sendSse(res: ServerResponse) {
@@ -98,10 +67,11 @@ const credentials = {
   "X-Api-Key": "test-key",
 };
 
-const refusal = (from: string, to: string) =>
-  `Refused cross-origin redirect from ${from} to ${to}; configure the final URL instead`;
+const refusal = (status: number, origin: string) =>
+  `Refused a ${status} redirect from ${origin}: redirects are not followed; ` +
+  `configure the final URL instead`;
 
-describe("CloudflareAgentsHttpAgent redirect handling", () => {
+describe("CloudflareAgentsHttpAgent refuses every redirect", () => {
   const servers: TestServer[] = [];
 
   afterEach(async () => {
@@ -109,167 +79,38 @@ describe("CloudflareAgentsHttpAgent redirect handling", () => {
   });
 
   for (const status of [301, 302, 303, 307, 308]) {
-    it(`sends nothing to another origin after a ${status}`, async () => {
-      const target = await startServer((_req, res) => sendSse(res));
-      const entry = await startServer((_req, res) => {
-        res.writeHead(status, {
-          Location: `${target.origin}/agents/assistant/t1`,
-        });
-        res.end();
-      });
-      servers.push(target, entry);
-
-      const agent = new CloudflareAgentsHttpAgent({
-        url: `${entry.origin}/agents/assistant`,
-        headers: credentials,
-        threadId: "t1",
-      });
-
-      const error = await failure(agent.runAgent({ runId: "r1" }));
-      expect(error).toBeInstanceOf(AGUIError);
-      expect(error.message).toBe(refusal(entry.origin, target.origin));
-      expect(entry.requests).toHaveLength(1);
-      expect(entry.requests[0].url).toBe("/agents/assistant/t1");
-      expect(target.requests).toHaveLength(0);
-    });
-  }
-
-  const refusedTargets: [
-    string,
-    (port: number) => string,
-    (port: number) => string,
-  ][] = [
-    [
-      "another host name on the same port",
-      (port) => `http://127.0.0.1:${port}`,
-      (port) => `http://localhost:${port}`,
-    ],
-    [
-      "https on another host",
-      (port) => `http://127.0.0.1:${port}`,
-      (port) => `https://localhost:${port}`,
-    ],
-    [
-      "https on a subdomain of the host",
-      (port) => `http://localhost:${port}`,
-      (port) => `https://api.localhost:${port}`,
-    ],
-  ];
-
-  for (const [name, from, to] of refusedTargets) {
-    it(`refuses a redirect to ${name}`, async () => {
+    it(`fails the run on a same-origin ${status} after exactly one request`, async () => {
       const entry = await startServer((req, res) => {
-        if (req.url === "/agents/assistant/t1") {
-          res.writeHead(307, {
-            Location: `${to(entry.port)}/agents/assistant/t1`,
-          });
+        if (!req.url?.startsWith("/moved")) {
+          res.writeHead(status, { Location: `/moved${req.url}` });
           res.end();
           return;
         }
         sendSse(res);
       });
       servers.push(entry);
-
       const agent = new CloudflareAgentsHttpAgent({
-        url: `${from(entry.port)}/agents/assistant`,
+        url: `${entry.origin}/agents/assistant`,
         headers: credentials,
         threadId: "t1",
       });
 
       const error = await failure(agent.runAgent({ runId: "r1" }));
+
       expect(error).toBeInstanceOf(AGUIError);
-      expect(error.message).toBe(refusal(from(entry.port), to(entry.port)));
+      expect(error.message).toBe(refusal(status, entry.origin));
       expect(entry.requests).toHaveLength(1);
+      expect(entry.requests[0].method).toBe("POST");
     });
   }
 
-  /** A server that redirects the run once with `status`, then streams it. */
-  async function movedOnce(status: number) {
-    const entry = await startServer((req, res) => {
-      if (req.url === "/agents/assistant/t1") {
-        res.writeHead(status, { Location: "/v2/agents/assistant/t1" });
-        res.end();
-        return;
-      }
-      sendSse(res);
-    });
-    servers.push(entry);
-    return entry;
-  }
-
-  async function runCompleted(agent: CloudflareAgentsHttpAgent) {
-    const events: string[] = [];
-    await agent.runAgent(
-      { runId: "r1" },
-      {
-        onEvent: ({ event }) => {
-          events.push(event.type);
-        },
-      },
-    );
-    return events;
-  }
-
-  for (const status of [307, 308]) {
-    it(`follows a same-origin ${status} with the run's headers and body`, async () => {
-      const entry = await movedOnce(status);
-
-      const agent = new CloudflareAgentsHttpAgent({
-        url: `${entry.origin}/agents/assistant`,
-        headers: credentials,
-        threadId: "t1",
-      });
-
-      expect(await runCompleted(agent)).toEqual([
-        "RUN_STARTED",
-        "RUN_FINISHED",
-      ]);
-      expect(entry.requests.map((r) => `${r.method} ${r.url}`)).toEqual([
-        "POST /agents/assistant/t1",
-        "POST /v2/agents/assistant/t1",
-      ]);
-      expect(entry.requests[1].headers["x-api-key"]).toBe("test-key");
-      expect(entry.requests[1].headers["content-type"]).toBe(
-        "application/json",
-      );
-      expect(entry.requests[1].body).toBe(entry.requests[0].body);
-      expect(JSON.parse(entry.requests[1].body).runId).toBe("r1");
-    });
-  }
-
-  for (const status of [301, 302, 303]) {
-    it(`follows a same-origin ${status} with a GET and no body`, async () => {
-      const entry = await movedOnce(status);
-
-      const agent = new CloudflareAgentsHttpAgent({
-        url: `${entry.origin}/agents/assistant`,
-        headers: credentials,
-        threadId: "t1",
-      });
-
-      expect(await runCompleted(agent)).toEqual([
-        "RUN_STARTED",
-        "RUN_FINISHED",
-      ]);
-      expect(entry.requests.map((r) => `${r.method} ${r.url}`)).toEqual([
-        "POST /agents/assistant/t1",
-        "GET /v2/agents/assistant/t1",
-      ]);
-      expect(JSON.parse(entry.requests[0].body).runId).toBe("r1");
-      const followed = entry.requests[1];
-      expect(followed.body).toBe("");
-      expect(followed.headers["content-type"]).toBeUndefined();
-      expect(followed.headers["x-api-key"]).toBe("test-key");
-    });
-  }
-
-  it("fails after 5 same-origin redirects", async () => {
+  it("sends nothing to another origin", async () => {
+    const target = await startServer((_req, res) => sendSse(res));
     const entry = await startServer((_req, res) => {
-      res.writeHead(307, { Location: `/loop-${entry.requests.length}` });
+      res.writeHead(307, { Location: `${target.origin}/agents/assistant/t1` });
       res.end();
     });
-    servers.push(entry);
-
+    servers.push(target, entry);
     const agent = new CloudflareAgentsHttpAgent({
       url: `${entry.origin}/agents/assistant`,
       headers: credentials,
@@ -277,54 +118,45 @@ describe("CloudflareAgentsHttpAgent redirect handling", () => {
     });
 
     const error = await failure(agent.runAgent({ runId: "r1" }));
-    expect(error).toBeInstanceOf(AGUIError);
-    expect(error.message).toBe(
-      `Too many redirects (more than 5) starting at ${entry.origin}`,
-    );
-    // The request and 5 followed redirects.
-    expect(entry.requests).toHaveLength(6);
+
+    expect(error.message).toBe(refusal(307, entry.origin));
+    expect(target.requests).toHaveLength(0);
   });
 
-  it("follows an http to https upgrade on the same host and port", async () => {
-    const entry = await startServer((req, res) => {
-      if (req.url === "/agents/assistant/t1") {
-        res.writeHead(308, {
-          Location: `https://127.0.0.1:${entry.port}/v2/agents/assistant/t1`,
-        });
-        res.end();
-        return;
-      }
-      sendSse(res);
+  it("sends the run once through the configured fetch, with redirect: manual", async () => {
+    const entry = await startServer((_req, res) => {
+      res.writeHead(308, { Location: "/elsewhere" });
+      res.end();
     });
     servers.push(entry);
-    const calls: string[] = [];
+    const calls: { url: string; redirect?: RequestInit["redirect"] }[] = [];
+    const agent = new CloudflareAgentsHttpAgent({
+      url: `${entry.origin}/agents/assistant`,
+      threadId: "t1",
+      fetch: (url: string, init: RequestInit) => {
+        calls.push({ url, redirect: init.redirect });
+        return globalThis.fetch(url, init);
+      },
+    });
 
-    // Stands in for a TLS-terminating proxy: https requests reach the same
-    // server over plain http. The copy reports no URL, as a proxy's would not;
-    // it is read in full, so the connection is free for the next request.
+    const error = await failure(agent.runAgent({ runId: "r1" }));
+
+    expect(error.message).toBe(refusal(308, entry.origin));
+    expect(calls).toHaveLength(1);
+    expect(calls[0].redirect).toBe("manual");
+  });
+
+  it("still completes a run that is not redirected", async () => {
+    const entry = await startServer((_req, res) => sendSse(res));
+    servers.push(entry);
     const agent = new CloudflareAgentsHttpAgent({
       url: `${entry.origin}/agents/assistant`,
       headers: credentials,
       threadId: "t1",
-      fetch: async (url: string, init: RequestInit) => {
-        calls.push(url);
-        const response = await globalThis.fetch(
-          url.replace(/^https:/, "http:"),
-          init,
-        );
-        return new Response(await response.arrayBuffer(), {
-          status: response.status,
-          statusText: response.statusText,
-          headers: response.headers,
-        });
-      },
     });
 
-    expect(await runCompleted(agent)).toEqual(["RUN_STARTED", "RUN_FINISHED"]);
-    expect(calls).toEqual([
-      `${entry.origin}/agents/assistant/t1`,
-      `https://127.0.0.1:${entry.port}/v2/agents/assistant/t1`,
-    ]);
-    expect(entry.requests[1].body).toBe(entry.requests[0].body);
+    await agent.runAgent({ runId: "r1" });
+
+    expect(entry.requests).toHaveLength(1);
   });
 });

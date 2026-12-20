@@ -6,7 +6,7 @@ import {
 } from "node:http";
 import { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BaseEvent } from "@ag-ui/core";
+import { AGUIError, type BaseEvent } from "@ag-ui/core";
 import { OmnaraAgent } from "../agent";
 import { createOmnaraApi } from "../api";
 import { FakeOmnara } from "./fake-omnara";
@@ -99,12 +99,12 @@ describe("Omnara API redirects", () => {
     throw new Error("expected the call to fail");
   }
 
-  /** Asserts that `error` is the refusal of a redirect from `origin`. */
-  function expectRefused(error: Error, origin: string) {
-    expect(error.name).toBe("RedirectRefusedError");
+  /** Asserts that `error` is the refusal of a `status` redirect from `origin`. */
+  function expectRefused(error: Error, origin: string, status: number) {
+    expect(error).toBeInstanceOf(AGUIError);
     expect(error.message).toBe(
-      `Refused redirect from Omnara request to ${origin}; ` +
-        `configure baseUrl as the final URL instead`,
+      `Refused a ${status} redirect from ${origin}: redirects are not followed; ` +
+        `configure the final URL instead`,
     );
   }
 
@@ -124,7 +124,7 @@ describe("Omnara API redirects", () => {
       expect(entry.requests).toHaveLength(1);
       expect(entry.requests[0].authorization).toBe("Bearer test-key");
       expect(target.requests).toEqual([]);
-      expectRefused(error, entry.origin);
+      expectRefused(error, entry.origin, status);
     });
   }
 
@@ -146,7 +146,7 @@ describe("Omnara API redirects", () => {
 
     expect(entry.requests).toHaveLength(1);
     expect(entry.requests[0].url).toContain("SECRET123");
-    expect(error.message).toMatch(/Refused redirect/);
+    expect(error.message).toMatch(/Refused a 302 redirect/);
     expect(error.message).toContain(entry.origin);
     expect(error.message).not.toContain("SECRET123");
     expect(error.message).not.toContain("SECRET456");
@@ -170,7 +170,7 @@ describe("Omnara API redirects", () => {
       const error = await failure(api.createConfig("name: probe\n", "yaml"));
 
       expect(entry.requests).toHaveLength(1);
-      expectRefused(error, entry.origin);
+      expectRefused(error, entry.origin, status);
     });
   }
 
@@ -190,7 +190,7 @@ describe("Omnara API redirects", () => {
     const error = await failure(api.createConfig("name: probe\n", "yaml"));
 
     expect(entry.requests).toHaveLength(1);
-    expectRefused(error, entry.origin);
+    expectRefused(error, entry.origin, 307);
   });
 
   it("does not follow an http to https upgrade on the same host", async () => {
@@ -210,7 +210,7 @@ describe("Omnara API redirects", () => {
     const error = await failure(api.createConfig("name: probe\n", "yaml"));
 
     expect(entry.requests).toHaveLength(1);
-    expectRefused(error, entry.origin);
+    expectRefused(error, entry.origin, 301);
   });
 
   /** Reads the stream to its end; rejects if it fails. */
@@ -239,7 +239,7 @@ describe("Omnara API redirects", () => {
       );
       controller.abort();
 
-      expectRefused(error, entry.origin);
+      expectRefused(error, entry.origin, status);
       expect(entry.requests).toHaveLength(1);
       expect(entry.requests[0].url).toContain("/events/stream");
       expect(entry.requests[0].authorization).toBe("Bearer test-key");
@@ -293,7 +293,7 @@ describe("Omnara API redirects", () => {
     expect(runErrors.map((e) => e.code)).toEqual(["run_failed"]);
     expect(entry.requests).toHaveLength(1);
     expect(onError).toHaveBeenCalled();
-    expectRefused(onError.mock.calls[0][0] as Error, entry.origin);
+    expectRefused(onError.mock.calls[0][0] as Error, entry.origin, 302);
     expect(target.requests).toEqual([]);
   });
 

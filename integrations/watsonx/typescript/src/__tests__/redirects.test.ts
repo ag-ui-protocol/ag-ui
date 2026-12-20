@@ -12,8 +12,7 @@ import type { BaseEvent, RunAgentInput } from "@ag-ui/client";
 import { WatsonxAgent, WatsonxRunsAgent } from "../index";
 
 interface TestServer {
-  servers: Server[];
-  port: number;
+  server: Server;
   origin: string;
   requests: {
     method?: string;
@@ -23,16 +22,11 @@ interface TestServer {
   }[];
 }
 
-/**
- * Starts a server on 127.0.0.1, and on ::1 with the same port where it can,
- * so it answers as localhost too. Each address is bound on its own: a server
- * on every address could share its port with another test's 127.0.0.1 server.
- */
 function startServer(
   handler: (req: IncomingMessage, res: ServerResponse) => void,
 ): Promise<TestServer> {
   const requests: TestServer["requests"] = [];
-  const listener = (req: IncomingMessage, res: ServerResponse) => {
+  const server = createServer((req, res) => {
     let body = "";
     req.setEncoding("utf8");
     req.on("data", (chunk: string) => {
@@ -47,44 +41,19 @@ function startServer(
       });
       handler(req, res);
     });
-  };
-  const ipv4 = createServer(listener);
+  });
   return new Promise((resolve) => {
-    ipv4.listen(0, "127.0.0.1", () => {
-      const { port } = ipv4.address() as AddressInfo;
-      const origin = `http://127.0.0.1:${port}`;
-      const ipv6 = createServer(listener);
-      ipv6.once("error", () =>
-        resolve({ servers: [ipv4], port, origin, requests }),
-      );
-      ipv6.listen(port, "::1", () =>
-        resolve({ servers: [ipv4, ipv6], port, origin, requests }),
-      );
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as AddressInfo;
+      resolve({ server, origin: `http://127.0.0.1:${port}`, requests });
     });
   });
 }
 
-async function stopServer(s: TestServer): Promise<void> {
-  await Promise.all(
-    s.servers.map(
-      (server) =>
-        new Promise<void>((resolve) => {
-          server.closeAllConnections?.();
-          server.close(() => resolve());
-        }),
-    ),
-  );
-}
-
-/**
- * Copies a response, so it reports no URL (as a proxy's response would not).
- * The body is read in full, so the connection is free for the next request.
- */
-async function copy(response: Response): Promise<Response> {
-  return new Response(await response.arrayBuffer(), {
-    status: response.status,
-    statusText: response.statusText,
-    headers: response.headers,
+function stopServer(s: TestServer): Promise<void> {
+  return new Promise((resolve) => {
+    s.server.closeAllConnections?.();
+    s.server.close(() => resolve());
   });
 }
 
@@ -184,19 +153,18 @@ function expectCompleted(events: BaseEvent[]) {
   expect(text).toBe("Hi");
 }
 
-const refusal = (from: string, to: string) =>
-  `watsonx request failed: Refused cross-origin redirect from ${from} to ${to}; ` +
-  `configure the final URL instead`;
+const refusal = (status: number, origin: string) =>
+  `watsonx request failed: Refused a ${status} redirect from ${origin}: ` +
+  `redirects are not followed; configure the final URL instead`;
 
 const bearer = { bearerToken: "test-token" };
 
 describe.each(agents)(
-  "$name run request redirects",
+  "$name run request refuses every redirect",
   ({ path, stream, create }) => {
     const servers: TestServer[] = [];
 
     afterEach(async () => {
-      vi.unstubAllGlobals();
       await Promise.all(servers.splice(0).map(stopServer));
     });
 
@@ -206,55 +174,10 @@ describe.each(agents)(
     }
 
     for (const status of [301, 302, 303, 307, 308]) {
-      it(`sends nothing to another origin after a ${status} and reports a run error`, async () => {
-        const target = await startServer((_req, res) => sendStream(res));
+      it(`reports a run error on a same-origin ${status} after exactly one request`, async () => {
         const entry = await startServer((req, res) => {
-          res.writeHead(status, { Location: `${target.origin}${req.url}` });
-          res.end();
-        });
-        servers.push(target, entry);
-
-        const events = await runEvents(create(entry.origin, bearer));
-
-        expect(entry.requests).toHaveLength(1);
-        expect(entry.requests[0].url?.startsWith(path)).toBe(true);
-        expect(entry.requests[0].headers.authorization).toBe(
-          "Bearer test-token",
-        );
-        expect(target.requests).toHaveLength(0);
-        expect(runError(events)).toBe(refusal(entry.origin, target.origin));
-      });
-    }
-
-    const refusedTargets: [
-      string,
-      (port: number) => string,
-      (port: number) => string,
-    ][] = [
-      [
-        "another host name on the same port",
-        (port) => `http://127.0.0.1:${port}`,
-        (port) => `http://localhost:${port}`,
-      ],
-      [
-        "https on another host",
-        (port) => `http://127.0.0.1:${port}`,
-        (port) => `https://localhost:${port}`,
-      ],
-      [
-        "https on a subdomain of the host",
-        (port) => `http://localhost:${port}`,
-        (port) => `https://api.localhost:${port}`,
-      ],
-    ];
-
-    for (const [name, from, to] of refusedTargets) {
-      it(`refuses a redirect to ${name}`, async () => {
-        const entry = await startServer((req, res) => {
-          if (req.url?.startsWith(path)) {
-            res.writeHead(307, {
-              Location: `${to(entry.port)}/moved${req.url}`,
-            });
+          if (!req.url?.startsWith("/moved")) {
+            res.writeHead(status, { Location: `/moved${req.url}` });
             res.end();
             return;
           }
@@ -262,114 +185,44 @@ describe.each(agents)(
         });
         servers.push(entry);
 
-        const events = await runEvents(create(from(entry.port), bearer));
+        const events = await runEvents(create(entry.origin, bearer));
 
+        expect(runError(events)).toBe(refusal(status, entry.origin));
         expect(entry.requests).toHaveLength(1);
-        expect(runError(events)).toBe(
-          refusal(from(entry.port), to(entry.port)),
-        );
+        expect(entry.requests[0].method).toBe("POST");
+        expect(entry.requests[0].url?.startsWith(path)).toBe(true);
       });
     }
 
-    /** A server that redirects the run once with `status`, then streams it. */
-    async function movedOnce(status: number) {
+    it("sends nothing to another origin", async () => {
+      const target = await startServer((_req, res) => sendStream(res));
       const entry = await startServer((req, res) => {
-        if (!req.url?.startsWith("/moved")) {
-          res.writeHead(status, { Location: `/moved${req.url}` });
-          res.end();
-          return;
-        }
-        sendStream(res);
-      });
-      servers.push(entry);
-      return entry;
-    }
-
-    for (const status of [307, 308]) {
-      it(`follows a same-origin ${status} with the token and body, and completes the run`, async () => {
-        const entry = await movedOnce(status);
-
-        const events = await runEvents(create(entry.origin, bearer));
-
-        expectCompleted(events);
-        expect(entry.requests.map((r) => r.method)).toEqual(["POST", "POST"]);
-        expect(entry.requests[1].url).toBe(`/moved${entry.requests[0].url}`);
-        expect(entry.requests[1].headers.authorization).toBe(
-          "Bearer test-token",
-        );
-        expect(entry.requests[1].body).toBe(entry.requests[0].body);
-        expect(entry.requests[1].body).toContain("hello");
-      });
-    }
-
-    for (const status of [301, 302, 303]) {
-      it(`follows a same-origin ${status} with a GET and no body`, async () => {
-        const entry = await movedOnce(status);
-
-        const events = await runEvents(create(entry.origin, bearer));
-
-        expectCompleted(events);
-        expect(entry.requests.map((r) => r.method)).toEqual(["POST", "GET"]);
-        expect(entry.requests[0].body).toContain("hello");
-        expect(entry.requests[1].body).toBe("");
-        expect(entry.requests[1].headers["content-type"]).toBeUndefined();
-        expect(entry.requests[1].headers.authorization).toBe(
-          "Bearer test-token",
-        );
-      });
-    }
-
-    it("reports a run error after 5 same-origin redirects", async () => {
-      const entry = await startServer((_req, res) => {
-        res.writeHead(307, { Location: `/loop-${entry.requests.length}` });
+        res.writeHead(307, { Location: `${target.origin}${req.url}` });
         res.end();
       });
-      servers.push(entry);
+      servers.push(target, entry);
 
       const events = await runEvents(create(entry.origin, bearer));
 
-      expect(runError(events)).toBe(
-        `watsonx request failed: Too many redirects (more than 5) starting at ${entry.origin}`,
-      );
-      // The request and 5 followed redirects.
-      expect(entry.requests).toHaveLength(6);
+      expect(runError(events)).toBe(refusal(307, entry.origin));
+      expect(entry.requests).toHaveLength(1);
+      expect(target.requests).toHaveLength(0);
     });
 
-    it("follows an http to https upgrade on the same host and port", async () => {
-      const entry = await startServer((req, res) => {
-        if (req.url?.startsWith(path)) {
-          res.writeHead(308, {
-            Location: `https://127.0.0.1:${entry.port}/moved${req.url}`,
-          });
-          res.end();
-          return;
-        }
-        sendStream(res);
-      });
+    it("still completes a run that is not redirected", async () => {
+      const entry = await startServer((_req, res) => sendStream(res));
       servers.push(entry);
-      const calls: string[] = [];
-      const realFetch = globalThis.fetch;
-      // Stands in for a TLS-terminating proxy: https requests reach the same
-      // server over plain http.
-      vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
-        calls.push(url.replace(/\?.*$/, ""));
-        return copy(await realFetch(url.replace(/^https:/, "http:"), init));
-      });
 
       const events = await runEvents(create(entry.origin, bearer));
 
       expectCompleted(events);
-      expect(calls).toEqual([
-        `${entry.origin}${path}`,
-        `https://127.0.0.1:${entry.port}/moved${path}`,
-      ]);
-      expect(entry.requests[1].body).toBe(entry.requests[0].body);
+      expect(entry.requests).toHaveLength(1);
     });
   },
 );
 
 describe.each(agents)(
-  "$name IAM token request redirects",
+  "$name IAM token request refuses every redirect",
   ({ path, stream, create }) => {
     const servers: TestServer[] = [];
     const realFetch = globalThis.fetch;
@@ -398,11 +251,8 @@ describe.each(agents)(
         res.end(stream());
       });
       servers.push(s);
-      // The response is copied so it does not report the local server's URL:
-      // the redirect helper refuses a response from another origin than the
-      // one it asked for.
-      vi.stubGlobal("fetch", async (url: string, init: RequestInit) =>
-        copy(await realFetch(url.replace(IAM, s.origin), init)),
+      vi.stubGlobal("fetch", (url: string, init: RequestInit) =>
+        realFetch(url.replace(IAM, s.origin), init),
       );
       return s;
     }
@@ -417,84 +267,35 @@ describe.each(agents)(
       );
     }
 
-    /** IAM redirects its token request once with `status`, then answers. */
-    function movedOnce(status: number) {
-      return startIam((req, res) => {
-        if (req.url === "/identity/token") {
-          res.writeHead(status, { Location: "/identity/token-moved" });
-          res.end();
-          return;
-        }
-        sendToken(res);
-      });
-    }
-
-    for (const status of [301, 302, 303]) {
-      it(`does not re-send the API key after a ${status}`, async () => {
-        const s = await movedOnce(status);
-
-        const events = await runEvents(create(s.origin, apiKey));
-
-        expectCompleted(events);
-        const iam = s.requests.filter((r) => r.url?.startsWith("/identity/"));
-        expect(iam.map((r) => `${r.method} ${r.url}`)).toEqual([
-          "POST /identity/token",
-          "GET /identity/token-moved",
-        ]);
-        expect(iam[0].body).toContain("apikey=test-api-key");
-        expect(iam[1].body).toBe("");
-        expect(iam[1].headers["content-type"]).toBeUndefined();
-        const run = s.requests.find((r) => r.url?.startsWith(path));
-        expect(run?.headers.authorization).toBe("Bearer iam-token");
-      });
-    }
-
-    for (const status of [307, 308]) {
-      it(`re-sends the token request on a ${status}`, async () => {
-        const s = await movedOnce(status);
-
-        const events = await runEvents(create(s.origin, apiKey));
-
-        expectCompleted(events);
-        const iam = s.requests.filter((r) => r.url?.startsWith("/identity/"));
-        expect(iam.map((r) => r.method)).toEqual(["POST", "POST"]);
-        expect(iam[1].body).toBe(iam[0].body);
-      });
-    }
-
-    for (const status of [302, 307]) {
-      it(`sends nothing to another origin after a ${status} and reports a run error`, async () => {
-        const other = await startServer((_req, res) => sendToken(res));
-        servers.push(other);
-        const s = await startIam((_req, res) => {
-          res.writeHead(status, { Location: `${other.origin}/identity/token` });
-          res.end();
+    for (const status of [301, 302, 303, 307, 308]) {
+      it(`reports a run error on a ${status}, after one token request and no run request`, async () => {
+        const s = await startIam((req, res) => {
+          if (req.url === "/identity/token") {
+            res.writeHead(status, { Location: "/identity/token-moved" });
+            res.end();
+            return;
+          }
+          sendToken(res);
         });
 
         const events = await runEvents(create(s.origin, apiKey));
 
-        expect(other.requests).toHaveLength(0);
-        expect(s.requests.map((r) => r.url)).toEqual(["/identity/token"]);
-        expect(runError(events)).toBe(refusal(IAM, other.origin));
+        expect(runError(events)).toBe(refusal(status, IAM));
+        expect(s.requests.map((r) => `${r.method} ${r.url}`)).toEqual([
+          "POST /identity/token",
+        ]);
+        expect(s.requests[0].body).toContain("apikey=test-api-key");
       });
     }
 
-    it("reports a run error after 5 redirects", async () => {
-      const s = await startIam((_req, res) => {
-        res.writeHead(307, { Location: `/identity/loop-${s.requests.length}` });
-        res.end();
-      });
+    it("still completes a run when IAM answers directly", async () => {
+      const s = await startIam((_req, res) => sendToken(res));
 
       const events = await runEvents(create(s.origin, apiKey));
 
-      expect(runError(events)).toBe(
-        `watsonx request failed: Too many redirects (more than 5) starting at ${IAM}`,
-      );
-      // The token request and 5 followed redirects; no run request.
-      expect(s.requests).toHaveLength(6);
-      expect(s.requests.every((r) => r.url?.startsWith("/identity/"))).toBe(
-        true,
-      );
+      expectCompleted(events);
+      const run = s.requests.find((r) => r.url?.startsWith(path));
+      expect(run?.headers.authorization).toBe("Bearer iam-token");
     });
   },
 );
