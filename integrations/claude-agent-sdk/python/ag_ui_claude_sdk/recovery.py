@@ -1,9 +1,12 @@
 """Host-owned session bindings; SDK transcripts remain in native storage."""
 import asyncio
+import logging
 from copy import deepcopy
 from dataclasses import dataclass, asdict, is_dataclass
 from typing import Any, Protocol
 from .utils import build_agui_tool_message
+
+logger = logging.getLogger(__name__)
 
 @dataclass
 class SessionBinding:
@@ -32,6 +35,34 @@ def historical_tool_results(messages):
             if isinstance(block, dict) and block.get('type') == 'tool_result' and isinstance(block.get('tool_use_id'), str):
                 results.append(build_agui_tool_message(block['tool_use_id'], block.get('content'), block.get('is_error') is True))
     return results
+
+
+def clear_stale_children(binding, input_data):
+    """Release a binding blocked only by abandoned subagent children.
+
+    Earlier releases retained every child call still open when the parent turn
+    ended (background subagents, error results). The parent session never
+    resumes those, so a new user message may proceed. Children marked
+    ``deferred`` keep blocking. Bindings saved by older releases carry no
+    marker, so a genuinely deferred child saved by an older release is cleared
+    too, unless that child is the binding's pending call. Clears ``binding`` in
+    place; returns True when the caller must save it. Call it, and save on
+    True, before ``RecoveryRun.restore``: the restore never clears, so a
+    binding still holding children makes it raise.
+    """
+    tools = binding.unsupported_pending_tools if binding else None
+    if not tools or not all(tool.get('parentToolUseId') and not tool.get('deferred') for tool in tools):
+        return False
+    pending = binding.pending
+    if pending and any(tool.get('id') == pending.get('id') for tool in tools):
+        return False
+    messages = getattr(input_data, 'messages', None) or []
+    if getattr(input_data, 'resume', None) or (messages and messages[-1].role == 'tool'):
+        return False
+    logger.info('Clearing abandoned subagent child tool calls %s for a new user turn',
+                [tool.get('id') for tool in tools])
+    binding.unsupported_pending_tools = None
+    return True
 
 
 class RecoveryRun:
@@ -223,12 +254,23 @@ class RecoveryRun:
             if not self.consumed:
                 raise ValueError('SDK did not replay the saved deferred tool call.')
             self.binding.pending = None
-        if len(self.deferred_tools) > 1 or self.child_tools:
-            self.binding.unsupported_pending_tools = list({**self.deferred_tools, **self.child_tools}.values())
+        # Only a genuinely deferred child blocks the thread. Other open children
+        # live in a subagent transcript the parent session never resumes (for
+        # example background subagents or an error result mid-subagent).
+        pending_id = self.binding.pending['id'] if self.binding.pending else None
+        deferred_children = {tool_id: {**child, 'deferred': True} for tool_id, child in self.child_tools.items()
+                             if tool_id in self.deferred_tools or tool_id == pending_id}
+        abandoned = [tool_id for tool_id in self.child_tools if tool_id not in deferred_children]
+        if abandoned:
+            logger.info('Dropping unresolved subagent child tool calls %s at turn end; they are not deferred', abandoned)
+            for tool_id in abandoned:
+                self.child_tools.pop(tool_id, None)
+        if len(self.deferred_tools) > 1 or deferred_children:
+            self.binding.unsupported_pending_tools = list({**self.deferred_tools, **deferred_children}.values())
             # Child identities are diagnostic, never parent-session resume targets.
-            if self.binding.pending and self.binding.pending['id'] in self.child_tools:
+            if pending_id in deferred_children:
                 self.binding.pending = None
-        elif not getattr(result, 'is_error', False):
+        elif not getattr(result, 'is_error', False) or not self.deferred_tools:
             self.binding.unsupported_pending_tools = None
 
 

@@ -70,7 +70,7 @@ from .handlers import (
 from .session import SessionWorker
 from .loopback_mcp import LoopbackMcpServer
 from .utils import recovery_user_messages
-from .recovery import unresolved_tool_uses, historical_tool_results, SessionBinding, RecoveryRun
+from .recovery import unresolved_tool_uses, historical_tool_results, SessionBinding, RecoveryRun, clear_stale_children
 from .run_guidance import append_prompt, prepare_run_guidance
 from . import prompt_files
 
@@ -449,6 +449,14 @@ class ClaudeAgentAdapter:
                     else:
                         messages = get_session_messages(binding.session_id, directory=directory)
                     return messages
+                # Clear abandoned children first so a binding left with only its
+                # pending call still gets the sibling check below. Persist
+                # before the SDK starts so a failed run cannot restore the block.
+                # RecoveryRun.restore does not clear abandoned children (it
+                # rejects a binding still holding them); RecoveryRun.observe and
+                # observe_tool_result update the list only from what this run sees.
+                if clear_stale_children(binding, input_data):
+                    await self._save_binding(thread_id, binding)
                 if binding and binding.pending and not binding.unsupported_pending_tools:
                     native_history = await load_native_history()
                     unresolved = unresolved_tool_uses(native_history)

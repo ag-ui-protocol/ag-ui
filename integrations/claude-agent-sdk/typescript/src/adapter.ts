@@ -2,6 +2,7 @@ import { NativeChildRecovery } from "./native-recovery";
 import { startLoopbackMcp } from "./loopback-mcp";
 import {
   RecoveryRun,
+  clearStaleChildren,
   unresolvedToolUses,
   historicalToolResults,
   type SessionBinding,
@@ -367,6 +368,17 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       let nativeHistory:
         | Awaited<ReturnType<typeof getSessionMessages>>
         | undefined;
+      // Clear abandoned children first so a binding left with only its
+      // pending call still gets the sibling check below. Persist before the
+      // SDK starts so a failed run cannot restore the block. RecoveryRun.restore
+      // does not clear abandoned children (it rejects a binding still holding
+      // them); RecoveryRun.observe and observeToolResult update the list only
+      // from what this run sees.
+      if (clearStaleChildren(binding, input)) {
+        if (recoveryConfig)
+          await recoveryConfig.store.save(threadId, structuredClone(binding!));
+        this.bindings.set(threadId, structuredClone(binding!));
+      }
       if (binding?.pending && !binding.unsupportedPendingTools?.length) {
         nativeHistory = await getSessionMessages(binding.sessionId, {
           dir: options.cwd,
