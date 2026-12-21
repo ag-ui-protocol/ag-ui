@@ -25,6 +25,7 @@ import { describe, expect, it } from "vitest";
 import {
   arraySeed,
   captureWarnings,
+  longStringRootCopies,
   repeatedCopies,
   rootCopies,
 } from "../../__tests__/copy-budget-helpers";
@@ -83,6 +84,17 @@ describe("the copy budget of the reducer", { timeout: 30_000 }, () => {
     expect(Object.keys(agent.state)).toEqual(["a"]);
     expect(agent.state).toEqual({ a: 1 });
     expect(warnings()).toContain("copy budget");
+  });
+
+  it("rejects a small STATE_DELTA whose copies of a long string would build a huge state", async () => {
+    // Few values, many bytes: the value budget alone lets this patch build a
+    // state of some 262 MB.
+    const agent = new ScriptedAgent({ threadId: "thread", initialState: {} });
+
+    await agent.play(aRun("run-1", [stateDelta(longStringRootCopies(1000, 18))]));
+
+    expect(Object.keys(agent.state)).toEqual([]);
+    expect(warnings()).toContain("JSON Patch copy size budget exceeded");
   });
 
   it("shares one budget between the STATE_DELTA and ACTIVITY_DELTA patches of a run", async () => {

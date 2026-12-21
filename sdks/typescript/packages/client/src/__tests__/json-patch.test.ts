@@ -2,7 +2,7 @@ import jsonpatch from "fast-json-patch";
 import type { Operation } from "fast-json-patch";
 import { describe, expect, it, vi } from "vitest";
 import { applyPatchWithinCopyBudget, createCopyBudget } from "../json-patch";
-import { arraySeed, repeatedCopies } from "./copy-budget-helpers";
+import { arraySeed, longStringRootCopies, repeatedCopies } from "./copy-budget-helpers";
 
 const copy = (from: string, path: string) => ({ op: "copy" as const, from, path });
 const move = (from: string, path: string) => ({ op: "move" as const, from, path });
@@ -119,6 +119,12 @@ describe("applyPatchWithinCopyBudget", () => {
     expect(() => applyPatchWithinCopyBudget(tooBig, [copy("/s", "/t")], budget)).toThrow(
       "copy budget",
     );
+  });
+
+  it("rejects copies of a long string that build a huge document from few values", () => {
+    expect(() =>
+      applyPatchWithinCopyBudget({}, longStringRootCopies(1000, 18), createCopyBudget()),
+    ).toThrow("JSON Patch copy size budget exceeded");
   });
 
   it("rejects copies that grow the document without copying an ancestor of their path", () => {
