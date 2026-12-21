@@ -38,6 +38,8 @@ agent.sendMessage("Hello!").collect { event ->
 }
 ```
 
+Redirects are not followed; configure the final URL.
+
 ## 💻 Development Setup
 
 ```bash

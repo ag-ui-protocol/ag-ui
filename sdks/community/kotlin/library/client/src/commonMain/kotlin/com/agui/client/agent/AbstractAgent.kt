@@ -530,7 +530,7 @@ open class AgentConfig(
  * HTTP-specific agent configuration extending AgentConfig.
  * Includes URL and HTTP headers for HTTP-based agent implementations.
  * 
- * @property url The HTTP endpoint URL for the agent
+ * @property url The HTTP endpoint URL for the agent. Redirects are not followed, so this must be the final URL.
  * @property headers Additional HTTP headers to send with requests
  * @property requestTimeout Timeout for HTTP requests in milliseconds (default: 10 minutes)
  * @property connectTimeout Timeout for establishing HTTP connections in milliseconds (default: 30 seconds)
