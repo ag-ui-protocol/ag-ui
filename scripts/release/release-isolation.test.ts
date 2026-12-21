@@ -68,13 +68,61 @@ ${body}
 
 // --------------------------------------------------- Python preview
 
+const PREVIEW_PACKAGES = [
+  "ag_ui_protocol",
+  "ag_ui_langgraph",
+  "ag_ui_crewai",
+  "ag_ui_agent_spec",
+  "ag_ui_adk",
+  "ag_ui_strands",
+];
+
+// File name -> archive members, as `uv build` lays out the preview packages.
+type Dist = Record<string, [path: string, text: string][]>;
+function previewDist(version = "0.0.0.dev1"): Dist {
+  const dist: Dist = {};
+  for (const name of PREVIEW_PACKAGES) {
+    const id = `${name}-${version}`;
+    const metadata = `Metadata-Version: 2.4\nName: ${name.replaceAll("_", "-")}\nVersion: ${version}\n\nVersion: text\n`;
+    dist[`${id}-py3-none-any.whl`] = [[`${id}.dist-info/METADATA`, metadata]];
+    dist[`${id}.tar.gz`] = [
+      [`${id}/PKG-INFO`, metadata],
+      [`${id}/src/${name}.egg-info/PKG-INFO`, metadata],
+    ];
+  }
+  return dist;
+}
+
+const WRITE_DIST = `
+import io, json, sys, tarfile, zipfile
+for name, members in json.load(sys.stdin).items():
+    if name.endswith(".whl"):
+        with zipfile.ZipFile(name, "w") as z:
+            for path, text in members:
+                z.writestr(path, text)
+    else:
+        with tarfile.open(name, "w:gz") as t:
+            for path, text in members:
+                info = tarfile.TarInfo(path)
+                info.size = len(text)
+                t.addfile(info, io.BytesIO(text.encode()))
+`;
+
 // Runs the preview job for a build of `contributor:topic`, whose artifact names
 // a different pull request and commit, and returns the comment that is posted.
-function runPreview(pulls: object[], version = "0.0.0.dev1") {
+function runPreview(
+  pulls: object[],
+  version = "0.0.0.dev1",
+  dist = previewDist(),
+) {
   const job = previewWorkflow.jobs.publish;
   return withSandbox((dir, bin) => {
     mkdirSync(join(dir, "pr-metadata"));
     mkdirSync(join(dir, "dist-preview"));
+    execFileSync("python3", ["-c", WRITE_DIST], {
+      cwd: join(dir, "dist-preview"),
+      input: JSON.stringify(dist),
+    });
     writeFileSync(join(dir, "pr-metadata/pr-number"), "999\n");
     writeFileSync(join(dir, "pr-metadata/version"), `${version}\n`);
     writeFileSync(join(dir, "pr-metadata/sha"), `${"b".repeat(40)}\n`);
@@ -122,7 +170,7 @@ const pull = (number: number, sha: string, repo: string | null) => ({
 });
 
 test("the preview comment goes to the pull request that was built, not one the artifact names", () => {
-  const { run, comments, gh } = runPreview([
+  const { run, comments, gh, uv } = runPreview([
     pull(44, "c".repeat(40), "contributor/ag-ui"),
     pull(43, "a".repeat(40), null),
     pull(42, "a".repeat(40), "contributor/ag-ui"),
@@ -144,6 +192,101 @@ test("the preview comment goes to the pull request that was built, not one the a
       "head=contributor:topic",
     ],
   ]);
+  assert.deepEqual(uv, [
+    [
+      "publish",
+      "--trusted-publishing",
+      "always",
+      "--publish-url",
+      "https://test.pypi.org/legacy/",
+      "--check-url",
+      "https://test.pypi.org/simple/",
+      ...Object.keys(previewDist())
+        .map((f) => `dist-preview/${f}`)
+        .sort(),
+    ],
+  ]);
+});
+
+test("only a successful pull request build is published as a preview", () => {
+  const starts = (conclusion: string, event: string) =>
+    condition(previewWorkflow.jobs.publish.if, {
+      github: { event: { workflow_run: { conclusion, event } } },
+    });
+  assert.equal(starts("success", "pull_request"), true);
+  assert.equal(starts("failure", "pull_request"), false);
+  assert.equal(starts("success", "push"), false);
+});
+
+test("a preview publishes only the expected packages at the validated version", () => {
+  const wheel = "ag_ui_protocol-0.0.0.dev1-py3-none-any.whl";
+  const sdist = "ag_ui_protocol-0.0.0.dev1.tar.gz";
+  const meta = "ag_ui_protocol-0.0.0.dev1.dist-info/METADATA";
+  const info = "ag_ui_protocol-0.0.0.dev1/PKG-INFO";
+  const good = "Name: ag-ui-protocol\nVersion: 0.0.0.dev1\n";
+  const missing = previewDist();
+  delete missing[sdist];
+  const bad: Record<string, Dist> = {
+    "missing file": missing,
+    "other version": {
+      ...previewDist(),
+      "ag_ui_protocol-99.0.0-py3-none-any.whl": [[meta, good]],
+    },
+    "other project": {
+      ...previewDist(),
+      "other-0.0.0.dev1.tar.gz": [["other-0.0.0.dev1/PKG-INFO", good]],
+    },
+    "wheel holds another version": {
+      ...previewDist(),
+      [wheel]: [[meta, "Name: ag-ui-protocol\nVersion: 99.0.0\n"]],
+    },
+    "sdist holds another project": {
+      ...previewDist(),
+      [sdist]: [[info, "Name: other\nVersion: 0.0.0.dev1\n"]],
+    },
+    "two versions": {
+      ...previewDist(),
+      [wheel]: [[meta, `${good}Version: 99.0.0\n`]],
+    },
+    "no metadata": { ...previewDist(), [wheel]: [["other", good]] },
+    "second metadata directory": {
+      ...previewDist(),
+      [wheel]: [
+        [meta, good],
+        ["other-1.0.0.dist-info/METADATA", "Name: other\nVersion: 1.0.0\n"],
+      ],
+    },
+  };
+  for (const [name, dist] of Object.entries(bad)) {
+    const { run, comments, uv } = runPreview(
+      [pull(42, "a".repeat(40), "contributor/ag-ui")],
+      "0.0.0.dev1",
+      dist,
+    );
+    assert.deepEqual(uv, [], name);
+    assert.equal(run.status, "failure", name);
+    assert.match(comments[0].body, /Publish Failed/, name);
+  }
+});
+
+test("the preview's uv instructions take the core SDK and each integration from TestPyPI", () => {
+  const { comments } = runPreview([
+    pull(42, "a".repeat(40), "contributor/ag-ui"),
+  ]);
+  const { body } = comments[0];
+  const names = PREVIEW_PACKAGES.map((n) =>
+    /adk|strands/.test(n) ? n : n.replaceAll("_", "-"),
+  );
+  for (const name of names)
+    assert.match(body, new RegExp(`^\s*${name} = \{ index = "testpypi" \}$`, "m"));
+  // `--index` takes a URL or a path, never the name of a configured index.
+  assert.doesNotMatch(body, /uv add .*--index/);
+  // An explicit index does not serve a dependency's own dependencies.
+  const core = "uv add 'ag-ui-protocol==0.0.0.dev1'";
+  assert.deepEqual(
+    body.match(/^\s*uv add .*$/gm).map((c: string) => c.trim()),
+    [core, ...names.slice(1).map((n) => `${core} '${n}==0.0.0.dev1'`)],
+  );
 });
 
 test("the preview comment still finds a pull request that has moved on", () => {

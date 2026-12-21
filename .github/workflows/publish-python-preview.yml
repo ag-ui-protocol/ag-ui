@@ -92,6 +92,46 @@ jobs:
           [[ "$version" =~ ^0\.0\.0\.dev[0-9]+$ ]] || { echo "::error::bad version: '$version'"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      # The packages come from the same untrusted artifact, and the publish step
+      # uploads every file, so they must be exactly the wheel and sdist of each
+      # preview package (scripts/rewrite-python-preview-versions.py) at the
+      # version above, in the file name and in the package's own metadata.
+      - name: Check the preview packages
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 -I - <<'PYEOF'
+          import email, os, re, sys, tarfile, zipfile
+
+          version = os.environ["VERSION"]
+          names = ["ag_ui_protocol", "ag_ui_langgraph", "ag_ui_crewai",
+                   "ag_ui_agent_spec", "ag_ui_adk", "ag_ui_strands"]
+          found = set(os.listdir("dist-preview"))
+          expected = {f"{n}-{version}{end}" for n in names for end in ("-py3-none-any.whl", ".tar.gz")}
+          if found != expected:
+              sys.exit(f"::error::Preview files differ: missing {sorted(expected - found)}, unexpected {sorted(found - expected)}")
+
+          def metadata(file, wanted, members, pattern, read):
+              if [m for m in members if re.fullmatch(pattern, m)] != [wanted]:
+                  sys.exit(f"::error::{file} must hold one metadata file, {wanted}")
+              return email.message_from_bytes(read(wanted))
+
+          for name in names:
+              stem = f"{name}-{version}"
+              wheel, sdist = f"{stem}-py3-none-any.whl", f"{stem}.tar.gz"
+              with zipfile.ZipFile(f"dist-preview/{wheel}") as z:
+                  in_wheel = metadata(wheel, f"{stem}.dist-info/METADATA", z.namelist(),
+                                      r"[^/]*\.dist-info/METADATA", z.read)
+              with tarfile.open(f"dist-preview/{sdist}") as t:
+                  in_sdist = metadata(sdist, f"{stem}/PKG-INFO", t.getnames(),
+                                      r"[^/]*/PKG-INFO", lambda m: t.extractfile(m).read())
+              for file, meta in ((wheel, in_wheel), (sdist, in_sdist)):
+                  got = [re.sub(r"[-_.]+", "_", n).lower() for n in meta.get_all("Name", [])]
+                  if got != [name] or meta.get_all("Version") != [version]:
+                      sys.exit(f"::error::{file} does not declare {name} {version}")
+          print(f"OK: {len(expected)} files at {version}")
+          PYEOF
+
       - name: Install uv
         uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
         with:
@@ -134,29 +174,35 @@ jobs:
 
             ### Install with uv
 
-            Add the TestPyPI index to your `pyproject.toml`:
+            Add the TestPyPI index and the preview packages' sources to your `pyproject.toml`:
 
             ```toml
             [[tool.uv.index]]
             name = "testpypi"
             url = "https://test.pypi.org/simple/"
             explicit = true
+
+            [tool.uv.sources]
+            ag-ui-protocol = { index = "testpypi" }
+            ag-ui-langgraph = { index = "testpypi" }
+            ag-ui-crewai = { index = "testpypi" }
+            ag-ui-agent-spec = { index = "testpypi" }
+            ag_ui_adk = { index = "testpypi" }
+            ag_ui_strands = { index = "testpypi" }
             ```
 
             Then install the packages you need:
 
             ```bash
             # Core SDK
-            uv add 'ag-ui-protocol==${{ steps.meta.outputs.version }}' --index testpypi
+            uv add 'ag-ui-protocol==${{ steps.meta.outputs.version }}'
 
-            # Integrations (each already depends on the matching ag-ui-protocol preview)
-            uv add 'ag-ui-langgraph==${{ steps.meta.outputs.version }}' --index testpypi
-            uv add 'ag-ui-crewai==${{ steps.meta.outputs.version }}' --index testpypi
-            # NOTE: ag-ui-agent-spec depends on pyagentspec (git-only, not on PyPI).
-            # You will need to install pyagentspec separately from its git repo.
-            uv add 'ag-ui-agent-spec==${{ steps.meta.outputs.version }}' --index testpypi
-            uv add 'ag_ui_adk==${{ steps.meta.outputs.version }}' --index testpypi
-            uv add 'ag_ui_strands==${{ steps.meta.outputs.version }}' --index testpypi
+            # Integrations (each needs the matching core SDK preview beside it)
+            uv add 'ag-ui-protocol==${{ steps.meta.outputs.version }}' 'ag-ui-langgraph==${{ steps.meta.outputs.version }}'
+            uv add 'ag-ui-protocol==${{ steps.meta.outputs.version }}' 'ag-ui-crewai==${{ steps.meta.outputs.version }}'
+            uv add 'ag-ui-protocol==${{ steps.meta.outputs.version }}' 'ag-ui-agent-spec==${{ steps.meta.outputs.version }}'
+            uv add 'ag-ui-protocol==${{ steps.meta.outputs.version }}' 'ag_ui_adk==${{ steps.meta.outputs.version }}'
+            uv add 'ag-ui-protocol==${{ steps.meta.outputs.version }}' 'ag_ui_strands==${{ steps.meta.outputs.version }}'
             ```
 
             ### Install with pip
