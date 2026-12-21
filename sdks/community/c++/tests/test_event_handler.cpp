@@ -7,10 +7,13 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <memory>
+#include <new>
 #include <string>
 
 #include "core/json_depth.h"
@@ -20,6 +23,24 @@
 #include "json_patch_test_utils.h"
 
 using namespace agui;
+
+// Bytes requested from the global operator new since the program started. The
+// copy budget tests use it to see whether a rejected copy was made before it
+// was rejected.
+static std::atomic<size_t> g_allocatedBytes{0};
+
+void* operator new(std::size_t size) {
+    g_allocatedBytes.fetch_add(size, std::memory_order_relaxed);
+    if (void* memory = std::malloc(size == 0 ? 1 : size)) {
+        return memory;
+    }
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size) { return operator new(size); }
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete[](void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
+void operator delete[](void* memory, std::size_t) noexcept { std::free(memory); }
 
 // Mock Subscriber for testing
 class MockSubscriber : public IAgentSubscriber {
@@ -1541,6 +1562,88 @@ TEST(EventHandlerTest, CopyBudgetCountsEveryNodeThatCopiesWrite) {
     handler.resetCopyBudget();
     ASSERT_NO_THROW(handler.handleEvent(stateDeltaOf({fromOp(PatchOperation::Copy, "/a/0", "/c")})));
     EXPECT_EQ(handler.state()["c"], 0);
+}
+
+// Expects @p e to be the rejection of a patch whose copies are past the copy
+// size budget (kMaxCopyBytes).
+static void expectCopySizeBudgetError(const AgentError& e, const std::string& subject) {
+    EXPECT_EQ(e.type(), ErrorType::Parse) << e.what();
+    EXPECT_EQ(e.code(), ErrorCode::ParseJsonError) << e.what();
+    EXPECT_EQ(e.message(), subject + ": JSON Patch copy size budget exceeded");
+}
+
+// A string of 1 MiB. One copy of it costs 1 MiB + 2 bytes of the copy size
+// budget of 16 MiB, but only one JSON node of the node budget.
+static const std::string& oneMebibyteString() {
+    static const std::string text(1u << 20, 'x');
+    return text;
+}
+
+// @p count copies of "/s" into "/c1", "/c2", ...
+static std::vector<JsonPatchOp> copiesOfS(size_t count, size_t firstIndex = 1) {
+    std::vector<JsonPatchOp> ops;
+    for (size_t i = firstIndex; i < firstIndex + count; ++i) {
+        ops.push_back(fromOp(PatchOperation::Copy, "/s", "/c" + std::to_string(i)));
+    }
+    return ops;
+}
+
+TEST(EventHandlerTest, CopySizeBudgetRejectsCopiesOfALargeString) {
+    // A delta of about 1 MiB adds a 1 MiB string and copies it 16 times: 17
+    // JSON nodes, far below the node budget, but 16 x (1 MiB + 2) bytes, past
+    // the copy size budget of 16 MiB.
+    std::vector<JsonPatchOp> ops = {valueOp(PatchOperation::Add, "/s", oneMebibyteString())};
+    for (const JsonPatchOp& op : copiesOfS(16)) {
+        ops.push_back(op);
+    }
+
+    const nlohmann::json initial = {{"a", 1}};
+    EventHandler stateHandler({}, initial, {});
+    try {
+        stateHandler.handleEvent(stateDeltaOf(ops));
+        ADD_FAILURE() << "delta was accepted; the state holds " << stateHandler.state().dump().size() << " bytes";
+    } catch (const AgentError& e) {
+        expectCopySizeBudgetError(e, "Agent state after STATE_DELTA");
+    }
+    EXPECT_TRUE(stateHandler.state() == initial) << "a rejected delta must not change the state";
+
+    Message activity = Message::createWithId("act1", MessageRole::Activity, initial.dump());
+    activity.setActivityType("PLAN");
+    EventHandler activityHandler({activity}, nlohmann::json::object(), {});
+    auto activityDelta = std::make_unique<ActivityDeltaEvent>();
+    activityDelta->messageId = "act1";
+    activityDelta->activityType = "PLAN";
+    activityDelta->patch = ops;
+    try {
+        activityHandler.handleEvent(std::move(activityDelta));
+        ADD_FAILURE() << "delta was accepted";
+    } catch (const AgentError& e) {
+        expectCopySizeBudgetError(e, "ActivityDeltaEvent: content of message 'act1'");
+    }
+    EXPECT_TRUE(nlohmann::json::parse(activityHandler.messages()[0].content()) == initial)
+        << "a rejected delta must not change the content";
+}
+
+TEST(EventHandlerTest, CopyPastTheBudgetIsRejectedBeforeItIsMade) {
+    // "/big" holds 1,000,001 nodes, past the node budget of 1,000,000, so a
+    // copy of it is rejected. The copy itself would take about 16 MB (one
+    // nlohmann::json per element).
+    const nlohmann::json initial = {{"big", std::vector<int>(1000000, 0)}};
+    const auto bytesAllocatedByRejectedDelta = [&](const JsonPatchOp& op) {
+        EventHandler handler({}, initial, {});
+        auto event = stateDeltaOf({op});
+        const size_t before = g_allocatedBytes.load();
+        EXPECT_THROW(handler.handleEvent(std::move(event)), AgentError);
+        return g_allocatedBytes.load() - before;
+    };
+
+    // The same delta, failing before any copy: it costs the working copy of
+    // the state that every STATE_DELTA makes.
+    const size_t withoutCopy = bytesAllocatedByRejectedDelta(fromOp(PatchOperation::Copy, "/missing", "/c"));
+    const size_t rejectedCopy = bytesAllocatedByRejectedDelta(fromOp(PatchOperation::Copy, "/big", "/c"));
+    const size_t copyBytes = 1000000 * sizeof(nlohmann::json);
+    EXPECT_LT(rejectedCopy, withoutCopy + copyBytes / 4)
+        << "the rejected copy allocated " << (rejectedCopy - withoutCopy) << " bytes more than a delta without it";
 }
 
 TEST(EventHandlerTest, StateDeltaKeepsStateWhenALaterOperationFails) {

@@ -2863,6 +2863,41 @@ TEST(HttpAgentTest, RunAgentCopyBudgetIsSharedByStateAndActivityDeltas) {
         << "a rejected delta must not change the content";
 }
 
+// {"s":"xx..."} with a string of 1 MiB: one copy of "/s" costs 1 MiB + 2
+// bytes of the copy size budget of 16 MiB (literal, so a changed budget fails
+// here), and one node of the node budget.
+static std::string largeStringSeedDocument() {
+    return "{\"s\":\"" + std::string(1u << 20, 'x') + "\"}";
+}
+
+// A patch of @p copies operations that copy "/s" into "/c1", "/c2", ...
+static std::string largeStringCopiesPatch(size_t copies) {
+    std::string ops;
+    for (size_t i = 1; i <= copies; ++i) {
+        ops += (i == 1 ? "" : ",") + std::string("{\"op\":\"copy\",\"from\":\"/s\",\"path\":\"/c") +
+               std::to_string(i) + "\"}";
+    }
+    return "[" + ops + "]";
+}
+
+// Checks that @p run failed because its copies went past the copy size budget.
+static void expectCopySizeBudgetRejection(const DepthRun& run, const std::string& subject) {
+    EXPECT_FALSE(run.success) << "the state grew to " << run.state.dump().size() << " bytes";
+    ASSERT_TRUE(run.failure.has_value()) << "run did not fail; onError text: " << run.error;
+    EXPECT_EQ(run.failure->type(), ErrorType::Parse) << run.failure->what();
+    EXPECT_EQ(run.failure->code(), ErrorCode::ParseJsonError) << run.failure->what();
+    EXPECT_EQ(run.failure->message(), subject + ": JSON Patch copy size budget exceeded");
+}
+
+TEST(HttpAgentTest, RunAgentRejectsStringCopiesPastTheCopySizeBudget) {
+    // About 1 MiB of snapshot and 0.7 KB of delta would build 17 MiB of state
+    // with 17 nodes.
+    const std::string seed = largeStringSeedDocument();
+    DepthRun past = runDepthEvents({stateSnapshotEvent(seed), stateDeltaEvent(largeStringCopiesPatch(16))});
+    expectCopySizeBudgetRejection(past, "Agent state after STATE_DELTA");
+    EXPECT_TRUE(past.state == nlohmann::json::parse(seed)) << "a rejected delta must not change the state";
+}
+
 TEST(HttpAgentTest, RunAgentCopyBudgetStartsOverOnlyWhenTheClientStartsARun) {
     const std::vector<std::string> pastHalfBudget = {stateSnapshotEvent(copySeedDocument()),
                                                      stateDeltaEvent(overwritingCopiesPatch(600))};

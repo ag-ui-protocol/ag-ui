@@ -266,6 +266,23 @@ TEST(ApplyModuleTest, ApplyJsonPatchChargesCopiesToTheCallersBudget) {
     EXPECT_GT(copiedNodes, 1000000u);
 }
 
+// A patch that adds a string of 1 MiB at "/s", then copies it @p copies times
+// into "/c1", "/c2", ... Each copy costs 1 MiB + 2 bytes of the copy size
+// budget of 16 MiB, but only one JSON node of the node budget.
+static nlohmann::json largeStringCopiesPatch(size_t copies) {
+    nlohmann::json patch = nlohmann::json::array({valueOp("add", "/s", std::string(1u << 20, 'x'))});
+    for (size_t i = 1; i <= copies; ++i) {
+        patch.push_back({{"op", "copy"}, {"from", "/s"}, {"path", "/c" + std::to_string(i)}});
+    }
+    return patch;
+}
+
+TEST(ApplyModuleTest, ApplyJsonPatchRejectsCopiesPastTheSizeBudget) {
+    // 17 JSON nodes, far below the node budget; 16 x (1 MiB + 2) bytes, past
+    // the copy size budget of 16 MiB.
+    expectPatchRejected({{"a", 1}}, largeStringCopiesPatch(16), "JSON Patch copy size budget exceeded");
+}
+
 TEST(ApplyModuleTest, ApplyJsonPatchRejectsValuesPastTheDepthLimit) {
     // Each value lands one level below the root ("/b/x": two), so these values
     // would make the state 129 levels deep: one past the limit of 128.
