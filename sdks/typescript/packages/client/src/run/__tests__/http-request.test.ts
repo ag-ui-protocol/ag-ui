@@ -189,10 +189,13 @@ describe("bounded HTTP error bodies", () => {
     expect(response.body?.locked).toBe(false);
   });
 
-  it("stops pulling an unbounded stream once the byte budget is reached", async () => {
+  it("stops pulling after 64 of 70 one-KiB chunks", async () => {
     const cancel = vi.fn();
+    const chunk = encoder.encode("x".repeat(1024));
+    let remaining = 70;
     const pull = vi.fn((controller: ReadableStreamDefaultController<Uint8Array>) => {
-      controller.enqueue(encoder.encode("x".repeat(1024)));
+      controller.enqueue(chunk);
+      if (--remaining === 0) controller.close();
     });
     const response = new Response(new ReadableStream({ pull, cancel }, { highWaterMark: 0 }), { status: 503 });
     const error = await errorFrom(response);
@@ -239,6 +242,29 @@ describe("bounded HTTP error bodies", () => {
     expect(error.status).toBe(502);
     expect(error.payload).toBe("");
     expect(error.message).toBe("HTTP 502: ");
+  });
+
+  it("reports a mid-body read failure once without a cancellation warning", async () => {
+    const failure = new Error("Response interrupted");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode("partial"));
+        },
+        pull(controller) {
+          controller.error(failure);
+        },
+      }, { highWaterMark: 0 });
+      const response = new Response(body, { status: 500 });
+
+      expect(await errorFrom(response)).toBe(failure);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(warn).not.toHaveBeenCalled();
+      expect(body.locked).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it.each([

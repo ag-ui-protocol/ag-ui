@@ -158,6 +158,9 @@ function readHttpError(response: Response): Observable<never> {
         error.payload = payload;
         subscriber.error(error);
       } catch (error) {
+        // Teardown runs synchronously on error. Cancelling an errored reader
+        // would report the same read failure again as a cleanup warning.
+        finished = true;
         subscriber.error(error);
       } finally {
         cancel();
