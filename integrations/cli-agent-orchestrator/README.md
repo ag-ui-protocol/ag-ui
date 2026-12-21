@@ -48,7 +48,9 @@ answer was ignored.
   2.5.5 and 2.6.0 do not recognise the new wording: the agent waits at its prompt and no card
   appears. Use 2.1.334 until a CAO release after 2.6.0 says it supports the new wording, for
   example with `npm install -g @anthropic-ai/claude-code@2.1.334`, and check `claude --version`
-  before you start.
+  before you start. An npm-installed Claude Code otherwise updates itself in the background.
+  `scripts/run-local.sh` starts the demo's agent with `DISABLE_AUTOUPDATER=1` (through
+  `cao launch --env`), which stops that while the demo runs.
 
 ## Run it
 

@@ -162,6 +162,7 @@ check "the run succeeded" test "$ra" -eq 0
 check "it reports RUN_DIR, CAO_URL and SESSION" test -d "$A_DIR" -a "$(field CAO_URL "$ROOT/a.out")" = "http://127.0.0.1:9898" -a -n "$A_SESSION"
 check "install ran against the run's own CAO home and port" grep -q "^install home=$A_DIR/home port=9898" "$TMPDIR/cao.calls"
 check "launch ran against the run's own CAO home and port" grep -q "^launch home=$A_DIR/home port=9898" "$TMPDIR/cao.calls"
+check "launch passed DISABLE_AUTOUPDATER=1 to the agent with --env" grep -q "^launch .* --env DISABLE_AUTOUPDATER=1 " "$TMPDIR/cao.calls"
 check "the session name is unique to the run" test "$A_SESSION" != "cao-agui-demo"
 
 echo "== a second run on the taken port refuses and leaves the first alone"

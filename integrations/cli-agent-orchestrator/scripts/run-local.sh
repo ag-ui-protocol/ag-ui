@@ -25,6 +25,9 @@
 # CAO issue 1781 (https://github.com/awslabs/cli-agent-orchestrator/issues/1781) is about this write;
 # a CAO that writes the key only with --dangerously-skip-permissions would not touch the file here.
 #
+# The agent's Claude Code runs with DISABLE_AUTOUPDATER=1 (passed with cao launch --env), so it
+# cannot replace itself with a newer version during the demo.
+#
 # Written for bash 3.2, which is what macOS ships.
 set -euo pipefail
 
@@ -260,8 +263,11 @@ echo "$WORKDIR" >"$RUN_DIR/workdir"
 echo "launching $PROFILE in $WORKDIR (Claude Code takes ~20s to start)"
 # --auto-approve only skips cao launch's confirmation prompt. It does not change
 # the tool policy: permission prompts still reach the Dojo as approval cards.
+# DISABLE_AUTOUPDATER=1 keeps the agent's Claude Code from updating itself during the demo: a
+# version newer than 2.1.334 rewords the permission prompt, CAO does not recognise it, and no card
+# appears. It goes through --env because cao-server does not pass its own environment to the agent.
 cao launch --agents "$PROFILE" --session-name "$SESSION" --working-directory "$WORKDIR" \
-  --headless --auto-approve --async "Do your task now." >/dev/null
+  --env DISABLE_AUTOUPDATER=1 --headless --auto-approve --async "Do your task now." >/dev/null
 
 OK=1
 cat <<EOT
