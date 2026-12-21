@@ -3,8 +3,10 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -264,4 +266,218 @@ test("a failed NuGet build stops the later lanes and is reported as a NuGet fail
   const early = ctx("skipped", "skipped");
   early.needs.build.result = "failure";
   assert.equal(reported(early), "failure");
+});
+
+// ------------------------------------------------------ npm tarballs
+
+const PACK_NPM = "Pack TypeScript packages";
+const CHECK_NPM = "Check the npm tarballs";
+const DEMO = { name: "@ag-ui/demo", version: "1.0.0-canary.1", path: "demo" };
+const DEMO_TARBALL = "ag-ui-demo-1.0.0-canary.1.tgz";
+const PUBLISH_NPM = {
+  stable: {
+    step: "Publish TypeScript packages (stable)",
+    tag: "latest",
+    build: {
+      mode: "stable",
+      ts_count: "1",
+      ts_packages: JSON.stringify([DEMO]),
+      ts_groups_json: JSON.stringify({ latest: [DEMO.name] }),
+    },
+  },
+  prerelease: {
+    step: "Publish TypeScript canary (prerelease)",
+    tag: "canary",
+    build: {
+      mode: "prerelease",
+      pre_ts_count: "1",
+      pre_ts_packages_json: JSON.stringify([DEMO]),
+      pre_ts_projects: DEMO.name,
+    },
+  },
+} as const;
+
+// A checkout with one package whose prepack script leaves `prepack-ran`, and
+// a runner temp directory that holds its tarball. `npm view` always finds it.
+function withNpmPackage<T>(
+  body: (s: {
+    dir: string;
+    bin: string;
+    tarballs: string;
+    runnerTemp: string;
+    prepackRan: () => boolean;
+    clearMarker: () => void;
+    npx: () => string[][];
+  }) => T,
+): T {
+  return withSandbox((dir, bin) => {
+    const marker = join(dir, "prepack-ran");
+    mkdirSync(join(dir, DEMO.path));
+    writeFileSync(
+      join(dir, DEMO.path, "package.json"),
+      JSON.stringify({
+        name: DEMO.name,
+        version: DEMO.version,
+        scripts: { prepack: `touch '${marker}'` },
+      }),
+    );
+    mkdirSync(join(dir, "scripts/package-licenses"), { recursive: true });
+    writeFileSync(join(dir, "scripts/package-licenses/check.mjs"), "");
+    const runnerTemp = join(dir, "runner-temp");
+    const tarballs = join(runnerTemp, "npm-tarballs");
+    mkdirSync(tarballs, { recursive: true });
+    fakeTool(dir, bin, "npm", `console.log(${JSON.stringify(DEMO.version)});`);
+    return body({
+      dir,
+      bin,
+      tarballs,
+      runnerTemp,
+      prepackRan: () => existsSync(marker),
+      clearMarker: () => rmSync(marker, { force: true }),
+      npx: fakeTool(dir, bin, "npx"),
+    });
+  });
+}
+
+// A tarball with the given manifest, as `pnpm pack` lays it out.
+function writeTarball(dir: string, file: string, manifest: object) {
+  const root = mkdtempSync(join(dir, "tar-"));
+  mkdirSync(join(root, "package"));
+  writeFileSync(join(root, "package/package.json"), JSON.stringify(manifest));
+  execFileSync("tar", ["-czf", file, "-C", root, "package"]);
+}
+
+for (const [mode, { step: name, tag, build }] of Object.entries(PUBLISH_NPM)) {
+  test(`npm ${mode} publish uploads the built tarball and runs no package script`, () => {
+    withNpmPackage((s) => {
+      const file = join(s.tarballs, DEMO_TARBALL);
+      writeTarball(s.dir, file, DEMO);
+      const job = publishWorkflow.jobs.publish;
+      const run = runStep(
+        stepNamed(job, name),
+        { needs: { build: { outputs: build } } },
+        {
+          workflow: publishWorkflow,
+          job,
+          bin: s.bin,
+          cwd: s.dir,
+          runnerTemp: s.runnerTemp,
+          env: { GITHUB_ENV: join(s.dir, "github-env") },
+        },
+      );
+      assert.equal(s.prepackRan(), false, "a package script ran");
+      assert.equal(run.status, 0, run.stderr);
+      assert.match(run.stdout, /::notice::PUBLISHED: @ag-ui\/demo@/);
+      assert.deepEqual(s.npx(), [
+        [
+          "--yes",
+          "npm@11.15.0",
+          "publish",
+          file,
+          "--tag",
+          tag,
+          "--access",
+          "public",
+          "--provenance",
+          "--ignore-scripts",
+        ],
+      ]);
+    });
+  });
+
+  test(`npm ${mode} tarballs are packed by the build job and checked before publishing`, () => {
+    withNpmPackage((s) => {
+      const { build: buildJob, publish } = publishWorkflow.jobs;
+      const outputs = build as Record<string, string>;
+      const run = (job: any, step: string) =>
+        runStep(
+          stepNamed(job, step),
+          {
+            needs: { build: { outputs } },
+            steps: {
+              meta: { outputs: { mode } },
+              detect_ts: { outputs: { packages: outputs.ts_packages } },
+              pre_ts: {
+                outputs: { packages_json: outputs.pre_ts_packages_json },
+              },
+            },
+          },
+          {
+            workflow: publishWorkflow,
+            job,
+            bin: s.bin,
+            cwd: s.dir,
+            runnerTemp: s.runnerTemp,
+          },
+        );
+      const file = join(s.tarballs, DEMO_TARBALL);
+      assert.ok(
+        buildJob.steps.some((x: any) => x.name === PACK_NPM),
+        `missing step ${PACK_NPM}`,
+      );
+      assert.notEqual(run(publish, CHECK_NPM).status, 0, "no tarball");
+      const packed = run(buildJob, PACK_NPM);
+      assert.equal(packed.status, 0, packed.stderr);
+      assert.ok(existsSync(file));
+      assert.equal(s.prepackRan(), true, "package scripts still run in build");
+      s.clearMarker();
+      const checked = run(publish, CHECK_NPM);
+      assert.equal(checked.status, 0, checked.stderr);
+      assert.equal(s.prepackRan(), false);
+      for (const wrong of [{ name: "@ag-ui/other" }, { version: "1.0.0" }]) {
+        writeTarball(s.dir, file, { ...DEMO, ...wrong });
+        assert.notEqual(
+          run(publish, CHECK_NPM).status,
+          0,
+          JSON.stringify(wrong),
+        );
+      }
+    });
+  });
+}
+
+test("the npm publish job installs no dependencies and keeps tarballs out of the checkout", () => {
+  const { build, publish } = publishWorkflow.jobs;
+  assert.doesNotMatch(
+    publish.steps.map((s: any) => s.run ?? "").join("\n"),
+    /^[^#\n]*\bpnpm\b/m,
+  );
+  assert.equal(stepsUsing(publish, "pnpm/action-setup").length, 0);
+  const upload = stepsUsing(build, "actions/upload-artifact").find(
+    (s) => s.with.name === "npm-tarballs",
+  );
+  const download = stepsUsing(publish, "actions/download-artifact").find(
+    (s) => s.with.name === "npm-tarballs",
+  );
+  assert.ok(upload && download, "missing npm-tarballs artifact");
+  assert.equal(upload.with["if-no-files-found"], "error");
+  assert.equal(upload.with.path, "${{ runner.temp }}/npm-tarballs/");
+  assert.equal(download.with.path, "${{ runner.temp }}/npm-tarballs");
+  for (const mode of ["stable", "prerelease"])
+    for (const count of ["0", "1"]) {
+      const { build: outputs } = PUBLISH_NPM[mode as keyof typeof PUBLISH_NPM];
+      const counts = {
+        ts_count: mode === "stable" ? count : "",
+        pre_ts_count: mode === "prerelease" ? count : "",
+      };
+      const ctx = {
+        needs: { build: { outputs: { ...outputs, ...counts } } },
+        steps: {
+          meta: { outputs: { mode } },
+          detect_ts: { outputs: { count: counts.ts_count } },
+          pre_ts: { outputs: { count: counts.pre_ts_count } },
+        },
+      };
+      for (const step of [
+        stepNamed(build, PACK_NPM),
+        upload,
+        download,
+        stepNamed(publish, CHECK_NPM),
+      ])
+        assert.equal(
+          condition(step.if, ctx),
+          count === "1",
+          `${step.name}: ${mode} ${count}`,
+        );
+    }
 });
