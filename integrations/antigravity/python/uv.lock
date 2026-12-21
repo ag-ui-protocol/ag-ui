@@ -18,7 +18,7 @@ wheels = [
 
 [[package]]
 name = "ag-ui-antigravity"
-version = "0.2.1"
+version = "0.2.2"
 source = { editable = "." }
 dependencies = [
     { name = "ag-ui-protocol" },
@@ -40,7 +40,7 @@ dev = [
 requires-dist = [
     { name = "ag-ui-protocol", specifier = ">=1.0.0,<2.0" },
     { name = "fastapi", specifier = ">=0.115.2" },
-    { name = "google-antigravity", specifier = ">=0.1.8,<0.2.0" },
+    { name = "google-antigravity", specifier = ">=0.1.9,<0.2.0" },
     { name = "pydantic", specifier = ">=2.11.7" },
     { name = "sse-starlette", specifier = ">=2.1.0" },
     { name = "uvicorn", specifier = ">=0.35.0" },
