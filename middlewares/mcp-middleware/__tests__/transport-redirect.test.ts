@@ -139,7 +139,10 @@ function startMcpServer(): Promise<TestServer> {
       sseTransports.set(transport.sessionId, transport);
       await newServer().connect(transport);
     } else if (path === "/messages" && req.method === "POST") {
-      const sessionId = new URL(req.url ?? "/", "http://localhost").searchParams.get("sessionId");
+      const sessionId = new URL(
+        req.url ?? "/",
+        "http://localhost",
+      ).searchParams.get("sessionId");
       const transport = sessionId ? sseTransports.get(sessionId) : undefined;
       if (!transport) {
         res.writeHead(404);
@@ -190,7 +193,7 @@ function stubWorkersFetch() {
   return sent;
 }
 
-describe("MCPMiddleware on a runtime that rejects redirect: \"error\" (Cloudflare Workers)", () => {
+describe('MCPMiddleware on a runtime that rejects redirect: "error" (Cloudflare Workers)', () => {
   for (const { type, path } of [
     { type: "http", path: "/mcp" },
     { type: "sse", path: "/sse" },
@@ -234,9 +237,7 @@ describe("MCPMiddleware refuses a 302 from an MCP server", () => {
       expect(target.requests).toEqual([]);
       expect(tools).toEqual([]);
       const message = loggedErrorMessage(errors);
-      expect(message).toContain(
-        `Refused a 302 redirect from ${entry.origin}:`,
-      );
+      expect(message).toContain(`Refused a 302 redirect from ${entry.origin}:`);
       expect(message).not.toContain(path);
       expect(message).not.toContain("secret-query");
       expect(message).not.toContain(target.origin);
@@ -326,7 +327,7 @@ describe("createTrustedFetch", () => {
     expect(other.requests).toEqual([]);
   });
 
-  it("sends every request with redirect: \"manual\", whatever the caller asked for", async () => {
+  it('sends every request with redirect: "manual", whatever the caller asked for', async () => {
     const calls: RequestInit[] = [];
     vi.stubGlobal("fetch", async (_target: unknown, init: RequestInit) => {
       calls.push(init);
