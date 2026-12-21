@@ -1,4 +1,5 @@
 import { recoverA2UIHistory, preserveCompletedA2UIResults } from "./a2ui-history";
+import { createLangGraphClient } from "./langgraph-client";
 import { Observable, Subscriber } from "rxjs";
 import {
   Client as LangGraphClient,
@@ -369,26 +370,10 @@ export class LangGraphAgent extends AbstractAgent {
       );
     }
 
+    // The adapter's own client refuses every redirect (see
+    // createLangGraphClient); a `config.client` is used as it is.
     this.client =
-      config?.client ??
-      new LangGraphClient({
-        apiUrl: config.deploymentUrl,
-        apiKey: config.langsmithApiKey,
-        defaultHeaders: { ...(config.propertyHeaders ?? {}) },
-        onRequest: (url: URL, init: RequestInit): RequestInit => {
-          const dynamicHeaders = headerFactory();
-          if (!dynamicHeaders || Object.keys(dynamicHeaders).length === 0) {
-            return init;
-          }
-          return {
-            ...init,
-            headers: {
-              ...(init.headers as Record<string, string>),
-              ...dynamicHeaders,
-            },
-          };
-        },
-      });
+      config?.client ?? createLangGraphClient(config, headerFactory);
   }
 
   public clone() {
@@ -425,24 +410,7 @@ export class LangGraphAgent extends AbstractAgent {
     // Rebuild client so onRequest captures the cloned agent's headers
     if (!this.config.client) {
       const headerFactory = this.config.headerFactory ?? (() => cloned.headers);
-      cloned.client = new LangGraphClient({
-        apiUrl: this.config.deploymentUrl,
-        apiKey: this.config.langsmithApiKey,
-        defaultHeaders: { ...(this.config.propertyHeaders ?? {}) },
-        onRequest: (url: URL, init: RequestInit): RequestInit => {
-          const dynamicHeaders = headerFactory();
-          if (!dynamicHeaders || Object.keys(dynamicHeaders).length === 0) {
-            return init;
-          }
-          return {
-            ...init,
-            headers: {
-              ...(init.headers as Record<string, string>),
-              ...dynamicHeaders,
-            },
-          };
-        },
-      });
+      cloned.client = createLangGraphClient(this.config, headerFactory);
     }
 
     return cloned;
