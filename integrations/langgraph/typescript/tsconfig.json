@@ -17,7 +17,9 @@
     "baseUrl": ".",
     "paths": {
       "@/*": ["./src/*"],
-      "@langchain/langgraph-sdk/client": ["./node_modules/@langchain/langgraph-sdk/dist/client"]
+      "@langchain/langgraph-sdk/client": [
+        "./node_modules/@langchain/langgraph-sdk/dist/client"
+      ]
     },
     "stripInternal": true
   },

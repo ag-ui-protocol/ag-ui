@@ -65,9 +65,11 @@ const result = await agent.runAgent({
 
 - **Final URL.** The client `LangGraphAgent` builds follows no redirect. Every
   request goes through `fetchWithoutRedirects` from `@ag-ui/client` and is sent
-  with `redirect: "manual"`. A redirect response fails the call at once with an
-  error that names only the status and the origin, such as
-  `Refused a 307 redirect from <origin>`. Configure `deploymentUrl` with its
+  with `redirect: "manual"`. A redirect response fails the call, or the stream
+  it belongs to, without a retry. The error names only the status and the
+  origin, such as `Refused a 307 redirect from <origin>`. This includes the run
+  status check the LangGraph SDK makes when a stream ends early: if it is
+  redirected, the stream fails. Configure `deploymentUrl` with its
   final URL. A deployment reached through a redirect (http to https, a trailing
   slash, a moved path) does not work.
 - **React Native and the whatwg-fetch polyfill.** On a runtime whose fetch
@@ -78,7 +80,9 @@ const result = await agent.runAgent({
   `true` opts in: `"true"`, `1` or any other value keeps the refusal.
 - **Your own client.** A client passed as `client` is used as it is. Refusing
   redirects is then up to that client, and `fetchHonorsManualRedirect` does not
-  apply to it.
+  apply to it. The same holds for a `fetch` or a transport object you pass to
+  `agent.client.threads.stream()`. Without one, thread streams follow the rules
+  above.
 
 ```ts
 const agent = new LangGraphAgent({

@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-- The client `LangGraphAgent` builds follows no redirect. Every request to the deployment, including streaming runs, stream reconnects and run status checks, is sent with `redirect: "manual"`, and a redirect response fails it at once, without a retry, with an error such as `Refused a 307 redirect from <origin>: redirects are not followed; configure the final URL instead`. Configure `deploymentUrl` with its final URL.
+- The client `LangGraphAgent` builds follows no redirect. Every request to the deployment, including streaming runs, stream reconnects, run status checks and `client.threads.stream()`, is sent with `redirect: "manual"`, and a redirect response fails the call, or the stream it belongs to, without a retry, with an error such as `Refused a 307 redirect from <origin>: redirects are not followed; configure the final URL instead`. Configure `deploymentUrl` with its final URL.
 - Sends no request to the deployment on a runtime whose fetch follows redirects itself (React Native, or the whatwg-fetch polyfill); such a fetch would re-send the API key, the other headers and the run input to a redirect target. To send from such a runtime, install a global fetch that does not follow redirects and set `fetchHonorsManualRedirect: true` in `LangGraphAgentConfig`. Only a literal `true` opts in: `"true"`, `1` or any other value keeps the refusal.
-- A client passed as `config.client` is used as it is. Refusing redirects is up to that client.
+- A client passed as `config.client` is used as it is. Refusing redirects is up to that client. The same holds for a `fetch` or a transport object passed to `client.threads.stream()`.
 - The redirect checks use `fetchWithoutRedirects` from `@ag-ui/client`, the same check `HttpAgent` uses, so the `@ag-ui/client` peer dependency is now `>=1.0.7`.
 
 ### Breaking changes
