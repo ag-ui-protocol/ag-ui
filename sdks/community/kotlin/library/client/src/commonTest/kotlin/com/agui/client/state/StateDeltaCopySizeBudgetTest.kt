@@ -14,6 +14,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
@@ -116,5 +117,72 @@ class StateDeltaCopySizeBudgetTest {
 
         assertEquals(listOf(sizeBudgetMessage, sizeBudgetMessage), applied.errors.map { it.message })
         assertEquals(0, applied.states.size)
+    }
+
+    // kotlinx.serialization keeps a number's literal text and writes it out unchanged, so a number
+    // literal of 1,048,576 digits is 1 MiB in every copy, as a string is.
+    private val mebibyteNumber = AgUiJson.parseToJsonElement("9".repeat(1_048_576))
+
+    @Test
+    fun aNumberCostsTheLengthOfItsLiteralAndAtLeastEight() {
+        assertEquals(1_048_576L, estimatedCopyBytes(mebibyteNumber, limit = MAX_COPY_BYTES))
+        assertEquals(8L, estimatedCopyBytes(AgUiJson.parseToJsonElement("1"), limit = MAX_COPY_BYTES))
+        assertEquals(10L, estimatedCopyBytes(AgUiJson.parseToJsonElement("1.5e-30000"), limit = MAX_COPY_BYTES))
+        // A long literal stops counting too.
+        assertTrue(estimatedCopyBytes(mebibyteNumber, limit = 10) in 11L..100L)
+    }
+
+    @Test
+    fun copiesOfALongNumberLiteralPastSixteenMebibytesAreRefused() = runTest {
+        val add = buildJsonObject {
+            put("op", "add")
+            put("path", "/big")
+            put("value", mebibyteNumber)
+        }
+        // 17 copies of a 1 MiB number literal: 17 copied values, far within the value cap, but 17 MiB.
+        val applied = applyInOneStream(seed, delta(listOf(add) + (1..17).map { copy("/big", "/c$it") }))
+
+        assertIs<JsonPatchApplicationException>(applied.errors.single())
+        assertEquals(sizeBudgetMessage, applied.errors.single().message)
+        assertEquals(0, applied.states.size, "a refused delta must leave the state as it was")
+    }
+
+    /** An array of [size] zeros that counts how many of its elements anything has read. */
+    private class CountingZeros(override val size: Int) : AbstractList<JsonElement>() {
+        var reads = 0
+        override fun get(index: Int): JsonElement {
+            reads++
+            return JsonPrimitive(0)
+        }
+    }
+
+    @Test
+    fun aRefusalSpendsBothBudgetsSoLaterCopiesAreRefusedWithoutAWalk() {
+        // Past the size budget: the string alone costs MAX_COPY_BYTES + 2.
+        val sizeRefused = JsonPatchCopyBudget()
+        assertEquals(
+            sizeBudgetMessage,
+            assertFailsWith<JsonPatchApplicationException> {
+                sizeRefused.charge(JsonPrimitive("x".repeat(MAX_COPY_BYTES.toInt())))
+            }.message
+        )
+        val afterSize = CountingZeros(10_000)
+        assertEquals(
+            sizeBudgetMessage,
+            assertFailsWith<JsonPatchApplicationException> { sizeRefused.charge(JsonArray(afterSize)) }.message
+        )
+        assertEquals(0, afterSize.reads, "a copy after a size refusal walked its source")
+
+        // Past the value budget: 2^21 shared leaves, over 1,000,000 values.
+        val valueRefused = JsonPatchCopyBudget()
+        var doubled: JsonElement = JsonPrimitive(0)
+        repeat(21) { doubled = JsonArray(listOf(doubled, doubled)) }
+        val valueMessage = assertFailsWith<JsonPatchApplicationException> { valueRefused.charge(doubled) }.message
+        val afterValues = CountingZeros(10_000)
+        assertEquals(
+            valueMessage,
+            assertFailsWith<JsonPatchApplicationException> { valueRefused.charge(JsonArray(afterValues)) }.message
+        )
+        assertEquals(0, afterValues.reads, "a copy after a value refusal walked its source")
     }
 }
