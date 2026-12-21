@@ -61,6 +61,7 @@ export class OmnaraAgent extends AbstractAgent {
         orgId: config.orgId,
         projectId: config.projectId,
         baseUrl: config.baseUrl,
+        fetchHonorsManualRedirect: config.fetchHonorsManualRedirect,
       });
     }
   }
