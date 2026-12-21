@@ -585,6 +585,7 @@ export class WatsonxRunsAgent extends AbstractAgent {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: `grant_type=urn:ibm:params:oauth:grant-type:apikey&apikey=${encodeURIComponent(apiKey)}`,
+      redirect: "error",
     });
 
     if (!response.ok) {
@@ -732,6 +733,7 @@ export class WatsonxRunsAgent extends AbstractAgent {
         },
         body: JSON.stringify(body),
         signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+        redirect: "error",
       },
     );
 
