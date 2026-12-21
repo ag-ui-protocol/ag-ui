@@ -4,8 +4,7 @@ import {
   Server,
   ServerResponse,
 } from "node:http";
-import { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AGUIError } from "@ag-ui/core";
 import { ADKAgent } from "../index";
 
@@ -30,10 +29,14 @@ function startServer(
       handler(req, res);
     });
   });
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address() as AddressInfo;
-      resolve({ server, origin: `http://127.0.0.1:${port}`, requests });
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        reject(new Error("expected the server to listen on a TCP port"));
+        return;
+      }
+      resolve({ server, origin: `http://127.0.0.1:${address.port}`, requests });
     });
   });
 }
@@ -54,7 +57,8 @@ async function failure(call: Promise<unknown>): Promise<Error> {
   try {
     await call;
   } catch (error) {
-    return error as Error;
+    if (error instanceof Error) return error;
+    throw new Error(`expected an Error, got ${String(error)}`);
   }
   throw new Error("expected the call to fail");
 }
@@ -67,6 +71,7 @@ describe("ADKAgent capability discovery refuses every redirect", () => {
   const servers: TestServer[] = [];
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await Promise.all(servers.splice(0).map(stopServer));
   });
 
@@ -112,26 +117,46 @@ describe("ADKAgent capability discovery refuses every redirect", () => {
     expect(target.requests).toHaveLength(0);
   });
 
-  it("sends the request once through the configured fetch, with redirect: manual", async () => {
+  it("sends the request once through the global fetch, with redirect: manual", async () => {
     const entry = await startServer((_req, res) => {
       res.writeHead(307, { Location: "/v2/agent/capabilities" });
       res.end();
     });
     servers.push(entry);
-    const calls: { url: string; redirect?: RequestRedirect }[] = [];
-    const agent = new ADKAgent({
-      url: `${entry.origin}/agent`,
-      fetch: (url: string, init: RequestInit) => {
-        calls.push({ url, redirect: init.redirect });
-        return globalThis.fetch(url, init);
-      },
-    });
+    const globalFetch = vi.spyOn(globalThis, "fetch");
+    const agent = new ADKAgent({ url: `${entry.origin}/agent` });
 
     const error = await failure(agent.getCapabilities());
 
     expect(error.message).toBe(refusal(307, entry.origin));
-    expect(calls).toEqual([
+    expect(
+      globalFetch.mock.calls.map(([url, init]) => ({
+        url,
+        redirect: init?.redirect,
+      })),
+    ).toEqual([
       { url: `${entry.origin}/agent/capabilities`, redirect: "manual" },
+    ]);
+  });
+
+  it("leaves the configured fetch to the run", async () => {
+    const entry = await startServer((_req, res) => sendCapabilities(res));
+    servers.push(entry);
+    const configuredCalls: string[] = [];
+    const agent = new ADKAgent({
+      url: `${entry.origin}/agent`,
+      fetch: (url: string, init: RequestInit) => {
+        configuredCalls.push(url);
+        return globalThis.fetch(url, init);
+      },
+    });
+
+    await expect(agent.getCapabilities()).resolves.toEqual({
+      identity: { type: "adk" },
+    });
+    expect(configuredCalls).toEqual([]);
+    expect(entry.requests.map((r) => `${r.method} ${r.url}`)).toEqual([
+      "GET /agent/capabilities",
     ]);
   });
 
