@@ -10,7 +10,7 @@
  *
  * Ported from CopilotKit's scripts/release/lib/build-release-notification.ts.
  * The truth table (suppression rules, lane independence, intent gating,
- * cancelled-is-neutral, page-on-uncertainty) is preserved verbatim in spirit;
+ * cancelled-is-no-failure, page-on-uncertainty) is preserved verbatim in spirit;
  * the only divergence is the SUCCESS message shape. CopilotKit resolves a
  * package COUNT from release.config.json and renders one summary line; ag-ui
  * instead receives the actual published-package SETS from the build job's
@@ -94,11 +94,15 @@
  *         never emitted publish outputs, and keeps routine non-Python merges
  *         quiet.
  *
- *   - cancelled is NEUTRAL everywhere — never a failure line. (GitHub has no
- *     timeout-specific result; a job hitting timeout-minutes reports
- *     "cancelled", which correctly stays neutral.)
+ *   - cancelled is never a FAILURE line. But GitHub has no timeout-specific
+ *     result (a job hitting timeout-minutes reports "cancelled"), so a stable
+ *     publish job that was cancelled with detected packages posts a "cancelled
+ *     or timed out" line: some packages may be live.
  *
- *   - a skipped lane contributes NOTHING (no false red).
+ *   - a skipped lane with no detected packages contributes NOTHING (no false
+ *     red). With detected packages on a stable run it was stopped by another
+ *     job, and posts a "not published" line.
+ *
  *   - shouldPost is true iff ≥1 line (success OR failure) was emitted; an empty
  *     message never posts.
  *
@@ -110,8 +114,8 @@ export type ReleaseMode = "stable" | "prerelease" | "";
 /**
  * GitHub Actions `result` values for a needed job. These are the ONLY values
  * GitHub emits: success | failure | cancelled | skipped (plus "" when unset).
- * We only treat "success" and "failure" as actionable;
- * "skipped"/"cancelled"/"" are neutral.
+ * "skipped" and "cancelled" matter only for a stable publish job that had
+ * detected packages; "" is neutral.
  */
 export type JobResult = "success" | "failure" | "skipped" | "cancelled" | "";
 
@@ -384,7 +388,7 @@ export function buildReleaseNotification(
     // publish itself succeeded, so never say "npm publish failed".
     lines.push(`🔴 *ag-ui npm release failed* · <${input.runUrl}|View run>`);
   }
-  // cancelled / skipped on the npm lane are NEUTRAL → no line.
+  // cancelled / skipped with detected packages: see the stopped lanes below.
 
   // --- PyPI lane (stable only — canary already short-circuited above) -----
   if (
@@ -495,6 +499,35 @@ export function buildReleaseNotification(
     lines.push(
       `🔴 *ag-ui Maven Central release failed* · <${input.runUrl}|View run>`,
     );
+  }
+
+  // --- Stopped lanes: packages were detected but their publish job did not
+  // finish. A lane whose build failed already has its failure line above. ---
+  if (input.mode === "stable") {
+    for (const [lane, result, build, packages] of [
+      ["npm", input.npmResult, input.buildResult, input.tsPackages],
+      ["PyPI", input.pyResult, input.pyBuildResult, input.pyPackages],
+      ["NuGet", input.nugetResult, input.nugetBuildResult, input.nugetPackages],
+      ["Java", input.mavenResult, input.mavenBuildResult, input.mavenPackages],
+      [
+        "Kotlin",
+        input.kotlinResult,
+        input.kotlinBuildResult,
+        input.kotlinPackages ?? [],
+      ],
+    ] as const) {
+      if (packages.length === 0 || build === "failure") continue;
+      const names = renderNameList(packages.map((p) => p.name));
+      if (result === "skipped") {
+        lines.push(
+          `🟡 *ag-ui ${lane} release not published*, stopped by another job: ${names} · <${input.runUrl}|View run>`,
+        );
+      } else if (result === "cancelled") {
+        lines.push(
+          `🟡 *ag-ui ${lane} release cancelled or timed out*, some packages may be live: ${names} · <${input.runUrl}|View run>`,
+        );
+      }
+    }
   }
 
   if (lines.length === 0) {
