@@ -70,8 +70,16 @@ private fun Message.withEnvelope(incoming: Metadata?, owner: String?, speaker: S
  * operations with a well-formed `path` (and `from` for `copy`/`move`). Callers that tolerate unknown
  * operations must filter them out first. Every failure, including invalid input, is reported as
  * [JsonPatchApplicationException].
+ *
+ * Each copy is charged to [copyBudget] before it is made, and a copy that does not fit fails the
+ * delta. Callers that apply the deltas of a run pass the run's budget; the default suits a delta on
+ * its own. Copies stay charged when a later operation fails the delta.
  */
-internal fun applyStateDelta(delta: JsonArray, initialState: JsonElement): JsonElement {
+internal fun applyStateDelta(
+    delta: JsonArray,
+    initialState: JsonElement,
+    copyBudget: JsonPatchCopyBudget = JsonPatchCopyBudget()
+): JsonElement {
     try {
         AgUiV1.validate("event", buildJsonObject {
             put("type", "STATE_DELTA")
@@ -83,7 +91,7 @@ internal fun applyStateDelta(delta: JsonArray, initialState: JsonElement): JsonE
         throw JsonPatchApplicationException("Invalid state delta: ${e.message}", e)
     }
     return try {
-        applyValidatedStateDelta(delta, initialState)
+        applyValidatedStateDelta(delta, initialState, copyBudget)
     } catch (e: JsonPatchApplicationException) {
         throw e
     } catch (e: RuntimeException) {
@@ -91,7 +99,11 @@ internal fun applyStateDelta(delta: JsonArray, initialState: JsonElement): JsonE
     }
 }
 
-private fun applyValidatedStateDelta(delta: JsonArray, initialState: JsonElement): JsonElement {
+private fun applyValidatedStateDelta(
+    delta: JsonArray,
+    initialState: JsonElement,
+    copyBudget: JsonPatchCopyBudget
+): JsonElement {
     // Kotlin null denotes an absent document; JsonNull remains a valid JSON value.
     var candidate: JsonElement? = initialState
     for (element in delta) {
@@ -122,6 +134,8 @@ private fun applyValidatedStateDelta(delta: JsonArray, initialState: JsonElement
                 }
                 val destination = if (name == "move") withoutStatePatchSource(currentState, sourceTokens) else currentState
                 requireStatePatchPath(destination, path, allowAddition = true)
+                // A copy can double the document; see MAX_COPIED_JSON_VALUES_PER_RUN.
+                if (name == "copy") copyBudget.charge(source)
                 candidate = writeStatePatch(destination, tokens, source, adding = true)
             }
             "remove" -> {
@@ -327,6 +341,11 @@ private fun adjustDecimalExponent(exponent: String, adjustment: Int): String {
  *   the run continues.
  *
  * Unknown operations are neither: they are dropped with a warning and the rest of the delta applies.
+ *
+ * The copy operations of all the deltas in a run may write 1,000,000 values together; a delta whose
+ * copies go past that cannot be applied. With an [agent], the run is the agent's current run, which
+ * only [AbstractAgent.runAgent] and [AbstractAgent.runAgentObservable] start, never RUN_STARTED.
+ * Without one, this call is the run.
  */
 fun defaultApplyEvents(
     input: RunAgentInput,
@@ -337,6 +356,8 @@ fun defaultApplyEvents(
 ): Flow<AgentState> {
     val messages = input.messages.toMutableList()
     var state = input.state
+    // runAgentObservable applies each event with its own call, so the budget lives on the agent.
+    val copyBudget = agent?.copyBudget ?: JsonPatchCopyBudget()
     val rawEvents = mutableListOf<RawEvent>()
     val customEvents = mutableListOf<CustomEvent>()
     var thinkingActive = false
@@ -650,7 +671,7 @@ fun defaultApplyEvents(
                     event.subagentRunId?.let { put("subagentRunId", it) }
                 })
                 val patchedState = try {
-                    applyStateDelta(delta, state)
+                    applyStateDelta(delta, state, copyBudget)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
