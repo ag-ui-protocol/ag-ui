@@ -24,6 +24,10 @@ interface HttpAgentConfig extends AgentConfig {
 }
 ```
 
+`HttpAgent` does not follow redirects: a redirect response fails the run, so set
+`url` to the endpoint's final URL (for example, with the trailing slash or the
+`https://` the server would redirect to).
+
 ## Creating an HttpAgent
 
 ```typescript
