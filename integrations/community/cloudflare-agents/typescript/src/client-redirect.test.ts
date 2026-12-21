@@ -5,7 +5,7 @@ import {
   ServerResponse,
 } from "node:http";
 import { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AGUIError } from "@ag-ui/core";
 import { CloudflareAgentsHttpAgent } from "./client";
 
@@ -153,6 +153,102 @@ describe("CloudflareAgentsHttpAgent refuses every redirect", () => {
       url: `${entry.origin}/agents/assistant`,
       headers: credentials,
       threadId: "t1",
+    });
+
+    await agent.runAgent({ runId: "r1" });
+
+    expect(entry.requests).toHaveLength(1);
+  });
+});
+
+/**
+ * React Native's fetch (whatwg-fetch over XMLHttpRequest) ignores
+ * `redirect: "manual"` and follows the 3xx itself. The client refuses to send
+ * on such a runtime unless the caller opts in with
+ * `fetchHonorsManualRedirect` and a fetch that does not follow.
+ */
+const realFetch = globalThis.fetch;
+const reactNativeFetch = (input: string, init?: RequestInit) =>
+  realFetch(input, { ...init, redirect: "follow" });
+// Stands in for a fetch over a native HTTP client with redirects turned off.
+const nonFollowingFetch = (url: string, init: RequestInit) =>
+  realFetch(url, { ...init, redirect: "manual" });
+
+const refusedToSend = (origin: string) =>
+  `Refused to send a request to ${origin}: this runtime's fetch ` +
+  `(React Native, or the whatwg-fetch polyfill) follows redirects itself and would ` +
+  `re-send the request's headers and body to a redirect target; configure a fetch ` +
+  `that does not follow redirects and set fetchHonorsManualRedirect`;
+
+describe("CloudflareAgentsHttpAgent on React Native", () => {
+  const servers: TestServer[] = [];
+
+  afterEach(async () => {
+    vi.unstubAllGlobals();
+    await Promise.all(servers.splice(0).map(stopServer));
+  });
+
+  /** An origin that answers 307 to `target`, and the target that records. */
+  async function redirectToAnotherOrigin() {
+    const target = await startServer((_req, res) => sendSse(res));
+    const entry = await startServer((req, res) => {
+      res.writeHead(307, { Location: `${target.origin}${req.url}` });
+      res.end();
+    });
+    servers.push(target, entry);
+    return { target, entry };
+  }
+
+  it("sends nothing without fetchHonorsManualRedirect", async () => {
+    const { target, entry } = await redirectToAnotherOrigin();
+    vi.stubGlobal("navigator", { product: "ReactNative" });
+    vi.stubGlobal("fetch", reactNativeFetch);
+    const agent = new CloudflareAgentsHttpAgent({
+      url: `${entry.origin}/agents/assistant`,
+      headers: credentials,
+      threadId: "t1",
+    });
+
+    const error = await failure(agent.runAgent({ runId: "r1" }));
+
+    expect(error).toBeInstanceOf(AGUIError);
+    expect(error.message).toBe(refusedToSend(entry.origin));
+    expect(entry.requests).toHaveLength(0);
+    expect(target.requests).toHaveLength(0);
+  });
+
+  it("sends the run once with fetchHonorsManualRedirect and a fetch that does not follow", async () => {
+    const { target, entry } = await redirectToAnotherOrigin();
+    vi.stubGlobal("navigator", { product: "ReactNative" });
+    vi.stubGlobal("fetch", reactNativeFetch);
+    const agent = new CloudflareAgentsHttpAgent({
+      url: `${entry.origin}/agents/assistant`,
+      headers: credentials,
+      threadId: "t1",
+      fetch: nonFollowingFetch,
+      fetchHonorsManualRedirect: true,
+    });
+
+    // A clone keeps the opt-in (HttpAgent.clone copies it).
+    const error = await failure(agent.clone().runAgent({ runId: "r1" }));
+
+    expect(error).toBeInstanceOf(AGUIError);
+    expect(error.message).toBe(refusal(307, entry.origin));
+    expect(entry.requests.map((r) => `${r.method} ${r.url}`)).toEqual([
+      "POST /agents/assistant/t1",
+    ]);
+    expect(target.requests).toHaveLength(0);
+  });
+
+  it("completes a run that is not redirected with the opt-in", async () => {
+    const entry = await startServer((_req, res) => sendSse(res));
+    servers.push(entry);
+    vi.stubGlobal("navigator", { product: "ReactNative" });
+    const agent = new CloudflareAgentsHttpAgent({
+      url: `${entry.origin}/agents/assistant`,
+      threadId: "t1",
+      fetch: nonFollowingFetch,
+      fetchHonorsManualRedirect: true,
     });
 
     await agent.runAgent({ runId: "r1" });

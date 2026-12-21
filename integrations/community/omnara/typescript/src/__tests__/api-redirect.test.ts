@@ -315,3 +315,156 @@ describe("Omnara API redirects", () => {
     expect(target.requests[0].authorization).toBe("Bearer test-key");
   });
 });
+
+describe("Omnara API on React Native", () => {
+  const servers: TestServer[] = [];
+  const realFetch = globalThis.fetch;
+
+  afterEach(async () => {
+    vi.unstubAllGlobals();
+    await Promise.all(servers.splice(0).map(stopServer));
+  });
+
+  /**
+   * React Native, with the global fetch replaced by one that does not follow
+   * redirects (as over a native HTTP client with redirects turned off).
+   */
+  function stubReactNative() {
+    vi.stubGlobal("navigator", { product: "ReactNative" });
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+      realFetch(input, { ...init, redirect: "manual" }),
+    );
+  }
+
+  /** An origin that answers 307 to `target`, and the target that records. */
+  async function redirectToAnotherOrigin() {
+    const target = await startServer((_req, res) => {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "not_found", message: "x" } }));
+    });
+    const entry = await startServer((req, res) => {
+      res.writeHead(307, { Location: `${target.origin}${req.url}` });
+      res.end();
+    });
+    servers.push(target, entry);
+    return { target, entry };
+  }
+
+  async function failure(call: Promise<unknown>): Promise<Error> {
+    try {
+      await call;
+    } catch (error) {
+      return error as Error;
+    }
+    throw new Error("expected the call to fail");
+  }
+
+  const refusedToSend = (origin: string) =>
+    `Refused to send a request to ${origin}: this runtime's fetch ` +
+    `(React Native, or the whatwg-fetch polyfill) follows redirects itself and would ` +
+    `re-send the request's headers and body to a redirect target; configure a fetch ` +
+    `that does not follow redirects and set fetchHonorsManualRedirect`;
+
+  const refusal = (status: number, origin: string) =>
+    `Refused a ${status} redirect from ${origin}: redirects are not followed; ` +
+    `configure the final URL instead`;
+
+  it("sends nothing without fetchHonorsManualRedirect", async () => {
+    const { target, entry } = await redirectToAnotherOrigin();
+    stubReactNative();
+    const api = createOmnaraApi({
+      apiKey: "test-key",
+      orgId: ORG,
+      projectId: PROJECT,
+      baseUrl: entry.origin,
+    });
+
+    const error = await failure(api.createConfig("name: probe\n", "yaml"));
+
+    expect(error).toBeInstanceOf(AGUIError);
+    expect(error.message).toBe(refusedToSend(entry.origin));
+    expect(entry.requests).toHaveLength(0);
+    expect(target.requests).toHaveLength(0);
+  });
+
+  it("sends a call once with fetchHonorsManualRedirect", async () => {
+    const { target, entry } = await redirectToAnotherOrigin();
+    stubReactNative();
+    const api = createOmnaraApi({
+      apiKey: "test-key",
+      orgId: ORG,
+      projectId: PROJECT,
+      baseUrl: entry.origin,
+      fetchHonorsManualRedirect: true,
+    });
+
+    const error = await failure(api.createConfig("name: probe\n", "yaml"));
+
+    expect(error).toBeInstanceOf(AGUIError);
+    expect(error.message).toBe(refusal(307, entry.origin));
+    expect(entry.requests).toHaveLength(1);
+    expect(entry.requests[0].authorization).toBe("Bearer test-key");
+    expect(target.requests).toHaveLength(0);
+  });
+
+  it("opens the event stream once with fetchHonorsManualRedirect", async () => {
+    const { target, entry } = await redirectToAnotherOrigin();
+    stubReactNative();
+    const api = createOmnaraApi({
+      apiKey: "test-key",
+      orgId: ORG,
+      projectId: PROJECT,
+      baseUrl: entry.origin,
+      fetchHonorsManualRedirect: true,
+    });
+    const controller = new AbortController();
+
+    const error = await failure(
+      (async () => {
+        for await (const _frame of api.stream(
+          "agt_x",
+          0,
+          controller.signal,
+          () => {},
+        )) {
+          // Frames are not expected from a redirecting server.
+        }
+      })(),
+    );
+    controller.abort();
+
+    expect(error.message).toBe(refusal(307, entry.origin));
+    expect(entry.requests).toHaveLength(1);
+    expect(entry.requests[0].url).toContain("/events/stream");
+    expect(target.requests).toHaveLength(0);
+  });
+
+  it("OmnaraAgent passes fetchHonorsManualRedirect to its API client", async () => {
+    const { target, entry } = await redirectToAnotherOrigin();
+    stubReactNative();
+    const onError = vi.fn();
+    const agent = new OmnaraAgent({
+      apiKey: "test-key",
+      orgId: ORG,
+      projectId: PROJECT,
+      baseUrl: entry.origin,
+      definition: { source: "version: v1" },
+      user: { id: "u1", name: "Ada" },
+      onError,
+      fetchHonorsManualRedirect: true,
+    });
+    agent.threadId = "thread-1";
+    agent.addMessage({ id: "u-0", role: "user", content: "hello" });
+
+    await agent
+      .runAgent({ tools: [], context: [] } as never)
+      .catch(() => undefined);
+
+    expect(entry.requests).toHaveLength(1);
+    expect(target.requests).toHaveLength(0);
+    expect(onError).toHaveBeenCalled();
+    expect((onError.mock.calls[0][0] as Error).message).toBe(
+      refusal(307, entry.origin),
+    );
+  });
+});
