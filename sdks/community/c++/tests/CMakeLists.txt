@@ -66,6 +66,18 @@ if(NOT WIN32)
         TIMEOUT 60
         LABELS "integration;http;redirect"
     )
+
+    # Test 13: HttpService callbacks that end the life of the service, against
+    # real HttpService instances. A use after free does not always crash, so
+    # also run these tests in an AddressSanitizer build (-fsanitize=address).
+    add_executable(test_http_service test_http_service.cpp)
+    target_link_libraries(test_http_service PRIVATE ag-ui GTest::gtest GTest::gtest_main Threads::Threads)
+    add_test(NAME HttpServiceTests COMMAND test_http_service)
+
+    set_tests_properties(HttpServiceTests PROPERTIES
+        TIMEOUT 30
+        LABELS "unit;http"
+    )
 endif()
 
 set_tests_properties(EventParserTests PROPERTIES
@@ -139,6 +151,8 @@ message(STATUS "  test_event_parser: Event parser round-trip tests for all 27 ev
 message(STATUS "  test_agent_error: AgentError class unit tests")
 if(NOT WIN32)
     message(STATUS "  test_redirects: Redirect handling against loopback HTTP servers")
+    message(STATUS "  test_http_service: HttpService callbacks that end the life of the service")
 else()
     message(STATUS "  test_redirects: skipped (needs POSIX sockets, not available on Windows)")
+    message(STATUS "  test_http_service: skipped (needs POSIX sockets, not available on Windows)")
 endif()

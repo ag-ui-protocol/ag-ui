@@ -41,12 +41,13 @@ void unregisterCancelFlagFromMap(
 }
 
 // Append a header string to a curl_slist.
-// curl_slist_append returns NULL on OOM, which would silently lose all previously
-// appended headers and leak the existing list. Throw immediately instead.
+// curl_slist_append returns NULL on OOM and leaves the list as it was; storing
+// that NULL would lose (and leak) the headers appended so far. Throw instead.
+// The list is not freed here: its owner still holds it and frees it once
+// (every caller appends to a CurlEasy's list, which ~CurlEasy frees).
 struct curl_slist* appendCurlHeader(struct curl_slist* list, const char* header) {
     struct curl_slist* newList = curl_slist_append(list, header);
     if (!newList) {
-        curl_slist_free_all(list);  // release existing nodes before throwing
         throw std::bad_alloc();
     }
     return newList;
@@ -313,40 +314,62 @@ void HttpService::sendRequest(const HttpRequest& request, HttpResponseCallback r
     }
 }
 
+// Registers the cancel flag of one SSE request under its URL and, if it has
+// one, its own cancel key, so cancelRequest() and the libcurl write callback
+// share one atomic flag. sendSseOnce calls release() once the transfer is
+// over and before any completion or error callback: such a callback may
+// destroy this service (with the HttpAgent that owns it), and nothing may
+// touch the service after one. The destructor releases on the paths that throw.
+class HttpService::CancelRegistration {
+public:
+    CancelRegistration(HttpService& service, const HttpRequest& request)
+        : m_service(service), m_request(request), m_flag(std::make_shared<std::atomic<bool>>(false)) {
+        std::lock_guard<std::mutex> lock(m_service.m_cancelMutex);
+        m_service.registerCancelFlag(m_request.url, m_flag);
+        if (hasOwnCancelKey()) {
+            m_service.registerCancelFlag(m_request.cancelKey, m_flag);
+        }
+    }
+    ~CancelRegistration() { release(); }
+    CancelRegistration(const CancelRegistration&) = delete;
+    CancelRegistration& operator=(const CancelRegistration&) = delete;
+
+    // Valid until this registration is destroyed, also after release().
+    std::atomic<bool>* flag() const { return m_flag.get(); }
+
+    void release() {
+        if (m_released) {
+            return;
+        }
+        m_released = true;
+        std::lock_guard<std::mutex> lock(m_service.m_cancelMutex);
+        m_service.unregisterCancelFlag(m_request.url, m_flag);
+        if (hasOwnCancelKey()) {
+            m_service.unregisterCancelFlag(m_request.cancelKey, m_flag);
+        }
+    }
+
+private:
+    bool hasOwnCancelKey() const { return !m_request.cancelKey.empty() && m_request.cancelKey != m_request.url; }
+
+    HttpService& m_service;
+    const HttpRequest& m_request;
+    std::shared_ptr<std::atomic<bool>> m_flag;
+    bool m_released = false;
+};
+
 void HttpService::sendSseRequest(const HttpRequest& request, SseDataCallback sseDataCallbackFunc,
                                     SseCompleteCallback completeCallbackFunc, HttpErrorCallback errorCallbackFunc) {
     // Blocking call: streams SSE data synchronously until the connection closes.
     // The caller is responsible for running this on a worker thread if needed.
-    // Create a shared cancel flag so that cancelRequest() and the libcurl
-    // write callback operate on the same atomic object. It is released on
-    // every exit path.
-    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
-    {
-        std::lock_guard<std::mutex> lock(m_cancelMutex);
-        registerCancelFlag(request.url, cancelFlag);
-        if (!request.cancelKey.empty() && request.cancelKey != request.url) {
-            registerCancelFlag(request.cancelKey, cancelFlag);
-        }
-    }
-    struct CancelRegistration {
-        HttpService& service;
-        const HttpRequest& request;
-        const std::shared_ptr<std::atomic<bool>>& flag;
-        ~CancelRegistration() {
-            std::lock_guard<std::mutex> lock(service.m_cancelMutex);
-            service.unregisterCancelFlag(request.url, flag);
-            if (!request.cancelKey.empty() && request.cancelKey != request.url) {
-                service.unregisterCancelFlag(request.cancelKey, flag);
-            }
-        }
-    } cancelRegistration{*this, request, cancelFlag};
+    CancelRegistration registration(*this, request);
+    sendSseOnce(request, registration, sseDataCallbackFunc, completeCallbackFunc, errorCallbackFunc);
 
-    sendSseOnce(request, cancelFlag.get(), sseDataCallbackFunc, completeCallbackFunc, errorCallbackFunc);
-
+    // A callback may have destroyed this service: no member may be used here.
     Logger::debugf("[HttpService] sendSseRequest finished");
 }
 
-void HttpService::sendSseOnce(const HttpRequest& current, std::atomic<bool>* cancelFlag,
+void HttpService::sendSseOnce(const HttpRequest& current, CancelRegistration& registration,
                               const SseDataCallback& sseDataCallbackFunc,
                               const SseCompleteCallback& completeCallbackFunc,
                               const HttpErrorCallback& errorCallbackFunc) {
@@ -354,6 +377,7 @@ void HttpService::sendSseOnce(const HttpRequest& current, std::atomic<bool>* can
     CURL* curl = easy.curl;
     if (!curl) {
         Logger::errorf("[HttpService] Failed to initialize CURL");
+        registration.release();
         if (errorCallbackFunc) {
             errorCallbackFunc(AgentError(ErrorType::Network, ErrorCode::NetworkError, "Failed to initialize CURL"));
         }
@@ -389,7 +413,7 @@ void HttpService::sendSseOnce(const HttpRequest& current, std::atomic<bool>* can
         headers = appendCurlHeader(headers, "Connection: keep-alive");
         CURL_CHECK_SETOPT(curl, CURLOPT_HTTPHEADER, headers);
 
-        SseCallbackContext context(sseDataCallbackFunc, cancelFlag);
+        SseCallbackContext context(sseDataCallbackFunc, registration.flag());
         CURLcode sseWfRes = curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, sseWriteCallback);
         if (sseWfRes != CURLE_OK) {
             throw std::runtime_error(std::string("curl_easy_setopt(WRITEFUNCTION) failed: ") +
@@ -415,6 +439,10 @@ void HttpService::sendSseOnce(const HttpRequest& current, std::atomic<bool>* can
 
         // Execute request
         CURLcode res = curl_easy_perform(curl);
+
+        // The transfer is over, so there is nothing left to cancel. Every
+        // branch below ends in a callback that may destroy this service.
+        registration.release();
 
         // responseCode stays 0 on getinfo failure, triggering the error path below.
         long responseCode = 0;
@@ -507,6 +535,7 @@ void HttpService::sendSseOnce(const HttpRequest& current, std::atomic<bool>* can
 
     } catch (const std::exception& e) {
         Logger::errorf("[HttpService] Exception caught: ", e.what());
+        registration.release();
         if (errorCallbackFunc) {
             errorCallbackFunc(AgentError(ErrorType::Network, ErrorCode::NetworkError, e.what()));
         }

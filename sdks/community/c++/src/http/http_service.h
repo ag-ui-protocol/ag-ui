@@ -74,10 +74,16 @@ public:
     void cancelRequest(const std::string& requestKey) override;
 
 private:
+    // Keeps the cancel flag of one SSE request registered for cancelRequest()
+    // until release().
+    class CancelRegistration;
+
     void setupCurlOptions(CURL* curl, const HttpRequest& request, struct curl_slist** headers);
     // Sends the SSE request once and reports the outcome through the callbacks.
-    // A 3xx response is refused (no redirect is followed).
-    void sendSseOnce(const HttpRequest& current, std::atomic<bool>* cancelFlag,
+    // A 3xx response is refused (no redirect is followed). Releases
+    // @p registration before it calls a completion or error callback, because
+    // such a callback may destroy this service.
+    void sendSseOnce(const HttpRequest& current, CancelRegistration& registration,
                      const SseDataCallback& sseDataCallbackFunc,
                      const SseCompleteCallback& completeCallbackFunc,
                      const HttpErrorCallback& errorCallbackFunc);
