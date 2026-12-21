@@ -158,6 +158,32 @@ describe("applyPatchWithinCopyBudget", () => {
     expect(written, "characters serialized").toBeLessThan(2 * MAX_COPY_BYTES);
   });
 
+  it("never applies, and so never clones, a copy past the size budget", () => {
+    // fast-json-patch clones a copy's source inside applyOperation.
+    const applyOperation = vi.spyOn(jsonpatch, "applyOperation");
+    try {
+      const document = { s: "x".repeat(MAX_COPY_BYTES - 1) };
+      expect(() =>
+        applyPatchWithinCopyBudget(document, [copy("/s", "/t")], createCopyBudget()),
+      ).toThrow("JSON Patch copy size budget exceeded");
+      expect(applyOperation).not.toHaveBeenCalled();
+      expect(Object.keys(document)).toEqual(["s"]);
+    } finally {
+      applyOperation.mockRestore();
+    }
+  });
+
+  it("charges a copy's size before it applies the copy", () => {
+    // The copy fits the budget but its path does not resolve: the size was
+    // charged before applyOperation ran, so it stays charged.
+    const budget = createCopyBudget();
+
+    expect(() =>
+      applyPatchWithinCopyBudget({ s: "abc" }, [copy("/s", "/missing/t")], budget),
+    ).toThrow(expect.objectContaining({ name: "OPERATION_PATH_UNRESOLVABLE" }));
+    expect(budget.remainingBytes).toBe(MAX_COPY_BYTES - 5);
+  });
+
   it("measures a copy as its estimated JSON size", () => {
     // Object 2 + ("k" 1 + 3 + array) = 32. Array 2 + 4 elements + true 4 +
     // null 4 + number 8 + "é" (2 UTF-8 bytes + 2) = 26.
