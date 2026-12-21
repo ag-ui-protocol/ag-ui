@@ -41,6 +41,20 @@ agent.use(
   flushed only when the loop stops.
 - **Runaway guard.** `maxIterations` (default `32`) caps the number of
   tool-execution rounds. Values are clamped to a positive integer.
+- **Redirects.** MCP requests follow no redirect and stay on the configured
+  server's origin. Every request goes through `fetchWithoutRedirects` from
+  `@ag-ui/client` and is sent with `redirect: "manual"`. A redirect response
+  fails the request with an error that names only the status and the origin,
+  such as `Refused a 302 redirect from <origin>`, so `connect()` fails at
+  once. A request to another origin is refused before it is sent. Configure
+  each server with its final URL. An MCP server reached through a redirect
+  (http to https, a trailing slash, a moved path) no longer connects.
+- **React Native and the whatwg-fetch polyfill.** On a runtime whose fetch
+  follows redirects itself, no request to an MCP server is sent: such a fetch
+  would re-send the configured headers and the tool-call body to a redirect
+  target. To send from such a runtime, install a global fetch that does not
+  follow redirects and set `fetchHonorsManualRedirect: true`. Only a literal
+  `true` opts in: `"true"`, `1` or any other value keeps the refusal.
 
 ## Configuration
 
@@ -54,6 +68,9 @@ interface MCPClientConfig {
 
 interface MCPMiddlewareOptions {
   maxIterations?: number; // default 32
+  // Only for a runtime whose fetch ignores redirect: "manual" (React Native,
+  // the whatwg-fetch polyfill). Only a literal true opts in.
+  fetchHonorsManualRedirect?: boolean;
 }
 ```
 
