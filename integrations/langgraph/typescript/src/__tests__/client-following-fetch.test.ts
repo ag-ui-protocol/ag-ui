@@ -332,6 +332,11 @@ describe("LangGraphAgent's own client and the fetch it sends through", () => {
       call: (agent: LangGraphAgent, signal?: AbortSignal) =>
         agent.client.runs.joinStream("t1", "r1", { signal }),
     },
+    {
+      name: "a joined thread stream",
+      call: (agent: LangGraphAgent, signal?: AbortSignal) =>
+        agent.client.threads.joinStream("t1", { signal }),
+    },
   ]) {
     it(`fails ${name} whose run status check is redirected`, async () => {
       const { entry, target } = await redirectedStatusCheck();
