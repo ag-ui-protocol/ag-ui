@@ -94,8 +94,8 @@ import {
   type AttachmentFilename,
   type DroppedMedia,
   type MediaConversionOptions,
-  withAguiMessageIds,
 } from "./utils";
+import { AguiMessageIds } from "./message-ids";
 import type { SeenToolCall } from "./types";
 import {
   activeProxyPlaceholderIds,
@@ -3294,9 +3294,8 @@ export class StrandsAgent {
       let droppedMedia: DroppedMedia[] = [];
       // Filenames the client gave this turn's attachments.
       let promptFilenames: AttachmentFilename[] = [];
-      // The client's user message the prompt is built from. A prompt built
-      // from tool results has none, so a hook cannot take it for a question.
-      let promptMessageId: string | undefined;
+      // The AG-UI ids of this run's native messages.
+      const messageIds = new AguiMessageIds();
       // Trailing tool results this derivation could not name. Whether that is
       // fatal depends on which prompt the run ends up sending, which is only
       // settled once `invokeArgs` is, so the report waits until then.
@@ -3365,7 +3364,9 @@ export class StrandsAgent {
             (msg.role === "user" || msg.role === "tool") &&
             msg.content != null
           ) {
-            if (msg.role === "user" && msg.id) promptMessageId = msg.id;
+            // A prompt built from tool results gets no id, so a hook cannot
+            // take it for a question.
+            if (msg.role === "user" && msg.id) messageIds.setPromptId(msg.id);
             if (Array.isArray(msg.content)) {
               const hasMedia = _contentHasMedia(msg.content);
               if (hasMedia) {
@@ -3455,9 +3456,6 @@ export class StrandsAgent {
       // Per-run state.
       let messageId = uuid();
       let messageStarted = false;
-      // The text messages the current model message has streamed as, recorded
-      // on it once the model finishes it.
-      let streamedTextMessageIds: string[] = [];
       let accumulatedText = "";
       // Citations belong to the message that was open when they arrived, so
       // this is drained at every message boundary. It counts its own text
@@ -4032,9 +4030,7 @@ export class StrandsAgent {
             ? [new TextBlock(invokeArgs)]
             : (invokeArgs as ContentBlock[]);
         const attachments = attachmentMetadata(content, promptFilenames);
-        const metadata = promptMessageId
-          ? withAguiMessageIds(attachments, [promptMessageId])
-          : attachments;
+        const metadata = messageIds.addPromptIdTo(attachments);
         if (metadata) {
           invokeArgs = [
             new StrandsMessage({ role: "user", content, metadata }),
@@ -4133,7 +4129,7 @@ export class StrandsAgent {
 
           // Each model call starts its own message, so a failed call's ids do
           // not carry over to the retry.
-          if (kind === "beforeModelCallEvent") streamedTextMessageIds = [];
+          if (kind === "beforeModelCallEvent") messageIds.clearStreamedIds();
 
           // The finished model message, after Strands' `ModelMessageEvent`
           // hooks and before it appends the message and fires
@@ -4141,11 +4137,7 @@ export class StrandsAgent {
           // streamed is on the wire whatever happens to the rest of the run.
           if (kind === "modelMessageEvent") {
             const message = (event as { message?: StrandsMessage }).message;
-            if (message) {
-              // `metadata` is readonly in the SDK's types, not at runtime.
-              (message as { metadata?: StrandsMessage["metadata"] }).metadata =
-                withAguiMessageIds(message.metadata, streamedTextMessageIds);
-            }
+            if (message) messageIds.writeStreamedIdsTo(message);
           }
 
           // End of the tool batch, and so the frontend halt's latch point: it
@@ -4199,11 +4191,7 @@ export class StrandsAgent {
                 };
                 messageStarted = true;
               }
-              // A text message can stay open into the next model message, so
-              // its id is recorded on each message it streams text into.
-              if (streamedTextMessageIds.at(-1) !== messageId) {
-                streamedTextMessageIds.push(messageId);
-              }
+              messageIds.addStreamedId(messageId);
               accumulatedText += delta.text;
               citations.advance(delta.text);
               yield {

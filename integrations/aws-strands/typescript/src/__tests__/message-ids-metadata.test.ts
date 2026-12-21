@@ -24,7 +24,7 @@ import {
   FileStorage,
   MessageAddedEvent,
   SessionManager,
-  type Message as StrandsMessage,
+  Message as StrandsMessage,
   type ModelStreamEvent,
   type Plugin,
 } from "@strands-agents/sdk";
@@ -35,7 +35,7 @@ import {
   type Message,
 } from "@ag-ui/core";
 
-import { withAguiMessageIds } from "../utils";
+import { AguiMessageIds, withAguiMessageIds } from "../message-ids";
 import {
   collect,
   expectNoRunError,
@@ -495,6 +495,37 @@ describe.each(STORAGES)("messageIds in %s", (_label, storageFor) => {
       }
     },
   );
+});
+
+describe("AguiMessageIds", () => {
+  it("records each streamed text message once, in stream order", () => {
+    const messageIds = new AguiMessageIds();
+    const message = new StrandsMessage({ role: "assistant", content: [] });
+
+    for (const id of ["a", "a", "b", "b", "a"]) messageIds.addStreamedId(id);
+    messageIds.writeStreamedIdsTo(message);
+
+    expect(messageIdsOf(message)).toEqual(["a", "b", "a"]);
+  });
+
+  it("starts the next model message from no ids", () => {
+    const messageIds = new AguiMessageIds();
+    const message = new StrandsMessage({ role: "assistant", content: [] });
+
+    messageIds.addStreamedId("a");
+    messageIds.clearStreamedIds();
+    messageIds.addStreamedId("a");
+    messageIds.writeStreamedIdsTo(message);
+
+    expect(messageIdsOf(message)).toEqual(["a"]);
+  });
+
+  it("leaves the prompt's metadata alone without a prompt id", () => {
+    const metadata = { custom: { app: { note: "kept" } } };
+
+    expect(new AguiMessageIds().addPromptIdTo(metadata)).toBe(metadata);
+    expect(new AguiMessageIds().addPromptIdTo(undefined)).toBeUndefined();
+  });
 });
 
 describe("withAguiMessageIds", () => {

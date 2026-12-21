@@ -18,7 +18,6 @@ import {
   type ImageFormat,
   type DocumentFormat,
   type JSONValue,
-  type MessageData,
   type VideoFormat,
 } from "@strands-agents/sdk";
 import * as strandsSdk from "@strands-agents/sdk";
@@ -1783,38 +1782,6 @@ export function attachmentMetadata(
   }
   if (attachments.length === 0) return undefined;
   return { custom: { [AG_UI_MESSAGE_METADATA_KEY]: { attachments } } };
-}
-
-/**
- * `metadata` with `messageIds` recorded under `metadata.custom["ag-ui"]`, next
- * to whatever the adapter or Strands already put there.
- *
- * The ids are the AG-UI messages a native message corresponds to: for the
- * user message of a turn, the client message it was built from; for an
- * assistant message, the text messages it streamed as, in stream order. A
- * `MessageAddedEvent` hook reads them to tell the client which of its
- * messages it stored. Returns a new object and leaves `metadata` untouched.
- *
- * @internal
- */
-export function withAguiMessageIds(
-  metadata: MessageData["metadata"],
-  messageIds: readonly string[],
-): NonNullable<MessageData["metadata"]> {
-  const custom = metadata?.custom ?? {};
-  const agUi = custom[AG_UI_MESSAGE_METADATA_KEY];
-  const ownFields =
-    agUi && typeof agUi === "object" && !Array.isArray(agUi) ? agUi : {};
-  return {
-    ...metadata,
-    custom: {
-      ...custom,
-      [AG_UI_MESSAGE_METADATA_KEY]: {
-        ...ownFields,
-        messageIds: [...messageIds],
-      },
-    },
-  };
 }
 
 const IMAGE_TOP_LEVEL: ReadonlySet<string> = new Set(["image"]);
