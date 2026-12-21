@@ -614,6 +614,71 @@ up 9899; D2="$UP_DIR"
 down "$D1"; down "$D2"
 check "a key that was true stays true after two demos" test "$(key_now)" = true
 
+# Two demos with different HOMEs but the same TMPDIR. Each looks after its own settings file, so a
+# demo on the other home does not count as "another demo" and never gets this one's record.
+HOME_B="$ROOT/home-b"
+SETTINGS_B="$HOME_B/.claude/settings.json"
+key_b() { node "$HELPER" key "$SETTINGS_B"; }
+reset_home_b() { rm -rf "$HOME_B"; mkdir -p "$HOME_B/.claude"; }
+# two_homes_case <no-key|true>: home B's key before its demo starts.
+two_homes_case() {
+  echo "== setting: two demos on different homes, home B's key $1 before; each puts back its own file"
+  world; reset_home; mkdir -p "$HOME/.claude"; printf '%s' '{"model":"haiku"}' >"$SETTINGS"
+  reset_home_b
+  if [ "$1" = true ]; then printf '%s' "{\"$KEYNAME\":true,\"model\":\"b\"}" >"$SETTINGS_B"
+  else printf '%s' '{"model":"b"}' >"$SETTINGS_B"; fi
+  up 9898; DA="$UP_DIR"
+  HOME="$HOME_B" up 9899; DB="$UP_DIR"
+  check "both demos run, both keys are true" test -n "$DA" -a -n "$DB" -a "$(key_now)" = true -a "$(key_b)" = true
+  cp "$DB/claude-setting.before" "$ROOT/b-record.before"
+  down "$DA"
+  check "home A's demo stopped and put its key back at once" test "$DOWN_RC" -eq 0 -a ! -e "$DA" -a "$(key_now)" = no-key
+  check "home A's other settings are as before" test "$(tr -d ' \n' <"$SETTINGS")" = '{"model":"haiku"}'
+  check "it did not defer to the demo on home B" test -z "$(grep 'another demo is still running' "$ROOT/down.out")"
+  check "home B's record is unchanged" cmp -s "$DB/claude-setting.before" "$ROOT/b-record.before"
+  check "home B's record still names home B's file" grep -qF "\"path\":\"$SETTINGS_B\"" "$DB/claude-setting.before"
+  check "home B's key is still true" test "$(key_b)" = true
+  HOME="$HOME_B" down "$DB"
+  check "home B's demo stopped" test "$DOWN_RC" -eq 0 -a ! -e "$DB"
+  if [ "$1" = true ]; then
+    check "home B's key, true before, stays true" test "$(key_b)" = true
+  else
+    check "home B's key is put back" test "$(key_b)" = no-key -a "$(tr -d ' \n' <"$SETTINGS_B")" = '{"model":"b"}'
+  fi
+  check "home A's file is still restored" test "$(key_now)" = no-key
+}
+two_homes_case no-key
+two_homes_case true
+
+echo "== setting: two demos on home A and one on home B; the hand-over stays between the home A demos"
+world; reset_home; mkdir -p "$HOME/.claude"; printf '%s' '{"model":"haiku"}' >"$SETTINGS"
+reset_home_b; printf '%s' '{"model":"b"}' >"$SETTINGS_B"
+up 9898; DA1="$UP_DIR"
+HOME="$HOME_B" up 9899; DB="$UP_DIR"
+up 9900; DA2="$UP_DIR"
+cp "$DB/claude-setting.before" "$ROOT/b-record.before"
+down "$DA1"
+check "the first home A demo stopped and left the key to the second" test "$DOWN_RC" -eq 0 -a ! -e "$DA1" -a "$(key_now)" = true
+check "it said another demo is still running" grep -q "another demo is still running" "$ROOT/down.out"
+check "the second home A demo now holds the original state" grep -q '"state":"no-key"' "$DA2/claude-setting.before"
+check "home B's record is unchanged" cmp -s "$DB/claude-setting.before" "$ROOT/b-record.before"
+HOME="$HOME_B" down "$DB"
+check "home B's demo put its own key back" test "$DOWN_RC" -eq 0 -a "$(key_b)" = no-key -a "$(key_now)" = true
+down "$DA2"
+check "the last home A demo put home A's key back" test "$DOWN_RC" -eq 0 -a "$(key_now)" = no-key
+
+echo "== setting: two demos on one home, one of them through a symlink to it; they still hand over"
+world; reset_home; mkdir -p "$HOME/.claude"; printf '%s' '{"model":"haiku"}' >"$SETTINGS"
+rm -f "$ROOT/home-link"; ln -s "$HOME" "$ROOT/home-link"
+up 9898; D1="$UP_DIR"
+HOME="$ROOT/home-link" up 9899; D2="$UP_DIR"
+down "$D1"
+check "the first demo left the key to the one on the linked home" test "$DOWN_RC" -eq 0 -a "$(key_now)" = true
+check "it said another demo is still running" grep -q "another demo is still running" "$ROOT/down.out"
+HOME="$ROOT/home-link" down "$D2"
+check "the demo on the linked home put the key back" test "$DOWN_RC" -eq 0 -a "$(key_now)" = no-key
+rm -f "$ROOT/home-link"
+
 # A node that fails once, for the hand-over call only; every other call goes to the real node.
 mkdir -p "$ROOT/nodebin"
 REAL_NODE="$(command -v node)"

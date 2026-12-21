@@ -71,9 +71,11 @@ running() {
 # it could not, after saying why and how to fix it by hand; the caller then keeps the run dir, so
 # this can be retried with --down once the file is readable.
 #
-# If another demo is still running, this one leaves the key to it: the other demo puts it back when
-# it stops, and gets this run's "before" if it recorded the key after this run changed it. A run
-# counts as running while its server is ours and it is not itself stopping.
+# If another demo on the same settings file is still running, this one leaves the key to it: the
+# other demo puts it back when it stops, and gets this run's "before" if it recorded the key after
+# this run changed it. A run counts as running while its server is ours and it is not itself
+# stopping. A demo on another settings file (another HOME, same TMPDIR) does not count, so this run
+# restores its own file as if it were alone.
 restore_setting() {
   rec="$1/claude-setting.before"
   [ -f "$rec" ] || return 0
@@ -83,9 +85,13 @@ restore_setting() {
     [ -f "$other/claude-setting.before" ] && [ ! -e "$other/stopping" ] || continue
     opid="$(cat "$other/server.pid" 2>/dev/null || true)"
     [ -n "$opid" ] && running "$opid" && is_our_server "$opid" "$other" || continue
-    others=1
+    # Status 4: the other demo looks after a different settings file, so it is not counted.
     # If the hand-over fails, this run's record is the only one that knows the original, so keep it.
-    if ! msg="$(node "$SETTING_HELPER" handover "$rec" "$other/claude-setting.before" 2>&1)"; then
+    if msg="$(node "$SETTING_HELPER" handover "$rec" "$other/claude-setting.before" 2>&1)"; then
+      others=1
+    elif [ $? -eq 4 ]; then
+      continue
+    else
       echo "run-local: could not hand skipDangerousModePermissionPrompt over to the demo in $other: $msg" >&2
       echo "run-local: run '$0 --down $1' again; run dir $1 kept" >&2
       return 1

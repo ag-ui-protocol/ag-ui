@@ -8,6 +8,7 @@
 //   claude-skip-prompt.mjs record  SETTINGS_FILE RECORD_FILE   before CAO starts
 //   claude-skip-prompt.mjs restore RECORD_FILE                 at teardown
 //   claude-skip-prompt.mjs handover FROM_RECORD TO_RECORD      teardown while another demo runs
+//                                                              (only between records of the same file)
 //   claude-skip-prompt.mjs key     SETTINGS_FILE               print the key's state, nothing else
 //
 // The record holds the path and that one key's state ("no-file", "no-key", or "value" with the
@@ -20,7 +21,8 @@
 // file that cannot be read as a JSON object is never written.
 //
 // Exit status: 0 done or nothing to do, 2 could not restore or hand over (message on stdout), 3 record
-// refused (message on stderr), 1 bad usage.
+// refused (message on stderr), 4 handover: the other record is for a different settings file, so
+// nothing was handed over, 1 bad usage.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -295,10 +297,23 @@ function readRecord(file, whose) {
   } catch (error) {
     return { message: `cannot read ${whose} record (${error.code || error.message})` };
   }
-  if (rec === null || typeof rec !== "object" || !STATES.includes(rec.state)) {
+  if (rec === null || typeof rec !== "object" || !STATES.includes(rec.state) || typeof rec.path !== "string") {
     return { message: `${whose} record is not one this script wrote` };
   }
   return { rec };
+}
+
+/** A path with its links resolved, so two spellings of one file compare equal. The file may not exist. */
+function realPath(file) {
+  try {
+    return fs.realpathSync(file);
+  } catch {
+    try {
+      return path.join(fs.realpathSync(path.dirname(file)), path.basename(file));
+    } catch {
+      return path.resolve(file);
+    }
+  }
 }
 
 /**
@@ -306,12 +321,15 @@ function readRecord(file, whose) {
  * recorded the key after this one changed it (its "before" is `true`). Then the last demo to stop
  * puts back the original. Returns {ok: false, message} if a record cannot be read, parsed or
  * written, so the caller keeps its own record; having nothing to hand over is success.
+ * A demo on another settings file (another HOME) is not this one's concern: then it returns
+ * {ok: true, otherFile: true}, writes nothing, and the caller restores its own file itself.
  */
 export function handover(fromFile, toFile) {
   const from = readRecord(fromFile, "this demo's");
   if (!from.rec) return { ok: false, message: from.message };
   const to = readRecord(toFile, "the other demo's");
   if (!to.rec) return { ok: false, message: to.message };
+  if (realPath(from.rec.path) !== realPath(to.rec.path)) return { ok: true, otherFile: true };
   if (to.rec.state === "value" && to.rec.raw === "true" && !(from.rec.state === "value" && from.rec.raw === "true")) {
     try {
       writeRecord(toFile, from.rec);
@@ -343,7 +361,7 @@ function main(argv) {
       console.log(r.message);
       return 2;
     }
-    return 0;
+    return r.otherFile ? 4 : 0;
   }
   if (command === "key" && a) {
     const s = keyState(a);
