@@ -1076,5 +1076,39 @@ describe("WatsonxRunsAgent", () => {
       expect(signal!.aborted).toBe(true);
       expect(types(events)).toEqual([EventType.RUN_STARTED]);
     });
+
+    it("pins redirect mode to error on IAM token refresh and run stream requests", async () => {
+      const futureExpiration = Math.floor(Date.now() / 1000) + 3600;
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            access_token: "fresh-token",
+            expiration: futureExpiration,
+          }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          body: new ReadableStream({
+            start(controller) {
+              controller.close();
+            },
+          }),
+        });
+      globalThis.fetch = fetchMock;
+
+      const agent = makeAgent({
+        apiKey: "secret-api-key",
+        bearerToken: undefined,
+      });
+      await new Promise<void>((resolve) => {
+        agent.run(makeInput()).subscribe({ complete: resolve });
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[0][1]?.redirect).toBe("error");
+      expect(fetchMock.mock.calls[1][1]?.redirect).toBe("error");
+    });
   });
 });
