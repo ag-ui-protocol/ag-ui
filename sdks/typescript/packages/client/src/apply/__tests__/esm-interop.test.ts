@@ -25,8 +25,9 @@ describe("ESM consumers under Node's native loader (regression #1577)", () => {
   // that import "fast-json-patch" through the source tree never surfaced the bug.
   // This test escapes vitest and runs the built ESM bundle under `node --input-type=module`
   // (the same loader used by tsx, Node with `"type":"module"`, Vite SSR, etc.).
-  // The delta includes a copy: the copy budget (src/json-patch.ts) reaches
-  // more of fast-json-patch than applyPatch did (validator, getValueByPointer).
+  // The delta includes a copy and a move: src/json-patch.ts reaches more of
+  // fast-json-patch than applyPatch did (validator, getValueByPointer,
+  // unescapePathComponent).
   it("applies STATE_DELTA through the built ESM bundle without 'is not a function'", () => {
     const script = `
       import { defaultApplyEvents } from ${JSON.stringify(distEsmUrl)};
@@ -46,6 +47,7 @@ describe("ESM consumers under Node's native loader (regression #1577)", () => {
         delta: [
           { op: "replace", path: "/count", value: 1 },
           { op: "copy", from: "/count", path: "/copied" },
+          { op: "move", from: "/copied", path: "/moved" },
         ],
       };
       const agent = { messages: [], state: {} };
@@ -64,6 +66,6 @@ describe("ESM consumers under Node's native loader (regression #1577)", () => {
     const combined = `stdout: ${result.stdout}\nstderr: ${result.stderr}`;
     expect(result.stderr, combined).not.toContain("is not a function");
     expect(result.status, combined).toBe(0);
-    expect(JSON.parse(result.stdout)).toEqual({ count: 1, copied: 1 });
+    expect(JSON.parse(result.stdout)).toEqual({ count: 1, moved: 1 });
   }, 60_000);
 });

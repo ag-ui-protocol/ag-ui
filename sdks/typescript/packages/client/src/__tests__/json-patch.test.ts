@@ -1,6 +1,17 @@
-import { describe, expect, it } from "vitest";
+import jsonpatch from "fast-json-patch";
+import type { Operation } from "fast-json-patch";
+import { describe, expect, it, vi } from "vitest";
 import { applyPatchWithinCopyBudget, createCopyBudget } from "../json-patch";
 import { arraySeed, repeatedCopies } from "./copy-budget-helpers";
+
+const copy = (from: string, path: string) => ({ op: "copy" as const, from, path });
+const move = (from: string, path: string) => ({ op: "move" as const, from, path });
+
+/**
+ * A patch as the client receives it: parsed JSON, which can break the shape
+ * its type promises.
+ */
+const offTheWire = (json: string): Operation[] => JSON.parse(json);
 
 /**
  * Copies "/a" into a new member of "/c", then "/c" into a new member of "/a",
@@ -10,9 +21,54 @@ import { arraySeed, repeatedCopies } from "./copy-budget-helpers";
  */
 const alternatingCopies = (pairs: number) =>
   Array.from({ length: pairs }, (_, index) => index + 1).flatMap((k) => [
-    { op: "copy" as const, from: "/a", path: `/c/d${k}` },
-    { op: "copy" as const, from: "/c", path: `/a/e${k}` },
+    copy("/a", `/c/d${k}`),
+    copy("/c", `/a/e${k}`),
   ]);
+
+/** "/big" holds 2,000 members: a document that costs something to clone. */
+const wideDocument = () => ({
+  big: Object.fromEntries(Array.from({ length: 2000 }, (_, index) => [`k${index}`, index])),
+  arr: [1, 2, 3],
+  a: 1,
+});
+
+/** `count` members named `prefix` and their number, all holding `value`. */
+const membersHolding = (count: number, prefix: string, value: number) =>
+  Object.fromEntries(Array.from({ length: count }, (_, index) => [`${prefix}${index}`, value]));
+
+/**
+ * Calls `apply` and returns its result with the number of characters
+ * JSON.stringify wrote meanwhile. fast-json-patch clones a value with a JSON
+ * round trip, so this measures how much a patch cloned.
+ */
+const serializedWhile = <T>(apply: () => T) => {
+  const stringify = vi.spyOn(JSON, "stringify");
+  try {
+    const result = apply();
+    const written = stringify.mock.results.reduce(
+      (sum, { type, value }) =>
+        type === "return" && typeof value === "string" ? sum + value.length : sum,
+      0,
+    );
+    return { result, written };
+  } finally {
+    stringify.mockRestore();
+  }
+};
+
+/** What a call gave: its result, or the class, name and message of what it threw. */
+const outcomeOf = (call: () => unknown) => {
+  try {
+    return { returned: call() };
+  } catch (error) {
+    if (!(error instanceof Error)) {
+      return { threw: error };
+    }
+    return {
+      threw: { type: error.constructor.name, name: error.name, message: error.message },
+    };
+  }
+};
 
 describe("applyPatchWithinCopyBudget", () => {
   it("applies a patch with a copy by value and leaves the given document alone", () => {
@@ -20,10 +76,7 @@ describe("applyPatchWithinCopyBudget", () => {
 
     const patched = applyPatchWithinCopyBudget(
       document,
-      [
-        { op: "copy", from: "/a", path: "/b" },
-        { op: "replace", path: "/b/x", value: 2 },
-      ],
+      [copy("/a", "/b"), { op: "replace", path: "/b/x", value: 2 }],
       createCopyBudget(),
     );
 
@@ -43,7 +96,7 @@ describe("applyPatchWithinCopyBudget", () => {
     );
     expect(atBudget).toEqual({ a: zeros, b: zeros });
 
-    const oneValueMore = [{ op: "copy" as const, from: "/a/0", path: "/c" }];
+    const oneValueMore = [copy("/a/0", "/c")];
     expect(() => applyPatchWithinCopyBudget(atBudget, oneValueMore, budget)).toThrow("copy budget");
     // A new run has a new budget.
     expect(applyPatchWithinCopyBudget(atBudget, oneValueMore, createCopyBudget())).toEqual({
@@ -60,12 +113,12 @@ describe("applyPatchWithinCopyBudget", () => {
     const budget = createCopyBudget();
     const tooBig = { ...arraySeed(1_000_000), s: 1 };
 
-    expect(() =>
-      applyPatchWithinCopyBudget(tooBig, [{ op: "copy", from: "/a", path: "/b" }], budget),
-    ).toThrow("copy budget");
-    expect(() =>
-      applyPatchWithinCopyBudget(tooBig, [{ op: "copy", from: "/s", path: "/t" }], budget),
-    ).toThrow("copy budget");
+    expect(() => applyPatchWithinCopyBudget(tooBig, [copy("/a", "/b")], budget)).toThrow(
+      "copy budget",
+    );
+    expect(() => applyPatchWithinCopyBudget(tooBig, [copy("/s", "/t")], budget)).toThrow(
+      "copy budget",
+    );
   });
 
   it("rejects copies that grow the document without copying an ancestor of their path", () => {
@@ -74,13 +127,225 @@ describe("applyPatchWithinCopyBudget", () => {
     ).toThrow("copy budget");
   });
 
-  it("fails a copy from a path that does not resolve with fast-json-patch's error", () => {
+  it.each([
+    { op: "copy", operation: copy },
+    { op: "move", operation: move },
+  ])(
+    "fails a $op from a path that does not resolve with fast-json-patch's error",
+    ({ operation }) => {
+      expect(() =>
+        applyPatchWithinCopyBudget(
+          { a: 1 },
+          [operation("/missing/deeper", "/b")],
+          createCopyBudget(),
+        ),
+      ).toThrow(expect.objectContaining({ name: "OPERATION_FROM_UNRESOLVABLE" }));
+    },
+  );
+
+  it("refuses a move of the document into one of its own members", () => {
+    // RFC 6902 forbids it. fast-json-patch makes it into a document that
+    // contains itself, which cannot be cloned, sent or stored.
     expect(() =>
+      applyPatchWithinCopyBudget({ a: 1 }, [move("", "/b")], createCopyBudget()),
+    ).toThrow("JSON Patch operation 0 moves the document into one of its own members");
+  });
+});
+
+// fast-json-patch checks the source of a copy or move on a deep clone of the
+// whole document, and its move deep-clones the value it replaces. A patch of
+// many moves or copies cost their number times the size of the document.
+describe("the work of a patch on a large document", () => {
+  const document = wideDocument();
+  // Every patch starts with one clone of the document; nothing else needs one.
+  const underTwoClones = 2 * JSON.stringify(document).length;
+
+  /** Applies `patch` to the document; see serializedWhile. */
+  const applyToDocument = (patch: Operation[]) =>
+    serializedWhile(() => applyPatchWithinCopyBudget(document, patch, createCopyBudget()));
+
+  it("checks the source of each move and copy without cloning the document", () => {
+    const patch = Array.from({ length: 50 }, (_, index) => [
+      move("/a", "/b"),
+      move("/b", "/a"),
+      copy("/a", `/c${index}`),
+    ]).flat();
+
+    const { result, written } = applyToDocument(patch);
+
+    expect(result).toEqual({ ...wideDocument(), ...membersHolding(50, "c", 1) });
+    expect(written, "characters serialized").toBeLessThan(underTwoClones);
+  });
+
+  it("moves onto a member that holds a value without cloning that value", () => {
+    // A move of "/big" onto itself replaces "/big" with itself.
+    const patch = Array.from({ length: 50 }, () => move("/big", "/big"));
+
+    const { result, written } = applyToDocument(patch);
+
+    expect(result).toEqual(wideDocument());
+    expect(written, "characters serialized").toBeLessThan(underTwoClones);
+  });
+
+  it("checks a source that names an array's length without building an error", () => {
+    // fast-json-patch's check of this source stops at "length", a member of
+    // an array that is not an index, with an error that it then ignores and
+    // that pretty-prints the document twice. The copy goes on and copies the
+    // array's length.
+    const patch = Array.from({ length: 50 }, (_, index) => copy("/arr/length", `/n${index}`));
+
+    const { result, written } = applyToDocument(patch);
+
+    expect(result).toEqual({ ...wideDocument(), ...membersHolding(50, "n", 3) });
+    expect(written, "characters serialized").toBeLessThan(underTwoClones);
+  });
+});
+
+// The helper checks and applies moves and copies itself (see
+// applyOperationAt in src/json-patch.ts). Each case reaches a different branch
+// of fast-json-patch's checks and quirks, which the helper must keep.
+describe("applyPatchWithinCopyBudget beside fast-json-patch's applyPatch", () => {
+  const cases: { name: string; document: unknown; patch: Operation[] }[] = [
+    { name: "a move to a new member", document: { a: 1 }, patch: [move("/a", "/b")] },
+    {
+      name: "a move onto a member that holds a value",
+      document: { a: 1, b: { x: 1 } },
+      patch: [move("/a", "/b")],
+    },
+    {
+      name: "a move within an array",
+      document: { arr: [1, 2, 3] },
+      patch: [move("/arr/0", "/arr/2")],
+    },
+    {
+      name: "a move to the end of an array",
+      document: { arr: [1], a: 2 },
+      patch: [move("/a", "/arr/-")],
+    },
+    {
+      name: "a move to an index past the end of an array",
+      document: { arr: [1], a: 2 },
+      patch: [move("/a", "/arr/5")],
+    },
+    { name: "a move to the root", document: { a: { x: 1 } }, patch: [move("/a", "")] },
+    {
+      name: "a move to the root from a path that does not resolve",
+      document: { a: 1 },
+      patch: [move("/missing", "")],
+    },
+    { name: "a move from below a number", document: { a: 1 }, patch: [move("/a/x", "/b")] },
+    {
+      name: "a move into a member that does not exist",
+      document: { a: 1 },
+      patch: [move("/a", "/missing/b")],
+    },
+    {
+      name: "a move from a missing member into a member that does not exist",
+      document: { a: 1 },
+      patch: [move("/missing", "/also/missing")],
+    },
+    {
+      name: "a move to a member of an array that is not an index",
+      document: { arr: [1], a: 2 },
+      patch: [move("/a", "/arr/x")],
+    },
+    {
+      name: "a move between escaped keys",
+      document: { "a/b": 1, "c~d": 2 },
+      patch: [move("/a~1b", "/c~0d")],
+    },
+    { name: "a move from __proto__", document: { a: 1 }, patch: [move("/__proto__", "/b")] },
+    {
+      name: "a move into __proto__",
+      document: { a: 1 },
+      patch: [move("/a", "/__proto__/x")],
+    },
+    {
+      name: "a move from constructor/prototype",
+      document: { constructor: { prototype: 1 } },
+      patch: [move("/constructor/prototype", "/b")],
+    },
+    {
+      name: "a move from below a member's constructor",
+      document: { a: {} },
+      patch: [move("/a/constructor/name", "/b")],
+    },
+    {
+      name: "a move from an array's length",
+      document: { arr: [1, 2, 3] },
+      patch: [move("/arr/length", "/b")],
+    },
+    { name: "a move from an array's -", document: { arr: [1] }, patch: [move("/arr/-", "/b")] },
+    {
+      name: "a move from an array index with a leading zero",
+      document: { arr: [1, 2] },
+      patch: [move("/arr/01", "/b")],
+    },
+    {
+      name: "a move from a pointer without its leading slash",
+      document: { a: 1 },
+      patch: [move("a", "/b")],
+    },
+    { name: "a move in a document that is null", document: null, patch: [move("/a", "/b")] },
+    {
+      name: "a move without from",
+      document: { a: 1 },
+      patch: offTheWire('[{ "op": "move", "path": "/b" }]'),
+    },
+    {
+      name: "a move whose path does not start with a slash",
+      document: { a: 1 },
+      patch: [move("/a", "b")],
+    },
+    {
+      name: "a copy into an array",
+      document: { arr: [1], a: { x: 1 } },
+      patch: [copy("/a", "/arr/0")],
+    },
+    { name: "a copy of the document into a member", document: { a: 1 }, patch: [copy("", "/c")] },
+    {
+      name: "a copy from a member that does not exist",
+      document: { a: 1 },
+      patch: [copy("/missing", "/b")],
+    },
+    {
+      name: "a copy into a member that does not exist",
+      document: { a: 1 },
+      patch: [copy("/a", "/missing/b")],
+    },
+    {
+      name: "a copy from an array's length",
+      document: { arr: [1, 2, 3] },
+      patch: [copy("/arr/length", "/n")],
+    },
+    {
+      name: "a copy from a member's constructor",
+      document: { a: {} },
+      patch: [copy("/a/constructor", "/f")],
+    },
+    {
+      name: "moves and copies in sequence",
+      document: { a: { x: [1, 2] } },
+      patch: [move("/a", "/b"), copy("/b/x", "/c"), move("/c/0", "/b/x/-"), copy("/b", "/d")],
+    },
+    { name: "an operation that is not an object", document: { a: 1 }, patch: offTheWire("[null]") },
+  ];
+
+  it.each(cases)("gives what applyPatch gives for $name", ({ document, patch }) => {
+    const expected = outcomeOf(
+      () =>
+        jsonpatch.applyPatch(structuredClone(document), structuredClone(patch), true, false)
+          .newDocument,
+    );
+
+    const actual = outcomeOf(() =>
       applyPatchWithinCopyBudget(
-        { a: 1 },
-        [{ op: "copy", from: "/missing/deeper", path: "/b" }],
+        structuredClone(document),
+        structuredClone(patch),
         createCopyBudget(),
       ),
-    ).toThrow(expect.objectContaining({ name: "OPERATION_FROM_UNRESOLVABLE" }));
+    );
+
+    expect(actual).toStrictEqual(expected);
   });
 });
