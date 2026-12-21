@@ -516,7 +516,7 @@ describe("MCPMiddleware — execution loop", () => {
 describe("MCPMiddleware — headers + caching", () => {
   /** The options every transport gets: the headers, and no redirects. */
   const transportOptions = (headers?: Record<string, string>) => ({
-    requestInit: { headers, redirect: "error" },
+    requestInit: { headers, redirect: "manual" },
     fetch: expect.any(Function),
   });
 

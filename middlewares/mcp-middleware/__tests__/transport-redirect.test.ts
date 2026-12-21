@@ -12,6 +12,9 @@ import {
   RunAgentInput,
 } from "@ag-ui/client";
 import { Observable, firstValueFrom, toArray } from "rxjs";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { MCPMiddleware } from "../src/index";
 import { createTrustedFetch } from "../src/trusted-fetch";
 
@@ -90,7 +93,155 @@ const servers: TestServer[] = [];
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   await Promise.all(servers.splice(0).map(stopServer));
+});
+
+/** Lists the server's tools through one run; returns the tools injected. */
+async function listTools(type: "http" | "sse", url: string) {
+  const next = new RecordingAgent();
+  const middleware = new MCPMiddleware([
+    { type, url, serverId: "s", headers: { "X-Api-Key": "secret-key" } },
+  ]);
+  await firstValueFrom(middleware.run(input, next).pipe(toArray()));
+  return next.runCalls[0].tools;
+}
+
+/** The message of the error the middleware logged for a failed tool listing. */
+function loggedErrorMessage(errors: { mock: { calls: unknown[][] } }) {
+  const error = errors.mock.calls[0]?.[1];
+  expect(error).toBeInstanceOf(Error);
+  return (error as Error).message;
+}
+
+/** A real MCP server with one tool, `echo`, served over streamable HTTP and SSE. */
+function startMcpServer(): Promise<TestServer> {
+  const requests: TestServer["requests"] = [];
+  const sseTransports = new Map<string, SSEServerTransport>();
+  const newServer = () => {
+    const mcp = new McpServer({ name: "test", version: "0.0.1" });
+    mcp.registerTool("echo", { description: "Echoes" }, async () => ({
+      content: [{ type: "text", text: "echo" }],
+    }));
+    return mcp;
+  };
+  const server = createServer(async (req, res) => {
+    requests.push({ method: req.method, url: req.url, headers: req.headers });
+    const path = new URL(req.url ?? "/", "http://localhost").pathname;
+    if (path === "/mcp") {
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+      });
+      await newServer().connect(transport);
+      await transport.handleRequest(req, res);
+    } else if (path === "/sse" && req.method === "GET") {
+      const transport = new SSEServerTransport("/messages", res);
+      sseTransports.set(transport.sessionId, transport);
+      await newServer().connect(transport);
+    } else if (path === "/messages" && req.method === "POST") {
+      const sessionId = new URL(req.url ?? "/", "http://localhost").searchParams.get("sessionId");
+      const transport = sessionId ? sseTransports.get(sessionId) : undefined;
+      if (!transport) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      await transport.handlePostMessage(req, res);
+    } else {
+      res.writeHead(404);
+      res.end();
+    }
+  });
+  return new Promise((resolve, reject) => {
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        reject(new Error("expected the server to listen on a TCP port"));
+        return;
+      }
+      resolve({ server, origin: `http://127.0.0.1:${address.port}`, requests });
+    });
+  });
+}
+
+/**
+ * The global fetch as Cloudflare Workers (workerd) has it without the
+ * `fetch_redirect_error` compatibility flag: `redirect: "error"` is rejected
+ * before any request is sent. Every other request goes to the real fetch.
+ */
+function stubWorkersFetch() {
+  const realFetch = globalThis.fetch;
+  const sent: RequestRedirect[] = [];
+  vi.stubGlobal(
+    "fetch",
+    (target: string | URL | Request, init?: RequestInit) => {
+      const redirect =
+        init?.redirect ??
+        (target instanceof Request ? target.redirect : "follow");
+      if (redirect === "error") {
+        throw new TypeError(
+          'Invalid redirect value. Use "follow" or "manual". To use "error", enable the fetch_redirect_error compatibility flag.',
+        );
+      }
+      sent.push(redirect);
+      return realFetch(target, init);
+    },
+  );
+  return sent;
+}
+
+describe("MCPMiddleware on a runtime that rejects redirect: \"error\" (Cloudflare Workers)", () => {
+  for (const { type, path } of [
+    { type: "http", path: "/mcp" },
+    { type: "sse", path: "/sse" },
+  ] as const) {
+    it(`connects to a ${type} server and injects its tools`, async () => {
+      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+      const sent = stubWorkersFetch();
+      const mcp = await startMcpServer();
+      servers.push(mcp);
+
+      const tools = await listTools(type, `${mcp.origin}${path}`);
+
+      expect(errors).not.toHaveBeenCalled();
+      expect(tools.map((t) => t.name)).toEqual(["mcp__s__echo"]);
+      expect(sent.length).toBeGreaterThan(0);
+      expect(new Set(sent)).toEqual(new Set(["manual"]));
+    });
+  }
+});
+
+describe("MCPMiddleware refuses a 302 from an MCP server", () => {
+  for (const { type, path } of [
+    { type: "http", path: "/mcp" },
+    { type: "sse", path: "/sse" },
+  ] as const) {
+    it(`sends nothing to the 302 target of a ${type} server, and names only the status and origin`, async () => {
+      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+      const target = await startServer((_req, res) => {
+        res.writeHead(200);
+        res.end();
+      });
+      const entry = await startServer((req, res) => {
+        res.writeHead(302, { Location: `${target.origin}${req.url}` });
+        res.end();
+      });
+      servers.push(target, entry);
+      const url = `${entry.origin}${path}?token=secret-query`;
+
+      const tools = await listTools(type, url);
+
+      expect(target.requests).toEqual([]);
+      expect(tools).toEqual([]);
+      const message = loggedErrorMessage(errors);
+      expect(message).toContain(
+        `Refused a 302 redirect from ${entry.origin}:`,
+      );
+      expect(message).not.toContain(path);
+      expect(message).not.toContain("secret-query");
+      expect(message).not.toContain(target.origin);
+    });
+  }
 });
 
 describe("MCPMiddleware refuses every redirect from an MCP server", () => {
@@ -106,16 +257,6 @@ describe("MCPMiddleware refuses every redirect from an MCP server", () => {
     });
     servers.push(target, entry);
     return { entry, target, url: `${entry.origin}${path}` };
-  }
-
-  /** Lists the server's tools through one run; returns the tools injected. */
-  async function listTools(type: "http" | "sse", url: string) {
-    const next = new RecordingAgent();
-    const middleware = new MCPMiddleware([
-      { type, url, serverId: "s", headers: { "X-Api-Key": "secret-key" } },
-    ]);
-    await firstValueFrom(middleware.run(input, next).pipe(toArray()));
-    return next.runCalls[0].tools;
   }
 
   for (const { type, path } of [
@@ -183,5 +324,63 @@ describe("createTrustedFetch", () => {
       "secret-key",
     ]);
     expect(other.requests).toEqual([]);
+  });
+
+  it("sends every request with redirect: \"manual\", whatever the caller asked for", async () => {
+    const calls: RequestInit[] = [];
+    vi.stubGlobal("fetch", async (_target: unknown, init: RequestInit) => {
+      calls.push(init);
+      return new Response("ok");
+    });
+    const trustedFetch = createTrustedFetch("https://mcp.example");
+
+    for (const redirect of [undefined, "follow", "error", "manual"] as const) {
+      await trustedFetch("https://mcp.example/mcp", { redirect });
+    }
+
+    expect(calls.map((c) => c.redirect)).toEqual([
+      "manual",
+      "manual",
+      "manual",
+      "manual",
+    ]);
+  });
+
+  it("refuses an opaque redirect, naming only the origin", async () => {
+    const opaque = new Response(null);
+    Object.defineProperty(opaque, "type", { value: "opaqueredirect" });
+    Object.defineProperty(opaque, "status", { value: 0 });
+    vi.stubGlobal("fetch", async () => opaque);
+    const trustedFetch = createTrustedFetch("https://mcp.example");
+
+    const error = await trustedFetch(
+      "https://mcp.example/mcp?token=secret",
+    ).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe(
+      "Refused a redirect from https://mcp.example: redirects are not followed; configure the final URL instead",
+    );
+  });
+
+  it("refuses a 3xx, naming only the status and origin", async () => {
+    vi.stubGlobal(
+      "fetch",
+      async () =>
+        new Response(null, {
+          status: 308,
+          headers: { Location: "https://elsewhere.example/x" },
+        }),
+    );
+    const trustedFetch = createTrustedFetch("https://mcp.example");
+
+    await expect(
+      trustedFetch("https://mcp.example/mcp?token=secret"),
+    ).rejects.toThrow(
+      /^Refused a 308 redirect from https:\/\/mcp\.example: redirects are not followed; configure the final URL instead$/,
+    );
   });
 });
