@@ -3,6 +3,7 @@ import { AddressInfo, Socket } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AGUIError, RunAgentInput } from "@ag-ui/core";
 import { HttpAgent } from "../http";
+import { fetchWithoutRedirects } from "../../run/redirects";
 
 interface RecordedRequest {
   method?: string;
@@ -445,6 +446,51 @@ describe("HttpAgent on a runtime whose fetch follows redirects itself", () => {
 
       expect(target.requests).toHaveLength(1);
     });
+  });
+
+  // Untyped config (env, JSON) can carry a non-boolean. Only a literal `true`
+  // opts in; anything else keeps the refusal.
+  describe("with a non-boolean fetchHonorsManualRedirect", () => {
+    const notTrue: unknown[] = ["false", "true", 1, "0", {}];
+
+    for (const value of notTrue) {
+      it(`sends nothing with ${JSON.stringify(value)} from config`, async () => {
+        const { target, entry } = await redirectToAnotherOrigin();
+        vi.stubGlobal("navigator", { product: "ReactNative" });
+        const agent = new HttpAgent({
+          url: `${entry.origin}/run`,
+          headers: credentials,
+          fetch: reactNativeFetch,
+          fetchHonorsManualRedirect: value as boolean,
+        });
+
+        const error = await failure(agent.runAgent({ runId: "r1" }));
+
+        expectNothingReached(target);
+        expect(entry.requests).toHaveLength(0);
+        expect(error).toBeInstanceOf(AGUIError);
+        expect(error.message).toBe(refusedToSend(entry.origin));
+      });
+
+      it(`sends nothing with ${JSON.stringify(value)} passed to fetchWithoutRedirects`, async () => {
+        const { target, entry } = await redirectToAnotherOrigin();
+        vi.stubGlobal("navigator", { product: "ReactNative" });
+
+        const error = await failure(
+          fetchWithoutRedirects(
+            reactNativeFetch,
+            `${entry.origin}/run`,
+            { method: "POST", headers: credentials, body: "{}" },
+            { fetchHonorsManualRedirect: value as boolean },
+          ),
+        );
+
+        expectNothingReached(target);
+        expect(entry.requests).toHaveLength(0);
+        expect(error).toBeInstanceOf(AGUIError);
+        expect(error.message).toBe(refusedToSend(entry.origin));
+      });
+    }
   });
 });
 

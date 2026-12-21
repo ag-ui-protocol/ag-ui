@@ -249,6 +249,48 @@ describe("ADKAgent capability discovery on React Native", () => {
     expect(target.requests).toHaveLength(0);
   });
 
+  // Untyped config (env, JSON) can carry a non-boolean. Only a literal `true`
+  // opts in; anything else keeps the refusal.
+  for (const value of ["false", 1] as unknown[]) {
+    it(`sends nothing with fetchHonorsManualRedirect ${JSON.stringify(value)}`, async () => {
+      const { target, entry } = await redirectToAnotherOrigin();
+      vi.stubGlobal("navigator", { product: "ReactNative" });
+      vi.stubGlobal("fetch", reactNativeFetch);
+      const agent = new ADKAgent({
+        url: `${entry.origin}/agent`,
+        headers: { "X-Api-Key": "test-key" },
+        fetch: reactNativeFetch,
+        fetchHonorsManualRedirect: value as boolean,
+      });
+
+      const error = await failure(agent.getCapabilities());
+
+      expect(error).toBeInstanceOf(AGUIError);
+      expect(error.message).toBe(refusedToSend(entry.origin));
+      expect(entry.requests).toHaveLength(0);
+      expect(target.requests).toHaveLength(0);
+    });
+
+    it(`sends nothing with fetchHonorsManualRedirect ${JSON.stringify(value)} set after construction`, async () => {
+      const { target, entry } = await redirectToAnotherOrigin();
+      vi.stubGlobal("navigator", { product: "ReactNative" });
+      vi.stubGlobal("fetch", reactNativeFetch);
+      const agent = new ADKAgent({
+        url: `${entry.origin}/agent`,
+        headers: { "X-Api-Key": "test-key" },
+        fetch: reactNativeFetch,
+      });
+      agent.fetchHonorsManualRedirect = value as boolean;
+
+      const error = await failure(agent.getCapabilities());
+
+      expect(error).toBeInstanceOf(AGUIError);
+      expect(error.message).toBe(refusedToSend(entry.origin));
+      expect(entry.requests).toHaveLength(0);
+      expect(target.requests).toHaveLength(0);
+    });
+  }
+
   it("reads capabilities that are not redirected with the opt-in", async () => {
     const entry = await startServer((_req, res) => sendCapabilities(res));
     servers.push(entry);
