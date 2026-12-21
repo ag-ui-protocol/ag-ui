@@ -29,6 +29,7 @@ const load = (file: string) =>
 const publishWorkflow = load("publish-release.yml");
 const prepareWorkflow = load("prepare-release.yml");
 const previewWorkflow = load("publish-python-preview.yml");
+const e2eWorkflow = load("dojo-e2e.yml");
 
 const stepsUsing = (job: any, action: string): any[] =>
   job.steps.filter((s: any) => String(s.uses ?? "").startsWith(`${action}@`));
@@ -185,6 +186,35 @@ test("the preview's pip instructions take only the preview package from TestPyPI
     "pip install ag-ui-protocol==0.0.0.dev1",
   ]);
   assert.doesNotMatch(comments[0].body, /--extra-index-url/);
+});
+
+// -------------------------------------------------------------- e2e
+
+test("the e2e jobs run the langroid lane on a mock key and hold no model key", () => {
+  assert.equal(
+    JSON.stringify(e2eWorkflow.jobs).match(
+      /secrets\.\w+|secrets\[|toJSON\(secrets/i,
+    )?.[0],
+    undefined,
+  );
+  const job: any = Object.values(e2eWorkflow.jobs).find((j: any) =>
+    j.steps?.some((s: any) => s.name === "write langroid env files"),
+  );
+  const step = stepNamed(job, "write langroid env files");
+  withSandbox((dir, bin) => {
+    const cwd = join(dir, step["working-directory"]);
+    mkdirSync(cwd, { recursive: true });
+    const run = runStep(
+      step,
+      { secrets: { OPENAI_API_KEY: "sk-from-secrets" } },
+      { workflow: e2eWorkflow, job, bin, cwd: dir },
+    );
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(
+      readFileSync(join(cwd, ".env"), "utf8"),
+      "OPENAI_API_KEY=sk-mock\n",
+    );
+  });
 });
 
 // ------------------------------------------------------------- caches
