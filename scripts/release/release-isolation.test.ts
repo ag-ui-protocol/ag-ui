@@ -244,6 +244,16 @@ test("the Maven publish job starts from a cold dependency cache", () => {
   assert.equal(java[0].with["gpg-passphrase"], "MAVEN_GPG_PASSPHRASE");
 });
 
+test("no release job restores or saves a Maven cache", () => {
+  let checked = 0;
+  for (const [name, job] of Object.entries<any>(publishWorkflow.jobs))
+    for (const step of stepsUsing(job, "actions/setup-java")) {
+      assert.equal(step.with.cache, undefined, name);
+      checked++;
+    }
+  assert.ok(checked >= 2);
+});
+
 // ----------------------------------------------------- NuGet signing
 
 test("the NuGet signing tool is installed at an exact version", () => {
@@ -589,6 +599,80 @@ for (const [mode, { step: name, tag, build }] of Object.entries(PUBLISH_NPM)) {
     });
   });
 }
+
+test("a conflict counts as published only when npm has the version", () => {
+  const { step: name, build } = PUBLISH_NPM.stable;
+  const job = publishWorkflow.jobs.publish;
+  // One visibility attempt, so the failing case does not wait.
+  const workflow = {
+    ...publishWorkflow,
+    env: { ...publishWorkflow.env, NPM_VISIBILITY_ATTEMPTS: "1" },
+  };
+  const publish = (error: string, visible: string) =>
+    withNpmPackage((s) => {
+      writeTarball(s.dir, join(s.tarballs, DEMO_TARBALL), DEMO);
+      fakeTool(
+        s.dir,
+        s.bin,
+        "npx",
+        `console.error(${JSON.stringify(error)}); process.exit(1);`,
+      );
+      fakeTool(
+        s.dir,
+        s.bin,
+        "npm",
+        `process.stdout.write(${JSON.stringify(visible)});`,
+      );
+      const githubEnv = join(s.dir, "github-env");
+      writeFileSync(githubEnv, "");
+      const run = runStep(
+        stepNamed(job, name),
+        { needs: { build: { outputs: build } } },
+        {
+          workflow,
+          job,
+          bin: s.bin,
+          cwd: s.dir,
+          runnerTemp: s.runnerTemp,
+          env: { GITHUB_ENV: githubEnv },
+        },
+      );
+      return {
+        skipped: /::notice::SKIPPED \(already published\)/.test(run.stdout),
+        failed: readFileSync(githubEnv, "utf8") === "TS_PUBLISH_FAILED=true\n",
+      };
+    });
+  const conflict = "npm error code E409\nnpm error Failed to save packument.";
+  const published = { skipped: true, failed: false };
+  const failed = { skipped: false, failed: true };
+  assert.deepEqual(publish(conflict, ""), failed);
+  assert.deepEqual(publish(conflict, "0.9.0\n"), failed);
+  assert.deepEqual(publish(conflict, `${DEMO.version}\n`), published);
+  assert.deepEqual(publish("npm error code E500", `${DEMO.version}\n`), failed);
+});
+
+test("only a release version is published as latest", () => {
+  const job = publishWorkflow.jobs.build;
+  const group = (version: string) => {
+    const packages = JSON.stringify([{ name: "p", version }]);
+    const run = runStep(
+      stepNamed(job, "Group TypeScript packages by dist-tag (stable)"),
+      { steps: { detect_ts: { outputs: { packages } } } },
+      { workflow: publishWorkflow, job },
+    );
+    return run.status === 0 ? Object.keys(JSON.parse(run.stdout)) : "refused";
+  };
+  for (const [version, tags] of [
+    ["1.2.3", ["latest"]],
+    ["1.2.3+build-1", ["latest"]],
+    ["1.2.3-alpha.0", ["alpha"]],
+    ["1.2.3-rc1", ["rc"]],
+    ["1.2.3-beta2.1", ["beta"]],
+    ["1.2.3-0", "refused"],
+    ["1.2.3-latest.1", "refused"],
+  ] as const)
+    assert.deepEqual(group(version), tags, version);
+});
 
 test("the npm publish job installs no dependencies and keeps tarballs out of the checkout", () => {
   const { build, publish } = publishWorkflow.jobs;

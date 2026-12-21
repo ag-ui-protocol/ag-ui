@@ -154,20 +154,22 @@ on:
         type: boolean
 
 concurrency:
-  # Two groups, and nothing is ever cancelled in progress:
-  #   - `release-publish`: every stable publish (push to main, or mode=stable),
-  #     plus any prerelease dispatched on main. A main prerelease therefore never
-  #     runs at the same time as a stable publish from main.
-  #   - `release-publish-prerelease`: every prerelease from any other ref (the
-  #     canary/* refs canary.yml dispatches on). One group for all branches, so
-  #     two canaries never publish at the same time and race on the shared
-  #     registry dist-tags.
-  # A canary that waits for a deployment approval holds only the prerelease
-  # group, so it can never block or cancel a stable publish. While it holds that
-  # group, GitHub keeps at most one more prerelease pending and cancels an older
-  # pending one when a newer one arrives. canary.yml waits on its own run id (not
-  # on this group), so a cancelled run fails that canary job visibly.
-  group: ${{ inputs.mode == 'prerelease' && github.ref != 'refs/heads/main' && 'release-publish-prerelease' || 'release-publish' }}
+  # Nothing is ever cancelled in progress. But GitHub keeps one pending run per
+  # group and cancels it when a newer one arrives, and a cancelled pending run
+  # tells nobody. So a run shares a group only with runs that can replace it:
+  #   - `release-publish`: stable publishes from main. A newer one detects and
+  #     publishes whatever a replaced one would have.
+  #   - `release-publish-prerelease`: every prerelease, from any ref, so two
+  #     canaries never publish at the same time and race on the shared registry
+  #     dist-tags. canary.yml waits on its own run id (not on this group), so a
+  #     cancelled run fails that canary job visibly. A canary that waits for a
+  #     deployment approval holds only this group.
+  #   - one group per run for the rest, which publish nothing: dry runs, and
+  #     stable dispatches from another branch.
+  group: >-
+    ${{ inputs.dry_run != true && inputs.mode == 'prerelease' && 'release-publish-prerelease' ||
+    inputs.dry_run != true && github.ref == 'refs/heads/main' && 'release-publish' ||
+    format('release-publish-none-{0}', github.run_id) }}
   cancel-in-progress: false
 
 env:
@@ -540,14 +542,21 @@ jobs:
         run: |
           echo "$TS_PACKAGES" > /tmp/ts-packages.json
           python3 <<'PYEOF' > /tmp/ts-groups.json
-          import json, re
+          import json, re, sys
           packages = json.load(open('/tmp/ts-packages.json'))
           groups = {}
           for pkg in packages:
               v = pkg['version']
-              # Prerelease → dist-tag is the preid (e.g. "1.2.3-alpha.0" → alpha)
-              m = re.match(r'^\d+\.\d+\.\d+-([a-zA-Z]+)(?:[.\-].*)?$', v)
-              tag = m.group(1) if m else 'latest'
+              # Prerelease → dist-tag is the letters that start the preid
+              # ("1.2.3-alpha.0" → alpha, "1.2.3-rc1" → rc). Never `latest`:
+              # a prerelease with no usable tag stops the release here.
+              _, dash, preid = v.split('+')[0].partition('-')
+              m = re.match(r'[a-zA-Z]+', preid)
+              tag = m.group(0) if m else ''
+              if not dash:
+                  tag = 'latest'
+              elif tag in ('', 'latest'):
+                  sys.exit(f"::error::No npm dist-tag for prerelease {pkg['name']}@{v}")
               groups.setdefault(tag, []).append(pkg['name'])
           print(json.dumps(groups))
           PYEOF
@@ -607,7 +616,7 @@ jobs:
         with:
           java-version: "17"
           distribution: "temurin"
-          cache: maven
+          # No `cache:` — this job also packs the npm tarballs.
 
       - name: Build, test, and check Java release artifacts (stable)
         if: steps.meta.outputs.mode == 'stable' && steps.detect_java.outputs.count != '0'
@@ -1028,7 +1037,24 @@ jobs:
               PUBLISH_LOG=$(mktemp)
               echo "Publishing tarball ${TARBALL_NAME}... (output buffered until command completes)"
               if (cd "$PKG_PATH" && npx --yes npm@11.15.0 publish "$TARBALL" --tag "$TAG" --access public --provenance --ignore-scripts) >"$PUBLISH_LOG" 2>&1; then
-                cat "$PUBLISH_LOG"
+                OUTCOME="PUBLISHED"
+              # Possible "already published". npm 11 surfaces this in several
+              # shapes depending on the registry edge: the legacy
+              # `EPUBLISHCONFLICT` error code, the human-readable "cannot
+              # publish over the previously published versions" message, an
+              # HTTP `E409` conflict, or a `403 Forbidden` paired with the
+              # cannot-publish-over wording. It is benign on retry, because the
+              # version is immutable on npm, but npm also answers E409 when it
+              # did NOT store the version, so the check below must find it.
+              # Do NOT widen this in the CANARY publish loop: canary versions
+              # are unique per run, so a conflict there is a real bug.
+              elif grep -qiE "EPUBLISHCONFLICT|E409|cannot publish over|previously published|you cannot publish over the previously published versions|403 Forbidden.*cannot publish over" "$PUBLISH_LOG"; then
+                OUTCOME="SKIPPED (already published)"
+              else
+                OUTCOME=""
+              fi
+              cat "$PUBLISH_LOG"
+              if [ -n "$OUTCOME" ]; then
                 # Verify publish actually landed on the registry. Catches the
                 # silent-OIDC-fallback failure mode (npm returns 0 but the
                 # version never propagated) and transient registry/CDN issues.
@@ -1053,9 +1079,9 @@ jobs:
                   fi
                 done
                 if [ "$PUBLISH_VERIFIED" -eq 1 ]; then
-                  echo "::notice::PUBLISHED: ${PROJECT}@${PKG_VERSION}"
+                  echo "::notice::${OUTCOME}: ${PROJECT}@${PKG_VERSION}"
                 else
-                  echo "::error::Publish returned 0 but ${PROJECT}@${PKG_VERSION} not visible on registry after ${NPM_VISIBILITY_ATTEMPTS} attempts ($((NPM_VISIBILITY_ATTEMPTS * NPM_VISIBILITY_INTERVAL_SECONDS))s)"
+                  echo "::error::${OUTCOME}, but ${PROJECT}@${PKG_VERSION} not visible on registry after ${NPM_VISIBILITY_ATTEMPTS} attempts ($((NPM_VISIBILITY_ATTEMPTS * NPM_VISIBILITY_INTERVAL_SECONDS))s)"
                   echo "::error::Last npm view stderr (may be empty if npm routed error to stdout):"
                   if [ -s "$VIEW_STDERR" ]; then cat "$VIEW_STDERR"; else echo "  (empty)"; fi
                   echo "::error::Last npm view stdout:"
@@ -1064,23 +1090,8 @@ jobs:
                 fi
                 rm -f "$VIEW_STDERR" "$VIEW_STDOUT"
               else
-                cat "$PUBLISH_LOG"
-                # Benign "already published" detection. npm 11 surfaces this
-                # in several shapes depending on the registry edge: the legacy
-                # `EPUBLISHCONFLICT` error code, the human-readable "cannot
-                # publish over the previously published versions" message, an
-                # HTTP `E409` conflict, or a `403 Forbidden` paired with the
-                # cannot-publish-over wording. Accept all of them as benign
-                # here — the stable loop is allowed to be a no-op on retry
-                # because the version is immutable on npm. Do NOT widen this
-                # in the CANARY publish loop: canary versions are unique per
-                # run, so a conflict there is a real bug.
-                if grep -qiE "EPUBLISHCONFLICT|E409|cannot publish over|previously published|you cannot publish over the previously published versions|403 Forbidden.*cannot publish over" "$PUBLISH_LOG"; then
-                  echo "::notice::SKIPPED (already published): ${PROJECT}@${PKG_VERSION}"
-                else
-                  echo "FAILED (publish): ${PROJECT}"
-                  TS_FAILED="${TS_FAILED} ${PROJECT}"
-                fi
+                echo "FAILED (publish): ${PROJECT}"
+                TS_FAILED="${TS_FAILED} ${PROJECT}"
               fi
               rm -f "$PUBLISH_LOG"
             done
@@ -1894,7 +1905,7 @@ jobs:
           java-version: "17"
           distribution: "temurin"
           # No `cache:` — this job signs and deploys what Maven resolves, so it
-          # downloads dependencies fresh instead of taking the build job's cache.
+          # downloads dependencies fresh instead of restoring a shared cache.
           # Writes ~/.m2/settings.xml with a "central" server whose credentials
           # come from the env vars named below. The id must match the reactor
           # pom's central-publishing-maven-plugin <publishingServerId>.
