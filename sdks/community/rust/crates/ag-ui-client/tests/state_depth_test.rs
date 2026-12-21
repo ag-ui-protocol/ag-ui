@@ -1,9 +1,10 @@
 //! The state that a server's STATE_DELTA patches build may be nested at most
-//! 128 levels deep, the limit that the C++ SDK applies (kMaxJsonDepthLimit) and
-//! that serde_json applies when it parses an event. Cloning, serializing and
-//! dropping a JSON value recurse once per level, so without the limit a few
-//! KB of copies nest the state thousands of levels deep and overflow the
-//! stack: the process aborts, which no caller can catch.
+//! 128 levels deep, the limit that the C++ SDK applies (kMaxJsonDepthLimit).
+//! It bounds recursion; it does not make the state safe for serde_json to
+//! re-parse inside an event, whose own containers count too. Cloning,
+//! serializing and dropping a JSON value recurse once per level, so without
+//! the limit a few KB of copies nest the state thousands of levels deep and
+//! overflow the stack: the process aborts, which no caller can catch.
 //!
 //! Depth counts as in the C++ SDK: 0 for a scalar, 1 for a container that
 //! holds only scalars (or nothing), and so on.

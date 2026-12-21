@@ -28,8 +28,12 @@ pub(crate) const MAX_COPY_BYTES: usize = 16_777_216;
 
 /// Deepest nesting of the state that a server's patches may build: 0 for a
 /// scalar, 1 for a container that holds only scalars, and so on. The same
-/// limit as the C++ SDK's `kMaxJsonDepthLimit`, and as serde_json's when it
-/// parses an event.
+/// limit as the C++ SDK's `kMaxJsonDepthLimit`.
+///
+/// serde_json also stops at 128 levels when it parses, but it counts the
+/// containers around the state too: a state this deep, sent again inside an
+/// event, is deeper than serde_json parses. This limit bounds the recursion
+/// below; it does not make the state safe to re-parse.
 ///
 /// Cloning, serializing, deserializing and dropping a JSON value recurse once
 /// per level. Without this limit, a dozen copies (8.6 KB of STATE_DELTA)
@@ -200,7 +204,9 @@ fn count_values_up_to(value: &JsonValue, limit: usize) -> Option<usize> {
 /// The estimated size of `value` serialized as JSON, if it is at most `limit`,
 /// and `None` if it is more:
 /// - a string: its UTF-8 length + 2;
-/// - a number: 8;
+/// - a number: the length of its JSON text, and at least 8. With serde_json's
+///   `arbitrary_precision` feature, which any crate in an application's build
+///   can turn on, a number keeps all its digits and can be megabytes long;
 /// - true, false and null: 4;
 /// - an array: 2 + 1 per element + the size of each element;
 /// - an object: 2 + for each member, the UTF-8 length of its key + 3 + the
@@ -215,7 +221,9 @@ fn copy_cost_up_to(value: &JsonValue, limit: usize) -> Option<usize> {
     while let Some(value) = pending.pop() {
         match value {
             JsonValue::String(text) => cost = cost.saturating_add(text.len() + 2),
-            JsonValue::Number(_) => cost += 8,
+            JsonValue::Number(number) => {
+                cost = cost.saturating_add(number.to_string().len().max(8));
+            }
             JsonValue::Bool(_) | JsonValue::Null => cost += 4,
             JsonValue::Array(items) => {
                 cost = cost.saturating_add(2 + items.len());
