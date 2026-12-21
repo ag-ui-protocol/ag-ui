@@ -20,12 +20,9 @@ import { tmpdir } from "os";
 import { join } from "path";
 import {
   AfterModelCallEvent,
-  BedrockModel,
-  FileStorage,
   MessageAddedEvent,
   SessionManager,
   Message as StrandsMessage,
-  type ContentBlock,
   type ModelStreamEvent,
   type Plugin,
 } from "@strands-agents/sdk";
@@ -45,7 +42,10 @@ import {
   realStrandsAgent,
   recordingTool,
   ScriptedModel,
+  STORAGES,
+  bedrockRequest,
   snapshotPathOf,
+  type Storage,
 } from "./helpers";
 
 /** One `MessageAddedEvent`, read when it fired. */
@@ -253,6 +253,22 @@ describe("messageIds on native messages", () => {
     ]);
   });
 
+  it("adds no question for content Strands would turn into no message", async () => {
+    const { added, plugin } = recordAdded();
+    const { agent } = appendingAgent([modelTurn.text("Hello.")], {
+      plugins: [plugin],
+    });
+    const malformed = {
+      id: "u1",
+      role: "user",
+      content: { text: "not an AG-UI content list" },
+    } as unknown as Message;
+
+    await collect(agent, minimalRunInput({ messages: [malformed] }));
+
+    expect(added.filter(({ role }) => role === "user")).toEqual([]);
+  });
+
   it("records no id on a prompt built from a tool message", async () => {
     const { added, plugin } = recordAdded();
     const { agent } = appendingAgent([modelTurn.text("It is 42.")], {
@@ -413,38 +429,6 @@ describe("messageIds on native messages", () => {
   });
 });
 
-type Storage = () => ConstructorParameters<typeof SessionManager>[0]["storage"];
-
-const legacyStorage =
-  (dir: string): Storage =>
-  () => ({ snapshot: new FileStorage(dir) });
-
-/**
- * The unified `Storage` backend newer SDKs ship, or undefined where the
- * installed SDK predates it. The specifier is held in a variable so this file
- * still typechecks against an SDK without the subpath.
- */
-async function unifiedStorage(): Promise<
-  ((dir: string) => Storage) | undefined
-> {
-  const specifier = "@strands-agents/sdk/storage";
-  try {
-    const mod = (await import(specifier)) as {
-      LocalFileStorage?: new (dir: string) => unknown;
-    };
-    const LocalFileStorage = mod.LocalFileStorage;
-    if (!LocalFileStorage) return undefined;
-    return (dir) => () => new LocalFileStorage(dir) as never;
-  } catch {
-    return undefined;
-  }
-}
-
-const STORAGES: Array<[string, ((dir: string) => Storage) | undefined]> = [
-  ["legacy snapshot FileStorage", legacyStorage],
-  ["unified LocalFileStorage", await unifiedStorage()],
-];
-
 /** Two turns of one thread, persisted by a session manager. */
 async function twoPersistedTurns(storage: Storage) {
   const { agent, model } = realStrandsAgent(
@@ -473,22 +457,6 @@ async function twoPersistedTurns(storage: Storage) {
   expectNoRunError(first, "first turn");
   expectNoRunError(second, "second turn");
   return { first, second, model };
-}
-
-/** What the Bedrock Converse formatter would send; no AWS call is made. */
-function bedrockRequest(messages: StrandsMessage[]) {
-  const bedrock = new BedrockModel({
-    modelId: "anthropic.claude-3-haiku-20240307-v1:0",
-    clientConfig: { region: "us-east-1" },
-  });
-  return (
-    bedrock as unknown as {
-      _formatRequest(
-        messages: StrandsMessage[],
-        options: object,
-      ): { messages: unknown[] };
-    }
-  )._formatRequest(messages, {});
 }
 
 describe.each(STORAGES)("messageIds in %s", (_label, storageFor) => {
@@ -559,19 +527,11 @@ describe("AguiMessageIds", () => {
     expect(messageIdsOf(message)).toEqual(["a"]);
   });
 
-  it("leaves the prompt alone without a prompt id", () => {
-    expect(new AguiMessageIds().addPromptIdTo("hello")).toBe("hello");
-  });
+  it("leaves the prompt's metadata alone without a prompt id", () => {
+    const metadata = { custom: { app: { note: "kept" } } };
 
-  it("leaves a prompt alone that Strands would add no message for", () => {
-    const messageIds = new AguiMessageIds();
-    messageIds.setPromptId("u1");
-    const empty: ContentBlock[] = [];
-    const malformed = { text: "not content" };
-
-    expect(messageIds.addPromptIdTo(empty)).toBe(empty);
-    expect(messageIds.addPromptIdTo(malformed)).toBe(malformed);
-    expect(messageIds.addPromptIdTo(undefined)).toBeUndefined();
+    expect(new AguiMessageIds().addPromptIdTo(metadata)).toBe(metadata);
+    expect(new AguiMessageIds().addPromptIdTo(undefined)).toBeUndefined();
   });
 });
 

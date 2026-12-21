@@ -9,11 +9,9 @@
  * on each assistant message the text messages it streamed as, in stream order.
  */
 
-import {
+import type {
   Message as StrandsMessage,
-  TextBlock,
-  type ContentBlock,
-  type MessageData,
+  MessageData,
 } from "@strands-agents/sdk";
 
 import { AG_UI_MESSAGE_METADATA_KEY } from "./utils";
@@ -33,25 +31,11 @@ export class AguiMessageIds {
     this.promptId = messageId;
   }
 
-  /**
-   * The prompt as a user message carrying the prompt's id, built the way
-   * Strands would build it from `prompt`. Returns `prompt` itself when there is
-   * no id, or when Strands would add no message for it.
-   */
-  addPromptIdTo<Prompt>(prompt: Prompt): Prompt | StrandsMessage[] {
-    if (!this.promptId) return prompt;
-    if (typeof prompt === "string") {
-      return [this.promptMessage([new TextBlock(prompt)], undefined)];
-    }
-    if (!Array.isArray(prompt) || prompt.length === 0) return prompt;
-    const [first, ...rest] = prompt as unknown[];
-    if (first instanceof StrandsMessage) {
-      return [
-        this.promptMessage(first.content, first.metadata),
-        ...(rest as StrandsMessage[]),
-      ];
-    }
-    return [this.promptMessage(prompt as ContentBlock[], undefined)];
+  /** `metadata` with the prompt's id, or `metadata` itself when it has none. */
+  addPromptIdTo(metadata: MessageData["metadata"]): MessageData["metadata"] {
+    return this.promptId
+      ? withAguiMessageIds(metadata, [this.promptId])
+      : metadata;
   }
 
   /** Empties the streamed ids, so the next model message starts its own. */
@@ -66,17 +50,6 @@ export class AguiMessageIds {
    */
   addStreamedId(messageId: string): void {
     if (this.streamedIds.at(-1) !== messageId) this.streamedIds.push(messageId);
-  }
-
-  private promptMessage(
-    content: ContentBlock[],
-    metadata: MessageData["metadata"],
-  ): StrandsMessage {
-    return new StrandsMessage({
-      role: "user",
-      content,
-      metadata: withAguiMessageIds(metadata, [this.promptId!]),
-    });
   }
 
   /** Writes the streamed ids onto the finished model message. */

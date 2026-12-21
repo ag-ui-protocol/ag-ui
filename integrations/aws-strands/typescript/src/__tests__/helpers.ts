@@ -6,8 +6,10 @@
 import {
   Agent as StrandsAgentCore,
   BedrockModel,
+  FileStorage,
   Message as StrandsMessage,
   Model,
+  SessionManager,
   tool,
   type Agent,
   type AgentStreamEvent,
@@ -828,6 +830,63 @@ function stubbedBedrock(
     };
   };
   return { model, requests };
+}
+
+/** The storage a `SessionManager` persists to, built fresh for each agent. */
+export type Storage = () => ConstructorParameters<
+  typeof SessionManager
+>[0]["storage"];
+
+/** The legacy snapshot `FileStorage`, writing under `dir`. */
+export const legacyStorage =
+  (dir: string): Storage =>
+  () => ({ snapshot: new FileStorage(dir) });
+
+/**
+ * The unified `Storage` backend newer SDKs ship, or undefined where the
+ * installed SDK predates it. The specifier is held in a variable so this module
+ * still typechecks against an SDK without the subpath.
+ */
+async function unifiedStorage(): Promise<
+  ((dir: string) => Storage) | undefined
+> {
+  const specifier = "@strands-agents/sdk/storage";
+  try {
+    const mod = (await import(specifier)) as {
+      LocalFileStorage?: new (dir: string) => unknown;
+    };
+    const LocalFileStorage = mod.LocalFileStorage;
+    if (!LocalFileStorage) return undefined;
+    return (dir) => () => new LocalFileStorage(dir) as never;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Both storages, for `describe.each`. The unified one is undefined where the
+ * installed SDK predates it, so a test skips it with `it.skipIf`.
+ */
+export const STORAGES: Array<[string, ((dir: string) => Storage) | undefined]> =
+  [
+    ["legacy snapshot FileStorage", legacyStorage],
+    ["unified LocalFileStorage", await unifiedStorage()],
+  ];
+
+/** What the Bedrock Converse formatter would send; no AWS call is made. */
+export function bedrockRequest(messages: StrandsMessage[]) {
+  const bedrock = new BedrockModel({
+    modelId: "anthropic.claude-3-haiku-20240307-v1:0",
+    clientConfig: { region: "us-east-1" },
+  });
+  return (
+    bedrock as unknown as {
+      _formatRequest(
+        messages: StrandsMessage[],
+        options: object,
+      ): { messages: Array<{ role: string; content: unknown[] }> };
+    }
+  )._formatRequest(messages, {});
 }
 
 /**
