@@ -563,9 +563,10 @@ export class MCPMiddleware extends Middleware {
    * No request follows a redirect, or leaves the server's origin: following
    * one would re-send those headers, and the tool arguments, to the Location
    * URL. Every request goes through a fetch bound to the server's origin that
-   * sends it with `redirect: "error"` (see createTrustedFetch), so a server
-   * behind a redirect fails to connect and must be configured with its final
-   * URL.
+   * sends it with `redirect: "manual"` and throws on any redirect response
+   * (see createTrustedFetch), so a server behind a redirect fails to connect
+   * and must be configured with its final URL. `redirect: "error"` is not
+   * used: Cloudflare Workers rejects it by default.
    *
    * The SSE transport is imported lazily so that `eventsource` — which it
    * pulls in transitively, and which only some consumers ever need — stays out
@@ -577,7 +578,7 @@ export class MCPMiddleware extends Middleware {
   private async connect(serverConfig: MCPClientConfig): Promise<Client> {
     const requestInit: RequestInit = {
       headers: serverConfig.headers,
-      redirect: "error",
+      redirect: "manual",
     };
     const opts = {
       requestInit,
