@@ -86,6 +86,10 @@ It exposes:
 | `/a2ui-fixed-schema`        | A2UI from fixed-layout backend tools           |
 | `/a2ui-recovery`            | A2UI validate-and-retry recovery loop          |
 
+Give an AG-UI client the final URL of a route, with a trailing slash, such as
+`http://localhost:8000/agentic-chat/`. Without the slash the server answers with
+a redirect, which `HttpAgent` from `@ag-ui/client` does not follow.
+
 This is the easiest way to test multiple flows locally. Each route still follows the pattern described below (Strands agent → wrapper → FastAPI).
 
 ## Architecture Overview

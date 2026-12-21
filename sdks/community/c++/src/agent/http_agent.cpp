@@ -236,8 +236,9 @@ void HttpAgent::runAgent(const RunAgentParams& params, AgentSuccessCallback onSu
     // Clear streaming buffers so stale data from any previous run cannot leak into this one
     m_eventHandler->clearBuffers();
 
-    // A run gets a new copy budget (kMaxCopiedJsonNodesPerRun). Only the client
-    // starts one: RUN_STARTED comes from the server, which can send it at will.
+    // A run gets a new copy budget (kMaxCopiedJsonNodesPerRun and kMaxCopyBytes).
+    // Only the client starts one: RUN_STARTED comes from the server, which can
+    // send it at will.
     m_eventHandler->resetCopyBudget();
 
     // Build RunAgentInput with current messages and state

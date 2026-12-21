@@ -149,12 +149,27 @@ export interface LangGraphAgentConfig extends AgentConfig {
    * `headers` / `headerFactory`. The runtime's `agent.headers` writes will be
    * inert — the custom client is responsible for any header injection.
    * If you need per-request header forwarding, omit this field and let the
-   * adapter construct its own client.
+   * adapter construct its own client. Refusing redirects is also up to the
+   * custom client: `fetchHonorsManualRedirect` does not apply to it.
    */
   client?: LangGraphClient;
   deploymentUrl: string;
   langsmithApiKey?: string;
   propertyHeaders?: Record<string, string>;
+  /**
+   * Declares that the fetch the agent's own client sends through does not
+   * follow redirects itself. That is the global fetch, or the one set with
+   * `overrideFetchImplementation` from `@langchain/langgraph-sdk`, or, when
+   * `deploymentUrl` is empty, the in-process fetch a LangGraph server
+   * installs. On a runtime whose fetch ignores `redirect: "manual"` (React
+   * Native, or the whatwg-fetch polyfill), no request to the deployment is
+   * sent unless this is exactly `true`: such a fetch would follow a redirect
+   * and re-send the API key, the other headers and the run input to its
+   * target. Set it only when the installed fetch returns redirects instead of
+   * following them. It does not apply to a `fetch` or a transport object
+   * passed to `client.threads.stream`, which is used as it is.
+   */
+  fetchHonorsManualRedirect?: boolean;
   assistantConfig?: LangGraphConfig;
   agentName?: string;
   graphId: string;
