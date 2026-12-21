@@ -15,11 +15,13 @@
  *
  * NOTE: Same constraint as interrupt-handling.test.ts — LangGraphAgent can't
  * be instantiated in isolation (requires @ag-ui/client protoc). We test the
- * decision logic directly. This MUST stay in sync with agent.ts ~line 455:
- *   if (!forwardedProps?.command?.resume && stateNonSystemCount > inputNonSystemCount)
+ * decision logic directly, using the same resume helpers agent.ts uses
+ * (`aguiResumeEntries`, `legacyCommandResume`) so the two cannot drift:
+ *   if (!hasResume && stateNonSystemCount > inputNonSystemCount)
  */
 
 import { describe, it, expect } from "vitest";
+import { aguiResumeEntries, legacyCommandResume } from "./interrupts";
 
 interface LangGraphPlatformMessage {
   id: string;
@@ -53,12 +55,10 @@ function shouldRegenerate(params: {
     (m) => m.role !== "system",
   ).length;
 
-  // Must match agent.ts:
-  //   const hasResume = aguiResume !== undefined || legacyResume !== undefined;
-  //   if (!hasResume && stateNonSystemCount > inputNonSystemCount)
-  const hasResume = aguiResume !== undefined && aguiResume.length > 0
-    ? true
-    : !!commandResume;
+  // Same decision as agent.ts prepareStream.
+  const hasResume =
+    aguiResumeEntries(aguiResume as any) !== undefined ||
+    legacyCommandResume({ command: { resume: commandResume } }) !== undefined;
   return !hasResume && stateNonSystemCount > inputNonSystemCount;
 }
 
@@ -198,26 +198,26 @@ describe("Resume skips regeneration detection", () => {
     ).toBe(false);
   });
 
-  it("should handle resume = false as falsy (edge case)", () => {
-    // command.resume = false is falsy — should allow regeneration
+  it("treats resume = false as a resume (only null and undefined are no resume)", () => {
+    // A falsy but non-null resume is still an answer to the interrupt.
     expect(
       shouldRegenerate({
         agentStateMessages: threadStateMessages,
         inputMessages: frontendMessages,
         commandResume: false,
       }),
-    ).toBe(true);
+    ).toBe(false);
   });
 
-  it("should handle resume = 0 as falsy (edge case)", () => {
-    // command.resume = 0 is falsy — should allow regeneration
+  it("treats resume = 0 as a resume (only null and undefined are no resume)", () => {
+    // A falsy but non-null resume is still an answer to the interrupt.
     expect(
       shouldRegenerate({
         agentStateMessages: threadStateMessages,
         inputMessages: frontendMessages,
         commandResume: 0,
       }),
-    ).toBe(true);
+    ).toBe(false);
   });
 });
 

@@ -251,6 +251,18 @@ describe("#2173: a resume sends command with a null input", () => {
 
     // The open interrupt is surfaced again instead of being answered with null.
     expect(streamCalls).toHaveLength(0);
+    const events = (agent as any).subscriber.next.mock.calls.map(
+      ([event]: [any]) => event,
+    );
+    const interruptEvent = events.find(
+      (event: any) => event.type === "CUSTOM" && event.name === "on_interrupt",
+    );
+    expect(interruptEvent).toBeDefined();
+    expect(JSON.parse(interruptEvent.value)).toEqual({
+      question: "which time?",
+    });
+    expect(events.at(-1).type).toBe("RUN_FINISHED");
+    expect((agent as any).subscriber.complete).toHaveBeenCalled();
   });
 
   it("still treats a falsy non-null legacy resume as a resume", async () => {

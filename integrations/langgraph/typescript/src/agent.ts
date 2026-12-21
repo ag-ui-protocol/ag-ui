@@ -69,6 +69,7 @@ import {
 } from "@ag-ui/client";
 import {
   langGraphInterruptsToAGUI,
+  aguiResumeEntries,
   buildLgCommandResumeFromAgui,
   legacyCommandResume,
   reconcileLegacyResumeInterrupts,
@@ -901,8 +902,7 @@ export class LangGraphAgent extends AbstractAgent {
     const nodeNameInput = forwardedProps?.nodeName;
     const threadId = inputThreadId ?? randomUUID();
 
-    const aguiResume: ResumeEntry[] | undefined =
-      input.resume && input.resume.length ? input.resume : undefined;
+    const aguiResume = aguiResumeEntries(input.resume);
     const legacyResume = legacyCommandResume(forwardedProps);
 
     if (aguiResume && legacyResume !== undefined) {
