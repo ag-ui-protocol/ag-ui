@@ -1,5 +1,5 @@
 import { Middleware } from "./middleware";
-import { AbstractAgent } from "@/agent";
+import { AbstractAgent } from "@/agent/agent";
 import type { RunAgentInput, BaseEvent } from "@ag-ui/core";
 import { EventType } from "@ag-ui/core";
 import type { Observable } from "rxjs";

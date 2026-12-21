@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Added an opt-in SSE-only stream parser so browser consumers can omit the protobuf decoder. `HttpAgent` accepts `streamParser`; `sseStreamParser` and the `@ag-ui/client/sse` entry never import `@ag-ui/proto`. Default `HttpAgent` behaviour remains auto-detect SSE vs protobuf.
+
+### Breaking changes
+
+None.
+
 ## 1.0.6 — 2026-12-19
 
 - Fixed reducer state leaking across subscriptions; each subscription now starts from the agent's messages on subscribe.

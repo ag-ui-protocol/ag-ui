@@ -1,4 +1,7 @@
 import { Message, ResumeEntry, RunAgentInput, State } from "@ag-ui/core";
+import type { HttpStreamParser } from "@/transform/http-stream";
+
+export type { HttpStreamParser };
 
 /** Normalized debug configuration for the AG-UI agent. */
 export interface ResolvedAgentDebugConfig {
@@ -52,6 +55,12 @@ export interface HttpAgentConfig extends AgentConfig {
   url: string;
   headers?: Record<string, string>;
   fetch?: HttpAgentFetchFn;
+  /**
+   * Parser for the HTTP response body. When omitted, `HttpAgent` from
+   * `@ag-ui/client` auto-detects SSE vs protobuf; `HttpAgent` from
+   * `@ag-ui/client/sse` always uses SSE and never loads `@ag-ui/proto`.
+   */
+  streamParser?: HttpStreamParser;
 }
 
 export interface RunAgentParameters

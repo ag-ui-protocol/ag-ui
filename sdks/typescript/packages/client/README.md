@@ -19,6 +19,7 @@ your application installs rather than a bundled copy.
 ## Features
 
 - 🔗 **HTTP connectivity** – `HttpAgent` for direct server connections with SSE/protobuf support
+- 📦 **SSE-only entry** – `@ag-ui/client/sse` omits the protobuf decoder for SSE-only browser apps
 - 🏗️ **Custom agents** – `AbstractAgent` base class for building your own transport layer
 - 📡 **Event streaming** – Full AG-UI event processing with validation and transformation
 - 🔄 **State management** – Automatic message/state tracking with reactive updates
@@ -41,6 +42,37 @@ const result = await agent.runAgent({
 
 console.log(result.newMessages);
 ```
+
+## SSE-only (no protobuf)
+
+`HttpAgent` from `@ag-ui/client` auto-detects SSE vs protobuf from `Content-Type`,
+which keeps `@ag-ui/proto` on the module graph. Browser apps that only speak SSE
+can import from `@ag-ui/client/sse` instead:
+
+```ts
+import { HttpAgent } from "@ag-ui/client/sse";
+
+const agent = new HttpAgent({
+  url: "https://api.example.com/agent",
+});
+```
+
+That entry defaults to `sseStreamParser` and does not import `@ag-ui/proto` or
+`@ag-ui/encoder`. The default `@ag-ui/client` export is unchanged.
+
+To keep the main `HttpAgent` but skip auto-detect:
+
+```ts
+import { HttpAgent, sseStreamParser } from "@ag-ui/client";
+
+const agent = new HttpAgent({
+  url: "https://api.example.com/agent",
+  streamParser: sseStreamParser,
+});
+```
+
+Importing `HttpAgent` from `@ag-ui/client` still includes the protobuf decoder
+in the bundle. Use `@ag-ui/client/sse` to drop it.
 
 ## Enforcement limits
 
@@ -80,8 +112,8 @@ agent.use(
 
   // Class middleware for filtering tool calls
   new FilterToolCallsMiddleware({
-    allowedToolCalls: ["search", "calculate"]
-  })
+    allowedToolCalls: ["search", "calculate"],
+  }),
 );
 
 await agent.runAgent();
