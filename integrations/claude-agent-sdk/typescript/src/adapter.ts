@@ -355,6 +355,14 @@ export class ClaudeAgentAdapter extends AbstractAgent {
           this.bindings.set(threadId, saved);
           if (recoveryConfig) await recoveryConfig.store.save(threadId, saved);
         }
+        if (runCtx.lastResultData?.isError) {
+          const errorMessage = runCtx.lastResultData.result;
+          throw new Error(
+            typeof errorMessage === "string" && errorMessage
+              ? errorMessage
+              : "SDK run failed",
+          );
+        }
         subscriber.next({
           type: EventType.RUN_FINISHED,
           threadId,
@@ -1281,9 +1289,18 @@ export class ClaudeAgentAdapter extends AbstractAgent {
         // Handle result messages
         else if (message.type === "result") {
           const resultMsg = message as SDKResultMessage;
+          const isError =
+            (resultMsg as { is_error?: boolean }).is_error ?? false;
+          const resultText = (resultMsg as { result?: string }).result;
+          const resultErrors = (resultMsg as { errors?: string[] }).errors;
+          const errorText =
+            resultText ||
+            (Array.isArray(resultErrors) && resultErrors.length > 0
+              ? resultErrors.join("; ")
+              : undefined);
 
           runCtx.lastResultData = {
-            isError: (resultMsg as { is_error?: boolean }).is_error ?? false,
+            isError,
             durationMs: (resultMsg as { duration_ms?: number }).duration_ms,
             durationApiMs: (resultMsg as { duration_api_ms?: number })
               .duration_api_ms,
@@ -1294,10 +1311,10 @@ export class ClaudeAgentAdapter extends AbstractAgent {
               (resultMsg as { usage?: Record<string, unknown> }).usage ?? {},
             structuredOutput: (resultMsg as { structured_output?: unknown })
               .structured_output,
+            ...(isError && errorText ? { result: errorText } : {}),
           };
 
-          const resultText = (resultMsg as { result?: string }).result;
-          if (!hasStreamedText && resultText) {
+          if (!hasStreamedText && resultText && !isError) {
             // With partial streaming disabled, ResultMessage repeats the last
             // complete assistant message. Preserve its canonical identity.
             const lastAssistant = runMessages
