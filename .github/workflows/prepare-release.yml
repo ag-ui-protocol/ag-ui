@@ -169,6 +169,9 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           python-version: ${{ env.PYTHON_VERSION }}
+          # No cache — the lockfiles written here are committed, so uv resolves
+          # them from the registry, not from a cache shared with the test jobs.
+          enable-cache: false
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile

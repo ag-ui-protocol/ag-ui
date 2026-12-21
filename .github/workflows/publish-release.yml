@@ -312,19 +312,9 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           python-version: ${{ env.PYTHON_VERSION }}
-          # The publish job's copy of this step documents the same post-step
-          # failure and turns caching off, because `uv publish` never writes the
-          # cache. Here uv DOES write it — `uv build` runs for every Python
-          # scope — so the cache stays on and we only stop the post step from
-          # treating "nothing to cache" as an error.
-          #
-          # Without this, a scope with no Python packages (every sdk-ts,
-          # integration-*-ts and middleware-* canary) never invokes uv, so the
-          # cache dir is never created and the post step fails the `build` job
-          # after a completely green build. `publish` needs `build`, so it is
-          # skipped and nothing ships — while the logs show every package
-          # building fine.
-          ignore-nothing-to-cache: true
+          # No cache — release builds start cold, as for pnpm below. setup-uv
+          # defaults to `auto`, which shares one cache with the test jobs.
+          enable-cache: false
 
       - name: Setup Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
@@ -1871,7 +1861,8 @@ jobs:
         with:
           java-version: "17"
           distribution: "temurin"
-          cache: maven
+          # No `cache:` — this job signs and deploys what Maven resolves, so it
+          # downloads dependencies fresh instead of taking the build job's cache.
           # Writes ~/.m2/settings.xml with a "central" server whose credentials
           # come from the env vars named below. The id must match the reactor
           # pom's central-publishing-maven-plugin <publishingServerId>.
