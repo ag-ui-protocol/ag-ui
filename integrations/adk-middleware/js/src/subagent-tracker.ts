@@ -157,9 +157,9 @@ export class SubagentTracker {
     return tag ? { subagentRunId: tag } : {};
   }
 
-  /** True while an invocation is open. */
+  /** True while an emitted step or sub-agent invocation is open on the wire. */
   hasOpenInvocations(): boolean {
-    return this.open.size > 0;
+    return this.pipelineEvents && this.open.size > 0;
   }
 
   /** The scope of an event whose author the bridge recognizes, else null. */
