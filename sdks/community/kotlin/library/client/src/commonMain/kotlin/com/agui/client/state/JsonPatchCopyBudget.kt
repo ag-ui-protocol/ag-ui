@@ -39,28 +39,33 @@ internal class JsonPatchCopyBudget {
     private var remaining = MAX_COPIED_JSON_VALUES_PER_RUN
     private var remainingBytes = MAX_COPY_BYTES
 
+    /** Why the budget refused a copy, once it has: every later copy is refused for the same reason. */
+    private var refusal: String? = null
+
     /**
      * Charges a copy of [source] before it is made, counting its values and estimated bytes as the
      * document holds them: a shared subtree counts each time it appears. Throws
      * [JsonPatchApplicationException] if the copy does not fit in either. A refused copy spends the
-     * rest of the budget it went past, so a run cannot make the client walk up to either budget more
-     * than once.
+     * rest of both budgets, so a run cannot make the client walk up to either budget more than once,
+     * and every later copy is refused without a walk of its source.
      */
     fun charge(source: JsonElement) {
+        refusal?.let { throw JsonPatchApplicationException(it) }
         val values = countJsonValues(source, upTo = remaining + 1)
         if (values > remaining) {
-            remaining = 0
-            throw JsonPatchApplicationException(
-                "Copy operations in this run exceed the budget of $MAX_COPIED_JSON_VALUES_PER_RUN copied JSON values"
-            )
+            refuse("Copy operations in this run exceed the budget of $MAX_COPIED_JSON_VALUES_PER_RUN copied JSON values")
         }
         val bytes = estimatedCopyBytes(source, limit = remainingBytes)
-        if (bytes > remainingBytes) {
-            remainingBytes = 0
-            throw JsonPatchApplicationException("JSON Patch copy size budget exceeded")
-        }
+        if (bytes > remainingBytes) refuse("JSON Patch copy size budget exceeded")
         remaining -= values
         remainingBytes -= bytes
+    }
+
+    private fun refuse(message: String): Nothing {
+        remaining = 0
+        remainingBytes = 0
+        refusal = message
+        throw JsonPatchApplicationException(message)
     }
 }
 
@@ -68,7 +73,9 @@ internal class JsonPatchCopyBudget {
  * The estimated serialized size of [root], or some number above [limit] once the estimate passes it:
  * the walk stops there, so it never walks the rest of a value that copies made huge.
  *
- * - A string costs its UTF-8 byte length + 2; a number 8; `true`, `false` and `null` 4 each.
+ * - A string costs its UTF-8 byte length + 2; `true`, `false` and `null` 4 each.
+ * - A number costs the UTF-8 length of its literal, and at least 8. kotlinx.serialization keeps a
+ *   number's literal text and writes it out unchanged, so a long literal is long in every copy.
  * - An array costs 2 + the cost of each element + 1 per element.
  * - An object costs 2 + for each member, the UTF-8 length of its key + 3 + the cost of its value.
  *
@@ -108,7 +115,7 @@ private fun scalarOrOpeningCost(value: JsonElement, limit: Long): Long = when (v
     is JsonPrimitive -> when {
         value.isString -> utf8Length(value.content, limit) + 2
         value.booleanOrNull != null -> 4
-        else -> 8
+        else -> maxOf(8L, utf8Length(value.content, limit))
     }
 }
 
