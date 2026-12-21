@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Runs follow `@ag-ui/client`'s React Native rule: on React Native, and wherever the whatwg-fetch polyfill is installed, a request is refused before it is sent unless the agent has a `fetch` that does not follow redirects and `fetchHonorsManualRedirect: true` (inherited from `HttpAgentConfig`). See the `@ag-ui/client` changelog.
+- Runs follow `@ag-ui/client`'s React Native rule: on React Native, and wherever the whatwg-fetch polyfill is installed, a request is refused before it is sent unless the agent has a `fetch` that does not follow redirects and `fetchHonorsManualRedirect: true` (inherited from `HttpAgentConfig`). Only a literal `true` opts in; any other value keeps the refusal. See the `@ag-ui/client` changelog.
 - `getCapabilities()` follows the same rule. Without the opt-in, it still uses the global `fetch`. With `fetchHonorsManualRedirect: true`, it now uses the agent's configured `fetch` (`config.fetch`, or the global `fetch` when none is set), because the opt-in describes that `fetch`.
 
 ### Breaking changes

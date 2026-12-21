@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- New `fetchHonorsManualRedirect` option on `OmnaraAgentConfig` (default `false`). Every Omnara API request, including the event stream, goes through the global `fetch`. On React Native, and wherever the whatwg-fetch polyfill is installed, that `fetch` ignores `redirect: "manual"`, so these requests are now refused before they are sent unless this option is `true`. Set it only after you replace the global `fetch` with one that does not follow redirects. An API client passed as the constructor's second argument is used as is. See the `@ag-ui/client` changelog.
+- New `fetchHonorsManualRedirect` option on `OmnaraAgentConfig` (default `false`). Every Omnara API request, including the event stream, goes through the global `fetch`. On React Native, and wherever the whatwg-fetch polyfill is installed, that `fetch` ignores `redirect: "manual"`, so these requests are now refused before they are sent unless this option is `true` (only a literal `true` opts in; any other value keeps the refusal). Set it only after you replace the global `fetch` with one that does not follow redirects. An API client passed as the constructor's second argument is used as is. See the `@ag-ui/client` changelog.
 
 ### Breaking changes
 
