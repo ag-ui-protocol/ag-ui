@@ -39,8 +39,10 @@ injected `HTTPClient` implementations. Explicit headers override the default
 
 A streaming run must return a 2xx status with `Content-Type: text/event-stream`.
 Media type matching ignores case and accepts parameters such as `charset=utf-8`.
-Non-2xx responses throw `ClientError.httpError(statusCode:)`; missing or incorrect
-media types throw `ClientError.invalidResponse`.
+Redirects are not followed; configure the final URL. A 3xx response throws
+`ClientError.redirectRefused(statusCode:origin:)`, other non-2xx responses throw
+`ClientError.httpError(statusCode:)`, and missing or incorrect media types throw
+`ClientError.invalidResponse`.
 
 ### AGUICore
 Protocol types, events, and message definitions.
