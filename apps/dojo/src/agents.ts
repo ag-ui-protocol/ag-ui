@@ -693,7 +693,7 @@ export const agentsIntegrations = {
         },
       ),
       human_in_the_loop: new AWSStrandsAgent({
-        url: `${envVars.awsStrandsUrl}/human-in-the-loop`,
+        url: `${envVars.awsStrandsUrl}/human-in-the-loop/`,
         debug: true,
       }),
     };
@@ -783,7 +783,9 @@ export const agentsIntegrations = {
   },
 
   ag2: async () =>
-    mapAgents((path) => new Ag2Agent({ url: `${envVars.ag2Url}/${path}` }), {
+    // The trailing slash is the mounted demo's own URL; without it the server
+    // answers with a redirect, which the client does not follow.
+    mapAgents((path) => new Ag2Agent({ url: `${envVars.ag2Url}/${path}/` }), {
       agentic_chat: "agentic_chat",
       // The adapter puts the client's context into the prompt, so the
       // plain chat agent serves the generative UI demos.
