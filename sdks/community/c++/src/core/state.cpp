@@ -277,9 +277,9 @@ void StateManager::addToHistory(const nlohmann::json& state) {
     }
 }
 
-void StateManager::applyAdd(const std::string& path, const nlohmann::json& value) {
+void StateManager::applyAdd(const std::string& path, nlohmann::json value) {
     if (path.empty() || path == "/") {
-        m_currentState = value;
+        m_currentState = std::move(value);
         return;
     }
 
@@ -312,24 +312,24 @@ void StateManager::applyAdd(const std::string& path, const nlohmann::json& value
 
     const std::string& lastSegment = segments.back();
     if (current->is_object()) {
-        (*current)[lastSegment] = value;
+        (*current)[lastSegment] = std::move(value);
     } else if (current->is_array()) {
         if (lastSegment == "-") {
-            current->push_back(value);
+            current->push_back(std::move(value));
         } else {
             size_t index = parseArrayIndex(lastSegment, path);
             if (index > current->size()) {
                 throw AgentError(ErrorType::Validation, ErrorCode::ValidationInvalidArgument,
                                  "Array index out of bounds: " + lastSegment);
             }
-            current->insert(current->begin() + index, value);
+            current->insert(current->begin() + index, std::move(value));
         }
     } else {
         throw AgentError(ErrorType::Validation, ErrorCode::ValidationInvalidArgument, "Cannot add to non-object/array");
     }
 }
 
-void StateManager::applyRemove(const std::string& path) {
+nlohmann::json StateManager::applyRemove(const std::string& path) {
     if (path.empty() || path == "/") {
         throw AgentError(ErrorType::Validation, ErrorCode::ValidationInvalidArgument, "Cannot remove root");
     }
@@ -363,23 +363,28 @@ void StateManager::applyRemove(const std::string& path) {
     }
 
     const std::string& lastSegment = segments.back();
+    nlohmann::json removed;
     if (current->is_object()) {
-        if (!current->contains(lastSegment)) {
+        const auto member = current->find(lastSegment);
+        if (member == current->end()) {
             throw AgentError(ErrorType::Validation, ErrorCode::ValidationInvalidArgument,
                              "Key not found: " + lastSegment);
         }
-        current->erase(lastSegment);
+        removed = std::move(*member);
+        current->erase(member);
     } else if (current->is_array()) {
         size_t index = parseArrayIndex(lastSegment, path);
         if (index >= current->size()) {
             throw AgentError(ErrorType::Validation, ErrorCode::ValidationInvalidArgument,
                              "Array index out of bounds: " + lastSegment);
         }
+        removed = std::move((*current)[index]);
         current->erase(current->begin() + index);
     } else {
         throw AgentError(ErrorType::Validation, ErrorCode::ValidationInvalidArgument,
                          "Cannot remove from non-object/array");
     }
+    return removed;
 }
 
 void StateManager::applyReplace(const std::string& path, const nlohmann::json& value) {
@@ -397,14 +402,13 @@ void StateManager::applyReplace(const std::string& path, const nlohmann::json& v
 }
 
 void StateManager::applyMove(const std::string& from, const std::string& path) {
-    const nlohmann::json* sourceValue = getValueAtPath(from);
-    if (sourceValue == nullptr) {
+    if (getValueAtPath(from) == nullptr) {
         throw AgentError(ErrorType::Validation, ErrorCode::ValidationInvalidArgument, "Source path not found: " + from);
     }
 
-    nlohmann::json valueCopy = *sourceValue;
-    applyRemove(from);
-    applyAdd(path, valueCopy);
+    // The value is taken out of "from" and put at "path" without a copy, so a
+    // move does not cost time in the size of the value it moves.
+    applyAdd(path, applyRemove(from));
 }
 
 void StateManager::applyCopy(const std::string& from, const std::string& path) {
@@ -413,12 +417,11 @@ void StateManager::applyCopy(const std::string& from, const std::string& path) {
         throw AgentError(ErrorType::Validation, ErrorCode::ValidationInvalidArgument, "Source path not found: " + from);
     }
 
-    // Copied first, as in applyMove. When "from" is an ancestor of "path",
-    // applyAdd creates the missing objects along the path inside the source.
-    // The copy holds the source as it was before the operation, and applyAdd
-    // never copies a value that aliases the document it writes into.
-    nlohmann::json valueCopy = *sourceValue;
-    applyAdd(path, valueCopy);
+    // applyAdd takes its copy of the source when it is called, before it
+    // walks "path". When "from" is an ancestor of "path", applyAdd creates
+    // the missing objects along the path inside the source; the copy holds
+    // the source as it was before the operation.
+    applyAdd(path, *sourceValue);
 }
 
 void StateManager::applyTest(const std::string& path, const nlohmann::json& value) {

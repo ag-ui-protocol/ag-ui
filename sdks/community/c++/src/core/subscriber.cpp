@@ -90,10 +90,15 @@ auto withPatchErrorMapping(Step&& step) -> decltype(step()) {
 // deepen the document where it writes: the levels of its path are checked
 // before it is applied, and the written value plus those levels after.
 //
-// The depth limit does not bound the size. Each operation costs time linear in
-// the size of the value it handles: add, replace and test take theirs from the
-// patch, and a move rewrites a value the document already holds, but a copy
-// writes as many nodes as its source holds and so can double the document.
+// A move takes its value out of "from", so where "path" is no deeper than
+// "from" it cannot deepen a document that was within the limit, and the value
+// it moves is not measured. A document that was already past the limit is
+// caught by the check of the whole document when the patch ends.
+//
+// The depth limit does not bound the size. Add, replace and test cost time
+// linear in the size of the value they take from the patch. A move does not
+// copy its value, and measures it only when "path" is deeper than "from". A
+// copy writes as many nodes as its source holds and so can double the document.
 // The nodes that copies write are added to `copiedNodes`, which the caller
 // keeps for the whole run, and the patch is rejected once that total passes
 // kMaxCopiedJsonNodesPerRun.
@@ -123,7 +128,8 @@ nlohmann::json applyPatchWithDepthLimit(const nlohmann::json& document, const nl
         }
 
         withPatchErrorMapping([&] { stateManager.applyPatchOp(op); });
-        if (!writesValue) {
+        const bool movesNoDeeper = op.op == PatchOperation::Move && levels <= patchPathLevels(op.from);
+        if (!writesValue || movesNoDeeper) {
             continue;
         }
 

@@ -1172,8 +1172,9 @@ static constexpr size_t kLargeDocKeys = 10000;
 // Number of operations in one large delta.
 static constexpr size_t kLargeDeltaOps = 2000;
 // A delta of kLargeDeltaOps cheap operations must cost less than this many
-// times a delta of one operation on the same document. When each operation
-// copies or walks the whole document, the ratio is near kLargeDeltaOps.
+// times a delta of one or two operations on the same document. When each
+// operation copies or walks the whole document, the ratio is near
+// kLargeDeltaOps.
 static constexpr double kMaxLargeDeltaCostRatio = 20.0;
 
 static nlohmann::json largeDocument() {
@@ -1206,25 +1207,74 @@ static nlohmann::json toPatchJson(const std::vector<JsonPatchOp>& ops) {
     return patch;
 }
 
+// One STATE_DELTA event with the operations @p ops.
+static std::unique_ptr<StateDeltaEvent> stateDeltaOf(const std::vector<JsonPatchOp>& ops) {
+    auto event = std::make_unique<StateDeltaEvent>();
+    event->delta = toPatchJson(ops);
+    return event;
+}
+
 using Nanoseconds = std::chrono::nanoseconds::rep;
+
+// Fastest of three runs of @p timedRun, which returns the time it measured.
+template <typename TimedRun>
+static Nanoseconds fastestOfThree(TimedRun timedRun) {
+    Nanoseconds fastest = std::numeric_limits<Nanoseconds>::max();
+    for (int run = 0; run < 3; ++run) {
+        fastest = std::min(fastest, timedRun());
+    }
+    return fastest;
+}
+
+// How long @p handler takes to handle @p event.
+static Nanoseconds timeHandleEvent(EventHandler& handler, std::unique_ptr<Event> event) {
+    const auto start = std::chrono::steady_clock::now();
+    handler.handleEvent(std::move(event));
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+}
+
+// Fastest of three timed STATE_DELTA events that apply @p patch to @p state.
+// Only handleEvent is timed; @p check gets the state after each event.
+template <typename Check>
+static Nanoseconds fastestStateDelta(const nlohmann::json& state, const nlohmann::json& patch, Check check) {
+    return fastestOfThree([&] {
+        EventHandler handler({}, state, {});
+        auto event = std::make_unique<StateDeltaEvent>();
+        event->delta = patch;
+        const Nanoseconds elapsed = timeHandleEvent(handler, std::move(event));
+        check(handler.state());
+        return elapsed;
+    });
+}
 
 // Fastest of three timed STATE_DELTA events of @p opCount operations on
 // largeDocument(). Only handleEvent is timed.
 static Nanoseconds fastestLargeStateDelta(size_t opCount) {
-    const nlohmann::json state = largeDocument();
-    const nlohmann::json patch = toPatchJson(counterReplaceOps(opCount));
-    Nanoseconds fastest = std::numeric_limits<Nanoseconds>::max();
-    for (int run = 0; run < 3; ++run) {
-        EventHandler handler({}, state, {});
-        auto event = std::make_unique<StateDeltaEvent>();
-        event->delta = patch;
-        const auto start = std::chrono::steady_clock::now();
-        handler.handleEvent(std::move(event));
-        const auto elapsed = std::chrono::steady_clock::now() - start;
-        EXPECT_EQ(handler.state()["counter"], opCount);
-        fastest = std::min(fastest, std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    return fastestStateDelta(largeDocument(), toPatchJson(counterReplaceOps(opCount)),
+                             [&](const nlohmann::json& state) { EXPECT_EQ(state["counter"], opCount); });
+}
+
+// A patch of @p count moves that take the value of "/a" to "/b" and back:
+// after an even count, the value is in "/a" again.
+static nlohmann::json swapMovesPatch(size_t count) {
+    nlohmann::json patch = nlohmann::json::array();
+    for (size_t i = 0; i < count; ++i) {
+        const bool fromA = i % 2 == 0;
+        patch.push_back({{"op", "move"}, {"from", fromA ? "/a" : "/b"}, {"path", fromA ? "/b" : "/a"}});
     }
-    return fastest;
+    return patch;
+}
+
+// Fastest of three timed STATE_DELTA events of @p opCount (an even number)
+// moves of a member that holds largeDocument(). Only handleEvent is timed.
+static Nanoseconds fastestLargeValueMoves(size_t opCount) {
+    const nlohmann::json state = {{"a", largeDocument()}};
+    return fastestStateDelta(state, swapMovesPatch(opCount), [](const nlohmann::json& after) {
+        EXPECT_EQ(after.size(), 1u);
+        const auto moved = after.find("a");
+        ASSERT_TRUE(moved != after.end());
+        EXPECT_EQ(moved->size(), kLargeDocKeys + 1);
+    });
 }
 
 // Fastest of three timed ACTIVITY_DELTA events of @p opCount operations on an
@@ -1233,40 +1283,47 @@ static Nanoseconds fastestLargeActivityDelta(size_t opCount) {
     const std::vector<JsonPatchOp> ops = counterReplaceOps(opCount);
     Message activity = Message::createWithId("act1", MessageRole::Activity, largeDocument().dump());
     activity.setActivityType("PLAN");
-    Nanoseconds fastest = std::numeric_limits<Nanoseconds>::max();
-    for (int run = 0; run < 3; ++run) {
+    return fastestOfThree([&] {
         EventHandler handler({activity}, nlohmann::json::object(), {});
         auto event = std::make_unique<ActivityDeltaEvent>();
         event->messageId = "act1";
         event->activityType = "PLAN";
         event->patch = ops;
-        const auto start = std::chrono::steady_clock::now();
-        handler.handleEvent(std::move(event));
-        const auto elapsed = std::chrono::steady_clock::now() - start;
+        const Nanoseconds elapsed = timeHandleEvent(handler, std::move(event));
         EXPECT_EQ(nlohmann::json::parse(handler.messages()[0].content())["counter"], opCount);
-        fastest = std::min(fastest, std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
-    }
-    return fastest;
+        return elapsed;
+    });
+}
+
+// Expects the delta of @p manyOps operations, which took @p many, to cost
+// less than kMaxLargeDeltaCostRatio times the delta of @p fewOps, which took
+// @p few, and prints both times.
+static void expectCostRatioBelowLimit(const char* subject, size_t fewOps, Nanoseconds few, size_t manyOps,
+                                      Nanoseconds many) {
+    const double ratio = static_cast<double>(many) / static_cast<double>(std::max<Nanoseconds>(few, 1));
+    std::printf("%s: %zu-op delta %.3f ms, %zu-op delta %.3f ms, ratio %.1f\n", subject, fewOps, few / 1e6, manyOps,
+                many / 1e6, ratio);
+    EXPECT_LT(ratio, kMaxLargeDeltaCostRatio)
+        << fewOps << " ops: " << few << " ns, " << manyOps << " ops: " << many << " ns";
 }
 
 TEST(EventHandlerTest, StateDeltaCostIsLinearInOperationsPlusStateSize) {
     const Nanoseconds one = fastestLargeStateDelta(1);
     const Nanoseconds many = fastestLargeStateDelta(kLargeDeltaOps);
-    const double ratio = static_cast<double>(many) / static_cast<double>(std::max<Nanoseconds>(one, 1));
-    std::printf("STATE_DELTA on ~1 MB state: 1 op %.3f ms, %zu ops %.3f ms, ratio %.1f\n", one / 1e6,
-                kLargeDeltaOps, many / 1e6, ratio);
-    EXPECT_LT(ratio, kMaxLargeDeltaCostRatio)
-        << "1 op: " << one << " ns, " << kLargeDeltaOps << " ops: " << many << " ns";
+    expectCostRatioBelowLimit("STATE_DELTA on ~1 MB state", 1, one, kLargeDeltaOps, many);
 }
 
 TEST(EventHandlerTest, ActivityDeltaCostIsLinearInOperationsPlusContentSize) {
     const Nanoseconds one = fastestLargeActivityDelta(1);
     const Nanoseconds many = fastestLargeActivityDelta(kLargeDeltaOps);
-    const double ratio = static_cast<double>(many) / static_cast<double>(std::max<Nanoseconds>(one, 1));
-    std::printf("ACTIVITY_DELTA on ~1 MB content: 1 op %.3f ms, %zu ops %.3f ms, ratio %.1f\n", one / 1e6,
-                kLargeDeltaOps, many / 1e6, ratio);
-    EXPECT_LT(ratio, kMaxLargeDeltaCostRatio)
-        << "1 op: " << one << " ns, " << kLargeDeltaOps << " ops: " << many << " ns";
+    expectCostRatioBelowLimit("ACTIVITY_DELTA on ~1 MB content", 1, one, kLargeDeltaOps, many);
+}
+
+TEST(EventHandlerTest, StateDeltaMoveCostIsLinearInOperationsPlusStateSize) {
+    // Each move takes a value of about 1 MB from one member to another.
+    const Nanoseconds two = fastestLargeValueMoves(2);
+    const Nanoseconds many = fastestLargeValueMoves(kLargeDeltaOps);
+    expectCostRatioBelowLimit("STATE_DELTA moving a ~1 MB value", 2, two, kLargeDeltaOps, many);
 }
 
 // Depth limit used by the per-operation tests below.
@@ -1436,6 +1493,22 @@ TEST(EventHandlerTest, StateDeltaRejectsOperationPastLimitThatALaterOperationUnd
     }
 }
 
+TEST(EventHandlerTest, StateDeltaRejectsMoveInStateAlreadyPastTheLimit) {
+    // A move whose "path" is no deeper than its "from" cannot deepen the
+    // state, so the value it moves is not measured. A state that was already
+    // past the limit (1 + 8 = 9 levels here) is still rejected after the delta.
+    const nlohmann::json initial = {{"deep", nestedObjectsJson(kSmallDepthLimit)}};
+    EventHandler handler({}, initial, {});
+    handler.setMaxJsonDepth(kSmallDepthLimit);
+    try {
+        handler.handleEvent(stateDeltaOf({fromOp(PatchOperation::Move, "/deep", "/moved")}));
+        ADD_FAILURE() << "delta was accepted";
+    } catch (const AgentError& e) {
+        expectSmallLimitDepthError(e, "Agent state after STATE_DELTA");
+    }
+    EXPECT_EQ(handler.state(), initial);
+}
+
 TEST(EventHandlerTest, StateDeltaMeasuresCopyOfAncestorAsWritten) {
     // Copying the root to "/p/q/r/s/t" creates the objects p..s in the root,
     // but the copy holds the root as it was before the operation: the written
@@ -1509,13 +1582,6 @@ TEST(EventHandlerTest, DeltaRejectsPathPastLimitBeforeApplyingIt) {
         }
         EXPECT_EQ(nlohmann::json::parse(activityHandler.messages()[0].content()), initial);
     }
-}
-
-// One STATE_DELTA event with the operations @p ops.
-static std::unique_ptr<StateDeltaEvent> stateDeltaOf(const std::vector<JsonPatchOp>& ops) {
-    auto event = std::make_unique<StateDeltaEvent>();
-    event->delta = toPatchJson(ops);
-    return event;
 }
 
 TEST(EventHandlerTest, CopyBudgetCountsEveryNodeThatCopiesWrite) {
