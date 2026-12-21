@@ -1645,7 +1645,7 @@ jobs:
           AZURE_KEY_VAULT_URL: ${{ secrets.AZURE_KEY_VAULT_URL }}
           CODE_SIGNING_CERT_NAME: ${{ secrets.CODE_SIGNING_CERT_NAME }}
         run: |
-          dotnet tool install --global NuGetKeyVaultSignTool
+          dotnet tool install --global NuGetKeyVaultSignTool --version 3.2.3
           if ($LASTEXITCODE -ne 0) { throw 'Failed to install NuGetKeyVaultSignTool' }
           $toolsDir = Join-Path $env:USERPROFILE '.dotnet\tools'
           if ($env:PATH -notlike "*$toolsDir*") { $env:PATH = "$toolsDir;$env:PATH" }
@@ -1670,10 +1670,17 @@ jobs:
           }
 
       # Fail the release before publishing if signing was requested but didn't
-      # actually apply (verifies the author signature chains to a trusted root).
+      # actually apply: the author signature must chain to a trusted root AND
+      # come from our own certificate.
       - name: Verify packages are signed
         if: vars.SIGNING_PROVIDER == 'keyvault'
         shell: bash
+        env:
+          # SHA-256 fingerprint of the author certificate (CN="Tawkit, Inc.",
+          # valid until 2027-07-14). Update it when the certificate is renewed;
+          # until then this step stops the release before anything is pushed.
+          # `dotnet nuget verify <published .nupkg> --all` prints the value.
+          SIGNING_CERT_SHA256: AC72E3DF55422D9CEB65A84D4B89D0502215512CE247839F690B6A68F1590331
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -1684,7 +1691,7 @@ jobs:
           fi
           for pkg in "${pkgs[@]}"; do
             echo "Verifying signature: ${pkg}"
-            dotnet nuget verify "${pkg}" --all
+            dotnet nuget verify "${pkg}" --all --certificate-fingerprint "$SIGNING_CERT_SHA256"
           done
 
       - name: NuGet login
