@@ -147,8 +147,8 @@ const ChatContent = () => {
     })  ,
     // Note: In v1, `available` was used to disable this for langgraph integrations.
     // In v2, availability is handled at the agent/backend level.
-    render: ({ args, respond, status }) => {
-      return <StepsFeedback args={args} respond={respond} status={status} />;
+    render: ({ args, respond, status, result }) => {
+      return <StepsFeedback args={args} respond={respond} status={status} result={result} />;
     },
   });
 

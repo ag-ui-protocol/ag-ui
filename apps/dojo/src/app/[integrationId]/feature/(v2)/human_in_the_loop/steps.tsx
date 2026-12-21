@@ -234,9 +234,21 @@ export interface StepsFeedbackProps {
   args: { steps?: Step[] };
   respond?: (result: unknown) => Promise<void>;
   status: string;
+  // The tool result once the call is complete: the JSON the card's own respond() sent.
+  result?: string;
 }
 
-export const StepsFeedback = ({ args, respond, status }: StepsFeedbackProps) => {
+// The decision recorded in a completed call's tool result, or null when there is none to read.
+function recordedDecision(result?: string): { accepted: boolean; steps?: Step[] } | null {
+  try {
+    const value = result ? JSON.parse(result) : null;
+    return value && typeof value.accepted === "boolean" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export const StepsFeedback = ({ args, respond, status, result }: StepsFeedbackProps) => {
   const { theme } = useTheme();
   const [localSteps, setLocalSteps] = useState<Step[]>([]);
   const [accepted, setAccepted] = useState<boolean | null>(null);
@@ -254,7 +266,16 @@ export const StepsFeedback = ({ args, respond, status }: StepsFeedbackProps) => 
     return <></>;
   }
 
-  const steps = Array.isArray(localSteps) && localSteps.length > 0 ? localSteps : args.steps;
+  // Mounted fresh for a completed call, the local state is empty: read the decision from the result.
+  const recorded = status === "complete" ? recordedDecision(result) : null;
+  const confirmed = recorded?.accepted ? (recorded.steps ?? []).map((step) => step.description) : null;
+  const shownAccepted = accepted ?? recorded?.accepted ?? null;
+  const steps =
+    Array.isArray(localSteps) && localSteps.length > 0
+      ? localSteps
+      : confirmed
+        ? args.steps.map((step) => ({ ...step, status: confirmed.includes(step.description) ? "enabled" : "disabled" }) as Step)
+        : args.steps;
   const enabledCount = steps.filter((step: Step) => step.status === "enabled").length;
 
   const handleStepToggle = (index: number) => {
@@ -306,7 +327,7 @@ export const StepsFeedback = ({ args, respond, status }: StepsFeedbackProps) => 
       </div>
 
       {/* Action Buttons - Different logic from InterruptHumanInTheLoop */}
-      {accepted === null && (
+      {shownAccepted === null && (
         <div className="flex justify-center gap-4">
           <ActionButton
             variant="secondary"
@@ -337,11 +358,11 @@ export const StepsFeedback = ({ args, respond, status }: StepsFeedbackProps) => 
       )}
 
       {/* Result State - Unique to StepsFeedback */}
-      {accepted !== null && (
+      {shownAccepted !== null && (
         <div className="flex justify-center">
           <div
             className={`px-6 py-3 rounded-lg font-semibold flex items-center gap-2 ${
-              accepted
+              shownAccepted
                 ? theme === "dark"
                   ? "bg-green-900/30 text-green-300 border border-green-500/30"
                   : "bg-green-50 text-green-700 border border-green-200"
@@ -350,15 +371,15 @@ export const StepsFeedback = ({ args, respond, status }: StepsFeedbackProps) => 
                   : "bg-red-50 text-red-700 border border-red-200"
             }`}
           >
-            <span className="text-lg">{accepted ? "✓" : "✗"}</span>
-            {accepted ? "Accepted" : "Rejected"}
+            <span className="text-lg">{shownAccepted ? "✓" : "✗"}</span>
+            {shownAccepted ? "Accepted" : "Rejected"}
           </div>
         </div>
       )}
 
       <DecorativeElements
         theme={theme}
-        variant={accepted === true ? "success" : accepted === false ? "danger" : "default"}
+        variant={shownAccepted === true ? "success" : shownAccepted === false ? "danger" : "default"}
       />
     </StepContainer>
   );
