@@ -485,6 +485,48 @@ async def test_interrupt_rechecked_after_waiting_at_capacity():
 
 
 @pytest.mark.asyncio
+async def test_confirmation_saved_during_first_capacity_sweep():
+    agent = ADKAgent(
+        adk_agent=Agent(name="test_agent", instruction="Test"),
+        app_name="test_app",
+        user_id="test_user",
+        use_in_memory_services=True,
+        max_concurrent_executions=1,
+        emit_interrupt_outcome=True,
+    )
+    _attach_next_execution(agent)
+    thread = "first-sweep"
+    _, sid = await agent._ensure_session_exists("test_app", "test_user", thread, {})
+    release = asyncio.Event()
+
+    async def previous():
+        await release.wait()
+        await agent._add_pending_confirm_changes(sid, "test_app", "test_user", ["confirm-1"])
+
+    task = asyncio.create_task(previous())
+    key = (thread, "test_user", "test_app")
+    agent._active_executions[key] = ExecutionState(task, thread, asyncio.Queue())
+
+    sweep = agent._cleanup_stale_executions
+
+    async def sweep_after_save():
+        release.set()
+        await asyncio.wait_for(task, timeout=5)
+        await sweep()
+
+    agent._cleanup_stale_executions = sweep_after_save
+    try:
+        request = _make_input(thread_id=thread, run_id="next")
+        events = [event async for event in agent.run(request)]
+        agent._start_background_execution.assert_not_awaited()
+        assert [e.type for e in events] == [EventType.RUN_STARTED, EventType.RUN_ERROR]
+        assert events[-1].code == "INTERRUPT_RESUME_REQUIRED"
+        assert not agent._pending_executions
+    finally:
+        await agent.close()
+
+
+@pytest.mark.asyncio
 async def test_caller_cancellation_during_second_pass_stale_cleanup():
     agent = ADKAgent(
         adk_agent=Agent(name="test_agent", instruction="Test"),

@@ -3436,10 +3436,10 @@ class ADKAgent:
                     logger.debug(f"Waiting for pending execution start for thread {input.thread_id}")
                     await wait_event.wait()
 
-            # If we waited for an earlier execution, recheck fresh session state
-            # while holding the reservation so newly recorded interrupts still
-            # require resume before starting a producer.
-            if waited and self._emit_interrupt_outcome:
+            # Taking the lock or sweeping stale runs can also yield long enough
+            # for a confirmation to be saved. Recheck under the reservation.
+            if self._emit_interrupt_outcome:
+                logger.debug("Rechecking interrupts under reservation (waited for same key=%s)", waited)
                 self._session_manager.stop_session_read_cache(session_cache_token)
                 session_cache_token = self._session_manager.start_session_read_cache()
                 rejection = await self._check_interrupt_resume(input, user_id, app_name=app_name)

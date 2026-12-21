@@ -51,6 +51,15 @@ def reset_session_manager():
     SessionManager.reset_instance()
 
 
+async def _expire_pause(agent):
+    # Pending answers live in session state after the completed slot expires.
+    (paused,) = agent._active_executions.values()
+    assert paused.is_complete
+    paused.start_time -= agent._execution_timeout + 1
+    await agent._cleanup_stale_executions()
+    assert not agent._active_executions
+
+
 class _BusySlot:
     """Occupies the agent's only execution slot with another thread's run."""
 
@@ -186,8 +195,7 @@ def _confirmation_agent(tool):
         ),
         user_id="test_user",
         session_service=InMemorySessionService(),
-        # The paused run itself keeps an execution slot until it is answered.
-        max_concurrent_executions=2,
+        max_concurrent_executions=1,
     )
     return agent, llm
 
@@ -195,7 +203,8 @@ def _confirmation_agent(tool):
 class TestToolConfirmationRetry:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("via", ["tool_message", "resume"])
-    async def test_capacity_failure_then_retry_executes_once(self, via):
+    @pytest.mark.parametrize("refuse_first", [False, True])
+    async def test_capacity_failure_then_retry_executes_once(self, via, refuse_first):
         tool = ConfirmationTool()
         agent, _ = _confirmation_agent(tool)
         thread = f"t-rc-retry-{via}"
@@ -223,10 +232,12 @@ class TestToolConfirmationRetry:
                 resume=[ResumeEntry(interrupt_id=rc_id, status="resolved", payload={"confirmed": True})],
             )
 
-        async with _BusySlot(agent):
-            refused = await collect(agent, run_input(thread, "run-2", **answer))
-        _assert_capacity_error(refused)
-        assert tool.executed == 0
+        if refuse_first:
+            await _expire_pause(agent)
+            async with _BusySlot(agent):
+                refused = await collect(agent, run_input(thread, "run-2", **answer))
+            _assert_capacity_error(refused)
+            assert tool.executed == 0
 
         retry = await collect(agent, run_input(thread, "run-3", **answer))
         _assert_ok(retry)
@@ -239,7 +250,8 @@ class TestToolConfirmationRetry:
 
 class TestFrontendToolResultRetry:
     @pytest.mark.asyncio
-    async def test_capacity_failure_then_retry_resumes_model_once(self):
+    @pytest.mark.parametrize("refuse_first", [False, True])
+    async def test_capacity_failure_then_retry_resumes_model_once(self, refuse_first):
         llm = ScriptedLlm(model="scripted", first_call={"name": "pick_color", "args": {}})
         agent = ADKAgent.from_app(
             App(
@@ -249,8 +261,7 @@ class TestFrontendToolResultRetry:
             ),
             user_id="test_user",
             session_service=InMemorySessionService(),
-            # The paused run itself keeps an execution slot until it is answered.
-            max_concurrent_executions=2,
+            max_concurrent_executions=1,
         )
         tools = [
             AGUITool(name="pick_color", description="Pick a color", parameters={"type": "object", "properties": {}})
@@ -271,10 +282,12 @@ class TestFrontendToolResultRetry:
             ToolMessage(id="t-1", role="tool", tool_call_id=call_id, content='{"color": "blue"}'),
         ]
 
-        async with _BusySlot(agent):
-            refused = await collect(agent, run_input(thread, "run-2", messages, tools=tools))
-        _assert_capacity_error(refused)
-        assert llm.turn_count == 1
+        if refuse_first:
+            await _expire_pause(agent)
+            async with _BusySlot(agent):
+                refused = await collect(agent, run_input(thread, "run-2", messages, tools=tools))
+            _assert_capacity_error(refused)
+            assert llm.turn_count == 1
 
         retry = await collect(agent, run_input(thread, "run-3", messages, tools=tools))
         _assert_ok(retry)
