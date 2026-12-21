@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `CloudflareAgentsHttpAgent` now uses `streamParser` from `HttpAgentConfig` when set; omitted, it still auto-detects SSE vs protobuf.
+
+### Breaking changes
+
+None.
+
 ## 0.2.1 — 2026-12-08
 
 - Adapter now declares `identity.type` via `getCapabilities()`, letting hosts identify the agent framework (e.g. reported as `framework` in CopilotKit usage telemetry).

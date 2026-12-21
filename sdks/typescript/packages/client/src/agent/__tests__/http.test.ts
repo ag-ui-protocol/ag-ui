@@ -69,8 +69,8 @@ describe("HttpAgent", () => {
       messages: agent.messages,
     };
 
-    // Call run method directly, which should call runHttpRequest
-    agent.run(input);
+    // Subscribe so deferred parser selection runs
+    agent.run(input).subscribe({ error: () => {} });
 
     // Verify runHttpRequest was called with a fetch thunk
     expect(runHttpRequest).toHaveBeenCalledWith(expect.any(Function));
@@ -164,7 +164,7 @@ describe("HttpAgent", () => {
     };
 
     // Execute the run function
-    agent.run(input);
+    agent.run(input).subscribe({ error: () => {} });
 
     // Verify that transformHttpEventStream was called with the mock observable and debugLogger
     // When debug is off (default), createDebugLogger returns undefined
@@ -214,7 +214,7 @@ describe("HttpAgent", () => {
     };
 
     // Call run method directly
-    agent.run(input);
+    agent.run(input).subscribe({ error: () => {} });
 
     // Verify runHttpRequest was called with a fetch thunk
     expect(runHttpRequest).toHaveBeenCalledWith(expect.any(Function));
@@ -247,7 +247,7 @@ describe("HttpAgent", () => {
       messages: agent.messages,
     };
 
-    agent.run(input);
+    agent.run(input).subscribe({ error: () => {} });
 
     // Verify runHttpRequest was called with a thunk
     expect(runHttpRequest).toHaveBeenCalledWith(expect.any(Function));

@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Subject, firstValueFrom } from "rxjs";
-import { take } from "rxjs/operators";
+import { Observable, Subject, firstValueFrom, of } from "rxjs";
 import { EventType } from "@ag-ui/core";
 import { HttpEvent, HttpEventType } from "../../run/http-request";
 import { sseStreamParser } from "../sse-http";
@@ -22,13 +21,23 @@ const data = (text: string): HttpEvent => ({
 const sseFrame = (payload: unknown) => `data: ${JSON.stringify(payload)}\n\n`;
 
 describe("sseStreamParser", () => {
-  it("parses SSE JSON events without waiting on protobuf content types", async () => {
-    const source$ = new Subject<HttpEvent>();
-    const event$ = sseStreamParser(source$);
-    const firstEventPromise = firstValueFrom(event$.pipe(take(1)));
+  it.each([
+    "application/vnd.ag-ui.event+proto",
+    "application/vnd.ag-ui.event+proto; charset=utf-8",
+    "application/protobuf",
+    "application/vnd.ag-ui.event-stream",
+  ])("errors on incompatible Content-Type %s instead of completing empty", async (contentType) => {
+    const source$ = of(headers(contentType));
+    const error = await firstValueFrom(sseStreamParser(source$)).catch((err: unknown) => err);
 
-    source$.next(headers("application/vnd.ag-ui.event+proto"));
-    source$.next(
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain(contentType);
+    expect((error as Error).message).toContain("text/event-stream");
+  });
+
+  it("parses SSE JSON events from a synchronous source", async () => {
+    const source$ = of(
+      headers(),
       data(
         sseFrame({
           type: EventType.TEXT_MESSAGE_START,
@@ -38,11 +47,66 @@ describe("sseStreamParser", () => {
       ),
     );
 
-    await expect(firstEventPromise).resolves.toEqual({
+    await expect(firstValueFrom(sseStreamParser(source$))).resolves.toEqual({
       type: EventType.TEXT_MESSAGE_START,
       messageId: "1",
       role: "assistant",
     });
+  });
+
+  it("parses SSE when Content-Type is text/event-stream with charset", async () => {
+    const source$ = of(
+      headers("text/event-stream; charset=utf-8"),
+      data(
+        sseFrame({
+          type: EventType.TEXT_MESSAGE_START,
+          messageId: "1",
+          role: "assistant",
+        }),
+      ),
+    );
+
+    await expect(firstValueFrom(sseStreamParser(source$))).resolves.toMatchObject({
+      type: EventType.TEXT_MESSAGE_START,
+      messageId: "1",
+    });
+  });
+
+  it("parses SSE when Content-Type is omitted", async () => {
+    const source$ = of(
+      {
+        type: HttpEventType.HEADERS,
+        status: 200,
+        headers: new Headers(),
+      } satisfies HttpEvent,
+      data(
+        sseFrame({
+          type: EventType.TEXT_MESSAGE_START,
+          messageId: "1",
+          role: "assistant",
+        }),
+      ),
+    );
+
+    await expect(firstValueFrom(sseStreamParser(source$))).resolves.toMatchObject({
+      type: EventType.TEXT_MESSAGE_START,
+      messageId: "1",
+    });
+  });
+
+  it("unsubscribing tears down the source subscription", () => {
+    let tornDown = false;
+    const source$ = new Observable<HttpEvent>((subscriber) => {
+      subscriber.next(headers());
+      return () => {
+        tornDown = true;
+      };
+    });
+
+    const subscription = sseStreamParser(source$).subscribe();
+    expect(tornDown).toBe(false);
+    subscription.unsubscribe();
+    expect(tornDown).toBe(true);
   });
 
   it("emits error on invalid JSON", async () => {

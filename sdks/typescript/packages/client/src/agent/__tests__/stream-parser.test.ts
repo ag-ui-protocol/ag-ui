@@ -94,42 +94,29 @@ describe("HttpAgent streamParser", () => {
     ]);
   });
 
-  it("SSE HttpAgent uses sseStreamParser even when Content-Type is protobuf", () => {
+  it("SSE HttpAgent errors when Content-Type is protobuf", async () => {
     const source$ = new Subject<HttpEvent>();
     (runHttpRequest as unknown as ReturnType<typeof vi.fn>).mockReturnValue(source$);
 
     const agent = new SseHttpAgent({ url: "https://example.test/agent" });
     expect(agent.streamParser).toBeUndefined();
 
-    const seen: BaseEvent[] = [];
-    let errored: unknown;
-    agent.run(minimalInput()).subscribe({
-      next: (event) => seen.push(event),
-      error: (err) => {
-        errored = err;
-      },
+    const errorPromise = new Promise<unknown>((resolve) => {
+      agent.run(minimalInput()).subscribe({
+        next: () => resolve(new Error("SSE HttpAgent emitted an event for a protobuf response")),
+        error: (err) => resolve(err),
+      });
     });
 
     source$.next(protoHeaders());
-    source$.next(
-      sseData({
-        type: EventType.TEXT_MESSAGE_CONTENT,
-        messageId: "1",
-        delta: "hello",
-      }),
-    );
+    source$.complete();
 
-    expect(errored).toBeUndefined();
-    expect(seen).toEqual([
-      {
-        type: EventType.TEXT_MESSAGE_CONTENT,
-        messageId: "1",
-        delta: "hello",
-      },
-    ]);
+    const error = await errorPromise;
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain("application/vnd.ag-ui.event+proto");
   });
 
-  it("main HttpAgent with sseStreamParser skips protobuf auto-detect", () => {
+  it("main HttpAgent with sseStreamParser errors on protobuf Content-Type", async () => {
     const source$ = new Subject<HttpEvent>();
     (runHttpRequest as unknown as ReturnType<typeof vi.fn>).mockReturnValue(source$);
 
@@ -138,25 +125,65 @@ describe("HttpAgent streamParser", () => {
       streamParser: sseStreamParser,
     });
 
-    const seen: BaseEvent[] = [];
-    agent.run(minimalInput()).subscribe((event) => seen.push(event));
+    const errorPromise = new Promise<unknown>((resolve) => {
+      agent.run(minimalInput()).subscribe({
+        next: () => resolve(new Error("sseStreamParser emitted an event for a protobuf response")),
+        error: (err) => resolve(err),
+      });
+    });
 
     source$.next(protoHeaders());
-    source$.next(
-      sseData({
-        type: EventType.TEXT_MESSAGE_CONTENT,
-        messageId: "1",
-        delta: "via-sse",
-      }),
-    );
+    source$.complete();
 
-    expect(seen).toEqual([
-      {
-        type: EventType.TEXT_MESSAGE_CONTENT,
-        messageId: "1",
-        delta: "via-sse",
-      },
-    ]);
+    const error = await errorPromise;
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain("application/vnd.ag-ui.event+proto");
+  });
+
+  it("does not invoke streamParser until the run is subscribed", () => {
+    const streamParser: HttpStreamParser = vi.fn(() => of());
+    (runHttpRequest as unknown as ReturnType<typeof vi.fn>).mockReturnValue(of(sseHeaders()));
+
+    const agent = new HttpAgent({
+      url: "https://example.test/agent",
+      streamParser,
+    });
+
+    const observable = agent.run(minimalInput());
+    expect(streamParser).not.toHaveBeenCalled();
+    observable.subscribe();
+    expect(streamParser).toHaveBeenCalledTimes(1);
+  });
+
+  it("routes a synchronously throwing streamParser through run lifecycle hooks", async () => {
+    const setupError = new Error("parser setup");
+    const streamParser: HttpStreamParser = () => {
+      throw setupError;
+    };
+    const agent = new HttpAgent({
+      url: "https://example.test/agent",
+      streamParser,
+      fetch: async () => new Response("unused"),
+    });
+    const onRunFailed = vi.fn();
+    const onRunFinalized = vi.fn();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      expect(() => agent.run(minimalInput())).not.toThrow();
+
+      await expect(
+        agent.runAgent({ runId: "r-setup" }, { onRunFailed, onRunFinalized }),
+      ).rejects.toBe(setupError);
+
+      expect(onRunFailed).toHaveBeenCalledTimes(1);
+      expect(onRunFailed.mock.calls[0][0].error).toBe(setupError);
+      await vi.waitFor(() => expect(onRunFinalized).toHaveBeenCalledTimes(1));
+      await expect(agent.detachActiveRun()).resolves.toBeUndefined();
+      expect(consoleError).toHaveBeenCalledWith("Agent execution failed:", setupError);
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 
   it("clone copies streamParser", () => {

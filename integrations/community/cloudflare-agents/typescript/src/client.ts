@@ -9,14 +9,13 @@ import {
   HttpAgent,
   enforceOutgoingInput,
   runHttpRequest,
-  transformHttpEventStream,
   type AgentConfig,
   type BaseEvent,
   type HttpAgentConfig,
   type RunAgentInput,
 } from "@ag-ui/client";
 import type { AgentCapabilities } from "@ag-ui/core";
-import { Observable } from "rxjs";
+import { defer, Observable } from "rxjs";
 import { ABORT_FRAME, EVENT_FRAME, RUN_FRAME, parseFrame, threadUrl } from "./protocol";
 
 export { threadUrl } from "./protocol";
@@ -47,14 +46,17 @@ export class CloudflareAgentsHttpAgent extends HttpAgent {
 
   // `HttpAgent.clone()` keeps the prototype, so clones route by thread too.
   run(input: RunAgentInput): Observable<BaseEvent> {
-    const url = threadUrl(this.url, input.threadId);
-    const events = runHttpRequest(() =>
-      this.fetch(
-        url,
-        this.requestInit(enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries })),
-      ),
-    );
-    return transformHttpEventStream(events, this.debugLogger);
+    return defer(() => {
+      const url = threadUrl(this.url, input.threadId);
+      const events = runHttpRequest(() =>
+        this.fetch(
+          url,
+          this.requestInit(enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries })),
+        ),
+      );
+      const parser = this.resolveStreamParser();
+      return parser(events, this.debugLogger);
+    });
   }
 }
 

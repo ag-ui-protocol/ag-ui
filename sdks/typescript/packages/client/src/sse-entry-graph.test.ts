@@ -74,10 +74,22 @@ function collectGraph(entryFile: string): { files: string[]; externals: string[]
   return { files, externals };
 }
 
+function toPosixPath(filePath: string, sep = path.sep): string {
+  return filePath.split(sep).join("/");
+}
+
 describe("@ag-ui/client/sse module graph", () => {
+  it("normalizes path.relative separators to forward slashes", () => {
+    expect(toPosixPath("agent\\http-agent.ts", "\\")).toBe("agent/http-agent.ts");
+    expect(toPosixPath("transform\\sse-http.ts", "\\")).toBe("transform/sse-http.ts");
+    expect(toPosixPath(path.relative(srcRoot, path.join(srcRoot, "agent", "http-agent.ts")))).toBe(
+      "agent/http-agent.ts",
+    );
+  });
+
   it("does not import @ag-ui/proto, @ag-ui/encoder, or the protobuf HTTP transform", () => {
     const { files, externals } = collectGraph(path.join(srcRoot, "sse.ts"));
-    const relativeFiles = files.map((file) => path.relative(srcRoot, file));
+    const relativeFiles = files.map((file) => toPosixPath(path.relative(srcRoot, file)));
 
     expect(externals).not.toContain("@ag-ui/proto");
     expect(externals).not.toContain("@ag-ui/encoder");

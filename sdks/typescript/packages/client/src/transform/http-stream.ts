@@ -35,78 +35,85 @@ export const parseFramedHttpEventStream = (
     log: DebugLogger | undefined,
     hooks: HttpStreamParserHooks,
   ) => void,
-): Observable<BaseEvent> => {
-  const log = resolveDebugLogger(debugLogger);
-  const eventSubject = new Subject<BaseEvent>();
+): Observable<BaseEvent> =>
+  new Observable((subscriber) => {
+    const log = resolveDebugLogger(debugLogger);
+    const eventSubject = new Subject<BaseEvent>();
 
-  // Buffers events until the parser is chosen. One is enough: the parser is
-  // attached while the HEADERS event is being handled, so that event is all
-  // there is to replay and everything after it is passed through live. Left
-  // unbounded, this retained every chunk of the response — the whole download
-  // held in memory for the life of the run, on a healthy stream as much as on
-  // a failing one.
-  const bufferSubject = new ReplaySubject<HttpEvent>(1);
+    // Buffers events until the parser is chosen. One is enough: the parser is
+    // attached while the HEADERS event is being handled, so that event is all
+    // there is to replay and everything after it is passed through live. Left
+    // unbounded, this retained every chunk of the response — the whole download
+    // held in memory for the life of the run, on a healthy stream as much as on
+    // a failing one.
+    const bufferSubject = new ReplaySubject<HttpEvent>(1);
 
-  // Flag to track whether we've set up the parser
-  let parserInitialized = false;
+    // Flag to track whether we've set up the parser
+    let parserInitialized = false;
 
-  // Erroring the output does not stop the upstream read on its own: the source
-  // subscription owns the teardown that cancels the HTTP reader, so without
-  // releasing it the transport keeps reading and the replay buffer keeps
-  // retaining chunks that nothing will ever consume.
-  //
-  // The parser can fail synchronously from inside subscribe(), before the
-  // handle below exists, so the intent is recorded and acted on as soon as it
-  // does.
-  let sourceSubscription: Subscription | undefined = undefined;
-  let teardownRequested = false;
+    // Erroring the output does not stop the upstream read on its own: the source
+    // subscription owns the teardown that cancels the HTTP reader, so without
+    // releasing it the transport keeps reading and the replay buffer keeps
+    // retaining chunks that nothing will ever consume.
+    //
+    // The parser can fail synchronously from inside subscribe(), before the
+    // handle below exists, so the intent is recorded and acted on as soon as it
+    // does.
+    let sourceSubscription: Subscription | undefined = undefined;
+    let teardownRequested = false;
 
-  const stopReading = () => {
-    teardownRequested = true;
-    sourceSubscription?.unsubscribe();
-  };
+    const stopReading = () => {
+      teardownRequested = true;
+      sourceSubscription?.unsubscribe();
+    };
 
-  const failStream = (err: unknown) => {
-    stopReading();
-    eventSubject.error(err);
-  };
+    const failStream = (err: unknown) => {
+      stopReading();
+      eventSubject.error(err);
+    };
 
-  const finishStream = () => {
-    stopReading();
-    eventSubject.complete();
-  };
+    const finishStream = () => {
+      stopReading();
+      eventSubject.complete();
+    };
 
-  const hooks: HttpStreamParserHooks = { eventSubject, failStream, finishStream };
+    const hooks: HttpStreamParserHooks = { eventSubject, failStream, finishStream };
 
-  // Subscribe to source and buffer events while we determine the content type
-  sourceSubscription = source$.subscribe({
-    next: (event: HttpEvent) => {
-      // Forward event to buffer
-      bufferSubject.next(event);
+    // Attach the output observer before the source starts emitting. A
+    // synchronous source such as `of(headers, data)` would otherwise complete
+    // the Subject before anyone is listening, and unsubscribing the returned
+    // observable would leave the HTTP reader running.
+    const outputSubscription = eventSubject.subscribe(subscriber);
 
-      // If we get headers and haven't initialized a parser yet, check content type
-      if (event.type === HttpEventType.HEADERS && !parserInitialized) {
-        parserInitialized = true;
-        const contentType = event.headers.get("content-type");
-        attachParser(contentType, bufferSubject, log, hooks);
-      } else if (!parserInitialized) {
-        failStream(new Error("No headers event received before data events"));
-      }
-    },
-    error: (err) => {
-      bufferSubject.error(err);
-      failStream(err);
-    },
-    complete: () => {
-      bufferSubject.complete();
-    },
+    sourceSubscription = source$.subscribe({
+      next: (event: HttpEvent) => {
+        bufferSubject.next(event);
+
+        if (event.type === HttpEventType.HEADERS && !parserInitialized) {
+          parserInitialized = true;
+          const contentType = event.headers.get("content-type");
+          attachParser(contentType, bufferSubject, log, hooks);
+        } else if (!parserInitialized) {
+          failStream(new Error("No headers event received before data events"));
+        }
+      },
+      error: (err) => {
+        bufferSubject.error(err);
+        failStream(err);
+      },
+      complete: () => {
+        bufferSubject.complete();
+      },
+    });
+
+    // Covers a parser that failed synchronously while subscribe() was still
+    // running, when there was no handle to release yet.
+    if (teardownRequested) {
+      sourceSubscription.unsubscribe();
+    }
+
+    return () => {
+      outputSubscription.unsubscribe();
+      stopReading();
+    };
   });
-
-  // Covers a parser that failed synchronously while subscribe() was still
-  // running, when there was no handle to release yet.
-  if (teardownRequested) {
-    sourceSubscription.unsubscribe();
-  }
-
-  return eventSubject.asObservable();
-};

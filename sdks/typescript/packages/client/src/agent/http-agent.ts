@@ -6,7 +6,7 @@ import { RunAgentInput, BaseEvent } from "@ag-ui/core";
 import { structuredClone_ } from "@/utils";
 import { sseStreamParser } from "@/transform/sse-http";
 import { type HttpStreamParser } from "@/transform/http-stream";
-import { Observable } from "rxjs";
+import { defer, Observable } from "rxjs";
 import { AgentSubscriber } from "./subscriber";
 
 interface RunHttpAgentConfig extends RunAgentParameters {
@@ -110,22 +110,29 @@ export class HttpAgent extends AbstractAgent {
     return sseStreamParser;
   }
 
+  /**
+   * Parser used for this run: `config.streamParser` if set, otherwise
+   * {@link defaultStreamParser}.
+   */
+  protected resolveStreamParser(): HttpStreamParser {
+    return this.streamParser ?? this.defaultStreamParser();
+  }
+
   run(input: RunAgentInput): Observable<BaseEvent> {
-    // The outgoing half of the enforcement boundary: checked immediately
-    // before transmission. Inside the deferred request thunk — not during
-    // pipeline construction, where a throw would escape the run's catchError
-    // and leave lifecycle callbacks and the completion promise hanging — and
-    // before requestInit, so a subclass overriding the request shape still
-    // transmits enforced input. Unknown material is stripped with a warning;
-    // a malformed known field fails the run before a byte leaves the process.
-    const httpEvents = runHttpRequest(() =>
-      this.fetch(
-        this.url,
-        this.requestInit(enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries })),
-      ),
-    );
-    const parser = this.streamParser ?? this.defaultStreamParser();
-    return parser(httpEvents, this.debugLogger);
+    // Parser selection and the outgoing enforcement check run inside defer so
+    // a synchronous throw is an Observable error. During pipeline construction
+    // those throws would escape catchError, skip onRunFailed/onRunFinalized,
+    // and leave detachActiveRun waiting on an unsettled completion promise.
+    return defer(() => {
+      const httpEvents = runHttpRequest(() =>
+        this.fetch(
+          this.url,
+          this.requestInit(enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries })),
+        ),
+      );
+      const parser = this.resolveStreamParser();
+      return parser(httpEvents, this.debugLogger);
+    });
   }
 
   public clone(): HttpAgent {

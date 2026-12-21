@@ -13,9 +13,20 @@ describe("transformHttpEventStream", () => {
 
     // Create the transform stream
     const event$ = transformHttpEventStream(chunk$);
-
-    // Set up subscription promise for the first event before emitting
-    const firstEventPromise = firstValueFrom(event$.pipe(take(1)));
+    const received: unknown[] = [];
+    let resolveFirst!: (value: unknown) => void;
+    let resolveSecond!: (value: unknown) => void;
+    const firstEventPromise = new Promise<unknown>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const secondEventPromise = new Promise<unknown>((resolve) => {
+      resolveSecond = resolve;
+    });
+    const subscription = event$.subscribe((event) => {
+      received.push(event);
+      if (received.length === 1) resolveFirst(event);
+      if (received.length === 2) resolveSecond(event);
+    });
 
     // Send headers event first
     const headers = new Headers();
@@ -45,9 +56,6 @@ describe("transformHttpEventStream", () => {
       messageId: "1",
     });
 
-    // Set up subscription promise for the second event before emitting
-    const secondEventPromise = firstValueFrom(event$.pipe(take(1)));
-
     // Send second chunk with another complete SSE event
     const secondChunkData = new TextEncoder().encode(
       'data: {"type": "TEXT_MESSAGE_CONTENT", "messageId": "1", "delta": "Hello"}\n\n',
@@ -68,6 +76,7 @@ describe("transformHttpEventStream", () => {
 
     // Complete the stream
     chunk$.complete();
+    subscription.unsubscribe();
   });
 
   it("should handle multiple complete SSE events in a single chunk", async () => {

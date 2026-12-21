@@ -9,6 +9,34 @@ import {
 } from "./http-stream";
 import { parseSSEStream } from "./sse";
 
+const SSE_MEDIA_TYPE = "text/event-stream";
+
+function mediaTypeOf(contentType: string | null): string | null {
+  if (!contentType) return null;
+  return contentType.split(";")[0].trim().toLowerCase();
+}
+
+/**
+ * Protobuf (and other binary AG-UI) responses cannot be read as SSE. Detect
+ * them from Content-Type so the parser errors instead of completing with no
+ * events when the body has no `data:` frames.
+ */
+function isIncompatibleSseContentType(contentType: string | null): boolean {
+  const mediaType = mediaTypeOf(contentType);
+  if (!mediaType || mediaType === SSE_MEDIA_TYPE) return false;
+  return (
+    mediaType.includes("+proto") ||
+    mediaType.includes("protobuf") ||
+    mediaType === "application/vnd.ag-ui.event-stream"
+  );
+}
+
+function incompatibleSseContentTypeError(contentType: string | null): Error {
+  return new Error(
+    `SSE parser cannot decode Content-Type "${contentType ?? ""}". Expected ${SSE_MEDIA_TYPE}.`,
+  );
+}
+
 /**
  * Subscribe to SSE JSON frames and forward objects that carry a string `type`
  * as BaseEvents. Shared by the auto-detect HTTP transform and the SSE-only
@@ -76,6 +104,16 @@ export const sseStreamParser: HttpStreamParser = (
   debugLogger?: DebugLoggerInput,
 ) =>
   parseFramedHttpEventStream(source$, debugLogger, (contentType, buffered$, log, hooks) => {
+    if (isIncompatibleSseContentType(contentType)) {
+      const err = incompatibleSseContentTypeError(contentType);
+      log?.lifecycle("HTTP", "Stream format rejected:", {
+        contentType,
+        parser: "sse",
+        error: String(err),
+      });
+      hooks.failStream(err);
+      return;
+    }
     log?.lifecycle("HTTP", "Stream format detected:", {
       contentType,
       parser: "sse",

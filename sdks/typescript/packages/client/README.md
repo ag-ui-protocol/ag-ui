@@ -58,7 +58,8 @@ const agent = new HttpAgent({
 ```
 
 That entry defaults to `sseStreamParser` and does not import `@ag-ui/proto` or
-`@ag-ui/encoder`. The default `@ag-ui/client` export is unchanged.
+`@ag-ui/encoder`. A protobuf `Content-Type` fails the run rather than completing
+with no events. The default `@ag-ui/client` export is unchanged.
 
 To keep the main `HttpAgent` but skip auto-detect:
 
