@@ -194,9 +194,13 @@ export async function prepareRunInput(
 ): Promise<PreparedRunInput> {
   const seen = seenMessageIds(session.events);
   const persisted = persistedAdkIdentifiers(session.events);
+  // Activity messages describe UI/runtime state and are never persisted to ADK
+  // session history (convertMessage returns undefined), so exclude them here.
   const unseen = input.messages.filter(
     (message) =>
-      !seen.has(message.id) && !isPersistedAdkMessage(message, persisted),
+      message.role !== "activity" &&
+      !seen.has(message.id) &&
+      !isPersistedAdkMessage(message, persisted),
   );
   const resumed = prepareResume(session, input);
   if (resumed && unseen.length > 0) {
