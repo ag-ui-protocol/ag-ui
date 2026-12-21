@@ -162,14 +162,14 @@ jobs:
             ### Install with pip
 
             ```bash
-            pip install \
-              --index-url https://test.pypi.org/simple/ \
-              --extra-index-url https://pypi.org/simple/ \
-              ag-ui-protocol==${{ steps.meta.outputs.version }}
+            # The preview package only, from TestPyPI
+            pip install --no-deps --index-url https://test.pypi.org/simple/ ag-ui-protocol==${{ steps.meta.outputs.version }}
+            # Its dependencies, from PyPI
+            pip install ag-ui-protocol==${{ steps.meta.outputs.version }}
             ```
 
-            > Use `--extra-index-url https://pypi.org/simple/` so pip can resolve
-            > transitive dependencies (pydantic, fastapi, etc.) from real PyPI.
+            > Run both commands, in this order. pip does not rank indexes, so one
+            > command with both would let TestPyPI supply the dependencies too.
 
             ---
             _Commit: ${{ github.event.workflow_run.head_sha }}_

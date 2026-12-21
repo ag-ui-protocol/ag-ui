@@ -172,6 +172,21 @@ test("a bad preview version publishes nothing and is reported on the right pull 
   assert.match(comments[0].body, /Publish Failed/);
 });
 
+test("the preview's pip instructions take only the preview package from TestPyPI", () => {
+  const { comments } = runPreview([
+    pull(42, "a".repeat(40), "contributor/ag-ui"),
+  ]);
+  const commands = comments[0].body
+    .replace(/\\\n\s*/g, " ")
+    .match(/^\s*pip install .*$/gm)
+    .map((c: string) => c.trim());
+  assert.deepEqual(commands, [
+    "pip install --no-deps --index-url https://test.pypi.org/simple/ ag-ui-protocol==0.0.0.dev1",
+    "pip install ag-ui-protocol==0.0.0.dev1",
+  ]);
+  assert.doesNotMatch(comments[0].body, /--extra-index-url/);
+});
+
 // ------------------------------------------------------------- caches
 
 test("no release job restores or saves a uv cache", () => {
