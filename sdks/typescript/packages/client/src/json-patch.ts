@@ -173,14 +173,21 @@ const copySource = (working: unknown, operation: CopyOperation) => {
   }
 };
 
+/** Spends both limits of `budget`, so every later copy of the run is refused. */
+const spendCopyBudget = (budget: CopyBudget) => {
+  budget.remaining = 0;
+  budget.remainingBytes = 0;
+};
+
 /**
  * Checks that `operation` fits what is left of `budget`, charges its bytes,
  * and returns the number of values it will copy into `working`, which the
  * caller charges once the copy is made. Throws before anything is copied when
- * it does not fit, and then spends the rest of the limit that was hit: a
- * refused copy was measured up to the whole of what was left, and without
- * that every later event of the run could make the client measure that far
- * again.
+ * it does not fit, and then spends the whole budget, both limits: a refused
+ * copy was measured up to the whole of what was left, and without that every
+ * later event of the run could make the client measure that far again. With
+ * the value limit spent, a later copy is refused before any of its values are
+ * counted.
  */
 const chargeCopy = (
   working: unknown,
@@ -195,14 +202,14 @@ const chargeCopy = (
   const values = countJsonValuesUpTo(source, budget.remaining);
   if (values > budget.remaining) {
     const left = budget.remaining;
-    budget.remaining = 0;
+    spendCopyBudget(budget);
     throw new Error(
       `JSON Patch operation ${index} copies more than the ${left} JSON values left of this run's copy budget (${MAX_COPIED_JSON_VALUES_PER_RUN} per run)`,
     );
   }
   const bytes = copySizeUpTo(source, budget.remainingBytes);
   if (bytes > budget.remainingBytes) {
-    budget.remainingBytes = 0;
+    spendCopyBudget(budget);
     throw new Error("JSON Patch copy size budget exceeded");
   }
   // Charged here, before the copy is built: it stays charged if the copy

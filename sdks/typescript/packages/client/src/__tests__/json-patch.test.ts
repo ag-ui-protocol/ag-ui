@@ -209,8 +209,9 @@ describe("applyPatchWithinCopyBudget", () => {
       "JSON Patch copy size budget exceeded",
     );
     expect(budget.remainingBytes).toBe(0);
+    // Refused by the spent value limit, which is checked first.
     expect(() => applyPatchWithinCopyBudget(document, [copy("/n", "/m")], budget)).toThrow(
-      "JSON Patch copy size budget exceeded",
+      "copies more than the 0 JSON values left of this run's copy budget",
     );
   });
 
