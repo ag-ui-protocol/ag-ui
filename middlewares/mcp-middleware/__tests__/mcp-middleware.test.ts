@@ -5,6 +5,7 @@ import {
   EventType,
   RunAgentInput,
   Tool,
+  ToolCallResultEvent,
 } from "@ag-ui/client";
 import { Observable, firstValueFrom, toArray } from "rxjs";
 
@@ -46,13 +47,13 @@ import { MCPMiddleware } from "../src/index";
 const THREAD = "t";
 
 function runStarted(runId = "r"): BaseEvent {
-  return { type: EventType.RUN_STARTED, threadId: THREAD, runId } as BaseEvent;
+  return { type: EventType.RUN_STARTED, threadId: THREAD, runId };
 }
 function runFinished(runId = "r"): BaseEvent {
-  return { type: EventType.RUN_FINISHED, threadId: THREAD, runId } as BaseEvent;
+  return { type: EventType.RUN_FINISHED, threadId: THREAD, runId };
 }
 function runError(message = "boom"): BaseEvent {
-  return { type: EventType.RUN_ERROR, message } as BaseEvent;
+  return { type: EventType.RUN_ERROR, message };
 }
 
 /** Streaming events for one assistant tool call. `args` may be split into
@@ -64,20 +65,21 @@ function toolCall(
 ): BaseEvent[] {
   const deltas = Array.isArray(args) ? args : [args];
   return [
-    { type: EventType.TOOL_CALL_START, toolCallId, toolCallName } as BaseEvent,
-    ...deltas.map(
-      (delta) =>
-        ({ type: EventType.TOOL_CALL_ARGS, toolCallId, delta }) as BaseEvent,
-    ),
-    { type: EventType.TOOL_CALL_END, toolCallId } as BaseEvent,
+    { type: EventType.TOOL_CALL_START, toolCallId, toolCallName },
+    ...deltas.map((delta) => ({ type: EventType.TOOL_CALL_ARGS, toolCallId, delta })),
+    { type: EventType.TOOL_CALL_END, toolCallId },
   ];
+}
+
+function isToolCallResult(event: BaseEvent): event is ToolCallResultEvent {
+  return event.type === EventType.TOOL_CALL_RESULT;
 }
 
 function textMessage(messageId: string, text: string): BaseEvent[] {
   return [
-    { type: EventType.TEXT_MESSAGE_START, messageId, role: "assistant" } as BaseEvent,
-    { type: EventType.TEXT_MESSAGE_CONTENT, messageId, delta: text } as BaseEvent,
-    { type: EventType.TEXT_MESSAGE_END, messageId } as BaseEvent,
+    { type: EventType.TEXT_MESSAGE_START, messageId, role: "assistant" },
+    { type: EventType.TEXT_MESSAGE_CONTENT, messageId, delta: text },
+    { type: EventType.TEXT_MESSAGE_END, messageId },
   ];
 }
 
@@ -315,8 +317,8 @@ describe("MCPMiddleware — execution loop", () => {
       name: "weather",
       arguments: { city: "sf" },
     });
-    const result = received.find((e) => e.type === EventType.TOOL_CALL_RESULT);
-    expect((result as unknown as { content: string }).content).toBe("sunny");
+    const result = received.find(isToolCallResult);
+    expect(result?.content).toBe("sunny");
     expect(next.runCalls).toHaveLength(2);
     expect(next.runCalls[1].messages.some((m) => m.role === "tool")).toBe(true);
   });
@@ -420,11 +422,11 @@ describe("MCPMiddleware — execution loop", () => {
     const received = await collectEvents(
       new MCPMiddleware([weatherServer()]).run(createRunAgentInput(), next),
     );
-    const results = received.filter((e) => e.type === EventType.TOOL_CALL_RESULT);
+    const results = received.filter(isToolCallResult);
     expect(results).toHaveLength(2);
-    const contents = results.map((r) => (r as unknown as { content: string }).content);
+    const contents = results.map((r) => r.content);
     expect(contents).toContain("sunny");
-    expect(contents.some((c) => c.includes("Error executing tool weather"))).toBe(true);
+    expect(contents).toContainEqual(expect.stringContaining("Error executing tool weather"));
     expect(next.runCalls).toHaveLength(2); // still looped — failures don't block
   });
 
@@ -440,9 +442,8 @@ describe("MCPMiddleware — execution loop", () => {
     const received = await collectEvents(
       new MCPMiddleware([weatherServer()]).run(createRunAgentInput(), next),
     );
-    const result = received.find((e) => e.type === EventType.TOOL_CALL_RESULT);
-    const content = (result as unknown as { content: string }).content;
-    expect(content).toContain("image");
+    const result = received.find(isToolCallResult);
+    expect(result?.content).toContain("image");
   });
 
   it("stops at maxIterations instead of looping forever", async () => {
@@ -513,6 +514,12 @@ describe("MCPMiddleware — execution loop", () => {
 
 // --- Headers + listTools caching ----------------------------------------------
 describe("MCPMiddleware — headers + caching", () => {
+  /** The options every transport gets: the headers, and no redirects. */
+  const transportOptions = (headers?: Record<string, string>) => ({
+    requestInit: { headers, redirect: "error" },
+    fetch: expect.any(Function),
+  });
+
   it("passes config headers to the streamable HTTP transport", async () => {
     mockListTools.mockResolvedValue({ tools: [{ name: "weather", inputSchema: {} }] });
     const next = new BatchMockAgent([[runStarted(), runFinished()]]);
@@ -530,14 +537,12 @@ describe("MCPMiddleware — headers + caching", () => {
       ]).run(createRunAgentInput(), next),
     );
     expect(httpTransportCalls).toHaveLength(1);
-    expect(httpTransportCalls[0].opts).toEqual({
-      requestInit: {
-        headers: { Authorization: "Bearer abc", "X-Cpki-User-Id": "user-1" },
-      },
-    });
+    expect(httpTransportCalls[0].opts).toEqual(
+      transportOptions({ Authorization: "Bearer abc", "X-Cpki-User-Id": "user-1" }),
+    );
   });
 
-  it("omits transport options when no headers are configured", async () => {
+  it("passes no headers, but still refuses redirects, when none are configured", async () => {
     mockListTools.mockResolvedValue({ tools: [] });
     const next = new BatchMockAgent([[runStarted(), runFinished()]]);
     await collectEvents(
@@ -546,7 +551,7 @@ describe("MCPMiddleware — headers + caching", () => {
       ]).run(createRunAgentInput(), next),
     );
     expect(httpTransportCalls).toHaveLength(1);
-    expect(httpTransportCalls[0].opts).toBeUndefined();
+    expect(httpTransportCalls[0].opts).toEqual(transportOptions());
   });
 
   it("also passes headers to the SSE transport", async () => {
@@ -563,9 +568,7 @@ describe("MCPMiddleware — headers + caching", () => {
       ]).run(createRunAgentInput(), next),
     );
     expect(sseTransportCalls).toHaveLength(1);
-    expect(sseTransportCalls[0].opts).toEqual({
-      requestInit: { headers: { Authorization: "Bearer xyz" } },
-    });
+    expect(sseTransportCalls[0].opts).toEqual(transportOptions({ Authorization: "Bearer xyz" }));
   });
 
   it("lists tools only once per middleware instance, across runs", async () => {
@@ -674,7 +677,7 @@ describe("MCPMiddleware — RUN_FINISHED ordering", () => {
 // the upstream one, declaration and all.
 describe("MCPMiddleware — protocolVersion passthrough", () => {
   function runStartedDeclaring(runId: string, protocolVersion: string): BaseEvent {
-    return { ...runStarted(runId), protocolVersion } as BaseEvent;
+    return { ...runStarted(runId), protocolVersion };
   }
 
   async function runLoop(input: RunAgentInput = createRunAgentInput()) {

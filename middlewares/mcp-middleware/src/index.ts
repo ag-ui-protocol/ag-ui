@@ -14,6 +14,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 // Type-only: erased at compile time, so it never enters the runtime graph.
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { createTrustedFetch } from "./trusted-fetch";
 
 /**
  * MCP Client configuration for HTTP (streamable) transport.
@@ -553,14 +554,18 @@ export class MCPMiddleware extends Middleware {
   /**
    * Open a connected MCP client for a server config. If `headers` is set on
    * the config, they're stamped on every outbound request via the
-   * transport's `requestInit`. This is the seam the runtime uses to forward
-   * per-request auth (e.g. `Authorization: Bearer …`, `X-Cpki-User-Id: …`):
-   * the middleware is constructed per request, so static headers in the
-   * config are effectively per-request.
+   * transport's `requestInit`, on both the streamable HTTP and the SSE
+   * transport (the event stream as well as the POSTs). This is the seam the
+   * runtime uses to forward per-request auth (e.g. `Authorization: Bearer …`,
+   * `X-Cpki-User-Id: …`): the middleware is constructed per request, so
+   * static headers in the config are effectively per-request.
    *
-   * Caveat: for the SSE transport, `requestInit.headers` only applies to
-   * the POST channel — the SSE event stream uses `eventSourceInit`. For
-   * streamable HTTP (the typical case) it covers all traffic.
+   * No request follows a redirect, or leaves the server's origin: following
+   * one would re-send those headers, and the tool arguments, to the Location
+   * URL. Every request goes through a fetch bound to the server's origin that
+   * sends it with `redirect: "error"` (see createTrustedFetch), so a server
+   * behind a redirect fails to connect and must be configured with its final
+   * URL.
    *
    * The SSE transport is imported lazily so that `eventsource` — which it
    * pulls in transitively, and which only some consumers ever need — stays out
@@ -570,9 +575,14 @@ export class MCPMiddleware extends Middleware {
    * async module back and throws.
    */
   private async connect(serverConfig: MCPClientConfig): Promise<Client> {
-    const opts = serverConfig.headers
-      ? { requestInit: { headers: serverConfig.headers } }
-      : undefined;
+    const requestInit: RequestInit = {
+      headers: serverConfig.headers,
+      redirect: "error",
+    };
+    const opts = {
+      requestInit,
+      fetch: createTrustedFetch(new URL(serverConfig.url).origin),
+    };
     let transport: Transport;
     if (serverConfig.type === "sse") {
       const { SSEClientTransport } = await import(
@@ -589,7 +599,15 @@ export class MCPMiddleware extends Middleware {
       name: "ag-ui-mcp-middleware",
       version: "0.0.1",
     });
-    await client.connect(transport);
+    try {
+      await client.connect(transport);
+    } catch (error) {
+      // A transport that failed to start is left open by the SDK: an SSE
+      // event source whose request failed (a refused redirect, a refused
+      // connection) would go on retrying it every few seconds.
+      await safeClose(client);
+      throw error;
+    }
     return client;
   }
 }
