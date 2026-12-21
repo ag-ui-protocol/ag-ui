@@ -1,6 +1,6 @@
 import { createServer, IncomingMessage, Server, ServerResponse } from "node:http";
 import { AddressInfo, Socket } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AGUIError, RunAgentInput } from "@ag-ui/core";
 import { HttpAgent } from "../http";
 
@@ -301,6 +301,104 @@ describe("HttpAgent refuses every redirect", () => {
 
     expect(target.requests).toHaveLength(1);
     expect(target.requests[0].method).toBe("POST");
+  });
+});
+
+/**
+ * React Native's fetch (whatwg-fetch over XMLHttpRequest) ignores
+ * `redirect: "manual"`: the native stack follows the 3xx and, on 307/308,
+ * re-sends the headers and the body to the Location. This fetch does the same.
+ */
+const realFetch = globalThis.fetch;
+const reactNativeFetch = (input: string | URL | Request, init?: RequestInit) =>
+  realFetch(input, { ...init, redirect: "follow" });
+
+describe("HttpAgent on a runtime whose fetch follows redirects itself", () => {
+  const servers: TestServer[] = [];
+
+  afterEach(async () => {
+    vi.unstubAllGlobals();
+    await Promise.all(servers.splice(0).map(stopServer));
+  });
+
+  /** An origin that answers 307 to `target`, and the target that records. */
+  async function redirectToAnotherOrigin() {
+    const target = await startServer((_req, res) => sendSse(res));
+    const entry = await startServer((_req, res) => {
+      res.writeHead(307, { Location: `${target.origin}/collect?sig=SECRET456` });
+      res.end();
+    });
+    servers.push(target, entry);
+    return { target, entry };
+  }
+
+  function expectNothingReached(target: TestServer) {
+    // The credential header and the body, as the target saw them.
+    expect(
+      target.requests.map((r) => ({
+        method: r.method,
+        apiKey: r.headers["x-api-key"],
+        authorization: r.headers.authorization,
+        bodyBytes: r.body.length,
+      })),
+    ).toEqual([]);
+  }
+
+  for (const [runtime, stub] of [
+    [
+      "React Native",
+      () => {
+        vi.stubGlobal("navigator", { product: "ReactNative" });
+        vi.stubGlobal("fetch", (input: string, init?: RequestInit) =>
+          reactNativeFetch(input, init),
+        );
+      },
+    ],
+    [
+      // whatwg-fetch marks the fetch it installs with `polyfill: true`.
+      "the whatwg-fetch polyfill",
+      () =>
+        vi.stubGlobal(
+          "fetch",
+          Object.assign(
+            (input: string, init?: RequestInit) => reactNativeFetch(input, init),
+            { polyfill: true },
+          ),
+        ),
+    ],
+  ] as const) {
+    it(`sends nothing to a redirect target with the default fetch on ${runtime}`, async () => {
+      const { target, entry } = await redirectToAnotherOrigin();
+      stub();
+      const agent = new HttpAgent({
+        url: `${entry.origin}/tenant-SECRET123/run?token=SECRET789`,
+        headers: credentials,
+      });
+
+      const error = await failure(agent.runAgent({ runId: "r1" }));
+
+      expectNothingReached(target);
+      expect(error).toBeInstanceOf(AGUIError);
+      expect(error.message).toContain(entry.origin);
+      expect(error.message).not.toMatch(/SECRET/);
+      expect(error.message).not.toContain(target.origin);
+    });
+  }
+
+  it("sends nothing to a redirect target with a configured fetch on React Native", async () => {
+    const { target, entry } = await redirectToAnotherOrigin();
+    vi.stubGlobal("navigator", { product: "ReactNative" });
+    const agent = new HttpAgent({
+      url: `${entry.origin}/run`,
+      headers: credentials,
+      fetch: reactNativeFetch,
+    });
+
+    const error = await failure(agent.runAgent({ runId: "r1" }));
+
+    expectNothingReached(target);
+    expect(error).toBeInstanceOf(AGUIError);
+    expect(error.message).toContain(entry.origin);
   });
 });
 
