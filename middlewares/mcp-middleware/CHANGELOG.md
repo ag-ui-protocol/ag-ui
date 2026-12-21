@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- MCP requests follow no redirect and stay on the configured server's origin. Every request is sent with `redirect: "manual"`, and a redirect response fails it with an error such as `Refused a 302 redirect from <origin>: redirects are not followed; configure the final URL instead`, so `connect()` fails at once. A request to another origin is refused before it is sent. Configure each server with its final URL.
+- `redirect: "error"` is not used, so the middleware runs on Cloudflare Workers without the `fetch_redirect_error` compatibility flag.
+- Unlike `@ag-ui/client`, the middleware has no React Native check and no `fetchHonorsManualRedirect` option: it runs on the server, where `fetch` honors `redirect: "manual"`.
+
+### Breaking changes
+
+- An MCP server reached through a redirect (http to https, a trailing slash, a moved path) no longer connects. Configure its final URL.
+
 ## 0.0.2 — 2026-09-11
 
 - Lists tools from MCP servers, injects them namespaced as `mcp__{server}__{tool}` (truncated to 64 chars, deduped), and executes tool calls server-side.

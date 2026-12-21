@@ -14,8 +14,9 @@ private val logger = Logger.withTag("StateManager")
  * Provides reactive state management with StateFlow and handles both
  * full state snapshots and incremental JSON Patch deltas.
  *
- * The copy operations of all the deltas a StateManager applies may write 1,000,000 values together;
- * a delta whose copies go past that is rejected. A StateManager sees only server events, so it cannot
+ * The copy operations of all the deltas a StateManager applies may write 1,000,000 values and 16 MiB
+ * of estimated serialized size together; a delta whose copies go past either limit is rejected, and
+ * every later copy is refused too. A StateManager sees only server events, so it cannot
  * tell where a client run starts: a new StateManager starts a new budget.
  * 
  * @property handler Optional callback handler for state change notifications

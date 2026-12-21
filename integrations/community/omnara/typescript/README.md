@@ -100,6 +100,7 @@ A `cancelled` resume entry lets the agent continue: a permission is denied, a qu
 | `user` | required | `{ id, tenant?, name? }` from your auth, or `"anonymous"` for demos; the Omnara actor on everything the adapter sends. |
 | `backendTools` | `[]` | Tools your server runs. |
 | `onError` | `console.error` | Receives absorbed failures and the full upstream error text. |
+| `fetchHonorsManualRedirect` | `false` | Declares that the global `fetch` does not follow redirects. Needed only on React Native or with the whatwg-fetch polyfill: there, `fetch` ignores `redirect: "manual"`, so the adapter refuses to send requests unless this is `true`. Set it only after you replace the global `fetch` with one that returns 3xx responses instead of following them. |
 
 Give exactly one of `profile` and `definition`.
 
