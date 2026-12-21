@@ -38,6 +38,34 @@ from ag_ui.core import (
 from .types import LangroidAgentConfig, ToolBehavior, ToolCallContext, maybe_await
 
 
+def _extract_text_parts(content: List[Any]) -> Optional[str]:
+    text_parts: List[str] = []
+    dropped_types: List[str] = []
+    for block in content:
+        # Parsed 1.0 input carries TextPart models; raw
+        # payloads may still pass dicts or bare strings.
+        if isinstance(block, TextPart):
+            text_parts.append(block.text)
+        elif isinstance(block, str):
+            text_parts.append(block)
+        elif isinstance(block, dict):
+            if "text" in block and block.get("type", "text") == "text":
+                text_parts.append(block["text"])
+            else:
+                dropped_types.append(str(block.get("type", "unknown")))
+        else:
+            dropped_types.append(
+                str(getattr(block, "type", type(block).__name__))
+            )
+    if dropped_types:
+        logger.warning(
+            "Langroid adapter only forwards text content; dropping "
+            f"{len(dropped_types)} non-text content part(s) of type(s): "
+            f"{', '.join(sorted(set(dropped_types)))}"
+        )
+    return " ".join(text_parts) if text_parts else None
+
+
 class LangroidAgent:
     """Langroid Agent wrapper for AG-UI integration.
     
@@ -1078,8 +1106,10 @@ class LangroidAgent:
             if getattr(msg, "role", None) != "tool":
                 break
             content = getattr(msg, "content", None)
-            if content:
-                contents.append(content if isinstance(content, str) else str(content))
+            if isinstance(content, list):
+                content = _extract_text_parts(content)
+            if isinstance(content, str) and content:
+                contents.append(content)
         return "\n".join(reversed(contents))
 
     def _extract_user_message(self, messages: Optional[List[Any]]) -> str:
@@ -1094,31 +1124,8 @@ class LangroidAgent:
                     if isinstance(content, str):
                         return content
                     elif isinstance(content, list):
-                        text_parts: List[str] = []
-                        dropped_types: List[str] = []
-                        for block in content:
-                            # Parsed 1.0 input carries TextPart models; raw
-                            # payloads may still pass dicts or bare strings.
-                            if isinstance(block, TextPart):
-                                text_parts.append(block.text)
-                            elif isinstance(block, str):
-                                text_parts.append(block)
-                            elif isinstance(block, dict):
-                                if "text" in block and block.get("type", "text") == "text":
-                                    text_parts.append(block["text"])
-                                else:
-                                    dropped_types.append(str(block.get("type", "unknown")))
-                            else:
-                                dropped_types.append(
-                                    str(getattr(block, "type", type(block).__name__))
-                                )
-                        if dropped_types:
-                            logger.warning(
-                                "Langroid adapter only forwards text content; dropping "
-                                f"{len(dropped_types)} non-text content part(s) of type(s): "
-                                f"{', '.join(sorted(set(dropped_types)))}"
-                            )
-                        return " ".join(text_parts) if text_parts else "Hello"
+                        text = _extract_text_parts(content)
+                        return text if text is not None else "Hello"
                 return str(msg)
 
         return "Hello"

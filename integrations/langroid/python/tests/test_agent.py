@@ -438,6 +438,29 @@ class TestLangroidAgentPendingToolResult(unittest.TestCase):
 
         self.assertEqual(tracking_agent.last_input, "first\nsecond")
 
+    def test_parsed_tool_content_parts_are_sent_as_text(self):
+        tracking_agent = self._make_tracking_agent()
+        agent = LangroidAgent(agent=tracking_agent, name="test")
+        tool_msg = AgUiToolMessage.model_validate({
+            "id": "tool-msg-1",
+            "role": "tool",
+            "toolCallId": "tc-123",
+            "content": [
+                {"type": "text", "text": "first"},
+                {
+                    "type": "image",
+                    "source": {"type": "url", "value": "https://example.com/cat.png"},
+                },
+                {"type": "text", "text": "second"},
+            ],
+        })
+        input_data = _make_input(messages=[_make_user_message(), tool_msg])
+
+        with self.assertLogs("ag_ui_langroid.agent", level="WARNING") as logs:
+            _collect_events(agent, input_data)
+            self.assertEqual(tracking_agent.last_input, "first second")
+        self.assertTrue(any("image" in line for line in logs.output))
+
 
 class TestLangroidAgentBackendToolDemoCoupling(unittest.TestCase):
     """Characterization tests pinning the hardcoded Dojo-demo backend tool
