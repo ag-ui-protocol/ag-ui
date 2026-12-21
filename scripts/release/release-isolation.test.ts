@@ -335,7 +335,7 @@ test("the preview's pip instructions take only the preview package from TestPyPI
 
 test("the e2e jobs run the langroid lane on a mock key and hold no model key", () => {
   assert.equal(
-    JSON.stringify(e2eWorkflow.jobs).match(
+    JSON.stringify([e2eWorkflow.env, e2eWorkflow.jobs]).match(
       /secrets\.\w+|secrets\[|toJSON\(secrets/i,
     )?.[0],
     undefined,
@@ -470,7 +470,10 @@ test("NuGet packages are built and tested without any publishing identity", () =
   assert.ok(build, `missing ${NUGET_BUILD} job`);
   assert.deepEqual(build.permissions, { contents: "read" });
   assert.equal(build.environment, undefined);
-  assert.doesNotMatch(JSON.stringify(build), /secrets\.|id-token/);
+  assert.doesNotMatch(
+    JSON.stringify([publishWorkflow.env, build]),
+    /secrets\.|id-token/,
+  );
   const commands = (job: any) =>
     job.steps.map((s: any) => s.run ?? "").join("\n");
   const projectCode =
@@ -838,7 +841,7 @@ test("the npm publish job installs no dependencies and keeps tarballs out of the
   const { build, publish } = publishWorkflow.jobs;
   assert.doesNotMatch(
     publish.steps.map((s: any) => s.run ?? "").join("\n"),
-    /^[^#\n]*\bpnpm\b/m,
+    /^[^#\n]*\b(?:pnpm|yarn|npm (?:ci|i|install))\b/m,
   );
   assert.equal(stepsUsing(publish, "pnpm/action-setup").length, 0);
   const upload = stepsUsing(build, "actions/upload-artifact").find(

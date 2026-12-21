@@ -121,6 +121,17 @@ for (const lane of [
     skipped["publish-dotnet"].result = "skipped";
     skipped["publish-maven"].result = "skipped";
     assert.equal(evaluate(expr, skipped), true);
+    // Without always(), GitHub skips a job when any job it needs was skipped.
+    skipped["build-kotlin"].result = "skipped";
+    assert.equal(
+      stepCondition(parseYaml(workflow).jobs[lane].if, {
+        needs: skipped,
+        github: { event_name: "push" },
+        inputs: {},
+        status: "failure",
+      }),
+      lane !== "publish-kotlin",
+    );
     if (lane !== "publish") {
       const predecessorFailure = state();
       predecessorFailure.publish.result = "failure";
@@ -179,6 +190,7 @@ test("Kotlin publish consumes selected source and deploy-only, emits packages af
     publish.indexOf("reconcile-release.sh") <
       publish.indexOf('echo "published_packages='),
   );
+  assert.match(publish, /name: Check staged Kotlin artifacts/);
   assert.ok(
     publish.indexOf("Check staged Kotlin artifacts") <
       publish.indexOf("secrets.SONATYPE_USERNAME"),
@@ -207,6 +219,7 @@ test("Kotlin record helpers receive authenticated git configuration and identity
   const block = job("publish-kotlin");
   assert.match(block, /git config --local user.name/);
   assert.match(block, /git config --local .*insteadOf/);
+  assert.match(block, /name: Configure git for Kotlin records/);
   assert.ok(
     block.indexOf("Configure git for Kotlin records") <
       block.indexOf("create-tags.sh"),
