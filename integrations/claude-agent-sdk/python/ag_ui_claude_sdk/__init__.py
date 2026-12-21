@@ -20,6 +20,7 @@ from .adapter import ClaudeAgentAdapter
 from .endpoint import add_claude_fastapi_endpoint
 from .config import (
     ALLOWED_FORWARDED_PROPS,
+    HOST_METADATA_FORWARDED_PROP_PREFIX,
     STATE_MANAGEMENT_TOOL_NAME,
     AG_UI_MCP_SERVER_NAME,
 )
@@ -43,6 +44,7 @@ __all__ = [
     "add_claude_fastapi_endpoint",
     # Configuration constants
     "ALLOWED_FORWARDED_PROPS",
+    "HOST_METADATA_FORWARDED_PROP_PREFIX",
     "STATE_MANAGEMENT_TOOL_NAME",
     "AG_UI_MCP_SERVER_NAME",
     # activity_type a frontend registers a subagent renderer against

@@ -102,7 +102,7 @@ def _file_source_document_input(thread_id: str = "thread-1") -> RunAgentInput:
 
 
 class TestStripMcpPrefix:
-    def test_strips_server_prefix(self):
+    def test_native_mcp_name_is_preserved(self):
         assert strip_mcp_prefix("mcp__weather__get_weather") == "mcp__weather__get_weather"
 
     def test_strips_ag_ui_prefix(self):
@@ -111,8 +111,9 @@ class TestStripMcpPrefix:
     def test_unprefixed_unchanged(self):
         assert strip_mcp_prefix("local_tool") == "local_tool"
 
-    def test_preserves_double_underscore_in_tool_name(self):
-        # mcp__server__tool__with__underscores -> tool__with__underscores
+    def test_native_mcp_name_with_double_underscores_is_preserved(self):
+        # Only the adapter's own mcp__ag_ui__ prefix is removed; a native MCP
+        # name is kept whole, double underscores included.
         assert strip_mcp_prefix("mcp__srv__a__b") == "mcp__srv__a__b"
 
     def test_too_few_parts_unchanged(self):
@@ -497,6 +498,41 @@ class TestApplyForwardedProps:
     def test_non_dict_returns_unchanged(self):
         base = {"a": 1}
         assert apply_forwarded_props(None, base, {"model"}) is base
+
+    OPENBOT_KEYS = {
+        "openbotRun": {"id": "r"},
+        "openbotBotId": "bot-1",
+        "openbotThreadId": "t-1",
+        "openbotPerson": {"name": "x"},
+        "openbotTimeZone": "UTC",
+        "openbotDeploymentTools": [],
+        "openbotAskedRun": True,
+        "openbotSkill": "s",
+        "openbotCards": [],
+        "openbotContextWindow": 1000,
+        "openbotModel": "m",
+        "openbotModelRoute": "r",
+    }
+
+    def test_openbot_host_metadata_is_ignored_without_warning(self, caplog):
+        caplog.set_level(logging.DEBUG, logger="ag_ui_claude_sdk")
+        result = apply_forwarded_props(dict(self.OPENBOT_KEYS), {}, {"model"})
+        assert result == {}
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    def test_openbot_keys_never_reach_options_even_if_allowed(self):
+        # The host-metadata namespace wins over a whitelist that names one.
+        result = apply_forwarded_props(
+            {"openbotModel": "m", "model": "claude-x"}, {}, {"model", "openbotModel"}
+        )
+        assert result == {"model": "claude-x"}
+
+    def test_other_unknown_key_still_warns(self, caplog):
+        caplog.set_level(logging.DEBUG, logger="ag_ui_claude_sdk")
+        apply_forwarded_props({"openbotRun": {}, "evil": "x"}, {}, {"model"})
+        warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        assert len(warnings) == 1
+        assert "evil" in warnings[0]
 
 
 class _Block:

@@ -26,7 +26,11 @@ from ag_ui.core import (
     InputContentUrlSource,
 )
 
-from .config import STATE_MANAGEMENT_TOOL_NAME, STATE_MANAGEMENT_TOOL_FULL_NAME
+from .config import (
+    HOST_METADATA_FORWARDED_PROP_PREFIX,
+    STATE_MANAGEMENT_TOOL_NAME,
+    STATE_MANAGEMENT_TOOL_FULL_NAME,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -517,7 +521,9 @@ def apply_forwarded_props(
     
     Only whitelisted keys are applied for security. forwarded_props enables
     runtime control (model selection, limits, session control) without
-    changing agent identity or security boundaries.
+    changing agent identity or security boundaries. Keys starting with
+    ``openbot`` are host metadata: they are never applied and are dropped
+    silently (debug log only). Any other unknown key is dropped with a warning.
     
     Args:
         forwarded_props: Client-provided runtime options
@@ -532,6 +538,11 @@ def apply_forwarded_props(
     
     applied_count = 0
     for key, value in forwarded_props.items():
+        # Host metadata (openbot*) is never an option override, and hosts send
+        # it on every run, so drop it without a warning.
+        if isinstance(key, str) and key.startswith(HOST_METADATA_FORWARDED_PROP_PREFIX):
+            logger.debug(f"Ignoring host metadata forwarded_prop: {key}")
+            continue
         # Only apply whitelisted keys
         if key in allowed_keys and value is not None:
             merged_kwargs[key] = value

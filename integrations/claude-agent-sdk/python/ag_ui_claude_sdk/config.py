@@ -56,6 +56,11 @@ ALLOWED_FORWARDED_PROPS = {
     "betas",                     # Beta feature flags
 }
 
+# forwarded_props keys with this prefix are host metadata (OpenBot sends
+# openbotRun, openbotBotId, openbotThreadId, ... on every run). They are never
+# applied to Claude options and are dropped without a warning.
+HOST_METADATA_FORWARDED_PROP_PREFIX = "openbot"
+
 # Special tool name for state management
 STATE_MANAGEMENT_TOOL_NAME = "ag_ui_update_state"
 # Full prefixed name as it appears from Claude SDK

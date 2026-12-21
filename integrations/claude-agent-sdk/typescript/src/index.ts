@@ -17,6 +17,7 @@ export { ClaudeAgentAdapter } from "./adapter";
 export type { ClaudeAgentAdapterConfig, ProcessedEvent } from "./types";
 export {
   ALLOWED_FORWARDED_PROPS,
+  HOST_METADATA_FORWARDED_PROP_PREFIX,
   STATE_MANAGEMENT_TOOL_NAME,
   AG_UI_MCP_SERVER_NAME,
 } from "./config";
