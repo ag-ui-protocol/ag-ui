@@ -178,6 +178,10 @@ public final class StatefulAgUiAgent: Sendable {
     /// This method provides complete control over the message sending process,
     /// including custom state and system prompt inclusion.
     ///
+    /// Each call is one run: the copy operations of its `STATE_DELTA` events
+    /// share one `PatchApplicator.CopyBudget`. A delta that cannot be applied,
+    /// one whose copies do not fit included, leaves the state unchanged.
+    ///
     /// - Parameters:
     ///   - message: The user's message text
     ///   - threadId: The conversation thread ID
@@ -357,6 +361,10 @@ public final class StatefulAgUiAgent: Sendable {
             let task = Task {
                 var currentAssistantMessage: AssistantMessage?
                 let patchApplicator = PatchApplicator()
+                // The copy budget of this run, shared by its STATE_DELTA events.
+                // Each sendMessage call starts a new one; RUN_STARTED from the
+                // server never does.
+                var copyBudget = PatchApplicator.CopyBudget()
 
                 do {
                     for try await event in stream {
@@ -467,7 +475,11 @@ public final class StatefulAgUiAgent: Sendable {
 
                         case let delta as StateDeltaEvent:
                             let currentState = await self.stateManager.currentState()
-                            if let newState = try? patchApplicator.apply(patch: delta.delta, to: currentState) {
+                            if let newState = try? patchApplicator.apply(
+                                patch: delta.delta,
+                                to: currentState,
+                                copyBudget: &copyBudget
+                            ) {
                                 await self.stateManager.updateState(newState)
                             }
 

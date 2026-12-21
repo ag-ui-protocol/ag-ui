@@ -47,6 +47,11 @@ public actor StateManager {
     /// Patch applicator for applying delta updates.
     private let patchApplicator: PatchApplicator
 
+    /// The copy budget that every delta shares until the client starts a new
+    /// one with `resetCopyBudget()` or `reset()`. A snapshot comes from the
+    /// server, so it never does.
+    private var copyBudget = PatchApplicator.CopyBudget()
+
     /// Creates a new state manager with empty initial state.
     ///
     /// The initial state is an empty JSON object `{}`.
@@ -81,8 +86,13 @@ public actor StateManager {
     /// cannot be applied (invalid operation, path not found, etc.), an
     /// error is thrown and the state remains unchanged.
     ///
+    /// The copy operations of every delta share one copy budget of
+    /// `PatchApplicator.CopyBudget.limit` JSON values, until
+    /// `resetCopyBudget()` or `reset()` starts a new one.
+    ///
     /// - Parameter event: The state delta event containing JSON Patch operations
-    /// - Throws: `PatchApplicator.PatchError` if the patch cannot be applied
+    /// - Throws: `PatchApplicator.PatchError` if the patch cannot be applied,
+    ///   `.copyBudgetExceeded` if its copies do not fit in the copy budget
     ///
     /// ## Example
     ///
@@ -102,7 +112,18 @@ public actor StateManager {
     /// - Type mismatches (e.g., removing from a non-object)
     /// - Test operations that fail
     public func handleDelta(_ event: StateDeltaEvent) throws {
-        currentState = try patchApplicator.apply(patch: event.delta, to: currentState)
+        currentState = try patchApplicator.apply(patch: event.delta, to: currentState, copyBudget: &copyBudget)
+    }
+
+    /// Starts a new copy budget for the deltas that follow.
+    ///
+    /// The copies of the deltas share one budget, so that a few copy operations
+    /// cannot double the state again and again (see
+    /// `PatchApplicator.CopyBudget`). Call this when you start a run, never in
+    /// response to an event from the server, such as `RUN_STARTED`, which the
+    /// server can send at will.
+    public func resetCopyBudget() {
+        copyBudget = PatchApplicator.CopyBudget()
     }
 
     /// Returns the current application state.
@@ -131,7 +152,8 @@ public actor StateManager {
 
     /// Resets the state to an empty JSON object.
     ///
-    /// This method clears the current state and resets it to `{}`.
+    /// This method clears the current state and resets it to `{}`, and starts a
+    /// new copy budget (see `resetCopyBudget()`).
     /// Use this when starting a new session or clearing application data.
     ///
     /// ## Example
@@ -142,5 +164,6 @@ public actor StateManager {
     /// ```
     public func reset() {
         currentState = Data("{}".utf8)
+        copyBudget = PatchApplicator.CopyBudget()
     }
 }
