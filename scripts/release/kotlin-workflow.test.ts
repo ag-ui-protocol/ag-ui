@@ -93,6 +93,7 @@ function state(kotlin = "success", mode = "stable", count = "3"): any {
       result: kotlin,
       outputs: { count },
     },
+    "build-dotnet": { result: "success" },
     publish: { result: "success" },
     "publish-dotnet": { result: "success" },
     "publish-maven": { result: "success" },
@@ -120,6 +121,17 @@ for (const lane of [
     skipped["publish-dotnet"].result = "skipped";
     skipped["publish-maven"].result = "skipped";
     assert.equal(evaluate(expr, skipped), true);
+    // Without always(), GitHub skips a job when any job it needs was skipped.
+    skipped["build-kotlin"].result = "skipped";
+    assert.equal(
+      stepCondition(parseYaml(workflow).jobs[lane].if, {
+        needs: skipped,
+        github: { event_name: "push" },
+        inputs: {},
+        status: "failure",
+      }),
+      lane !== "publish-kotlin",
+    );
     if (lane !== "publish") {
       const predecessorFailure = state();
       predecessorFailure.publish.result = "failure";
@@ -178,6 +190,7 @@ test("Kotlin publish consumes selected source and deploy-only, emits packages af
     publish.indexOf("reconcile-release.sh") <
       publish.indexOf('echo "published_packages='),
   );
+  assert.match(publish, /name: Check staged Kotlin artifacts/);
   assert.ok(
     publish.indexOf("Check staged Kotlin artifacts") <
       publish.indexOf("secrets.SONATYPE_USERNAME"),
@@ -206,6 +219,7 @@ test("Kotlin record helpers receive authenticated git configuration and identity
   const block = job("publish-kotlin");
   assert.match(block, /git config --local user.name/);
   assert.match(block, /git config --local .*insteadOf/);
+  assert.match(block, /name: Configure git for Kotlin records/);
   assert.ok(
     block.indexOf("Configure git for Kotlin records") <
       block.indexOf("create-tags.sh"),
@@ -378,7 +392,12 @@ process.exit(0);
 test("release/next cleanup runs in its own main-only environment job with no checkout, no repo code and no job token", () => {
   const job = publishWorkflow.jobs[CLEANUP_JOB];
   assert.ok(job, `missing ${CLEANUP_JOB} job`);
-  assert.deepEqual(job.needs, ["build", "build-kotlin", ...LANES]);
+  assert.deepEqual(job.needs, [
+    "build",
+    "build-kotlin",
+    "build-dotnet",
+    ...LANES,
+  ]);
   assert.deepEqual(job.permissions, {});
   assert.equal(job.environment, "devops-bot-release");
   assert.deepEqual(
@@ -508,12 +527,14 @@ function releaseRuns(): { needs: any; github: any; inputs: any }[] {
     Array.from({ length: 1 << n }, (_, i) =>
       Array.from({ length: n }, (_, b) => ((i >> b) & 1 ? "1" : "0")),
     );
-  const jobIf = (name: string, needs: any, t: any) =>
-    stepCondition(publishWorkflow.jobs[name].if, {
-      ...t,
-      needs,
-      status: jobStatus(needs),
-    });
+  // As on GitHub, a job sees only the jobs in its own `needs`.
+  const jobIf = (name: string, ended: any, t: any) => {
+    const job = publishWorkflow.jobs[name];
+    const needs = Object.fromEntries(
+      [job.needs].flat().map((n: string) => [n, ended[n]]),
+    );
+    return stepCondition(job.if, { ...t, needs, status: jobStatus(needs) });
+  };
   const lanes = [
     "publish",
     "publish-dotnet",
@@ -548,7 +569,7 @@ function releaseRuns(): { needs: any; github: any; inputs: any }[] {
               pre_dotnet_count: pre,
             },
           };
-          extend({ build }, ["build-kotlin", ...lanes], t);
+          extend({ build }, ["build-kotlin", "build-dotnet", ...lanes], t);
         }
   return runs;
 }
@@ -576,7 +597,7 @@ function decisionTable(decide: (run: any) => boolean) {
       run.needs.build.result,
       run.needs.build.outputs.mode || "none",
       live,
-      ...["build-kotlin", ...Object.keys(OLD_CLEANUP_IF)].map(
+      ...["build-kotlin", "build-dotnet", ...Object.keys(OLD_CLEANUP_IF)].map(
         (j) => run.needs[j].result,
       ),
     ].join(" ");

@@ -11,6 +11,8 @@ on:
         type: boolean
         default: false
     secrets:
+      # Unused: every lane runs on aimock. Declared because dojo-e2e-published.yml
+      # still passes it.
       OPENAI_API_KEY:
         required: false
   push:
@@ -609,20 +611,10 @@ jobs:
 
       - name: write langroid env files
         working-directory: integrations/langroid/python/examples
-        env:
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-        # Only inject OPENAI_API_KEY for same-repo PRs / push events.
-        # Fork PRs skip this step (and the langroid suite that depends on it)
-        # to prevent secret exfiltration via a malicious PR modifying the
-        # langroid test runner. Tracked for follow-up: move langroid e2e to a
-        # workflow_run pattern so fork PRs can run with secrets injected in
-        # the trusted base context.
-        if: >-
-          contains(join(matrix.services, ','), 'langroid')
-          && (github.event_name != 'pull_request'
-              || github.event.pull_request.head.repo.full_name == github.repository)
+        # A mock key: run-dojo-everything.js points langroid at aimock.
+        if: ${{ contains(join(matrix.services, ','), 'langroid') }}
         run: |
-          echo "OPENAI_API_KEY=${OPENAI_API_KEY}" > .env
+          echo "OPENAI_API_KEY=sk-mock" > .env
 
       - name: Run dojo+agents
         uses: JarvusInnovations/background-action@1f5e5fa2462e48a95f97b54b4842d076d1008e3b  # v2.0.0
