@@ -2670,9 +2670,8 @@ class ADKAgent:
                     self._start_new_execution(
                         input,
                         tool_results=None,
-                        message_batch=self._with_confirm_changes_decisions(
-                            confirm_decisions, trailing_messages
-                        ),
+                        message_batch=trailing_messages,
+                        confirm_decisions=confirm_decisions,
                         on_accepted=accept_decisions,
                     )
                 ) as execution_events:
@@ -2946,9 +2945,7 @@ class ADKAgent:
 
             message_batch = trailing_messages if trailing_messages else (candidate_messages if include_message_batch else None)
             if confirm_decisions:
-                message_batch = self._with_confirm_changes_decisions(
-                    confirm_decisions, trailing_messages
-                )
+                message_batch = trailing_messages
 
             async with aclosing(
                 self._start_new_execution(
@@ -2956,6 +2953,7 @@ class ADKAgent:
                     tool_results=tool_results,
                     message_batch=message_batch,
                     on_accepted=accept_results,
+                    **({"confirm_decisions": confirm_decisions} if confirm_decisions else {}),
                 )
             ) as execution_events:
                 async for event in execution_events:
@@ -3327,6 +3325,7 @@ class ADKAgent:
         *,
         tool_results: Optional[List[Dict]] = None,
         message_batch: Optional[List[Any]] = None,
+        confirm_decisions: Optional[List[Tuple[Any, str]]] = None,
         on_accepted: Optional[Callable[[], Awaitable[None]]] = None,
         history_seed: Optional[List[Any]] = None,
     ) -> AsyncGenerator[BaseEvent, None]:
@@ -3444,6 +3443,37 @@ class ADKAgent:
                 rejection = await self._check_interrupt_resume(input, user_id, app_name=app_name)
                 if rejection is not None:
                     yield rejection
+                    return
+
+            # Defer folding confirm_changes decision text until the reservation
+            # is held and filter out confirmations already consumed while queued.
+            if confirm_decisions:
+                if waited and not self._emit_interrupt_outcome:
+                    self._session_manager.stop_session_read_cache(session_cache_token)
+                    session_cache_token = self._session_manager.start_session_read_cache()
+                pending_confirm_ids = set(
+                    await self._get_pending_confirm_changes(
+                        input.thread_id, user_id, app_name=app_name
+                    )
+                )
+                live_decisions = [
+                    decision
+                    for decision in confirm_decisions
+                    if getattr(decision[0], "tool_call_id", None) in pending_confirm_ids
+                ]
+                if live_decisions:
+                    message_batch = self._with_confirm_changes_decisions(
+                        live_decisions, message_batch
+                    )
+                elif not tool_results and not message_batch:
+                    if on_accepted is not None:
+                        await on_accepted()
+                    yield RunFinishedEvent(
+                        type=EventType.RUN_FINISHED,
+                        thread_id=input.thread_id,
+                        run_id=input.run_id,
+                        protocol_version=PROTOCOL_VERSION,
+                    )
                     return
 
             # Start background execution paused behind start_event until
@@ -4961,6 +4991,10 @@ class ADKAgent:
         stale_keys: List[Tuple[str, str, str]] = []
 
         for exec_key, execution in self._active_executions.items():
+            # Keep a completed stream registered until its producer task finishes
+            # closing the runner and flushing final state (e.g. LRO ID remap).
+            if execution.is_complete and not execution.task.done():
+                continue
             if execution.is_stale(self._execution_timeout):
                 stale_keys.append(exec_key)
 

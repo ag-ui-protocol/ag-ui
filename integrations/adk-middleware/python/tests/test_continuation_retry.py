@@ -60,6 +60,43 @@ async def _expire_pause(agent):
     assert not agent._active_executions
 
 
+@pytest.mark.asyncio
+async def test_queued_confirmation_reaches_model_once():
+    agent, llm = _doc_agent()
+    thread = "queued-confirm"
+    cid, history = await _propose(agent, thread)
+    turns = llm.turn_count
+    entered, queued = asyncio.Event(), asyncio.Event()
+    consume = agent._consume_pending_confirm_changes
+
+    async def gated(*args, **kwargs):
+        entered.set()
+        await queued.wait()
+        await consume(*args, **kwargs)
+
+    async def answer(run_id, accepted):
+        if not accepted:
+            await entered.wait()
+        entry = ResumeEntry(interrupt_id=cid, status="resolved", payload={"accepted": accepted})
+        events = []
+        async for event in agent.run(run_input(thread, run_id, history, resume=[entry])):
+            events.append(event)
+            if not accepted and event.type == EventType.RUN_STARTED:
+                queued.set()
+        return events
+
+    try:
+        with patch.object(agent, "_consume_pending_confirm_changes", gated):
+            both = asyncio.gather(answer("accept", True), answer("reject", False))
+            first, second = await asyncio.wait_for(both, timeout=5)
+        _assert_ok(first)
+        _assert_ok(second)
+        assert llm.turn_count == turns + 1
+        assert "user accepted" in content_text(llm.last_contents[-1]).lower()
+    finally:
+        await agent.close()
+
+
 class _BusySlot:
     """Occupies the agent's only execution slot with another thread's run."""
 

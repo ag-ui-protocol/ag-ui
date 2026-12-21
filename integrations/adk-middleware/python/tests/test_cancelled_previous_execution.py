@@ -651,6 +651,11 @@ async def test_same_key_continuation_waits_for_completed_task_cleanup_at_capacit
     agent._start_background_execution = AsyncMock(side_effect=_start_bg)
 
     try:
+        prev_state.start_time -= agent._execution_timeout + 1
+        await asyncio.wait_for(agent._cleanup_stale_executions(), timeout=5)
+        assert agent._active_executions.get(key) is prev_state
+        assert not prev_task.done()
+
         continuation = asyncio.create_task(
             _collect_events(agent._start_new_execution(_make_input(thread_id=thread, run_id="run-next")))
         )
