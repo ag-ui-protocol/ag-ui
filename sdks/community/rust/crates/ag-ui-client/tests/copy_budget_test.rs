@@ -181,6 +181,26 @@ async fn copies_of_a_long_string_fail_at_the_copy_size_budget() {
     watcher.expect_state(&seed);
 }
 
+/// With serde_json's `arbitrary_precision` feature, which any crate in an
+/// application's build can turn on (this crate's dev-dependencies do, so the
+/// tests always run with it), a number keeps all its digits. "/n" is a number
+/// of 1 MiB of digits: 16 copies fit in the 16 MiB size budget, and the 17th
+/// does not. Charged a flat 8 bytes each, the 20 copies (under 1 KB of delta)
+/// would build a state of 21 MB.
+#[tokio::test]
+async fn copies_of_a_long_number_fail_at_the_copy_size_budget() {
+    let digits = "1".repeat(MAX_COPY_BYTES / 16);
+    let number: JsonValue = serde_json::from_str(&digits)
+        .expect("serde_json's arbitrary_precision feature is on for the tests");
+    let seed = json!({"n": number});
+    let copies = (0..20).map(|i| copy("/n", &format!("/c{i}"))).collect();
+    let agent = ScriptedAgent::new(vec![server_run(1, &seed, vec![copies])]);
+    let watcher = StateWatcher::default();
+
+    expect_past_the_size_budget(client_run(&agent, &watcher).await, 16);
+    watcher.expect_state(&seed);
+}
+
 /// 16 copies of a string that costs 1/16 of the budget write exactly
 /// MAX_COPY_BYTES, which is allowed. The next delta, in the same run, copies
 /// one number (8 bytes) and is past it: the size budget carries over from one
