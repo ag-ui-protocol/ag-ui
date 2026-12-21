@@ -1991,6 +1991,9 @@ class LangGraphAgent:
                     yield ev
 
             current_graph_state = state
+            # A failed merge can discard earlier writes. Checkpoint snapshots
+            # read graph state independently and never rebase this accumulator.
+            reducer_merge_failed = False
 
             async for event in stream:
                 subgraphs_stream_enabled = input.forwarded_props.get('stream_subgraphs', True) if input.forwarded_props else True
@@ -2206,6 +2209,7 @@ class LangGraphAgent:
                                 current_graph_state[key] = operator(deepcopy(left), value)
                                 continue
                             except Exception as exc:
+                                reducer_merge_failed = True
                                 logger.warning(
                                     "Reducer for state key %r failed (%s); "
                                     "overwriting with the node output",
@@ -2214,9 +2218,7 @@ class LangGraphAgent:
                                 )
                         current_graph_state[key] = value
                     exiting_node = self.active_run["node_name"] == current_node_name
-                    # If output contains any key outside the protocol-internal set
-                    # ("messages", "tools", "ag-ui"), the local current_graph_state
-                    # is reliably up-to-date again.
+                    # Ordinary state writes reset the predict_state suppression.
                     if any(k not in ("messages", "tools", "ag-ui") for k in output):
                         self.active_run["state_reliable"] = True
 
@@ -2308,6 +2310,8 @@ class LangGraphAgent:
                             # not yet run, so current_graph_state does not yet reflect
                             # the forthcoming state update.
                             self.active_run["state_reliable"] = False
+                    elif reducer_merge_failed and manually_emitted is None:
+                        logger.debug("Suppressing accumulator STATE_SNAPSHOT after failed reducer merge")
                     elif (
                         self.emit_subagent_events
                         and self.active_run.get("current_subagent_run_id")
