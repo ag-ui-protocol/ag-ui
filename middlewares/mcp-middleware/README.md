@@ -76,8 +76,5 @@ interface MCPMiddlewareOptions {
 
 Per-request auth is supported by constructing the middleware per request with
 `headers` set — they're stamped on outbound MCP requests via the transport's
-`requestInit`.
-
-> **SSE caveat:** for the `sse` transport, `headers` only apply to the POST
-> channel; the SSE event stream uses `eventSourceInit`. Prefer the `http`
-> (streamable) transport when headers must cover all traffic.
+`requestInit`. This covers both channels of both transports: the POST requests
+and the GET request that opens the event stream.
