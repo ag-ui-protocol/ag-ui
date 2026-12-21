@@ -3401,7 +3401,6 @@ class ADKAgent:
                     current_pending = self._pending_executions.get(exec_key)
                     if (
                         existing_execution is not None
-                        and not existing_execution.is_complete
                         and not existing_execution.task.done()
                     ):
                         wait_task = existing_execution.task

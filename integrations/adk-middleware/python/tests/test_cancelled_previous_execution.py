@@ -594,3 +594,81 @@ async def test_caller_cancellation_during_second_pass_stale_cleanup():
     assert task_b.cancelled()
     assert successor_starts == 0
     assert agent._pending_executions == {}
+
+
+@pytest.mark.asyncio
+async def test_same_key_continuation_waits_for_completed_task_cleanup_at_capacity_one():
+    agent = ADKAgent(
+        adk_agent=Agent(name="test_agent", instruction="Test"),
+        app_name="test_app",
+        user_id="test_user",
+        use_in_memory_services=True,
+        max_concurrent_executions=1,
+    )
+    thread = "cleanup-after-sentinel"
+    key = (thread, "test_user", "test_app")
+    _, sid = await agent._ensure_session_exists("test_app", "test_user", thread, {})
+    release_cleanup = asyncio.Event()
+    observed: dict[str, object] = {}
+
+    async def _previous() -> None:
+        await release_cleanup.wait()
+        await agent._store_lro_id_remap(
+            {"client-id-1": "persisted-adk-id-1"},
+            sid,
+            "test_app",
+            "test_user",
+        )
+
+    prev_task = asyncio.create_task(_previous())
+    prev_state = ExecutionState(
+        task=prev_task,
+        thread_id=thread,
+        event_queue=asyncio.Queue(),
+    )
+    # Simulate the consumer already having read the None sentinel while the
+    # producer's finally block is still running cleanup and flushing the remap.
+    prev_state.is_complete = True
+    agent._active_executions[key] = prev_state
+
+    async def _start_bg(*_args, **kwargs) -> ExecutionState:
+        observed["prev_done"] = prev_task.done()
+        observed["remap"] = await agent._get_lro_id_remap(sid, "test_app", "test_user")
+        start_event = kwargs.get("start_event")
+
+        async def _done() -> None:
+            if start_event is not None:
+                await start_event.wait()
+
+        queue: asyncio.Queue = asyncio.Queue()
+        await queue.put(None)
+        return ExecutionState(
+            task=asyncio.create_task(_done()),
+            thread_id=thread,
+            event_queue=queue,
+        )
+
+    agent._start_background_execution = AsyncMock(side_effect=_start_bg)
+
+    try:
+        continuation = asyncio.create_task(
+            _collect_events(agent._start_new_execution(_make_input(thread_id=thread, run_id="run-next")))
+        )
+        await asyncio.sleep(0.05)
+        assert not continuation.done()
+        assert observed == {}
+
+        release_cleanup.set()
+        events = await asyncio.wait_for(continuation, timeout=5)
+        assert any(e.type == EventType.RUN_FINISHED for e in events)
+        assert observed == {
+            "prev_done": True,
+            "remap": {"client-id-1": "persisted-adk-id-1"},
+        }
+    finally:
+        release_cleanup.set()
+        await agent.close()
+
+
+async def _collect_events(stream):
+    return [event async for event in stream]
