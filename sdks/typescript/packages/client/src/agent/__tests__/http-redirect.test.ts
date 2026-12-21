@@ -71,6 +71,12 @@ const refusal = (status: number, origin: string) =>
   `Refused a ${status} redirect from ${origin}: redirects are not followed; ` +
   `configure the final URL instead`;
 
+const refusedToSend = (origin: string) =>
+  `Refused to send a request to ${origin}: this runtime's fetch ` +
+  `(React Native, or the whatwg-fetch polyfill) follows redirects itself and would ` +
+  `re-send the request's headers and body to a redirect target; configure a fetch ` +
+  `that does not follow redirects and set fetchHonorsManualRedirect`;
+
 /** What a browser returns for a redirect fetched with redirect: "manual". */
 function opaqueRedirect(): Response {
   const opaque = new Response(null, { status: 200 });
@@ -360,10 +366,9 @@ describe("HttpAgent on a runtime whose fetch follows redirects itself", () => {
       () =>
         vi.stubGlobal(
           "fetch",
-          Object.assign(
-            (input: string, init?: RequestInit) => reactNativeFetch(input, init),
-            { polyfill: true },
-          ),
+          Object.assign((input: string, init?: RequestInit) => reactNativeFetch(input, init), {
+            polyfill: true,
+          }),
         ),
     ],
   ] as const) {
@@ -378,8 +383,9 @@ describe("HttpAgent on a runtime whose fetch follows redirects itself", () => {
       const error = await failure(agent.runAgent({ runId: "r1" }));
 
       expectNothingReached(target);
+      expect(entry.requests).toHaveLength(0);
       expect(error).toBeInstanceOf(AGUIError);
-      expect(error.message).toContain(entry.origin);
+      expect(error.message).toBe(refusedToSend(entry.origin));
       expect(error.message).not.toMatch(/SECRET/);
       expect(error.message).not.toContain(target.origin);
     });
@@ -397,8 +403,48 @@ describe("HttpAgent on a runtime whose fetch follows redirects itself", () => {
     const error = await failure(agent.runAgent({ runId: "r1" }));
 
     expectNothingReached(target);
+    expect(entry.requests).toHaveLength(0);
     expect(error).toBeInstanceOf(AGUIError);
-    expect(error.message).toContain(entry.origin);
+    expect(error.message).toBe(refusedToSend(entry.origin));
+  });
+
+  describe("with fetchHonorsManualRedirect and a fetch that does not follow", () => {
+    // Stands in for a fetch over a native HTTP client with redirects turned off.
+    const nonFollowingFetch = (url: string, init: RequestInit) =>
+      realFetch(url, { ...init, redirect: "manual" });
+
+    it("sends the run once and refuses the 3xx with its status and origin", async () => {
+      const { target, entry } = await redirectToAnotherOrigin();
+      vi.stubGlobal("navigator", { product: "ReactNative" });
+      const agent = new HttpAgent({
+        url: `${entry.origin}/run?token=SECRET789`,
+        headers: credentials,
+        fetch: nonFollowingFetch,
+        fetchHonorsManualRedirect: true,
+      });
+
+      const error = await failure(agent.clone().runAgent({ runId: "r1" }));
+
+      expectNothingReached(target);
+      expect(entry.requests).toHaveLength(1);
+      expect(error).toBeInstanceOf(AGUIError);
+      expect(error.message).toBe(refusal(307, entry.origin));
+    });
+
+    it("completes a run that is not redirected", async () => {
+      const target = await startServer((_req, res) => sendSse(res));
+      servers.push(target);
+      vi.stubGlobal("navigator", { product: "ReactNative" });
+      const agent = new HttpAgent({
+        url: `${target.origin}/run`,
+        fetch: nonFollowingFetch,
+        fetchHonorsManualRedirect: true,
+      });
+
+      await agent.runAgent({ runId: "r1" });
+
+      expect(target.requests).toHaveLength(1);
+    });
   });
 });
 

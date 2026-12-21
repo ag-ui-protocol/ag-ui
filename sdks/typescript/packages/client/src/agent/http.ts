@@ -43,6 +43,8 @@ export class HttpAgent extends AbstractAgent {
   public url: string;
   public headers: Record<string, string>;
   public fetch: HttpAgentFetchFn;
+  /** See HttpAgentConfig.fetchHonorsManualRedirect. */
+  public fetchHonorsManualRedirect: boolean;
   public abortController: AbortController = new AbortController();
 
   /**
@@ -87,6 +89,7 @@ export class HttpAgent extends AbstractAgent {
     // "Illegal invocation" when not called with `window` as `this`. (Node's fetch
     // tolerates any receiver, so this only surfaces in the browser.)
     this.fetch = config.fetch ?? ((url, requestInit) => fetch(url, requestInit));
+    this.fetchHonorsManualRedirect = config.fetchHonorsManualRedirect ?? false;
   }
 
   run(input: RunAgentInput): Observable<BaseEvent> {
@@ -97,12 +100,14 @@ export class HttpAgent extends AbstractAgent {
     // before requestInit, so a subclass overriding the request shape still
     // transmits enforced input. Unknown material is stripped with a warning;
     // a malformed known field fails the run before a byte leaves the process.
-    // No redirect is followed: a 3xx fails the run (see fetchWithoutRedirects).
+    // No redirect is followed: a 3xx fails the run, and on a runtime whose
+    // fetch follows redirects itself nothing is sent (see fetchWithoutRedirects).
     const httpEvents = runHttpRequest(() =>
       fetchWithoutRedirects(
         (url: string, init: RequestInit) => this.fetch(url, init),
         this.url,
         this.requestInit(enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries })),
+        { fetchHonorsManualRedirect: this.fetchHonorsManualRedirect },
       ),
     );
     return transformHttpEventStream(httpEvents, this.debugLogger);
@@ -113,6 +118,7 @@ export class HttpAgent extends AbstractAgent {
     cloned.url = this.url;
     cloned.headers = structuredClone_(this.headers ?? {});
     cloned.fetch = this.fetch;
+    cloned.fetchHonorsManualRedirect = this.fetchHonorsManualRedirect;
 
     const newController = new AbortController();
     const originalSignal = this.abortController.signal as AbortSignal & { reason?: unknown };

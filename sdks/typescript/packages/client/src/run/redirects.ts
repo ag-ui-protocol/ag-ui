@@ -82,22 +82,58 @@ function discardBody(response: Response) {
 
 const NOT_FOLLOWED = "redirects are not followed; configure the final URL instead";
 
+export interface FetchWithoutRedirectsOptions {
+  /**
+   * Declares that `fetchFn` does not follow redirects itself: with
+   * `redirect: "manual"` it returns the 3xx (or an opaque redirect) instead.
+   * Needed only on a runtime whose platform fetch ignores
+   * `redirect: "manual"` (see `fetchWithoutRedirects`); there, a request is
+   * refused before it is sent unless this is true.
+   */
+  fetchHonorsManualRedirect?: boolean;
+}
+
+/**
+ * Whether this runtime's fetch follows every redirect itself, whatever
+ * `redirect` asks for. That is so for React Native (whatwg-fetch over
+ * XMLHttpRequest; the native stack follows the 3xx) and wherever the
+ * whatwg-fetch polyfill is installed, which marks its fetch `polyfill: true`.
+ * XMLHttpRequest offers no way to stop a redirect.
+ */
+function platformFetchFollowsRedirects() {
+  const runtime = globalThis as {
+    navigator?: { product?: unknown };
+    fetch?: { polyfill?: unknown };
+  };
+  return runtime.navigator?.product === "ReactNative" || runtime.fetch?.polyfill === true;
+}
+
 /**
  * Sends a request and follows no redirect.
  *
  * fetch is called once, with `redirect: "manual"`, so it never re-sends the
  * request (with its credentials, and for 307/308 its body) to another URL.
- * The call then fails with an AGUIError, and cancelling the response body is
- * started (not awaited), when the response is:
+ *
+ * On a runtime whose fetch cannot do that (React Native, or the whatwg-fetch
+ * polyfill), the request is not sent at all and the call fails with an
+ * AGUIError: such a fetch would follow a redirect before any check here could
+ * run, and re-send the headers and body to the redirect target. To send from
+ * such a runtime, pass a `fetchFn` that does not follow redirects (one over a
+ * native HTTP client with redirects turned off) and set
+ * `options.fetchHonorsManualRedirect`.
+ *
+ * Otherwise the call fails with an AGUIError, and cancelling the response body
+ * is started (not awaited), when the response is:
  * - any 3xx (Node and other runtimes that expose the redirect);
  * - an opaque redirect (what a browser returns for `redirect: "manual"`);
  * - a response that fetch reached by following a redirect itself, which a
  *   fetch that ignores `redirect: "manual"` returns. It is recognized by
  *   `response.redirected`, or, where fetch leaves `redirected` unset
- *   (whatwg-fetch over XMLHttpRequest, as in React Native), by a
- *   `response.url` other than the request URL (compared without the
- *   fragment). The request was re-sent by then; refusing the response keeps
- *   the caller from using it.
+ *   (whatwg-fetch over XMLHttpRequest), by a `response.url` other than the
+ *   request URL (compared without the fragment). The request was re-sent by
+ *   then; refusing the response only keeps the caller from using it. This
+ *   check is a second line of defense, not a guarantee: a configured fetch
+ *   must not follow redirects itself.
  * The error names the status and the origin of the request only, never its
  * path or query.
  *
@@ -117,7 +153,17 @@ export async function fetchWithoutRedirects<Input extends FetchInput>(
   fetchFn: (input: Input, init: RequestInit) => Promise<Response>,
   input: Input,
   init: RequestInit = {},
+  options: FetchWithoutRedirectsOptions = {},
 ): Promise<Response> {
+  if (!options.fetchHonorsManualRedirect && platformFetchFollowsRedirects()) {
+    throw new AGUIError(
+      `Refused to send a request to ${originForMessage(input)}: this runtime's fetch ` +
+        `(React Native, or the whatwg-fetch polyfill) follows redirects itself and would ` +
+        `re-send the request's headers and body to a redirect target; configure a fetch ` +
+        `that does not follow redirects and set fetchHonorsManualRedirect`,
+    );
+  }
+
   const keepError =
     init.redirect === "error" ||
     (init.redirect === undefined && isRequest(input) && input.redirect === "error");

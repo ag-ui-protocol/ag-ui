@@ -189,6 +189,58 @@ describe("fetchWithoutRedirects", () => {
     });
   }
 
+  describe("on a runtime whose fetch follows redirects itself", () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    for (const [runtime, stub] of [
+      ["React Native", () => vi.stubGlobal("navigator", { product: "ReactNative" })],
+      [
+        "the whatwg-fetch polyfill",
+        () =>
+          vi.stubGlobal(
+            "fetch",
+            Object.assign(() => undefined, { polyfill: true }),
+          ),
+      ],
+    ] as const) {
+      it(`does not call fetch on ${runtime}, and names only the origin`, async () => {
+        stub();
+        const fetchFn = vi.fn(async () => new Response("ok"));
+
+        const error = await failure(
+          fetchWithoutRedirects(fetchFn, "https://api.test/run?token=SECRET", {
+            redirect: "error",
+          }),
+        );
+
+        expect(error).toBeInstanceOf(AGUIError);
+        expect(error.message).toMatch(/^Refused to send a request to https:\/\/api\.test: /);
+        expect(error.message).not.toMatch(/SECRET/);
+        expect(fetchFn).not.toHaveBeenCalled();
+      });
+    }
+
+    it("calls fetch once, with redirect: manual, when fetchHonorsManualRedirect is set", async () => {
+      vi.stubGlobal("navigator", { product: "ReactNative" });
+      const modes: (RequestRedirect | undefined)[] = [];
+
+      const response = await fetchWithoutRedirects(
+        async (_input: string, init: RequestInit) => {
+          modes.push(init.redirect);
+          return new Response("ok");
+        },
+        "https://api.test/run",
+        {},
+        { fetchHonorsManualRedirect: true },
+      );
+
+      expect(await response.text()).toBe("ok");
+      expect(modes).toEqual(["manual"]);
+    });
+  });
+
   describe("with a fetch that leaves response.redirected unset", () => {
     for (const [movedTo, finalUrl] of [
       ["another path on the same origin", "https://api.test/v2/run"],
