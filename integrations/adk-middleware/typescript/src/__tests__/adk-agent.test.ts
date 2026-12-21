@@ -251,4 +251,26 @@ describe("ADKAgent.getCapabilities", () => {
     expect(fetchMock.mock.calls[0][1]?.headers).toEqual({ "X-API-Key": "secret" });
     expect(fetchMock.mock.calls[0][1]?.redirect).toBe("error");
   });
+
+  it("preserves inherited credentials while enforcing redirect policy", async () => {
+    class Options {
+      get credentials(): RequestCredentials {
+        return "omit";
+      }
+    }
+    class CustomAgent extends ADKAgent {
+      protected override capabilitiesRequestInit(): RequestInit {
+        return new Options();
+      }
+    }
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) });
+    globalThis.fetch = fetchMock;
+    const agent = new CustomAgent({ url: "https://api.example.com/v1/chat" });
+
+    await agent.getCapabilities();
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0][1]?.credentials).toBe("omit");
+    expect(fetchMock.mock.calls[0][1]?.redirect).toBe("error");
+  });
 });

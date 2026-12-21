@@ -34,8 +34,11 @@ export class ADKAgent extends HttpAgent {
     const url = this.capabilitiesUrl();
     // Enforce redirect: "error" after capabilitiesRequestInit() so a subclass
     // override supplying custom auth headers cannot re-enable redirects.
+    const { headers, credentials, ...rest } = this.capabilitiesRequestInit();
     const response = await fetch(url, {
-      ...this.capabilitiesRequestInit(),
+      ...rest,
+      headers,
+      credentials,
       redirect: "error",
     });
 

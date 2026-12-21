@@ -56,7 +56,15 @@ export class AntigravityAgent extends HttpAgent {
     const url = this.capabilitiesUrl();
     // `this.fetch` — not the global — so an injected fetch (auth, proxy, retry,
     // a Node polyfill) applies to capability discovery as well as to run().
-    const response = await this.fetch(url, this.capabilitiesRequestInit());
+    // Enforce redirect: "error" after capabilitiesRequestInit() so a subclass
+    // override supplying custom auth headers cannot re-enable redirects.
+    const { headers, credentials, ...rest } = this.capabilitiesRequestInit();
+    const response = await this.fetch(url, {
+      ...rest,
+      headers,
+      credentials,
+      redirect: "error",
+    });
 
     if (!response.ok) {
       let body: string;
