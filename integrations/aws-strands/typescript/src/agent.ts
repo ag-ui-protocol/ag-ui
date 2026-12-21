@@ -4139,12 +4139,15 @@ export class StrandsAgent {
           // not carry over to the retry.
           if (kind === "beforeModelCallEvent") messageIds.clearStreamedIds();
 
-          // The finished model message, after Strands' `ModelMessageEvent`
-          // hooks and before it appends the message and fires
-          // `MessageAddedEvent`. Ahead of every halt below, since the text it
-          // streamed is on the wire whatever happens to the rest of the run.
-          if (kind === "modelMessageEvent") {
-            const message = (event as { message?: StrandsMessage }).message;
+          // The finished model message, or the reply Strands makes up for a
+          // model call a hook cancelled, after the `AfterModelCallEvent` hooks
+          // and before Strands appends it and fires `MessageAddedEvent`. Ahead
+          // of every halt below, since the text it streamed is on the wire
+          // whatever happens to the rest of the run.
+          if (kind === "afterModelCallEvent") {
+            const message = (
+              event as { stopData?: { message?: StrandsMessage } }
+            ).stopData?.message;
             if (message) messageIds.writeStreamedIdsTo(message);
           }
 

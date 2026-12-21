@@ -20,6 +20,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import {
   AfterModelCallEvent,
+  BeforeModelCallEvent,
   MessageAddedEvent,
   SessionManager,
   Message as StrandsMessage,
@@ -267,6 +268,32 @@ describe("messageIds on native messages", () => {
     await collect(agent, minimalRunInput({ messages: [malformed] }));
 
     expect(added.filter(({ role }) => role === "user")).toEqual([]);
+  });
+
+  it("records an empty list on the reply to a model call a hook cancelled", async () => {
+    const { added, plugin } = recordAdded();
+    const cancelModelCall: Plugin = {
+      name: "cancel-model-call",
+      initAgent(agent) {
+        agent.addHook(BeforeModelCallEvent, (event) => {
+          event.cancel = "Not now.";
+        });
+      },
+    };
+    const { agent } = appendingAgent([], {
+      plugins: [plugin, cancelModelCall],
+    });
+
+    const events = await collect(
+      agent,
+      minimalRunInput({ messages: [question("u1")] }),
+    );
+
+    expectNoRunError(events);
+    expect(added).toEqual([
+      { role: "user", messageIds: ["u1"] },
+      { role: "assistant", messageIds: [] },
+    ]);
   });
 
   it("records no id on a prompt built from a tool message", async () => {

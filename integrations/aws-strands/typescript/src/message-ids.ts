@@ -52,7 +52,7 @@ export class AguiMessageIds {
     if (this.streamedIds.at(-1) !== messageId) this.streamedIds.push(messageId);
   }
 
-  /** Writes the streamed ids onto the finished model message. */
+  /** Writes the streamed ids onto the message a model call ends with. */
   writeStreamedIdsTo(message: StrandsMessage): void {
     // `metadata` is readonly in the SDK's types, not at runtime.
     (message as { metadata?: StrandsMessage["metadata"] }).metadata =
