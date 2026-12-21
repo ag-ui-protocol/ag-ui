@@ -174,14 +174,15 @@ const copySource = (working: unknown, operation: CopyOperation) => {
 };
 
 /**
- * The values and bytes `operation` will copy into `working`, after checking
- * that they fit what is left of `budget`. Throws before anything is copied
- * when they do not, and then spends the rest of the limit that was hit: a
+ * Checks that `operation` fits what is left of `budget`, charges its bytes,
+ * and returns the number of values it will copy into `working`, which the
+ * caller charges once the copy is made. Throws before anything is copied when
+ * it does not fit, and then spends the rest of the limit that was hit: a
  * refused copy was measured up to the whole of what was left, and without
  * that every later event of the run could make the client measure that far
  * again.
  */
-const costOfCopy = (
+const chargeCopy = (
   working: unknown,
   operation: CopyOperation,
   index: number,
@@ -189,7 +190,7 @@ const costOfCopy = (
 ) => {
   const source = copySource(working, operation);
   if (source === undefined) {
-    return { values: 0, bytes: 0 };
+    return 0;
   }
   const values = countJsonValuesUpTo(source, budget.remaining);
   if (values > budget.remaining) {
@@ -204,7 +205,10 @@ const costOfCopy = (
     budget.remainingBytes = 0;
     throw new Error("JSON Patch copy size budget exceeded");
   }
-  return { values, bytes };
+  // Charged here, before the copy is built: it stays charged if the copy
+  // then fails.
+  budget.remainingBytes -= bytes;
+  return values;
 };
 
 /**
@@ -390,12 +394,9 @@ export function applyPatchWithinCopyBudget<T>(
     // it, so it writes nothing new.
     const isCopyIntoDocument =
       isContainer(operation) && operation.op === "copy" && operation.path !== "";
-    const copied = isCopyIntoDocument
-      ? costOfCopy(working, operation, index, budget)
-      : { values: 0, bytes: 0 };
+    const copied = isCopyIntoDocument ? chargeCopy(working, operation, index, budget) : 0;
     working = applyOperationAt(working, operation, index);
-    budget.remaining -= copied.values;
-    budget.remainingBytes -= copied.bytes;
+    budget.remaining -= copied;
   }
   return working;
 }
