@@ -1727,7 +1727,17 @@ export class LangGraphAgent extends AbstractAgent {
       // RUN_FINISHED would report that run as a success.
       let truncated = !stopped && !ended && this.hasOpenSpans();
       let finalState: ThreadState<State> | undefined;
-      if (!ended && !stopped && !truncated && this.receivedWholeMessage) {
+      const canReconcileCancel =
+        stopped &&
+        !stoppedByServer &&
+        !ended &&
+        !this.hasOpenSpans() &&
+        this.receivedWholeMessage;
+      if (
+        !ended &&
+        this.receivedWholeMessage &&
+        ((!stopped && !truncated) || canReconcileCancel)
+      ) {
         // A checkpoint can predate this run (exit durability) or still show
         // the interrupt being resumed. Check the run first so a new interrupt
         // reached during the lookup is visible in the final state below.
@@ -1735,13 +1745,32 @@ export class LangGraphAgent extends AbstractAgent {
           streamRunId || (run.serverRunIdKnown ? run.id : undefined);
         // Without a server ID or an explicit end, even an empty checkpoint
         // can belong to a previous run.
-        const status = serverRunId
-          ? (await this.client.runs.get(threadId, serverRunId)).status
-          : undefined;
+        let status: string | undefined;
+        if (serverRunId) {
+          if (canReconcileCancel) {
+            try {
+              status = (await this.client.runs.get(threadId, serverRunId))
+                .status;
+            } catch {
+              // Keep stopped = true when run status is unavailable.
+            }
+          } else {
+            status = (await this.client.runs.get(threadId, serverRunId)).status;
+          }
+        }
         if (detached()) return finish();
-        stopped = status === "interrupted";
-        truncated = !stopped && status !== "success";
-        if (!truncated) {
+        if (canReconcileCancel) {
+          // A late cancel ack can arrive after the run already succeeded on the
+          // server without an explicit end event; only clear stopped on "success".
+          if (status === "success") {
+            stopped = false;
+            truncated = false;
+          }
+        } else {
+          stopped = status === "interrupted";
+          truncated = !stopped && status !== "success";
+        }
+        if (!stopped && !truncated) {
           finalState = await this.client.threads.getState(threadId);
           if (detached()) return finish();
           // Another run may already have advanced the same thread.

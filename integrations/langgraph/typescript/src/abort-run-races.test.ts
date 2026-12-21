@@ -806,4 +806,51 @@ describe("the run stream's end event", () => {
     expect(cancel.accepted).toEqual([SERVER_RUN_ID, SERVER_RUN_ID]);
     expectSettled(agent);
   });
+
+  it("finishes as success when a late cancel acks after completion without an end event", async () => {
+    const cancel = cancelSpy();
+    const agent = createAgent(cancel);
+    (agent as any).client.runs.get = vi.fn().mockResolvedValue({
+      run_id: SERVER_RUN_ID,
+      status: "success",
+    });
+    async function* chunks() {
+      yield modelChunk({ content: "Hel" });
+      yield modelEnd();
+      agent.abortRun();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    useStream(agent, chunks);
+
+    const events = await run(agent);
+
+    expect(cancel.accepted).toEqual([SERVER_RUN_ID]);
+    expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+    expect(events.at(-1)).not.toHaveProperty("outcome");
+    expectSettled(agent);
+  });
+
+  it("preserves cancelled outcome when late cancel has no end event and runs.get is unavailable", async () => {
+    const cancel = cancelSpy();
+    const agent = createAgent(cancel);
+    (agent as any).client.runs.get = vi
+      .fn()
+      .mockRejectedValue(new Error("unavailable"));
+    async function* chunks() {
+      yield modelChunk({ content: "Hel" });
+      yield modelEnd();
+      agent.abortRun();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    useStream(agent, chunks);
+
+    const events = await run(agent);
+
+    expect(cancel.accepted).toEqual([SERVER_RUN_ID]);
+    expect(events.at(-1)).toMatchObject({
+      type: EventType.RUN_FINISHED,
+      outcome: { type: "cancelled" },
+    });
+    expectSettled(agent);
+  });
 });
