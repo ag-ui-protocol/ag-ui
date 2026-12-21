@@ -28,6 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Exhaustive switches over `EventType` or `BaseEvent` must handle the new cases.
   Existing constructors and legacy thinking events remain available.
 
+### Changed
+
+- **Breaking:** the minimum Dart SDK is now 3.4.0 (was 3.3.0), and the
+  minimum `package:http` is now 1.3.0 (`http: ^1.3.0`, was `^1.1.0`).
+  http 1.3.0 is the first release whose browser client can turn redirects
+  off, and it requires Dart 3.4.0. Projects on Dart 3.3, or on Flutter
+  releases that ship Dart 3.3, must upgrade.
+
 ### Fixed
 
 - Bound incremental SSE byte-to-line framing before a terminator or end of

@@ -2,8 +2,15 @@
 
 ## Unreleased
 
-- Sends no request to an MCP server on a runtime whose fetch follows redirects itself (React Native, or the whatwg-fetch polyfill); such a fetch would re-send the configured headers and the tool-call body to a redirect target. To send from such a runtime, install a global fetch that does not follow redirects and pass `fetchHonorsManualRedirect: true` (exactly `true`) in `MCPMiddlewareOptions`.
-- The redirect checks now use `fetchWithoutRedirects` from `@ag-ui/client`, so this release needs an `@ag-ui/client` that exports it.
+- MCP requests follow no redirect and stay on the configured server's origin. Every request is sent with `redirect: "manual"`, and a redirect response fails it with an error such as `Refused a 302 redirect from <origin>: redirects are not followed; configure the final URL instead`, so `connect()` fails at once. A request to another origin is refused before it is sent. Configure each server with its final URL.
+- `redirect: "error"` is not used, so the middleware runs on Cloudflare Workers without the `fetch_redirect_error` compatibility flag.
+- Sends no request to an MCP server on a runtime whose fetch follows redirects itself (React Native, or the whatwg-fetch polyfill); such a fetch would re-send the configured headers and the tool-call body to a redirect target. To send from such a runtime, install a global fetch that does not follow redirects and pass `fetchHonorsManualRedirect: true` in `MCPMiddlewareOptions`. Only a literal `true` opts in: `"true"`, `1` or any other value keeps the refusal.
+- The redirect checks use `fetchWithoutRedirects` from `@ag-ui/client`, the same check `HttpAgent` uses, so this release needs an `@ag-ui/client` that exports it.
+
+### Breaking changes
+
+- An MCP server reached through a redirect (http to https, a trailing slash, a moved path) no longer connects. Configure its final URL.
+- On React Native or the whatwg-fetch polyfill, the middleware sends nothing unless `fetchHonorsManualRedirect: true` is set.
 
 ## 0.0.2 — 2026-09-11
 

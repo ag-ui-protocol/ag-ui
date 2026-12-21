@@ -342,8 +342,9 @@ private fun adjustDecimalExponent(exponent: String, adjustment: Int): String {
  *
  * Unknown operations are neither: they are dropped with a warning and the rest of the delta applies.
  *
- * The copy operations of all the deltas in a run may write 1,000,000 values together; a delta whose
- * copies go past that cannot be applied. With an [agent], the run is the agent's current run, which
+ * The copy operations of all the deltas in a run may write 1,000,000 values and 16 MiB of estimated
+ * serialized size together; a delta whose copies go past either limit cannot be applied, and every
+ * later copy in the run is refused too. With an [agent], the run is the agent's current run, which
  * only [AbstractAgent.runAgent] and [AbstractAgent.runAgentObservable] start, never RUN_STARTED.
  * Without one, this call is the run.
  */

@@ -16,9 +16,8 @@ dart run bin/verify.dart
 This is a separate package with a path dependency on the actual SDK. It resolves
 only runtime dependencies, imports the public library and verifies a canonical
 request and typed HTTP/SSE response against a local server. It needs neither a
-Dojo server nor the SDK's dev dependencies or Flutter example. Dart 3.3's pub
-automatically attempts the example when run from the SDK root, and has no
-`--no-example` option. Run this consumer from its own directory instead.
+Dojo server nor the SDK's dev dependencies or Flutter example. Run it from its
+own directory: from the SDK root, pub also resolves the Flutter example.
 
 CI runs this check with Dart 3.4.0 and stable. It verifies consumer compatibility;
 the full SDK test suite and the Flutter example have their own checks below.

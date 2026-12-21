@@ -44,6 +44,29 @@ Redirects are not followed; configure the final URL. A 3xx response throws
 `ClientError.httpError(statusCode:)`, and missing or incorrect media types throw
 `ClientError.invalidResponse`.
 
+#### JSON Patch copy budget
+
+The `copy` operations of a run's `STATE_DELTA` patches share one
+`PatchApplicator.CopyBudget`: together they may write at most 1,000,000 JSON
+values (`CopyBudget.limit`) and 16 MiB of estimated serialized size
+(`CopyBudget.maxCopyBytes`, 16,777,216 bytes). Each copy is charged before it
+is made. A patch whose copies do not fit is not applied, and it throws
+`PatchApplicator.PatchError.copyBudgetExceeded(limit:)` or
+`PatchApplicator.PatchError.copySizeBudgetExceeded`, whose description is
+`JSON Patch copy size budget exceeded`. After the first refusal, every later
+copy in the run is refused too. In `applyEvents`, the error ends the stream.
+
+The budget starts over only when the client starts a run, never on a server
+event such as `RUN_STARTED`. Each `applyEvents` call is one run. A
+`StateManager` keeps one budget until you call `resetCopyBudget()` or
+`reset()`; call `resetCopyBudget()` when you start a run. To share a budget
+across your own `PatchApplicator` calls, use
+`apply(patch:to:copyBudget:)`; `apply(patch:to:)` gives each call a new budget.
+
+`copyBudgetExceeded(limit:)` and `copySizeBudgetExceeded` are new
+`PatchError` cases, so an exhaustive `switch` over `PatchError` must handle
+them.
+
 ### AGUICore
 Protocol types, events, and message definitions.
 - **Events**: All AG-UI protocol event types and serialization
