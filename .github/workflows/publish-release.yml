@@ -1469,33 +1469,27 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-  publish-dotnet:
-    name: Publish to NuGet
-    needs: [build, build-kotlin, publish]
-    # The NuGet lane runs after npm/PyPI. That sequencing avoids racing over
-    # tags/GitHub Releases on mixed releases and prevents a NuGet publish after
-    # an earlier registry lane failed.
+  # .NET builds, tests and packs HERE, with no environment and no id-token, so
+  # project code never runs in the job that can sign and push (publish-dotnet).
+  # It is separate from `build` because it needs a Windows runner.
+  build-dotnet:
+    name: Build and pack NuGet packages
+    needs: build
     if: >
-      always() &&
       needs.build.result == 'success' &&
-      (needs.build.outputs.mode == 'prerelease' || (needs['build-kotlin'].result == 'success' || needs['build-kotlin'].result == 'skipped')) &&
-      (needs.publish.result == 'success' || needs.publish.result == 'skipped') &&
       ((needs.build.outputs.mode == 'stable' && needs.build.outputs.dotnet_count != '0') ||
        (needs.build.outputs.mode == 'prerelease' && needs.build.outputs.pre_dotnet_count != '0')) &&
       (github.event_name != 'workflow_dispatch' || inputs.dry_run != true)
     runs-on: windows-latest
     timeout-minutes: 45
-    environment: nuget
     permissions:
-      contents: write
-      id-token: write
+      contents: read
     steps:
       - name: Checkout release ref
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ needs.build.outputs.source_sha }}
-          token: ${{ secrets.GITHUB_TOKEN }}
           # Step08_Multimodal integration test reads ag-ui-logo.png, which is
           # stored via Git LFS. Without the real bytes the snapshot diff fails.
           lfs: true
@@ -1570,6 +1564,99 @@ jobs:
           set -euo pipefail
           bash scripts/release/pack-dotnet-packages.sh "$MODE" dotnet-packages.json artifacts/nuget
           ls -la artifacts/nuget
+
+      - name: Upload NuGet packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: nuget-packages
+          path: artifacts/nuget/
+          if-no-files-found: error
+          # Longer than the npm artifacts, so publish-dotnet can still be re-run
+          # on its own some days after a registry or signing outage.
+          retention-days: 7
+
+  publish-dotnet:
+    name: Publish to NuGet
+    needs: [build, build-kotlin, build-dotnet, publish]
+    # The NuGet lane runs after npm/PyPI. That sequencing avoids racing over
+    # tags/GitHub Releases on mixed releases and prevents a NuGet publish after
+    # an earlier registry lane failed.
+    if: >
+      always() &&
+      needs.build.result == 'success' &&
+      (needs.build.outputs.mode == 'prerelease' || (needs['build-kotlin'].result == 'success' || needs['build-kotlin'].result == 'skipped')) &&
+      needs['build-dotnet'].result == 'success' &&
+      (needs.publish.result == 'success' || needs.publish.result == 'skipped') &&
+      ((needs.build.outputs.mode == 'stable' && needs.build.outputs.dotnet_count != '0') ||
+       (needs.build.outputs.mode == 'prerelease' && needs.build.outputs.pre_dotnet_count != '0')) &&
+      (github.event_name != 'workflow_dispatch' || inputs.dry_run != true)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    environment: nuget
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Checkout release ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.build.outputs.source_sha }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68  # v6.0.0
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+            10.0.x
+
+      - name: Prepare NuGet package set
+        shell: bash
+        env:
+          MODE: ${{ needs.build.outputs.mode }}
+          DOTNET_PACKAGES: ${{ needs.build.outputs.dotnet_packages }}
+          PRE_DOTNET_PACKAGES: ${{ needs.build.outputs.pre_dotnet_packages_json }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "prerelease" ]; then
+            printf '%s' "$PRE_DOTNET_PACKAGES" > dotnet-packages.json
+          else
+            printf '%s' "$DOTNET_PACKAGES" > dotnet-packages.json
+          fi
+          jq -e 'type == "array" and length > 0' dotnet-packages.json >/dev/null
+
+      - name: Download NuGet packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: nuget-packages
+          path: artifacts/nuget
+
+      # The sign and push steps take every file in artifacts/nuget, so it must
+      # hold the detected packages (and their symbol packages) and nothing else.
+      - name: Check the NuGet package set
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob dotglob
+          EXPECTED="|"
+          while read -r pkg; do
+            NAME=$(echo "$pkg" | jq -r '.name')
+            VERSION=$(echo "$pkg" | jq -r '.version')
+            if [ ! -f "artifacts/nuget/${NAME}.${VERSION}.nupkg" ]; then
+              echo "::error::Missing artifacts/nuget/${NAME}.${VERSION}.nupkg"
+              exit 1
+            fi
+            EXPECTED="${EXPECTED}${NAME}.${VERSION}.nupkg|${NAME}.${VERSION}.snupkg|"
+          done < <(jq -c '.[]' dotnet-packages.json)
+          for file in artifacts/nuget/*; do
+            if [[ "$EXPECTED" != *"|${file##*/}|"* ]]; then
+              echo "::error::Unexpected file in the NuGet artifact: ${file}"
+              exit 1
+            fi
+          done
 
       # ── Author signing (pack → SIGN → push) ────────────────────────────────
       # Author-signs the packed *.nupkg in place with a DigiCert code-signing
@@ -1825,7 +1912,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   publish-maven:
-    needs: [build, build-kotlin, publish, publish-dotnet]
+    needs: [build, build-kotlin, build-dotnet, publish, publish-dotnet]
     # Third registry lane; publish-kotlin runs after it. Sequenced after npm/PyPI
     # and NuGet for the same reason publish-dotnet is sequenced after publish: it
     # avoids racing over tags and the shared daily GitHub Release, and it stops a
@@ -1839,6 +1926,7 @@ jobs:
       needs.build.result == 'success' &&
       (needs['build-kotlin'].result == 'success' || needs['build-kotlin'].result == 'skipped') &&
       (needs.publish.result == 'success' || needs.publish.result == 'skipped') &&
+      (needs['build-dotnet'].result == 'success' || needs['build-dotnet'].result == 'skipped') &&
       (needs['publish-dotnet'].result == 'success' || needs['publish-dotnet'].result == 'skipped') &&
       needs.build.outputs.mode == 'stable' &&
       needs.build.outputs.java_count != '0' &&
@@ -2034,11 +2122,12 @@ jobs:
   # event-derived intent gates.
   publish-kotlin:
     name: Publish Kotlin to Maven Central
-    needs: [build, build-kotlin, publish, publish-dotnet, publish-maven]
+    needs: [build, build-kotlin, build-dotnet, publish, publish-dotnet, publish-maven]
     if: >
       always() && needs.build.result == 'success' &&
       needs['build-kotlin'].result == 'success' &&
       (needs.publish.result == 'success' || needs.publish.result == 'skipped') &&
+      (needs['build-dotnet'].result == 'success' || needs['build-dotnet'].result == 'skipped') &&
       (needs['publish-dotnet'].result == 'success' || needs['publish-dotnet'].result == 'skipped') &&
       (needs['publish-maven'].result == 'success' || needs['publish-maven'].result == 'skipped') &&
       needs.build.outputs.mode == 'stable' &&
@@ -2190,7 +2279,7 @@ jobs:
   # kotlin-workflow.test.ts checks that over every lane outcome.
   cleanup-release-next:
     name: Delete release/next
-    needs: [build, build-kotlin, publish, publish-dotnet, publish-maven, publish-kotlin]
+    needs: [build, build-kotlin, build-dotnet, publish, publish-dotnet, publish-maven, publish-kotlin]
     if: >
       always() &&
       needs.build.result == 'success' &&
@@ -2198,6 +2287,7 @@ jobs:
       (github.event_name != 'workflow_dispatch' || inputs.dry_run != true) &&
       (needs['build-kotlin'].result == 'success' || needs['build-kotlin'].result == 'skipped') &&
       (needs.publish.result == 'success' || needs.publish.result == 'skipped') &&
+      (needs['build-dotnet'].result == 'success' || needs['build-dotnet'].result == 'skipped') &&
       (needs['publish-dotnet'].result == 'success' || needs['publish-dotnet'].result == 'skipped') &&
       (needs['publish-maven'].result == 'success' || needs['publish-maven'].result == 'skipped') &&
       (needs['publish-kotlin'].result == 'success' || needs['publish-kotlin'].result == 'skipped') &&
@@ -2248,7 +2338,7 @@ jobs:
 
   notify:
     name: Notify release results
-    needs: [build, build-kotlin, publish, publish-dotnet, publish-maven, publish-kotlin]
+    needs: [build, build-kotlin, build-dotnet, publish, publish-dotnet, publish-maven, publish-kotlin]
     # Run on every real-release context: a push-to-main (merged release PR /
     # version-bump) or a non-dry-run workflow_dispatch. Skipped on dry-run
     # dispatches (the builder also suppresses dry-run, but gating the job off
@@ -2486,7 +2576,7 @@ jobs:
           PY_PACKAGES: ${{ needs.build.outputs.py_packages }}
           NUGET_INTENDED: ${{ steps.intent.outputs.nuget_intended }}
           NUGET_RESULT: ${{ needs['publish-dotnet'].result }}
-          NUGET_BUILD_RESULT: ${{ needs.build.result }}
+          NUGET_BUILD_RESULT: ${{ needs.build.result == 'failure' && 'failure' || needs['build-dotnet'].result }}
           NUGET_PACKAGES: ${{ needs.build.outputs.dotnet_packages }}
           MAVEN_INTENDED: ${{ steps.intent.outputs.java_intended }}
           KOTLIN_INTENDED: ${{ steps.intent.outputs.kotlin_intended }}

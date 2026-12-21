@@ -93,6 +93,7 @@ function state(kotlin = "success", mode = "stable", count = "3"): any {
       result: kotlin,
       outputs: { count },
     },
+    "build-dotnet": { result: "success" },
     publish: { result: "success" },
     "publish-dotnet": { result: "success" },
     "publish-maven": { result: "success" },
@@ -378,7 +379,12 @@ process.exit(0);
 test("release/next cleanup runs in its own main-only environment job with no checkout, no repo code and no job token", () => {
   const job = publishWorkflow.jobs[CLEANUP_JOB];
   assert.ok(job, `missing ${CLEANUP_JOB} job`);
-  assert.deepEqual(job.needs, ["build", "build-kotlin", ...LANES]);
+  assert.deepEqual(job.needs, [
+    "build",
+    "build-kotlin",
+    "build-dotnet",
+    ...LANES,
+  ]);
   assert.deepEqual(job.permissions, {});
   assert.equal(job.environment, "devops-bot-release");
   assert.deepEqual(
@@ -508,12 +514,14 @@ function releaseRuns(): { needs: any; github: any; inputs: any }[] {
     Array.from({ length: 1 << n }, (_, i) =>
       Array.from({ length: n }, (_, b) => ((i >> b) & 1 ? "1" : "0")),
     );
-  const jobIf = (name: string, needs: any, t: any) =>
-    stepCondition(publishWorkflow.jobs[name].if, {
-      ...t,
-      needs,
-      status: jobStatus(needs),
-    });
+  // As on GitHub, a job sees only the jobs in its own `needs`.
+  const jobIf = (name: string, ended: any, t: any) => {
+    const job = publishWorkflow.jobs[name];
+    const needs = Object.fromEntries(
+      [job.needs].flat().map((n: string) => [n, ended[n]]),
+    );
+    return stepCondition(job.if, { ...t, needs, status: jobStatus(needs) });
+  };
   const lanes = [
     "publish",
     "publish-dotnet",
@@ -548,7 +556,7 @@ function releaseRuns(): { needs: any; github: any; inputs: any }[] {
               pre_dotnet_count: pre,
             },
           };
-          extend({ build }, ["build-kotlin", ...lanes], t);
+          extend({ build }, ["build-kotlin", "build-dotnet", ...lanes], t);
         }
   return runs;
 }
@@ -576,7 +584,7 @@ function decisionTable(decide: (run: any) => boolean) {
       run.needs.build.result,
       run.needs.build.outputs.mode || "none",
       live,
-      ...["build-kotlin", ...Object.keys(OLD_CLEANUP_IF)].map(
+      ...["build-kotlin", "build-dotnet", ...Object.keys(OLD_CLEANUP_IF)].map(
         (j) => run.needs[j].result,
       ),
     ].join(" ");

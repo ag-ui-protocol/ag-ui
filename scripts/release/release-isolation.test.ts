@@ -13,7 +13,13 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseYaml, runStep, stepNamed } from "./lib/workflow-model.mjs";
+import {
+  condition,
+  parseYaml,
+  render,
+  runStep,
+  stepNamed,
+} from "./lib/workflow-model.mjs";
 
 const load = (file: string) =>
   parseYaml(readFileSync(join(".github/workflows", file), "utf8"));
@@ -126,4 +132,136 @@ test("every NuGet package must carry the expected signing certificate", () => {
     fakeTool(dir, bin, "dotnet", verify);
     assert.notEqual(run().status, 0, "a different signer stops the release");
   });
+});
+
+// ------------------------------------------------------- NuGet build
+
+const NUGET_BUILD = "build-dotnet";
+const CHECK_NUPKGS = "Check the NuGet package set";
+
+test("NuGet packages are built and tested without any publishing identity", () => {
+  const build = publishWorkflow.jobs[NUGET_BUILD];
+  assert.ok(build, `missing ${NUGET_BUILD} job`);
+  assert.deepEqual(build.permissions, { contents: "read" });
+  assert.equal(build.environment, undefined);
+  assert.doesNotMatch(JSON.stringify(build), /secrets\.|id-token/);
+  const commands = (job: any) =>
+    job.steps.map((s: any) => s.run ?? "").join("\n");
+  const projectCode =
+    /dotnet (build|test|pack|restore|run|msbuild|publish)\b|pack-dotnet-packages/;
+  assert.match(commands(build), /dotnet test/);
+  assert.match(commands(build), /pack-dotnet-packages\.sh/);
+  assert.doesNotMatch(
+    commands(publishWorkflow.jobs["publish-dotnet"]),
+    projectCode,
+  );
+  const upload = stepsUsing(build, "actions/upload-artifact")[0].with;
+  const download = stepsUsing(
+    publishWorkflow.jobs["publish-dotnet"],
+    "actions/download-artifact",
+  )[0].with;
+  assert.equal(upload["if-no-files-found"], "error");
+  assert.equal(download.name, upload.name);
+  // The push step globs this directory.
+  assert.equal(download.path, "artifacts/nuget");
+});
+
+test("the NuGet publish job takes exactly the detected packages", () => {
+  const job = publishWorkflow.jobs["publish-dotnet"];
+  const names = job.steps.map((s: any) => s.name);
+  assert.ok(names.includes(CHECK_NUPKGS), `missing step ${CHECK_NUPKGS}`);
+  assert.ok(
+    names.indexOf(CHECK_NUPKGS) < names.indexOf("Azure login (OIDC)") &&
+      names.indexOf(CHECK_NUPKGS) < names.indexOf("NuGet login"),
+  );
+  const step = stepNamed(job, CHECK_NUPKGS);
+  const status = (files: string[]) =>
+    withSandbox((dir, bin) => {
+      writeFileSync(
+        join(dir, "dotnet-packages.json"),
+        JSON.stringify([
+          { name: "AGUI.A", version: "1.0.0" },
+          { name: "AGUI.B", version: "1.0.0-rc.1" },
+        ]),
+      );
+      mkdirSync(join(dir, "artifacts/nuget"), { recursive: true });
+      for (const f of files) writeFileSync(join(dir, "artifacts/nuget", f), "");
+      return runStep(
+        step,
+        {},
+        { workflow: publishWorkflow, job, bin, cwd: dir },
+      ).status;
+    });
+  const both = ["AGUI.A.1.0.0.nupkg", "AGUI.B.1.0.0-rc.1.nupkg"];
+  assert.equal(status(both), 0);
+  assert.equal(status([...both, "AGUI.A.1.0.0.snupkg"]), 0);
+  assert.equal(status(both.slice(1)), 1, "missing package");
+  assert.equal(status([]), 1, "empty artifact");
+  for (const extra of [
+    "Other.1.0.0.nupkg",
+    "AGUI.A.1.0.1.nupkg",
+    "Other.1.0.0.snupkg",
+    ".hidden.nupkg",
+  ])
+    assert.equal(status([...both, extra]), 1, extra);
+});
+
+test("a failed NuGet build stops the later lanes and is reported as a NuGet failure", () => {
+  const outputs = {
+    mode: "stable",
+    dotnet_count: "1",
+    java_count: "1",
+    kotlin_count: "1",
+    ts_count: "1",
+    py_count: "0",
+  };
+  const ctx = (nugetBuild: string, nuget: string) => ({
+    github: { event_name: "push" },
+    inputs: {},
+    needs: {
+      build: { result: "success", outputs },
+      "build-kotlin": { result: "success" },
+      [NUGET_BUILD]: { result: nugetBuild },
+      publish: { result: "success" },
+      "publish-dotnet": { result: nuget },
+      "publish-maven": { result: "success" },
+      "publish-kotlin": { result: "success" },
+    },
+  });
+  const { jobs } = publishWorkflow;
+  assert.equal(condition(jobs["publish-dotnet"].if, ctx("success", "")), true);
+  for (const result of ["failure", "cancelled", "skipped"])
+    assert.equal(
+      condition(jobs["publish-dotnet"].if, ctx(result, "")),
+      false,
+      result,
+    );
+  for (const name of [
+    "publish-maven",
+    "publish-kotlin",
+    "cleanup-release-next",
+  ]) {
+    assert.ok(jobs[name].needs.includes(NUGET_BUILD), name);
+    for (const result of ["success", "skipped"])
+      assert.equal(condition(jobs[name].if, ctx(result, result)), true, name);
+    for (const result of ["failure", "cancelled"])
+      assert.equal(
+        condition(jobs[name].if, ctx(result, "skipped")),
+        false,
+        name,
+      );
+  }
+  assert.ok(jobs.notify.needs.includes(NUGET_BUILD));
+  const reported = (c: any) =>
+    render(
+      stepNamed(jobs.notify, "Build release notification message").env
+        .NUGET_BUILD_RESULT,
+      c,
+    );
+  assert.equal(reported(ctx("failure", "skipped")), "failure");
+  assert.equal(reported(ctx("cancelled", "skipped")), "cancelled");
+  assert.equal(reported(ctx("success", "success")), "success");
+  const early = ctx("skipped", "skipped");
+  early.needs.build.result = "failure";
+  assert.equal(reported(early), "failure");
 });

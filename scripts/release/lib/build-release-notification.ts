@@ -179,7 +179,7 @@ export interface BuildReleaseNotificationInput {
   nugetIntended: string;
   /** needs.publish-dotnet.result mapped to the NuGet lane. */
   nugetResult: JobResult;
-  /** needs.build.result mapped to the NuGet lane. */
+  /** needs.build-dotnet.result, or "failure" when the shared build failed. */
   nugetBuildResult: JobResult;
   /** needs.build.outputs.dotnet_packages — the published NuGet package set. */
   nugetPackages: PublishedPackage[];
