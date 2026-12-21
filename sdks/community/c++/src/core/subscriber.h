@@ -235,11 +235,20 @@ public:
 
     /**
      * @brief Maximum JSON nesting depth for agent state and activity content
-     *        after a STATE_* or ACTIVITY_* event is applied. An event whose
-     *        result would be deeper is rejected and leaves them unchanged.
+     *        after a STATE_*, ACTIVITY_* or MESSAGES_SNAPSHOT event is applied.
+     *        An event whose result would be deeper is rejected and leaves them
+     *        unchanged.
      */
     void setMaxJsonDepth(size_t depth) { m_maxJsonDepth = depth; }
     size_t maxJsonDepth() const { return m_maxJsonDepth; }
+
+    /**
+     * @brief Starts a new copy budget: from here on, the copy operations of
+     *        STATE_DELTA and ACTIVITY_DELTA patches may write
+     *        kMaxCopiedJsonNodesPerRun nodes in all before a patch is rejected.
+     *        HttpAgent::runAgent() calls it when it starts a run.
+     */
+    void resetCopyBudget() { m_copiedJsonNodes = 0; }
 
 private:
     std::vector<Message> m_messages;
@@ -247,6 +256,8 @@ private:
     nlohmann::json m_state = nlohmann::json::object();
     std::string m_result;
     size_t m_maxJsonDepth = kDefaultJsonDepthLimit;
+    // Nodes that copy operations wrote since resetCopyBudget().
+    size_t m_copiedJsonNodes = 0;
 
     std::map<MessageId, std::string> m_textBuffers;
     std::map<ToolCallId, std::string> m_toolCallArgsBuffers;

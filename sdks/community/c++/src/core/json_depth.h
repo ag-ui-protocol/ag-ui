@@ -22,14 +22,30 @@ constexpr size_t kDefaultJsonDepthLimit = 64;
 /// Matches HttpAgent::kMaxAllowedJsonDepth.
 constexpr size_t kMaxJsonDepthLimit = 128;
 
+/// Largest number of JSON nodes (values of any kind: objects, arrays and
+/// scalars) that copy operations may write in one run, STATE_DELTA and
+/// ACTIVITY_DELTA patches together. A patch whose copies go past it is
+/// rejected with a Parse/ParseJsonError AgentError.
+///
+/// A copy can double a document while it adds a single level of nesting, so
+/// the depth limit alone lets a patch of a few hundred bytes build billions of
+/// nodes. One SSE event, at most SseParser::kMaxBufferSize (10 MB), carries on
+/// the order of a million nodes; the budget lets the copies of a run write
+/// about as much again, so copies grow memory by at most a fixed amount per
+/// run. It starts over only when the client starts a run (HttpAgent::runAgent()),
+/// never on an event from the server, which can send RUN_STARTED at will.
+constexpr size_t kMaxCopiedJsonNodesPerRun = 1000000;
+
 // The depth limit applies to a VALUE the SDK keeps: the agent state or the
 // content of an activity message. A value nested exactly maxDepth levels is
 // accepted on every path; one level more is rejected (exceedsJsonDepthLimit).
 // A value from an SSE event (STATE_SNAPSHOT, STATE_DELTA result,
-// ACTIVITY_SNAPSHOT, ACTIVITY_DELTA result) is rejected with a
-// Parse/ParseJsonError AgentError. State that the caller or a subscriber
+// ACTIVITY_SNAPSHOT, ACTIVITY_DELTA result, activity content in
+// MESSAGES_SNAPSHOT) is rejected with a Parse/ParseJsonError AgentError,
+// however deep the event around it. State that the caller or a subscriber
 // supplies (withInitialState(), setState(), a subscriber mutation) is rejected
 // with a Validation/ValidationError AgentError (validateSuppliedStateDepth).
+// The rest of an event is bounded only by kEventPayloadDepthLimit.
 
 /// The one depth rule. True when a value nested @p depth levels is past
 /// @p maxDepth. Every depth check in the SDK, including the parse-time bound,
@@ -38,20 +54,23 @@ constexpr bool exceedsJsonDepthLimit(size_t depth, size_t maxDepth) {
     return depth > maxDepth;
 }
 
-/// Levels that an SSE event payload can need above the limit to carry a value
-/// at the limit. A snapshot adds one level (the event object). A patch adds
-/// three (the event object, the patch array and the operation), and a patch
-/// can replace the whole document, because the path "/" names the root:
-/// {"delta":[{"op":"replace","path":"/","value":V}]} with V at the limit is
-/// limit + 3 levels deep.
-constexpr size_t kEventEnvelopeDepth = 3;
+/// Levels of an SSE event payload around the deepest value the SDK keeps. A
+/// snapshot adds one level (the event object). A patch adds three (the event
+/// object, the patch array and the operation), and a patch can replace the
+/// whole document, because the path "/" names the root. A server may echo the
+/// run input in RUN_STARTED, and the content of an activity message there sits
+/// four levels deep: inside the event object, "input", "messages" and the
+/// message object.
+constexpr size_t kEventEnvelopeDepth = 4;
 
-/// Nesting depth limit for a whole SSE event payload when the values it carries
-/// are limited to @p valueDepthLimit. The payload limit only keeps parsing
-/// bounded; the value limit is checked where the value is applied.
-constexpr size_t eventPayloadDepthLimit(size_t valueDepthLimit) {
-    return valueDepthLimit + kEventEnvelopeDepth;
-}
+/// Nesting depth limit for a whole SSE event payload. It only keeps parsing
+/// and the recursive walks after it (copies, serialization) within the stack,
+/// so it is fixed rather than derived from the configured limit: a payload may
+/// carry a value at the largest configurable limit inside the deepest envelope,
+/// and a low configured limit must not reject an ordinary event (a
+/// MESSAGES_SNAPSHOT with a tool call is six levels deep). The configured
+/// limit is checked on the values the SDK keeps, where they are applied.
+constexpr size_t kEventPayloadDepthLimit = kMaxJsonDepthLimit + kEventEnvelopeDepth;
 
 /**
  * @brief Nesting depth of a JSON value: 0 for a scalar, 1 for a container
@@ -60,6 +79,18 @@ constexpr size_t eventPayloadDepthLimit(size_t valueDepthLimit) {
  * Measured with an explicit stack, so it is safe on any input depth.
  */
 size_t jsonNestingDepth(const nlohmann::json& value);
+
+/// Nesting depth and size of a JSON value.
+struct JsonShape {
+    size_t depth = 0;  ///< as jsonNestingDepth()
+    size_t nodes = 0;  ///< values of any kind in it, itself included
+};
+
+/**
+ * @brief Nesting depth and number of nodes of @p value, measured in one walk
+ *        with an explicit stack, so it is safe on any input depth.
+ */
+JsonShape jsonShape(const nlohmann::json& value);
 
 /**
  * @brief Throws a Parse/ParseJsonError AgentError when @p value is nested
@@ -76,6 +107,14 @@ void enforceJsonNestingDepth(const nlohmann::json& value, size_t maxDepth, const
 [[noreturn]] void throwJsonNestingDepthExceeded(size_t maxDepth, const std::string& subject);
 
 /**
+ * @brief Throws the Parse/ParseJsonError AgentError for copy operations that
+ *        write more than kMaxCopiedJsonNodesPerRun nodes in one run.
+ *
+ * @param subject Text that names the patched document in the error message.
+ */
+[[noreturn]] void throwJsonCopyBudgetExceeded(const std::string& subject);
+
+/**
  * @brief Throws a Validation/ValidationError AgentError when agent state that
  *        the caller or a subscriber supplies is nested deeper than @p maxDepth.
  *
@@ -90,9 +129,21 @@ void enforceJsonNestingDepth(const nlohmann::json& value, size_t maxDepth, const
 void validateSuppliedStateDepth(const nlohmann::json& state, size_t maxDepth, const std::string& source);
 
 /**
+ * @brief Throws the Parse/ParseJsonError AgentError of enforceJsonNestingDepth
+ *        when the JSON in @p text is nested deeper than @p maxDepth, without
+ *        building it.
+ *
+ * Only the depth is checked: text that is not JSON, or that is malformed
+ * before it gets too deep, passes. Takes time linear in the length of @p text.
+ */
+void enforceJsonTextNestingDepth(const std::string& text, size_t maxDepth, const std::string& subject);
+
+/**
  * @brief Parses @p text and rejects it, without building it, when it is
  *        nested deeper than @p maxDepth. Malformed input throws
  *        nlohmann::json::parse_error as usual.
+ *
+ * Takes time linear in the length of @p text, whatever its shape.
  */
 nlohmann::json parseJsonWithDepthLimit(const std::string& text, size_t maxDepth, const std::string& subject);
 

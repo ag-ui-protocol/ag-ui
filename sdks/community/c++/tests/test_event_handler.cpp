@@ -1437,22 +1437,119 @@ TEST(EventHandlerTest, StateDeltaRejectsOperationPastLimitThatALaterOperationUnd
 }
 
 TEST(EventHandlerTest, StateDeltaMeasuresCopyOfAncestorAsWritten) {
-    // Copying the root to "/p/q/r/s/t" first creates the objects p..s in the
-    // root, so the copy holds them too: the written value has depth 5, not
-    // the depth 1 the root had before the operation, and the state reaches 10.
+    // Copying the root to "/p/q/r/s/t" creates the objects p..s in the root,
+    // but the copy holds the root as it was before the operation: the written
+    // value has depth 1, and the state reaches 6.
     const nlohmann::json initial = {{"counter", 0}};
     EventHandler handler({}, initial, {});
     handler.setMaxJsonDepth(kSmallDepthLimit);
     auto event = std::make_unique<StateDeltaEvent>();
-    event->delta = nlohmann::json::array({{{"op", "copy"}, {"from", ""}, {"path", "/p/q/r/s/t"}},
-                                          {{"op", "remove"}, {"path", "/p"}}});
+    event->delta = nlohmann::json::array({{{"op", "copy"}, {"from", ""}, {"path", "/p/q/r/s/t"}}});
+    ASSERT_NO_THROW(handler.handleEvent(std::move(event)));
+    EXPECT_EQ(handler.state(), nlohmann::json::parse(R"({"counter":0,"p":{"q":{"r":{"s":{"t":{"counter":0}}}}}})"));
+
+    // A path at the limit passes the check of its length, and the value it
+    // writes takes the state one level past the limit, which a later
+    // operation that removes it does not undo.
+    EventHandler pastLimit({}, initial, {});
+    pastLimit.setMaxJsonDepth(kSmallDepthLimit);
+    auto deeper = std::make_unique<StateDeltaEvent>();
+    deeper->delta = nlohmann::json::array({{{"op", "copy"}, {"from", ""}, {"path", repeatedPath(kSmallDepthLimit)}},
+                                           {{"op", "remove"}, {"path", "/a"}}});
     try {
-        handler.handleEvent(std::move(event));
+        pastLimit.handleEvent(std::move(deeper));
         ADD_FAILURE() << "delta was accepted";
     } catch (const AgentError& e) {
         expectSmallLimitDepthError(e, "Agent state after STATE_DELTA");
     }
-    EXPECT_EQ(handler.state(), initial);
+    EXPECT_EQ(pastLimit.state(), initial);
+}
+
+TEST(EventHandlerTest, DeltaRejectsPathPastLimitBeforeApplyingIt) {
+    // "/counter" holds a number, so each operation below fails if it is
+    // applied. A path one level past the limit must be rejected by its length
+    // first: the operation is never applied, so an add builds no objects along
+    // a path that cannot fit.
+    const std::string pastLimit = "/counter" + repeatedPath(kSmallDepthLimit);
+    const std::vector<JsonPatchOp> ops = {
+        valueOp(PatchOperation::Add, pastLimit, 1),
+        valueOp(PatchOperation::Replace, pastLimit, 1),
+        fromOp(PatchOperation::Copy, "/deep", pastLimit),
+        fromOp(PatchOperation::Move, "/deep", pastLimit),
+    };
+    for (const JsonPatchOp& op : ops) {
+        SCOPED_TRACE(op.toJson().dump());
+        const nlohmann::json initial = depthTestState();
+
+        EventHandler stateHandler({}, initial, {});
+        stateHandler.setMaxJsonDepth(kSmallDepthLimit);
+        auto stateDelta = std::make_unique<StateDeltaEvent>();
+        stateDelta->delta = toPatchJson({op});
+        try {
+            stateHandler.handleEvent(std::move(stateDelta));
+            ADD_FAILURE() << "delta was accepted";
+        } catch (const AgentError& e) {
+            expectSmallLimitDepthError(e, "Agent state after STATE_DELTA");
+        }
+        EXPECT_EQ(stateHandler.state(), initial);
+
+        Message activity = Message::createWithId("act1", MessageRole::Activity, initial.dump());
+        activity.setActivityType("PLAN");
+        EventHandler activityHandler({activity}, nlohmann::json::object(), {});
+        activityHandler.setMaxJsonDepth(kSmallDepthLimit);
+        auto activityDelta = std::make_unique<ActivityDeltaEvent>();
+        activityDelta->messageId = "act1";
+        activityDelta->activityType = "PLAN";
+        activityDelta->patch = {op};
+        try {
+            activityHandler.handleEvent(std::move(activityDelta));
+            ADD_FAILURE() << "delta was accepted";
+        } catch (const AgentError& e) {
+            expectSmallLimitDepthError(e, "ActivityDeltaEvent: content of message 'act1'");
+        }
+        EXPECT_EQ(nlohmann::json::parse(activityHandler.messages()[0].content()), initial);
+    }
+}
+
+// One STATE_DELTA event with the operations @p ops.
+static std::unique_ptr<StateDeltaEvent> stateDeltaOf(const std::vector<JsonPatchOp>& ops) {
+    auto event = std::make_unique<StateDeltaEvent>();
+    event->delta = toPatchJson(ops);
+    return event;
+}
+
+TEST(EventHandlerTest, CopyBudgetCountsEveryNodeThatCopiesWrite) {
+    // "/a" holds 1000 nodes: an array and 999 numbers. Copying it over "/b"
+    // keeps the state small, but each copy counts every node it writes.
+    const nlohmann::json initial = {{"a", std::vector<int>(999, 0)}};
+    EventHandler handler({}, initial, {});
+    const std::vector<JsonPatchOp> copiesAtBudget(kMaxCopiedJsonNodesPerRun / 1000,
+                                                  fromOp(PatchOperation::Copy, "/a", "/b"));
+    ASSERT_NO_THROW(handler.handleEvent(stateDeltaOf(copiesAtBudget)));
+
+    // Only copies count: adds, replaces and moves write what the patch holds
+    // or what the document already held.
+    ASSERT_NO_THROW(handler.handleEvent(stateDeltaOf({valueOp(PatchOperation::Add, "/x", {1, 2, 3}),
+                                                      valueOp(PatchOperation::Replace, "/x", {4, 5, 6}),
+                                                      fromOp(PatchOperation::Move, "/b", "/m")})));
+
+    // One more node, a copied number, is past the budget.
+    const nlohmann::json before = handler.state();
+    try {
+        handler.handleEvent(stateDeltaOf({fromOp(PatchOperation::Copy, "/a/0", "/c")}));
+        ADD_FAILURE() << "delta was accepted";
+    } catch (const AgentError& e) {
+        EXPECT_EQ(e.type(), ErrorType::Parse) << e.what();
+        EXPECT_EQ(e.code(), ErrorCode::ParseJsonError) << e.what();
+        EXPECT_EQ(e.message(), "Agent state after STATE_DELTA: copy operations in this run exceed the budget of " +
+                                   std::to_string(kMaxCopiedJsonNodesPerRun) + " copied JSON nodes");
+    }
+    EXPECT_EQ(handler.state(), before) << "a rejected delta must not change the state";
+
+    // A new budget accepts it.
+    handler.resetCopyBudget();
+    ASSERT_NO_THROW(handler.handleEvent(stateDeltaOf({fromOp(PatchOperation::Copy, "/a/0", "/c")})));
+    EXPECT_EQ(handler.state()["c"], 0);
 }
 
 TEST(EventHandlerTest, StateDeltaKeepsStateWhenALaterOperationFails) {

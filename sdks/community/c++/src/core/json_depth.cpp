@@ -12,6 +12,12 @@ void throwJsonNestingDepthExceeded(size_t maxDepth, const std::string& subject) 
                      subject + " exceeds maximum JSON nesting depth of " + std::to_string(maxDepth));
 }
 
+void throwJsonCopyBudgetExceeded(const std::string& subject) {
+    throw AGUI_ERROR(parse, ErrorCode::ParseJsonError,
+                     subject + ": copy operations in this run exceed the budget of " +
+                         std::to_string(kMaxCopiedJsonNodesPerRun) + " copied JSON nodes");
+}
+
 namespace {
 
 // SAX handler for topLevelStringMember. It keeps only a depth counter and the
@@ -94,27 +100,87 @@ private:
     std::optional<std::string> m_value;
 };
 
+// SAX handler for parseJsonWithDepthLimit. It counts the containers open
+// around the current position and stops the scan at the first one past the
+// limit, before any of its contents is read. It keeps no values, so the scan
+// takes time linear in the text on any input depth. Like TopLevelMemberScanner,
+// it takes template parameter types to fit every nlohmann_json SAX interface.
+class DepthLimitScanner {
+public:
+    explicit DepthLimitScanner(std::size_t maxDepth) : m_maxDepth(maxDepth) {}
+
+    bool exceeded() const { return m_exceeded; }
+
+    bool null() { return true; }
+    bool boolean(bool) { return true; }
+    template <typename T>
+    bool number_integer(T) { return true; }
+    template <typename T>
+    bool number_unsigned(T) { return true; }
+    template <typename T, typename S>
+    bool number_float(T, const S&) { return true; }
+    template <typename S>
+    bool string(S&) { return true; }
+    template <typename B>
+    bool binary(B&) { return true; }
+
+    bool start_object(std::size_t) { return open(); }
+    bool end_object() { return close(); }
+    bool start_array(std::size_t) { return open(); }
+    bool end_array() { return close(); }
+    template <typename S>
+    bool key(S&) { return true; }
+    // Stops the scan; the parse that follows reports the error.
+    template <typename E>
+    bool parse_error(std::size_t, const std::string&, const E&) {
+        return false;
+    }
+
+private:
+    bool open() {
+        ++m_depth;
+        if (exceedsJsonDepthLimit(m_depth, m_maxDepth)) {
+            m_exceeded = true;
+            return false;
+        }
+        return true;
+    }
+    bool close() {
+        --m_depth;
+        return true;
+    }
+
+    std::size_t m_maxDepth;
+    std::size_t m_depth = 0;
+    bool m_exceeded = false;
+};
+
 }  // namespace
 
-size_t jsonNestingDepth(const nlohmann::json& value) {
-    size_t maxDepth = 0;
+JsonShape jsonShape(const nlohmann::json& value) {
+    JsonShape shape;
     std::vector<std::pair<const nlohmann::json*, size_t>> pending;
     pending.emplace_back(&value, 0);
     while (!pending.empty()) {
         const auto [node, parentDepth] = pending.back();
         pending.pop_back();
+        ++shape.nodes;
         if (!node->is_structured()) {
             continue;
         }
         const size_t depth = parentDepth + 1;
-        if (depth > maxDepth) {
-            maxDepth = depth;
+        if (depth > shape.depth) {
+            shape.depth = depth;
         }
         for (const auto& child : *node) {
             pending.emplace_back(&child, depth);
         }
     }
-    return maxDepth;
+    return shape;
+}
+
+size_t jsonNestingDepth(const nlohmann::json& value) {
+    return jsonShape(value).depth;
 }
 
 void enforceJsonNestingDepth(const nlohmann::json& value, size_t maxDepth, const std::string& subject) {
@@ -131,26 +197,24 @@ void validateSuppliedStateDepth(const nlohmann::json& state, size_t maxDepth, co
     }
 }
 
-nlohmann::json parseJsonWithDepthLimit(const std::string& text, size_t maxDepth, const std::string& subject) {
-    // The callback sees the number of containers already open around the one
-    // about to open (0 for the top-level value), so the result would be nested
-    // at least depth + 1 levels.
-    struct DepthLimitExceeded {};
-    const nlohmann::json::parser_callback_t depthGuard =
-        [maxDepth](int depth, nlohmann::json::parse_event_t event, nlohmann::json&) {
-            if ((event == nlohmann::json::parse_event_t::object_start ||
-                 event == nlohmann::json::parse_event_t::array_start) &&
-                exceedsJsonDepthLimit(static_cast<size_t>(depth) + 1, maxDepth)) {
-                throw DepthLimitExceeded{};
-            }
-            return true;
-        };
-
-    try {
-        return nlohmann::json::parse(text, depthGuard);
-    } catch (const DepthLimitExceeded&) {
+void enforceJsonTextNestingDepth(const std::string& text, size_t maxDepth, const std::string& subject) {
+    DepthLimitScanner scanner(maxDepth);
+    if (!nlohmann::json::sax_parse(text, &scanner) && scanner.exceeded()) {
         throwJsonNestingDepthExceeded(maxDepth, subject);
     }
+}
+
+nlohmann::json parseJsonWithDepthLimit(const std::string& text, size_t maxDepth, const std::string& subject) {
+    // A depth scan, then a plain parse. A parser_callback_t could check the
+    // depth while the document is built, but it makes nlohmann_json use its
+    // callback DOM parser, which searches the whole parent container for a
+    // discarded value each time a child object closes: quadratic in the number
+    // of siblings, and this runs on every SSE event. Both passes here are
+    // linear. The scan stops at the first container past the limit, so a
+    // document too deep to keep is never built; malformed text before that
+    // point stops the scan too, and the parse then throws its parse_error.
+    enforceJsonTextNestingDepth(text, maxDepth, subject);
+    return nlohmann::json::parse(text);
 }
 
 std::optional<std::string> topLevelStringMember(const std::string& text, const std::string& key) {

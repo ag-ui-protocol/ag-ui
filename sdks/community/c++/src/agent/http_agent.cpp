@@ -236,6 +236,10 @@ void HttpAgent::runAgent(const RunAgentParams& params, AgentSuccessCallback onSu
     // Clear streaming buffers so stale data from any previous run cannot leak into this one
     m_eventHandler->clearBuffers();
 
+    // A run gets a new copy budget (kMaxCopiedJsonNodesPerRun). Only the client
+    // starts one: RUN_STARTED comes from the server, which can send it at will.
+    m_eventHandler->resetCopyBudget();
+
     // Build RunAgentInput with current messages and state
     RunAgentInput input;
     input.threadId = params.threadId.empty() ? UuidGenerator::generate() : params.threadId;
@@ -436,9 +440,10 @@ std::unique_ptr<Event> HttpAgent::parseSseEventData(const std::string& eventData
     //
     // Nesting depth is bounded while parsing: later stages (copies, patching,
     // serialization) walk the document recursively, so a payload nested
-    // without limit would exhaust the stack. The depth limit itself applies to
-    // the state and activity content that events carry, and the EventHandler
-    // checks it there; the payload may add the event envelope on top.
+    // without limit would exhaust the stack. That bound is fixed
+    // (kEventPayloadDepthLimit). The configured depth limit applies to the
+    // state and activity content that events carry, and the EventHandler
+    // checks it there, so it never rejects an event for the data around them.
     //
     // Unknown event types (e.g. from a newer server) are skipped with a
     // warning to preserve forward-compatibility. Once the type is known, any
@@ -455,7 +460,7 @@ std::unique_ptr<Event> HttpAgent::parseSseEventData(const std::string& eventData
 
     nlohmann::json eventJson;
     try {
-        eventJson = parseJsonWithDepthLimit(eventData, eventPayloadDepthLimit(m_maxJsonDepth), "SSE event payload");
+        eventJson = parseJsonWithDepthLimit(eventData, kEventPayloadDepthLimit, "SSE event payload");
     } catch (const nlohmann::json::parse_error& e) {
         throw AGUI_ERROR(parse, ErrorCode::ParseJsonError,
                          std::string("Malformed SSE event payload: ") + e.what());

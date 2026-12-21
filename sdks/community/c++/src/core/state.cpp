@@ -413,7 +413,12 @@ void StateManager::applyCopy(const std::string& from, const std::string& path) {
         throw AgentError(ErrorType::Validation, ErrorCode::ValidationInvalidArgument, "Source path not found: " + from);
     }
 
-    applyAdd(path, *sourceValue);
+    // Copied first, as in applyMove. When "from" is an ancestor of "path",
+    // applyAdd creates the missing objects along the path inside the source.
+    // The copy holds the source as it was before the operation, and applyAdd
+    // never copies a value that aliases the document it writes into.
+    nlohmann::json valueCopy = *sourceValue;
+    applyAdd(path, valueCopy);
 }
 
 void StateManager::applyTest(const std::string& path, const nlohmann::json& value) {
