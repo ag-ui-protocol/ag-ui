@@ -108,7 +108,9 @@ describe("ADKAgent.getCapabilities", () => {
       headers: {},
     });
 
-    await expect(agent.getCapabilities()).rejects.toThrow("HTTP 404: Not Found");
+    await expect(agent.getCapabilities()).rejects.toThrow(
+      "HTTP 404: Not Found",
+    );
   });
 
   it("should throw on server error responses", async () => {
@@ -176,6 +178,40 @@ describe("ADKAgent.getCapabilities", () => {
 
     expect(result.identity?.name).toBe("MyAgent");
     expect(result.transport?.streaming).toBe(true);
-    expect(result.custom?.predictiveChips).toEqual({ enabled: true, maxCount: 3 });
+    expect(result.custom?.predictiveChips).toEqual({
+      enabled: true,
+      maxCount: 3,
+    });
+  });
+
+  // The Python endpoint can answer `{}`. The agent is still an ADK agent, so
+  // the client fills in only the missing type and keeps everything else.
+  it("declares identity.type adk when the server omits it", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({}),
+    });
+    const agent = new ADKAgent({ url: "https://api.example.com/v1/chat" });
+
+    expect(await agent.getCapabilities()).toEqual({
+      identity: { type: "adk" },
+    });
+  });
+
+  it("keeps the server's other identity fields when it fills in the type", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          identity: { name: "TestAgent" },
+          custom: { predictiveChips: true },
+        }),
+    });
+    const agent = new ADKAgent({ url: "https://api.example.com/v1/chat" });
+
+    expect(await agent.getCapabilities()).toEqual({
+      identity: { name: "TestAgent", type: "adk" },
+      custom: { predictiveChips: true },
+    });
   });
 });

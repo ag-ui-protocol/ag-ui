@@ -18,6 +18,32 @@ permissions:
   contents: read
 
 jobs:
+  consumer:
+    name: Public consumer (Dart ${{ matrix.sdk }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        sdk: ['3.3.0', stable]
+    defaults:
+      run:
+        working-directory: sdks/community/dart/tool/minimum_sdk_consumer
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Dart
+        uses: dart-lang/setup-dart@6afc89df92d6eb3834022f73cd65adc8cdfcb92d  # v1.8.1
+        with:
+          sdk: ${{ matrix.sdk }}
+
+      - name: Resolve consumer runtime dependencies
+        run: dart pub get
+
+      - name: Run public package consumer
+        run: dart run bin/verify.dart
+
   dart:
     runs-on: ubuntu-latest
 
