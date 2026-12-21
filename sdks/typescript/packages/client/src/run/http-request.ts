@@ -91,6 +91,23 @@ const MAX_ERROR_BODY_BYTES = 64 * 1024;
 const MAX_ERROR_MESSAGE_CHARS = 4 * 1024;
 const TRUNCATED = " [truncated]";
 
+function errorMessageExcerpt(payload: unknown, text: string): string {
+  let detail: string;
+  try {
+    detail = typeof payload === "string" ? payload : JSON.stringify(payload);
+  } catch {
+    // Deep JSON can parse successfully but exceed the serializer's stack limit.
+    detail = text;
+  }
+  if (detail.length <= MAX_ERROR_MESSAGE_CHARS) return detail;
+
+  // If a surrogate pair straddles the cutoff, omit the entire code point.
+  let end = MAX_ERROR_MESSAGE_CHARS;
+  const last = detail.codePointAt(end - 1);
+  if (last !== undefined && last > 0xffff) end--;
+  return detail.slice(0, end) + TRUNCATED;
+}
+
 function readHttpError(response: Response): Observable<never> {
   return new Observable((subscriber) => {
     const reader = response.body?.getReader();
@@ -147,10 +164,7 @@ function readHttpError(response: Response): Observable<never> {
             // Preserve the readable text for non-JSON error responses.
           }
         }
-        const detail = typeof payload === "string" ? payload : JSON.stringify(payload);
-        const excerpt = detail.length > MAX_ERROR_MESSAGE_CHARS
-          ? detail.slice(0, MAX_ERROR_MESSAGE_CHARS) + TRUNCATED
-          : detail;
+        const excerpt = errorMessageExcerpt(payload, text);
         const error: Error & { status?: number; payload?: unknown } = new Error(
           `HTTP ${response.status}: ${excerpt}`,
         );

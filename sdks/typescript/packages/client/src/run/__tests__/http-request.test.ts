@@ -189,6 +189,32 @@ describe("bounded HTTP error bodies", () => {
     expect(response.body?.locked).toBe(false);
   });
 
+  it("keeps the HTTP status and parsed payload if JSON serialization fails", async () => {
+    const text = '{ "message": "failed" }' + " ".repeat(4096);
+    const { response } = streamingError([encoder.encode(text)], "application/json");
+    // Simulate a nesting limit without relying on a specific engine's stack size.
+    const stringify = vi.spyOn(JSON, "stringify").mockImplementationOnce(() => {
+      throw new RangeError("Maximum call stack size exceeded");
+    });
+    try {
+      const error = await errorFrom(response);
+      expect(error.status).toBe(500);
+      expect(error.payload).toEqual({ message: "failed" });
+      expect(error.message).toBe("HTTP 500: " + text.slice(0, 4096) + " [truncated]");
+    } finally {
+      stringify.mockRestore();
+    }
+  });
+
+  it.each([4094, 4095])("keeps the message on a code point boundary after %i ASCII characters", async (length) => {
+    const prefix = "x".repeat(length);
+    const text = prefix + "😀more";
+    const { response } = streamingError([encoder.encode(text)]);
+    const error = await errorFrom(response);
+    expect(error.payload).toBe(text);
+    expect(error.message).toBe("HTTP 500: " + prefix + (length === 4094 ? "😀" : "") + " [truncated]");
+  });
+
   it("stops pulling after 64 of 70 one-KiB chunks", async () => {
     const cancel = vi.fn();
     const chunk = encoder.encode("x".repeat(1024));
