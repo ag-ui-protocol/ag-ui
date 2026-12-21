@@ -10,6 +10,7 @@
 
 #include "apply/apply.h"
 #include "core/session_types.h"
+#include "json_patch_test_utils.h"
 
 using namespace agui;
 
@@ -132,6 +133,175 @@ TEST(ApplyModuleTest, ApplyJsonPatchEmptyPatch) {
     
     // State should remain unchanged
     EXPECT_EQ(state, originalState);
+}
+
+// The result of applyJsonPatch on a copy of @p state.
+static nlohmann::json patched(nlohmann::json state, const nlohmann::json& patch) {
+    ApplyModule::applyJsonPatch(state, patch);
+    return state;
+}
+
+// Expects applyJsonPatch to reject @p patch with a State/StatePatchFailed
+// AgentError whose message contains @p reason, and to leave @p state as it was.
+static void expectPatchRejected(const nlohmann::json& state, const nlohmann::json& patch, const std::string& reason) {
+    nlohmann::json target = state;
+    try {
+        ApplyModule::applyJsonPatch(target, patch);
+        ADD_FAILURE() << "the patch was applied";
+    } catch (const AgentError& e) {
+        EXPECT_EQ(e.type(), ErrorType::State);
+        EXPECT_EQ(e.code(), ErrorCode::StatePatchFailed);
+        EXPECT_NE(e.message().find(reason), std::string::npos) << e.message();
+    }
+    // Not EXPECT_EQ: on a failure it would print a state that may hold millions of values.
+    EXPECT_TRUE(target == state) << "the state changed";
+}
+
+static nlohmann::json valueOp(const char* op, const char* path, const nlohmann::json& value) {
+    return {{"op", op}, {"path", path}, {"value", value}};
+}
+
+static nlohmann::json fromOp(const char* op, const char* from, const char* path) {
+    return {{"op", op}, {"from", from}, {"path", path}};
+}
+
+TEST(ApplyModuleTest, ApplyJsonPatchFollowsRfc6902) {
+    const struct {
+        const char* name;
+        const char* state;
+        const char* patch;
+        const char* expected;
+    } cases[] = {
+        {"\"/\" names the member \"\"", R"({"a":1})", R"([{"op":"add","path":"/","value":2}])", R"({"a":1,"":2})"},
+        {"add inserts into an array", R"({"l":[1,3]})", R"([{"op":"add","path":"/l/1","value":2}])",
+         R"({"l":[1,2,3]})"},
+        {"add appends at \"-\" and at the array's size", R"({"l":[1]})",
+         R"([{"op":"add","path":"/l/-","value":2},{"op":"add","path":"/l/2","value":3}])", R"({"l":[1,2,3]})"},
+        {"add to null makes an object", R"({"n":null})", R"([{"op":"add","path":"/n/x","value":1}])",
+         R"({"n":{"x":1}})"},
+        {"replace the root", R"({"a":1})", R"([{"op":"replace","path":"","value":{"b":2}}])", R"({"b":2})"},
+        {"remove an array element", R"({"l":[1,2,3]})", R"([{"op":"remove","path":"/l/0"}])", R"({"l":[2,3]})"},
+        {"move between members", R"({"a":{"x":1},"b":{}})", R"([{"op":"move","from":"/a/x","path":"/b/y"}])",
+         R"({"a":{},"b":{"y":1}})"},
+        {"move within an array", R"({"l":[1,2,3]})", R"([{"op":"move","from":"/l/0","path":"/l/-"}])",
+         R"({"l":[2,3,1]})"},
+        {"copy into its own member", R"({"a":{"x":1}})", R"([{"op":"copy","from":"/a","path":"/a/c"}])",
+         R"({"a":{"x":1,"c":{"x":1}}})"},
+        {"test, then replace", R"({"a":1})",
+         R"([{"op":"test","path":"/a","value":1},{"op":"replace","path":"/a","value":2}])", R"({"a":2})"},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        EXPECT_EQ(patched(nlohmann::json::parse(c.state), nlohmann::json::parse(c.patch)),
+                  nlohmann::json::parse(c.expected));
+    }
+}
+
+TEST(ApplyModuleTest, ApplyJsonPatchRejectsWhatRfc6902Rejects) {
+    const struct {
+        const char* name;
+        const char* state;
+        const char* patch;
+        const char* reason;
+    } cases[] = {
+        {"add under a missing member", R"({"a":1})", R"([{"op":"add","path":"/x/y","value":1}])",
+         "key 'x' not found"},
+        {"add past the end of an array", R"({"l":[]})", R"([{"op":"add","path":"/l/1","value":1}])",
+         "array index 1 is out of range"},
+        {"an array index with a leading zero", R"({"l":[1]})", R"([{"op":"add","path":"/l/01","value":1}])",
+         "array index '01' must not begin with '0'"},
+        {"add inside a number", R"({"a":1})", R"([{"op":"add","path":"/a/b","value":2}])",
+         "its parent is a number, not an object or array"},
+        {"remove inside a number", R"({"a":1})", R"([{"op":"remove","path":"/a/b"}])",
+         "unresolved reference token 'b'"},
+        {"remove the root", R"({"a":1})", R"([{"op":"remove","path":""}])", "JSON pointer has no parent"},
+        {"move into its own member", R"({"a":{}})", R"([{"op":"move","from":"/a","path":"/a/b"}])",
+         "key 'a' not found"},
+        {"a failed test after an add", R"({"a":1})",
+         R"([{"op":"add","path":"/b","value":2},{"op":"test","path":"/a","value":2}])", "unsuccessful"},
+        {"an unknown operation", R"({"a":1})", R"([{"op":"merge","path":"/a"}])",
+         "operation value 'merge' is invalid"},
+        {"add without a value", R"({"a":1})", R"([{"op":"add","path":"/b"}])",
+         "operation 'add' must have member 'value'"},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        expectPatchRejected(nlohmann::json::parse(c.state), nlohmann::json::parse(c.patch), c.reason);
+    }
+}
+
+// @p count copies of the whole state into new members "/c1", "/c2", ...: each
+// one doubles the state.
+static nlohmann::json doublingCopiesPatch(size_t count) {
+    nlohmann::json patch = nlohmann::json::array();
+    for (size_t i = 1; i <= count; ++i) {
+        patch.push_back({{"op", "copy"}, {"from", ""}, {"path", "/c" + std::to_string(i)}});
+    }
+    return patch;
+}
+
+TEST(ApplyModuleTest, ApplyJsonPatchRejectsCopiesPastTheBudget) {
+    // 20 copies of {"a":1} into itself would build 2,097,152 JSON values. The
+    // 19th copy would take the copies past 1,000,000 values written.
+    expectPatchRejected({{"a", 1}}, doublingCopiesPatch(20),
+                        "copy operations exceed the budget of 1000000 copied JSON nodes");
+}
+
+TEST(ApplyModuleTest, ApplyJsonPatchChargesCopiesToTheCallersBudget) {
+    // An array of 600,000 numbers is 600,001 JSON nodes: one copy fits in the
+    // budget of 1,000,000, a second one does not.
+    nlohmann::json state = {{"big", nlohmann::json::array()}};
+    for (int i = 0; i < 600000; ++i) {
+        state["big"].push_back(0);
+    }
+    size_t copiedNodes = 0;
+    ApplyModule::applyJsonPatch(state, nlohmann::json::array({fromOp("copy", "/big", "/c1")}), copiedNodes);
+    EXPECT_EQ(copiedNodes, 600001u);
+
+    const nlohmann::json before = state;
+    EXPECT_THROW(
+        ApplyModule::applyJsonPatch(state, nlohmann::json::array({fromOp("copy", "/big", "/c2")}), copiedNodes),
+        AgentError);
+    EXPECT_TRUE(state == before) << "the state changed";
+    EXPECT_GT(copiedNodes, 1000000u);
+}
+
+TEST(ApplyModuleTest, ApplyJsonPatchRejectsValuesPastTheDepthLimit) {
+    // Each value lands one level below the root ("/b/x": two), so these values
+    // would make the state 129 levels deep: one past the limit of 128.
+    const nlohmann::json pastLimit = nestedObjectsJson(128);
+    const nlohmann::json deepA = {{"a", nestedObjectsJson(127)}, {"b", nlohmann::json::object()}};
+    const std::string reason = "exceeds maximum JSON nesting depth of 128";
+    expectPatchRejected({{"a", 1}}, nlohmann::json::array({valueOp("add", "/b", pastLimit)}), reason);
+    expectPatchRejected({{"a", 1}}, nlohmann::json::array({valueOp("replace", "/a", pastLimit)}), reason);
+    expectPatchRejected({{"a", 1}}, nlohmann::json::array({valueOp("test", "/a", pastLimit)}), reason);
+    expectPatchRejected(deepA, nlohmann::json::array({fromOp("copy", "/a", "/b/x")}), reason);
+    expectPatchRejected(deepA, nlohmann::json::array({fromOp("move", "/a", "/b/x")}), reason);
+}
+
+TEST(ApplyModuleTest, ApplyJsonPatchAcceptsValuesAtTheDepthLimit) {
+    const nlohmann::json result =
+        patched({{"a", 1}}, nlohmann::json::array({valueOp("add", "/b", nestedObjectsJson(127))}));
+    EXPECT_EQ(result, (nlohmann::json{{"a", 1}, {"b", nestedObjectsJson(127)}}));
+}
+
+// Fastest of three timed applyJsonPatch calls of @p opCount (an even number)
+// moves of a member that holds largeDocument(). Only applyJsonPatch is timed.
+static Nanoseconds fastestLargeValueMoves(size_t opCount) {
+    const nlohmann::json patch = swapMovesPatch(opCount);
+    return fastestOfThree([&] {
+        nlohmann::json state = {{"a", largeDocument()}};
+        const Nanoseconds elapsed = timed([&] { ApplyModule::applyJsonPatch(state, patch); });
+        expectLargeDocumentInA(state);
+        return elapsed;
+    });
+}
+
+TEST(ApplyModuleTest, ApplyJsonPatchMoveCostIsLinearInOperationsPlusStateSize) {
+    // Each move takes a value of about 1 MB from one member to another.
+    const Nanoseconds two = fastestLargeValueMoves(2);
+    const Nanoseconds many = fastestLargeValueMoves(kLargeDeltaOps);
+    expectCostRatioBelowLimit("applyJsonPatch moving a ~1 MB value", 2, two, kLargeDeltaOps, many);
 }
 
 // State Validation Tests

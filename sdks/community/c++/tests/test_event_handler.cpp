@@ -17,6 +17,7 @@
 #include "core/subscriber.h"
 #include "core/event.h"
 #include "core/session_types.h"
+#include "json_patch_test_utils.h"
 
 using namespace agui;
 
@@ -1166,26 +1167,6 @@ TEST(EventHandlerTest, ActivityDeltaUnknownMessageIdThrows) {
 
 // ── Delta cost and depth limit per patch operation ───────────────────────────
 
-// A document of about 1 MB: kLargeDocKeys string members of 100 characters
-// each, plus "counter": 0.
-static constexpr size_t kLargeDocKeys = 10000;
-// Number of operations in one large delta.
-static constexpr size_t kLargeDeltaOps = 2000;
-// A delta of kLargeDeltaOps cheap operations must cost less than this many
-// times a delta of one or two operations on the same document. When each
-// operation copies or walks the whole document, the ratio is near
-// kLargeDeltaOps.
-static constexpr double kMaxLargeDeltaCostRatio = 20.0;
-
-static nlohmann::json largeDocument() {
-    nlohmann::json doc = nlohmann::json::object();
-    for (size_t i = 0; i < kLargeDocKeys; ++i) {
-        doc["key" + std::to_string(i)] = std::string(100, 'x');
-    }
-    doc["counter"] = 0;
-    return doc;
-}
-
 // Operations 1..count, each one replacing "/counter" with its own number.
 static std::vector<JsonPatchOp> counterReplaceOps(size_t count) {
     std::vector<JsonPatchOp> ops;
@@ -1214,25 +1195,6 @@ static std::unique_ptr<StateDeltaEvent> stateDeltaOf(const std::vector<JsonPatch
     return event;
 }
 
-using Nanoseconds = std::chrono::nanoseconds::rep;
-
-// Fastest of three runs of @p timedRun, which returns the time it measured.
-template <typename TimedRun>
-static Nanoseconds fastestOfThree(TimedRun timedRun) {
-    Nanoseconds fastest = std::numeric_limits<Nanoseconds>::max();
-    for (int run = 0; run < 3; ++run) {
-        fastest = std::min(fastest, timedRun());
-    }
-    return fastest;
-}
-
-// How long @p handler takes to handle @p event.
-static Nanoseconds timeHandleEvent(EventHandler& handler, std::unique_ptr<Event> event) {
-    const auto start = std::chrono::steady_clock::now();
-    handler.handleEvent(std::move(event));
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
-}
-
 // Fastest of three timed STATE_DELTA events that apply @p patch to @p state.
 // Only handleEvent is timed; @p check gets the state after each event.
 template <typename Check>
@@ -1241,7 +1203,7 @@ static Nanoseconds fastestStateDelta(const nlohmann::json& state, const nlohmann
         EventHandler handler({}, state, {});
         auto event = std::make_unique<StateDeltaEvent>();
         event->delta = patch;
-        const Nanoseconds elapsed = timeHandleEvent(handler, std::move(event));
+        const Nanoseconds elapsed = timed([&] { handler.handleEvent(std::move(event)); });
         check(handler.state());
         return elapsed;
     });
@@ -1254,27 +1216,11 @@ static Nanoseconds fastestLargeStateDelta(size_t opCount) {
                              [&](const nlohmann::json& state) { EXPECT_EQ(state["counter"], opCount); });
 }
 
-// A patch of @p count moves that take the value of "/a" to "/b" and back:
-// after an even count, the value is in "/a" again.
-static nlohmann::json swapMovesPatch(size_t count) {
-    nlohmann::json patch = nlohmann::json::array();
-    for (size_t i = 0; i < count; ++i) {
-        const bool fromA = i % 2 == 0;
-        patch.push_back({{"op", "move"}, {"from", fromA ? "/a" : "/b"}, {"path", fromA ? "/b" : "/a"}});
-    }
-    return patch;
-}
-
 // Fastest of three timed STATE_DELTA events of @p opCount (an even number)
 // moves of a member that holds largeDocument(). Only handleEvent is timed.
 static Nanoseconds fastestLargeValueMoves(size_t opCount) {
     const nlohmann::json state = {{"a", largeDocument()}};
-    return fastestStateDelta(state, swapMovesPatch(opCount), [](const nlohmann::json& after) {
-        EXPECT_EQ(after.size(), 1u);
-        const auto moved = after.find("a");
-        ASSERT_TRUE(moved != after.end());
-        EXPECT_EQ(moved->size(), kLargeDocKeys + 1);
-    });
+    return fastestStateDelta(state, swapMovesPatch(opCount), expectLargeDocumentInA);
 }
 
 // Fastest of three timed ACTIVITY_DELTA events of @p opCount operations on an
@@ -1289,22 +1235,10 @@ static Nanoseconds fastestLargeActivityDelta(size_t opCount) {
         event->messageId = "act1";
         event->activityType = "PLAN";
         event->patch = ops;
-        const Nanoseconds elapsed = timeHandleEvent(handler, std::move(event));
+        const Nanoseconds elapsed = timed([&] { handler.handleEvent(std::move(event)); });
         EXPECT_EQ(nlohmann::json::parse(handler.messages()[0].content())["counter"], opCount);
         return elapsed;
     });
-}
-
-// Expects the delta of @p manyOps operations, which took @p many, to cost
-// less than kMaxLargeDeltaCostRatio times the delta of @p fewOps, which took
-// @p few, and prints both times.
-static void expectCostRatioBelowLimit(const char* subject, size_t fewOps, Nanoseconds few, size_t manyOps,
-                                      Nanoseconds many) {
-    const double ratio = static_cast<double>(many) / static_cast<double>(std::max<Nanoseconds>(few, 1));
-    std::printf("%s: %zu-op delta %.3f ms, %zu-op delta %.3f ms, ratio %.1f\n", subject, fewOps, few / 1e6, manyOps,
-                many / 1e6, ratio);
-    EXPECT_LT(ratio, kMaxLargeDeltaCostRatio)
-        << fewOps << " ops: " << few << " ns, " << manyOps << " ops: " << many << " ns";
 }
 
 TEST(EventHandlerTest, StateDeltaCostIsLinearInOperationsPlusStateSize) {
@@ -1328,15 +1262,6 @@ TEST(EventHandlerTest, StateDeltaMoveCostIsLinearInOperationsPlusStateSize) {
 
 // Depth limit used by the per-operation tests below.
 static constexpr size_t kSmallDepthLimit = 8;
-
-// {"a":{"a":...1}} with @p depth levels; 0 gives the scalar 1.
-static nlohmann::json nestedObjectsJson(size_t depth) {
-    nlohmann::json value = 1;
-    for (size_t i = 0; i < depth; ++i) {
-        value = nlohmann::json{{"a", value}};
-    }
-    return value;
-}
 
 // Depth 1 + 4 = 5.
 static nlohmann::json depthTestState() {

@@ -19,7 +19,8 @@ constexpr size_t kDefaultJsonDepthLimit = 64;
 
 /// Largest nesting depth limit a caller can configure. Measured the same way,
 /// it leaves more than three times the observed crash depth as stack margin.
-/// Matches HttpAgent::kMaxAllowedJsonDepth.
+/// Matches HttpAgent::kMaxAllowedJsonDepth. ApplyModule::applyJsonPatch,
+/// which has no configured limit, applies this one.
 constexpr size_t kMaxJsonDepthLimit = 128;
 
 /// Largest number of JSON nodes (values of any kind: objects, arrays and
@@ -34,6 +35,8 @@ constexpr size_t kMaxJsonDepthLimit = 128;
 /// about as much again, so copies grow memory by at most a fixed amount per
 /// run. It starts over only when the client starts a run (HttpAgent::runAgent()),
 /// never on an event from the server, which can send RUN_STARTED at will.
+/// ApplyModule::applyJsonPatch applies the same budget to each call, or to the
+/// calls that share a copiedNodes counter, and fails with State/StatePatchFailed.
 constexpr size_t kMaxCopiedJsonNodesPerRun = 1000000;
 
 // The depth limit applies to a VALUE the SDK keeps: the agent state or the
