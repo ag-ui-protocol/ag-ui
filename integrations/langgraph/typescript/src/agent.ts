@@ -768,8 +768,10 @@ export class LangGraphAgent extends AbstractAgent {
         `[@ag-ui/langgraph] ignoring forwardedProps.command fields: ${dropped.join(", ")}; only "resume" is accepted.`,
       );
     }
+    // A null resume is no resume (#1743): forwarding `{ resume: null }` next
+    // to a start run's input would send both `input` and `command`.
     const command: { resume?: unknown } | undefined =
-      resume !== undefined ? { resume } : undefined;
+      resume != null ? { resume } : undefined;
     return { command, restProps };
   }
 
@@ -898,7 +900,8 @@ export class LangGraphAgent extends AbstractAgent {
 
     const aguiResume: ResumeEntry[] | undefined =
       input.resume && input.resume.length ? input.resume : undefined;
-    const legacyResume = forwardedProps?.command?.resume;
+    // A null legacy resume is no resume, as in the Python adapter (#1743).
+    const legacyResume = forwardedProps?.command?.resume ?? undefined;
 
     if (aguiResume && legacyResume !== undefined) {
       console.warn(
@@ -1104,11 +1107,11 @@ export class LangGraphAgent extends AbstractAgent {
     // after a node that never ran.)
     const mode = continueFromNode ? "continue" : "start";
 
-    // `input` and `command` are mutually exclusive server-side: "start a run
-    // with this state" contradicts "resume the paused run with this value",
-    // and Aegra rejects the pair with HTTP 422 (#2173). Python's
-    // prepare_stream is already exclusive -- a resume there builds
-    // Command(resume=...) and never calls get_stream_payload_input.
+    // A resume sends `command` with a null `input`: "start a run with this
+    // state" contradicts "resume the paused run with this value", and some
+    // servers (Aegra) reject the pair with HTTP 422 (#2173). Python's
+    // prepare_stream does the same -- a resume there builds Command(resume=...)
+    // and never calls get_stream_payload_input.
     const payloadInput = hasResume
       ? null
       : getStreamPayloadInput({
@@ -1120,7 +1123,7 @@ export class LangGraphAgent extends AbstractAgent {
     // A late A2UI result must precede already-persisted user turns. Appending
     // it through the messages reducer leaves the checkpoint invalid forever.
     // Overwrite is atomic and retains every saved message, ID and result.
-    if (payloadInput && !hasResume && !(agentState.tasks ?? []).some((task) => task.interrupts?.length)) {
+    if (payloadInput && !(agentState.tasks ?? []).some((task) => task.interrupts?.length)) {
       const repaired = recoverA2UIHistory(
         agentStateMessages,
         inputMessagesToLangchain,

@@ -1,6 +1,6 @@
 /**
  * Regression tests for #2173: on a resume, the TypeScript LangGraph adapter
- * must send `command` WITHOUT `input`.
+ * must send `command` with a null `input`.
  *
  * `input` ("start a run with this state") and `command` ("resume the paused
  * run with this value") are mutually exclusive server-side; Aegra rejects the
@@ -130,7 +130,7 @@ describe("#2173: resume sends command without input", () => {
     warn.mockRestore();
   });
 
-  it("omits input when resuming via RunAgentInput.resume[]", async () => {
+  it("sends a null input when resuming via RunAgentInput.resume[]", async () => {
     const { agent, streamCalls } = buildAgent({
       tasks: INTERRUPT_TASKS,
       nodeName: "ask_human",
@@ -154,11 +154,10 @@ describe("#2173: resume sends command without input", () => {
     const payload = streamCalls[0];
     expect(payload.command).toBeTruthy();
     expect(payload.command.resume).toEqual({ time: "3pm" });
-    // The defect: `input` carried the full state alongside `command`.
-    expect(payload.input ?? null).toBeNull();
+    expect(payload.input).toBeNull();
   });
 
-  it("omits input when resuming via the legacy forwardedProps.command.resume", async () => {
+  it("sends a null input when resuming via the legacy forwardedProps.command.resume", async () => {
     const { agent, streamCalls } = buildAgent({
       tasks: INTERRUPT_TASKS,
       nodeName: "ask_human",
@@ -175,7 +174,7 @@ describe("#2173: resume sends command without input", () => {
     expect(streamCalls).toHaveLength(1);
     const payload = streamCalls[0];
     expect(payload.command.resume).toEqual({ time: "3pm" });
-    expect(payload.input ?? null).toBeNull();
+    expect(payload.input).toBeNull();
   });
 
   it("still sends input on a normal start (no resume, no resumable node)", async () => {
@@ -208,10 +207,28 @@ describe("#2173: resume sends command without input", () => {
     expect(streamCalls).toHaveLength(1);
     const payload = streamCalls[0];
     expect(payload.command).toBeUndefined();
-    expect(payload.input ?? null).toBeNull();
+    expect(payload.input).toBeNull();
     // A continuation resumes the thread as it stands, so nothing is written
     // ahead of the run either: LangGraph runs the tasks the latest checkpoint
     // already has waiting.
     expect((agent as any).client.threads.updateState).not.toHaveBeenCalled();
+  });
+
+  it("treats a null legacy resume as no resume (#1743)", async () => {
+    const { agent, streamCalls } = buildAgent();
+
+    await agent.prepareStream(
+      {
+        ...baseInput(),
+        forwardedProps: { command: { resume: null } },
+      } as any,
+      STREAM_MODE as any,
+    );
+
+    expect(streamCalls).toHaveLength(1);
+    const payload = streamCalls[0];
+    expect(payload.command).toBeUndefined();
+    expect(Array.isArray(payload.input.messages)).toBe(true);
+    expect(payload.input.messages.length).toBeGreaterThan(0);
   });
 });
