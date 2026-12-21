@@ -127,15 +127,19 @@ const PAGE_LIMIT = 100;
  * Sends an Omnara request without following redirects: a 3xx fails the call
  * with an AGUIError instead of re-sending the request and its credentials to
  * another URL. Resolved at call time, so a replaced global fetch still applies.
+ * `fetchHonorsManualRedirect` is the caller's opt-in (see
+ * `OmnaraAgentConfig.fetchHonorsManualRedirect`).
  */
 function sendWithoutRedirects(
   input: RequestInfo | URL,
   init: RequestInit | undefined,
+  fetchHonorsManualRedirect: boolean,
 ): Promise<Response> {
   return fetchWithoutRedirects(
     (i: RequestInfo | URL, n: RequestInit) => fetch(i, n),
     input,
     init,
+    { fetchHonorsManualRedirect },
   );
 }
 
@@ -144,8 +148,11 @@ export function createOmnaraApi(options: {
   orgId: string;
   projectId: string;
   baseUrl?: string;
+  /** See `OmnaraAgentConfig.fetchHonorsManualRedirect`. */
+  fetchHonorsManualRedirect?: boolean;
 }): OmnaraApi {
   const auth = bearerToken(options.apiKey);
+  const fetchHonorsManualRedirect = options.fetchHonorsManualRedirect ?? false;
   // Every call is bounded. The event stream, which is meant to stay open, uses
   // its own client (see `stream`).
   const client = createOmnaraClient({
@@ -156,7 +163,11 @@ export function createOmnaraApi(options: {
       const signal = init?.signal
         ? AbortSignal.any([init.signal, timeout])
         : timeout;
-      return sendWithoutRedirects(input, { ...init, signal });
+      return sendWithoutRedirects(
+        input,
+        { ...init, signal },
+        fetchHonorsManualRedirect,
+      );
     },
   });
   const project = { orgID: options.orgId, projectID: options.projectId };
@@ -296,7 +307,11 @@ export function createOmnaraApi(options: {
         auth,
         fetch: async (input, init) => {
           try {
-            return await sendWithoutRedirects(input, init);
+            return await sendWithoutRedirects(
+              input,
+              init,
+              fetchHonorsManualRedirect,
+            );
           } catch (error) {
             // Only the redirect refusal is an AGUIError here; a network
             // failure is left to the SDK's reconnect.

@@ -49,12 +49,14 @@ export class CloudflareAgentsHttpAgent extends HttpAgent {
   // `HttpAgent.clone()` keeps the prototype, so clones route by thread too.
   run(input: RunAgentInput): Observable<BaseEvent> {
     const url = threadUrl(this.url, input.threadId);
-    // Like HttpAgent.run(), following no redirect.
+    // Like HttpAgent.run(), following no redirect, and with its
+    // fetchHonorsManualRedirect opt-in (needed on React Native).
     const events = runHttpRequest(() =>
       fetchWithoutRedirects(
         (input: string, init: RequestInit) => this.fetch(input, init),
         url,
         this.requestInit(enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries })),
+        { fetchHonorsManualRedirect: this.fetchHonorsManualRedirect },
       ),
     );
     return transformHttpEventStream(events, this.debugLogger);

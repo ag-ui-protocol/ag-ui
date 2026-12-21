@@ -53,11 +53,13 @@ export class AntigravityAgent extends HttpAgent {
     const url = this.capabilitiesUrl();
     // Through `this.fetch` — not the global — so an injected fetch (auth,
     // proxy, retry, a Node polyfill) applies to capability discovery as well as
-    // to run(). Like run(), it follows no redirect.
+    // to run(). Like run(), it follows no redirect, and it takes run()'s
+    // fetchHonorsManualRedirect opt-in (needed on React Native).
     const response = await fetchWithoutRedirects(
       (input: string, init: RequestInit) => this.fetch(input, init),
       url,
       this.capabilitiesRequestInit(),
+      { fetchHonorsManualRedirect: this.fetchHonorsManualRedirect },
     );
 
     if (!response.ok) {

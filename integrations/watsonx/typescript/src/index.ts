@@ -46,6 +46,16 @@ export interface WatsonxAgentConfig {
    * Use it for a private endpoint or an OpenAI-compatible mock.
    */
   baseUrl?: string;
+  /**
+   * Declares that the global `fetch` does not follow redirects itself. On
+   * React Native, and wherever the whatwg-fetch polyfill is installed, fetch
+   * ignores `redirect: "manual"`, so the agent refuses to send a request
+   * unless this is true. Set it only after replacing the global `fetch` with
+   * one that returns the 3xx instead of following it (for example, one over a
+   * native HTTP client with redirects turned off); with any other fetch, a
+   * redirect re-sends the credentials and the body to the redirect target.
+   */
+  fetchHonorsManualRedirect?: boolean;
 }
 
 export class WatsonxAgent extends AbstractAgent {
@@ -64,6 +74,7 @@ export class WatsonxAgent extends AbstractAgent {
   private watsonxAgentId: string;
   private apiKey?: string;
   private baseUrlOverride?: string;
+  private fetchHonorsManualRedirect: boolean;
   private cachedToken?: string;
   private tokenExpiresAt = 0;
   private tokenRefreshPromise?: Promise<string>;
@@ -80,6 +91,7 @@ export class WatsonxAgent extends AbstractAgent {
     this.watsonxAgentId = config.agentId;
     this.apiKey = config.apiKey;
     this.baseUrlOverride = config.baseUrl?.replace(/\/+$/, "");
+    this.fetchHonorsManualRedirect = config.fetchHonorsManualRedirect ?? false;
     this.cachedToken = config.bearerToken;
     if (config.bearerToken) {
       this.tokenExpiresAt = Date.now() + 55 * 60 * 1000;
@@ -119,6 +131,7 @@ export class WatsonxAgent extends AbstractAgent {
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: `grant_type=urn:ibm:params:oauth:grant-type:apikey&apikey=${encodeURIComponent(this.apiKey!)}`,
       },
+      { fetchHonorsManualRedirect: this.fetchHonorsManualRedirect },
     );
 
     if (!response.ok) {
@@ -252,6 +265,7 @@ export class WatsonxAgent extends AbstractAgent {
         body: JSON.stringify(requestBody),
         signal: combinedSignal,
       },
+      { fetchHonorsManualRedirect: this.fetchHonorsManualRedirect },
     );
 
     if (!response.ok || !response.body) {
@@ -598,6 +612,7 @@ export class WatsonxAgent extends AbstractAgent {
     cloned.watsonxAgentId = this.watsonxAgentId;
     cloned.apiKey = this.apiKey;
     cloned.baseUrlOverride = this.baseUrlOverride;
+    cloned.fetchHonorsManualRedirect = this.fetchHonorsManualRedirect;
     cloned.cachedToken = this.cachedToken;
     cloned.tokenExpiresAt = this.tokenExpiresAt;
     cloned.stepInProgress = false;

@@ -300,104 +300,105 @@ describe.each(agents)(
   },
 );
 
-describe.each(agents)(
-  "$name on React Native",
-  ({ path, stream, create }) => {
-    const servers: TestServer[] = [];
-    const realFetch = globalThis.fetch;
-    const IAM = "https://iam.cloud.ibm.com";
+describe.each(agents)("$name on React Native", ({ path, stream, create }) => {
+  const servers: TestServer[] = [];
+  const realFetch = globalThis.fetch;
+  const IAM = "https://iam.cloud.ibm.com";
 
-    afterEach(async () => {
-      vi.unstubAllGlobals();
-      await Promise.all(servers.splice(0).map(stopServer));
+  afterEach(async () => {
+    vi.unstubAllGlobals();
+    await Promise.all(servers.splice(0).map(stopServer));
+  });
+
+  function sendStream(res: ServerResponse) {
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.end(stream());
+  }
+
+  /**
+   * React Native, with the global fetch replaced by one that does not follow
+   * redirects (as over a native HTTP client with redirects turned off).
+   * Requests to the fixed IAM URL go to `iam` instead.
+   */
+  function stubReactNative(iam?: TestServer) {
+    vi.stubGlobal("navigator", { product: "ReactNative" });
+    vi.stubGlobal("fetch", (url: string, init: RequestInit) =>
+      realFetch(iam ? url.replace(IAM, iam.origin) : url, {
+        ...init,
+        redirect: "manual",
+      }),
+    );
+  }
+
+  /** An origin that answers 307 to `target`, and the target that records. */
+  async function redirectToAnotherOrigin() {
+    const target = await startServer((_req, res) => sendStream(res));
+    const entry = await startServer((req, res) => {
+      res.writeHead(307, { Location: `${target.origin}${req.url}` });
+      res.end();
     });
+    servers.push(target, entry);
+    return { target, entry };
+  }
 
-    function sendStream(res: ServerResponse) {
-      res.writeHead(200, { "Content-Type": "text/event-stream" });
-      res.end(stream());
-    }
+  it("sends nothing without fetchHonorsManualRedirect", async () => {
+    const { target, entry } = await redirectToAnotherOrigin();
+    stubReactNative();
 
-    /**
-     * React Native, with the global fetch replaced by one that does not follow
-     * redirects (as over a native HTTP client with redirects turned off).
-     * Requests to the fixed IAM URL go to `iam` instead.
-     */
-    function stubReactNative(iam?: TestServer) {
-      vi.stubGlobal("navigator", { product: "ReactNative" });
-      vi.stubGlobal("fetch", (url: string, init: RequestInit) =>
-        realFetch(iam ? url.replace(IAM, iam.origin) : url, {
-          ...init,
-          redirect: "manual",
-        }),
-      );
-    }
+    const events = await runEvents(create(entry.origin, bearer));
 
-    /** An origin that answers 307 to `target`, and the target that records. */
-    async function redirectToAnotherOrigin() {
-      const target = await startServer((_req, res) => sendStream(res));
-      const entry = await startServer((req, res) => {
-        res.writeHead(307, { Location: `${target.origin}${req.url}` });
-        res.end();
-      });
-      servers.push(target, entry);
-      return { target, entry };
-    }
+    expect(runError(events)).toContain(
+      `watsonx request failed: Refused to send a request to ${entry.origin}`,
+    );
+    expect(entry.requests).toHaveLength(0);
+    expect(target.requests).toHaveLength(0);
+  });
 
-    it("sends nothing without fetchHonorsManualRedirect", async () => {
-      const { target, entry } = await redirectToAnotherOrigin();
-      stubReactNative();
+  it("sends the run once with fetchHonorsManualRedirect", async () => {
+    const { target, entry } = await redirectToAnotherOrigin();
+    stubReactNative();
 
-      const events = await runEvents(create(entry.origin, bearer));
+    // A clone (as CopilotKit makes per request) keeps the opt-in.
+    const events = await runEvents(
+      create(entry.origin, {
+        ...bearer,
+        fetchHonorsManualRedirect: true,
+      }).clone(),
+    );
 
-      expect(runError(events)).toContain(
-        `watsonx request failed: Refused to send a request to ${entry.origin}`,
-      );
-      expect(entry.requests).toHaveLength(0);
-      expect(target.requests).toHaveLength(0);
+    expect(runError(events)).toBe(refusal(307, entry.origin));
+    expect(entry.requests).toHaveLength(1);
+    expect(entry.requests[0].url?.startsWith(path)).toBe(true);
+    expect(target.requests).toHaveLength(0);
+  });
+
+  it("exchanges the API key and completes a run with fetchHonorsManualRedirect", async () => {
+    const s = await startServer((req, res) => {
+      if (req.url === "/identity/token") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            access_token: "iam-token",
+            expiration: Math.floor(Date.now() / 1000) + 3600,
+          }),
+        );
+        return;
+      }
+      sendStream(res);
     });
+    servers.push(s);
+    stubReactNative(s);
 
-    it("sends the run once with fetchHonorsManualRedirect", async () => {
-      const { target, entry } = await redirectToAnotherOrigin();
-      stubReactNative();
+    const events = await runEvents(
+      create(s.origin, {
+        apiKey: "test-api-key",
+        fetchHonorsManualRedirect: true,
+      }),
+    );
 
-      const events = await runEvents(
-        create(entry.origin, { ...bearer, fetchHonorsManualRedirect: true }),
-      );
-
-      expect(runError(events)).toBe(refusal(307, entry.origin));
-      expect(entry.requests).toHaveLength(1);
-      expect(entry.requests[0].url?.startsWith(path)).toBe(true);
-      expect(target.requests).toHaveLength(0);
-    });
-
-    it("exchanges the API key and completes a run with fetchHonorsManualRedirect", async () => {
-      const s = await startServer((req, res) => {
-        if (req.url === "/identity/token") {
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(
-            JSON.stringify({
-              access_token: "iam-token",
-              expiration: Math.floor(Date.now() / 1000) + 3600,
-            }),
-          );
-          return;
-        }
-        sendStream(res);
-      });
-      servers.push(s);
-      stubReactNative(s);
-
-      const events = await runEvents(
-        create(s.origin, {
-          apiKey: "test-api-key",
-          fetchHonorsManualRedirect: true,
-        }),
-      );
-
-      expectCompleted(events);
-      expect(s.requests.map((r) => r.method)).toEqual(["POST", "POST"]);
-      expect(s.requests[0].url).toBe("/identity/token");
-      expect(s.requests[1].headers.authorization).toBe("Bearer iam-token");
-    });
-  },
-);
+    expectCompleted(events);
+    expect(s.requests.map((r) => r.method)).toEqual(["POST", "POST"]);
+    expect(s.requests[0].url).toBe("/identity/token");
+    expect(s.requests[1].headers.authorization).toBe("Bearer iam-token");
+  });
+});
