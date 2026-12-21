@@ -360,6 +360,23 @@ test("the e2e jobs run the langroid lane on a mock key and hold no model key", (
   });
 });
 
+// ------------------------------------------------ changelog warning
+
+test("the changelog warning keeps a multi-line reason inside one annotation", () => {
+  const job = prepareWorkflow.jobs["create-release-pr"];
+  const reason = "exit 1, 50% done\r\n::error::from the API";
+  const run = runStep(
+    stepNamed(job, "Warn on changelog generation failure"),
+    { steps: { changelog: { outputs: { failure_reason: reason } } } },
+    { workflow: prepareWorkflow, job },
+  );
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(
+    run.stdout,
+    /^::warning title=[^\n]*::exit 1, 50%25 done%0D%0A::error::from the API — [^\n]*release PR\.\n$/,
+  );
+});
+
 // ------------------------------------------------------------- caches
 
 test("no release job restores or saves a uv cache", () => {
