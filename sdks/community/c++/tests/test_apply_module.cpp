@@ -6,6 +6,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <limits>
 #include <string>
 
 #include "apply/apply.h"
@@ -247,25 +248,6 @@ TEST(ApplyModuleTest, ApplyJsonPatchRejectsCopiesPastTheBudget) {
                         "copy operations exceed the budget of 1000000 copied JSON nodes");
 }
 
-TEST(ApplyModuleTest, ApplyJsonPatchChargesCopiesToTheCallersBudget) {
-    // An array of 600,000 numbers is 600,001 JSON nodes: one copy fits in the
-    // budget of 1,000,000, a second one does not.
-    nlohmann::json state = {{"big", nlohmann::json::array()}};
-    for (int i = 0; i < 600000; ++i) {
-        state["big"].push_back(0);
-    }
-    size_t copiedNodes = 0;
-    ApplyModule::applyJsonPatch(state, nlohmann::json::array({fromOp("copy", "/big", "/c1")}), copiedNodes);
-    EXPECT_EQ(copiedNodes, 600001u);
-
-    const nlohmann::json before = state;
-    EXPECT_THROW(
-        ApplyModule::applyJsonPatch(state, nlohmann::json::array({fromOp("copy", "/big", "/c2")}), copiedNodes),
-        AgentError);
-    EXPECT_TRUE(state == before) << "the state changed";
-    EXPECT_GT(copiedNodes, 1000000u);
-}
-
 // A patch that adds a string of 1 MiB at "/s", then copies it @p copies times
 // into "/c1", "/c2", ... Each copy costs 1 MiB + 2 bytes of the copy size
 // budget of 16 MiB, but only one JSON node of the node budget.
@@ -277,10 +259,119 @@ static nlohmann::json largeStringCopiesPatch(size_t copies) {
     return patch;
 }
 
+TEST(ApplyModuleTest, MeasureJsonCopyEstimatesTheSerializedSize) {
+    // Object 2 + key "ab" (2 + 3) + array (2 + 4 separators + 8 + 5 + 4 + 4).
+    const JsonCopyCost cost = measureJsonCopy(nlohmann::json::parse(R"({"ab":[1,"xyz",true,null]})"), {});
+    EXPECT_EQ(cost.exceeded, JsonCopyLimit::None);
+    EXPECT_EQ(cost.bytes, 34u);
+    EXPECT_EQ(cost.nodes, 6u);
+    EXPECT_EQ(cost.depth, 2u);
+    // UTF-8 byte length, not characters: "é" is two bytes.
+    EXPECT_EQ(measureJsonCopy(nlohmann::json("é"), {}).bytes, 4u);
+    EXPECT_EQ(measureJsonCopy(nlohmann::json(1.5), {}).bytes, 8u);
+    EXPECT_EQ(measureJsonCopy(nlohmann::json(false), {}).bytes, 4u);
+}
+
+TEST(ApplyModuleTest, MeasureJsonCopyStopsOnceItIsPastTheBudget) {
+    // 100 strings of 1 MiB; the walk stops at the 16th string (the 17th node),
+    // which takes it past 16 MiB.
+    const nlohmann::json value(100, std::string(1u << 20, 'x'));
+    const JsonCopyCost cost = measureJsonCopy(value, {});
+    EXPECT_EQ(cost.exceeded, JsonCopyLimit::Bytes);
+    EXPECT_EQ(cost.nodes, 17u);
+
+    JsonCopyBudget spent;
+    spent.nodes = kMaxCopiedJsonNodesPerRun - 3;
+    const JsonCopyCost nodes = measureJsonCopy(nlohmann::json(std::vector<int>(1000, 0)), spent);
+    EXPECT_EQ(nodes.exceeded, JsonCopyLimit::Nodes);
+    EXPECT_EQ(nodes.nodes, 4u);
+}
+
 TEST(ApplyModuleTest, ApplyJsonPatchRejectsCopiesPastTheSizeBudget) {
     // 17 JSON nodes, far below the node budget; 16 x (1 MiB + 2) bytes, past
     // the copy size budget of 16 MiB.
     expectPatchRejected({{"a", 1}}, largeStringCopiesPatch(16), "JSON Patch copy size budget exceeded");
+}
+
+TEST(ApplyModuleTest, ApplyJsonPatchChargesCopiesToTheCallersBudget) {
+    // An array of 600,000 numbers is 600,001 JSON nodes: one copy fits in the
+    // budget of 1,000,000, a second one does not.
+    nlohmann::json state = {{"big", nlohmann::json::array()}};
+    for (int i = 0; i < 600000; ++i) {
+        state["big"].push_back(0);
+    }
+    JsonCopyBudget budget;
+    ApplyModule::applyJsonPatch(state, nlohmann::json::array({fromOp("copy", "/big", "/c1")}), budget);
+    EXPECT_EQ(budget.nodes, 600001u);
+    EXPECT_EQ(budget.bytes, 2u + 600000u * (8u + 1u));
+
+    const nlohmann::json before = state;
+    EXPECT_THROW(
+        ApplyModule::applyJsonPatch(state, nlohmann::json::array({fromOp("copy", "/big", "/c2")}), budget),
+        AgentError);
+    EXPECT_TRUE(state == before) << "the state changed";
+    EXPECT_GT(budget.nodes, 1000000u);
+}
+
+TEST(ApplyModuleTest, ApplyJsonPatchAcceptsACopyOfExactlyTheSizeBudget) {
+    // A string of 16 MiB - 2 bytes costs exactly the copy size budget.
+    const nlohmann::json state = {{"s", std::string(kMaxCopyBytes - 2, 'x')}};
+    JsonCopyBudget budget;
+    nlohmann::json target = state;
+    ASSERT_NO_THROW(
+        ApplyModule::applyJsonPatch(target, nlohmann::json::array({fromOp("copy", "/s", "/c")}), budget));
+    EXPECT_EQ(budget.bytes, kMaxCopyBytes);
+    EXPECT_TRUE(target["c"] == state["s"]);
+
+    // Nothing remains: even a copy of a number is past it.
+    nlohmann::json small = {{"n", 1}};
+    try {
+        ApplyModule::applyJsonPatch(small, nlohmann::json::array({fromOp("copy", "/n", "/m")}), budget);
+        ADD_FAILURE() << "the patch was applied";
+    } catch (const AgentError& e) {
+        EXPECT_NE(e.message().find("JSON Patch copy size budget exceeded"), std::string::npos) << e.message();
+    }
+
+    // One byte more than the budget is rejected.
+    expectPatchRejected({{"s", std::string(kMaxCopyBytes - 1, 'x')}},
+                        nlohmann::json::array({fromOp("copy", "/s", "/c")}), "JSON Patch copy size budget exceeded");
+}
+
+TEST(ApplyModuleTest, ApplyJsonPatchChargesTheSizeBudgetAcrossCalls) {
+    // 15 copies of 1 MiB fit in 16 MiB; the 16th, in a later call, does not.
+    JsonCopyBudget budget;
+    nlohmann::json state = {{"a", 1}};
+    ApplyModule::applyJsonPatch(state, largeStringCopiesPatch(15), budget);
+    EXPECT_EQ(budget.bytes, 15u * ((1u << 20) + 2u));
+
+    const nlohmann::json before = state;
+    try {
+        ApplyModule::applyJsonPatch(state, nlohmann::json::array({fromOp("copy", "/s", "/c16")}), budget);
+        ADD_FAILURE() << "the patch was applied";
+    } catch (const AgentError& e) {
+        EXPECT_NE(e.message().find("JSON Patch copy size budget exceeded"), std::string::npos) << e.message();
+    }
+    EXPECT_TRUE(state == before) << "the state changed";
+    EXPECT_GT(budget.bytes, kMaxCopyBytes) << "a rejected copy leaves the budget spent";
+
+    // A new budget accepts it.
+    budget = JsonCopyBudget{};
+    ApplyModule::applyJsonPatch(state, nlohmann::json::array({fromOp("copy", "/s", "/c16")}), budget);
+    EXPECT_TRUE(state["c16"] == state["s"]);
+}
+
+TEST(ApplyModuleTest, ApplyJsonPatchBudgetSaturatesInsteadOfWrapping) {
+    // A budget spent to the largest count stays spent after more failed copies.
+    JsonCopyBudget budget;
+    budget.nodes = std::numeric_limits<size_t>::max();
+    budget.bytes = std::numeric_limits<size_t>::max();
+    nlohmann::json state = {{"n", 1}};
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_THROW(ApplyModule::applyJsonPatch(state, nlohmann::json::array({fromOp("copy", "/n", "/m")}), budget),
+                     AgentError);
+    }
+    EXPECT_EQ(budget.nodes, std::numeric_limits<size_t>::max());
+    EXPECT_EQ(budget.bytes, std::numeric_limits<size_t>::max());
 }
 
 TEST(ApplyModuleTest, ApplyJsonPatchRejectsValuesPastTheDepthLimit) {

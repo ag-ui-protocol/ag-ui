@@ -99,14 +99,17 @@ auto withPatchErrorMapping(Step&& step) -> decltype(step()) {
 // linear in the size of the value they take from the patch. A move does not
 // copy its value, and measures it only when "path" is deeper than "from". A
 // copy writes as many nodes as its source holds and so can double the document.
-// The nodes that copies write are added to `copiedNodes`, which the caller
-// keeps for the whole run, and the patch is rejected once that total passes
-// kMaxCopiedJsonNodesPerRun.
+// Each copy is charged to `copyBudget`, which the caller keeps for the whole
+// run, before it is made: its source is measured (nodes, estimated size and
+// depth) with a walk that stops once it is past what remains of the budget,
+// and a copy past kMaxCopiedJsonNodesPerRun or kMaxCopyBytes, or one that
+// would nest past `maxDepth`, is rejected without being made.
 //
 // Throws on failure; `document` itself is never modified, because the working
-// copy is dropped. The nodes that copies wrote before the failure stay counted.
+// copy is dropped. The copies charged before the failure stay charged, and so
+// does a rejected copy that is past the budget.
 nlohmann::json applyPatchWithDepthLimit(const nlohmann::json& document, const nlohmann::json& patch,
-                                        size_t maxDepth, const std::string& subject, size_t& copiedNodes) {
+                                        size_t maxDepth, const std::string& subject, JsonCopyBudget& copyBudget) {
     if (!patch.is_array()) {
         throw AgentError(ErrorType::Validation, ErrorCode::ValidationInvalidArgument, "Patch must be an array");
     }
@@ -127,15 +130,32 @@ nlohmann::json applyPatchWithDepthLimit(const nlohmann::json& document, const nl
             throwJsonNestingDepthExceeded(maxDepth, subject);
         }
 
+        if (op.op == PatchOperation::Copy) {
+            // Charged and measured before the copy is made. A missing source
+            // is left to applyPatchOp, which reports it.
+            const nlohmann::json* source = withPatchErrorMapping([&] { return stateManager.valueAtPath(op.from); });
+            if (source != nullptr) {
+                const JsonCopyCost cost = measureJsonCopy(*source, copyBudget);
+                if (cost.exceeded != JsonCopyLimit::None) {
+                    chargeJsonCopy(copyBudget, cost);
+                    throwJsonCopyBudgetExceeded(cost.exceeded, subject);
+                }
+                // The copy lands `levels` below the root, as the source was.
+                if (exceedsJsonDepthLimit(levels + cost.depth, maxDepth)) {
+                    throwJsonNestingDepthExceeded(maxDepth, subject);
+                }
+                chargeJsonCopy(copyBudget, cost);
+            }
+        }
+
         withPatchErrorMapping([&] { stateManager.applyPatchOp(op); });
         const bool movesNoDeeper = op.op == PatchOperation::Move && levels <= patchPathLevels(op.from);
-        if (!writesValue || movesNoDeeper) {
+        if (!writesValue || movesNoDeeper || op.op == PatchOperation::Copy) {
             continue;
         }
 
         // Measure the value as written (for a final "-" segment, the element
-        // appended to the array). One walk gives its depth and, for a copy,
-        // the number of nodes the copy wrote.
+        // appended to the array).
         const nlohmann::json* written = writtenValue(stateManager, op.path);
         size_t writtenLevels = levels;
         if (written == nullptr) {
@@ -144,15 +164,8 @@ nlohmann::json applyPatchWithDepthLimit(const nlohmann::json& document, const nl
             written = &stateManager.currentState();
             writtenLevels = 0;
         }
-        const JsonShape shape = jsonShape(*written);
-        if (exceedsJsonDepthLimit(writtenLevels + shape.depth, maxDepth)) {
+        if (exceedsJsonDepthLimit(writtenLevels + jsonNestingDepth(*written), maxDepth)) {
             throwJsonNestingDepthExceeded(maxDepth, subject);
-        }
-        if (op.op == PatchOperation::Copy) {
-            copiedNodes += shape.nodes;
-            if (copiedNodes > kMaxCopiedJsonNodesPerRun) {
-                throwJsonCopyBudgetExceeded(subject);
-            }
         }
     }
     // A document that was already too deep stays rejected, as before.
@@ -630,7 +643,7 @@ void EventHandler::handleStateDelta(const StateDeltaEvent& event) {
     // Each delta is bounded when parsed, but deltas accumulate, so the result
     // is bounded too; on any failure m_state keeps its previous value.
     m_state = applyPatchWithDepthLimit(m_state, event.delta, m_maxJsonDepth, "Agent state after STATE_DELTA",
-                                       m_copiedJsonNodes);
+                                       m_copyBudget);
     notifyStateChanged();
 }
 
@@ -894,7 +907,7 @@ void EventHandler::handleActivityDelta(const ActivityDeltaEvent& event) {
         }
 
         const nlohmann::json updatedContent =
-            applyPatchWithDepthLimit(currentContent, patchJson, m_maxJsonDepth, limitSubject, m_copiedJsonNodes);
+            applyPatchWithDepthLimit(currentContent, patchJson, m_maxJsonDepth, limitSubject, m_copyBudget);
         existing->setContent(updatedContent.dump());
         existing->setActivityType(event.activityType);  // sync activityType from delta event
     } catch (const AgentError& e) {

@@ -1,5 +1,6 @@
 #include "core/json_depth.h"
 
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -12,10 +13,111 @@ void throwJsonNestingDepthExceeded(size_t maxDepth, const std::string& subject) 
                      subject + " exceeds maximum JSON nesting depth of " + std::to_string(maxDepth));
 }
 
-void throwJsonCopyBudgetExceeded(const std::string& subject) {
+void throwJsonCopyBudgetExceeded(JsonCopyLimit limit, const std::string& subject) {
+    if (limit == JsonCopyLimit::Bytes) {
+        throw AGUI_ERROR(parse, ErrorCode::ParseJsonError, subject + ": " + kJsonCopySizeBudgetExceededMessage);
+    }
     throw AGUI_ERROR(parse, ErrorCode::ParseJsonError,
                      subject + ": copy operations in this run exceed the budget of " +
                          std::to_string(kMaxCopiedJsonNodesPerRun) + " copied JSON nodes");
+}
+
+namespace {
+
+// a + b, or SIZE_MAX when the sum does not fit.
+size_t saturatingAdd(size_t a, size_t b) {
+    return b > std::numeric_limits<size_t>::max() - a ? std::numeric_limits<size_t>::max() : a + b;
+}
+
+// What remains of a budget of @p limit after @p spent.
+size_t remainingOf(size_t limit, size_t spent) {
+    return spent >= limit ? 0 : limit - spent;
+}
+
+// Estimated serialized size of @p value itself, without its elements or
+// members: the size of a scalar, or the brackets of a container.
+size_t ownCopyBytes(const nlohmann::json& value) {
+    switch (value.type()) {
+        case nlohmann::json::value_t::string:
+            return saturatingAdd(value.get_ref<const std::string&>().size(), 2);
+        case nlohmann::json::value_t::binary:
+            return saturatingAdd(value.get_binary().size(), 2);
+        case nlohmann::json::value_t::number_integer:
+        case nlohmann::json::value_t::number_unsigned:
+        case nlohmann::json::value_t::number_float:
+            return 8;
+        case nlohmann::json::value_t::object:
+        case nlohmann::json::value_t::array:
+            return 2;
+        default:  // null, boolean, discarded
+            return 4;
+    }
+}
+
+}  // namespace
+
+JsonCopyCost measureJsonCopy(const nlohmann::json& value, const JsonCopyBudget& budget) {
+    const size_t remainingNodes = remainingOf(kMaxCopiedJsonNodesPerRun, budget.nodes);
+    const size_t remainingBytes = remainingOf(kMaxCopyBytes, budget.bytes);
+    JsonCopyCost cost;
+
+    // Counts one node of the copy and @p bytes of its size; false once the
+    // copy is past what remains of either budget.
+    const auto count = [&](size_t nodes, size_t bytes) {
+        cost.nodes = saturatingAdd(cost.nodes, nodes);
+        cost.bytes = saturatingAdd(cost.bytes, bytes);
+        if (cost.nodes > remainingNodes) {
+            cost.exceeded = JsonCopyLimit::Nodes;
+        } else if (cost.bytes > remainingBytes) {
+            cost.exceeded = JsonCopyLimit::Bytes;
+        }
+        return cost.exceeded == JsonCopyLimit::None;
+    };
+
+    // An explicit stack of the containers being walked, each with the next
+    // element or member to visit. It holds one entry per level, not one per
+    // element, so the walk allocates nothing in the size of a wide container.
+    struct Frame {
+        const nlohmann::json* container;
+        nlohmann::json::const_iterator next;
+    };
+    std::vector<Frame> open;
+    const auto visit = [&](const nlohmann::json& node) {
+        if (!count(1, ownCopyBytes(node))) {
+            return false;
+        }
+        if (node.is_structured()) {
+            open.push_back({&node, node.cbegin()});
+            if (open.size() > cost.depth) {
+                cost.depth = open.size();
+            }
+        }
+        return true;
+    };
+
+    if (!visit(value)) {
+        return cost;
+    }
+    while (!open.empty()) {
+        Frame& frame = open.back();
+        if (frame.next == frame.container->cend()) {
+            open.pop_back();
+            continue;
+        }
+        const nlohmann::json::const_iterator member = frame.next++;
+        // The separator of an element, or the key, quotes and colon of a member.
+        const size_t entryBytes = frame.container->is_object() ? saturatingAdd(member.key().size(), 3) : 1;
+        // visit() may grow `open`, which invalidates `frame`; it is not used after.
+        if (!count(0, entryBytes) || !visit(member.value())) {
+            return cost;
+        }
+    }
+    return cost;
+}
+
+void chargeJsonCopy(JsonCopyBudget& budget, const JsonCopyCost& cost) {
+    budget.nodes = saturatingAdd(budget.nodes, cost.nodes);
+    budget.bytes = saturatingAdd(budget.bytes, cost.bytes);
 }
 
 namespace {

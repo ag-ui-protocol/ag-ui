@@ -1624,6 +1624,63 @@ TEST(EventHandlerTest, CopySizeBudgetRejectsCopiesOfALargeString) {
         << "a rejected delta must not change the content";
 }
 
+TEST(EventHandlerTest, CopySizeBudgetAcceptsACopyOfExactlyTheBudget) {
+    // A string of 16 MiB - 2 bytes costs exactly the copy size budget.
+    const nlohmann::json initial = {{"s", std::string(kMaxCopyBytes - 2, 'x')}, {"n", 1}};
+    EventHandler handler({}, initial, {});
+    ASSERT_NO_THROW(handler.handleEvent(stateDeltaOf({fromOp(PatchOperation::Copy, "/s", "/c")})));
+    EXPECT_TRUE(handler.state()["c"] == initial["s"]);
+
+    // Nothing remains: even a copy of a number is past it.
+    const nlohmann::json before = handler.state();
+    try {
+        handler.handleEvent(stateDeltaOf({fromOp(PatchOperation::Copy, "/n", "/m")}));
+        ADD_FAILURE() << "delta was accepted";
+    } catch (const AgentError& e) {
+        expectCopySizeBudgetError(e, "Agent state after STATE_DELTA");
+    }
+    EXPECT_TRUE(handler.state() == before) << "a rejected delta must not change the state";
+
+    // One byte more than the budget is rejected.
+    const nlohmann::json pastBudget = {{"s", std::string(kMaxCopyBytes - 1, 'x')}};
+    EventHandler pastHandler({}, pastBudget, {});
+    try {
+        pastHandler.handleEvent(stateDeltaOf({fromOp(PatchOperation::Copy, "/s", "/c")}));
+        ADD_FAILURE() << "delta was accepted";
+    } catch (const AgentError& e) {
+        expectCopySizeBudgetError(e, "Agent state after STATE_DELTA");
+    }
+    EXPECT_TRUE(pastHandler.state() == pastBudget) << "a rejected delta must not change the state";
+}
+
+TEST(EventHandlerTest, CopySizeBudgetLastsAcrossEventsUntilItIsReset) {
+    // 15 copies of 1 MiB fit in 16 MiB, in one event; the 16th, in the next
+    // event, does not.
+    EventHandler handler({}, {{"s", oneMebibyteString()}}, {});
+    ASSERT_NO_THROW(handler.handleEvent(stateDeltaOf(copiesOfS(15))));
+
+    // Removing the copies frees memory, not budget.
+    std::vector<JsonPatchOp> removals;
+    for (size_t i = 1; i <= 15; ++i) {
+        removals.push_back(fromOp(PatchOperation::Remove, "", "/c" + std::to_string(i)));
+    }
+    ASSERT_NO_THROW(handler.handleEvent(stateDeltaOf(removals)));
+
+    const nlohmann::json before = handler.state();
+    try {
+        handler.handleEvent(stateDeltaOf(copiesOfS(1, 16)));
+        ADD_FAILURE() << "delta was accepted";
+    } catch (const AgentError& e) {
+        expectCopySizeBudgetError(e, "Agent state after STATE_DELTA");
+    }
+    EXPECT_TRUE(handler.state() == before) << "a rejected delta must not change the state";
+
+    // A new budget accepts it.
+    handler.resetCopyBudget();
+    ASSERT_NO_THROW(handler.handleEvent(stateDeltaOf(copiesOfS(1, 16))));
+    EXPECT_TRUE(handler.state()["c16"] == oneMebibyteString());
+}
+
 TEST(EventHandlerTest, CopyPastTheBudgetIsRejectedBeforeItIsMade) {
     // "/big" holds 1,000,001 nodes, past the node budget of 1,000,000, so a
     // copy of it is rejected. The copy itself would take about 16 MB (one

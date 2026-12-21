@@ -2898,6 +2898,24 @@ TEST(HttpAgentTest, RunAgentRejectsStringCopiesPastTheCopySizeBudget) {
     EXPECT_TRUE(past.state == nlohmann::json::parse(seed)) << "a rejected delta must not change the state";
 }
 
+TEST(HttpAgentTest, RunAgentCopySizeBudgetStartsOverOnlyWhenTheClientStartsARun) {
+    // 9 copies of 1 MiB are past half of the 16 MiB budget.
+    const std::vector<std::string> pastHalfBudget = {stateSnapshotEvent(largeStringSeedDocument()),
+                                                     stateDeltaEvent(largeStringCopiesPatch(9))};
+    auto agent = HttpAgent::builder().withUrl("http://mock-host/run").build();
+
+    // RUN_STARTED from the server does not start a new budget.
+    std::vector<std::string> twoServerRuns = pastHalfBudget;
+    twoServerRuns.push_back("{\"type\":\"RUN_FINISHED\",\"threadId\":\"t1\",\"runId\":\"r1\"}");
+    twoServerRuns.push_back("{\"type\":\"RUN_STARTED\",\"threadId\":\"t1\",\"runId\":\"r2\"}");
+    twoServerRuns.insert(twoServerRuns.end(), pastHalfBudget.begin(), pastHalfBudget.end());
+    expectCopySizeBudgetRejection(runEventsOnAgent(*agent, twoServerRuns), "Agent state after STATE_DELTA");
+
+    // runAgent() does, even after a run that used the whole budget.
+    const DepthRun next = runEventsOnAgent(*agent, pastHalfBudget);
+    EXPECT_TRUE(next.success) << next.error;
+}
+
 TEST(HttpAgentTest, RunAgentCopyBudgetStartsOverOnlyWhenTheClientStartsARun) {
     const std::vector<std::string> pastHalfBudget = {stateSnapshotEvent(copySeedDocument()),
                                                      stateDeltaEvent(overwritingCopiesPatch(600))};
