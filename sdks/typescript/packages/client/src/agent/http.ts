@@ -89,7 +89,8 @@ export class HttpAgent extends AbstractAgent {
     // "Illegal invocation" when not called with `window` as `this`. (Node's fetch
     // tolerates any receiver, so this only surfaces in the browser.)
     this.fetch = config.fetch ?? ((url, requestInit) => fetch(url, requestInit));
-    this.fetchHonorsManualRedirect = config.fetchHonorsManualRedirect ?? false;
+    // Only a literal `true` opts in (see FetchWithoutRedirectsOptions).
+    this.fetchHonorsManualRedirect = config.fetchHonorsManualRedirect === true;
   }
 
   run(input: RunAgentInput): Observable<BaseEvent> {
