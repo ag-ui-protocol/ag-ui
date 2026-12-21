@@ -68,6 +68,7 @@ from .handlers import (
     open_task_activity,
 )
 from .session import SessionWorker
+from .heartbeat import resolve_heartbeat_interval, with_heartbeat
 from .loopback_mcp import LoopbackMcpServer
 from .utils import recovery_user_messages
 from .recovery import unresolved_tool_uses, historical_tool_results, SessionBinding, RecoveryRun, clear_stale_children
@@ -106,8 +107,12 @@ class ClaudeAgentAdapter:
         defer_tools: tuple[str, ...] = (),
         native_child_recovery=None,
         run_guidance: bool = False,
+        heartbeat_interval: Optional[float] = None,
     ):
         self.name = name
+        # Seconds of quiet in an open run before a keepalive CUSTOM event is
+        # sent (heartbeat.py). None: AG_UI_HEARTBEAT_SECONDS, else 30. 0: off.
+        self._heartbeat_interval = resolve_heartbeat_interval(heartbeat_interval)
         self.description = description
         self._options = options
         if (session_binding_store is None) != (resolve_profile is None):
@@ -281,10 +286,24 @@ class ClaudeAgentAdapter:
         self._per_thread_state.pop(thread_id, None)
         self._drop_thread_results(thread_id)
 
-    async def run(
+    def run(
         self, input_data: RunAgentInput, *, trusted_guidance: bool = False,
     ) -> AsyncIterator[BaseEvent]:
-        """Run the agent. Only a host that has authorized this run may set trusted_guidance."""
+        """Run the agent. Only a host that has authorized this run may set trusted_guidance.
+
+        While the run is open and nothing has been sent for ``heartbeat_interval``
+        seconds (a long tool call, say), a keepalive ``CUSTOM`` event named
+        ``HEARTBEAT_EVENT_NAME`` is sent so hosts and proxies do not take the
+        quiet run for a dead connection.
+        """
+        return with_heartbeat(
+            self._run_events(input_data, trusted_guidance=trusted_guidance),
+            self._heartbeat_interval,
+        )
+
+    async def _run_events(
+        self, input_data: RunAgentInput, *, trusted_guidance: bool = False,
+    ) -> AsyncIterator[BaseEvent]:
         from .utils import process_messages
 
         guidance = ""

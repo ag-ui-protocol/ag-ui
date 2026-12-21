@@ -1,5 +1,6 @@
 import { NativeChildRecovery } from "./native-recovery";
 import { startLoopbackMcp } from "./loopback-mcp";
+import { resolveHeartbeatIntervalMs, withHeartbeat } from "./heartbeat";
 import {
   RecoveryRun,
   clearStaleChildren,
@@ -116,9 +117,19 @@ export class ClaudeAgentAdapter extends AbstractAgent {
     { sessionId: string; lastUsed: number; active: boolean }
   >();
 
+  /**
+   * Resolved once, here: a bad value fails construction, and an env var that
+   * changes later can never make `run()` throw. `clone()` copies it.
+   */
+  private heartbeatIntervalMs: number;
+
   constructor(config: ClaudeAgentAdapterConfig = {}) {
     super(config);
     this.config = config;
+    // Fail at construction, not on the first run, on a bad value.
+    this.heartbeatIntervalMs = resolveHeartbeatIntervalMs(
+      config.heartbeatIntervalMs,
+    );
   }
 
   private evictSessions(): void {
@@ -169,6 +180,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
     cloned.activeQueries = this.activeQueries;
     cloned.sessions = this.sessions;
     cloned.config = { ...this.config };
+    cloned.heartbeatIntervalMs = this.heartbeatIntervalMs;
     if (this.headers) {
       cloned.headers = { ...this.headers };
     }
@@ -181,7 +193,17 @@ export class ClaudeAgentAdapter extends AbstractAgent {
     }
   }
 
+  /**
+   * While the run is open and nothing has been sent for `heartbeatIntervalMs`
+   * (a long tool call, say), a keepalive `CUSTOM` event named
+   * `HEARTBEAT_EVENT_NAME` is sent so hosts and proxies do not take the quiet
+   * run for a dead connection.
+   */
   run(input: RunAgentInput): Observable<BaseEvent> {
+    return withHeartbeat(this.runEvents(input), this.heartbeatIntervalMs);
+  }
+
+  private runEvents(input: RunAgentInput): Observable<ProcessedEvent> {
     return new Observable<ProcessedEvent>((subscriber) => {
       if (this.headers && Object.keys(this.headers).length > 0) {
         console.debug(
@@ -721,6 +743,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       maxSessions: _maxSessions,
       sessionTtlMs: _sessionTtlMs,
       queryTimeoutMs: _queryTimeoutMs,
+      heartbeatIntervalMs: _heartbeatIntervalMs,
       ...sdkOptions
     } = this.config;
 

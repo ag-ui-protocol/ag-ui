@@ -21,6 +21,13 @@ export {
   AG_UI_MCP_SERVER_NAME,
 } from "./config";
 export { extractToolNames } from "./utils";
+export {
+  HEARTBEAT_EVENT_NAME,
+  HEARTBEAT_ENV_VAR,
+  DEFAULT_HEARTBEAT_INTERVAL_MS,
+  MIN_HEARTBEAT_INTERVAL_MS,
+  MAX_HEARTBEAT_INTERVAL_MS,
+} from "./heartbeat";
 
 export type {
   SessionBinding,

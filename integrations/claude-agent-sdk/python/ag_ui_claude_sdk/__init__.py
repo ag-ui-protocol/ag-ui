@@ -24,6 +24,13 @@ from .config import (
     AG_UI_MCP_SERVER_NAME,
 )
 from .handlers import SUBAGENT_TASK_ACTIVITY_TYPE
+from .heartbeat import (
+    HEARTBEAT_EVENT_NAME,
+    HEARTBEAT_ENV_VAR,
+    DEFAULT_HEARTBEAT_SECONDS,
+    MIN_HEARTBEAT_SECONDS,
+    MAX_HEARTBEAT_SECONDS,
+)
 
 try:
     __version__ = version("ag-ui-claude-sdk")
@@ -40,6 +47,12 @@ __all__ = [
     "AG_UI_MCP_SERVER_NAME",
     # activity_type a frontend registers a subagent renderer against
     "SUBAGENT_TASK_ACTIVITY_TYPE",
+    # keepalive CUSTOM event sent while a run is quiet (heartbeat_interval)
+    "HEARTBEAT_EVENT_NAME",
+    "HEARTBEAT_ENV_VAR",
+    "DEFAULT_HEARTBEAT_SECONDS",
+    "MIN_HEARTBEAT_SECONDS",
+    "MAX_HEARTBEAT_SECONDS",
 ]
 
 
