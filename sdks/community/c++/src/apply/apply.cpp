@@ -89,8 +89,8 @@ void addValueAt(nlohmann::json& document, JsonPointer path, nlohmann::json value
 
 // Applies the operations of `patch` to `document` in turn, with the results
 // and errors of nlohmann::json::patch() (RFC 6902) and the limits that
-// ApplyModule::applyJsonPatch documents. Copies are charged to `copiedNodes`.
-void applyPatchOperations(nlohmann::json& document, const nlohmann::json& patch, size_t& copiedNodes) {
+// ApplyModule::applyJsonPatch documents. Copies are charged to `copyBudget`.
+void applyPatchOperations(nlohmann::json& document, const nlohmann::json& patch, JsonCopyBudget& copyBudget) {
     if (!patch.is_array()) {
         throw std::invalid_argument("JSON patch must be an array of objects");
     }
@@ -106,14 +106,15 @@ void applyPatchOperations(nlohmann::json& document, const nlohmann::json& patch,
         // A value written or tested at `path` sits `levels` below the root.
         // Measured with an explicit stack, before it is copied or compared:
         // both recurse once per level.
-        const auto measureWithinDepthLimit = [&](const nlohmann::json& value) {
-            const JsonShape shape = jsonShape(value);
-            if (exceedsJsonDepthLimit(levels + shape.depth, kMaxJsonDepthLimit)) {
+        const auto checkDepthLimit = [&](size_t valueDepth) {
+            if (exceedsJsonDepthLimit(levels + valueDepth, kMaxJsonDepthLimit)) {
                 throw std::length_error("operation '" + op + "' at '" + pathText +
                                         "' exceeds maximum JSON nesting depth of " +
                                         std::to_string(kMaxJsonDepthLimit));
             }
-            return shape;
+        };
+        const auto measureWithinDepthLimit = [&](const nlohmann::json& value) {
+            checkDepthLimit(jsonNestingDepth(value));
         };
 
         if (op == "add") {
@@ -140,13 +141,20 @@ void applyPatchOperations(nlohmann::json& document, const nlohmann::json& patch,
         } else if (op == "copy") {
             const auto fromText = operationMember(operation, op, "from", true).get<std::string>();
             const nlohmann::json& source = document.at(JsonPointer(fromText));
-            // A copy can double the document, so its nodes are charged before
-            // it is made, and a copy past the budget is never made.
-            copiedNodes += measureWithinDepthLimit(source).nodes;
-            if (copiedNodes > kMaxCopiedJsonNodesPerRun) {
+            // A copy can double the document, so it is measured and charged
+            // before it is made, and a copy past the budget is never made. The
+            // walk stops once it is past what remains of the budget.
+            const JsonCopyCost cost = measureJsonCopy(source, copyBudget);
+            if (cost.exceeded != JsonCopyLimit::None) {
+                chargeJsonCopy(copyBudget, cost);
+                if (cost.exceeded == JsonCopyLimit::Bytes) {
+                    throw std::length_error(kJsonCopySizeBudgetExceededMessage);
+                }
                 throw std::length_error("copy operations exceed the budget of " +
                                         std::to_string(kMaxCopiedJsonNodesPerRun) + " copied JSON nodes");
             }
+            checkDepthLimit(cost.depth);
+            chargeJsonCopy(copyBudget, cost);
             addValueAt(document, path, source);
         } else if (op == "test") {
             const auto& value = operationMember(operation, op, "value", false);
@@ -206,16 +214,16 @@ const ToolCall* ApplyModule::findToolCallById(const Message& message, const Tool
 }
 
 void ApplyModule::applyJsonPatch(nlohmann::json& state, const nlohmann::json& patch) {
-    size_t copiedNodes = 0;
-    applyJsonPatch(state, patch, copiedNodes);
+    JsonCopyBudget copyBudget;
+    applyJsonPatch(state, patch, copyBudget);
 }
 
-void ApplyModule::applyJsonPatch(nlohmann::json& state, const nlohmann::json& patch, size_t& copiedNodes) {
+void ApplyModule::applyJsonPatch(nlohmann::json& state, const nlohmann::json& patch, JsonCopyBudget& copyBudget) {
     try {
         // The patch is applied to one copy of the state, which replaces the
         // state only when every operation succeeds.
         nlohmann::json result = state;
-        applyPatchOperations(result, patch, copiedNodes);
+        applyPatchOperations(result, patch, copyBudget);
         state = std::move(result);
     } catch (const std::exception& e) {
         Logger::errorf("Failed to apply JSON patch: ", e.what());

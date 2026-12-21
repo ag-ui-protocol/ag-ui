@@ -32,12 +32,70 @@ constexpr size_t kMaxJsonDepthLimit = 128;
 /// the depth limit alone lets a patch of a few hundred bytes build billions of
 /// nodes. One SSE event, at most SseParser::kMaxBufferSize (10 MB), carries on
 /// the order of a million nodes; the budget lets the copies of a run write
-/// about as much again, so copies grow memory by at most a fixed amount per
-/// run. It starts over only when the client starts a run (HttpAgent::runAgent()),
-/// never on an event from the server, which can send RUN_STARTED at will.
-/// ApplyModule::applyJsonPatch applies the same budget to each call, or to the
-/// calls that share a copiedNodes counter, and fails with State/StatePatchFailed.
+/// about as much again. A node can be a string of any length, so this budget
+/// alone does not bound memory: kMaxCopyBytes does. Both start over only when
+/// the client starts a run (HttpAgent::runAgent()), never on an event from the
+/// server, which can send RUN_STARTED at will. ApplyModule::applyJsonPatch
+/// applies both budgets to each call, or to the calls that share a
+/// JsonCopyBudget, and fails with State/StatePatchFailed.
 constexpr size_t kMaxCopiedJsonNodesPerRun = 1000000;
+
+/// Largest estimated serialized size, in bytes, of the values that copy
+/// operations may write in one run (16 MiB), STATE_DELTA and ACTIVITY_DELTA
+/// patches together. It resets under the same rule as
+/// kMaxCopiedJsonNodesPerRun. Without it, copies of one large string, one node
+/// each, let a delta of a few kilobytes build gigabytes of state. The size of
+/// a copy is estimated by measureJsonCopy().
+constexpr size_t kMaxCopyBytes = 16777216;
+
+/// What the copy operations of a run have spent of the two copy budgets. A
+/// value-initialized budget is a new one.
+struct JsonCopyBudget {
+    size_t nodes = 0;  ///< JSON nodes copies wrote, against kMaxCopiedJsonNodesPerRun
+    size_t bytes = 0;  ///< estimated serialized bytes copies wrote, against kMaxCopyBytes
+};
+
+/// The copy budget that a copy would take past, if any.
+enum class JsonCopyLimit {
+    None,   ///< the copy fits in both budgets
+    Nodes,  ///< kMaxCopiedJsonNodesPerRun
+    Bytes,  ///< kMaxCopyBytes
+};
+
+/// The cost of one copy, as measureJsonCopy() measures it.
+struct JsonCopyCost {
+    size_t depth = 0;  ///< as jsonNestingDepth(); exact only when exceeded is None
+    size_t nodes = 0;  ///< nodes counted; when exceeded is not None, past what remained
+    size_t bytes = 0;  ///< bytes counted; when exceeded is not None, maybe past what remained
+    JsonCopyLimit exceeded = JsonCopyLimit::None;
+};
+
+/**
+ * @brief Measures what a copy of @p value costs against what remains of
+ *        @p budget, without copying it.
+ *
+ * The size is the estimated serialized size of @p value:
+ * - a string: its UTF-8 byte length + 2;
+ * - a number: 8;
+ * - true, false and null: 4 each;
+ * - an array: 2 + the sum of its elements' costs + 1 per element;
+ * - an object: 2 + the sum over its members of (key UTF-8 length + 3 + value cost).
+ *
+ * The walk stops as soon as the nodes or the bytes counted exceed what remains
+ * of the budget, so it never walks a value much larger than the budget. It
+ * uses an explicit stack, so it is safe on any input depth.
+ */
+JsonCopyCost measureJsonCopy(const nlohmann::json& value, const JsonCopyBudget& budget);
+
+/**
+ * @brief Adds @p cost to @p budget. The counts saturate at SIZE_MAX instead of
+ *        wrapping, so a budget that is spent stays spent.
+ */
+void chargeJsonCopy(JsonCopyBudget& budget, const JsonCopyCost& cost);
+
+/// Error text for a patch whose copies go past kMaxCopyBytes. It names only
+/// the limit and holds no data from the document.
+constexpr const char* kJsonCopySizeBudgetExceededMessage = "JSON Patch copy size budget exceeded";
 
 // The depth limit applies to a VALUE the SDK keeps: the agent state or the
 // content of an activity message. A value nested exactly maxDepth levels is
@@ -111,11 +169,11 @@ void enforceJsonNestingDepth(const nlohmann::json& value, size_t maxDepth, const
 
 /**
  * @brief Throws the Parse/ParseJsonError AgentError for copy operations that
- *        write more than kMaxCopiedJsonNodesPerRun nodes in one run.
+ *        go past the copy budget @p limit (not None) in one run.
  *
  * @param subject Text that names the patched document in the error message.
  */
-[[noreturn]] void throwJsonCopyBudgetExceeded(const std::string& subject);
+[[noreturn]] void throwJsonCopyBudgetExceeded(JsonCopyLimit limit, const std::string& subject);
 
 /**
  * @brief Throws a Validation/ValidationError AgentError when agent state that

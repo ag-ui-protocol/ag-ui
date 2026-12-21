@@ -245,10 +245,11 @@ public:
     /**
      * @brief Starts a new copy budget: from here on, the copy operations of
      *        STATE_DELTA and ACTIVITY_DELTA patches may write
-     *        kMaxCopiedJsonNodesPerRun nodes in all before a patch is rejected.
-     *        HttpAgent::runAgent() calls it when it starts a run.
+     *        kMaxCopiedJsonNodesPerRun nodes and kMaxCopyBytes estimated bytes
+     *        in all before a patch is rejected. HttpAgent::runAgent() calls it
+     *        when it starts a run; nothing else does.
      */
-    void resetCopyBudget() { m_copiedJsonNodes = 0; }
+    void resetCopyBudget() { m_copyBudget = JsonCopyBudget{}; }
 
 private:
     std::vector<Message> m_messages;
@@ -256,8 +257,8 @@ private:
     nlohmann::json m_state = nlohmann::json::object();
     std::string m_result;
     size_t m_maxJsonDepth = kDefaultJsonDepthLimit;
-    // Nodes that copy operations wrote since resetCopyBudget().
-    size_t m_copiedJsonNodes = 0;
+    // What copy operations spent since resetCopyBudget().
+    JsonCopyBudget m_copyBudget;
 
     std::map<MessageId, std::string> m_textBuffers;
     std::map<ToolCallId, std::string> m_toolCallArgsBuffers;
