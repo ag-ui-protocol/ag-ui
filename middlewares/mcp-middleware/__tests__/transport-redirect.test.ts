@@ -300,6 +300,120 @@ describe("MCPMiddleware refuses every redirect from an MCP server", () => {
   }, 10_000);
 });
 
+/**
+ * A runtime whose fetch follows every redirect itself, whatever `redirect`
+ * asks for: React Native (detected by `navigator.product`), or one with the
+ * whatwg-fetch polyfill installed (which marks its fetch `polyfill: true`).
+ * The fetch follows the redirect for real, so a request sent here reaches the
+ * redirect target with its headers, as it would on such a runtime.
+ */
+function stubFollowingRuntime(kind: "react-native" | "polyfill") {
+  const realFetch = globalThis.fetch;
+  const following = Object.assign(
+    (target: string | URL | Request, init?: RequestInit) =>
+      realFetch(target, { ...init, redirect: "follow" }),
+    kind === "polyfill" ? { polyfill: true } : {},
+  );
+  vi.stubGlobal("fetch", following);
+  if (kind === "react-native") {
+    vi.stubGlobal("navigator", { product: "ReactNative" });
+  }
+}
+
+describe("MCPMiddleware where fetch follows redirects itself (React Native, whatwg-fetch)", () => {
+  /** An MCP endpoint that answers every request with a 307 to another origin. */
+  async function redirectedServer(path: string) {
+    const target = await startServer((_req, res) => {
+      res.writeHead(404);
+      res.end();
+    });
+    const entry = await startServer((req, res) => {
+      res.writeHead(307, { Location: `${target.origin}${req.url}` });
+      res.end();
+    });
+    servers.push(target, entry);
+    return { entry, target, url: `${entry.origin}${path}` };
+  }
+
+  async function listToolsWith(
+    type: "http" | "sse",
+    url: string,
+    options: ConstructorParameters<typeof MCPMiddleware>[1],
+  ) {
+    const next = new RecordingAgent();
+    const middleware = new MCPMiddleware(
+      [{ type, url, serverId: "s", headers: { "X-Api-Key": "secret-key" } }],
+      options,
+    );
+    await firstValueFrom(middleware.run(input, next).pipe(toArray()));
+    return next.runCalls[0].tools;
+  }
+
+  for (const kind of ["react-native", "polyfill"] as const) {
+    for (const { type, path } of [
+      { type: "http", path: "/mcp" },
+      { type: "sse", path: "/sse" },
+    ] as const) {
+      it(`sends no request to a ${type} server on ${kind}`, async () => {
+        const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+        const { entry, target, url } = await redirectedServer(path);
+        stubFollowingRuntime(kind);
+
+        const tools = await listToolsWith(type, url, {});
+
+        expect(
+          target.requests.map((r) => ({
+            request: `${r.method} ${r.url}`,
+            apiKey: r.headers["x-api-key"],
+          })),
+        ).toEqual([]);
+        expect(entry.requests).toEqual([]);
+        expect(tools).toEqual([]);
+        expect(loggedErrorMessage(errors)).toContain(
+          `Refused to send a request to ${entry.origin}:`,
+        );
+      });
+    }
+  }
+
+  it("refuses unless fetchHonorsManualRedirect is exactly true", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { entry, target, url } = await redirectedServer("/mcp");
+    stubFollowingRuntime("react-native");
+
+    const tools = await listToolsWith("http", url, {
+      // A truthy non-boolean, as from an untyped config, is not the opt-in.
+      fetchHonorsManualRedirect: "true" as unknown as boolean,
+    });
+
+    expect(entry.requests).toEqual([]);
+    expect(target.requests).toEqual([]);
+    expect(tools).toEqual([]);
+    expect(loggedErrorMessage(errors)).toContain(
+      `Refused to send a request to ${entry.origin}:`,
+    );
+  });
+
+  it("sends one request, and refuses the redirect, with fetchHonorsManualRedirect: true", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { entry, target, url } = await redirectedServer("/mcp");
+    // React Native, with a fetch that honors redirect: "manual" (the app's
+    // opt-in declares it does): the real fetch.
+    vi.stubGlobal("navigator", { product: "ReactNative" });
+
+    const tools = await listToolsWith("http", url, {
+      fetchHonorsManualRedirect: true,
+    });
+
+    expect(entry.requests).toHaveLength(1);
+    expect(target.requests).toEqual([]);
+    expect(tools).toEqual([]);
+    expect(loggedErrorMessage(errors)).toContain(
+      `Refused a 307 redirect from ${entry.origin}:`,
+    );
+  });
+});
+
 describe("createTrustedFetch", () => {
   it("rejects a request to another origin before sending it", async () => {
     const own = await startServer((_req, res) => {

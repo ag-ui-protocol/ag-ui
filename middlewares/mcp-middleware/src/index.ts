@@ -70,6 +70,15 @@ export interface MCPMiddlewareOptions {
    * looping and lets the run finish. Defaults to {@link DEFAULT_MAX_ITERATIONS}.
    */
   maxIterations?: number;
+  /**
+   * Declares that the global fetch does not follow redirects itself. On a
+   * runtime whose fetch ignores `redirect: "manual"` (React Native, or the
+   * whatwg-fetch polyfill), no request to an MCP server is sent unless this
+   * is exactly `true`: such a fetch would follow a redirect and re-send the
+   * configured headers and the request body to its target. Set it only when
+   * the installed global fetch returns redirects instead of following them.
+   */
+  fetchHonorsManualRedirect?: boolean;
 }
 
 /**
@@ -211,6 +220,7 @@ interface ListedTool {
 export class MCPMiddleware extends Middleware {
   private readonly mcpServers: MCPClientConfig[];
   private readonly maxIterations: number;
+  private readonly fetchHonorsManualRedirect: boolean;
   /**
    * Lazily-populated cache of the full `listTools` result across every
    * configured server. Populated on the first `run()` and reused for the
@@ -232,6 +242,7 @@ export class MCPMiddleware extends Middleware {
     this.maxIterations = Number.isFinite(requested)
       ? Math.max(1, Math.floor(requested))
       : DEFAULT_MAX_ITERATIONS;
+    this.fetchHonorsManualRedirect = options.fetchHonorsManualRedirect === true;
   }
 
   run(input: RunAgentInput, next: AbstractAgent): Observable<BaseEvent> {
@@ -566,7 +577,9 @@ export class MCPMiddleware extends Middleware {
    * sends it with `redirect: "manual"` and throws on any redirect response
    * (see createTrustedFetch), so a server behind a redirect fails to connect
    * and must be configured with its final URL. `redirect: "error"` is not
-   * used: Cloudflare Workers rejects it by default.
+   * used: Cloudflare Workers rejects it by default. Where fetch follows
+   * redirects itself (React Native, the whatwg-fetch polyfill), nothing is
+   * sent unless `fetchHonorsManualRedirect` was set.
    *
    * The SSE transport is imported lazily so that `eventsource` — which it
    * pulls in transitively, and which only some consumers ever need — stays out
@@ -582,7 +595,9 @@ export class MCPMiddleware extends Middleware {
     };
     const opts = {
       requestInit,
-      fetch: createTrustedFetch(new URL(serverConfig.url).origin),
+      fetch: createTrustedFetch(new URL(serverConfig.url).origin, {
+        fetchHonorsManualRedirect: this.fetchHonorsManualRedirect,
+      }),
     };
     let transport: Transport;
     if (serverConfig.type === "sse") {
