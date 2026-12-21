@@ -64,7 +64,7 @@ applied downstream at full cost.
 ## Using Middleware
 
 ```ts
-import { HttpAgent, FilterToolCallsMiddleware } from "@ag-ui/client";
+import { HttpAgent, FilterToolCallsMiddleware, RetryMiddleware } from "@ag-ui/client";
 
 const agent = new HttpAgent({
   url: "https://api.example.com/agent",
@@ -72,6 +72,12 @@ const agent = new HttpAgent({
 
 // Add middleware to transform or filter events
 agent.use(
+  // Opt-in retries for transient network / 5xx / 429 failures.
+  // By default a run is never retried once any event has been emitted, so a
+  // partial stream cannot be duplicated. Pass `retryAfterEvents: true` only if
+  // the caller can tolerate or deduplicate a replayed stream.
+  new RetryMiddleware({ maxRetries: 3 }),
+
   // Function middleware for logging
   (input, next) => {
     console.log("Starting run:", input.runId);
@@ -80,8 +86,8 @@ agent.use(
 
   // Class middleware for filtering tool calls
   new FilterToolCallsMiddleware({
-    allowedToolCalls: ["search", "calculate"]
-  })
+    allowedToolCalls: ["search", "calculate"],
+  }),
 );
 
 await agent.runAgent();

@@ -1,0 +1,557 @@
+import { AbstractAgent, HttpAgent } from "@/agent";
+import {
+  RetryMiddleware,
+  isRetryableError,
+  DEFAULT_RETRY_MAX_RETRIES,
+  DEFAULT_RETRY_INITIAL_DELAY_MS,
+} from "@/middleware";
+import { BaseEvent, EventType, RunAgentInput } from "@ag-ui/core";
+import { Observable, Subject, Subscription, of, type SchedulerLike } from "rxjs";
+import { take } from "rxjs/operators";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const input: RunAgentInput = {
+  threadId: "test-thread",
+  runId: "test-run",
+  tools: [],
+  context: [],
+  forwardedProps: {},
+  state: {},
+  messages: [],
+};
+
+function httpError(status: number, message = `HTTP ${status}`): Error & { status: number } {
+  const error = new Error(message) as Error & { status: number };
+  error.status = status;
+  return error;
+}
+
+function abortError(message = "aborted"): DOMException {
+  return new DOMException(message, "AbortError");
+}
+
+function instantSleep() {
+  return Promise.resolve();
+}
+
+class ScriptedAgent extends AbstractAgent {
+  public attempts = 0;
+
+  constructor(
+    private readonly script: (attempt: number, input: RunAgentInput) => Observable<BaseEvent>,
+  ) {
+    super({ threadId: "test-thread" });
+  }
+
+  run(runInput: RunAgentInput): Observable<BaseEvent> {
+    this.attempts += 1;
+    return this.script(this.attempts, runInput);
+  }
+}
+
+function failThenSucceed(
+  failTimes: number,
+  errorFactory: (attempt: number) => unknown = () => httpError(503),
+): ScriptedAgent {
+  return new ScriptedAgent((attempt, runInput) => {
+    if (attempt <= failTimes) {
+      return new Observable((subscriber) => {
+        subscriber.error(errorFactory(attempt));
+      });
+    }
+    return of(
+      {
+        type: EventType.RUN_STARTED,
+        threadId: runInput.threadId,
+        runId: runInput.runId,
+      } as BaseEvent,
+      {
+        type: EventType.RUN_FINISHED,
+        threadId: runInput.threadId,
+        runId: runInput.runId,
+      } as BaseEvent,
+    );
+  });
+}
+
+function collect(
+  source: Observable<BaseEvent>,
+): Promise<{ events: BaseEvent[]; error?: unknown; completed: boolean }> {
+  return new Promise((resolve) => {
+    const events: BaseEvent[] = [];
+    source.subscribe({
+      next: (event) => events.push(event),
+      error: (error) => resolve({ events, error, completed: false }),
+      complete: () => resolve({ events, completed: true }),
+    });
+  });
+}
+
+function sseResponse(events: object[]): Response {
+  const body = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
+  return new Response(body, {
+    status: 200,
+    headers: { "Content-Type": "text/event-stream" },
+  });
+}
+
+function jsonErrorResponse(status: number, payload: object = { error: "unavailable" }): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+describe("isRetryableError", () => {
+  it.each([500, 502, 503, 504, 429, 408, 0])("retries HTTP %s", (status) => {
+    expect(isRetryableError(httpError(status))).toBe(true);
+  });
+
+  it.each([400, 401, 403, 404, 409, 422])("does not retry HTTP %s", (status) => {
+    expect(isRetryableError(httpError(status))).toBe(false);
+  });
+
+  it("retries a 503 whose status lives only in the message", () => {
+    expect(isRetryableError(new Error("HTTP 503: unavailable"))).toBe(true);
+  });
+
+  it("retries fetch/network TypeErrors and node-style codes", () => {
+    expect(isRetryableError(new TypeError("fetch failed"))).toBe(true);
+    expect(isRetryableError(new TypeError("Failed to fetch"))).toBe(true);
+    expect(isRetryableError(Object.assign(new Error("connect"), { code: "ECONNRESET" }))).toBe(
+      true,
+    );
+    expect(
+      isRetryableError(
+        Object.assign(new TypeError("fetch failed"), {
+          cause: Object.assign(new Error("timeout"), { code: "UND_ERR_CONNECT_TIMEOUT" }),
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it("does not retry AbortError, programming TypeErrors, or unknown errors", () => {
+    expect(isRetryableError(abortError())).toBe(false);
+    expect(isRetryableError(new TypeError("Cannot read properties of undefined"))).toBe(false);
+    expect(isRetryableError(new Error("something else"))).toBe(false);
+    expect(isRetryableError(null)).toBe(false);
+  });
+
+  it("does not retry an abort even when a status is attached", () => {
+    const error = abortError() as DOMException & { status: number };
+    error.status = 503;
+    expect(isRetryableError(error)).toBe(false);
+  });
+});
+
+describe("RetryMiddleware", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("succeeds on the first try with zero delay and no onRetry", async () => {
+    const sleep = vi.fn(instantSleep);
+    const onRetry = vi.fn();
+    const agent = failThenSucceed(0);
+    const middleware = new RetryMiddleware({ sleep, onRetry, jitter: false });
+
+    const result = await collect(middleware.run(input, agent));
+
+    expect(result.completed).toBe(true);
+    expect(result.error).toBeUndefined();
+    expect(agent.attempts).toBe(1);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(onRetry).not.toHaveBeenCalled();
+    expect(result.events.map((event) => event.type)).toEqual([
+      EventType.RUN_STARTED,
+      EventType.RUN_FINISHED,
+    ]);
+  });
+
+  it("retries transient failures and succeeds on attempt N with exponential backoff", async () => {
+    const delays: number[] = [];
+    const agent = failThenSucceed(3);
+    const middleware = new RetryMiddleware({
+      maxRetries: 3,
+      initialDelayMs: 500,
+      backoffMultiplier: 2,
+      maxDelayMs: 10_000,
+      jitter: false,
+      sleep: (delayMs) => {
+        delays.push(delayMs);
+        return Promise.resolve();
+      },
+    });
+
+    const result = await collect(middleware.run(input, agent));
+
+    expect(result.completed).toBe(true);
+    expect(agent.attempts).toBe(4);
+    expect(delays).toEqual([500, 1000, 2000]);
+    expect(result.events.map((event) => event.type)).toEqual([
+      EventType.RUN_STARTED,
+      EventType.RUN_FINISHED,
+    ]);
+  });
+
+  it("caps exponential delay at maxDelayMs before jitter", async () => {
+    const delays: number[] = [];
+    const agent = failThenSucceed(4);
+    const middleware = new RetryMiddleware({
+      maxRetries: 4,
+      initialDelayMs: 500,
+      backoffMultiplier: 2,
+      maxDelayMs: 1500,
+      jitter: false,
+      sleep: (delayMs) => {
+        delays.push(delayMs);
+        return Promise.resolve();
+      },
+    });
+
+    const result = await collect(middleware.run(input, agent));
+
+    expect(result.completed).toBe(true);
+    expect(delays).toEqual([500, 1000, 1500, 1500]);
+  });
+
+  it("applies full jitter as random() * exponentialDelay", async () => {
+    const delays: number[] = [];
+    const random = vi.fn().mockReturnValueOnce(0.5).mockReturnValueOnce(1);
+    const agent = failThenSucceed(2);
+    const middleware = new RetryMiddleware({
+      maxRetries: 2,
+      initialDelayMs: 1000,
+      backoffMultiplier: 2,
+      jitter: true,
+      random,
+      sleep: (delayMs) => {
+        delays.push(delayMs);
+        return Promise.resolve();
+      },
+    });
+
+    await collect(middleware.run(input, agent));
+
+    expect(delays).toEqual([500, 2000]);
+    expect(random).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops after maxRetries and propagates the final error", async () => {
+    const errors = [httpError(503, "first"), httpError(502, "second"), httpError(500, "final")];
+    const agent = failThenSucceed(99, (attempt) => errors[Math.min(attempt, errors.length) - 1]);
+    const middleware = new RetryMiddleware({
+      maxRetries: 2,
+      jitter: false,
+      sleep: instantSleep,
+    });
+
+    const result = await collect(middleware.run(input, agent));
+
+    expect(result.completed).toBe(false);
+    expect(agent.attempts).toBe(3);
+    expect(result.error).toBe(errors[2]);
+    expect((result.error as Error).message).toBe("final");
+    expect(result.events).toEqual([]);
+  });
+
+  it("does not retry AbortError", async () => {
+    const error = abortError();
+    const agent = failThenSucceed(99, () => error);
+    const middleware = new RetryMiddleware({
+      maxRetries: 3,
+      jitter: false,
+      sleep: instantSleep,
+    });
+
+    const result = await collect(middleware.run(input, agent));
+
+    expect(agent.attempts).toBe(1);
+    expect(result.error).toBe(error);
+  });
+
+  it.each([400, 401, 403, 404])("does not retry HTTP %s", async (status) => {
+    const error = httpError(status);
+    const agent = failThenSucceed(99, () => error);
+    const middleware = new RetryMiddleware({ maxRetries: 3, jitter: false, sleep: instantSleep });
+
+    const result = await collect(middleware.run(input, agent));
+
+    expect(agent.attempts).toBe(1);
+    expect(result.error).toBe(error);
+  });
+
+  it("does not retry when custom retryable returns false", async () => {
+    const error = httpError(503);
+    const retryable = vi.fn().mockReturnValue(false);
+    const agent = failThenSucceed(99, () => error);
+    const middleware = new RetryMiddleware({
+      retryable,
+      maxRetries: 3,
+      jitter: false,
+      sleep: instantSleep,
+    });
+
+    const result = await collect(middleware.run(input, agent));
+
+    expect(retryable).toHaveBeenCalledTimes(1);
+    expect(retryable).toHaveBeenCalledWith(error, 1);
+    expect(agent.attempts).toBe(1);
+    expect(result.error).toBe(error);
+  });
+
+  it("retries a non-default error when custom retryable returns true", async () => {
+    const error = httpError(400);
+    const agent = failThenSucceed(1, () => error);
+    const middleware = new RetryMiddleware({
+      retryable: () => true,
+      jitter: false,
+      sleep: instantSleep,
+    });
+
+    const result = await collect(middleware.run(input, agent));
+
+    expect(result.completed).toBe(true);
+    expect(agent.attempts).toBe(2);
+  });
+
+  it("does not retry after events when retryAfterEvents is false (default)", async () => {
+    const error = httpError(503);
+    const agent = new ScriptedAgent((attempt, runInput) => {
+      return new Observable((subscriber) => {
+        subscriber.next({
+          type: EventType.RUN_STARTED,
+          threadId: runInput.threadId,
+          runId: runInput.runId,
+        });
+        subscriber.error(error);
+      });
+    });
+    const onRetry = vi.fn();
+    const middleware = new RetryMiddleware({
+      maxRetries: 3,
+      jitter: false,
+      sleep: instantSleep,
+      onRetry,
+    });
+
+    const result = await collect(middleware.run(input, agent));
+
+    expect(agent.attempts).toBe(1);
+    expect(onRetry).not.toHaveBeenCalled();
+    expect(result.events).toHaveLength(1);
+    expect(result.events[0].type).toBe(EventType.RUN_STARTED);
+    expect(result.error).toBe(error);
+  });
+
+  it("retries after events when retryAfterEvents is true, duplicating the prefix", async () => {
+    const error = httpError(503);
+    const agent = new ScriptedAgent((attempt, runInput) => {
+      return new Observable((subscriber) => {
+        subscriber.next({
+          type: EventType.RUN_STARTED,
+          threadId: runInput.threadId,
+          runId: `attempt-${attempt}`,
+        });
+        if (attempt === 1) {
+          subscriber.error(error);
+          return;
+        }
+        subscriber.next({
+          type: EventType.RUN_FINISHED,
+          threadId: runInput.threadId,
+          runId: `attempt-${attempt}`,
+        });
+        subscriber.complete();
+      });
+    });
+    const middleware = new RetryMiddleware({
+      retryAfterEvents: true,
+      jitter: false,
+      sleep: instantSleep,
+    });
+
+    const result = await collect(middleware.run(input, agent));
+
+    expect(result.completed).toBe(true);
+    expect(agent.attempts).toBe(2);
+    expect(result.events.map((event) => event.type)).toEqual([
+      EventType.RUN_STARTED,
+      EventType.RUN_STARTED,
+      EventType.RUN_FINISHED,
+    ]);
+    expect(result.events.map((event) => (event as unknown as { runId: string }).runId)).toEqual([
+      "attempt-1",
+      "attempt-2",
+      "attempt-2",
+    ]);
+  });
+
+  it("calls onRetry with attempt, delay, maxRetries, and the error", async () => {
+    const first = httpError(429, "slow down");
+    const second = httpError(503, "unavailable");
+    const infos: Array<{
+      attempt: number;
+      maxRetries: number;
+      delayMs: number;
+      error: unknown;
+    }> = [];
+    const agent = failThenSucceed(2, (attempt) => (attempt === 1 ? first : second));
+    const middleware = new RetryMiddleware({
+      maxRetries: 5,
+      initialDelayMs: 100,
+      backoffMultiplier: 3,
+      jitter: false,
+      sleep: instantSleep,
+      onRetry: (info) => infos.push({ ...info }),
+    });
+
+    await collect(middleware.run(input, agent));
+
+    expect(infos).toEqual([
+      { attempt: 1, maxRetries: 5, delayMs: 100, error: first },
+      { attempt: 2, maxRetries: 5, delayMs: 300, error: second },
+    ]);
+  });
+
+  it("cancels a pending injectable backoff and never starts another attempt on unsubscribe", async () => {
+    const gate = new Subject<void>();
+    const agent = failThenSucceed(99);
+    const middleware = new RetryMiddleware({
+      jitter: false,
+      sleep: () => gate.pipe(take(1)),
+    });
+
+    const errors: unknown[] = [];
+    const subscription = middleware.run(input, agent).subscribe({
+      error: (error) => errors.push(error),
+    });
+
+    await Promise.resolve();
+    expect(agent.attempts).toBe(1);
+
+    subscription.unsubscribe();
+    gate.next();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(agent.attempts).toBe(1);
+    expect(errors).toEqual([]);
+  });
+
+  it("cancels the default timer backoff on unsubscribe", async () => {
+    vi.useFakeTimers();
+    const agent = failThenSucceed(99);
+    const middleware = new RetryMiddleware({
+      jitter: false,
+      initialDelayMs: 5_000,
+      maxRetries: 3,
+    });
+
+    const errors: unknown[] = [];
+    const subscription = middleware.run(input, agent).subscribe({
+      error: (error) => errors.push(error),
+    });
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(agent.attempts).toBe(1);
+
+    subscription.unsubscribe();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(agent.attempts).toBe(1);
+    expect(errors).toEqual([]);
+  });
+
+  it("uses the injected scheduler for the default backoff timer", async () => {
+    const scheduledDelays: number[] = [];
+    const agent = failThenSucceed(1);
+    const scheduler: SchedulerLike = {
+      now: () => Date.now(),
+      schedule(work, delay = 0, state) {
+        scheduledDelays.push(delay);
+        const handle = setTimeout(() => {
+          (work as (value?: unknown) => void)(state);
+        }, 0);
+        return new Subscription(() => clearTimeout(handle));
+      },
+    };
+    const middleware = new RetryMiddleware({
+      jitter: false,
+      initialDelayMs: 250,
+      maxRetries: 1,
+      scheduler,
+    });
+
+    const result = await collect(middleware.run(input, agent));
+
+    expect(result.completed).toBe(true);
+    expect(scheduledDelays).toEqual([250]);
+    expect(agent.attempts).toBe(2);
+  });
+
+  it("works end-to-end on AbstractAgent via .use()", async () => {
+    const agent = failThenSucceed(2);
+    agent.use(
+      new RetryMiddleware({
+        jitter: false,
+        sleep: instantSleep,
+        maxRetries: 3,
+      }),
+    );
+
+    const { newMessages } = await agent.runAgent({ runId: "test-run" });
+
+    expect(agent.attempts).toBe(3);
+    expect(newMessages).toEqual([]);
+  });
+
+  it("works end-to-end on HttpAgent via .use() against transient HTTP failures", async () => {
+    let calls = 0;
+    const fetch = vi.fn(async () => {
+      calls += 1;
+      if (calls < 3) {
+        return jsonErrorResponse(503);
+      }
+      return sseResponse([
+        { type: "RUN_STARTED", threadId: "http-thread", runId: "http-run" },
+        { type: "RUN_FINISHED", threadId: "http-thread", runId: "http-run" },
+      ]);
+    });
+
+    const agent = new HttpAgent({
+      url: "https://example.test/agent",
+      threadId: "http-thread",
+      fetch,
+    });
+    agent.use(
+      new RetryMiddleware({
+        jitter: false,
+        sleep: instantSleep,
+        maxRetries: 3,
+      }),
+    );
+
+    const seen: BaseEvent[] = [];
+    await agent.runAgent(
+      { runId: "http-run" },
+      {
+        onEvent: ({ event }) => {
+          seen.push(event);
+        },
+      },
+    );
+
+    expect(calls).toBe(3);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(seen.map((event) => event.type)).toEqual([
+      EventType.RUN_STARTED,
+      EventType.RUN_FINISHED,
+    ]);
+  });
+
+  it("exposes the documented default maxRetries", () => {
+    expect(DEFAULT_RETRY_MAX_RETRIES).toBe(3);
+    expect(DEFAULT_RETRY_INITIAL_DELAY_MS).toBe(500);
+  });
+});
