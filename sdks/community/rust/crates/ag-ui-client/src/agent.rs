@@ -201,7 +201,10 @@ where
         let current_message_ids: HashSet<&MessageId> =
             params.messages.iter().map(|m| m.id()).collect();
 
-        // Initialize event handler with the current state
+        // Initialize event handler with the current state. Each run the client
+        // starts gets a new handler, and with it a new copy budget for the
+        // run's state patches; RUN_STARTED, which the server can send at will,
+        // does not start one.
         let subscribers = subscribers.into_subscribers();
         let mut event_handler = EventHandler::new(
             params.messages.clone(),
