@@ -14,7 +14,8 @@ extension AsyncSequence where Element == any AGUIEvent {
     ///
     /// Each call is one run: the copy operations of all its `STATE_DELTA` events
     /// share one `PatchApplicator.CopyBudget`, and a delta whose copies do not fit
-    /// ends the stream with `PatchApplicator.PatchError.copyBudgetExceeded`.
+    /// ends the stream with `PatchApplicator.PatchError.copyBudgetExceeded` or
+    /// `PatchApplicator.PatchError.copySizeBudgetExceeded`.
     ///
     /// ## Example
     ///
