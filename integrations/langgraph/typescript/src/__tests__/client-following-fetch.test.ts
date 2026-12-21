@@ -300,6 +300,114 @@ describe("LangGraphAgent's own client and the fetch it sends through", () => {
     expect(outcome).toContain(`Refused a 307 redirect from ${entry.origin}:`);
   });
 
+  /**
+   * A deployment whose run streams end without an `end` event, so the SDK
+   * asks for the run's status, and which redirects that request.
+   */
+  async function redirectedStatusCheck() {
+    const target = await startServer(answer);
+    const entry = await startServer((req, res) => {
+      if (req.url === "/threads/t1/runs/r1") {
+        res.writeHead(307, { Location: `${target.origin}${req.url}` });
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        Location: "/threads/t1/runs/r1/stream",
+      });
+      res.end('id: 1\nevent: metadata\ndata: {"run_id":"r1"}\n\n');
+    });
+    return { entry, target };
+  }
+
+  for (const { name, call } of [
+    {
+      name: "a streaming run",
+      call: (agent: LangGraphAgent, signal?: AbortSignal) =>
+        agent.client.runs.stream("t1", "a1", { input: {}, signal }),
+    },
+    {
+      name: "a joined run stream",
+      call: (agent: LangGraphAgent, signal?: AbortSignal) =>
+        agent.client.runs.joinStream("t1", "r1", { signal }),
+    },
+  ]) {
+    it(`fails ${name} whose run status check is redirected`, async () => {
+      const { entry, target } = await redirectedStatusCheck();
+
+      const outcome = await outcomeOf(drain(call(createAgent(entry))));
+
+      expect(target.requests).toEqual([]);
+      expect(entry.requests.at(-1)?.request).toBe("GET /threads/t1/runs/r1");
+      expect(outcome).toContain(`Refused a 307 redirect from ${entry.origin}:`);
+    });
+
+    it(`still stops ${name} when the caller aborts it`, async () => {
+      const deployment = await startServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write('id: 1\nevent: metadata\ndata: {"run_id":"r1"}\n\n');
+      });
+      const controller = new AbortController();
+      const received: unknown[] = [];
+
+      const reading = (async () => {
+        const stream = call(createAgent(deployment), controller.signal);
+        for await (const part of stream) {
+          received.push(part);
+          controller.abort();
+        }
+      })();
+
+      expect(await outcomeOf(reading)).toMatch(/resolved|abort/i);
+      expect(received).toHaveLength(1);
+      expect(deployment.requests).toHaveLength(1);
+    });
+
+    it(`sends nothing for ${name} the caller aborted before it began`, async () => {
+      const deployment = await startServer(answer);
+
+      const outcome = await outcomeOf(
+        drain(call(createAgent(deployment), AbortSignal.abort())),
+      );
+
+      expect(outcome).toMatch(/resolved|abort/i);
+      expect(deployment.requests).toEqual([]);
+    });
+  }
+
+  it("ends a stream sharing its signal with one whose status check is refused", async () => {
+    let endOther = () => {};
+    const deployment = await startServer((req, res) => {
+      if (req.url === "/threads/t1/runs/r1") {
+        res.writeHead(307, { Location: "/elsewhere" });
+        res.end();
+        return;
+      }
+      const isOther = req.url?.startsWith("/threads/t2/");
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        ...(isOther ? {} : { Location: "/threads/t1/runs/r1/stream" }),
+      });
+      res.write('id: 1\nevent: metadata\ndata: {"run_id":"r1"}\n\n');
+      if (isOther) endOther = () => res.end("event: end\ndata: null\n\n");
+      else res.end();
+    });
+    const { signal } = new AbortController();
+    const { client } = createAgent(deployment);
+    const stream = (threadId: string) =>
+      outcomeOf(
+        drain(client.runs.stream(threadId, "a1", { input: {}, signal })),
+      );
+
+    const other = stream("t2");
+    await vi.waitFor(() => expect(deployment.requests).toHaveLength(1));
+    expect(await stream("t1")).toContain("Refused a 307 redirect");
+    endOther();
+
+    expect(await other).toBe("resolved");
+  });
+
   it("still sends through a fetch set with the SDK's overrideFetchImplementation", async () => {
     const deployment = await startServer(answer);
     const override = vi.fn(globalThis.fetch);
@@ -343,6 +451,154 @@ describe("LangGraphAgent's own client and the fetch it sends through", () => {
     ).resolves.toEqual([]);
 
     expect(flaky).toHaveBeenCalledTimes(2);
+    expect(deployment.requests).toHaveLength(1);
+  });
+});
+
+describe("a thread stream (threads.stream) of LangGraphAgent's own client", () => {
+  const input = { q: "input" };
+  const closing: { close(): Promise<void> }[] = [];
+
+  afterEach(async () => {
+    await Promise.all(closing.splice(0).map((thread) => thread.close()));
+  });
+
+  /** An agent without per-user headers: only the API key is a credential. */
+  function openThread(
+    deployment: TestServer,
+    options: Partial<
+      Parameters<LangGraphAgent["client"]["threads"]["stream"]>[1]
+    > = {},
+    config: Partial<LangGraphAgentConfig> = {},
+  ) {
+    const agent = new LangGraphAgent({
+      graphId: "g",
+      deploymentUrl: deployment.origin,
+      langsmithApiKey: "test-key",
+      ...config,
+    });
+    const thread = agent.client.threads.stream("t1", {
+      assistantId: "a1",
+      ...options,
+    });
+    closing.push(thread);
+    return thread;
+  }
+
+  /** Accepts a command, and opens an event stream that stays open. */
+  function answerThread(req: IncomingMessage, res: ServerResponse) {
+    if (req.url?.endsWith("/stream/events")) {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(": open\n\n");
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end('{"type":"success","id":1,"result":{"run_id":"r1"}}');
+  }
+
+  for (const kind of ["react-native", "polyfill"] as const) {
+    it(`sends nothing to a redirect target on ${kind}, and says why`, async () => {
+      const { entry, target } = await redirectedDeployment();
+      stubFollowingRuntime(kind);
+
+      const command = await outcomeOf(openThread(entry).submitRun({ input }));
+      const events = await outcomeOf(openThread(entry).subscribe(["values"]));
+
+      expect(target.requests).toEqual([]);
+      expect(entry.requests).toEqual([]);
+      const refusal = `Refused to send a request to ${entry.origin}:`;
+      expect(command).toContain(refusal);
+      expect(events).toContain(refusal);
+    });
+  }
+
+  it("fails a redirected command and event stream without a retry", async () => {
+    const { entry, target } = await redirectedDeployment();
+
+    const command = await outcomeOf(
+      openThread(entry).agent.getTree({ run_id: "r1" }),
+    );
+    const events = await outcomeOf(openThread(entry).subscribe(["values"]));
+
+    expect(target.requests).toEqual([]);
+    expect(entry.requests.map((r) => r.request)).toEqual([
+      "POST /threads/t1/commands",
+      "POST /threads/t1/stream/events",
+    ]);
+    const refusal = `Refused a 307 redirect from ${entry.origin}:`;
+    expect(command).toContain(refusal);
+    expect(events).toContain(refusal);
+  });
+
+  it("sends a run with fetchHonorsManualRedirect: true on React Native", async () => {
+    const deployment = await startServer(answerThread);
+    vi.stubGlobal("navigator", { product: "ReactNative" });
+
+    const result = await openThread(
+      deployment,
+      {},
+      { fetchHonorsManualRedirect: true },
+    ).submitRun({ input });
+
+    expect(result).toEqual({ run_id: "r1" });
+    const command = deployment.requests.find((r) =>
+      r.request.endsWith("/commands"),
+    );
+    expect(command?.apiKey).toBe("test-key");
+    expect(command?.body).toContain('"input"');
+  });
+
+  it("generates a thread ID when given none", async () => {
+    const deployment = await startServer(answerThread);
+    const { client } = createAgent(deployment);
+
+    const thread = client.threads.stream({ assistantId: "a1" });
+    closing.push(thread);
+    await thread.agent.getTree();
+
+    expect(thread.threadId).not.toBe("");
+    expect(deployment.requests[0].request).toBe(
+      `POST /threads/${thread.threadId}/commands`,
+    );
+  });
+
+  it("still retries a command whose connection failed", async () => {
+    const deployment = await startServer(answerThread);
+    const flaky = vi
+      .fn(globalThis.fetch)
+      .mockRejectedValueOnce(new TypeError("fetch failed"));
+    vi.stubGlobal("fetch", flaky);
+
+    await openThread(deployment).agent.getTree();
+
+    expect(flaky).toHaveBeenCalledTimes(2);
+    expect(deployment.requests).toHaveLength(1);
+  });
+
+  it("opens no WebSocket: the SDK's transport takes no request hook", async () => {
+    const deployment = await startServer(answerThread);
+    const webSocketFactory = vi.fn((url: string) => new WebSocket(url));
+    const thread = openThread(deployment, {
+      transport: "websocket",
+      webSocketFactory,
+    });
+
+    expect(await outcomeOf(thread.submitRun({ input }))).toContain(
+      "does not support defaultHeaders or onRequest",
+    );
+
+    expect(webSocketFactory).not.toHaveBeenCalled();
+    expect(deployment.requests).toEqual([]);
+  });
+
+  it("sends through a fetch the caller passes, as it is", async () => {
+    const deployment = await startServer(answerThread);
+    const own = vi.fn(globalThis.fetch);
+    vi.stubGlobal("navigator", { product: "ReactNative" });
+
+    await openThread(deployment, { fetch: own }).agent.getTree();
+
+    expect(own).toHaveBeenCalledTimes(1);
     expect(deployment.requests).toHaveLength(1);
   });
 });

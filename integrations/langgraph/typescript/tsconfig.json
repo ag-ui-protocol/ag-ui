@@ -16,7 +16,8 @@
     "types": ["vitest/globals"],
     "baseUrl": ".",
     "paths": {
-      "@/*": ["./src/*"]
+      "@/*": ["./src/*"],
+      "@langchain/langgraph-sdk/client": ["./node_modules/@langchain/langgraph-sdk/dist/client"]
     },
     "stripInternal": true
   },
