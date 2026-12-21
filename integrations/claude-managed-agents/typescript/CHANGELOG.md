@@ -3,12 +3,13 @@
 ## Unreleased
 
 - The default Anthropic client follows no redirect, so the API key and the run input are not re-sent to a redirect target. A redirected request fails the run at once, and `onError` gets an error that contains `Refused a 307 redirect from <origin>`. A `client` you pass is used as it is.
-- The check uses `fetchWithoutRedirects` from `@ag-ui/client`, so this release needs an `@ag-ui/client` that exports it (1.0.7).
+- The check uses `fetchWithoutRedirects` from `@ag-ui/client`, so the `@ag-ui/client` peer dependency is now `>=1.0.7`.
 
 ### Breaking changes
 
 - With the default client, an `ANTHROPIC_BASE_URL` that is reached through a redirect no longer works. Configure the final URL.
 - On React Native or the whatwg-fetch polyfill, the default client sends nothing. Pass a `client` whose `fetch` does not follow redirects.
+- `@ag-ui/client` 1.0.7 or later is required.
 
 ## 0.0.4 — 2026-10-21
 
