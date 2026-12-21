@@ -35,4 +35,6 @@ async fn main() -> Result<(), Box<dyn Error>>{
 }
 ```
 
+`HttpAgent` does not follow redirects, so configure the final URL.
+
 For more examples check the [examples folder](examples). 
