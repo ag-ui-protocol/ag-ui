@@ -61,6 +61,35 @@ const result = await agent.runAgent({
 });
 ```
 
+## Redirects
+
+- **Final URL.** The client `LangGraphAgent` builds follows no redirect. Every
+  request goes through `fetchWithoutRedirects` from `@ag-ui/client` and is sent
+  with `redirect: "manual"`. A redirect response fails the call at once with an
+  error that names only the status and the origin, such as
+  `Refused a 307 redirect from <origin>`. Configure `deploymentUrl` with its
+  final URL. A deployment reached through a redirect (http to https, a trailing
+  slash, a moved path) does not work.
+- **React Native and the whatwg-fetch polyfill.** On a runtime whose fetch
+  follows redirects itself, no request to the deployment is sent: such a fetch
+  would re-send the API key, the other headers and the run input to a redirect
+  target. To send from such a runtime, install a global fetch that does not
+  follow redirects and set `fetchHonorsManualRedirect: true`. Only a literal
+  `true` opts in: `"true"`, `1` or any other value keeps the refusal.
+- **Your own client.** A client passed as `client` is used as it is. Refusing
+  redirects is then up to that client, and `fetchHonorsManualRedirect` does not
+  apply to it.
+
+```ts
+const agent = new LangGraphAgent({
+  graphId: "my-graph",
+  deploymentUrl: "https://your-langgraph-deployment.com",
+  // Only for a runtime whose fetch ignores redirect: "manual" (React Native,
+  // the whatwg-fetch polyfill), after you replace that fetch.
+  fetchHonorsManualRedirect: true,
+});
+```
+
 ## Features
 
 - **Cloud & local support** – Works with LangGraph Cloud and local graph instances

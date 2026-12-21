@@ -1,47 +1,67 @@
+import { AGUIError, fetchWithoutRedirects } from "@ag-ui/client";
 import { Client as LangGraphClient } from "@langchain/langgraph-sdk";
 import type { LangGraphAgentConfig } from "./agent";
 
-const NOT_FOLLOWED =
-  "redirects are not followed; configure the final URL instead";
-
 /**
- * Names a request in an error message by its origin only. The path and query
- * can carry credentials and are left out.
+ * The fetch the SDK would use if it were given none: the in-process fetch a
+ * LangGraph server installs, for a client without a deployment URL; else the
+ * one set with the SDK's `overrideFetchImplementation`; else the global fetch.
+ * Looked up per request, so the fetch is whatever is installed when the
+ * request is sent.
  */
-function originForMessage(url: string) {
-  try {
-    const origin = new URL(url).origin;
-    return origin === "null" ? "the LangGraph deployment" : origin;
-  } catch {
-    return "the LangGraph deployment";
-  }
+function installedFetch(deploymentUrl: string | undefined): typeof fetch {
+  const installed = globalThis as {
+    [key: symbol]: typeof fetch | undefined;
+  };
+  const inProcess = deploymentUrl
+    ? undefined
+    : installed[Symbol.for("langgraph_api:fetch")];
+  return inProcess ?? installed[Symbol.for("lg:fetch_implementation")] ?? fetch;
 }
 
 /**
- * Fails, at once, a request that was answered with a redirect.
+ * The SDK caller options that send every request through
+ * `fetchWithoutRedirects` and fail a refused one at once.
  *
- * The request was sent with `redirect: "manual"`, so a redirect comes back as
- * a 3xx response (an opaque redirect in a browser) and nothing was re-sent.
- * The SDK turns that response into an HTTP error and, as it is not a status
- * the SDK gives up on, would retry it with backoff. It calls this hook first:
- * an error thrown here ends the call without a retry. Any other failed
- * response is left to the SDK; the SDK ignores the returned value.
+ * The SDK retries, with backoff, any error its fetch throws. It gives up on a
+ * failed response when `onFailedResponseHook` throws, so a refusal is handed
+ * to the SDK as a failed response and the hook throws the refusal itself. Any
+ * other error or failed response is left to the SDK.
  */
-async function refuseRedirect(response?: Response) {
-  // The SDK always passes the response; its callback type has it optional.
-  if (response === undefined) return false;
-  if (response.type === "opaqueredirect") {
-    throw new Error(
-      `Refused a redirect from ${originForMessage(response.url)}: ${NOT_FOLLOWED}`,
-    );
-  }
-  const isRedirect = response.status >= 300 && response.status < 400;
-  if (isRedirect) {
-    throw new Error(
-      `Refused a ${response.status} redirect from ${originForMessage(response.url)}: ${NOT_FOLLOWED}`,
-    );
-  }
-  return false;
+function refuseRedirects(
+  deploymentUrl: string | undefined,
+  fetchHonorsManualRedirect: boolean,
+) {
+  const refusals = new WeakMap<Response, AGUIError>();
+  return {
+    fetch: async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      try {
+        return await fetchWithoutRedirects(
+          (target: string | URL | Request, requestInit: RequestInit) =>
+            installedFetch(deploymentUrl)(target, requestInit),
+          input,
+          init,
+          { fetchHonorsManualRedirect },
+        );
+      } catch (error) {
+        if (!(error instanceof AGUIError)) throw error;
+        // Never seen by a caller. The status only has to be a failure that
+        // the SDK passes to the hook; it skips the hook for common 4xx ones.
+        const refused = new Response(null, { status: 421 });
+        refusals.set(refused, error);
+        return refused;
+      }
+    },
+    // The SDK ignores the returned value.
+    onFailedResponseHook: async (response?: Response) => {
+      const refusal = response && refusals.get(response);
+      if (refusal) throw refusal;
+      return false;
+    },
+  };
 }
 
 /**
@@ -52,10 +72,15 @@ async function refuseRedirect(response?: Response) {
  * `propertyHeaders` and the API key, and follows no redirect: following one
  * would re-send those headers (only Authorization is dropped across origins)
  * and the run input to the Location URL. Each request the client sends
- * (plain, streaming, stream reconnects and run status checks) passes through
- * `onRequest`, which sets `redirect: "manual"`; a redirect then fails the
- * call, without a retry. Endpoints behind a redirect must be configured with
- * their final URL.
+ * (plain, streaming, stream reconnects and run status checks) goes through
+ * `fetchWithoutRedirects` from `@ag-ui/client`:
+ * - on a runtime whose fetch follows redirects itself (React Native, or the
+ *   whatwg-fetch polyfill), nothing is sent unless
+ *   `config.fetchHonorsManualRedirect` is exactly `true`;
+ * - every request is sent with `redirect: "manual"`;
+ * - a redirect, or a response fetch reached by following one, fails the call,
+ *   without a retry.
+ * Endpoints behind a redirect must be configured with their final URL.
  *
  * A client given as `config.client` is used as it is: refusing redirects is
  * then up to whoever built it.
@@ -63,7 +88,10 @@ async function refuseRedirect(response?: Response) {
 export function createLangGraphClient(
   config: Pick<
     LangGraphAgentConfig,
-    "deploymentUrl" | "langsmithApiKey" | "propertyHeaders"
+    | "deploymentUrl"
+    | "langsmithApiKey"
+    | "propertyHeaders"
+    | "fetchHonorsManualRedirect"
   >,
   headerFactory: () => Record<string, string>,
 ) {
@@ -85,6 +113,10 @@ export function createLangGraphClient(
         },
       };
     },
-    callerOptions: { onFailedResponseHook: refuseRedirect },
+    callerOptions: refuseRedirects(
+      config.deploymentUrl,
+      // Only a literal `true` opts in; untyped config can carry "false" or 1.
+      config.fetchHonorsManualRedirect === true,
+    ),
   });
 }

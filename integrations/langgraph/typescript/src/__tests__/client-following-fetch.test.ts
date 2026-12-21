@@ -315,6 +315,21 @@ describe("LangGraphAgent's own client and the fetch it sends through", () => {
     expect(deployment.requests).toHaveLength(1);
   });
 
+  it("still sends through a LangGraph server's in-process fetch without a deploymentUrl", async () => {
+    const inProcess = vi.fn(async () => Response.json([]));
+    vi.stubGlobal(
+      Symbol.for("langgraph_api:fetch") as unknown as string,
+      inProcess,
+    );
+    const agent = new LangGraphAgent({ graphId: "g", deploymentUrl: "" });
+
+    await expect(
+      agent.client.assistants.search({ graphId: "g" }),
+    ).resolves.toEqual([]);
+
+    expect(inProcess).toHaveBeenCalledTimes(1);
+  });
+
   it("still retries a request whose connection failed", async () => {
     const deployment = await startServer(answer);
     const realFetch = globalThis.fetch;
