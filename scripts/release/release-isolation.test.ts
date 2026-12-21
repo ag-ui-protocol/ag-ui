@@ -19,6 +19,7 @@ import {
   condition,
   parseYaml,
   render,
+  runJob,
   runStep,
   stepNamed,
 } from "./lib/workflow-model.mjs";
@@ -27,6 +28,7 @@ const load = (file: string) =>
   parseYaml(readFileSync(join(".github/workflows", file), "utf8"));
 const publishWorkflow = load("publish-release.yml");
 const prepareWorkflow = load("prepare-release.yml");
+const previewWorkflow = load("publish-python-preview.yml");
 
 const stepsUsing = (job: any, action: string): any[] =>
   job.steps.filter((s: any) => String(s.uses ?? "").startsWith(`${action}@`));
@@ -62,6 +64,113 @@ ${body}
       .filter(Boolean)
       .map((l) => JSON.parse(l));
 }
+
+// --------------------------------------------------- Python preview
+
+// Runs the preview job for a build of `contributor:topic`, whose artifact names
+// a different pull request and commit, and returns the comment that is posted.
+function runPreview(pulls: object[], version = "0.0.0.dev1") {
+  const job = previewWorkflow.jobs.publish;
+  return withSandbox((dir, bin) => {
+    mkdirSync(join(dir, "pr-metadata"));
+    mkdirSync(join(dir, "dist-preview"));
+    writeFileSync(join(dir, "pr-metadata/pr-number"), "999\n");
+    writeFileSync(join(dir, "pr-metadata/version"), `${version}\n`);
+    writeFileSync(join(dir, "pr-metadata/sha"), `${"b".repeat(40)}\n`);
+    const gh = fakeTool(
+      dir,
+      bin,
+      "gh",
+      `process.stdout.write(${JSON.stringify(JSON.stringify(pulls))});`,
+    );
+    const uv = fakeTool(dir, bin, "uv");
+    const comments: any[] = [];
+    const run = runJob(
+      previewWorkflow,
+      job,
+      {
+        github: {
+          repository: "ag-ui-protocol/ag-ui",
+          token: "job-token",
+          event: {
+            workflow_run: {
+              id: 1,
+              head_sha: "a".repeat(40),
+              head_branch: "topic",
+              head_repository: { full_name: "contributor/ag-ui" },
+            },
+          },
+        },
+      },
+      {
+        bin,
+        cwd: dir,
+        uses: (step: any) => {
+          if (step.with.body) comments.push(step.with);
+        },
+        jobConditionEvaluatedByCaller: true,
+      },
+    );
+    return { run, comments, gh: gh(), uv: uv() };
+  });
+}
+
+const pull = (number: number, sha: string, repo: string | null) => ({
+  number,
+  head: { sha, repo: repo && { full_name: repo } },
+});
+
+test("the preview comment goes to the pull request that was built, not one the artifact names", () => {
+  const { run, comments, gh } = runPreview([
+    pull(44, "c".repeat(40), "contributor/ag-ui"),
+    pull(43, "a".repeat(40), null),
+    pull(42, "a".repeat(40), "contributor/ag-ui"),
+    pull(41, "a".repeat(40), "contributor/other"),
+  ]);
+  assert.equal(run.status, "success");
+  assert.equal(comments.length, 1);
+  assert.equal(String(comments[0]["issue-number"]), "42");
+  assert.match(comments[0].body, new RegExp(`_Commit: ${"a".repeat(40)}_`));
+  assert.deepEqual(gh, [
+    [
+      "api",
+      "--method",
+      "GET",
+      "repos/ag-ui-protocol/ag-ui/pulls",
+      "-f",
+      "state=all",
+      "-f",
+      "head=contributor:topic",
+    ],
+  ]);
+});
+
+test("the preview comment still finds a pull request that has moved on", () => {
+  const { comments } = runPreview([
+    pull(44, "c".repeat(40), "contributor/ag-ui"),
+  ]);
+  assert.equal(String(comments[0]["issue-number"]), "44");
+});
+
+test("a preview with no matching pull request publishes nothing", () => {
+  const { run, uv } = runPreview([
+    pull(41, "a".repeat(40), "contributor/other"),
+  ]);
+  assert.equal(run.status, "failure");
+  assert.deepEqual(uv, []);
+});
+
+test("a bad preview version publishes nothing and is reported on the right pull request", () => {
+  const { run, comments, uv } = runPreview(
+    [pull(42, "a".repeat(40), "contributor/ag-ui")],
+    "1.0.0",
+  );
+  assert.equal(run.status, "failure");
+  assert.deepEqual(uv, []);
+  assert.equal(comments.length, 1);
+  assert.equal(String(comments[0]["issue-number"]), "42");
+  assert.match(comments[0].body, /Publish Failed/);
+});
 
 // ------------------------------------------------------------- caches
 

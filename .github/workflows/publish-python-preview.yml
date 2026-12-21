@@ -38,6 +38,29 @@ jobs:
       id-token: write  # mint the GitHub OIDC token that TestPyPI exchanges for an upload token
 
     steps:
+      # The pull request and commit come from the event, never from the build's
+      # artifact. The event's own pull_requests list is empty for fork PRs, so look
+      # the PR up by head repository and branch: the one still at the built commit,
+      # else the newest. First, so the failure comment below has a target.
+      - name: Find the pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          NUMBER=$(gh api --method GET "repos/${GITHUB_REPOSITORY}/pulls" \
+              -f state=all -f "head=${HEAD_REPO%%/*}:${HEAD_BRANCH}" \
+            | jq -r --arg repo "$HEAD_REPO" --arg sha "$HEAD_SHA" \
+              'map(select(.head.repo.full_name == $repo)) | (map(select(.head.sha == $sha)) + .)[0].number // empty')
+          if [ -z "$NUMBER" ]; then
+            echo "::error::No pull request found for the build of ${HEAD_SHA}"
+            exit 1
+          fi
+          echo "number=$NUMBER" >> "$GITHUB_OUTPUT"
+
       - name: Download dist artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
@@ -56,27 +79,18 @@ jobs:
 
       - name: Read PR metadata
         id: meta
-        # These three files come from a workflow_run artifact, which on a fork PR is
-        # produced by the fork's own run — so they are untrusted input reaching a job
-        # that holds `pull-requests: write`. Validate the shape before it becomes a step
-        # output: `echo "k=$(cat f)"` exits 0 even when `cat` fails, so a missing file
-        # silently yielded an empty value, and a value containing a newline would set
-        # arbitrary extra outputs. A single grouped redirect also satisfies SC2129,
-        # which reviewdog reports at error level now that this file is in the
-        # actionlint scope.
+        # Only the version is read: it is what the build stamped into the wheels, and
+        # the event does not carry it. The file comes from a workflow_run artifact,
+        # which on a fork PR is produced by the fork's own run — so it is untrusted
+        # input reaching a job that holds `pull-requests: write`. Validate the shape
+        # before it becomes a step output: `echo "k=$(cat f)"` exits 0 even when `cat`
+        # fails, so a missing file silently yielded an empty value, and a value
+        # containing a newline would set arbitrary extra outputs.
         run: |
           set -euo pipefail
-          pr=$(tr -d '\n' < pr-metadata/pr-number)
           version=$(tr -d '\n' < pr-metadata/version)
-          sha=$(tr -d '\n' < pr-metadata/sha)
-          [[ "$pr" =~ ^[0-9]+$ ]] || { echo "::error::bad pr-number: '$pr'"; exit 1; }
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad sha: '$sha'"; exit 1; }
           [[ "$version" =~ ^0\.0\.0\.dev[0-9]+$ ]] || { echo "::error::bad version: '$version'"; exit 1; }
-          {
-            echo "pr-number=$pr"
-            echo "version=$version"
-            echo "sha=$sha"
-          } >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Install uv
         uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
@@ -99,7 +113,7 @@ jobs:
         id: find-comment
         uses: peter-evans/find-comment@b30e6a3c0ed37e7c023ccd3f1db5c6c0b0c23aad  # v4.0.0
         with:
-          issue-number: ${{ steps.meta.outputs.pr-number }}
+          issue-number: ${{ steps.pr.outputs.number }}
           comment-author: 'github-actions[bot]'
           body-includes: '<!-- ag-ui-python-preview -->'
 
@@ -108,7 +122,7 @@ jobs:
         uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9  # v5.0.0
         with:
           comment-id: ${{ steps.find-comment.outputs.comment-id }}
-          issue-number: ${{ steps.meta.outputs.pr-number }}
+          issue-number: ${{ steps.pr.outputs.number }}
           edit-mode: replace
           body: |
             <!-- ag-ui-python-preview -->
@@ -158,18 +172,18 @@ jobs:
             > transitive dependencies (pydantic, fastapi, etc.) from real PyPI.
 
             ---
-            _Commit: ${{ steps.meta.outputs.sha }}_
+            _Commit: ${{ github.event.workflow_run.head_sha }}_
 
       - name: Post failure comment
         if: failure()
         uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9  # v5.0.0
         with:
           comment-id: ${{ steps.find-comment.outputs.comment-id }}
-          issue-number: ${{ steps.meta.outputs.pr-number }}
+          issue-number: ${{ steps.pr.outputs.number }}
           edit-mode: replace
           body: |
             <!-- ag-ui-python-preview -->
             ## Python Preview Packages — Publish Failed
 
-            Preview publish failed for commit ${{ steps.meta.outputs.sha }}.
+            Preview publish failed for commit ${{ github.event.workflow_run.head_sha }}.
             See the [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) for details.
