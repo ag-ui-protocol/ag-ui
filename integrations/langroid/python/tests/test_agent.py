@@ -394,7 +394,7 @@ class TestLangroidAgentThreading(unittest.TestCase):
 class TestLangroidAgentPendingToolResult(unittest.TestCase):
     """Test handling of pending tool results."""
 
-    def test_tool_result_message_sends_empty_to_llm(self):
+    def _make_tracking_agent(self):
         class TrackingAgent:
             def __init__(self):
                 self.message_history = []
@@ -404,7 +404,10 @@ class TestLangroidAgentPendingToolResult(unittest.TestCase):
                 self.last_input = msg
                 return FakeLLMResponse("Based on the weather data...")
 
-        tracking_agent = TrackingAgent()
+        return TrackingAgent()
+
+    def test_tool_result_message_is_sent_to_llm(self):
+        tracking_agent = self._make_tracking_agent()
         agent = LangroidAgent(agent=tracking_agent, name="test")
 
         user_msg = _make_user_message("What's the weather?")
@@ -418,7 +421,22 @@ class TestLangroidAgentPendingToolResult(unittest.TestCase):
         input_data = _make_input(messages=[user_msg, tool_msg])
         _collect_events(agent, input_data)
 
-        self.assertEqual(tracking_agent.last_input, "")
+        self.assertEqual(tracking_agent.last_input, '{"temperature": 72}')
+
+    def test_trailing_tool_results_are_joined_for_llm(self):
+        tracking_agent = self._make_tracking_agent()
+        agent = LangroidAgent(agent=tracking_agent, name="test")
+
+        messages = [
+            _make_user_message("Check both"),
+            AgUiToolMessage(id="t0", role="tool", content="stale", tool_call_id="tc-0"),
+            _make_user_message("Now again"),
+            AgUiToolMessage(id="t1", role="tool", content="first", tool_call_id="tc-1"),
+            AgUiToolMessage(id="t2", role="tool", content="second", tool_call_id="tc-2"),
+        ]
+        _collect_events(agent, _make_input(messages=messages))
+
+        self.assertEqual(tracking_agent.last_input, "first\nsecond")
 
 
 class TestLangroidAgentBackendToolDemoCoupling(unittest.TestCase):

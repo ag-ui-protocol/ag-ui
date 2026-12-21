@@ -149,7 +149,11 @@ class LangroidAgent:
                 max_iterations = 20
                 iteration_count = 0
                 
-                llm_response_input = "" if has_pending_tool_result else user_message
+                if has_pending_tool_result:
+                    # Pass the frontend tool result to the LLM so it can answer from it.
+                    llm_response_input = self._extract_tool_result_content(input_data.messages)
+                else:
+                    llm_response_input = user_message
                 llm_response = actual_agent.llm_response(llm_response_input)
 
                 if llm_response is None:
@@ -1065,6 +1069,18 @@ class LangroidAgent:
         # Fallback: return the original agent if clone isn't available
         logger.warning("Agent does not support clone() — returning shared instance")
         return self._agent
+
+    @staticmethod
+    def _extract_tool_result_content(messages: Optional[List[Any]]) -> str:
+        """Join the content of the trailing ``role: "tool"`` messages."""
+        contents: List[str] = []
+        for msg in reversed(messages or []):
+            if getattr(msg, "role", None) != "tool":
+                break
+            content = getattr(msg, "content", None)
+            if content:
+                contents.append(content if isinstance(content, str) else str(content))
+        return "\n".join(reversed(contents))
 
     def _extract_user_message(self, messages: Optional[List[Any]]) -> str:
         """Extract the latest user message from AG-UI messages."""
