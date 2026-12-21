@@ -37,19 +37,21 @@ export class ADKAgent extends HttpAgent {
     // With fetchHonorsManualRedirect (needed on React Native, where the
     // global fetch follows redirects itself), the request goes through
     // `this.fetch` instead: the opt-in declares that fetch, not the global
-    // one, does not follow redirects.
-    const response = this.fetchHonorsManualRedirect
-      ? await fetchWithoutRedirects(
-          (input: string, init: RequestInit) => this.fetch(input, init),
-          url,
-          this.capabilitiesRequestInit(),
-          { fetchHonorsManualRedirect: true },
-        )
-      : await fetchWithoutRedirects(
-          (input: string, init: RequestInit) => fetch(input, init),
-          url,
-          this.capabilitiesRequestInit(),
-        );
+    // one, does not follow redirects. Only a literal `true` opts in: the
+    // public field can be set to an untyped value after construction.
+    const response =
+      this.fetchHonorsManualRedirect === true
+        ? await fetchWithoutRedirects(
+            (input: string, init: RequestInit) => this.fetch(input, init),
+            url,
+            this.capabilitiesRequestInit(),
+            { fetchHonorsManualRedirect: true },
+          )
+        : await fetchWithoutRedirects(
+            (input: string, init: RequestInit) => fetch(input, init),
+            url,
+            this.capabilitiesRequestInit(),
+          );
 
     if (!response.ok) {
       let body: string;

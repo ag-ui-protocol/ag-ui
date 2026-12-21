@@ -88,7 +88,8 @@ export interface FetchWithoutRedirectsOptions {
    * `redirect: "manual"` it returns the 3xx (or an opaque redirect) instead.
    * Needed only on a runtime whose platform fetch ignores
    * `redirect: "manual"` (see `fetchWithoutRedirects`); there, a request is
-   * refused before it is sent unless this is true.
+   * refused before it is sent unless this is exactly `true` (a truthy
+   * non-boolean such as "false" or 1 does not opt in).
    */
   fetchHonorsManualRedirect?: boolean;
 }
@@ -155,7 +156,9 @@ export async function fetchWithoutRedirects<Input extends FetchInput>(
   init: RequestInit = {},
   options: FetchWithoutRedirectsOptions = {},
 ): Promise<Response> {
-  if (!options.fetchHonorsManualRedirect && platformFetchFollowsRedirects()) {
+  // Only a literal `true` opts in: untyped config (env, JSON) can carry
+  // "false" or 1, which must not turn the refusal off.
+  if (options.fetchHonorsManualRedirect !== true && platformFetchFollowsRedirects()) {
     throw new AGUIError(
       `Refused to send a request to ${originForMessage(input)}: this runtime's fetch ` +
         `(React Native, or the whatwg-fetch polyfill) follows redirects itself and would ` +
