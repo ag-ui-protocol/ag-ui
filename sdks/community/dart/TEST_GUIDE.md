@@ -5,7 +5,7 @@ The Flutter example has separate setup and checks in its [README](example/README
 
 ## Check the declared minimum Dart version
 
-With Dart 3.3.0 selected, run the public package consumer:
+With Dart 3.4.0 selected, run the public package consumer:
 
 ```bash
 cd tool/minimum_sdk_consumer
@@ -20,7 +20,7 @@ Dojo server nor the SDK's dev dependencies or Flutter example. Dart 3.3's pub
 automatically attempts the example when run from the SDK root, and has no
 `--no-example` option. Run this consumer from its own directory instead.
 
-CI runs this check with Dart 3.3.0 and stable. It verifies consumer compatibility;
+CI runs this check with Dart 3.4.0 and stable. It verifies consumer compatibility;
 the full SDK test suite and the Flutter example have their own checks below.
 
 ## Run without a live server
