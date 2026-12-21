@@ -87,12 +87,14 @@ public actor StateManager {
     /// error is thrown and the state remains unchanged.
     ///
     /// The copy operations of every delta share one copy budget of
-    /// `PatchApplicator.CopyBudget.limit` JSON values, until
+    /// `PatchApplicator.CopyBudget.limit` JSON values and
+    /// `PatchApplicator.CopyBudget.maxCopyBytes` serialized bytes, until
     /// `resetCopyBudget()` or `reset()` starts a new one.
     ///
     /// - Parameter event: The state delta event containing JSON Patch operations
     /// - Throws: `PatchApplicator.PatchError` if the patch cannot be applied,
-    ///   `.copyBudgetExceeded` if its copies do not fit in the copy budget
+    ///   `.copyBudgetExceeded` or `.copySizeBudgetExceeded` if its copies do
+    ///   not fit in the copy budget
     ///
     /// ## Example
     ///
