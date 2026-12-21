@@ -508,4 +508,145 @@ describe("ADKEventTranslator usage accounting", () => {
       },
     ]);
   });
+
+  it("keeps one assistant message when aggregate repeats streamed thought and text before a tool call", () => {
+    const translator = new ADKEventTranslator({});
+    const events = [
+      ...translator.translate(
+        createEvent({
+          id: "e1",
+          author: "agent",
+          partial: true,
+          content: { role: "model", parts: [{ text: "Plan", thought: true }] },
+        }),
+      ),
+      ...translator.translate(
+        createEvent({
+          id: "e2",
+          author: "agent",
+          partial: true,
+          content: { role: "model", parts: [{ text: "Checking " }] },
+        }),
+      ),
+      ...translator.translate(
+        createEvent({
+          id: "e3",
+          author: "agent",
+          partial: false,
+          content: {
+            role: "model",
+            parts: [
+              { text: "Plan", thought: true },
+              { text: "Checking now." },
+              { functionCall: { id: "call-1", name: "lookup", args: { q: "x" } } },
+            ],
+          },
+        }),
+      ),
+    ];
+
+    const textStarts = events.filter(
+      (e) => e.type === EventType.TEXT_MESSAGE_START,
+    );
+    expect(textStarts.map((e) => e.messageId)).toEqual(["e2"]);
+    const toolStart = events.find(
+      (e) => e.type === EventType.TOOL_CALL_START,
+    );
+    expect(toolStart).toMatchObject({
+      toolCallId: "call-1",
+      parentMessageId: "e2",
+    });
+  });
+
+  it("attributes parallel tool calls and progressive call chunks to the turn's streamed assistant message", () => {
+    const translator = new ADKEventTranslator({});
+    const multiToolEvents = [
+      ...translator.translate(
+        createEvent({
+          id: "e1",
+          author: "agent",
+          partial: true,
+          content: { role: "model", parts: [{ text: "Running both tools." }] },
+        }),
+      ),
+      ...translator.translate(
+        createEvent({
+          id: "e2",
+          author: "agent",
+          partial: false,
+          content: {
+            role: "model",
+            parts: [
+              { text: "Running both tools." },
+              { functionCall: { id: "fc-1", name: "toolA", args: {} } },
+              { functionCall: { id: "fc-2", name: "toolB", args: {} } },
+            ],
+          },
+        }),
+      ),
+    ];
+    expect(
+      multiToolEvents
+        .filter((e) => e.type === EventType.TEXT_MESSAGE_START)
+        .map((e) => e.messageId),
+    ).toEqual(["e1"]);
+    expect(
+      multiToolEvents
+        .filter((e) => e.type === EventType.TOOL_CALL_START)
+        .map((e) => [e.toolCallId, e.parentMessageId]),
+    ).toEqual([
+      ["fc-1", "e1"],
+      ["fc-2", "e1"],
+    ]);
+
+    const progressiveTranslator = new ADKEventTranslator({});
+    const progressiveEvents = [
+      ...progressiveTranslator.translate(
+        createEvent({
+          id: "p1",
+          author: "agent",
+          partial: true,
+          content: { role: "model", parts: [{ text: "Looking up." }] },
+        }),
+      ),
+      ...progressiveTranslator.translate(
+        createEvent({
+          id: "p2",
+          author: "agent",
+          partial: true,
+          content: {
+            role: "model",
+            parts: [{ functionCall: { id: "fc-3", name: "lookup", args: {} } }],
+          },
+        }),
+      ),
+      ...progressiveTranslator.translate(
+        createEvent({
+          id: "p3",
+          author: "agent",
+          partial: false,
+          content: {
+            role: "model",
+            parts: [
+              {
+                functionCall: {
+                  id: "fc-3",
+                  name: "lookup",
+                  args: { q: "final" },
+                },
+              },
+            ],
+          },
+        }),
+      ),
+    ];
+    expect(
+      progressiveEvents
+        .filter((e) => e.type === EventType.TEXT_MESSAGE_START)
+        .map((e) => e.messageId),
+    ).toEqual(["p1"]);
+    expect(
+      progressiveEvents.find((e) => e.type === EventType.TOOL_CALL_START),
+    ).toMatchObject({ toolCallId: "fc-3", parentMessageId: "p1" });
+  });
 });

@@ -69,6 +69,7 @@ function isFunctionResponsePart(part: AdkPart): part is FunctionResponsePart {
  */
 interface StreamState {
   openTextId?: string;
+  lastTextId?: string;
   openReasoningId?: string;
   lastReasoningId?: string;
   streamedText: string;
@@ -97,6 +98,7 @@ function tagFields(stream: StreamState): { subagentRunId?: string } {
 /** Forget the accumulators once a model turn (or an invocation) has ended. */
 function resetStream(stream: StreamState): void {
   stream.streamedText = "";
+  stream.lastTextId = undefined;
   stream.streamedReasoning = "";
   stream.lastReasoningId = undefined;
 }
@@ -340,9 +342,6 @@ export class ADKEventTranslator {
     thought: boolean,
   ): AGUIEvent[] {
     const { event, raw, metadata, stream, tag } = ctx;
-    const output = thought
-      ? this.closeText(stream)
-      : this.closeReasoning(stream);
 
     const previouslyEmitted = thought
       ? stream.streamedReasoning
@@ -356,8 +355,12 @@ export class ADKEventTranslator {
       stream.streamedText = accumulated;
     }
     if (!delta) {
-      return output;
+      return [];
     }
+
+    const output = thought
+      ? this.closeText(stream)
+      : this.closeReasoning(stream);
 
     if (thought) {
       if (!stream.openReasoningId) {
@@ -394,6 +397,7 @@ export class ADKEventTranslator {
 
     if (!stream.openTextId) {
       stream.openTextId = event.id;
+      stream.lastTextId = event.id;
       this.emittedAssistantMessages.add(event.id);
       this.emittedMessageIds.add(event.id);
       output.push({
@@ -453,8 +457,9 @@ export class ADKEventTranslator {
     const call = part.functionCall;
     // A streamed sentence and the call that follows it are one model turn:
     // the aggregate event carries a new id, but the call belongs to the
-    // assistant message already open on this stream.
-    const parentMessageId = ctx.stream.openTextId ?? event.id;
+    // assistant message already emitted on this stream.
+    const parentMessageId =
+      ctx.stream.openTextId ?? ctx.stream.lastTextId ?? event.id;
     const output = this.closeStream(ctx.stream);
     // Progressive ADK streaming exposes partial function-call fragments and
     // later emits one complete aggregate call. Emitting the first fragment
