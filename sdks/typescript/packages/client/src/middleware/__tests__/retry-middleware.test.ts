@@ -6,7 +6,7 @@ import {
   DEFAULT_RETRY_INITIAL_DELAY_MS,
 } from "@/middleware";
 import { BaseEvent, EventType, RunAgentInput } from "@ag-ui/core";
-import { Observable, Subject, Subscription, of, type SchedulerLike } from "rxjs";
+import { EMPTY, Observable, Subject, Subscription, of, type SchedulerLike } from "rxjs";
 import { take } from "rxjs/operators";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -135,6 +135,32 @@ describe("isRetryableError", () => {
     expect(isRetryableError(new TypeError("Cannot read properties of undefined"))).toBe(false);
     expect(isRetryableError(new Error("something else"))).toBe(false);
     expect(isRetryableError(null)).toBe(false);
+  });
+
+  it("does not retry a fetch-failed wrapper whose cause is a 401", () => {
+    expect(
+      isRetryableError(
+        Object.assign(new Error("fetch failed"), {
+          cause: Object.assign(new Error("unauthorized"), { status: 401 }),
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it("does not retry a fetch-failed wrapper whose cause is AbortError", () => {
+    expect(
+      isRetryableError(Object.assign(new Error("fetch failed"), { cause: abortError() })),
+    ).toBe(false);
+  });
+
+  it("retries a fetch-failed wrapper whose cause is UND_ERR_CONNECT_TIMEOUT", () => {
+    expect(
+      isRetryableError(
+        Object.assign(new TypeError("fetch failed"), {
+          cause: Object.assign(new Error("timeout"), { code: "UND_ERR_CONNECT_TIMEOUT" }),
+        }),
+      ),
+    ).toBe(true);
   });
 
   it("does not retry an abort even when a status is attached", () => {
@@ -377,14 +403,17 @@ describe("RetryMiddleware", () => {
     expect(agent.attempts).toBe(2);
     expect(result.events.map((event) => event.type)).toEqual([
       EventType.RUN_STARTED,
+      EventType.RUN_ERROR,
       EventType.RUN_STARTED,
       EventType.RUN_FINISHED,
     ]);
-    expect(result.events.map((event) => (event as unknown as { runId: string }).runId)).toEqual([
+    expect(result.events.map((event) => (event as unknown as { runId?: string }).runId)).toEqual([
       "attempt-1",
+      undefined,
       "attempt-2",
       "attempt-2",
     ]);
+    expect((result.events[1] as { message?: string }).message).toBe("HTTP 503");
   });
 
   it("calls onRetry with attempt, delay, maxRetries, and the error", async () => {
@@ -553,5 +582,244 @@ describe("RetryMiddleware", () => {
   it("exposes the documented default maxRetries", () => {
     expect(DEFAULT_RETRY_MAX_RETRIES).toBe(3);
     expect(DEFAULT_RETRY_INITIAL_DELAY_MS).toBe(500);
+  });
+
+  it("routes a synchronous throw from next.run() on a retry into the error stream", async () => {
+    const agent = new ScriptedAgent((attempt) => {
+      if (attempt === 1) {
+        return new Observable((subscriber) => {
+          subscriber.error(httpError(503));
+        });
+      }
+      throw new Error("sync boom");
+    });
+    const middleware = new RetryMiddleware({
+      jitter: false,
+      sleep: instantSleep,
+      maxRetries: 3,
+    });
+
+    const result = await collect(middleware.run(input, agent));
+
+    expect(agent.attempts).toBe(2);
+    expect(result.completed).toBe(false);
+    expect((result.error as Error).message).toBe("sync boom");
+  });
+
+  it("retries when next.run() throws a retryable error synchronously", async () => {
+    const agent = new ScriptedAgent((attempt, runInput) => {
+      if (attempt < 3) {
+        throw httpError(503, `sync ${attempt}`);
+      }
+      return of(
+        {
+          type: EventType.RUN_STARTED,
+          threadId: runInput.threadId,
+          runId: runInput.runId,
+        } as BaseEvent,
+        {
+          type: EventType.RUN_FINISHED,
+          threadId: runInput.threadId,
+          runId: runInput.runId,
+        } as BaseEvent,
+      );
+    });
+    const middleware = new RetryMiddleware({
+      jitter: false,
+      sleep: instantSleep,
+      maxRetries: 3,
+    });
+
+    const result = await collect(middleware.run(input, agent));
+
+    expect(result.completed).toBe(true);
+    expect(agent.attempts).toBe(3);
+  });
+
+  it("does not let a synchronously closed attempt overwrite the active subscription", async () => {
+    const teardowns: number[] = [];
+    const agent = new ScriptedAgent((attempt) => {
+      return new Observable((subscriber) => {
+        if (attempt === 1) {
+          subscriber.error(httpError(503));
+          return () => {
+            teardowns.push(1);
+          };
+        }
+        return () => {
+          teardowns.push(attempt);
+        };
+      });
+    });
+    const middleware = new RetryMiddleware({
+      jitter: false,
+      maxRetries: 3,
+      sleep: () => of(undefined),
+    });
+
+    const subscription = middleware.run(input, agent).subscribe({
+      error: () => {},
+    });
+
+    expect(agent.attempts).toBe(2);
+    expect(teardowns).toEqual([1]);
+
+    subscription.unsubscribe();
+    expect(teardowns).toEqual([1, 2]);
+  });
+
+  it("fails the run when random() throws while computing backoff", async () => {
+    const rngError = new Error("rng failed");
+    const agent = failThenSucceed(99);
+    const middleware = new RetryMiddleware({
+      jitter: true,
+      random: () => {
+        throw rngError;
+      },
+      sleep: instantSleep,
+    });
+
+    const result = await collect(middleware.run(input, agent));
+
+    expect(agent.attempts).toBe(1);
+    expect(result.error).toBe(rngError);
+  });
+
+  it("does not start backoff when onRetry unsubscribes the run", async () => {
+    const sleep = vi.fn(() => of(undefined));
+    const runSub: { current?: Subscription } = {};
+    const agent = new ScriptedAgent(
+      () =>
+        new Observable((subscriber) => {
+          queueMicrotask(() => subscriber.error(httpError(503)));
+        }),
+    );
+    const middleware = new RetryMiddleware({
+      jitter: false,
+      sleep,
+      onRetry: () => runSub.current?.unsubscribe(),
+    });
+
+    runSub.current = middleware.run(input, agent).subscribe({
+      error: () => {},
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(agent.attempts).toBe(1);
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it("propagates the attempt error when sleep completes without emitting", async () => {
+    const error = httpError(503);
+    const agent = failThenSucceed(99, () => error);
+    const middleware = new RetryMiddleware({
+      jitter: false,
+      maxRetries: 3,
+      sleep: () => EMPTY,
+    });
+
+    const result = await collect(middleware.run(input, agent));
+
+    expect(agent.attempts).toBe(1);
+    expect(result.completed).toBe(false);
+    expect(result.error).toBe(error);
+  });
+
+  it("retryAfterEvents works through .use() and runAgent() after a partial RUN_STARTED", async () => {
+    const agent = new ScriptedAgent((attempt, runInput) => {
+      return new Observable((subscriber) => {
+        subscriber.next({
+          type: EventType.RUN_STARTED,
+          threadId: runInput.threadId,
+          runId: runInput.runId,
+        });
+        if (attempt === 1) {
+          subscriber.error(httpError(503));
+          return;
+        }
+        subscriber.next({
+          type: EventType.RUN_FINISHED,
+          threadId: runInput.threadId,
+          runId: runInput.runId,
+        });
+        subscriber.complete();
+      });
+    });
+    agent.use(
+      new RetryMiddleware({
+        retryAfterEvents: true,
+        jitter: false,
+        sleep: instantSleep,
+        maxRetries: 3,
+      }),
+    );
+
+    const seen: BaseEvent[] = [];
+    const { newMessages } = await agent.runAgent(
+      { runId: "test-run" },
+      {
+        onEvent: ({ event }) => {
+          seen.push(event);
+        },
+      },
+    );
+
+    expect(agent.attempts).toBe(2);
+    expect(newMessages).toEqual([]);
+    expect(seen.map((event) => event.type)).toEqual([
+      EventType.RUN_STARTED,
+      EventType.RUN_ERROR,
+      EventType.RUN_STARTED,
+      EventType.RUN_FINISHED,
+    ]);
+  });
+
+  it("abortRun during backoff cancels retry even if another run starts after", async () => {
+    const gate = new Subject<void>();
+    const posts: string[] = [];
+    let enteredBackoff = false;
+    const fetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = String(init?.body ?? "");
+      posts.push(body);
+      const parsed = JSON.parse(body) as { runId: string };
+      if (parsed.runId === "run-a") {
+        return jsonErrorResponse(503);
+      }
+      return sseResponse([
+        { type: "RUN_STARTED", threadId: "http-thread", runId: parsed.runId },
+        { type: "RUN_FINISHED", threadId: "http-thread", runId: parsed.runId },
+      ]);
+    });
+
+    const agent = new HttpAgent({
+      url: "https://example.test/agent",
+      threadId: "http-thread",
+      fetch,
+    });
+    agent.use(
+      new RetryMiddleware({
+        jitter: false,
+        sleep: () => gate.pipe(take(1)),
+        maxRetries: 3,
+        onRetry: () => {
+          enteredBackoff = true;
+        },
+      }),
+    );
+
+    const runA = agent.runAgent({ runId: "run-a" });
+    await vi.waitFor(() => expect(enteredBackoff).toBe(true));
+    expect(posts.filter((body) => body.includes('"runId":"run-a"')).length).toBe(1);
+
+    agent.abortRun();
+    const runB = agent.runAgent({ runId: "run-b" });
+    gate.next();
+
+    await expect(runA).resolves.toEqual(expect.objectContaining({ newMessages: [] }));
+    await expect(runB).resolves.toEqual(expect.objectContaining({ newMessages: [] }));
+
+    expect(posts.filter((body) => body.includes('"runId":"run-a"')).length).toBe(1);
+    expect(posts.some((body) => body.includes('"runId":"run-b"'))).toBe(true);
   });
 });

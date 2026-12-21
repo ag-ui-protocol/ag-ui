@@ -73,9 +73,15 @@ const agent = new HttpAgent({
 // Add middleware to transform or filter events
 agent.use(
   // Opt-in retries for transient network / 5xx / 429 failures.
+  // Each retry resends the same run request with the same runId. The receiving
+  // endpoint must be idempotent / replay-safe for that repeated POST; that is
+  // separate from `retryAfterEvents`, which only controls whether events
+  // already forwarded locally may be replayed to the subscriber.
   // By default a run is never retried once any event has been emitted, so a
   // partial stream cannot be duplicated. Pass `retryAfterEvents: true` only if
-  // the caller can tolerate or deduplicate a replayed stream.
+  // the caller can tolerate a replayed stream (the failed attempt is closed
+  // with RUN_ERROR so runAgent() lifecycle verification accepts the next
+  // RUN_STARTED). abortRun() during backoff cancels the pending retry.
   new RetryMiddleware({ maxRetries: 3 }),
 
   // Function middleware for logging

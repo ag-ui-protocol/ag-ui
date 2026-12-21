@@ -1,6 +1,6 @@
 import { AbstractAgent } from "@/agent";
-import { RunAgentInput, BaseEvent } from "@ag-ui/core";
-import { Observable, Subscription, isObservable, timer, type SchedulerLike } from "rxjs";
+import { RunAgentInput, BaseEvent, EventType } from "@ag-ui/core";
+import { defer, Observable, Subscription, isObservable, timer, type SchedulerLike } from "rxjs";
 import { take } from "rxjs/operators";
 import { Middleware } from "./middleware";
 
@@ -56,8 +56,13 @@ export interface RetryMiddlewareConfig {
    * When `false` (the default), a failure is **not** retried once any event has
    * already been forwarded to the subscriber. Retrying a stream that has already
    * emitted would replay that prefix (duplicate `RUN_STARTED`, text deltas, and so
-   * on). Set `true` only if the caller can tolerate or deduplicate a replayed
-   * stream.
+   * on).
+   *
+   * Set `true` only if the caller can tolerate a replayed stream. Before the next
+   * attempt, the middleware emits `RUN_ERROR` for the failed attempt so the
+   * agent's lifecycle verifier (`verifyEvents`) treats that attempt as finished
+   * and accepts the following `RUN_STARTED`. That is independent of endpoint
+   * idempotency: see {@link RetryMiddleware}.
    */
   retryAfterEvents?: boolean;
   /** Source of jitter in `[0, 1]`. Default `Math.random`. Ignored when `jitter` is `false`. */
@@ -88,7 +93,8 @@ const RETRYABLE_NETWORK_CODES = new Set([
 /**
  * Default retry predicate: transient network failures, HTTP 5xx, 408, and 429.
  * Never retries `AbortError` / `ABORT_ERR`, and never retries other 4xx client
- * errors (400, 401, 403, 404, …).
+ * errors (400, 401, 403, 404, …). Explicit `cause` abort and HTTP status values
+ * take precedence over network-message heuristics on the wrapping error.
  */
 export function isRetryableError(error: unknown, _attempt?: number): boolean {
   if (error == null) return false;
@@ -163,15 +169,9 @@ function isNetworkError(error: unknown, depth: number): boolean {
     typeof e.code === "string" ? e.code : typeof e.errno === "string" ? e.errno : undefined;
   if (code && RETRYABLE_NETWORK_CODES.has(code)) return true;
 
-  if (typeof e.message === "string" && isNetworkMessage(e.message)) return true;
-  if (
-    e.name === "TypeError" &&
-    typeof e.message === "string" &&
-    /fetch|network|load failed/i.test(e.message)
-  ) {
-    return true;
-  }
-
+  // Classify an explicit cause before treating this error's message as a
+  // transient network failure. A wrapper such as `fetch failed` must not retry
+  // when the cause is an AbortError or a non-retryable HTTP status.
   if (e.cause && e.cause !== error) {
     if (isAbortError(e.cause)) return false;
     const causeStatus = getHttpStatus(e.cause);
@@ -180,7 +180,16 @@ function isNetworkError(error: unknown, depth: number): boolean {
       if (causeStatus >= 500 && causeStatus <= 599) return true;
       if (causeStatus >= 400 && causeStatus <= 499) return false;
     }
-    return isNetworkError(e.cause, depth + 1);
+    if (isNetworkError(e.cause, depth + 1)) return true;
+  }
+
+  if (typeof e.message === "string" && isNetworkMessage(e.message)) return true;
+  if (
+    e.name === "TypeError" &&
+    typeof e.message === "string" &&
+    /fetch|network|load failed/i.test(e.message)
+  ) {
+    return true;
   }
 
   return false;
@@ -214,13 +223,59 @@ function clampUnitInterval(value: number): number {
   return value;
 }
 
+function abortSignalOf(agent: AbstractAgent): AbortSignal | undefined {
+  const controller = agent.abortController;
+  return controller instanceof AbortController ? controller.signal : undefined;
+}
+
+function createAbortError(): Error {
+  if (typeof DOMException !== "undefined") {
+    return new DOMException("The operation was aborted.", "AbortError");
+  }
+  const error = new Error("The operation was aborted.");
+  error.name = "AbortError";
+  return error;
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+  if (typeof error === "string" && error) return error;
+  return "Run failed";
+}
+
+function runErrorFrom(error: unknown): BaseEvent {
+  return {
+    type: EventType.RUN_ERROR,
+    message: errorMessage(error),
+    rawEvent: error,
+  };
+}
+
 /**
  * Opt-in middleware that resubscribes to `next` when a run fails with a
  * transient error, using exponential backoff.
  *
+ * Each retry **resends the original run request** with the same `runId` and
+ * input. The middleware cannot know whether the receiving endpoint already
+ * accepted an earlier attempt whose response was lost. Callers that enable
+ * retries must ensure that endpoint is **idempotent / replay-safe** for a
+ * repeated POST of the same run (deduplicating by `runId`, or making a
+ * duplicate execution harmless). That obligation is independent of
+ * {@link RetryMiddlewareConfig.retryAfterEvents}, which only controls whether
+ * events already forwarded to the local subscriber may be replayed.
+ *
  * Safety: unless `retryAfterEvents` is set, the first forwarded event locks the
  * stream — a later failure is propagated and never retried, so a partial
- * stream cannot be replayed into the subscriber.
+ * stream cannot be replayed into the subscriber. When `retryAfterEvents` is
+ * set, a failed attempt that already emitted events is closed with `RUN_ERROR`
+ * before the next attempt starts, so `verifyEvents` (used by `runAgent()`)
+ * accepts the following `RUN_STARTED`.
+ *
+ * Cancellation: unsubscribing the run, or `HttpAgent.abortRun()` while this
+ * middleware sits on that agent, cancels a pending backoff immediately and
+ * does not start another attempt. That abort is bound to the originating run's
+ * `AbortController` at subscribe time, so a later run on the same instance
+ * cannot inherit the aborted run's timer.
  */
 export class RetryMiddleware extends Middleware {
   private readonly maxRetries: number;
@@ -257,9 +312,11 @@ export class RetryMiddleware extends Middleware {
     return new Observable<BaseEvent>((subscriber) => {
       let stopped = false;
       let tries = 0;
+      let attemptGeneration = 0;
       let attemptSub: Subscription | undefined;
       let delaySub: Subscription | undefined;
       let delayAbort: AbortController | undefined;
+      const abortSignal = abortSignalOf(next);
 
       const teardownDelay = () => {
         delaySub?.unsubscribe();
@@ -279,6 +336,10 @@ export class RetryMiddleware extends Middleware {
 
       const fail = (error: unknown) => {
         if (stopped || subscriber.closed) return;
+        stopped = true;
+        attemptSub?.unsubscribe();
+        attemptSub = undefined;
+        teardownDelay();
         subscriber.error(error);
       };
 
@@ -297,25 +358,36 @@ export class RetryMiddleware extends Middleware {
         return timer(delayMs, this.scheduler).pipe(take(1));
       };
 
+      const onAbort = () => {
+        fail(createAbortError());
+      };
+
       const runAttempt = () => {
-        if (stopped || subscriber.closed) return;
+        if (stopped || subscriber.closed || abortSignal?.aborted) return;
 
         tries += 1;
         let emittedEvents = false;
+        let lifecycleClosed = false;
+        const generation = ++attemptGeneration;
 
         attemptSub?.unsubscribe();
-        attemptSub = this.runNext(input, next).subscribe({
+        attemptSub = undefined;
+
+        const inner = defer(() => this.runNext(input, next)).subscribe({
           next: (event) => {
-            if (stopped || subscriber.closed) return;
+            if (stopped || subscriber.closed || generation !== attemptGeneration) return;
             emittedEvents = true;
+            if (event.type === EventType.RUN_FINISHED || event.type === EventType.RUN_ERROR) {
+              lifecycleClosed = true;
+            }
             subscriber.next(event);
           },
           complete: () => {
-            if (stopped || subscriber.closed) return;
+            if (stopped || subscriber.closed || generation !== attemptGeneration) return;
             subscriber.complete();
           },
           error: (error: unknown) => {
-            if (stopped || subscriber.closed) return;
+            if (stopped || subscriber.closed || generation !== attemptGeneration) return;
 
             const nextAttempt = tries;
             if (emittedEvents && !this.retryAfterEvents) {
@@ -339,8 +411,14 @@ export class RetryMiddleware extends Middleware {
               return;
             }
 
-            const delayMs = delayForAttempt(nextAttempt);
+            if (emittedEvents && this.retryAfterEvents && !lifecycleClosed) {
+              subscriber.next(runErrorFrom(error));
+              if (stopped || subscriber.closed) return;
+            }
+
+            let delayMs = 0;
             try {
+              delayMs = delayForAttempt(nextAttempt);
               this.onRetry?.({
                 attempt: nextAttempt,
                 maxRetries: this.maxRetries,
@@ -352,18 +430,24 @@ export class RetryMiddleware extends Middleware {
               return;
             }
 
+            if (stopped || subscriber.closed) return;
+
             teardownDelay();
             delayAbort = new AbortController();
             const signal = delayAbort.signal;
+            let waitEmitted = false;
             delaySub = delay$(delayMs, signal).subscribe({
               next: () => {
                 if (stopped || subscriber.closed || signal.aborted) return;
+                waitEmitted = true;
                 teardownDelay();
                 runAttempt();
               },
               complete: () => {
-                // Promise/timer completions that already `next`ed are handled
-                // above. An empty completion (cancelled sleep) must not retry.
+                if (stopped || subscriber.closed || signal.aborted) return;
+                if (!waitEmitted) {
+                  fail(error);
+                }
               },
               error: (delayError: unknown) => {
                 if (stopped || subscriber.closed || signal.aborted) return;
@@ -372,10 +456,27 @@ export class RetryMiddleware extends Middleware {
             });
           },
         });
+
+        if (stopped || attemptGeneration !== generation) {
+          inner.unsubscribe();
+          return;
+        }
+        attemptSub = inner;
       };
 
+      if (abortSignal) {
+        if (abortSignal.aborted) {
+          fail(createAbortError());
+          return stop;
+        }
+        abortSignal.addEventListener("abort", onAbort);
+      }
+
       runAttempt();
-      return stop;
+      return () => {
+        abortSignal?.removeEventListener("abort", onAbort);
+        stop();
+      };
     });
   }
 }
