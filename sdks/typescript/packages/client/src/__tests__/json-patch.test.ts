@@ -1,8 +1,8 @@
 import jsonpatch from "fast-json-patch";
 import type { Operation } from "fast-json-patch";
 import { describe, expect, it, vi } from "vitest";
-import { applyPatchWithinCopyBudget, createCopyBudget } from "../json-patch";
-import { arraySeed, repeatedCopies } from "./copy-budget-helpers";
+import { MAX_COPY_BYTES, applyPatchWithinCopyBudget, createCopyBudget } from "../json-patch";
+import { arraySeed, longStringRootCopies, repeatedCopies } from "./copy-budget-helpers";
 
 const copy = (from: string, path: string) => ({ op: "copy" as const, from, path });
 const move = (from: string, path: string) => ({ op: "move" as const, from, path });
@@ -118,6 +118,99 @@ describe("applyPatchWithinCopyBudget", () => {
     );
     expect(() => applyPatchWithinCopyBudget(tooBig, [copy("/s", "/t")], budget)).toThrow(
       "copy budget",
+    );
+  });
+
+  it("rejects copies of a long string that build a huge document from few values", () => {
+    expect(() =>
+      applyPatchWithinCopyBudget({}, longStringRootCopies(1000, 18), createCopyBudget()),
+    ).toThrow("JSON Patch copy size budget exceeded");
+  });
+
+  it("lets the copies of a run write MAX_COPY_BYTES, and not one byte more", () => {
+    // A string costs its UTF-8 length + 2.
+    const document = { s: "x".repeat(MAX_COPY_BYTES - 2), n: 1 };
+    const budget = createCopyBudget();
+
+    const atBudget = applyPatchWithinCopyBudget(document, [copy("/s", "/t")], budget);
+    expect(atBudget).toHaveProperty("t", document.s);
+    expect(budget.remainingBytes).toBe(0);
+
+    // Even a number (8 bytes) is now past the budget, and nothing is copied.
+    expect(() => applyPatchWithinCopyBudget(atBudget, [copy("/n", "/m")], budget)).toThrow(
+      "JSON Patch copy size budget exceeded",
+    );
+    // A new run has a new budget.
+    expect(
+      applyPatchWithinCopyBudget(atBudget, [copy("/n", "/m")], createCopyBudget()),
+    ).toHaveProperty("m", 1);
+  });
+
+  it("refuses a single copy one byte past the budget before it copies anything", () => {
+    const document = { s: "x".repeat(MAX_COPY_BYTES - 1) };
+
+    const { result, written } = serializedWhile(() =>
+      outcomeOf(() => applyPatchWithinCopyBudget(document, [copy("/s", "/t")], createCopyBudget())),
+    );
+
+    expect(result).toMatchObject({ threw: { message: "JSON Patch copy size budget exceeded" } });
+    // One clone of the document up front; the copy itself cloned nothing.
+    expect(written, "characters serialized").toBeLessThan(2 * MAX_COPY_BYTES);
+  });
+
+  it("never applies, and so never clones, a copy past the size budget", () => {
+    // fast-json-patch clones a copy's source inside applyOperation.
+    const applyOperation = vi.spyOn(jsonpatch, "applyOperation");
+    try {
+      const document = { s: "x".repeat(MAX_COPY_BYTES - 1) };
+      expect(() =>
+        applyPatchWithinCopyBudget(document, [copy("/s", "/t")], createCopyBudget()),
+      ).toThrow("JSON Patch copy size budget exceeded");
+      expect(applyOperation).not.toHaveBeenCalled();
+      expect(Object.keys(document)).toEqual(["s"]);
+    } finally {
+      applyOperation.mockRestore();
+    }
+  });
+
+  it("charges a copy's size before it applies the copy", () => {
+    // The copy fits the budget but its path does not resolve: the size was
+    // charged before applyOperation ran, so it stays charged.
+    const budget = createCopyBudget();
+
+    expect(() =>
+      applyPatchWithinCopyBudget({ s: "abc" }, [copy("/s", "/missing/t")], budget),
+    ).toThrow(expect.objectContaining({ name: "OPERATION_PATH_UNRESOLVABLE" }));
+    expect(budget.remainingBytes).toBe(MAX_COPY_BYTES - 5);
+  });
+
+  it("measures a copy as its estimated JSON size", () => {
+    // Object 2 + ("k" 1 + 3 + array) = 32. Array 2 + 4 elements + true 4 +
+    // null 4 + number 8 + "é" (2 UTF-8 bytes + 2) = 26.
+    const document = { a: { k: [true, null, 1, "é"] } };
+    const budgetOf = (remainingBytes: number) => ({ ...createCopyBudget(), remainingBytes });
+
+    const exact = budgetOf(32);
+    expect(applyPatchWithinCopyBudget(document, [copy("/a", "/b")], exact)).toHaveProperty(
+      "b",
+      document.a,
+    );
+    expect(exact.remainingBytes).toBe(0);
+    expect(() => applyPatchWithinCopyBudget(document, [copy("/a", "/b")], budgetOf(31))).toThrow(
+      "JSON Patch copy size budget exceeded",
+    );
+  });
+
+  it("refuses every later copy of the run once one copy is refused for its size", () => {
+    const budget = createCopyBudget();
+    const document = { s: "x".repeat(MAX_COPY_BYTES), n: 1 };
+
+    expect(() => applyPatchWithinCopyBudget(document, [copy("/s", "/t")], budget)).toThrow(
+      "JSON Patch copy size budget exceeded",
+    );
+    expect(budget.remainingBytes).toBe(0);
+    expect(() => applyPatchWithinCopyBudget(document, [copy("/n", "/m")], budget)).toThrow(
+      "JSON Patch copy size budget exceeded",
     );
   });
 

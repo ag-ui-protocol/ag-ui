@@ -25,6 +25,19 @@ export const rootCopies = (count: number) =>
 export const repeatedCopies = (count: number, from: string, path: string) =>
   Array.from({ length: count }, () => ({ op: "copy" as const, from, path }));
 
+/**
+ * The advisory's size exploit: add a string of `length` characters at "/s",
+ * then make `copies` copies of the whole document. Each copy doubles the
+ * document, yet the document holds few JSON values. With a 1,000-character
+ * string and 18 copies, a patch of about 1.7 KB builds a document of 262,144
+ * strings (some 262 MB) in about 524,288 values, well within the
+ * 1,000,000-value budget.
+ */
+export const longStringRootCopies = (length: number, copies: number) => [
+  { op: "add" as const, path: "/s", value: "x".repeat(length) },
+  ...rootCopies(copies),
+];
+
 /** { a: [0, 0, …] } with `count` zeros: "/a" holds `count + 1` JSON values. */
 export const arraySeed = (count: number) => ({ a: new Array<number>(count).fill(0) });
 

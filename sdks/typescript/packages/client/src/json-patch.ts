@@ -20,20 +20,115 @@ import type { CopyOperation, MoveOperation, Operation } from "fast-json-patch";
  */
 export const MAX_COPIED_JSON_VALUES_PER_RUN = 1_000_000;
 
+/**
+ * How many bytes (16 MiB) the copy operations of one run may write, measured
+ * as the estimated size of each copied value serialized as JSON (see
+ * {@link copySizeUpTo}). STATE_DELTA and ACTIVITY_DELTA patches share it.
+ *
+ * The value budget alone counts a string of any length as one value, so a
+ * small patch that copies a long string through the root a few times builds a
+ * document of hundreds of megabytes in few values. This budget bounds the
+ * memory the copies of a run can take, whatever their shape.
+ *
+ * It starts over exactly when {@link MAX_COPIED_JSON_VALUES_PER_RUN} does:
+ * only when the client starts a run.
+ */
+export const MAX_COPY_BYTES = 16_777_216;
+
 /** What the copy operations of one run may still write; see {@link createCopyBudget}. */
 export interface CopyBudget {
   /** JSON values that copy operations may still write in this run. */
   remaining: number;
+  /** Bytes, as {@link copySizeUpTo} measures them, that copy operations may still write in this run. */
+  remainingBytes: number;
 }
 
 /**
  * A full budget, for one run the client starts. Pass the same budget to every
  * {@link applyPatchWithinCopyBudget} call of that run.
  */
-export const createCopyBudget = () => ({ remaining: MAX_COPIED_JSON_VALUES_PER_RUN });
+export const createCopyBudget = (): CopyBudget => ({
+  remaining: MAX_COPIED_JSON_VALUES_PER_RUN,
+  remainingBytes: MAX_COPY_BYTES,
+});
 
 const isContainer = (value: unknown): value is object =>
   typeof value === "object" && value !== null;
+
+/**
+ * The UTF-8 length of `text`, or some number past `limit` once it is clear
+ * that the length passes `limit`. A UTF-16 code unit is at least one UTF-8
+ * byte, so a string with more units than `limit` costs nothing to measure.
+ * A lone surrogate counts 3 bytes, as U+FFFD, which replaces it in UTF-8.
+ */
+const utf8LengthUpTo = (text: string, limit: number) => {
+  if (text.length > limit) {
+    return text.length;
+  }
+  let bytes = 0;
+  for (let at = 0; at < text.length && bytes <= limit; at++) {
+    const code = text.charCodeAt(at);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && at + 1 < text.length) {
+      const next = text.charCodeAt(at + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        at += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+};
+
+/**
+ * The estimated size of `root` serialized as JSON: a string costs its UTF-8
+ * length + 2, a number 8, true, false and null 4 each, an array 2 + its
+ * elements' costs + 1 per element, and an object 2 + (key UTF-8 length + 3 +
+ * value cost) per member. A value JSON cannot hold counts as null.
+ *
+ * The walk stops as soon as the cost passes `limit`, so a value too big for
+ * the budget costs no more to measure than the budget itself, and it keeps
+ * its own stack, so any depth is safe.
+ */
+const copySizeUpTo = (root: unknown, limit: number) => {
+  let cost = 0;
+  const pending: unknown[] = [root];
+  while (cost <= limit) {
+    if (pending.length === 0) {
+      break;
+    }
+    const value = pending.pop();
+    if (typeof value === "string") {
+      cost += utf8LengthUpTo(value, limit - cost) + 2;
+    } else if (typeof value === "number") {
+      cost += 8;
+    } else if (Array.isArray(value)) {
+      cost += 2 + value.length;
+      for (let at = 0; at < value.length && cost <= limit; at++) {
+        pending.push(value[at]);
+      }
+    } else if (isContainer(value)) {
+      cost += 2;
+      for (const [key, member] of Object.entries(value)) {
+        cost += utf8LengthUpTo(key, limit - cost) + 3;
+        if (cost > limit) {
+          break;
+        }
+        pending.push(member);
+      }
+    } else {
+      cost += 4;
+    }
+  }
+  return cost;
+};
 
 /**
  * The number of JSON values in `root`, itself included. The walk stops as
@@ -79,13 +174,15 @@ const copySource = (working: unknown, operation: CopyOperation) => {
 };
 
 /**
- * The number of values `operation` will copy into `working`, after checking
- * that it fits what is left of `budget`. Throws before anything is copied when
- * it does not, and then spends the rest of the budget: a refused copy was
- * counted up to the whole of what was left, and without that every later
- * event of the run could make the client count that far again.
+ * Checks that `operation` fits what is left of `budget`, charges its bytes,
+ * and returns the number of values it will copy into `working`, which the
+ * caller charges once the copy is made. Throws before anything is copied when
+ * it does not fit, and then spends the rest of the limit that was hit: a
+ * refused copy was measured up to the whole of what was left, and without
+ * that every later event of the run could make the client measure that far
+ * again.
  */
-const valuesToCopy = (
+const chargeCopy = (
   working: unknown,
   operation: CopyOperation,
   index: number,
@@ -103,6 +200,14 @@ const valuesToCopy = (
       `JSON Patch operation ${index} copies more than the ${left} JSON values left of this run's copy budget (${MAX_COPIED_JSON_VALUES_PER_RUN} per run)`,
     );
   }
+  const bytes = copySizeUpTo(source, budget.remainingBytes);
+  if (bytes > budget.remainingBytes) {
+    budget.remainingBytes = 0;
+    throw new Error("JSON Patch copy size budget exceeded");
+  }
+  // Charged here, before the copy is built: it stays charged if the copy
+  // then fails.
+  budget.remainingBytes -= bytes;
   return values;
 };
 
@@ -256,8 +361,8 @@ const applyOperationAt = <T>(working: T, operation: Operation, index: number) =>
  * Applies `patch` to a copy of `document` as
  * `jsonpatch.applyPatch(document, patch, true, false)` does and returns the
  * result, but charges every copy operation to `budget` first. A copy that
- * would write more JSON values than `budget` has left throws before it copies
- * anything. `document` itself is never modified.
+ * would write more JSON values or more bytes than `budget` has left throws
+ * before it copies anything. `document` itself is never modified.
  *
  * It makes none of the clones of the whole document that applyPatch makes
  * for each move or copy (see {@link applyOperationAt}), so a patch clones the
@@ -289,7 +394,7 @@ export function applyPatchWithinCopyBudget<T>(
     // it, so it writes nothing new.
     const isCopyIntoDocument =
       isContainer(operation) && operation.op === "copy" && operation.path !== "";
-    const copied = isCopyIntoDocument ? valuesToCopy(working, operation, index, budget) : 0;
+    const copied = isCopyIntoDocument ? chargeCopy(working, operation, index, budget) : 0;
     working = applyOperationAt(working, operation, index);
     budget.remaining -= copied;
   }

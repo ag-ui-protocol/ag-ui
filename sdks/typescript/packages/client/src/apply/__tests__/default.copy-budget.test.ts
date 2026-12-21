@@ -3,7 +3,8 @@
  * copy of the state into one of its own members doubles it, and about 30 such
  * copies (some 1 KB of STATE_DELTA) exhaust the memory of a browser tab or a
  * Node server. The copy operations of a run's STATE_DELTA and ACTIVITY_DELTA
- * patches may write 1,000,000 JSON values in all. A patch past that fails like
+ * patches may write 1,000,000 JSON values and 16 MiB (MAX_COPY_BYTES, their
+ * estimated JSON size) in all. A patch past either limit fails like
  * any patch that cannot be applied: it is warned about and changes nothing.
  * The budget starts over only when the client starts a run, never on an event
  * from the server, which can send RUN_STARTED as often as it likes.
@@ -25,6 +26,7 @@ import { describe, expect, it } from "vitest";
 import {
   arraySeed,
   captureWarnings,
+  longStringRootCopies,
   repeatedCopies,
   rootCopies,
 } from "../../__tests__/copy-budget-helpers";
@@ -83,6 +85,53 @@ describe("the copy budget of the reducer", { timeout: 30_000 }, () => {
     expect(Object.keys(agent.state)).toEqual(["a"]);
     expect(agent.state).toEqual({ a: 1 });
     expect(warnings()).toContain("copy budget");
+  });
+
+  it("rejects a small STATE_DELTA whose copies of a long string would build a huge state", async () => {
+    // Few values, many bytes: the value budget alone lets this patch build a
+    // state of some 262 MB.
+    const agent = new ScriptedAgent({ threadId: "thread", initialState: {} });
+
+    await agent.play(aRun("run-1", [stateDelta(longStringRootCopies(1000, 18))]));
+
+    expect(Object.keys(agent.state)).toEqual([]);
+    expect(warnings()).toContain("JSON Patch copy size budget exceeded");
+  });
+
+  // "/s" holds a string of 10,000,000 bytes: one copy of it fits the 16 MiB
+  // copy size budget, two do not.
+  const longString = () => ({ s: "x".repeat(10_000_000) });
+  const copyLongString = (path: string) => stateDelta([{ op: "copy", from: "/s", path }]);
+
+  it("keeps the copy size budget across the events of a run", async () => {
+    const agent = new ScriptedAgent({ threadId: "thread", initialState: longString() });
+
+    await agent.play(aRun("run-1", [copyLongString("/t"), copyLongString("/u")]));
+
+    expect(Object.keys(agent.state)).toEqual(["s", "t"]);
+    expect(warnings()).toContain("JSON Patch copy size budget exceeded");
+  });
+
+  it("keeps the copy size budget when the server starts another run in the same stream", async () => {
+    const agent = new ScriptedAgent({ threadId: "thread", initialState: longString() });
+
+    await agent.play([
+      ...aRun("run-1", [copyLongString("/t")]),
+      ...aRun("run-2", [copyLongString("/u")]),
+    ]);
+
+    expect(Object.keys(agent.state)).toEqual(["s", "t"]);
+    expect(warnings()).toContain("JSON Patch copy size budget exceeded");
+  });
+
+  it("starts a new copy size budget for each run the client starts", async () => {
+    const agent = new ScriptedAgent({ threadId: "thread", initialState: longString() });
+
+    await agent.play(aRun("run-1", [copyLongString("/t")]));
+    await agent.play(aRun("run-2", [copyLongString("/u")]));
+
+    expect(Object.keys(agent.state)).toEqual(["s", "t", "u"]);
+    expect(warnings()).toBe("");
   });
 
   it("shares one budget between the STATE_DELTA and ACTIVITY_DELTA patches of a run", async () => {
