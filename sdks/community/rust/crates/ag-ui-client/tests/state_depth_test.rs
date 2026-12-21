@@ -44,12 +44,9 @@ fn a_path(tokens: usize) -> String {
 /// (2 * 64 + 1 = 129 levels). Without the limit the run overflows the stack of
 /// the tokio worker and the process aborts.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "RED: without a depth limit this aborts the test process with a stack overflow"]
 async fn copies_that_double_the_depth_fail_at_the_depth_limit() {
     let seed = json!({"a": {}});
-    let doubling = (0..12)
-        .map(|i| copy("/a", &a_path((1 << i) + 1)))
-        .collect();
+    let doubling = (0..12).map(|i| copy("/a", &a_path((1 << i) + 1))).collect();
     let agent = ScriptedAgent::new(vec![server_run(1, &seed, vec![doubling])]);
     let watcher = StateWatcher::default();
 
@@ -72,7 +69,11 @@ async fn copies_that_double_the_depth_fail_at_the_depth_limit() {
 async fn an_add_fails_at_the_depth_limit() {
     let seed = json!({"a": {}});
     let add = |tokens| json!({"op": "add", "path": a_path(tokens), "value": chain(100)});
-    let agent = ScriptedAgent::new(vec![server_run(1, &seed, vec![vec![add(2)], vec![add(102)]])]);
+    let agent = ScriptedAgent::new(vec![server_run(
+        1,
+        &seed,
+        vec![vec![add(2)], vec![add(102)]],
+    )]);
     let watcher = StateWatcher::default();
 
     expect_patch_error(client_run(&agent, &watcher).await, &too_deep(0));
@@ -140,11 +141,7 @@ async fn copies_up_to_the_depth_limit_are_applied() {
     expect_patch_error(client_run(&agent, &watcher).await, &too_deep(0));
     watcher.expect_state(&seed);
 
-    let agent = ScriptedAgent::new(vec![server_run(
-        1,
-        &seed,
-        vec![vec![copy("/a/a", &inner)]],
-    )]);
+    let agent = ScriptedAgent::new(vec![server_run(1, &seed, vec![vec![copy("/a/a", &inner)]])]);
     let state = tokio::spawn(async move {
         let result = client_run(&agent, &StateWatcher::default())
             .await
