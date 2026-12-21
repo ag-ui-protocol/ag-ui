@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -14,6 +15,7 @@ import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertTrue
 
 /**
  * The copies of one client run may write at most 16 MiB (16,777,216 bytes, a literal here, so a
@@ -74,5 +76,45 @@ class StateDeltaCopySizeBudgetTest {
         assertEquals(listOf(sizeBudgetMessage), applied.errors.map { it.message })
         assertEquals(2, applied.states.size)
         assertEquals((listOf("s", "n") + (1..16).map { "c$it" }).toSet(), applied.states.last().jsonObject.keys)
+    }
+
+    @Test
+    fun theCostOfACopyIsItsEstimatedSerializedSize() {
+        // {"k":[true,null,1,"é"]}: object 2 + key "k" (1 + 3) + array (2 + 4+1 + 4+1 + 8+1 + (2+2)+1).
+        val value = buildJsonObject {
+            put("k", JsonArray(listOf(JsonPrimitive(true), JsonNull, JsonPrimitive(1), JsonPrimitive("é"))))
+        }
+        assertEquals(32L, estimatedCopyBytes(value, limit = MAX_COPY_BYTES))
+        // A character outside the BMP is 4 bytes of UTF-8 (one surrogate pair in a Kotlin String).
+        assertEquals(6L, estimatedCopyBytes(JsonPrimitive("😀"), limit = MAX_COPY_BYTES))
+        assertEquals(4L, estimatedCopyBytes(JsonPrimitive(false), limit = MAX_COPY_BYTES))
+        assertEquals(16_777_216L, MAX_COPY_BYTES)
+    }
+
+    @Test
+    fun theEstimateStopsOnceItPassesTheLimit() {
+        // 2^40 leaves through shared subtrees: a full walk would never end.
+        var huge: JsonElement = JsonPrimitive(0)
+        repeat(40) { huge = JsonArray(listOf(huge, huge)) }
+
+        val cost = estimatedCopyBytes(huge, limit = 1_000)
+
+        assertTrue(cost > 1_000)
+        assertTrue(cost < 2_000, "the walk went $cost bytes past a limit of 1000")
+        // A long string stops counting too.
+        assertTrue(estimatedCopyBytes(mebibyteString, limit = 10) in 11L..100L)
+    }
+
+    @Test
+    fun aRefusedCopySpendsTheRestOfTheSizeBudget() = runTest {
+        val applied = applyInOneStream(
+            seed,
+            delta((1..17).map { copy("/s", "/c$it") }),
+            // A copied number would fit in what the refused delta left, but the refusal spent it.
+            delta(listOf(copy("/n", "/m")))
+        )
+
+        assertEquals(listOf(sizeBudgetMessage, sizeBudgetMessage), applied.errors.map { it.message })
+        assertEquals(0, applied.states.size)
     }
 }
