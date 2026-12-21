@@ -89,11 +89,22 @@ export function langGraphInterruptsToAGUI(
  * is a no-op.)
  */
 export function isLegacyCommandResume(input: RunAgentInput): boolean {
-  const legacyResume = (input.forwardedProps as Record<string, any> | undefined)
-    ?.command?.resume;
   const hasAguiResume =
     Array.isArray(input.resume) && input.resume.length > 0;
-  return legacyResume !== undefined && !hasAguiResume;
+  return (
+    legacyCommandResume(input.forwardedProps) !== undefined && !hasAguiResume
+  );
+}
+
+/**
+ * The value of a legacy `forwardedProps.command.resume`, or `undefined` when
+ * there is none. A null resume counts as no resume, as in the Python adapter
+ * (#1743); falsy values such as `false`, `0` and `""` are still resumes. Every
+ * check for a legacy resume goes through here so they cannot disagree.
+ */
+export function legacyCommandResume(forwardedProps: unknown): unknown {
+  const command = (forwardedProps as Record<string, any> | undefined)?.command;
+  return command?.resume ?? undefined;
 }
 
 /**

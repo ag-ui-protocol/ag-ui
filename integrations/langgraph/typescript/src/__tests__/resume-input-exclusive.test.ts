@@ -3,15 +3,17 @@
  * must send `command` with a null `input`.
  *
  * `input` ("start a run with this state") and `command` ("resume the paused
- * run with this value") are mutually exclusive server-side; Aegra rejects the
- * pair with HTTP 422. The Python adapter is already exclusive -- in
+ * run with this value") contradict each other, and some servers (Aegra)
+ * reject the pair with HTTP 422. The Python adapter never sends both -- in
  * `prepare_stream` a resume builds `Command(resume=...)` and never calls
  * `get_stream_payload_input` (ag_ui_langgraph/agent.py). These tests pin the
- * same behavior for TypeScript, and pin the non-resume paths so the fix does
- * not change what a normal start / continue sends.
+ * same behavior for TypeScript, pin the non-resume paths so the fix does not
+ * change what a normal start / continue sends, and pin that a null legacy
+ * resume counts as no resume, as in Python (#1743).
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { LangGraphAgent } from "../agent";
+import { isLegacyCommandResume } from "../interrupts";
 
 function buildAgent(
   opts: { tasks?: any[]; nodeName?: string; history?: any[] } = {},
@@ -119,7 +121,7 @@ function baseInput() {
   };
 }
 
-describe("#2173: resume sends command without input", () => {
+describe("#2173: a resume sends command with a null input", () => {
   let warn: any;
 
   beforeEach(() => {
@@ -228,7 +230,58 @@ describe("#2173: resume sends command without input", () => {
     expect(streamCalls).toHaveLength(1);
     const payload = streamCalls[0];
     expect(payload.command).toBeUndefined();
+    expect(payload.input).not.toBeNull();
     expect(Array.isArray(payload.input.messages)).toBe(true);
     expect(payload.input.messages.length).toBeGreaterThan(0);
+    expect(warn).not.toHaveBeenCalledWith(
+      expect.stringContaining("forwardedProps.command.resume is deprecated"),
+    );
+  });
+
+  it("does not resume an open interrupt with a null legacy resume (#1743)", async () => {
+    const { agent, streamCalls } = buildAgent({ tasks: INTERRUPT_TASKS });
+
+    await agent.prepareStream(
+      {
+        ...baseInput(),
+        forwardedProps: { command: { resume: null } },
+      } as any,
+      STREAM_MODE as any,
+    );
+
+    // The open interrupt is surfaced again instead of being answered with null.
+    expect(streamCalls).toHaveLength(0);
+  });
+
+  it("still treats a falsy non-null legacy resume as a resume", async () => {
+    const { agent, streamCalls } = buildAgent({
+      tasks: INTERRUPT_TASKS,
+      nodeName: "ask_human",
+    });
+
+    await agent.prepareStream(
+      {
+        ...baseInput(),
+        forwardedProps: { command: { resume: false } },
+      } as any,
+      STREAM_MODE as any,
+    );
+
+    expect(streamCalls).toHaveLength(1);
+    expect(streamCalls[0].command).toEqual({ resume: false });
+    expect(streamCalls[0].input).toBeNull();
+  });
+
+  it("isLegacyCommandResume agrees that a null resume is no resume", () => {
+    const legacy = (resume: unknown) =>
+      isLegacyCommandResume({
+        ...baseInput(),
+        forwardedProps: { command: { resume } },
+      } as any);
+
+    expect(legacy(null)).toBe(false);
+    expect(legacy(undefined)).toBe(false);
+    expect(legacy(false)).toBe(true);
+    expect(legacy({ time: "3pm" })).toBe(true);
   });
 });
