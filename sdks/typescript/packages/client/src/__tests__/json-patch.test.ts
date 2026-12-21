@@ -214,6 +214,33 @@ describe("applyPatchWithinCopyBudget", () => {
     );
   });
 
+  it("spends both limits when a copy is refused for its size", () => {
+    // Were the value limit left as it was, every later copy of the run would
+    // first count the values of its source (up to 1,000,000) before the spent
+    // byte limit refused it.
+    const budget = createCopyBudget();
+    const document = { s: "x".repeat(MAX_COPY_BYTES), big: arraySeed(100_000).a };
+
+    expect(() => applyPatchWithinCopyBudget(document, [copy("/s", "/t")], budget)).toThrow(
+      "JSON Patch copy size budget exceeded",
+    );
+    expect(budget).toEqual({ remaining: 0, remainingBytes: 0 });
+    // The later copy is refused before any of its values are counted.
+    expect(() => applyPatchWithinCopyBudget(document, [copy("/big", "/x")], budget)).toThrow(
+      "copies more than the 0 JSON values left",
+    );
+  });
+
+  it("spends both limits when a copy is refused for its values", () => {
+    const budget = createCopyBudget();
+    const tooBig = arraySeed(1_000_000);
+
+    expect(() => applyPatchWithinCopyBudget(tooBig, [copy("/a", "/b")], budget)).toThrow(
+      "copy budget",
+    );
+    expect(budget).toEqual({ remaining: 0, remainingBytes: 0 });
+  });
+
   it("rejects copies that grow the document without copying an ancestor of their path", () => {
     expect(() =>
       applyPatchWithinCopyBudget({ a: {}, c: {} }, alternatingCopies(14), createCopyBudget()),
