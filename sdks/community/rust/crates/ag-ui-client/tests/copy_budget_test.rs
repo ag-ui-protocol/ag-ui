@@ -4,136 +4,30 @@
 //! state: without the budget, a delta of about 30 such copies (1.2 KB) builds
 //! billions of values. The patches below stay near the budget, so that a
 //! client without it builds a few million values at most.
+//!
+//! The copies of a run may also write at most 16 MiB (MAX_COPY_BYTES), as
+//! estimated serialized JSON: a value count alone lets a few copies of one
+//! long string write gigabytes.
+
+mod common;
 
 use ag_ui_client::agent::{AgentError, RunAgentResult};
 use ag_ui_client::core::JsonValue;
-use ag_ui_client::core::event::Event;
-use ag_ui_client::core::types::RunAgentInput;
-use ag_ui_client::subscriber::{AgentSubscriber, AgentSubscriberParams};
-use ag_ui_client::{Agent, RunAgentParams};
-use async_trait::async_trait;
-use futures::stream::{self, BoxStream, StreamExt};
+use common::{
+    ScriptedAgent, StateWatcher, client_run, copy, expect_patch_error, json_values, server_run,
+};
 use serde_json::json;
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
 
 /// Why a delta whose copies go past the budget fails. The budget is written
 /// out, so a changed budget fails here.
 const PAST_THE_BUDGET: &str =
     "the copy would take the run past its copy budget of 1000000 JSON values";
 
-const THREAD_ID: &str = "8c7e1f2a-0000-4000-8000-000000000000";
+/// Why a delta whose copies go past the size budget fails.
+const PAST_THE_SIZE_BUDGET: &str = "JSON Patch copy size budget exceeded";
 
-/// An agent whose runs replay scripted events: one script per run, in order.
-struct ScriptedAgent {
-    scripts: Mutex<VecDeque<Vec<Event>>>,
-}
-
-impl ScriptedAgent {
-    fn new(scripts: Vec<Vec<Event>>) -> Self {
-        Self {
-            scripts: Mutex::new(scripts.into()),
-        }
-    }
-}
-
-#[async_trait]
-impl Agent for ScriptedAgent {
-    async fn run(
-        &self,
-        _input: &RunAgentInput,
-    ) -> Result<BoxStream<'async_trait, Result<Event, AgentError>>, AgentError> {
-        let events = self
-            .scripts
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("a script for every run");
-        Ok(stream::iter(events.into_iter().map(Ok)).boxed())
-    }
-}
-
-/// Keeps the last state that a run showed its subscribers.
-#[derive(Clone, Default)]
-struct StateWatcher {
-    last: Arc<Mutex<JsonValue>>,
-}
-
-#[async_trait]
-impl AgentSubscriber for StateWatcher {
-    async fn on_state_changed(
-        &self,
-        params: AgentSubscriberParams<'async_trait, JsonValue, JsonValue>,
-    ) -> Result<(), AgentError> {
-        *self.last.lock().unwrap() = params.state.clone();
-        Ok(())
-    }
-}
-
-impl StateWatcher {
-    /// Checks that the state is `expected`: the state from before a rejected
-    /// delta, which must leave it unchanged.
-    fn expect_state(&self, expected: &JsonValue) {
-        let last = self.last.lock().unwrap();
-        // Not assert_eq!, which would print a state that grew.
-        assert!(
-            *last == *expected,
-            "the state changed: it has {} JSON values, not {}",
-            json_values(&last),
-            json_values(expected)
-        );
-    }
-}
-
-/// Number of JSON values in `value`, itself included, counted without recursion.
-fn json_values(value: &JsonValue) -> usize {
-    let mut count = 0;
-    let mut pending = vec![value];
-    while let Some(value) = pending.pop() {
-        count += 1;
-        match value {
-            JsonValue::Array(items) => pending.extend(items),
-            JsonValue::Object(members) => pending.extend(members.values()),
-            _ => {}
-        }
-    }
-    count
-}
-
-fn event(json: JsonValue) -> Event {
-    serde_json::from_value(json).expect("a valid event")
-}
-
-/// The events of one server run: RUN_STARTED, a STATE_SNAPSHOT of `snapshot`,
-/// a STATE_DELTA for each of `deltas`, and RUN_FINISHED.
-fn server_run(run: u8, snapshot: &JsonValue, deltas: Vec<Vec<JsonValue>>) -> Vec<Event> {
-    let run_id = format!("8c7e1f2a-0000-4000-8000-0000000000{run:02}");
-    let mut events = vec![
-        event(json!({"type": "RUN_STARTED", "threadId": THREAD_ID, "runId": run_id})),
-        event(json!({"type": "STATE_SNAPSHOT", "snapshot": snapshot})),
-    ];
-    for delta in deltas {
-        events.push(event(json!({"type": "STATE_DELTA", "delta": delta})));
-    }
-    events.push(event(
-        json!({"type": "RUN_FINISHED", "threadId": THREAD_ID, "runId": run_id}),
-    ));
-    events
-}
-
-fn copy(from: &str, path: &str) -> JsonValue {
-    json!({"op": "copy", "from": from, "path": path})
-}
-
-/// One client run of `agent`.
-async fn client_run(
-    agent: &ScriptedAgent,
-    watcher: &StateWatcher,
-) -> Result<RunAgentResult<JsonValue>, AgentError> {
-    agent
-        .run_agent(&RunAgentParams::new(), (watcher.clone(),))
-        .await
-}
+/// 16 MiB, written out, so a changed budget fails here.
+const MAX_COPY_BYTES: usize = 16_777_216;
 
 /// Checks that a run failed at the copy at index `operation` of a delta, which
 /// writes to `path`, because it would have gone past the copy budget.
@@ -142,19 +36,22 @@ fn expect_past_the_budget(
     operation: usize,
     path: &str,
 ) {
-    match result {
-        Err(AgentError::Execution { message }) => assert_eq!(
-            message,
-            format!(
-                "Failed to apply state patch: operation '/{operation}' failed at path '{path}': {PAST_THE_BUDGET}"
-            )
-        ),
-        Err(error) => panic!("the run failed with another error: {error}"),
-        Ok(result) => panic!(
-            "the run succeeded: no delta was rejected for its copies, and the state has {} JSON values",
-            json_values(&result.new_state)
-        ),
-    }
+    expect_patch_error(
+        result,
+        &format!("operation '/{operation}' failed at path '{path}': {PAST_THE_BUDGET}"),
+    );
+}
+
+/// Checks that a run failed at the copy at index `operation` of a delta
+/// because it would have gone past the copy size budget.
+fn expect_past_the_size_budget(
+    result: Result<RunAgentResult<JsonValue>, AgentError>,
+    operation: usize,
+) {
+    expect_patch_error(
+        result,
+        &format!("operation '/{operation}' failed: {PAST_THE_SIZE_BUDGET}"),
+    );
 }
 
 /// Each copy of the root ("from": "") into a new member doubles the state. From
@@ -263,6 +160,79 @@ async fn the_copy_budget_starts_over_only_when_the_client_starts_a_run() {
     );
 }
 
+/// A string whose copy costs `bytes` of the size budget: its UTF-8 length
+/// plus 2 for the quotes.
+fn string_costing(bytes: usize) -> JsonValue {
+    JsonValue::String("x".repeat(bytes - 2))
+}
+
+/// Copies of one long string write little against the value budget (one value
+/// each) but much memory. "/s" costs 1,000,002 bytes: 16 copies fit in the
+/// 16 MiB size budget, and the 17th does not. Without the size budget, the 20
+/// copies (under 1 KB of delta) build a state of 21 MB.
+#[tokio::test]
+async fn copies_of_a_long_string_fail_at_the_copy_size_budget() {
+    let seed = json!({"s": string_costing(1_000_002)});
+    let copies = (0..20).map(|i| copy("/s", &format!("/c{i}"))).collect();
+    let agent = ScriptedAgent::new(vec![server_run(1, &seed, vec![copies])]);
+    let watcher = StateWatcher::default();
+
+    expect_past_the_size_budget(client_run(&agent, &watcher).await, 16);
+    watcher.expect_state(&seed);
+}
+
+/// 16 copies of a string that costs 1/16 of the budget write exactly
+/// MAX_COPY_BYTES, which is allowed. The next delta, in the same run, copies
+/// one number (8 bytes) and is past it: the size budget carries over from one
+/// event to the next.
+#[tokio::test]
+async fn the_deltas_of_a_run_share_one_copy_size_budget() {
+    let s = string_costing(MAX_COPY_BYTES / 16);
+    let seed = json!({"s": s, "n": 1});
+    let copies: Vec<JsonValue> = (0..16).map(|i| copy("/s", &format!("/c{i}"))).collect();
+    let agent = ScriptedAgent::new(vec![server_run(
+        1,
+        &seed,
+        vec![copies, vec![copy("/n", "/m")]],
+    )]);
+    let watcher = StateWatcher::default();
+
+    expect_past_the_size_budget(client_run(&agent, &watcher).await, 0);
+    let mut expected = seed.clone();
+    for i in 0..16 {
+        expected[format!("c{i}")] = s.clone();
+    }
+    // The first delta, which wrote exactly the budget, stays applied.
+    watcher.expect_state(&expected);
+}
+
+/// Each server run copies a string that costs 1/16 of the budget 10 times,
+/// more than half of the size budget.
+#[tokio::test]
+async fn the_copy_size_budget_starts_over_only_when_the_client_starts_a_run() {
+    let seed = json!({"s": string_costing(MAX_COPY_BYTES / 16)});
+    let server_run = |run| {
+        let copies = (0..10).map(|i| copy("/s", &format!("/c{i}"))).collect();
+        server_run(run, &seed, vec![copies])
+    };
+    let agent = ScriptedAgent::new(vec![
+        // A RUN_STARTED from the server does not start a new size budget:
+        // the second server run fails at its 7th copy.
+        [server_run(1), server_run(2)].concat(),
+        // A new client run does.
+        server_run(3),
+    ]);
+    let watcher = StateWatcher::default();
+
+    expect_past_the_size_budget(client_run(&agent, &watcher).await, 6);
+    watcher.expect_state(&seed);
+
+    let result = client_run(&agent, &watcher)
+        .await
+        .expect("a new client run has a new copy size budget");
+    assert_eq!(json_values(&result.new_state), 12);
+}
+
 /// Every other failure keeps the error of the json-patch crate, with the index
 /// of the operation in the whole delta, and leaves the state unchanged.
 #[tokio::test]
@@ -293,12 +263,7 @@ async fn other_patch_failures_keep_their_errors() {
         let agent = ScriptedAgent::new(vec![server_run(1, &seed, vec![delta])]);
         let watcher = StateWatcher::default();
 
-        match client_run(&agent, &watcher).await {
-            Err(AgentError::Execution { message }) => {
-                assert_eq!(message, format!("Failed to apply state patch: {error}"))
-            }
-            other => panic!("expected the patch to fail with {error:?}, got {other:?}"),
-        }
+        expect_patch_error(client_run(&agent, &watcher).await, error);
         watcher.expect_state(&seed);
     }
 }
