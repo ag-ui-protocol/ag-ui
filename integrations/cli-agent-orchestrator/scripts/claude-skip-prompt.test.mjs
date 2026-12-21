@@ -357,6 +357,36 @@ describe("two demos", () => {
     handover(rec, rec2());
     assert.equal(JSON.parse(fs.readFileSync(rec2(), "utf8")).raw, "true");
   });
+  it("a demo on another settings file gets nothing and is reported as such", () => {
+    const otherDir = path.join(path.dirname(settings), "home-b");
+    fs.mkdirSync(otherDir);
+    const otherSettings = path.join(otherDir, "settings.json");
+    write(JSON.stringify({ model: "haiku" }));
+    record(settings, rec); // demo A: no-key
+    fs.writeFileSync(otherSettings, `{"${KEY}": true}`);
+    record(otherSettings, rec2()); // demo B on another file: true, where the old code would overwrite it
+    const other = fs.readFileSync(rec2(), "utf8");
+    assert.deepEqual(handover(rec, rec2()), { ok: true, otherFile: true });
+    assert.equal(fs.readFileSync(rec2(), "utf8"), other);
+    fs.rmSync(otherSettings); // a missing other file is still another file
+    assert.deepEqual(handover(rec, rec2()), { ok: true, otherFile: true });
+  });
+  it("two spellings of the same file, through a symlink, count as the same file", () => {
+    const link = path.join(root, `home-link${n}`);
+    fs.symlinkSync(path.dirname(settings), link);
+    record(path.join(link, "settings.json"), rec); // demo 1: no file, recorded through the link
+    caoWrites();
+    record(settings, rec2()); // demo 2 sees the key true
+    assert.deepEqual(handover(rec, rec2()), { ok: true });
+    assert.equal(JSON.parse(fs.readFileSync(rec2(), "utf8")).state, "no-file");
+  });
+  it("a record without a path is not one this script wrote", () => {
+    record(settings, rec);
+    fs.writeFileSync(rec2(), JSON.stringify({ state: "no-key" }));
+    const r = handover(rec, rec2());
+    assert.equal(r.ok, false);
+    assert.match(r.message, /the other demo's record is not one this script wrote/);
+  });
 });
 
 describe("the command line", () => {
@@ -395,6 +425,17 @@ describe("the command line", () => {
     assert.match(r.stdout, /cannot read the other demo's record \(ENOENT\)/);
     fs.copyFileSync(rec, path.join(path.dirname(settings), "same.json"));
     assert.equal(run("handover", rec, path.join(path.dirname(settings), "same.json")).status, 0);
+  });
+  it("handover exits 4 and writes nothing when the other record is for another settings file", () => {
+    write("{}");
+    record(settings, rec);
+    const other = path.join(path.dirname(settings), "other.json");
+    fs.writeFileSync(other, JSON.stringify({ path: path.join(root, "elsewhere", "settings.json"), state: "value", raw: "true" }));
+    const before = fs.readFileSync(other, "utf8");
+    const r = run("handover", rec, other);
+    assert.equal(r.status, 4);
+    assert.equal(r.stdout, "");
+    assert.equal(fs.readFileSync(other, "utf8"), before);
   });
   it("works when it is started through a symlink to its directory", () => {
     const link = path.join(root, `link${n}`);
