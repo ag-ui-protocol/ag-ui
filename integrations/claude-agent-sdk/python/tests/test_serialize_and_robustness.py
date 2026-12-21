@@ -1,18 +1,19 @@
 """Tests for the run-admission serialization + robustness hardening.
 
-These cover four changes (see the reviewed Notion proposal):
+These cover four changes:
 
   Fix 1 — SERIALIZE concurrent same-thread run() invocations behind a dedicated
           per-thread run-admission lock (``_run_locks``), held from admission
           (before ``worker.query()`` / before ``RUN_STARTED``) through
           ``RUN_FINISHED`` and released on EVERY exit path. Different thread_ids
           stay concurrent.
-  Fix 2 — ``query_timeout_seconds`` defaults to a generous 300s (was None →
-          unbounded hang on a dead/slow worker), still overridable.
+  Fix 2 — a worker that never answers ends the run with RUN_ERROR once
+          ``query_timeout_seconds`` (off by default; validated at construction)
+          runs out, instead of hanging.
   Fix 3 — worker-death fan-out: ``SessionWorker`` signals a terminal
           WorkerError + None sentinel to ALL in-flight output queues on fatal
           worker death, so a queued/peer consumer cannot hang.
-  Fix 4 — ``_per_thread_result`` is per-run, keyed by (thread_id, run_id), so a
+  Fix 4 — ``_per_run_result`` is per-run, keyed by (thread_id, run_id), so a
           run's RUN_FINISHED.result reflects its OWN ResultMessage.
 
 The dedicated ``_run_locks`` MUST be distinct from ``_state_locks`` (which is
@@ -588,25 +589,31 @@ class TestSerializeSameThread:
         await adapter.shutdown()
 
 
-class TestQueryTimeoutDefault:
-    def test_default_query_timeout_is_non_none(self):
-        # Fix 2: constructed with no query_timeout_seconds → a non-None default
-        # (300s) so a dead/slow worker cannot hang a run forever.
-        adapter = ClaudeAgentAdapter(name="t")
-        assert adapter._query_timeout_seconds is not None
-        assert adapter._query_timeout_seconds == 300
+class TestQueryTimeout:
+    def test_default_is_no_cap(self):
+        # No cap by default, so a long tool call is never cut by the adapter.
+        assert ClaudeAgentAdapter(name="t")._query_timeout_seconds is None
 
-    def test_query_timeout_override_still_honored(self):
-        adapter = ClaudeAgentAdapter(name="t", query_timeout_seconds=12.0)
-        assert adapter._query_timeout_seconds == 12.0
-        # Explicit None still disables it.
-        adapter2 = ClaudeAgentAdapter(name="t", query_timeout_seconds=None)
-        assert adapter2._query_timeout_seconds is None
+    def test_override_honored_and_zero_means_no_cap(self):
+        assert ClaudeAgentAdapter(name="t", query_timeout_seconds=12.0)._query_timeout_seconds == 12.0
+        assert ClaudeAgentAdapter(name="t", query_timeout_seconds=300)._query_timeout_seconds == 300
+        assert ClaudeAgentAdapter(name="t", query_timeout_seconds=None)._query_timeout_seconds is None
+        assert ClaudeAgentAdapter(name="t", query_timeout_seconds=0)._query_timeout_seconds is None
+        assert ClaudeAgentAdapter(name="t", query_timeout_seconds=2_147_483.647)._query_timeout_seconds == 2_147_483.647
+
+    @pytest.mark.parametrize("bad", [
+        -1, -0.001, float("nan"), float("inf"), float("-inf"), True, False,
+        "5", [5], 2_147_483.648, 10**400,
+    ])
+    def test_bad_value_rejected_at_construction(self, bad):
+        with pytest.raises(ValueError, match="query_timeout_seconds"):
+            ClaudeAgentAdapter(name="t", query_timeout_seconds=bad)
 
     @pytest.mark.asyncio
     async def test_unresponsive_worker_times_out_not_hang(self, make_input, monkeypatch):
         # A worker that never yields must surface RUN_ERROR (timeout), not hang.
-        # Use a short override to keep the test fast.
+        # The default is no cap, under which this worker would hang forever, so
+        # the test sets a short one.
         class _HangingWorker:
             def __init__(self, *a, **kw):
                 pass
@@ -631,12 +638,14 @@ class TestQueryTimeoutDefault:
         monkeypatch.setattr("ag_ui_claude_sdk.adapter.SessionWorker", _HangingWorker)
         inp = make_input(thread_id="slow", run_id="r1",
                          messages=[{"id": "1", "role": "user", "content": "hi"}])
-        events = await asyncio.wait_for(_drive(adapter, inp), timeout=5.0)
+        try:
+            events = await asyncio.wait_for(_drive(adapter, inp), timeout=5.0)
+        finally:
+            await adapter.shutdown()
         types = _types(events)
-        assert EventType.RUN_ERROR in types
         assert EventType.RUN_FINISHED not in types
-
-        await adapter.shutdown()
+        errors = [e for e in events if e.type == EventType.RUN_ERROR]
+        assert [e.message for e in errors] == ["Query timed out after 0.05s"]
 
 
 class TestPerRunResult:

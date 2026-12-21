@@ -1,6 +1,7 @@
 import { NativeChildRecovery } from "./native-recovery";
 import { startLoopbackMcp } from "./loopback-mcp";
 import { resolveHeartbeatIntervalMs, withHeartbeat } from "./heartbeat";
+import { validateQueryTimeoutMs } from "./config";
 import {
   RecoveryRun,
   clearStaleChildren,
@@ -130,6 +131,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
     this.heartbeatIntervalMs = resolveHeartbeatIntervalMs(
       config.heartbeatIntervalMs,
     );
+    validateQueryTimeoutMs(config.queryTimeoutMs);
   }
 
   private evictSessions(): void {

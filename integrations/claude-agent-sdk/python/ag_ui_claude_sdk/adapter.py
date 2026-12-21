@@ -69,6 +69,7 @@ from .handlers import (
 )
 from .session import SessionWorker
 from .heartbeat import resolve_heartbeat_interval, with_heartbeat
+from .config import resolve_query_timeout
 from .loopback_mcp import LoopbackMcpServer
 from .utils import recovery_user_messages
 from .recovery import unresolved_tool_uses, historical_tool_results, SessionBinding, RecoveryRun, clear_stale_children
@@ -99,7 +100,7 @@ class ClaudeAgentAdapter:
         description: str = "",
         max_workers: int = 1000,
         worker_ttl_seconds: float = 1800,   # 30 min
-        query_timeout_seconds: Optional[float] = 300,   # 5 min; bounds a hung/slow worker
+        query_timeout_seconds: Optional[float] = None,   # None or 0: no cap
         *,
         session_binding_store=None,
         resolve_profile=None,
@@ -127,7 +128,10 @@ class ClaudeAgentAdapter:
         self._run_guidance = run_guidance
         self._max_workers = max_workers
         self._worker_ttl_seconds = worker_ttl_seconds
-        self._query_timeout_seconds = query_timeout_seconds
+        # None (the default) or 0: no cap, so a long tool call is never cut;
+        # heartbeats keep the quiet run's connection alive. Validated here so
+        # a bad value fails at construction.
+        self._query_timeout_seconds = resolve_query_timeout(query_timeout_seconds)
         # thread_id -> {"worker": SessionWorker, "last_used": datetime, "active": bool, "active_runs": int}
         self._workers: Dict[str, Dict] = {}
         self._state_locks: Dict[str, asyncio.Lock] = {}

@@ -62,8 +62,13 @@ export type ClaudeAgentAdapterConfig = AgentConfig &
     sessionRecovery?: import("./recovery").SessionRecoveryConfig;
     /** TTL in ms for idle sessions. Default: 30 minutes */
     sessionTtlMs?: number;
-    /** Timeout in ms for query() calls. Default: undefined (no timeout) */
-    queryTimeoutMs?: number;
+    /**
+     * Timeout in ms for query() calls. Default: undefined (no timeout).
+     * `null` and `0` also mean no timeout. Otherwise a number of ms from 0 to
+     * 2147483647; the constructor throws on anything else (negative, NaN,
+     * Infinity, larger, or not a number).
+     */
+    queryTimeoutMs?: number | null;
     /**
      * Quiet time in ms in an open run before a keepalive `CUSTOM` event
      * (`HEARTBEAT_EVENT_NAME`) is sent, so hosts and proxies do not cut a run

@@ -35,6 +35,27 @@ export const ALLOWED_FORWARDED_PROPS = new Set<string>([
   "betas", // Beta feature flags
 ]);
 
+/** The largest `queryTimeoutMs`: the largest delay `setTimeout` honours. */
+const MAX_QUERY_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * Validate `queryTimeoutMs`: `undefined`, `null` or `0` mean no timeout;
+ * anything else must be a finite number of ms from 0 to 2147483647 (a larger
+ * delay would make `setTimeout` fire after 1 ms). Throws on a bad value.
+ */
+export function validateQueryTimeoutMs(ms: unknown): void {
+  if (ms === undefined || ms === null) return;
+  if (
+    typeof ms !== "number" ||
+    !Number.isFinite(ms) ||
+    ms < 0 ||
+    ms > MAX_QUERY_TIMEOUT_MS
+  )
+    throw new Error(
+      `queryTimeoutMs must be undefined, null, 0 (no timeout) or a number of milliseconds up to ${MAX_QUERY_TIMEOUT_MS}; got ${String(ms)}`,
+    );
+}
+
 /** Special tool name for state management */
 export const STATE_MANAGEMENT_TOOL_NAME = "ag_ui_update_state";
 
