@@ -25,6 +25,7 @@ import {
   MessageAddedEvent,
   SessionManager,
   Message as StrandsMessage,
+  type ContentBlock,
   type ModelStreamEvent,
   type Plugin,
 } from "@strands-agents/sdk";
@@ -327,6 +328,44 @@ describe("messageIds on native messages", () => {
     ]);
   });
 
+  it("records the id on a prompt with an unnamed attachment", async () => {
+    const custom: unknown[] = [];
+    const plugin: Plugin = {
+      name: "record-custom",
+      initAgent(agent) {
+        agent.addHook(MessageAddedEvent, ({ message }) => {
+          if (message.role === "user") custom.push(message.metadata?.custom);
+        });
+      },
+    };
+    const { agent } = appendingAgent([modelTurn.text("A cat.")], {
+      plugins: [plugin],
+    });
+    const withImage = {
+      id: "u1",
+      role: "user",
+      content: [
+        { type: "text", text: "what is this?" },
+        {
+          type: "image",
+          source: {
+            type: "data",
+            value: PNG.toString("base64"),
+            mimeType: "image/png",
+          },
+        },
+      ] as InputContent[],
+    } as Message;
+
+    const events = await collect(
+      agent,
+      minimalRunInput({ messages: [withImage] }),
+    );
+
+    expectNoRunError(events);
+    expect(custom).toEqual([{ "ag-ui": { messageIds: ["u1"] } }]);
+  });
+
   it("keeps the client's attachment filenames beside the id", async () => {
     const custom: unknown[] = [];
     const plugin: Plugin = {
@@ -520,11 +559,19 @@ describe("AguiMessageIds", () => {
     expect(messageIdsOf(message)).toEqual(["a"]);
   });
 
-  it("leaves the prompt's metadata alone without a prompt id", () => {
-    const metadata = { custom: { app: { note: "kept" } } };
+  it("leaves the prompt alone without a prompt id", () => {
+    expect(new AguiMessageIds().addPromptIdTo("hello")).toBe("hello");
+  });
 
-    expect(new AguiMessageIds().addPromptIdTo(metadata)).toBe(metadata);
-    expect(new AguiMessageIds().addPromptIdTo(undefined)).toBeUndefined();
+  it("leaves a prompt alone that Strands would add no message for", () => {
+    const messageIds = new AguiMessageIds();
+    messageIds.setPromptId("u1");
+    const empty: ContentBlock[] = [];
+    const malformed = { text: "not content" };
+
+    expect(messageIds.addPromptIdTo(empty)).toBe(empty);
+    expect(messageIds.addPromptIdTo(malformed)).toBe(malformed);
+    expect(messageIds.addPromptIdTo(undefined)).toBeUndefined();
   });
 });
 

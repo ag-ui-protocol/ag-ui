@@ -4020,23 +4020,22 @@ export class StrandsAgent {
         );
       }
 
-      // The prompt goes in as a whole user message when there is something to
-      // record on it, so it rides on the message's metadata into the session
-      // store and reaches `MessageAddedEvent` hooks: the client's filenames,
-      // and the id of the client message it was built from.
-      if (!resumeSubmitted && invokeArgs !== undefined) {
-        const content =
-          typeof invokeArgs === "string"
-            ? [new TextBlock(invokeArgs)]
-            : (invokeArgs as ContentBlock[]);
-        const attachments = attachmentMetadata(content, promptFilenames);
-        const metadata = messageIds.addPromptIdTo(attachments);
+      // A named attachment goes in as a whole user message, so the filenames
+      // ride on its metadata into the session store.
+      if (
+        !resumeSubmitted &&
+        promptFilenames.length > 0 &&
+        Array.isArray(invokeArgs)
+      ) {
+        const content = invokeArgs as ContentBlock[];
+        const metadata = attachmentMetadata(content, promptFilenames);
         if (metadata) {
           invokeArgs = [
             new StrandsMessage({ role: "user", content, metadata }),
           ];
         }
       }
+      if (!resumeSubmitted) invokeArgs = messageIds.addPromptIdTo(invokeArgs);
 
       // AbortController wired into Strands's `cancelSignal` so that abandoning
       // the outer generator (HTTP client disconnect) stops the underlying
