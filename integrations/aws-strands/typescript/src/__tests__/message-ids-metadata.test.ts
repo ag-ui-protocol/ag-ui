@@ -20,9 +20,11 @@ import { tmpdir } from "os";
 import { join } from "path";
 import {
   AfterModelCallEvent,
+  BedrockModel,
   FileStorage,
   MessageAddedEvent,
   SessionManager,
+  type Message as StrandsMessage,
   type ModelStreamEvent,
   type Plugin,
 } from "@strands-agents/sdk";
@@ -56,7 +58,7 @@ function recordAdded(): { added: Added[]; plugin: Plugin } {
   const added: Added[] = [];
   const plugin: Plugin = {
     name: "record-added",
-    initAgent: (agent) => {
+    initAgent(agent) {
       agent.addHook(MessageAddedEvent, ({ message }) => {
         added.push({ role: message.role, messageIds: messageIdsOf(message) });
       });
@@ -98,6 +100,8 @@ function appendingAgent(
 function question(id: string, content = "where is my parcel?"): Message {
   return { id, role: "user", content } as Message;
 }
+
+const PNG = Buffer.from("\x89PNG\r\n\x1a\n-cat", "latin1");
 
 /** One assistant message streaming text, a tool call, then text again. */
 const TEXT_TOOL_TEXT = [
@@ -146,7 +150,7 @@ class FailsAfterText extends ScriptedModel {
 /** A plugin retrying a failed model call once. */
 const retryOnce: Plugin = {
   name: "retry-once",
-  initAgent: (agent) => {
+  initAgent(agent) {
     agent.addHook(AfterModelCallEvent, (event) => {
       if (event.error && event.attemptCount === 1) event.retry = true;
     });
@@ -327,7 +331,7 @@ describe("messageIds on native messages", () => {
     const custom: unknown[] = [];
     const plugin: Plugin = {
       name: "record-custom",
-      initAgent: (agent) => {
+      initAgent(agent) {
         agent.addHook(MessageAddedEvent, ({ message }) => {
           if (message.role === "user") custom.push(message.metadata?.custom);
         });
@@ -336,7 +340,6 @@ describe("messageIds on native messages", () => {
     const { agent } = appendingAgent([modelTurn.text("A cat.")], {
       plugins: [plugin],
     });
-    const png = Buffer.from("\x89PNG\r\n\x1a\n-cat", "latin1");
     const withImage = {
       id: "u1",
       role: "user",
@@ -346,7 +349,7 @@ describe("messageIds on native messages", () => {
           type: "image",
           source: {
             type: "data",
-            value: png.toString("base64"),
+            value: PNG.toString("base64"),
             mimeType: "image/png",
           },
           metadata: { filename: "cat.png" },
@@ -369,50 +372,129 @@ describe("messageIds on native messages", () => {
       },
     ]);
   });
+});
 
-  it("persists the ids with each message, turn after turn", async () => {
-    const dir = storageDir();
-    const { agent } = realStrandsAgent(
-      [modelTurn.text("At the depot."), modelTurn.text("Tomorrow.")],
-      {
-        config: {
-          sessionManagerProvider: () =>
-            new SessionManager({
-              sessionId: "message-ids-session",
-              storage: { snapshot: new FileStorage(dir) },
-            }),
-        },
+type Storage = () => ConstructorParameters<typeof SessionManager>[0]["storage"];
+
+const legacyStorage =
+  (dir: string): Storage =>
+  () => ({ snapshot: new FileStorage(dir) });
+
+/**
+ * The unified `Storage` backend newer SDKs ship, or undefined where the
+ * installed SDK predates it. The specifier is held in a variable so this file
+ * still typechecks against an SDK without the subpath.
+ */
+async function unifiedStorage(): Promise<
+  ((dir: string) => Storage) | undefined
+> {
+  const specifier = "@strands-agents/sdk/storage";
+  try {
+    const mod = (await import(specifier)) as {
+      LocalFileStorage?: new (dir: string) => unknown;
+    };
+    const LocalFileStorage = mod.LocalFileStorage;
+    if (!LocalFileStorage) return undefined;
+    return (dir) => () => new LocalFileStorage(dir) as never;
+  } catch {
+    return undefined;
+  }
+}
+
+const STORAGES: Array<[string, ((dir: string) => Storage) | undefined]> = [
+  ["legacy snapshot FileStorage", legacyStorage],
+  ["unified LocalFileStorage", await unifiedStorage()],
+];
+
+/** Two turns of one thread, persisted by a session manager. */
+async function twoPersistedTurns(storage: Storage) {
+  const { agent, model } = realStrandsAgent(
+    [modelTurn.text("At the depot."), modelTurn.text("Tomorrow.")],
+    {
+      config: {
+        sessionManagerProvider: () =>
+          new SessionManager({
+            sessionId: "message-ids-session",
+            storage: storage(),
+          }),
       },
-    );
+    },
+  );
+  const first = await collect(
+    agent,
+    minimalRunInput({ runId: "run-1", messages: [question("u1")] }),
+  );
+  const second = await collect(
+    agent,
+    minimalRunInput({
+      runId: "run-2",
+      messages: [question("u2", "and when?")],
+    }),
+  );
+  expectNoRunError(first, "first turn");
+  expectNoRunError(second, "second turn");
+  return { first, second, model };
+}
 
-    const first = await collect(
-      agent,
-      minimalRunInput({ runId: "run-1", messages: [question("u1")] }),
-    );
-    const second = await collect(
-      agent,
-      minimalRunInput({
-        runId: "run-2",
-        messages: [question("u2", "and when?")],
-      }),
-    );
-
-    expectNoRunError(first, "first turn");
-    expectNoRunError(second, "second turn");
-    const path = snapshotPathOf(dir);
-    expect(path, `no snapshot was persisted under ${dir}`).toBeDefined();
-    const persisted = JSON.parse(readFileSync(path!, "utf8")).data
-      .messages as Array<{
-      role: string;
-      metadata?: { custom?: Record<string, unknown> };
-    }>;
-    expect(persisted.map((message) => messageIdsOf(message))).toEqual([
-      ["u1"],
-      startedIds(first),
-      ["u2"],
-      startedIds(second),
-    ]);
+/** What the Bedrock Converse formatter would send; no AWS call is made. */
+function bedrockRequest(messages: StrandsMessage[]) {
+  const bedrock = new BedrockModel({
+    modelId: "anthropic.claude-3-haiku-20240307-v1:0",
+    clientConfig: { region: "us-east-1" },
   });
+  return (
+    bedrock as unknown as {
+      _formatRequest(
+        messages: StrandsMessage[],
+        options: object,
+      ): { messages: unknown[] };
+    }
+  )._formatRequest(messages, {});
+}
+
+describe.each(STORAGES)("messageIds in %s", (_label, storageFor) => {
+  it.skipIf(!storageFor)(
+    "are persisted with each message, turn after turn",
+    async () => {
+      const dir = storageDir();
+      const { first, second } = await twoPersistedTurns(storageFor!(dir));
+
+      const path = snapshotPathOf(dir);
+      expect(path, `no snapshot was persisted under ${dir}`).toBeDefined();
+      const persisted = JSON.parse(readFileSync(path!, "utf8")).data
+        .messages as Array<{
+        role: string;
+        metadata?: { custom?: Record<string, unknown> };
+      }>;
+      expect(persisted.map((message) => messageIdsOf(message))).toEqual([
+        ["u1"],
+        startedIds(first),
+        ["u2"],
+        startedIds(second),
+      ]);
+    },
+  );
+
+  it.skipIf(!storageFor)(
+    "stay out of the provider request on the next turn",
+    async () => {
+      const { first, model } = await twoPersistedTurns(
+        storageFor!(storageDir()),
+      );
+
+      const history = model.seenMessages[model.seenMessages.length - 1]!;
+      expect(history.map((message) => messageIdsOf(message))).toEqual([
+        ["u1"],
+        startedIds(first),
+        ["u2"],
+      ]);
+      const wire = JSON.stringify(bedrockRequest(history).messages);
+      expect(wire).not.toContain('"metadata"');
+      for (const id of ["u1", "u2", ...startedIds(first)]) {
+        expect(wire).not.toContain(id);
+      }
+    },
+  );
 });
 
 describe("withAguiMessageIds", () => {
