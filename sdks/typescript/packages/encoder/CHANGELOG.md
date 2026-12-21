@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.6 — 2026-12-19
+
+- Maintenance release; no consumer-facing changes identified.
+
+### Breaking changes
+
+None.
+
 ## 1.0.5 — 2026-11-17
 
 - Maintenance release; no consumer-facing changes identified.

@@ -24,11 +24,20 @@ export class ADKAgent extends HttpAgent {
         ...this.headers,
         Accept: "application/json",
       },
+      // Refuse redirects so auth headers from this.headers are never forwarded
+      // to a server-chosen redirect target.
+      redirect: "error",
     };
   }
 
   async getCapabilities(): Promise<AgentCapabilities> {
     const url = this.capabilitiesUrl();
+    // `headers` and `credentials` are read by name, so an override that returns
+    // an object with inherited getters keeps them. "manual" is set last, so an
+    // override cannot re-enable redirects, and "error", which Cloudflare Workers
+    // rejects by default, is never sent: fetchWithoutRedirects refuses the 3xx.
+    const { headers, credentials, ...rest } = this.capabilitiesRequestInit();
+    const init: RequestInit = { ...rest, headers, credentials, redirect: "manual" };
     // Through the global fetch, not `this.fetch`: a configured fetch is
     // written for the run's POST. Like run(), it follows no redirect. The
     // arrow looks `fetch` up at call time and calls it as a plain function,
@@ -44,13 +53,13 @@ export class ADKAgent extends HttpAgent {
         ? await fetchWithoutRedirects(
             (input: string, init: RequestInit) => this.fetch(input, init),
             url,
-            this.capabilitiesRequestInit(),
+            init,
             { fetchHonorsManualRedirect: true },
           )
         : await fetchWithoutRedirects(
             (input: string, init: RequestInit) => fetch(input, init),
             url,
-            this.capabilitiesRequestInit(),
+            init,
           );
 
     if (!response.ok) {
