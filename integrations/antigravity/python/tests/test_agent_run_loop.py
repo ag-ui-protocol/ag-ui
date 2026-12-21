@@ -637,6 +637,55 @@ class TestParking:
         # A client must not dispatch its own tool for the server's event.
         assert events[0].tool_call_name == "calendar/set_theme"
 
+    async def test_mcp_calls_survive_partial_sdk_name_filtering_in_mixed_batch(self):
+        """When a parallel step has one colliding MCP call and one non-colliding
+        call, the SDK strips only the colliding call leaving step.tool_calls
+        non-empty; restore_mcp_calls must still restore the missing call.
+        """
+        agent = AntigravityAgent(
+            mcp_servers=[ag_types.McpStdioServer(name="calendar", command="unused")]
+        )
+        bridge = UIBridge()
+        tool = AGUITool(name="set_theme", description="", parameters={})
+        data = run_input(tools=[tool])
+        config = agent._build_agent(bridge, data, None)._config
+        runner = HookRunner()
+        for hook in config.hooks:
+            runner.register_hook(hook)
+        _, turn = await runner.dispatch_pre_turn("test")
+
+        colliding = ag_types.ToolCall(
+            id="call-1", name="set_theme", server_name="calendar"
+        )
+        non_colliding = ag_types.ToolCall(
+            id="call-2", name="list_events", server_name="calendar"
+        )
+        active = ag_types.Step(
+            id="traj:1",
+            step_index=1,
+            type=ag_types.StepType.TOOL_CALL,
+            source=ag_types.StepSource.MODEL,
+            status=ag_types.StepStatus.ACTIVE,
+            tool_calls=[colliding, non_colliding],
+        )
+        done = active.model_copy(update={"status": ag_types.StepStatus.DONE})
+
+        async def on_send():
+            await runner.dispatch_pre_step(turn, active)
+            await runner.dispatch_post_step(turn, done)
+
+        # SDK stripped only the colliding call, leaving non_colliding intact.
+        filtered_steps = [
+            s.model_copy(update={"tool_calls": [non_colliding]})
+            for s in (active, done)
+        ]
+        session = make_session(FakeConversation([filtered_steps], on_send), bridge)
+        events = await drain(agent._run_locked(session, data))
+        started_names = [
+            e.tool_call_name for e in events if e.type == "TOOL_CALL_START"
+        ]
+        assert started_names == ["calendar/set_theme", "list_events"]
+
     async def test_frontend_tools_are_suppressed_in_the_translator(self):
         """Both the bridge and the translator see the call; only one may emit."""
         agent = AntigravityAgent()

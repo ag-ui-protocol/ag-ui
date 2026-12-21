@@ -283,9 +283,9 @@ class UIBridge:
         return [ag_hooks._pre_step(remember), ag_hooks._post_step(remember)]
 
     def restore_mcp_calls(self, step: ag_types.Step) -> ag_types.Step:
-        """Restore only missing calls, keeping the normal step order and IDs."""
+        """Restore missing calls stripped by name filtering, keeping original order."""
         original = self._mcp_steps.pop((step.id, step.status), None)
-        if original is not None and not step.tool_calls:
+        if original is not None and len(step.tool_calls) < len(original.tool_calls):
             return step.model_copy(update={"tool_calls": original.tool_calls})
         return step
 
