@@ -649,4 +649,69 @@ describe("ADKEventTranslator usage accounting", () => {
       progressiveEvents.find((e) => e.type === EventType.TOOL_CALL_START),
     ).toMatchObject({ toolCallId: "fc-3", parentMessageId: "p1" });
   });
+
+  it("keeps parent ID across split text/function-call aggregates within a turn and clears it for later turns", () => {
+    const translator = new ADKEventTranslator({});
+    const splitTurnEvents = [
+      ...translator.translate(
+        createEvent({
+          id: "turn-text",
+          author: "agent",
+          invocationId: "inv-1",
+          content: { role: "model", parts: [{ text: "Answer" }] },
+        }),
+      ),
+      ...translator.translate(
+        createEvent({
+          id: "turn-call",
+          author: "agent",
+          invocationId: "inv-1",
+          finishReason: "STOP" as never,
+          content: {
+            role: "model",
+            parts: [{ functionCall: { id: "call-1", name: "lookup", args: {} } }],
+          },
+        }),
+      ),
+    ];
+
+    // The split aggregate produces exactly one assistant message and the tool
+    // call references that assistant message's original ID.
+    expect(
+      splitTurnEvents
+        .filter((e) => e.type === EventType.TEXT_MESSAGE_START)
+        .map((e) => e.messageId),
+    ).toEqual(["turn-text"]);
+    expect(
+      splitTurnEvents.find((e) => e.type === EventType.TOOL_CALL_START),
+    ).toMatchObject({
+      toolCallId: "call-1",
+      parentMessageId: "turn-text",
+    });
+
+    // A later, independent turn on the same stream must not inherit "turn-text".
+    const nextTurnEvents = translator.translate(
+      createEvent({
+        id: "next-turn-call",
+        author: "agent",
+        invocationId: "inv-1",
+        finishReason: "STOP" as never,
+        content: {
+          role: "model",
+          parts: [{ functionCall: { id: "call-2", name: "lookup", args: {} } }],
+        },
+      }),
+    );
+    expect(
+      nextTurnEvents
+        .filter((e) => e.type === EventType.TEXT_MESSAGE_START)
+        .map((e) => e.messageId),
+    ).toEqual(["next-turn-call"]);
+    expect(
+      nextTurnEvents.find((e) => e.type === EventType.TOOL_CALL_START),
+    ).toMatchObject({
+      toolCallId: "call-2",
+      parentMessageId: "next-turn-call",
+    });
+  });
 });
