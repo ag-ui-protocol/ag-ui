@@ -1224,6 +1224,36 @@ it("clears a legacy child-only binding when a new user message arrives", async (
   ).toBeUndefined();
 });
 
+it.each(["empty", "assistant-last"] as const)(
+  "keeps a legacy child-only binding without a new user turn (%s)",
+  async (history) => {
+    const { state, config } = subagentStore({
+      sessionId: "original-session",
+      profile: "test",
+      unsupportedPendingTools: [
+        { ...pending, id: "legacy-child", parentToolUseId: "parent-agent" },
+      ],
+    });
+    const before = state.saved;
+    const events = await collect(new ClaudeAgentAdapter(config), {
+      ...request(),
+      messages:
+        history === "empty"
+          ? []
+          : [
+              { id: "start", role: "user", content: "start" },
+              { id: "reply", role: "assistant", content: "no new user turn" },
+            ],
+    });
+    expect(events.at(-1)).toMatchObject({
+      type: "RUN_ERROR",
+      message: expect.stringContaining("child tool calls remain unresolved"),
+    });
+    expect(sdk.query).not.toHaveBeenCalled();
+    expect(state.saved).toBe(before);
+  },
+);
+
 it.each([
   { texts: [] as string[], label: "no assistant" },
   { texts: ["FINAL"], label: "one matching assistant" },

@@ -902,7 +902,8 @@ def test_recovery_run_never_clears_children_itself():
     assert binding == before
 
 
-@pytest.mark.parametrize('case', ['resume', 'tool-result', 'pending-child', 'parent-entry', 'deferred-marker'])
+@pytest.mark.parametrize('case', ['resume', 'tool-result', 'pending-child', 'parent-entry', 'deferred-marker',
+                                  'empty-history', 'assistant-last'])
 def test_legacy_child_binding_still_blocks_non_new_turns(case):
     # Every case keeps a child entry, so the child check (which runs before
     # the batch check) is the one that refuses, even with a parent entry.
@@ -916,6 +917,11 @@ def test_legacy_child_binding_still_blocks_non_new_turns(case):
         binding.pending = {key: deepcopy(LEGACY_CHILD[key]) for key in ('id', 'name', 'input')}
     elif case == 'parent-entry':
         binding.unsupported_pending_tools.append(pending_call(id='parent-call'))
+    elif case == 'empty-history':
+        incoming.messages = []
+    elif case == 'assistant-last':
+        from ag_ui.core import AssistantMessage
+        incoming.messages.append(AssistantMessage(id='reply', role='assistant', content='no new user turn'))
     else:
         binding.unsupported_pending_tools[0]['deferred'] = True
     before = deepcopy(binding)
@@ -1005,6 +1011,31 @@ async def test_adapter_clears_legacy_child_only_binding_on_new_user_message(monk
     # Cleared and persisted before the SDK starts.
     assert json.loads(at_start[0])['unsupported_pending_tools'] is None
     assert json.loads(store.value)['unsupported_pending_tools'] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('history', ['empty', 'assistant-last'])
+async def test_adapter_keeps_legacy_child_binding_without_a_user_turn(monkeypatch, history):
+    import json
+    from dataclasses import asdict
+    from ag_ui.core import RunAgentInput
+    store = _JsonStore()
+    store.value = json.dumps(asdict(SessionBinding('original', 'default', unsupported_pending_tools=[deepcopy(LEGACY_CHILD)])))
+    before = store.value
+    agent, _, queries, _ = _subagent_adapter_harness(monkeypatch, store, None)
+    messages = [] if history == 'empty' else [
+        {'id': 'start', 'role': 'user', 'content': 'start'},
+        {'id': 'reply', 'role': 'assistant', 'content': 'no new user turn'}]
+    adapter = agent()
+    try:
+        events = [e async for e in adapter.run(RunAgentInput(thread_id='thread', run_id='run', state=None, tools=[],
+            context=[], forwarded_props={}, messages=messages))]
+    finally:
+        await adapter.shutdown()
+    assert events[-1].type == 'RUN_ERROR'
+    assert 'child tool calls remain unresolved' in events[-1].message
+    assert queries == []
+    assert store.value == before
 
 
 @pytest.mark.asyncio

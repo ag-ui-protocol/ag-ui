@@ -283,8 +283,9 @@ not block the thread. The parent session never resumes such a call.
 
 Threads already blocked by an older release recover on the next new user
 message: a binding whose `unsupportedPendingTools` holds only child entries without
-the `deferred` marker is cleared and saved before the SDK starts. A resume
-decision or a trailing tool result does not clear it. Bindings saved by older
+the `deferred` marker is cleared and saved before the SDK starts. Only a request
+whose last message is a user message clears it: a resume decision, a trailing tool
+result, an assistant-last request or an empty history leaves it unchanged. Bindings saved by older
 releases carry no marker, so a genuinely deferred child saved by an older
 release is cleared too, unless that child is the binding's pending call.
 

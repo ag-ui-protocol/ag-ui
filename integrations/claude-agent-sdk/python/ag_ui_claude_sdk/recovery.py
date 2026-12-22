@@ -42,7 +42,9 @@ def clear_stale_children(binding, input_data):
 
     Earlier releases retained every child call still open when the parent turn
     ended (background subagents, error results). The parent session never
-    resumes those, so a new user message may proceed. Children marked
+    resumes those, so a request whose last message is a new user message may
+    proceed; an empty, assistant-last or tool-result request, or a resume,
+    leaves the binding untouched. Children marked
     ``deferred`` keep blocking. Bindings saved by older releases carry no
     marker, so a genuinely deferred child saved by an older release is cleared
     too, unless that child is the binding's pending call. Clears ``binding`` in
@@ -57,7 +59,7 @@ def clear_stale_children(binding, input_data):
     if pending and any(tool.get('id') == pending.get('id') for tool in tools):
         return False
     messages = getattr(input_data, 'messages', None) or []
-    if getattr(input_data, 'resume', None) or (messages and messages[-1].role == 'tool'):
+    if getattr(input_data, 'resume', None) or not messages or messages[-1].role != 'user':
         return False
     logger.info('Clearing abandoned subagent child tool calls %s for a new user turn',
                 [tool.get('id') for tool in tools])

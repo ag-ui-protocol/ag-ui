@@ -830,6 +830,8 @@ it.each([
   "pending-child",
   "parent-entry",
   "deferred-marker",
+  "empty-history",
+  "assistant-last",
 ])("keeps a legacy child binding blocking for %s", (kind) => {
   const binding: SessionBinding = {
     sessionId: "native",
@@ -863,6 +865,13 @@ it.each([
     };
   else if (kind === "parent-entry")
     binding.unsupportedPendingTools!.push({ ...pending, id: "parent" });
+  else if (kind === "empty-history") incoming.messages = [];
+  else if (kind === "assistant-last")
+    incoming.messages.push({
+      id: "reply",
+      role: "assistant",
+      content: "no new user turn",
+    });
   else binding.unsupportedPendingTools![0].deferred = true;
   const before = structuredClone(binding);
   expect(clearStaleChildren(binding, incoming)).toBe(false);
