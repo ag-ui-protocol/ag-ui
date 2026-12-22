@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `getCapabilities()` now declares the adapter package version as `identity.metadata.adapterVersion`, so a host can tell which bridge release an app runs.
+- Runs of a Mastra durable agent now finish with the interrupt when a tool suspends, instead of leaving the stream open until the run is resumed (#3485).
 
 ## 2.1.1 — 2026-12-08
 
