@@ -638,6 +638,73 @@ class TestQueryTimeoutDefault:
 
         await adapter.shutdown()
 
+    @pytest.mark.asyncio
+    async def test_timeout_evicts_hung_worker_so_retry_on_same_thread_succeeds(
+        self, make_input, monkeypatch
+    ):
+        # A real SessionWorker whose client hangs in receive_response() must be
+        # stopped and evicted on TimeoutError so a retry on the same thread_id
+        # spawns a fresh worker and succeeds instead of hanging on the stuck one.
+        from claude_agent_sdk import ResultMessage
+
+        created = []
+        disconnected = []
+
+        class _FakeClient:
+            def __init__(self, options=None):
+                self.index = len(created)
+                created.append(self)
+
+            async def connect(self):
+                pass
+
+            async def disconnect(self):
+                disconnected.append(self.index)
+
+            async def query(self, prompt, session_id="default"):
+                pass
+
+            async def receive_response(self):
+                if self.index == 0:
+                    await asyncio.sleep(3600)
+                    yield  # pragma: no cover
+                yield ResultMessage(
+                    subtype="success",
+                    duration_ms=1,
+                    duration_api_ms=1,
+                    is_error=False,
+                    num_turns=1,
+                    session_id="s-retry",
+                    result="Recovered after retry",
+                )
+
+        monkeypatch.setattr("claude_agent_sdk.ClaudeSDKClient", _FakeClient)
+        adapter = ClaudeAgentAdapter(name="t", query_timeout_seconds=0.05)
+
+        # Turn 1: stalls and hits timeout
+        inp1 = make_input(
+            thread_id="thread-42",
+            run_id="r1",
+            messages=[{"id": "m1", "role": "user", "content": "analyze slow API"}],
+        )
+        events1 = await asyncio.wait_for(_drive(adapter, inp1), timeout=2.0)
+        assert EventType.RUN_ERROR in _types(events1)
+        assert "thread-42" not in adapter._workers
+        assert 0 in disconnected
+
+        # Turn 2: retry on the exact same thread_id spawns a fresh worker and succeeds
+        inp2 = make_input(
+            thread_id="thread-42",
+            run_id="r2",
+            messages=[{"id": "m2", "role": "user", "content": "retry"}],
+        )
+        events2 = await asyncio.wait_for(_drive(adapter, inp2), timeout=2.0)
+        assert EventType.RUN_FINISHED in _types(events2)
+        assert EventType.RUN_ERROR not in _types(events2)
+        assert len(created) == 2
+
+        await adapter.shutdown()
+
 
 class TestPerRunResult:
     # Fix 4 keys ``_per_run_result`` by ``(thread_id, run_id)`` rather than a

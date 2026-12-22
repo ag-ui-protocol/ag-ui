@@ -676,6 +676,19 @@ class ClaudeAgentAdapter:
             
         except asyncio.TimeoutError as e:
             logger.error(f"Query timeout in run for thread={thread_id}: {e}")
+            entry = self._workers.get(thread_id)
+            if entry is not None and entry.get("active_runs", 1) > 1:
+                logger.warning(
+                    f"Run timed out but a peer run is still active on thread={thread_id}; "
+                    f"keeping shared worker (active_runs={entry.get('active_runs')})"
+                )
+            else:
+                broken_entry = self._workers.pop(thread_id, None)
+                if broken_entry:
+                    await broken_entry["worker"].stop()
+                self._state_locks.pop(thread_id, None)
+                self._per_thread_state.pop(thread_id, None)
+                self._drop_thread_results(thread_id)
             for activity_event in close_open_task_activities(open_task_activities):
                 yield activity_event
             yield RunErrorEvent(
