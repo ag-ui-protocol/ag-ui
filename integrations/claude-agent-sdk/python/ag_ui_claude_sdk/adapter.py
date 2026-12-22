@@ -189,6 +189,11 @@ class ClaudeAgentAdapter:
         # We discard each task from the set when it completes. (Item 7)
         self._pending_tasks: set = set()
 
+    # Seconds a run's cleanup waits for its worker to stop a query whose
+    # consumer has left (see ``SessionWorker.abandon_inflight``) before the
+    # worker is retired instead.
+    _ABANDON_TIMEOUT_SECONDS = 5.0
+
     def _spawn_cleanup_task(self, coro) -> "asyncio.Task":
         """Schedule a fire-and-forget cleanup coroutine, retaining a strong
         reference until it completes so it cannot be GC'd mid-flight."""
@@ -417,6 +422,11 @@ class ClaudeAgentAdapter:
         # path, whose process ends with the run) are released in ``finally``.
         built_options = None
         worker_options = None
+        # The SessionWorker this run queried, if any, and whether its query
+        # ran to the end. A query cut short may still be running in the
+        # worker; ``finally`` stops it.
+        worker = None
+        query_finished = False
 
         # Task tool calls with an AG-UI activity still open. ``_stream_claude_sdk``
         # fills this and drains it on every path it survives, but a timeout or an
@@ -697,6 +707,7 @@ class ClaudeAgentAdapter:
                 frontend_tool_names, open_task_activities,
             ):
                 yield event
+            query_finished = True
             
             # Terminal event — owned by run(), one per run. On a turn whose
             # ResultMessage carried is_error (API failure, #2145) RUN_ERROR
@@ -795,6 +806,20 @@ class ClaudeAgentAdapter:
                 entry["last_used"] = datetime.now()
 
             try:
+                # The run ended before its query did: the consumer left, or the
+                # run was cancelled or timed out. If the thread keeps this
+                # worker, stop that query so the next run does not queue behind
+                # work nobody reads; a worker that will not stop is retired.
+                # (The error path has already stopped and dropped its worker.)
+                cached = self._workers.get(thread_id)
+                if (worker is not None and not query_finished
+                        and cached is not None and cached["worker"] is worker):
+                    if not await worker.abandon_inflight(self._ABANDON_TIMEOUT_SECONDS):
+                        logger.warning(
+                            f"Worker for thread={thread_id} did not stop its abandoned query; retiring it"
+                        )
+                        self._workers.pop(thread_id, None)
+                        await worker.stop(timeout=0)
                 if loopback is not None:
                     # Disconnect the SDK before stopping its tool transport.
                     owned_entry = self._workers.pop(thread_id, None)

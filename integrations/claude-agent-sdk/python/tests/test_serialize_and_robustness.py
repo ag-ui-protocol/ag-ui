@@ -632,6 +632,9 @@ class TestQueryTimeout:
 
                 return _gen()
 
+            async def abandon_inflight(self, timeout):
+                return True
+
             async def stop(self):
                 pass
 

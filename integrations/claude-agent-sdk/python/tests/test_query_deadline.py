@@ -31,9 +31,6 @@ class _StreamsThenHangsWorker:
     def is_alive(self):
         return True
 
-    def is_busy(self):
-        return False
-
     def query(self, prompt, session_id="default"):
         async def _gen():
             yield stream_event({"type": "message_start"})
@@ -45,6 +42,9 @@ class _StreamsThenHangsWorker:
             yield  # pragma: no cover
 
         return _gen()
+
+    async def abandon_inflight(self, timeout):
+        return True
 
     async def stop(self):
         pass
