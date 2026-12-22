@@ -82,7 +82,8 @@ sends a keepalive:
 { "type": "CUSTOM", "name": "claude:heartbeat", "value": {} }
 ```
 
-AG-UI clients ignore `CUSTOM` events whose name they do not know, so this is safe for any client.
+Subscribers should ignore unrecognized `CUSTOM` event names. Treat `claude:heartbeat` as a
+transport keepalive only. It carries no information about tool progress.
 It is never sent before `RUN_STARTED` or after `RUN_FINISHED`/`RUN_ERROR`, and it never delays or
 reorders the run's own events.
 
@@ -110,8 +111,8 @@ a frontend wants to filter it.
 
 On the legacy client bridge (`legacy_to_be_removed_runAgentBridged` in `@ag-ui/client`), every
 `CUSTOM` event becomes a `MetaEvent` with the same name and value, and heartbeats are no exception:
-legacy consumers receive `MetaEvent` `claude:heartbeat` and should ignore names they do not know,
-as AG-UI clients do. The bridge is shared by every integration, so it does not single heartbeats
+legacy consumers receive `MetaEvent` `claude:heartbeat` and should ignore names they do not know.
+The bridge is shared by every integration, so it does not single heartbeats
 out.
 
 ### Query timeout (`queryTimeoutMs`)
@@ -279,12 +280,17 @@ approvals.
 
 Any other child call still open at turn end (for example under a background
 subagent, or after an error result mid-subagent) is dropped and logged; it does
-not block the thread. The parent session never resumes such a call.
+not block the thread. The parent session never resumes such a call. Child tool-call
+events are streamed to the client only once the child's result arrives (or, for a
+deferred child, at turn end), so a dropped child never reaches the client as a
+started call without a result, which the client would report as pending. No
+result is invented for it, and its entry is removed from `MESSAGES_SNAPSHOT`.
 
 Threads already blocked by an older release recover on the next new user
 message: a binding whose `unsupportedPendingTools` holds only child entries without
-the `deferred` marker is cleared and saved before the SDK starts. A resume
-decision or a trailing tool result does not clear it. Bindings saved by older
+the `deferred` marker is cleared and saved before the SDK starts. Only a request
+whose last message is a user message clears it: a resume decision, a trailing tool
+result, an assistant-last request or an empty history leaves it unchanged. Bindings saved by older
 releases carry no marker, so a genuinely deferred child saved by an older
 release is cleared too, unless that child is the binding's pending call.
 

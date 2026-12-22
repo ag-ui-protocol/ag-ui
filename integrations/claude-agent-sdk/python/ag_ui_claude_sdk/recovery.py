@@ -42,7 +42,9 @@ def clear_stale_children(binding, input_data):
 
     Earlier releases retained every child call still open when the parent turn
     ended (background subagents, error results). The parent session never
-    resumes those, so a new user message may proceed. Children marked
+    resumes those, so a request whose last message is a new user message may
+    proceed; an empty, assistant-last or tool-result request, or a resume,
+    leaves the binding untouched. Children marked
     ``deferred`` keep blocking. Bindings saved by older releases carry no
     marker, so a genuinely deferred child saved by an older release is cleared
     too, unless that child is the binding's pending call. Clears ``binding`` in
@@ -57,7 +59,7 @@ def clear_stale_children(binding, input_data):
     if pending and any(tool.get('id') == pending.get('id') for tool in tools):
         return False
     messages = getattr(input_data, 'messages', None) or []
-    if getattr(input_data, 'resume', None) or (messages and messages[-1].role == 'tool'):
+    if getattr(input_data, 'resume', None) or not messages or messages[-1].role != 'user':
         return False
     logger.info('Clearing abandoned subagent child tool calls %s for a new user turn',
                 [tool.get('id') for tool in tools])
@@ -82,6 +84,10 @@ class RecoveryRun:
         self.assert_supported()
         self.deferred_tools = {}
         self.child_tools = {}
+        # Child calls dropped at a turn end without a result. The adapter keeps
+        # them out of the client's tool-call stream: no result is invented for
+        # them, and nothing offers them to the client as pending.
+        self.abandoned_children = set()
         self.decision = None
         self.consumed = False
         self.delivered = False
@@ -265,6 +271,7 @@ class RecoveryRun:
             logger.info('Dropping unresolved subagent child tool calls %s at turn end; they are not deferred', abandoned)
             for tool_id in abandoned:
                 self.child_tools.pop(tool_id, None)
+                self.abandoned_children.add(tool_id)
         if len(self.deferred_tools) > 1 or deferred_children:
             self.binding.unsupported_pending_tools = list({**self.deferred_tools, **deferred_children}.values())
             # Child identities are diagnostic, never parent-session resume targets.

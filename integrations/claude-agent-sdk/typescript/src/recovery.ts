@@ -82,7 +82,9 @@ export function historicalToolResults(
  * Release a binding blocked only by abandoned subagent children. Earlier
  * releases retained every child call still open when the parent turn ended
  * (background subagents, error results). The parent session never resumes
- * those, so a new user message may proceed. Children marked `deferred` keep
+ * those, so a request whose last message is a new user message may proceed;
+ * an empty, assistant-last or tool-result request, or a resume, leaves the
+ * binding untouched. Children marked `deferred` keep
  * blocking. Bindings saved by older releases carry no marker, so a genuinely
  * deferred child saved by an older release is cleared too, unless that child
  * is the binding's pending call. Clears `binding` in place; returns true
@@ -103,7 +105,7 @@ export function clearStaleChildren(
     return false;
   const pending = binding.pending;
   if (pending && tools.some((tool) => tool.id === pending.id)) return false;
-  if (input.resume?.length || input.messages.at(-1)?.role === "tool")
+  if (input.resume?.length || input.messages.at(-1)?.role !== "user")
     return false;
   console.info(
     "[ClaudeAdapter] Clearing abandoned subagent child tool calls for a new user turn:",
@@ -130,6 +132,12 @@ export class RecoveryRun {
   }
 
   private deferredTools = new Map<string, SDKDeferredToolUse>();
+  /**
+   * Child calls dropped at a turn end without a result. The adapter keeps
+   * them out of the client's tool-call stream: no TOOL_CALL_RESULT is
+   * invented for them, and nothing offers them to the client as pending.
+   */
+  readonly abandonedChildren = new Set<string>();
   private childTools = new Map<
     string,
     SDKDeferredToolUse & { parentToolUseId: string }
@@ -494,7 +502,10 @@ export class RecoveryRun {
         "[ClaudeAdapter] Dropping unresolved subagent child tool calls at turn end; they are not deferred:",
         abandoned,
       );
-      for (const id of abandoned) this.childTools.delete(id);
+      for (const id of abandoned) {
+        this.childTools.delete(id);
+        this.abandonedChildren.add(id);
+      }
     }
     if (this.deferredTools.size > 1 || deferredChildren.size) {
       this.binding.unsupportedPendingTools = [

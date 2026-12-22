@@ -902,7 +902,8 @@ def test_recovery_run_never_clears_children_itself():
     assert binding == before
 
 
-@pytest.mark.parametrize('case', ['resume', 'tool-result', 'pending-child', 'parent-entry', 'deferred-marker'])
+@pytest.mark.parametrize('case', ['resume', 'tool-result', 'pending-child', 'parent-entry', 'deferred-marker',
+                                  'empty-history', 'assistant-last'])
 def test_legacy_child_binding_still_blocks_non_new_turns(case):
     # Every case keeps a child entry, so the child check (which runs before
     # the batch check) is the one that refuses, even with a parent entry.
@@ -916,6 +917,11 @@ def test_legacy_child_binding_still_blocks_non_new_turns(case):
         binding.pending = {key: deepcopy(LEGACY_CHILD[key]) for key in ('id', 'name', 'input')}
     elif case == 'parent-entry':
         binding.unsupported_pending_tools.append(pending_call(id='parent-call'))
+    elif case == 'empty-history':
+        incoming.messages = []
+    elif case == 'assistant-last':
+        from ag_ui.core import AssistantMessage
+        incoming.messages.append(AssistantMessage(id='reply', role='assistant', content='no new user turn'))
     else:
         binding.unsupported_pending_tools[0]['deferred'] = True
     before = deepcopy(binding)
@@ -1005,6 +1011,31 @@ async def test_adapter_clears_legacy_child_only_binding_on_new_user_message(monk
     # Cleared and persisted before the SDK starts.
     assert json.loads(at_start[0])['unsupported_pending_tools'] is None
     assert json.loads(store.value)['unsupported_pending_tools'] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('history', ['empty', 'assistant-last'])
+async def test_adapter_keeps_legacy_child_binding_without_a_user_turn(monkeypatch, history):
+    import json
+    from dataclasses import asdict
+    from ag_ui.core import RunAgentInput
+    store = _JsonStore()
+    store.value = json.dumps(asdict(SessionBinding('original', 'default', unsupported_pending_tools=[deepcopy(LEGACY_CHILD)])))
+    before = store.value
+    agent, _, queries, _ = _subagent_adapter_harness(monkeypatch, store, None)
+    messages = [] if history == 'empty' else [
+        {'id': 'start', 'role': 'user', 'content': 'start'},
+        {'id': 'reply', 'role': 'assistant', 'content': 'no new user turn'}]
+    adapter = agent()
+    try:
+        events = [e async for e in adapter.run(RunAgentInput(thread_id='thread', run_id='run', state=None, tools=[],
+            context=[], forwarded_props={}, messages=messages))]
+    finally:
+        await adapter.shutdown()
+    assert events[-1].type == 'RUN_ERROR'
+    assert 'child tool calls remain unresolved' in events[-1].message
+    assert queries == []
+    assert store.value == before
 
 
 @pytest.mark.asyncio
@@ -1165,3 +1196,123 @@ async def test_retained_batch_waits_for_its_open_children():
     assert [call['id'] for call in run.binding.unsupported_pending_tools] == ['first', 'second']
     assert run.observe_tool_result('child', 'parent-agent') is True
     assert run.binding.unsupported_pending_tools is None
+
+
+# ── SDK-only subagent child calls in the client's tool-call stream ──
+
+def _client_pending_tool_calls(events):
+    """Pending calls as the AG-UI client derives them when RUN_FINISHED names
+    none: every TOOL_CALL_START without a TOOL_CALL_RESULT (the TypeScript
+    client reducer, ``apply/default.ts``, applies the same rule)."""
+    finished = events[-1]
+    assert finished.type == 'RUN_FINISHED'
+    named = getattr(getattr(finished, 'outcome', None), 'pending_tool_call_ids', None)
+    if named:
+        return list(named)
+    started = [e.tool_call_id for e in events if e.type == 'TOOL_CALL_START']
+    answered = {e.tool_call_id for e in events if e.type == 'TOOL_CALL_RESULT'}
+    return [call_id for call_id in started if call_id not in answered]
+
+
+CHILD = {'id': 'child-read', 'name': 'Read', 'input': {'file_path': '/fixture'}}
+
+
+def _child_turn(path, *, resolved=False, frontend=None, hook=None):
+    from claude_agent_sdk import AssistantMessage, UserMessage, ToolUseBlock, ToolResultBlock, ResultMessage, SystemMessage
+    from claude_agent_sdk.types import StreamEvent
+    async def turn():
+        yield SystemMessage(subtype='init', data={'session_id': 'original'})
+        yield AssistantMessage(content=[ToolUseBlock(id='parent-agent', name='Agent', input={'prompt': 'work', 'run_in_background': True})], model='synthetic')
+        if path == 'streamed':
+            for event in ({'type': 'message_start', 'message': {'id': 'child-message'}},
+                          {'type': 'content_block_start', 'content_block': {'type': 'tool_use', 'id': CHILD['id'], 'name': CHILD['name'], 'input': {}}},
+                          {'type': 'content_block_delta', 'delta': {'type': 'input_json_delta', 'partial_json': '{"file_path": "/fixture"}'}},
+                          {'type': 'content_block_stop'}, {'type': 'message_stop'}):
+                yield StreamEvent(uuid='child-stream', session_id='original', event=event, parent_tool_use_id='parent-agent')
+        yield AssistantMessage(content=[ToolUseBlock(**CHILD)], model='synthetic', parent_tool_use_id='parent-agent')
+        child_result = UserMessage(content=[ToolResultBlock(tool_use_id=CHILD['id'], content='child done')], parent_tool_use_id='parent-agent')
+        if resolved:
+            yield child_result
+        yield UserMessage(content=[ToolResultBlock(tool_use_id='parent-agent', content='Agent launched')])
+        result = {}
+        if frontend:
+            yield AssistantMessage(content=[ToolUseBlock(**frontend)], model='synthetic')
+            await hook({'hook_event_name': 'PreToolUse', 'tool_name': frontend['name'], 'tool_use_id': frontend['id'],
+                        'tool_input': frontend['input']}, frontend['id'], {})
+            result = {'stop_reason': 'tool_deferred', 'deferred_tool_use': frontend}
+        yield ResultMessage(subtype='success', duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1,
+                            session_id='original', **result)
+        if not resolved:
+            # A late answer for a dropped call stays out of the stream too.
+            yield child_result
+    return turn()
+
+
+def _child_adapter(monkeypatch, store, **turn_options):
+    from ag_ui_claude_sdk import ClaudeAgentAdapter
+    import ag_ui_claude_sdk.adapter as module
+    class Worker:
+        def __init__(self, thread, options): self.options = options
+        async def start(self): pass
+        async def stop(self): pass
+        def is_alive(self): return True
+        async def query(self, prompt, session_id):
+            async for message in _child_turn(hook=self.options.hooks['PreToolUse'][-1].hooks[0], **turn_options):
+                yield message
+    monkeypatch.setattr(module, 'SessionWorker', Worker)
+    async def profile(name): return {}
+    return ClaudeAgentAdapter('test', session_binding_store=store, resolve_profile=profile)
+
+
+def _child_input():
+    from ag_ui.core import RunAgentInput
+    return RunAgentInput(thread_id='thread', run_id='run', state=None, context=[], forwarded_props={},
+        tools=[{'name': 'confirm', 'description': '', 'parameters': {'type': 'object'}}],
+        messages=[{'id': 'start', 'role': 'user', 'content': 'start'}])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['streamed', 'complete'])
+async def test_abandoned_child_is_not_left_pending_after_a_successful_turn(monkeypatch, path):
+    adapter = _child_adapter(monkeypatch, _JsonStore(), path=path)
+    try:
+        events = [e async for e in adapter.run(_child_input())]
+    finally:
+        await adapter.shutdown()
+    assert events[-1].type == 'RUN_FINISHED'
+    assert [e for e in events if getattr(e, 'tool_call_id', None) == CHILD['id']] == []
+    assert [e.type for e in events if getattr(e, 'tool_call_id', None) == 'parent-agent'] == [
+        'TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END', 'TOOL_CALL_RESULT']
+    snapshot = [e for e in events if e.type == 'MESSAGES_SNAPSHOT'][-1]
+    assert [call.id for m in snapshot.messages for call in (getattr(m, 'tool_calls', None) or [])] == ['parent-agent']
+    assert _client_pending_tool_calls(events) == []
+
+
+@pytest.mark.asyncio
+async def test_completed_child_call_is_still_streamed_before_its_result(monkeypatch):
+    adapter = _child_adapter(monkeypatch, _JsonStore(), path='complete', resolved=True)
+    try:
+        events = [e async for e in adapter.run(_child_input())]
+    finally:
+        await adapter.shutdown()
+    assert [e.type for e in events if getattr(e, 'tool_call_id', None) == CHILD['id']] == [
+        'TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END', 'TOOL_CALL_RESULT']
+    assert _client_pending_tool_calls(events) == []
+
+
+@pytest.mark.asyncio
+async def test_deferred_frontend_call_stays_pending_next_to_an_abandoned_child(monkeypatch):
+    import json
+    store = _JsonStore()
+    adapter = _child_adapter(monkeypatch, store, path='complete', frontend=deepcopy(FRONTEND))
+    try:
+        events = [e async for e in adapter.run(_child_input())]
+    finally:
+        await adapter.shutdown()
+    assert events[-1].type == 'RUN_FINISHED'
+    assert events[-1].outcome.pending_tool_call_ids == [FRONTEND['id']]
+    assert [e for e in events if getattr(e, 'tool_call_id', None) == CHILD['id']] == []
+    start = next(e for e in events if e.type == 'TOOL_CALL_START' and e.tool_call_id == FRONTEND['id'])
+    assert start.tool_call_name == 'confirm'
+    assert _client_pending_tool_calls(events) == [FRONTEND['id']]
+    assert json.loads(store.value)['pending'] == FRONTEND

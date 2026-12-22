@@ -612,6 +612,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
         frontendToolNames,
         subscriber,
         runCtx,
+        recovery.abandonedChildren,
       );
 
       await loopback?.close();
@@ -871,6 +872,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       currentState: unknown;
       lastResultData: Record<string, unknown> | undefined;
     },
+    abandonedChildren?: ReadonlySet<string>,
   ): Promise<void> {
     // Per-run state (local to this invocation)
     let currentMessageId: string | null = null;
@@ -887,6 +889,47 @@ export class ClaudeAgentAdapter extends AbstractAgent {
     let accumulatedToolJson = "";
 
     const processedToolIds = new Set<string>();
+
+    // SDK-only subagent (child) tool calls are held back until their result
+    // arrives. A child the turn abandons (see RecoveryRun.abandonedChildren)
+    // never had a result, and the AG-UI client counts every started call
+    // without one as pending when RUN_FINISHED names none, so its events are
+    // dropped rather than answered with an invented result. A held child that
+    // is not abandoned at turn end (a deferred child) is released as before.
+    // Without a recovery run (native child recovery) nothing is held.
+    const heldChildCalls = new Map<string, ProcessedEvent[]>();
+    const droppedChildCalls = new Set<string>();
+    const holdChildCall = (toolCallId: string, parentToolUseId: unknown) => {
+      if (abandonedChildren && parentToolUseId)
+        heldChildCalls.set(toolCallId, heldChildCalls.get(toolCallId) ?? []);
+    };
+    const emitToolCallEvent = (event: ProcessedEvent) => {
+      const toolCallId = (event as { toolCallId?: string }).toolCallId;
+      const held =
+        toolCallId !== undefined ? heldChildCalls.get(toolCallId) : undefined;
+      if (held) held.push(event);
+      else subscriber.next(event);
+    };
+    const releaseHeldChildCall = (toolCallId: string) => {
+      const held = heldChildCalls.get(toolCallId);
+      heldChildCalls.delete(toolCallId);
+      for (const event of held ?? []) subscriber.next(event);
+    };
+    const settleHeldChildCalls = () => {
+      const dropped = [...heldChildCalls.keys()].filter((id) =>
+        abandonedChildren?.has(id),
+      );
+      for (const id of dropped) {
+        heldChildCalls.delete(id);
+        droppedChildCalls.add(id);
+      }
+      if (dropped.length)
+        console.info(
+          "[ClaudeAdapter] Not streaming abandoned subagent child tool calls:",
+          dropped,
+        );
+      for (const id of [...heldChildCalls.keys()]) releaseHeldChildCall(id);
+    };
 
     // ── MESSAGES_SNAPSHOT accumulation ──
     const runMessages: Message[] = [];
@@ -1014,7 +1057,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
               const partialJson = delta.partial_json as string | undefined;
               if (partialJson && currentToolCallId) {
                 accumulatedToolJson += partialJson;
-                subscriber.next({
+                emitToolCallEvent({
                   type: EventType.TOOL_CALL_ARGS,
                   threadId,
                   runId,
@@ -1047,8 +1090,9 @@ export class ClaudeAgentAdapter extends AbstractAgent {
               if (currentToolCallId) {
                 currentToolDisplayName = stripMcpPrefix(currentToolCallName);
                 processedToolIds.add(currentToolCallId);
+                holdChildCall(currentToolCallId, streamMsg.parent_tool_use_id);
 
-                subscriber.next({
+                emitToolCallEvent({
                   type: EventType.TOOL_CALL_START,
                   threadId,
                   runId,
@@ -1139,7 +1183,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
               // For regular backend tools, emit TOOL_CALL_END at content_block_stop.
               // The SDK executes backend tools internally and returns results in
               // a subsequent message (ToolResultBlock in Python, SDKUserMessage in TS).
-              subscriber.next({
+              emitToolCallEvent({
                 type: EventType.TOOL_CALL_END,
                 threadId,
                 runId,
@@ -1222,6 +1266,8 @@ export class ClaudeAgentAdapter extends AbstractAgent {
             if (block.type !== "tool_use") continue;
             const toolBlock = block as BetaToolUseBlock;
             if (toolBlock.id && processedToolIds.has(toolBlock.id)) continue;
+            if (toolBlock.id)
+              holdChildCall(toolBlock.id, assistantMsg.parent_tool_use_id);
 
             const { updatedState } = handleToolUseBlock(
               toolBlock,
@@ -1229,7 +1275,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
               threadId,
               runId,
               runCtx.currentState,
-              subscriber,
+              { next: emitToolCallEvent },
             );
             if (toolBlock.id) processedToolIds.add(toolBlock.id);
             if (updatedState !== null) runCtx.currentState = updatedState;
@@ -1250,6 +1296,13 @@ export class ClaudeAgentAdapter extends AbstractAgent {
               if (block.type === "tool_result" && block.tool_use_id) {
                 const toolUseId = block.tool_use_id as string;
                 const resultContent = block.content;
+                if (droppedChildCalls.has(toolUseId)) {
+                  console.info(
+                    `[ClaudeAdapter] Not streaming a late result for abandoned subagent child tool call ${toolUseId}`,
+                  );
+                  continue;
+                }
+                releaseHeldChildCall(toolUseId);
 
                 const toolMsg = buildAguiToolMessage(
                   toolUseId,
@@ -1318,6 +1371,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
         // Handle result messages
         else if (message.type === "result") {
           const resultMsg = message as SDKResultMessage;
+          settleHeldChildCalls();
 
           runCtx.lastResultData = {
             isError: (resultMsg as { is_error?: boolean }).is_error ?? false,
@@ -1382,7 +1436,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
         console.debug(
           `[ClaudeAdapter] Cleanup: closing hanging TOOL_CALL_START for ${currentToolCallId}`,
         );
-        subscriber.next({
+        emitToolCallEvent({
           type: EventType.TOOL_CALL_END,
           threadId,
           runId,
@@ -1430,12 +1484,18 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       }
     }
 
+    // A stream that ended without a result message settles held children here.
+    settleHeldChildCalls();
+
     // Emit MESSAGES_SNAPSHOT with input messages + new messages from this run
     if (runMessages.length > 0) {
       // SDK echoes are authoritative for saved content/error projection. Match
       // frontend answers by call ID, retaining their UI message identity.
       const allMessages: Message[] = [];
-      for (const message of [...(input.messages ?? []), ...runMessages]) {
+      for (const message of [
+        ...(input.messages ?? []),
+        ...withoutToolCalls(runMessages, droppedChildCalls),
+      ]) {
         const index = allMessages.findIndex(
           (existing) =>
             existing.id === message.id ||
@@ -1455,4 +1515,20 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       });
     }
   }
+}
+
+/** Drop the given tool calls from assistant messages, and messages left empty. */
+function withoutToolCalls(messages: Message[], ids: ReadonlySet<string>) {
+  if (!ids.size) return messages;
+  return messages.flatMap((message): Message[] => {
+    if (
+      message.role !== "assistant" ||
+      !message.toolCalls?.some((call) => ids.has(call.id))
+    )
+      return [message];
+    const { toolCalls, ...rest } = message;
+    const kept = toolCalls.filter((call) => !ids.has(call.id));
+    if (!kept.length && !rest.content) return [];
+    return [{ ...rest, ...(kept.length ? { toolCalls: kept } : {}) }];
+  });
 }

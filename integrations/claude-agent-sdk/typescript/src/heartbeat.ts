@@ -10,17 +10,19 @@
  * Why a `CUSTOM` event and not an SSE comment (`: keep-alive`): a comment keeps
  * the TCP connection and byte-counting proxies busy, but never reaches an AG-UI
  * client as an event, so a host that watches for events (rather than bytes)
- * still sees a silent run. A `CUSTOM` event does both, and the AG-UI spec
- * requires a consumer that does not recognise its name to ignore it. `CUSTOM`
- * may appear anywhere within an open run; it is never sent before
- * `RUN_STARTED` or after `RUN_FINISHED`/`RUN_ERROR`.
+ * still sees a silent run. A `CUSTOM` event does both. It is not dropped by
+ * clients: the TypeScript client forwards every `CUSTOM` event to
+ * `onCustomEvent`, so subscribers should ignore names they do not recognise and
+ * treat this one as a transport keepalive that says nothing about tool
+ * progress. `CUSTOM` may appear anywhere within an open run; it is never sent
+ * before `RUN_STARTED` or after `RUN_FINISHED`/`RUN_ERROR`.
  */
 
 import { Observable } from "rxjs";
 import { EventType } from "@ag-ui/client";
 import type { CustomEvent } from "@ag-ui/core";
 
-/** Name of the keepalive `CUSTOM` event. Consumers that do not know it ignore it. */
+/** Name of the keepalive `CUSTOM` event. Subscribers that do not handle it should ignore it. */
 export const HEARTBEAT_EVENT_NAME = "claude:heartbeat";
 
 /** Environment variable (seconds) that sets the interval when the config does not. */
