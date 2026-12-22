@@ -117,7 +117,7 @@ export class HttpAgent extends AbstractAgent {
       } catch (error) {
         if (isRedirectRefusalError(error)) {
           throw new Error(
-            `Refusing to follow redirect from agent endpoint ${this.url}; configure the final non-redirecting URL.`,
+            "Refusing to follow redirect from agent endpoint. Configure the final URL directly.",
             { cause: error },
           );
         }

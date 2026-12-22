@@ -54,13 +54,18 @@ describe("HttpAgent redirect policy", () => {
 
     try {
       const agent = new HttpAgent({
-        url: `${source.url}/run`,
+        url: `${source.url}/run?sig=secret-signature`,
         headers: { Authorization: "Bearer secret-token" },
       });
 
-      await expect(agent.runAgent({ runId: "r" })).rejects.toThrow(
-        /Refusing to follow redirect from agent endpoint/,
+      const err = await agent.runAgent({ runId: "r" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toBe(
+        "Refusing to follow redirect from agent endpoint. Configure the final URL directly.",
       );
+      expect((err as Error).message).not.toContain(source.url);
+      expect((err as Error).message).not.toContain("secret-signature");
+      expect((err as Error).cause).toBeDefined();
       expect(targetHits).toBe(0);
     } finally {
       await source.close();
