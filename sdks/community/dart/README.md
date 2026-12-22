@@ -14,7 +14,7 @@ Or add to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  ag_ui: ^0.3.0
+  ag_ui: ^0.4.0
 ```
 
 ## Features
