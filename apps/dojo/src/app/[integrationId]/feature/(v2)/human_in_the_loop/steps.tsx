@@ -79,12 +79,15 @@ export const StepItem = ({
   status,
   onToggle,
   disabled = false,
+  undetermined = false,
 }: {
   step: { description: string; status: string };
   theme?: string;
   status?: string;
   onToggle: () => void;
   disabled?: boolean;
+  // A restored row the recorded result can't place: neither ticked nor struck through.
+  undetermined?: boolean;
 }) => (
   <div
     className={`flex items-center p-3 rounded-lg transition-all duration-300 ${
@@ -135,7 +138,7 @@ export const StepItem = ({
       <span
         data-testid="step-text"
         className={`ml-3 font-medium transition-all duration-300 ${
-          step.status !== "enabled" && status != "inProgress"
+          step.status !== "enabled" && status != "inProgress" && !undetermined
             ? `line-through ${theme === "dark" ? "text-slate-500" : "text-gray-400"}`
             : theme === "dark"
               ? "text-white"
@@ -238,14 +241,53 @@ export interface StepsFeedbackProps {
   result?: string;
 }
 
-// The decision recorded in a completed call's tool result, or null when there is none to read.
-function recordedDecision(result?: string): { accepted: boolean; steps?: Step[] } | null {
+// The decision recorded in a completed call's tool result (the descriptions of the confirmed
+// steps, in order), or null when there is none to read or it isn't one this card wrote.
+function recordedDecision(result?: string): { accepted: boolean; steps: string[] } | null {
   try {
     const value = result ? JSON.parse(result) : null;
-    return value && typeof value.accepted === "boolean" ? value : null;
+    if (!value || typeof value.accepted !== "boolean") return null;
+    if (!value.accepted) return { accepted: false, steps: [] };
+    const steps: unknown = value.steps;
+    if (!Array.isArray(steps) || !steps.every((step) => typeof step?.description === "string")) return null;
+    return { accepted: true, steps: steps.map((step: Step) => step.description) };
   } catch {
     return null;
   }
+}
+
+type Placement = "on" | "off" | "undetermined";
+
+// Places the confirmed steps on the rows. The result names them by description, in order, with no
+// row index, so with repeated descriptions more than one placement can fit. A row is "on" or "off"
+// only when every placement agrees. Null when the steps don't fit the rows in order.
+function placeConfirmed(rows: string[], confirmed: string[]): Placement[] | null {
+  const earliest: number[] = [];
+  for (let i = 0, j = 0; j < confirmed.length; i++) {
+    if (i === rows.length) return null;
+    if (rows[i] === confirmed[j]) earliest[j++] = i;
+  }
+  const latest: number[] = [];
+  for (let i = rows.length - 1, j = confirmed.length - 1; j >= 0; i--) {
+    if (rows[i] === confirmed[j]) latest[j--] = i;
+  }
+  return rows.map((description, i) => {
+    if (earliest.some((e, j) => e === i && latest[j] === i)) return "on";
+    const possible = earliest.some((e, j) => e <= i && i <= latest[j] && confirmed[j] === description);
+    return possible ? "undetermined" : "off";
+  });
+}
+
+// "1 of steps 1 and 2 (“Review”) was approved; the record doesn’t say which.", one per description.
+function undeterminedNotes(rows: string[], confirmed: string[], placement: Placement[]): string[] {
+  const descriptions = [...new Set(rows.filter((_, i) => placement[i] === "undetermined"))];
+  return descriptions.map((description) => {
+    const numbers = rows.flatMap((d, i) => (d === description && placement[i] === "undetermined" ? [i + 1] : []));
+    const known = rows.filter((d, i) => d === description && placement[i] === "on").length;
+    const approved = confirmed.filter((d) => d === description).length - known;
+    const list = `${numbers.slice(0, -1).join(", ")} and ${numbers[numbers.length - 1]}`;
+    return `${approved} of steps ${list} (“${description}”) ${approved === 1 ? "was" : "were"} approved; the record doesn’t say which.`;
+  });
 }
 
 export const StepsFeedback = ({ args, respond, status, result }: StepsFeedbackProps) => {
@@ -267,16 +309,21 @@ export const StepsFeedback = ({ args, respond, status, result }: StepsFeedbackPr
   }
 
   // Mounted fresh for a completed call, the local state is empty: read the decision from the result.
-  const recorded = status === "complete" ? recordedDecision(result) : null;
-  const confirmed = recorded?.accepted ? (recorded.steps ?? []).map((step) => step.description) : null;
+  const rows = args.steps.map((step) => step.description);
+  const read = status === "complete" ? recordedDecision(result) : null;
+  const fitted = read?.accepted ? placeConfirmed(rows, read.steps) : null;
+  const recorded = read && (!read.accepted || fitted) ? read : null;
   const shownAccepted = accepted ?? recorded?.accepted ?? null;
+  // Rows come from the result only when there is no local state, as on a fresh mount.
+  const placement = localSteps.length === 0 ? fitted : null;
   const steps =
-    Array.isArray(localSteps) && localSteps.length > 0
+    localSteps.length > 0
       ? localSteps
-      : confirmed
-        ? args.steps.map((step) => ({ ...step, status: confirmed.includes(step.description) ? "enabled" : "disabled" }) as Step)
+      : placement
+        ? args.steps.map((step, i) => ({ ...step, status: placement[i] === "on" ? "enabled" : "disabled" }) as Step)
         : args.steps;
-  const enabledCount = steps.filter((step: Step) => step.status === "enabled").length;
+  const enabledCount = placement && read ? read.steps.length : steps.filter((step: Step) => step.status === "enabled").length;
+  const notes = placement && read ? undeterminedNotes(rows, read.steps, placement) : [];
 
   const handleStepToggle = (index: number) => {
     setLocalSteps((prevSteps) =>
@@ -322,9 +369,16 @@ export const StepsFeedback = ({ args, respond, status, result }: StepsFeedbackPr
             status={status}
             onToggle={() => handleStepToggle(index)}
             disabled={status !== "executing"}
+            undetermined={placement?.[index] === "undetermined"}
           />
         ))}
       </div>
+
+      {notes.map((note) => (
+        <p key={note} className={`text-sm mb-4 ${theme === "dark" ? "text-slate-400" : "text-gray-500"}`}>
+          {note}
+        </p>
+      ))}
 
       {/* Action Buttons - Different logic from InterruptHumanInTheLoop */}
       {shownAccepted === null && (

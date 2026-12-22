@@ -3,7 +3,7 @@ import test from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { StepsFeedback } from "./steps";
+import { StepsFeedback, type StepsFeedbackProps } from "./steps";
 
 // A completed approval, as the Dojo renders it when the card mounts fresh (a reload, or a
 // client returning to the thread): the tool call's arguments, status "complete", and the
@@ -23,8 +23,8 @@ const acceptedTwo = JSON.stringify({
   ],
 });
 
-function render(props: Record<string, unknown>) {
-  const html = renderToStaticMarkup(React.createElement(StepsFeedback as React.FC<any>, props));
+function render(props: StepsFeedbackProps) {
+  const html = renderToStaticMarkup(React.createElement(StepsFeedback, props));
   const text = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
   const checked = [...html.matchAll(/<input[^>]*>/g)].map((m) => /\schecked(=""|\s|>|\/)/.test(m[0]));
   return { text, checked };
@@ -49,4 +49,37 @@ test("a completed rejection mounted fresh shows Rejected", () => {
 test("control: with only the proposal in history, the card does not claim a decision", () => {
   const { text } = render({ args: proposed, status: "complete", result: undefined });
   assert.doesNotMatch(text, /Accepted|Rejected/);
+});
+
+// The result lists the confirmed steps by description, in order, with no row index. When
+// descriptions repeat, the order sometimes places them and sometimes doesn't.
+const step = (description: string) => ({ description, status: "enabled" as const });
+const acceptedSteps = (...descriptions: string[]) => JSON.stringify({ accepted: true, steps: descriptions.map(step) });
+
+test("repeated descriptions: the order of the confirmed steps places them", () => {
+  const args = { steps: [step("Review"), step("Deploy"), step("Review")] };
+  const { text, checked } = render({ args, status: "complete", result: acceptedSteps("Deploy", "Review") });
+  assert.match(text, /2\/3 Selected/);
+  assert.deepEqual(checked, [false, true, true]);
+});
+
+test("repeated descriptions the record can't place: the card says so instead of picking a row", () => {
+  const args = { steps: [step("Review"), step("Review")] };
+  const { text, checked } = render({ args, status: "complete", result: acceptedSteps("Review") });
+  assert.match(text, /1\/2 Selected/);
+  assert.deepEqual(checked, [false, false]);
+  assert.match(text, /1 of steps 1 and 2 \(“Review”\) was approved; the record doesn’t say which\./);
+  assert.match(text, /Accepted/);
+});
+
+test("a malformed or foreign result is not restored", () => {
+  for (const result of [
+    JSON.stringify({ accepted: true, steps: {} }),
+    JSON.stringify({ accepted: true, steps: [null] }),
+    JSON.stringify({ accepted: true }),
+    acceptedSteps("Not one of these steps"),
+  ]) {
+    const { text } = render({ args: proposed, status: "complete", result });
+    assert.doesNotMatch(text, /Accepted|Rejected/, result);
+  }
 });
