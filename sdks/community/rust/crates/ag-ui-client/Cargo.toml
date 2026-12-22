@@ -1,13 +1,13 @@
 [package]
 name = "ag-ui-client"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Client library for the AG-UI protocol."
 license = "MIT"
 readme = "README.md"
 
 [dependencies]
-ag-ui-core = { version = "0.1.0" }
+ag-ui-core = { version = "0.2.0" }
 thiserror = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
