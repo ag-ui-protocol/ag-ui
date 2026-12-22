@@ -20,6 +20,13 @@ class SessionBindingStore(Protocol):
     async def load(self, thread_id: str) -> SessionBinding | None: ...
     async def save(self, thread_id: str, binding: SessionBinding) -> None: ...
 
+ABANDONED_CHILD_TOOL_RESULT = 'The subagent ended before this call returned a result.'
+"""Content of the TOOL_CALL_RESULT that closes a subagent child call the turn
+ended without answering. It says the call did not finish; it is not a result
+the tool produced. The tool message in MESSAGES_SNAPSHOT carries the same text
+as its ``error``."""
+
+
 class UnmatchedToolResult(ValueError):
     def __init__(self):
         super().__init__('No saved SDK deferral matches this frontend result')
@@ -84,9 +91,9 @@ class RecoveryRun:
         self.assert_supported()
         self.deferred_tools = {}
         self.child_tools = {}
-        # Child calls dropped at a turn end without a result. The adapter keeps
-        # them out of the client's tool-call stream: no result is invented for
-        # them, and nothing offers them to the client as pending.
+        # Child calls dropped at a turn end without a result. The adapter closes
+        # each one the client saw start with ABANDONED_CHILD_TOOL_RESULT, so a
+        # finished run leaves none of them pending.
         self.abandoned_children = set()
         self.decision = None
         self.consumed = False

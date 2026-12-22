@@ -280,11 +280,13 @@ approvals.
 
 Any other child call still open at turn end (for example under a background
 subagent, or after an error result mid-subagent) is dropped and logged; it does
-not block the thread. The parent session never resumes such a call. Child tool-call
-events are streamed to the client only once the child's result arrives (or, for a
-deferred child, at turn end), so a dropped child never reaches the client as a
-started call without a result, which the client would report as pending. No
-result is invented for it, and its entry is removed from `MESSAGES_SNAPSHOT`.
+not block the thread. The parent session never resumes such a call. Child tool
+calls stream to the client live, like any other tool call. Before `RUN_FINISHED`,
+each dropped child the client saw start is closed with a `TOOL_CALL_RESULT` whose
+content is "The subagent ended before this call returned a result." (exported as
+`ABANDONED_CHILD_TOOL_RESULT`); the `MESSAGES_SNAPSHOT` tool message carries the same text as content and
+`error`. Without it the client would report the child as pending. A late SDK answer
+for a closed child is not sent. A deferred call gets no closing result.
 
 Threads already blocked by an older release recover on the next new user
 message: a binding whose `unsupportedPendingTools` holds only child entries without

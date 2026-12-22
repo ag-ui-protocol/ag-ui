@@ -58,7 +58,8 @@ __all__ = [
 ]
 
 
-from .recovery import SessionBinding, SessionBindingStore
+from .recovery import SessionBinding, SessionBindingStore, ABANDONED_CHILD_TOOL_RESULT
+__all__.append("ABANDONED_CHILD_TOOL_RESULT")
 
 from .native_recovery import NativeChildRecoveryConfig
 __all__.append("NativeChildRecoveryConfig")

@@ -34,7 +34,7 @@ export function handleToolUseBlock(
   threadId: string,
   runId: string,
   currentState: unknown,
-  subscriber: Pick<Subscriber<ProcessedEvent>, "next">,
+  subscriber: Subscriber<ProcessedEvent>,
 ): HandleToolUseResult {
   const toolName = block.name ?? "unknown";
   const toolInput = (block.input as Record<string, unknown>) ?? {};

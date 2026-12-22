@@ -1,6 +1,7 @@
 """Restart controls use saved SDK identities. Native transcript history only verifies
 results the client resubmits; it never infers a pending call or a decision."""
 from copy import deepcopy
+import json
 from types import SimpleNamespace
 import pytest
 from ag_ui.core import ToolMessage
@@ -1214,27 +1215,43 @@ def _client_pending_tool_calls(events):
     return [call_id for call_id in started if call_id not in answered]
 
 
+def _tool_events(events, call_id):
+    kinds = ('TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END', 'TOOL_CALL_RESULT')
+    return [e for e in events if e.type in kinds and getattr(e, 'tool_call_id', None) == call_id]
+
+
+def _index(events, kind, call_id):
+    return next(i for i, e in enumerate(events) if e.type == kind and getattr(e, 'tool_call_id', None) == call_id)
+
+
 CHILD = {'id': 'child-read', 'name': 'Read', 'input': {'file_path': '/fixture'}}
 
 
-def _child_turn(path, *, resolved=False, frontend=None, hook=None):
+def _child_turn(path, *, child_result='none', frontend=None, deferred_child=None, hook=None):
+    """child_result: 'none', 'live' (before the parent's result) or 'late' (after the turn's ResultMessage)."""
     from claude_agent_sdk import AssistantMessage, UserMessage, ToolUseBlock, ToolResultBlock, ResultMessage, SystemMessage
     from claude_agent_sdk.types import StreamEvent
     async def turn():
         yield SystemMessage(subtype='init', data={'session_id': 'original'})
         yield AssistantMessage(content=[ToolUseBlock(id='parent-agent', name='Agent', input={'prompt': 'work', 'run_in_background': True})], model='synthetic')
+        child = deferred_child or CHILD
         if path == 'streamed':
             for event in ({'type': 'message_start', 'message': {'id': 'child-message'}},
-                          {'type': 'content_block_start', 'content_block': {'type': 'tool_use', 'id': CHILD['id'], 'name': CHILD['name'], 'input': {}}},
-                          {'type': 'content_block_delta', 'delta': {'type': 'input_json_delta', 'partial_json': '{"file_path": "/fixture"}'}},
+                          {'type': 'content_block_start', 'content_block': {'type': 'tool_use', 'id': child['id'], 'name': child['name'], 'input': {}}},
+                          {'type': 'content_block_delta', 'delta': {'type': 'input_json_delta', 'partial_json': json.dumps(child['input'])}},
                           {'type': 'content_block_stop'}, {'type': 'message_stop'}):
                 yield StreamEvent(uuid='child-stream', session_id='original', event=event, parent_tool_use_id='parent-agent')
-        yield AssistantMessage(content=[ToolUseBlock(**CHILD)], model='synthetic', parent_tool_use_id='parent-agent')
-        child_result = UserMessage(content=[ToolResultBlock(tool_use_id=CHILD['id'], content='child done')], parent_tool_use_id='parent-agent')
-        if resolved:
-            yield child_result
-        yield UserMessage(content=[ToolResultBlock(tool_use_id='parent-agent', content='Agent launched')])
+        yield AssistantMessage(content=[ToolUseBlock(**child)], model='synthetic', parent_tool_use_id='parent-agent')
         result = {}
+        if deferred_child:
+            await hook({'hook_event_name': 'PreToolUse', 'tool_name': child['name'], 'tool_use_id': child['id'],
+                        'tool_input': child['input']}, child['id'], {})
+            result = {'stop_reason': 'tool_deferred', 'deferred_tool_use': child}
+        answer = UserMessage(content=[ToolResultBlock(tool_use_id=CHILD['id'], content='child done')], parent_tool_use_id='parent-agent')
+        if not deferred_child:
+            yield UserMessage(content=[ToolResultBlock(tool_use_id='parent-agent', content='Agent launched')])
+        if child_result == 'live':
+            yield answer
         if frontend:
             yield AssistantMessage(content=[ToolUseBlock(**frontend)], model='synthetic')
             await hook({'hook_event_name': 'PreToolUse', 'tool_name': frontend['name'], 'tool_use_id': frontend['id'],
@@ -1242,9 +1259,8 @@ def _child_turn(path, *, resolved=False, frontend=None, hook=None):
             result = {'stop_reason': 'tool_deferred', 'deferred_tool_use': frontend}
         yield ResultMessage(subtype='success', duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1,
                             session_id='original', **result)
-        if not resolved:
-            # A late answer for a dropped call stays out of the stream too.
-            yield child_result
+        if child_result == 'late':
+            yield answer
     return turn()
 
 
@@ -1271,48 +1287,62 @@ def _child_input():
         messages=[{'id': 'start', 'role': 'user', 'content': 'start'}])
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('path', ['streamed', 'complete'])
-async def test_abandoned_child_is_not_left_pending_after_a_successful_turn(monkeypatch, path):
-    adapter = _child_adapter(monkeypatch, _JsonStore(), path=path)
+async def _run_child_turn(monkeypatch, store=None, **turn_options):
+    adapter = _child_adapter(monkeypatch, store or _JsonStore(), **turn_options)
     try:
-        events = [e async for e in adapter.run(_child_input())]
+        return [e async for e in adapter.run(_child_input())]
     finally:
         await adapter.shutdown()
-    assert events[-1].type == 'RUN_FINISHED'
-    assert [e for e in events if getattr(e, 'tool_call_id', None) == CHILD['id']] == []
-    assert [e.type for e in events if getattr(e, 'tool_call_id', None) == 'parent-agent'] == [
+
+
+@pytest.mark.asyncio
+async def test_child_call_streams_live_before_its_result(monkeypatch):
+    events = await _run_child_turn(monkeypatch, path='complete', child_result='live')
+    assert [e.type for e in _tool_events(events, CHILD['id'])] == [
         'TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END', 'TOOL_CALL_RESULT']
-    snapshot = [e for e in events if e.type == 'MESSAGES_SNAPSHOT'][-1]
-    assert [call.id for m in snapshot.messages for call in (getattr(m, 'tool_calls', None) or [])] == ['parent-agent']
+    assert _index(events, 'TOOL_CALL_START', CHILD['id']) < _index(events, 'TOOL_CALL_RESULT', 'parent-agent')
+    assert _tool_events(events, CHILD['id'])[-1].content == 'child done'
     assert _client_pending_tool_calls(events) == []
 
 
 @pytest.mark.asyncio
-async def test_completed_child_call_is_still_streamed_before_its_result(monkeypatch):
-    adapter = _child_adapter(monkeypatch, _JsonStore(), path='complete', resolved=True)
-    try:
-        events = [e async for e in adapter.run(_child_input())]
-    finally:
-        await adapter.shutdown()
-    assert [e.type for e in events if getattr(e, 'tool_call_id', None) == CHILD['id']] == [
-        'TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END', 'TOOL_CALL_RESULT']
+@pytest.mark.parametrize('path', ['streamed', 'complete'])
+async def test_abandoned_child_is_closed_once_as_not_finished(monkeypatch, path):
+    from ag_ui_claude_sdk import ABANDONED_CHILD_TOOL_RESULT
+    assert ABANDONED_CHILD_TOOL_RESULT == 'The subagent ended before this call returned a result.'
+    # The late answer after the turn's ResultMessage is not sent a second time.
+    events = await _run_child_turn(monkeypatch, path=path, child_result='late')
+    assert events[-1].type == 'RUN_FINISHED'
+    child_events = _tool_events(events, CHILD['id'])
+    assert [e.type for e in child_events] == ['TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END', 'TOOL_CALL_RESULT']
+    assert _index(events, 'TOOL_CALL_START', CHILD['id']) < _index(events, 'TOOL_CALL_RESULT', 'parent-agent')
+    assert child_events[-1].content == ABANDONED_CHILD_TOOL_RESULT
+    snapshot = [e for e in events if e.type == 'MESSAGES_SNAPSHOT'][-1]
+    closing = [m for m in snapshot.messages if m.role == 'tool' and m.tool_call_id == CHILD['id']]
+    assert [(m.content, m.error) for m in closing] == [(ABANDONED_CHILD_TOOL_RESULT, ABANDONED_CHILD_TOOL_RESULT)]
     assert _client_pending_tool_calls(events) == []
 
 
 @pytest.mark.asyncio
 async def test_deferred_frontend_call_stays_pending_next_to_an_abandoned_child(monkeypatch):
-    import json
+    import json as _json
+    from ag_ui_claude_sdk import ABANDONED_CHILD_TOOL_RESULT
     store = _JsonStore()
-    adapter = _child_adapter(monkeypatch, store, path='complete', frontend=deepcopy(FRONTEND))
-    try:
-        events = [e async for e in adapter.run(_child_input())]
-    finally:
-        await adapter.shutdown()
+    events = await _run_child_turn(monkeypatch, store, path='complete', frontend=deepcopy(FRONTEND))
     assert events[-1].type == 'RUN_FINISHED'
     assert events[-1].outcome.pending_tool_call_ids == [FRONTEND['id']]
-    assert [e for e in events if getattr(e, 'tool_call_id', None) == CHILD['id']] == []
-    start = next(e for e in events if e.type == 'TOOL_CALL_START' and e.tool_call_id == FRONTEND['id'])
-    assert start.tool_call_name == 'confirm'
+    assert [e.type for e in _tool_events(events, FRONTEND['id'])] == ['TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END']
+    assert _tool_events(events, CHILD['id'])[-1].content == ABANDONED_CHILD_TOOL_RESULT
     assert _client_pending_tool_calls(events) == [FRONTEND['id']]
-    assert json.loads(store.value)['pending'] == FRONTEND
+    assert _json.loads(store.value)['pending'] == FRONTEND
+
+
+@pytest.mark.asyncio
+async def test_deferred_child_gets_no_closing_result(monkeypatch):
+    import json as _json
+    store = _JsonStore()
+    deferred_child = {**deepcopy(FRONTEND), 'id': 'deferred-child'}
+    events = await _run_child_turn(monkeypatch, store, path='complete', deferred_child=deferred_child)
+    assert [e.type for e in _tool_events(events, 'deferred-child')] == ['TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END']
+    assert _json.loads(store.value)['unsupported_pending_tools'] == [
+        {**deferred_child, 'parentToolUseId': 'parent-agent', 'deferred': True}]

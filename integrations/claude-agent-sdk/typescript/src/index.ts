@@ -30,6 +30,7 @@ export {
   MAX_HEARTBEAT_INTERVAL_MS,
 } from "./heartbeat";
 
+export { ABANDONED_CHILD_TOOL_RESULT } from "./recovery";
 export type {
   SessionBinding,
   SessionBindingStore,

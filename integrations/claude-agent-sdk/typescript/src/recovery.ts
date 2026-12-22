@@ -37,6 +37,15 @@ export interface SessionRecoveryConfig {
   deferTools?: string[];
 }
 
+/**
+ * Content of the TOOL_CALL_RESULT that closes a subagent child call the turn
+ * ended without answering. It says the call did not finish; it is not a result
+ * the tool produced. The tool message in MESSAGES_SNAPSHOT carries the same
+ * text as its `error`.
+ */
+export const ABANDONED_CHILD_TOOL_RESULT =
+  "The subagent ended before this call returned a result.";
+
 class UnmatchedToolResult extends Error {
   constructor() {
     super("No saved SDK deferral matches this frontend result.");
@@ -133,9 +142,9 @@ export class RecoveryRun {
 
   private deferredTools = new Map<string, SDKDeferredToolUse>();
   /**
-   * Child calls dropped at a turn end without a result. The adapter keeps
-   * them out of the client's tool-call stream: no TOOL_CALL_RESULT is
-   * invented for them, and nothing offers them to the client as pending.
+   * Child calls dropped at a turn end without a result. The adapter closes
+   * each one the client saw start with {@link ABANDONED_CHILD_TOOL_RESULT},
+   * so a finished run leaves none of them pending.
    */
   readonly abandonedChildren = new Set<string>();
   private childTools = new Map<
