@@ -243,24 +243,35 @@ describe("prepareRunInput ADK output reconciliation", () => {
       }),
     });
 
-    const prepared = await prepare(runner, session, {
+    const request: RunAgentInput = {
       ...input([
         {
           id: "act-1",
           role: "activity",
           activityType: "PLAN",
           content: { step: "waiting" },
-        } as any,
+        },
       ]),
       resume: [
-        {
-          interruptId: "ask-1",
-          status: "resolved" as const,
-          payload: "approved",
-        },
+        { interruptId: "ask-1", status: "resolved", payload: "approved" },
       ],
+    };
+
+    await expect(
+      prepare(runner, session, {
+        ...request,
+        messages: [
+          { id: "user-2", role: "user", content: "New work" },
+          ...request.messages,
+        ],
+      }),
+    ).rejects.toMatchObject({ code: "RESUME_WITH_NEW_INPUT" });
+
+    const prepared = await prepare(runner, session, request);
+    expect(prepared).toMatchObject({
+      kind: "run",
+      content: { parts: [{ functionResponse: { id: "ask-1" } }] },
     });
-    expect(prepared.kind).toBe("run");
   });
 
   it("ignores trailing activity messages when selecting the current user message", async () => {

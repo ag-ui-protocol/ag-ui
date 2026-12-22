@@ -194,8 +194,7 @@ export async function prepareRunInput(
 ): Promise<PreparedRunInput> {
   const seen = seenMessageIds(session.events);
   const persisted = persistedAdkIdentifiers(session.events);
-  // Activity messages describe UI/runtime state and are never persisted to ADK
-  // session history (convertMessage returns undefined), so exclude them here.
+  // Ignore UI activity when checking for new input and selecting the current turn.
   const unseen = input.messages.filter(
     (message) =>
       message.role !== "activity" &&
