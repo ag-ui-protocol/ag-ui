@@ -73,7 +73,8 @@ adapter sends a keepalive:
 { "type": "CUSTOM", "name": "claude:heartbeat", "value": {} }
 ```
 
-AG-UI clients ignore `CUSTOM` events whose name they do not know, so this is safe for any client.
+Subscribers should ignore unrecognized `CUSTOM` event names. Treat `claude:heartbeat` as a
+transport keepalive only. It carries no information about tool progress.
 It is never sent before `RUN_STARTED` or after `RUN_FINISHED`/`RUN_ERROR`, and it never delays or
 reorders the run's own events.
 
@@ -101,8 +102,8 @@ rather than bytes would still see a silent run. The name is exported as
 
 On the legacy client bridge (`legacy_to_be_removed_runAgentBridged` in `@ag-ui/client`), every
 `CUSTOM` event becomes a `MetaEvent` with the same name and value, and heartbeats are no exception:
-legacy consumers receive `MetaEvent` `claude:heartbeat` and should ignore names they do not know,
-as AG-UI clients do. The bridge is shared by every integration, so it does not single heartbeats
+legacy consumers receive `MetaEvent` `claude:heartbeat` and should ignore names they do not know.
+The bridge is shared by every integration, so it does not single heartbeats
 out.
 
 ### Query timeout (`query_timeout_seconds`)
