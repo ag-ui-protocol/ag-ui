@@ -137,7 +137,7 @@ export const agentsIntegrations = {
 
   "adk-middleware": async () => {
     const agents = mapAgents(
-      (path) => new ADKAgent({ url: `${envVars.adkMiddlewareUrl}/${path}` }),
+      (path) => new ADKAgent({ url: `${envVars.adkMiddlewareUrl}/${path}/` }),
       {
         agentic_chat: "chat",
         agentic_generative_ui: "adk-agentic-generative-ui",
@@ -693,7 +693,7 @@ export const agentsIntegrations = {
         },
       ),
       human_in_the_loop: new AWSStrandsAgent({
-        url: `${envVars.awsStrandsUrl}/human-in-the-loop`,
+        url: `${envVars.awsStrandsUrl}/human-in-the-loop/`,
         debug: true,
       }),
     };
@@ -783,7 +783,7 @@ export const agentsIntegrations = {
   },
 
   ag2: async () =>
-    mapAgents((path) => new Ag2Agent({ url: `${envVars.ag2Url}/${path}` }), {
+    mapAgents((path) => new Ag2Agent({ url: `${envVars.ag2Url}/${path}/` }), {
       agentic_chat: "agentic_chat",
       // The adapter puts the client's context into the prompt, so the
       // plain chat agent serves the generative UI demos.

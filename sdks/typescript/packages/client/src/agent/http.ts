@@ -38,6 +38,13 @@ function sanitizeOutgoingInput(input: RunAgentInput): RunAgentInput {
   return changed ? { ...input, messages } : input;
 }
 
+function isRedirectRefusalError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const cause = (error as { cause?: unknown }).cause;
+  const pattern = /unexpected redirect|redirect mode/i;
+  return pattern.test(error.message) || (cause instanceof Error && pattern.test(cause.message));
+}
+
 export class HttpAgent extends AbstractAgent {
   public url: string;
   public headers: Record<string, string>;
@@ -60,6 +67,11 @@ export class HttpAgent extends AbstractAgent {
       },
       body: JSON.stringify(sanitizeOutgoingInput(input)),
       signal: this.abortController.signal,
+      // The run request carries the conversation and developer auth headers.
+      // Never let fetch follow a server-chosen redirect with that payload:
+      // surfacing redirects as errors keeps a compromised endpoint from
+      // re-issuing the POST (and everything in it) at another origin.
+      redirect: "error",
     };
   }
 
@@ -96,12 +108,22 @@ export class HttpAgent extends AbstractAgent {
     // before requestInit, so a subclass overriding the request shape still
     // transmits enforced input. Unknown material is stripped with a warning;
     // a malformed known field fails the run before a byte leaves the process.
-    const httpEvents = runHttpRequest(() =>
-      this.fetch(
-        this.url,
-        this.requestInit(enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries })),
-      ),
-    );
+    const httpEvents = runHttpRequest(async () => {
+      try {
+        return await this.fetch(
+          this.url,
+          this.requestInit(enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries })),
+        );
+      } catch (error) {
+        if (isRedirectRefusalError(error)) {
+          throw new Error(
+            "Refusing to follow redirect from agent endpoint. Configure the final URL directly.",
+            { cause: error },
+          );
+        }
+        throw error;
+      }
+    });
     return transformHttpEventStream(httpEvents, this.debugLogger);
   }
 
