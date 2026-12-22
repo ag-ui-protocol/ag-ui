@@ -1,23 +1,21 @@
 /**
  * Tests for the resume-skips-regeneration fix.
  *
- * The bug: prepareStream's regeneration detection
- *   (stateNonSystemCount > inputNonSystemCount)
- * runs BEFORE the command.resume check. On the 2nd interrupt-resume cycle,
- * the LangGraph thread state has accumulated tool/AI messages from the first
- * interrupt while the frontend's input.messages hasn't — triggering the
- * regeneration path, which ignores command.resume and restarts the graph
- * fresh. The graph never re-hits interrupt(), no CUSTOM/on_interrupt event
- * is emitted, and the frontend's useInterrupt never sees the second interrupt.
+ * On a second interrupt-resume cycle, the LangGraph thread state holds the
+ * tool and AI messages from the first interrupt while the frontend's
+ * input.messages does not, so the checkpoint has more messages than the
+ * request. Without a resume check, prepareStream would read that as a
+ * regeneration and restart the graph, and the second interrupt would never
+ * reach the frontend. A resume is not a regeneration, so prepareStream skips
+ * regeneration detection when the request carries one: a non-empty
+ * RunAgentInput.resume[] or a non-null forwardedProps.command.resume.
  *
- * The fix: skip regeneration detection when forwardedProps.command.resume is
- * set. A resume is explicitly NOT a regeneration.
- *
- * NOTE: Same constraint as interrupt-handling.test.ts — LangGraphAgent can't
- * be instantiated in isolation (requires @ag-ui/client protoc). We test the
- * decision logic directly, using the same resume helpers agent.ts uses
- * (`aguiResumeEntries`, `legacyCommandResume`) so the two cannot drift:
- *   if (!hasResume && stateNonSystemCount > inputNonSystemCount)
+ * These tests check only that resume rule. `shouldRegenerate` below asks the
+ * same helpers prepareStream asks (`aguiResumeEntries`, `legacyCommandResume`)
+ * whether there is a resume, then applies a simplified message-count check.
+ * It leaves out the continuation checks prepareStream also runs (whether the
+ * request's message IDs are already in the checkpoint, and its last user
+ * message), so it is not a full copy of the regeneration decision.
  */
 
 import { describe, it, expect } from "vitest";
@@ -36,9 +34,9 @@ interface AgUiMessage {
 }
 
 /**
- * Mirrors the regeneration decision logic from agent.ts prepareStream.
- * Returns true when the adapter WOULD enter the regeneration path.
- * Updated to consider both forwardedProps.command.resume AND input.resume.
+ * The resume part of prepareStream's regeneration check, with a simplified
+ * message-count comparison. Returns true when a request without a resume
+ * would be considered for regeneration.
  */
 function shouldRegenerate(params: {
   agentStateMessages: LangGraphPlatformMessage[];
@@ -55,7 +53,7 @@ function shouldRegenerate(params: {
     (m) => m.role !== "system",
   ).length;
 
-  // Same decision as agent.ts prepareStream.
+  // The same resume helpers prepareStream uses.
   const hasResume =
     aguiResumeEntries(aguiResume as any) !== undefined ||
     legacyCommandResume({ command: { resume: commandResume } }) !== undefined;
@@ -187,8 +185,8 @@ describe("Resume skips regeneration detection", () => {
     ).toBe(false);
   });
 
-  it("should handle empty resume object as truthy (command.resume = {})", () => {
-    // An empty object is truthy in JS — if the graph sends resume: {}, it's still a resume
+  it("treats an empty resume object as a resume (command.resume = {})", () => {
+    // Only null and undefined are no resume, so a client sending resume: {} is resuming
     expect(
       shouldRegenerate({
         agentStateMessages: threadStateMessages,
