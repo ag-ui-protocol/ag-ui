@@ -24,12 +24,23 @@ export class ADKAgent extends HttpAgent {
         ...this.headers,
         Accept: "application/json",
       },
+      // Refuse redirects so auth headers from this.headers are never forwarded
+      // to a server-chosen redirect target.
+      redirect: "error",
     };
   }
 
   async getCapabilities(): Promise<AgentCapabilities> {
     const url = this.capabilitiesUrl();
-    const response = await fetch(url, this.capabilitiesRequestInit());
+    // Enforce redirect: "error" after capabilitiesRequestInit() so a subclass
+    // override supplying custom auth headers cannot re-enable redirects.
+    const { headers, credentials, ...rest } = this.capabilitiesRequestInit();
+    const response = await fetch(url, {
+      ...rest,
+      headers,
+      credentials,
+      redirect: "error",
+    });
 
     if (!response.ok) {
       let body: string;
