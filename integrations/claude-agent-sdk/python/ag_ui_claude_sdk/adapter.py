@@ -100,7 +100,7 @@ class ClaudeAgentAdapter:
         description: str = "",
         max_workers: int = 1000,
         worker_ttl_seconds: float = 1800,   # 30 min
-        query_timeout_seconds: Optional[float] = None,   # None or 0: no cap
+        query_timeout_seconds: Optional[float] = 300,   # None or 0: no cap
         *,
         session_binding_store=None,
         resolve_profile=None,
@@ -128,8 +128,9 @@ class ClaudeAgentAdapter:
         self._run_guidance = run_guidance
         self._max_workers = max_workers
         self._worker_ttl_seconds = worker_ttl_seconds
-        # None (the default) or 0: no cap, so a long tool call is never cut;
-        # heartbeats keep the quiet run's connection alive. Validated here so
+        # Cap on the whole query's duration, 300 s by default. Heartbeats do
+        # not extend it: a worker can stay alive without answering, so long
+        # runs opt in with a larger cap or None / 0 (no cap). Validated here so
         # a bad value fails at construction.
         self._query_timeout_seconds = resolve_query_timeout(query_timeout_seconds)
         # thread_id -> {"worker": SessionWorker, "last_used": datetime, "active": bool, "active_runs": int}

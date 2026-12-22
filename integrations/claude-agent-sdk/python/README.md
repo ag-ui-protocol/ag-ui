@@ -107,11 +107,13 @@ out.
 
 ### Query timeout (`query_timeout_seconds`)
 
-By default (`None`) there is no timeout, so the adapter never cuts a long tool call; the heartbeats
-above keep hosts and proxies from dropping the quiet connection. Set `query_timeout_seconds` to a
-number of seconds to bound how long the adapter waits on the Claude SDK. `None` or `0` means no
-timeout. A negative, NaN or infinite value, a `bool`, a non-number, or a value above 2147483.647
-(the TypeScript adapter's maximum) raises `ValueError` when the adapter is built.
+`query_timeout_seconds` (default `300`) caps how long a whole query may take, from the moment the
+adapter starts reading the Claude SDK's response. It caps the query's total duration, not silence:
+heartbeats do not extend it, and a run that is still streaming is cut all the same. When the cap
+runs out the run ends with `RUN_ERROR` ("Query timed out after …s"). A deployment whose tool calls
+can take longer than that should pass a larger value, or `None` or `0` for no cap. A negative, NaN
+or infinite value, a `bool`, a non-number, or a value above 2147483.647 (the TypeScript adapter's
+maximum) raises `ValueError` when the adapter is built.
 
 ## Session Persistence
 

@@ -8,7 +8,7 @@ These cover four changes:
           ``RUN_FINISHED`` and released on EVERY exit path. Different thread_ids
           stay concurrent.
   Fix 2 — a worker that never answers ends the run with RUN_ERROR once
-          ``query_timeout_seconds`` (off by default; validated at construction)
+          ``query_timeout_seconds`` (300 s by default; validated at construction)
           runs out, instead of hanging.
   Fix 3 — worker-death fan-out: ``SessionWorker`` signals a terminal
           WorkerError + None sentinel to ALL in-flight output queues on fatal
@@ -590,9 +590,11 @@ class TestSerializeSameThread:
 
 
 class TestQueryTimeout:
-    def test_default_is_no_cap(self):
-        # No cap by default, so a long tool call is never cut by the adapter.
-        assert ClaudeAgentAdapter(name="t")._query_timeout_seconds is None
+    def test_default_is_300_seconds(self):
+        # A worker can stay alive without answering while heartbeats keep the
+        # connection busy, so a run is capped by default. Longer runs opt in
+        # with a larger cap, or None / 0 for none.
+        assert ClaudeAgentAdapter(name="t")._query_timeout_seconds == 300
 
     def test_override_honored_and_zero_means_no_cap(self):
         assert ClaudeAgentAdapter(name="t", query_timeout_seconds=12.0)._query_timeout_seconds == 12.0
@@ -612,8 +614,7 @@ class TestQueryTimeout:
     @pytest.mark.asyncio
     async def test_unresponsive_worker_times_out_not_hang(self, make_input, monkeypatch):
         # A worker that never yields must surface RUN_ERROR (timeout), not hang.
-        # The default is no cap, under which this worker would hang forever, so
-        # the test sets a short one.
+        # The test sets a cap far shorter than the 300 s default.
         class _HangingWorker:
             def __init__(self, *a, **kw):
                 pass
