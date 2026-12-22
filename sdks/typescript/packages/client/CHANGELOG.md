@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.7 — 2026-12-21
 
 - JSON Patch `copy` operations now have a per-run budget. The copies of all `STATE_DELTA` and `ACTIVITY_DELTA` patches in one run may write at most 1,000,000 JSON values and 16 MiB (16,777,216 bytes) of estimated serialized size together. Each copy is charged before it is made.
 - The copy budget starts over only when the client starts a run. No server event resets it, including `RUN_STARTED`.

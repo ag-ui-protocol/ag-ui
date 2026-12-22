@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.7 — 2026-12-21
+
+- Maintenance release; no consumer-facing changes. Released together with the hardening in `@ag-ui/client` 1.0.7.
+
+### Breaking changes
+
+None.
+
 ## 1.0.6 — 2026-12-19
 
 - Maintenance release; no consumer-facing changes identified.
