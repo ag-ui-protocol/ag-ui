@@ -156,6 +156,14 @@ jobs:
         working-directory: apps/dojo
         run: pnpm test:a2ui-config
 
+      # Mirrors the `test:human-in-the-loop-card` package script. Renders the
+      # shared human_in_the_loop card for a completed call and checks that it
+      # shows the recorded decision. Needs only the dojo's installed deps
+      # (react, react-dom, next-themes), so it shares this job's install.
+      - name: Human-in-the-loop card shows a completed decision
+        working-directory: apps/dojo
+        run: pnpm test:human-in-the-loop-card
+
   event-trace-unit:
     name: dojo / event-trace-unit
     if: ${{ !inputs.published }}
