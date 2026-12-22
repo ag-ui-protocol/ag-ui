@@ -783,6 +783,8 @@ export const agentsIntegrations = {
   },
 
   ag2: async () =>
+    // The trailing slash is the mounted demo's own URL; without it the server
+    // answers with a redirect, which the client does not follow.
     mapAgents((path) => new Ag2Agent({ url: `${envVars.ag2Url}/${path}/` }), {
       agentic_chat: "agentic_chat",
       // The adapter puts the client's context into the prompt, so the

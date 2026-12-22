@@ -16,6 +16,11 @@ internal actual fun createPlatformHttpClient(
     requestTimeout: Long,
     connectTimeout: Long
 ): HttpClient = HttpClient(Js) {
+    // Following a redirect re-sends the run request (its headers, and on 307/308 its body)
+    // to the Location host, so none is followed: the Js engine then fetches with
+    // redirect: "manual", and HttpAgent fails the run on the opaque redirect.
+    followRedirects = false
+
     install(ContentNegotiation) {
         json(AgUiJson)
     }

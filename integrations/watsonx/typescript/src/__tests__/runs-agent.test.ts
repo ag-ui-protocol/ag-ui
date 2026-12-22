@@ -1077,7 +1077,7 @@ describe("WatsonxRunsAgent", () => {
       expect(types(events)).toEqual([EventType.RUN_STARTED]);
     });
 
-    it("pins redirect mode to error on IAM token refresh and run stream requests", async () => {
+    it("pins redirect mode to manual on IAM token refresh and run stream requests", async () => {
       const futureExpiration = Math.floor(Date.now() / 1000) + 3600;
       const fetchMock = vi
         .fn()
@@ -1107,8 +1107,8 @@ describe("WatsonxRunsAgent", () => {
       });
 
       expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(fetchMock.mock.calls[0][1]?.redirect).toBe("error");
-      expect(fetchMock.mock.calls[1][1]?.redirect).toBe("error");
+      expect(fetchMock.mock.calls[0][1]?.redirect).toBe("manual");
+      expect(fetchMock.mock.calls[1][1]?.redirect).toBe("manual");
     });
   });
 });

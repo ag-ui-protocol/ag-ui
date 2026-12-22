@@ -1617,7 +1617,7 @@ importers:
   middlewares/mcp-middleware:
     dependencies:
       '@modelcontextprotocol/sdk':
-        specifier: ^1.0.0
+        specifier: ^1.15.0
         version: 1.29.0(@cfworker/json-schema@4.1.1)(zod@3.25.76)
       rxjs:
         specifier: 7.8.1

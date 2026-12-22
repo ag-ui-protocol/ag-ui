@@ -41,6 +41,140 @@ AgentStateMutation mergeMutations(const AgentStateMutation& first, const AgentSt
     return merged;
 }
 
+// Nesting levels above the value that a patch operation writes at `path`: one
+// per JSON Pointer segment. As in StateManager, "" and "/" name the root.
+size_t patchPathLevels(const std::string& path) {
+    if (path.empty() || path == "/") {
+        return 0;
+    }
+    return static_cast<size_t>(std::count(path.begin(), path.end(), '/'));
+}
+
+// The value an add, replace, copy or move just wrote at `path`. A final "-"
+// segment appends to an array, so the value is that array's last element.
+const nlohmann::json* writtenValue(const StateManager& stateManager, const std::string& path) {
+    const std::string appendSuffix = "/-";
+    if (path.size() >= appendSuffix.size() &&
+        path.compare(path.size() - appendSuffix.size(), appendSuffix.size(), appendSuffix) == 0) {
+        const nlohmann::json* parent = stateManager.valueAtPath(path.substr(0, path.size() - appendSuffix.size()));
+        if (parent != nullptr && parent->is_array()) {
+            return parent->empty() ? nullptr : &parent->back();
+        }
+    }
+    return stateManager.valueAtPath(path);
+}
+
+// Runs one step of a JSON Patch operation (reading it or applying it) with the
+// same error mapping as StateManager::applyPatch.
+template <typename Step>
+auto withPatchErrorMapping(Step&& step) -> decltype(step()) {
+    try {
+        return step();
+    } catch (const AgentError& e) {
+        Logger::errorf("applyPatchWithDepthLimit: patch operation failed: ", e.what());
+        throw;
+    } catch (const nlohmann::json::exception& e) {
+        Logger::errorf("applyPatchWithDepthLimit: patch JSON error: ", e.what());
+        throw AgentError(ErrorType::State, ErrorCode::StatePatchFailed,
+                         "JSON patch failed: " + std::string(e.what()));
+    } catch (const std::exception& e) {
+        Logger::errorf("applyPatchWithDepthLimit: patch error: ", e.what());
+        throw AgentError(ErrorType::State, ErrorCode::StatePatchFailed,
+                         "Patch operation failed: " + std::string(e.what()));
+    }
+}
+
+// Applies a JSON Patch to one working copy of `document` and checks the
+// nesting depth of each operation, so no intermediate result grows far past
+// `maxDepth` (a copy or move can double the depth). An operation can only
+// deepen the document where it writes: the levels of its path are checked
+// before it is applied, and the written value plus those levels after.
+//
+// A move takes its value out of "from", so where "path" is no deeper than
+// "from" it cannot deepen a document that was within the limit, and the value
+// it moves is not measured. A document that was already past the limit is
+// caught by the check of the whole document when the patch ends.
+//
+// The depth limit does not bound the size. Add, replace and test cost time
+// linear in the size of the value they take from the patch. A move does not
+// copy its value, and measures it only when "path" is deeper than "from". A
+// copy writes as many nodes as its source holds and so can double the document.
+// Each copy is charged to `copyBudget`, which the caller keeps for the whole
+// run, before it is made: its source is measured (nodes, estimated size and
+// depth) with a walk that stops once it is past what remains of the budget,
+// and a copy past kMaxCopiedJsonNodesPerRun or kMaxCopyBytes, or one that
+// would nest past `maxDepth`, is rejected without being made.
+//
+// Throws on failure; `document` itself is never modified, because the working
+// copy is dropped. The copies charged before the failure stay charged, and so
+// does a rejected copy that is past the budget.
+nlohmann::json applyPatchWithDepthLimit(const nlohmann::json& document, const nlohmann::json& patch,
+                                        size_t maxDepth, const std::string& subject, JsonCopyBudget& copyBudget) {
+    if (!patch.is_array()) {
+        throw AgentError(ErrorType::Validation, ErrorCode::ValidationInvalidArgument, "Patch must be an array");
+    }
+    StateManager stateManager(document);
+    for (const auto& opJson : patch) {
+        const JsonPatchOp op = withPatchErrorMapping([&] { return JsonPatchOp::fromJson(opJson); });
+
+        // Remove and test cannot deepen the document. Add, replace, copy and
+        // move write one value at "path", one level below the root per
+        // segment. The path is plain text, so the payload depth limit does not
+        // bound its length: a path past the limit is rejected before the
+        // operation runs, so an add never builds a chain of objects that
+        // cannot fit, and a copy never copies one.
+        const bool writesValue = op.op == PatchOperation::Add || op.op == PatchOperation::Replace ||
+                                 op.op == PatchOperation::Copy || op.op == PatchOperation::Move;
+        const size_t levels = writesValue ? patchPathLevels(op.path) : 0;
+        if (exceedsJsonDepthLimit(levels, maxDepth)) {
+            throwJsonNestingDepthExceeded(maxDepth, subject);
+        }
+
+        if (op.op == PatchOperation::Copy) {
+            // Charged and measured before the copy is made. A missing source
+            // is left to applyPatchOp, which reports it.
+            const nlohmann::json* source = withPatchErrorMapping([&] { return stateManager.valueAtPath(op.from); });
+            if (source != nullptr) {
+                const JsonCopyCost cost = measureJsonCopy(*source, copyBudget);
+                if (cost.exceeded != JsonCopyLimit::None) {
+                    chargeJsonCopy(copyBudget, cost);
+                    throwJsonCopyBudgetExceeded(cost.exceeded, subject);
+                }
+                // The copy lands `levels` below the root, as the source was.
+                if (exceedsJsonDepthLimit(levels + cost.depth, maxDepth)) {
+                    throwJsonNestingDepthExceeded(maxDepth, subject);
+                }
+                chargeJsonCopy(copyBudget, cost);
+            }
+        }
+
+        withPatchErrorMapping([&] { stateManager.applyPatchOp(op); });
+        const bool movesNoDeeper = op.op == PatchOperation::Move && levels <= patchPathLevels(op.from);
+        if (!writesValue || movesNoDeeper || op.op == PatchOperation::Copy) {
+            continue;
+        }
+
+        // Measure the value as written (for a final "-" segment, the element
+        // appended to the array).
+        const nlohmann::json* written = writtenValue(stateManager, op.path);
+        size_t writtenLevels = levels;
+        if (written == nullptr) {
+            // Not expected after a successful operation. The whole document
+            // holds the written value, so measure it instead.
+            written = &stateManager.currentState();
+            writtenLevels = 0;
+        }
+        if (exceedsJsonDepthLimit(writtenLevels + jsonNestingDepth(*written), maxDepth)) {
+            throwJsonNestingDepthExceeded(maxDepth, subject);
+        }
+    }
+    // A document that was already too deep stays rejected, as before.
+    if (!patch.empty()) {
+        enforceJsonNestingDepth(stateManager.currentState(), maxDepth, subject);
+    }
+    return stateManager.currentState();
+}
+
 }  // namespace
 
 // EventHandler implementation
@@ -299,7 +433,12 @@ AgentStateMutation EventHandler::handleEvent(std::unique_ptr<Event> event) {
     return mergeMutations(genericMutation, specificMutation);
 }
 
-void EventHandler::applyMutation(const AgentStateMutation& mutation) {
+void EventHandler::applyMutation(const AgentStateMutation& mutation, const std::string& stateSource) {
+    // Checked before anything changes, so a rejected mutation applies nothing.
+    if (mutation.state.has_value()) {
+        validateSuppliedStateDepth(mutation.state.value(), m_maxJsonDepth, stateSource);
+    }
+
     if (mutation.messages.has_value()) {
         m_messages = mutation.messages.value();
         rebuildMessageIndex();
@@ -493,6 +632,7 @@ void EventHandler::handleToolCallChunk(const ToolCallChunkEvent& event) {
 }
 
 void EventHandler::handleStateSnapshot(const StateSnapshotEvent& event) {
+    enforceJsonNestingDepth(event.snapshot, m_maxJsonDepth, "Agent state from STATE_SNAPSHOT");
     m_state = event.snapshot;
     notifyStateChanged();
 }
@@ -500,13 +640,23 @@ void EventHandler::handleStateSnapshot(const StateSnapshotEvent& event) {
 void EventHandler::handleStateDelta(const StateDeltaEvent& event) {
     // Re-throw on failure: a state divergence is a fatal condition. The caller
     // (processAvailableEvents) will catch it and terminate the run with an error.
-    StateManager stateManager(m_state);
-    stateManager.applyPatch(event.delta);
-    m_state = stateManager.currentState();
+    // Each delta is bounded when parsed, but deltas accumulate, so the result
+    // is bounded too; on any failure m_state keeps its previous value.
+    m_state = applyPatchWithDepthLimit(m_state, event.delta, m_maxJsonDepth, "Agent state after STATE_DELTA",
+                                       m_copyBudget);
     notifyStateChanged();
 }
 
 void EventHandler::handleMessagesSnapshot(const MessagesSnapshotEvent& event) {
+    // The SDK keeps the content of an activity message as JSON text, so the
+    // limit for activity content applies to it as to ACTIVITY_SNAPSHOT content.
+    // Checked before anything changes.
+    for (const Message& message : event.messages) {
+        if (message.role() == MessageRole::Activity) {
+            enforceJsonTextNestingDepth(message.content(), m_maxJsonDepth,
+                                        "MessagesSnapshotEvent: content of activity message '" + message.id() + "'");
+        }
+    }
     m_messages = event.messages;
     rebuildMessageIndex();
     notifyMessagesChanged();
@@ -710,6 +860,8 @@ void EventHandler::handleToolCallResult(const ToolCallResultEvent& event) {
 }
 
 void EventHandler::handleActivitySnapshot(const ActivitySnapshotEvent& event) {
+    enforceJsonNestingDepth(event.content, m_maxJsonDepth,
+                            "ActivitySnapshotEvent: content of message '" + event.messageId + "'");
     Message* existing = findMessage(event.messageId);
 
     if (!existing) {
@@ -739,22 +891,29 @@ void EventHandler::handleActivityDelta(const ActivityDeltaEvent& event) {
                          "ActivityDeltaEvent: message '" + event.messageId + "' is not an activity message");
     }
 
+    // Both the stored content and the patched result are bounded by the same
+    // value nesting depth limit as ACTIVITY_SNAPSHOT content, and the copies
+    // share the run's copy budget with STATE_DELTA.
+    const std::string limitSubject = "ActivityDeltaEvent: content of message '" + event.messageId + "'";
     try {
         // Default to empty object if content is absent, consistent with TypeScript (content ?? {})
         nlohmann::json currentContent = existing->content().empty()
             ? nlohmann::json::object()
-            : nlohmann::json::parse(existing->content());
+            : parseJsonWithDepthLimit(existing->content(), m_maxJsonDepth, limitSubject);
 
         nlohmann::json patchJson = nlohmann::json::array();
         for (const auto& op : event.patch) {
             patchJson.push_back(op.toJson());
         }
 
-        StateManager stateManager(currentContent);
-        stateManager.applyPatch(patchJson);
-        existing->setContent(stateManager.currentState().dump());
+        const nlohmann::json updatedContent =
+            applyPatchWithDepthLimit(currentContent, patchJson, m_maxJsonDepth, limitSubject, m_copyBudget);
+        existing->setContent(updatedContent.dump());
         existing->setActivityType(event.activityType);  // sync activityType from delta event
     } catch (const AgentError& e) {
+        if (e.code() == ErrorCode::ParseJsonError) {
+            throw;  // depth limit or copy budget: report it as-is, like the per-event check
+        }
         throw AGUI_ERROR(state, ErrorCode::StatePatchFailed,
                          "ActivityDeltaEvent: failed to update message '" + event.messageId + "': " + e.what());
     } catch (const std::exception& e) {

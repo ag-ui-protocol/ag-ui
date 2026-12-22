@@ -1,13 +1,13 @@
 [package]
 name = "ag-ui-client"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Client library for the AG-UI protocol."
 license = "MIT"
 readme = "README.md"
 
 [dependencies]
-ag-ui-core = { version = "0.1.0" }
+ag-ui-core = { version = "0.2.0" }
 thiserror = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -22,6 +22,11 @@ tokio = "1.36.0"
 
 [dev-dependencies]
 env_logger = "0.11.8"
+# Any crate in an application's build can turn this feature on, and Cargo then
+# turns it on for every user of serde_json: numbers keep all their digits, so
+# one can be megabytes long. The tests run with it on, so that the copy size
+# budget is checked against such numbers (see copy_budget_test.rs).
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 tokio = { version = "1.36.0", features = ["full"] }
 
 [[example]]

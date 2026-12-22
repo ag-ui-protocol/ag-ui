@@ -2,6 +2,7 @@ use crate::agent::{AgentError, AgentStateMutation};
 use crate::core::event::Event;
 use crate::core::types::{FunctionCall, Message, MessageId, Role, RunAgentInput, ToolCall};
 use crate::core::{AgentState, FwdProps, JsonValue};
+use crate::patch::{self, CopyBudget};
 use crate::subscriber::{AgentSubscriberParams, Subscribers};
 use json_patch::PatchOperation;
 use log::error;
@@ -19,6 +20,10 @@ where
     pub input: &'a RunAgentInput<StateT, FwdPropsT>,
     pub subscribers: Subscribers<StateT, FwdPropsT>,
     pub result: JsonValue,
+    /// What the copy operations of this run's STATE_DELTA patches may still
+    /// write (see `patch::MAX_COPIED_JSON_VALUES_PER_RUN` and
+    /// `patch::MAX_COPY_BYTES`).
+    copy_budget: CopyBudget,
 }
 
 impl<'a, StateT, FwdPropsT> EventHandler<'a, StateT, FwdPropsT>
@@ -38,6 +43,7 @@ where
             input,
             subscribers,
             result: JsonValue::Null,
+            copy_budget: CopyBudget::new(),
         }
     }
 
@@ -350,17 +356,23 @@ where
             }
             Event::StateDelta(e) => {
                 // Default behavior
-                let mut state_val = serde_json::to_value(&self.state)?;
+                let state_val = serde_json::to_value(&self.state)?;
 
                 // TODO: This cast to and from JsonValue seems unnecessary
                 let patches: Vec<PatchOperation> =
                     serde_json::from_value(serde_json::to_value(e.delta.clone())?)?;
 
-                json_patch::patch(&mut state_val, &patches).map_err(|err| {
-                    AgentError::Execution {
-                        message: format!("Failed to apply state patch: {err}"),
-                    }
-                })?;
+                // A copy can double the state, so a delta of a few copies could
+                // exhaust memory: the copies of a run share one budget. Every
+                // operation is also kept within patch::MAX_STATE_DEPTH, so the
+                // recursive conversions, clones and drops of the state below
+                // cannot overflow the stack.
+                let state_val =
+                    patch::apply(state_val, &patches, &mut self.copy_budget).map_err(|err| {
+                        AgentError::Execution {
+                            message: format!("Failed to apply state patch: {err}"),
+                        }
+                    })?;
                 let new_state: StateT = serde_json::from_value(state_val)?;
                 self.state = new_state;
                 current_mutation.state = Some(self.state.clone());
