@@ -1,6 +1,6 @@
 {
   "name": "@ag-ui/antigravity",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "AG-UI integration for Google Antigravity - thin TypeScript client for Antigravity-backed AG-UI agents",
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",

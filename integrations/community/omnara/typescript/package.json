@@ -1,6 +1,6 @@
 {
   "name": "@ag-ui/omnara",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "AG-UI integration for Omnara (hosted, durable agents)",
   "license": "MIT",
   "repository": {

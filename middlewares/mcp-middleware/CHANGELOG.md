@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.3 — 2026-12-21
 
 - MCP requests follow no redirect and stay on the configured server's origin. Every request is sent with `redirect: "manual"`, and a redirect response fails it with an error such as `Refused a 302 redirect from <origin>: redirects are not followed; configure the final URL instead`, so `connect()` fails at once. A request to another origin is refused before it is sent. Configure each server with its final URL.
 - `redirect: "error"` is not used, so the middleware runs on Cloudflare Workers without the `fetch_redirect_error` compatibility flag.
