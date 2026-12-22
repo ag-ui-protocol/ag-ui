@@ -177,7 +177,7 @@ describe("Token management", () => {
     expect(globalThis.fetch).toHaveBeenCalledTimes(2);
   });
 
-  it("pins redirect mode to error on IAM token refresh and stream requests", async () => {
+  it("pins redirect mode to manual on IAM token refresh and stream requests", async () => {
     const futureExpiration = Math.floor(Date.now() / 1000) + 3600;
     const fetchMock = vi
       .fn()
@@ -220,7 +220,7 @@ describe("Token management", () => {
     });
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock.mock.calls[0][1]?.redirect).toBe("error");
-    expect(fetchMock.mock.calls[1][1]?.redirect).toBe("error");
+    expect(fetchMock.mock.calls[0][1]?.redirect).toBe("manual");
+    expect(fetchMock.mock.calls[1][1]?.redirect).toBe("manual");
   });
 });

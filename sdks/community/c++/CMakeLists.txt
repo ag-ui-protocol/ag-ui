@@ -31,13 +31,15 @@ endif()
 # Find dependencies
 find_package(nlohmann_json 3.2.0 REQUIRED)
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(CURL REQUIRED libcurl)
+# 7.62.0 added the URL API (curl_url), used to name the origin of a refused redirect.
+pkg_check_modules(CURL REQUIRED libcurl>=7.62.0)
 
 # Source files
 set(AG_UI_SOURCES
     src/core/error.cpp
     src/core/event.cpp
     src/core/event_verifier.cpp
+    src/core/json_depth.cpp
     src/core/logger.cpp
     src/core/state.cpp
     src/core/subscriber.cpp
@@ -55,6 +57,7 @@ set(AG_UI_HEADERS
     src/core/error.h
     src/core/event.h
     src/core/event_verifier.h
+    src/core/json_depth.h
     src/core/logger.h
     src/core/state.h
     src/core/subscriber.h

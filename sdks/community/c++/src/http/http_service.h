@@ -74,10 +74,23 @@ public:
     void cancelRequest(const std::string& requestKey) override;
 
 private:
+    // Keeps the cancel flag of one SSE request registered for cancelRequest()
+    // until release().
+    class CancelRegistration;
+
     void setupCurlOptions(CURL* curl, const HttpRequest& request, struct curl_slist** headers);
+    // Sends the SSE request once and reports the outcome through the callbacks.
+    // A 3xx response is refused (no redirect is followed). Releases
+    // @p registration before it calls a completion or error callback, because
+    // such a callback may destroy this service.
+    void sendSseOnce(const HttpRequest& current, CancelRegistration& registration,
+                     const SseDataCallback& sseDataCallbackFunc,
+                     const SseCompleteCallback& completeCallbackFunc,
+                     const HttpErrorCallback& errorCallbackFunc);
     static size_t writeCallback(void* contents, size_t size, size_t nmemb, void* userp);
     static size_t sseWriteCallback(void* contents, size_t size, size_t nmemb, void* userp);
-    // Extracts HTTP status code from the response status line.
+    // Extracts HTTP status code from the response status line, and stops the
+    // transfer there on a 3xx (no redirect body is read).
     static size_t sseHeaderCallback(char* buffer, size_t size, size_t nitems, void* userdata);
 
     void registerCancelFlag(const std::string& key, const std::shared_ptr<std::atomic<bool>>& flag);
@@ -111,12 +124,14 @@ struct SseCallbackContext {
     int httpStatusCode;             ///< Written by sseHeaderCallback, read by sseWriteCallback (same thread).
     bool abortedDueToHttpError;     ///< Written by sseWriteCallback, read after curl_easy_perform() (same thread).
     bool abortedDueToCallbackException;  ///< Written by sseWriteCallback, read after curl_easy_perform().
+    bool abortedForRedirect;        ///< Written by sseHeaderCallback on a 3xx, read after curl_easy_perform().
     std::string errorBody;          ///< Server error response body collected on non-2xx (max 8 KiB).
     std::string callbackExceptionMessage;  ///< Captures the callback failure that aborted the stream.
 
     SseCallbackContext(SseDataCallback callback, std::atomic<bool>* flag)
         : onData(std::move(callback)), cancelFlag(flag),
-          httpStatusCode(0), abortedDueToHttpError(false), abortedDueToCallbackException(false) {}
+          httpStatusCode(0), abortedDueToHttpError(false), abortedDueToCallbackException(false),
+          abortedForRedirect(false) {}
 };
 
 }  // namespace agui
