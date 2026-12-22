@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.5 — 2026-12-21
 
 - The default Anthropic client follows no redirect, so the API key and the run input are not re-sent to a redirect target. A redirected request fails the run at once, and `onError` gets an error that contains `Refused a 307 redirect from <origin>`. A `client` you pass is used as it is.
 - The check uses `fetchWithoutRedirects` from `@ag-ui/client`, so the `@ag-ui/client` peer dependency is now `>=1.0.7`.
