@@ -528,7 +528,12 @@ class EventTranslator:
                         fc for fc in function_calls
                         if getattr(fc, 'id', None) not in all_lro_ids
                         and getattr(fc, 'id', None) not in self._client_emitted_tool_call_ids
-                        and getattr(fc, 'name', None) not in self._client_tool_names
+                        # A backend NodeTool may share its name with another
+                        # agent's client tool, so a known id beats the name.
+                        and (
+                            getattr(fc, 'id', None) in self.backend_tool_ids
+                            or getattr(fc, 'name', None) not in self._client_tool_names
+                        )
                         and getattr(fc, 'name', None) != self._last_completed_streaming_fc_name
                     ]
 

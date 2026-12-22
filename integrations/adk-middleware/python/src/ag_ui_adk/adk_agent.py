@@ -4225,17 +4225,14 @@ class ADKAgent:
             answers them, so they must not join pending_tool_calls or the
             HITL deferral set. They are registered as backend ids so the
             translator emits their START/ARGS/END before RESULT. Runs for
-            every event that can carry LRO ids, including the persisted
-            event in the LRO drain, whose call IDs may differ from the
-            partial event's.
+            every event, including the persisted event in the LRO drain,
+            whose call IDs may differ from the partial event's.
             """
             lro_ids = set(getattr(adk_event, 'long_running_tool_ids', []) or [])
-            if not lro_ids:
-                return lro_ids
-            # Not intersected with lro_ids: ADK 2.15 no longer tags NodeTool
-            # calls as long-running, but a call sharing an event with a
-            # client call still takes the LRO-only route and must be
-            # registered to be emitted there.
+            # Registered even when the event has no LRO ids: ADK 2.15 no
+            # longer tags NodeTool calls as long-running. The translator needs
+            # the id to emit a call that shares an event with a client call,
+            # or its name with another agent's client tool.
             backend_ids = ADKAgent._backend_node_tool_call_ids(
                 adk_event, node_tool_names, node_tool_names_by_agent
             )
