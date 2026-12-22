@@ -85,6 +85,37 @@ if not logger.handlers:
     logger.setLevel(getattr(logging, os.getenv("LOGLEVEL", "INFO").upper(), logging.INFO))
 
 
+class _QueryDeadline:
+    """The SDK message stream, ending in ``TimeoutError`` once ``seconds`` have passed.
+
+    The clock runs from construction, so the cap is on the whole query, and
+    time the consumer spends away (backpressure) counts too. The timeout is
+    armed only while a message is being awaited, never across the run's own
+    ``yield``: ``asyncio.timeout`` cancels the task that entered it, and
+    between yields that task is busy elsewhere (the heartbeat pump waiting for
+    the next pull, or the consumer itself), where the cancellation would end
+    the run as a bare cancellation instead of a ``RUN_ERROR``. A deadline that
+    passed while nobody was pulling is reported at the next pull.
+    """
+
+    def __init__(self, stream, seconds: float):
+        self._stream = stream.__aiter__()
+        self._deadline = asyncio.get_running_loop().time() + seconds
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if asyncio.get_running_loop().time() >= self._deadline:
+            raise TimeoutError()
+        async with asyncio.timeout_at(self._deadline):
+            return await self._stream.__anext__()
+
+
+def _with_query_deadline(stream, seconds: Optional[float]):
+    return _QueryDeadline(stream, seconds) if seconds else stream
+
+
 class ClaudeAgentAdapter:
     """
     AG-UI adapter for the Anthropic Claude Agent SDK.
@@ -420,9 +451,9 @@ class ClaudeAgentAdapter:
                 native = NativeChildRecovery(self._native_child_recovery, {STATE_MANAGEMENT_TOOL_FULL_NAME: execute_state})
                 yield RunStartedEvent(type=EventType.RUN_STARTED, thread_id=thread_id, run_id=run_id)
                 try:
-                    async with asyncio.timeout(self._query_timeout_seconds):
-                        async for event in self._stream_claude_sdk(native.run(input_data, options, prompt), thread_id, run_id, input_data, {t.name for t in input_data.tools}, open_task_activities):
-                            yield event
+                    native_stream = _with_query_deadline(native.run(input_data, options, prompt), self._query_timeout_seconds)
+                    async for event in self._stream_claude_sdk(native_stream, thread_id, run_id, input_data, {t.name for t in input_data.tools}, open_task_activities):
+                        yield event
                 finally:
                     native.stop()
                 if native.session_id:
@@ -658,20 +689,14 @@ class ClaudeAgentAdapter:
                     snapshot=input_data.state
                 )
             
-            # Translate Claude SDK messages into AG-UI events
-            if self._query_timeout_seconds:
-                async with asyncio.timeout(self._query_timeout_seconds):
-                    async for event in self._stream_claude_sdk(
-                        message_stream, thread_id, run_id, input_data,
-                        frontend_tool_names, open_task_activities,
-                    ):
-                        yield event
-            else:
-                async for event in self._stream_claude_sdk(
-                    message_stream, thread_id, run_id, input_data,
-                    frontend_tool_names, open_task_activities,
-                ):
-                    yield event
+            # Translate Claude SDK messages into AG-UI events. The deadline
+            # wraps the SDK stream, not this loop: see _QueryDeadline.
+            message_stream = _with_query_deadline(message_stream, self._query_timeout_seconds)
+            async for event in self._stream_claude_sdk(
+                message_stream, thread_id, run_id, input_data,
+                frontend_tool_names, open_task_activities,
+            ):
+                yield event
             
             # Terminal event — owned by run(), one per run. On a turn whose
             # ResultMessage carried is_error (API failure, #2145) RUN_ERROR
