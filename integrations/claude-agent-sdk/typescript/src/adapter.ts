@@ -356,11 +356,8 @@ export class ClaudeAgentAdapter extends AbstractAgent {
           if (recoveryConfig) await recoveryConfig.store.save(threadId, saved);
         }
         if (runCtx.lastResultData?.isError) {
-          const errorMessage = runCtx.lastResultData.result;
           throw new Error(
-            typeof errorMessage === "string" && errorMessage
-              ? errorMessage
-              : "SDK run failed",
+            "SDK resume/run failed; check the original files, tools, credentials and execution configuration.",
           );
         }
         subscriber.next({
@@ -1292,12 +1289,6 @@ export class ClaudeAgentAdapter extends AbstractAgent {
           const isError =
             (resultMsg as { is_error?: boolean }).is_error ?? false;
           const resultText = (resultMsg as { result?: string }).result;
-          const resultErrors = (resultMsg as { errors?: string[] }).errors;
-          const errorText =
-            resultText ||
-            (Array.isArray(resultErrors) && resultErrors.length > 0
-              ? resultErrors.join("; ")
-              : undefined);
 
           runCtx.lastResultData = {
             isError,
@@ -1311,7 +1302,6 @@ export class ClaudeAgentAdapter extends AbstractAgent {
               (resultMsg as { usage?: Record<string, unknown> }).usage ?? {},
             structuredOutput: (resultMsg as { structured_output?: unknown })
               .structured_output,
-            ...(isError && errorText ? { result: errorText } : {}),
           };
 
           if (!hasStreamedText && resultText && !isError) {
