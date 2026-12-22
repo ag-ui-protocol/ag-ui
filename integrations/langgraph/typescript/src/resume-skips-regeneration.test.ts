@@ -12,7 +12,7 @@
  *
  * These tests check only that resume rule. `shouldRegenerate` below asks the
  * same helpers prepareStream asks (`aguiResumeEntries`, `legacyCommandResume`)
- * whether there is a resume, then applies a simplified message-count check.
+ * whether there is a resume, then applies prepareStream's message-count check.
  * It leaves out the continuation checks prepareStream also runs (whether the
  * request's message IDs are already in the checkpoint, and its last user
  * message), so it is not a full copy of the regeneration decision.
@@ -34,9 +34,9 @@ interface AgUiMessage {
 }
 
 /**
- * The resume part of prepareStream's regeneration check, with a simplified
- * message-count comparison. Returns true when a request without a resume
- * would be considered for regeneration.
+ * The resume part of prepareStream's regeneration check, with its
+ * message-count comparison and without its continuation checks. Returns true
+ * when a request without a resume would be considered for regeneration.
  */
 function shouldRegenerate(params: {
   agentStateMessages: LangGraphPlatformMessage[];
