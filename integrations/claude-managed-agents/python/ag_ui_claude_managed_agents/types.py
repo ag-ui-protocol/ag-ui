@@ -87,6 +87,8 @@ class SessionRecord:
     state_revision: int = 0
     runtime_context: str | None = None
     """Last successfully delivered context snapshot; persist across restarts."""
+    primary_model_id: str | None = None
+    """Model bound to this session at creation, if known."""
 
 
 @runtime_checkable
