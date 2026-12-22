@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.1 — 2026-12-21
 
 - JSON Patch `copy` operations now have a per-run budget. The copies of all `STATE_DELTA` deltas in one run may write at most 1,000,000 JSON values and 16 MiB (16,777,216 bytes) of estimated serialized size together. Each copy is charged before it is made. A number is charged the UTF-8 length of its literal, and at least 8 bytes.
 - The budget starts over only when the client starts a run (`AbstractAgent.runAgent` or `runAgentObservable`). No server event resets it, including `RUN_STARTED`. A `StateManager` has one budget for its lifetime.
