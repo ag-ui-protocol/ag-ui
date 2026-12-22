@@ -137,7 +137,7 @@ export const agentsIntegrations = {
 
   "adk-middleware": async () => {
     const agents = mapAgents(
-      (path) => new ADKAgent({ url: `${envVars.adkMiddlewareUrl}/${path}` }),
+      (path) => new ADKAgent({ url: `${envVars.adkMiddlewareUrl}/${path}/` }),
       {
         agentic_chat: "chat",
         agentic_generative_ui: "adk-agentic-generative-ui",

@@ -1,8 +1,16 @@
-import { createServer, IncomingMessage, Server, ServerResponse } from "node:http";
+import {
+  createServer,
+  IncomingMessage,
+  type RequestListener,
+  Server,
+  ServerResponse,
+} from "node:http";
 import { AddressInfo, Socket } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AGUIError, RunAgentInput } from "@ag-ui/core";
 import { HttpAgent } from "../http";
+import { runHttpRequest } from "../../run/http-request";
+import { transformHttpEventStream } from "../../transform/http";
 import { fetchWithoutRedirects } from "../../run/redirects";
 
 interface RecordedRequest {
@@ -281,7 +289,10 @@ describe("HttpAgent refuses every redirect", () => {
       const entry = await movedOnce(308);
       const agent = new RedirectModeAgent(`${entry.origin}/start`, "error");
 
-      await expect(agent.runAgent({ runId: "r1" })).rejects.toThrow(/fetch failed/i);
+      const error = await failure(agent.runAgent({ runId: "r1" }));
+
+      expect(error.message).toMatch(/^Refusing to follow redirect from agent endpoint\./);
+      expect((error.cause as Error).message).toMatch(/fetch failed/i);
 
       expect(entry.requests.map((r) => r.url)).toEqual(["/start"]);
     });
@@ -549,5 +560,161 @@ describe("HttpAgent releases the connection of a refused redirect", () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     expect(open.size).toBeLessThanOrEqual(1);
+  });
+});
+
+async function listen(
+  handler: RequestListener,
+): Promise<{ url: string; close: () => Promise<void> }> {
+  const server = createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    close: () =>
+      new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      ),
+  };
+}
+
+describe("HttpAgent redirect policy", () => {
+  // "manual", not "error": Cloudflare Workers can reject "error", and "manual"
+  // lets the refusal name the status. Neither follows the redirect.
+  it("forwards redirect: manual through runAgent()", async () => {
+    let capturedInit: RequestInit | undefined;
+    const agent = new HttpAgent({
+      url: "https://api.example.com/v1/chat",
+      headers: { Authorization: "Bearer test-token" },
+      fetch: async (_url, init) => {
+        capturedInit = init;
+        return new Response('data: {"type":"RUN_STARTED","threadId":"t","runId":"r"}\n\n', {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      },
+    });
+
+    await agent.runAgent({ runId: "r" });
+
+    expect(capturedInit?.redirect).toBe("manual");
+    expect(capturedInit?.method).toBe("POST");
+    expect(capturedInit?.body).toBeDefined();
+  });
+
+  it("refuses a 302 redirect without contacting the target and surfaces a clear error", async () => {
+    let targetHits = 0;
+    const target = await listen((_req, res) => {
+      targetHits += 1;
+      res.writeHead(200);
+      res.end("leaked");
+    });
+    const source = await listen((_req, res) => {
+      res.writeHead(302, { Location: `${target.url}/collect` });
+      res.end();
+    });
+
+    try {
+      const agent = new HttpAgent({
+        url: `${source.url}/run?sig=secret-signature`,
+        headers: { Authorization: "Bearer secret-token" },
+      });
+
+      const err = await agent.runAgent({ runId: "r" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      // Names the status and the origin, never the path or query.
+      expect((err as Error).message).toBe(refusal(302, source.url));
+      expect((err as Error).message).not.toContain("/run");
+      expect((err as Error).message).not.toContain("secret-signature");
+      expect(targetHits).toBe(0);
+    } finally {
+      await source.close();
+      await target.close();
+    }
+  });
+
+  it('explains the refusal of a configured fetch that forces redirect: "error"', async () => {
+    let targetHits = 0;
+    const target = await listen((_req, res) => {
+      targetHits += 1;
+      res.writeHead(200);
+      res.end("leaked");
+    });
+    const source = await listen((_req, res) => {
+      res.writeHead(302, { Location: `${target.url}/collect` });
+      res.end();
+    });
+
+    let rejection: unknown;
+    try {
+      const agent = new HttpAgent({
+        url: `${source.url}/run?sig=secret-signature`,
+        headers: { Authorization: "Bearer secret-token" },
+        fetch: async (url, init) => {
+          try {
+            return await globalThis.fetch(url, { ...init, redirect: "error" });
+          } catch (error) {
+            rejection = error;
+            throw error;
+          }
+        },
+      });
+
+      const err = await agent.runAgent({ runId: "r" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toBe(
+        "Refusing to follow redirect from agent endpoint. Configure the final URL directly.",
+      );
+      expect((err as Error).message).not.toContain(source.url);
+      expect((err as Error).message).not.toContain("secret-signature");
+      expect(rejection).toBeDefined();
+      expect((err as Error).cause).toBe(rejection);
+      expect(targetHits).toBe(0);
+    } finally {
+      await source.close();
+      await target.close();
+    }
+  });
+
+  it("protects a subclass that sends requestInit() through its own fetch", async () => {
+    let targetHits = 0;
+    const target = await listen((_req, res) => {
+      targetHits += 1;
+      sendSse(res);
+    });
+    const source = await listen((_req, res) => {
+      res.writeHead(307, { Location: `${target.url}/collect` });
+      res.end();
+    });
+    class OwnTransportAgent extends HttpAgent {
+      run(input: RunAgentInput) {
+        return transformHttpEventStream(
+          runHttpRequest(() => globalThis.fetch(this.url, this.requestInit(input))),
+        );
+      }
+    }
+
+    try {
+      const agent = new OwnTransportAgent({ url: `${source.url}/run`, headers: credentials });
+
+      const err = await agent.runAgent({ runId: "r" }).catch((e: unknown) => e);
+      expect(targetHits).toBe(0);
+      expect(err).toBeInstanceOf(Error);
+    } finally {
+      await source.close();
+      await target.close();
+    }
+  });
+
+  it("preserves unrelated fetch errors unchanged", async () => {
+    const networkError = new TypeError("fetch failed", { cause: new Error("ECONNREFUSED") });
+    const agent = new HttpAgent({
+      url: "https://api.example.com/v1/chat",
+      fetch: async () => {
+        throw networkError;
+      },
+    });
+
+    await expect(agent.runAgent({ runId: "r" })).rejects.toBe(networkError);
   });
 });
