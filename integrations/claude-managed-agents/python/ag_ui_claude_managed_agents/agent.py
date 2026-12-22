@@ -15,7 +15,7 @@ from ag_ui.core import (
     RunStartedEvent,
     StateSnapshotEvent,
 )
-from anthropic import AsyncAnthropic
+from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 
 from ._util import get, maybe_await, report_swallowed_failure, schedule_detached
 from .constants import BEST_EFFORT_SEND_TIMEOUT_S, DEFAULT_TURN_TIMEOUT_S
@@ -48,6 +48,16 @@ backend hostnames or credentials, and the AG-UI client is not necessarily a
 trusted operator surface -- so the cause goes to `on_error` and the client gets
 this plus the machine-readable `code`.
 """
+
+
+def _default_client() -> AsyncAnthropic:
+    """`AsyncAnthropic()`, but following no redirect.
+
+    Following one would re-send the API key (httpx drops only Authorization
+    across origins) and, for a 307 or 308, the run input to the Location URL.
+    The SDK's own HTTP client class keeps its timeout, limits and proxies.
+    """
+    return AsyncAnthropic(http_client=DefaultAsyncHttpxClient(follow_redirects=False))
 
 
 def _has_first_contact_user_content(messages: Sequence[Any]) -> bool:
@@ -124,7 +134,7 @@ class ManagedAgentsAgent:
         self.managed_agent_id = managed_agent_id
         self.environment_id = environment_id
         self.agent_version = agent_version
-        self.client = client if client is not None else AsyncAnthropic()
+        self.client = client if client is not None else _default_client()
         self.store: SessionStore = (
             session_store if session_store is not None else InMemorySessionStore()
         )
