@@ -274,7 +274,11 @@ approvals.
 
 Any other child call still open at turn end (for example under a background
 subagent, or after an error result mid-subagent) is dropped and logged; it does
-not block the thread. The parent session never resumes such a call.
+not block the thread. The parent session never resumes such a call. Child tool-call
+events are streamed to the client only once the child's result arrives (or, for a
+deferred child, at turn end), so a dropped child never reaches the client as a
+started call without a result, which the client would report as pending. No
+result is invented for it, and its entry is removed from `MESSAGES_SNAPSHOT`.
 
 Threads already blocked by an older release recover on the next new user
 message: a binding whose `unsupported_pending_tools` holds only child entries without

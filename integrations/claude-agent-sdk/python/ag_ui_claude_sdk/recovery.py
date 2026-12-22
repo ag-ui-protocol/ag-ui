@@ -84,6 +84,10 @@ class RecoveryRun:
         self.assert_supported()
         self.deferred_tools = {}
         self.child_tools = {}
+        # Child calls dropped at a turn end without a result. The adapter keeps
+        # them out of the client's tool-call stream: no result is invented for
+        # them, and nothing offers them to the client as pending.
+        self.abandoned_children = set()
         self.decision = None
         self.consumed = False
         self.delivered = False
@@ -267,6 +271,7 @@ class RecoveryRun:
             logger.info('Dropping unresolved subagent child tool calls %s at turn end; they are not deferred', abandoned)
             for tool_id in abandoned:
                 self.child_tools.pop(tool_id, None)
+                self.abandoned_children.add(tool_id)
         if len(self.deferred_tools) > 1 or deferred_children:
             self.binding.unsupported_pending_tools = list({**self.deferred_tools, **deferred_children}.values())
             # Child identities are diagnostic, never parent-session resume targets.

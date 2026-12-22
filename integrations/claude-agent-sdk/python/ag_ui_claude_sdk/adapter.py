@@ -663,12 +663,14 @@ class ClaudeAgentAdapter:
                     async for event in self._stream_claude_sdk(
                         message_stream, thread_id, run_id, input_data,
                         frontend_tool_names, open_task_activities,
+                        abandoned_children=recovery.abandoned_children if recovery else None,
                     ):
                         yield event
             else:
                 async for event in self._stream_claude_sdk(
                     message_stream, thread_id, run_id, input_data,
                     frontend_tool_names, open_task_activities,
+                    abandoned_children=recovery.abandoned_children if recovery else None,
                 ):
                     yield event
             
@@ -1041,8 +1043,18 @@ class ClaudeAgentAdapter:
         input_data: RunAgentInput,
         frontend_tool_names: set[str],
         open_task_activities: Optional[dict] = None,
+        abandoned_children: Optional[set[str]] = None,
     ) -> AsyncIterator[BaseEvent]:
         """Translate a Claude SDK message stream into AG-UI events.
+
+        ``abandoned_children`` is the recovery run's live set of SDK-only
+        subagent child calls dropped at a turn end without a result. When it is
+        given, child tool-call events are held until the child's result
+        arrives; an abandoned child's are dropped, so the AG-UI client, which
+        counts every started call without a result as pending when
+        ``RUN_FINISHED`` names none, is never offered it and no result is
+        invented for it. A held child that is not abandoned at turn end (a
+        deferred child) is released as before.
 
         ``open_task_activities`` is the run's registry of Task tool calls with
         an open AG-UI activity. run() passes its own, so that a timeout or an
@@ -1068,6 +1080,36 @@ class ClaudeAgentAdapter:
         
         # Track which tools we've already emitted START for (to avoid duplicates)
         processed_tool_ids: set = set()
+
+        # SDK-only subagent child calls held back until their result (see the
+        # docstring), and the ones dropped because the turn abandoned them.
+        held_child_calls: Dict[str, List[BaseEvent]] = {}
+        dropped_child_calls: set[str] = set()
+
+        def hold_child_call(tool_call_id, parent_tool_use_id):
+            if abandoned_children is not None and parent_tool_use_id:
+                held_child_calls.setdefault(tool_call_id, [])
+
+        def route_tool_call_event(event):
+            """The events to yield now: none while the call is held."""
+            held = held_child_calls.get(getattr(event, 'tool_call_id', None))
+            if held is not None and event.type in (
+                    EventType.TOOL_CALL_START, EventType.TOOL_CALL_ARGS, EventType.TOOL_CALL_END):
+                held.append(event)
+                return []
+            return [event]
+
+        def settle_held_child_calls():
+            """Drop abandoned held children; release the rest."""
+            dropped = [call_id for call_id in held_child_calls if call_id in (abandoned_children or ())]
+            for call_id in dropped:
+                del held_child_calls[call_id]
+                dropped_child_calls.add(call_id)
+            if dropped:
+                logger.info('Not streaming abandoned subagent child tool calls %s', dropped)
+            released = [event for events in held_child_calls.values() for event in events]
+            held_child_calls.clear()
+            return released
 
         # Task tool calls with an open AG-UI activity, mapped to the
         # activity_type they were opened with, so the matching ToolResultBlock
@@ -1195,11 +1237,12 @@ class ClaudeAgentAdapter:
                             # them — the full JSON is fixed later via
                             # fix_surrogates() on accumulated_tool_json.
                             safe_delta = fix_surrogates(partial_json)
-                            yield ToolCallArgsEvent(
+                            for tool_event in route_tool_call_event(ToolCallArgsEvent(
                                 type=EventType.TOOL_CALL_ARGS,
                                 tool_call_id=current_tool_call_id,
                                 delta=safe_delta,
-                            )
+                            )):
+                                yield tool_event
                 
                 elif event_type == 'content_block_start':
                     block_data = event_data.get('content_block', {})
@@ -1225,13 +1268,15 @@ class ClaudeAgentAdapter:
                         if current_tool_call_id:
                             current_tool_display_name = strip_mcp_prefix(current_tool_call_name)
                             processed_tool_ids.add(current_tool_call_id)
-                            
-                            yield ToolCallStartEvent(
+                            hold_child_call(current_tool_call_id, getattr(message, 'parent_tool_use_id', None))
+
+                            for tool_event in route_tool_call_event(ToolCallStartEvent(
                                 type=EventType.TOOL_CALL_START,
                                 tool_call_id=current_tool_call_id,
                                 tool_call_name=current_tool_display_name,
                                 parent_message_id=current_message_id,
-                            )
+                            )):
+                                yield tool_event
                 
                 elif event_type == 'content_block_stop':
                     if in_reasoning_block and reasoning_message_id:
@@ -1313,10 +1358,11 @@ class ClaudeAgentAdapter:
                             )
 
                         # Emit TOOL_CALL_END for regular backend tools
-                        yield ToolCallEndEvent(
+                        for tool_event in route_tool_call_event(ToolCallEndEvent(
                             type=EventType.TOOL_CALL_END,
                             tool_call_id=current_tool_call_id,
-                        )
+                        )):
+                            yield tool_event
 
                         # Claude's Task tool dispatches a subagent run. Open an
                         # AG-UI activity for it so a frontend can render the
@@ -1397,6 +1443,8 @@ class ClaudeAgentAdapter:
                         tool_id = getattr(block, 'id', None)
                         if tool_id and tool_id in processed_tool_ids:
                             continue
+                        if tool_id:
+                            hold_child_call(tool_id, getattr(message, 'parent_tool_use_id', None))
                         updated_state, tool_events = await handle_tool_use_block(
                             block, message, thread_id, run_id, self._per_thread_state.get(thread_id),
                             open_task_activities,
@@ -1407,12 +1455,18 @@ class ClaudeAgentAdapter:
                         if updated_state is not None:
                             self._per_thread_state[thread_id] = updated_state
                         async for event in tool_events:
-                            yield event
+                            for tool_event in route_tool_call_event(event):
+                                yield tool_event
 
 
                     elif isinstance(block, ToolResultBlock):
                         tool_use_id = getattr(block, 'tool_use_id', None)
                         block_content = getattr(block, 'content', None)
+                        if tool_use_id in dropped_child_calls:
+                            logger.info('Not streaming a late result for abandoned subagent child tool call %s', tool_use_id)
+                            continue
+                        for tool_event in held_child_calls.pop(tool_use_id, None) or []:
+                            yield tool_event
                         if tool_use_id:
                             upsert_message(build_agui_tool_message(tool_use_id, block_content, bool(getattr(block, "is_error", False))))
                         parent_id = getattr(message, 'parent_tool_use_id', None)
@@ -1434,6 +1488,8 @@ class ClaudeAgentAdapter:
                 )
             
             elif isinstance(message, ResultMessage):
+                for tool_event in settle_held_child_calls():
+                    yield tool_event
                 is_error = getattr(message, 'is_error', None)
                 result_text = getattr(message, 'result', None)
                 
@@ -1485,11 +1541,15 @@ class ClaudeAgentAdapter:
         # Handles: normal stream completion and halt/break cases.
         if current_tool_call_id:
             logger.debug(f"Cleanup: closing hanging TOOL_CALL_START for {current_tool_call_id}")
-            yield ToolCallEndEvent(
+            for tool_event in route_tool_call_event(ToolCallEndEvent(
                 type=EventType.TOOL_CALL_END,
                 tool_call_id=current_tool_call_id,
-            )
+            )):
+                yield tool_event
             current_tool_call_id = None
+        # A stream that ended without a result message settles held children here.
+        for tool_event in settle_held_child_calls():
+            yield tool_event
 
         if in_reasoning_block and reasoning_message_id:
             logger.debug("Cleanup: closing hanging reasoning block")
@@ -1523,6 +1583,8 @@ class ClaudeAgentAdapter:
             yield activity_event
 
         flush_pending_msg()
+        if dropped_child_calls:
+            run_messages[:] = _without_tool_calls(run_messages, dropped_child_calls)
 
         run_result = self._per_run_result.get((thread_id, run_id), {}) or {}
         if run_result.get("is_error") and unstreamed_fallback_ids:
@@ -1560,3 +1622,17 @@ class ClaudeAgentAdapter:
                 type=EventType.MESSAGES_SNAPSHOT,
                 messages=all_messages,
             )
+
+
+def _without_tool_calls(messages, ids):
+    """Drop the given tool calls from assistant messages, and messages left empty."""
+    kept_messages = []
+    for message in messages:
+        calls = getattr(message, 'tool_calls', None)
+        if getattr(message, 'role', None) != 'assistant' or not calls or not any(call.id in ids for call in calls):
+            kept_messages.append(message)
+            continue
+        kept = [call for call in calls if call.id not in ids]
+        if kept or message.content:
+            kept_messages.append(message.model_copy(update={'tool_calls': kept or None}))
+    return kept_messages

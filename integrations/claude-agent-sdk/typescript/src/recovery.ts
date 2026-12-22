@@ -132,6 +132,12 @@ export class RecoveryRun {
   }
 
   private deferredTools = new Map<string, SDKDeferredToolUse>();
+  /**
+   * Child calls dropped at a turn end without a result. The adapter keeps
+   * them out of the client's tool-call stream: no TOOL_CALL_RESULT is
+   * invented for them, and nothing offers them to the client as pending.
+   */
+  readonly abandonedChildren = new Set<string>();
   private childTools = new Map<
     string,
     SDKDeferredToolUse & { parentToolUseId: string }
@@ -496,7 +502,10 @@ export class RecoveryRun {
         "[ClaudeAdapter] Dropping unresolved subagent child tool calls at turn end; they are not deferred:",
         abandoned,
       );
-      for (const id of abandoned) this.childTools.delete(id);
+      for (const id of abandoned) {
+        this.childTools.delete(id);
+        this.abandonedChildren.add(id);
+      }
     }
     if (this.deferredTools.size > 1 || deferredChildren.size) {
       this.binding.unsupportedPendingTools = [
