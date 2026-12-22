@@ -9,6 +9,7 @@
 
 ### Breaking changes
 
+- `HttpAgent` no longer follows redirects, in Node and browsers too: any redirect fails the run, including http to https and a trailing slash. Set `url` to the endpoint's final URL.
 - On React Native, and in any runtime with the whatwg-fetch polyfill installed (including test setups that install it globally), `HttpAgent` runs fail until the app supplies a `fetch` that does not follow redirects and sets `fetchHonorsManualRedirect: true`. Do not set the option with React Native's built-in `fetch`.
 - A run whose JSON Patch copies go past 1,000,000 values or 16 MiB no longer applies those patches.
 
