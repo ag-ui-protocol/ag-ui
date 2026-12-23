@@ -16,6 +16,10 @@ internal actual fun createPlatformHttpClient(
     requestTimeout: Long,
     connectTimeout: Long
 ): HttpClient = HttpClient(Android) {
+    // Following a redirect re-sends the run request (its headers, and on 307/308 its body)
+    // to the Location host, so none is followed: HttpAgent fails the run instead.
+    followRedirects = false
+
     install(ContentNegotiation) {
         json(AgUiJson)
     }

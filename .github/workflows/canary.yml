@@ -32,7 +32,7 @@ name: canary / publish
 # before it would stop a package push partway. The observer times out
 # instead: the canary fails with a message that names the run, keeps it and
 # the canary ref, and gives the command to cancel it by hand while it still
-# waits for approval. Every non-main prerelease shares one concurrency group
+# waits for approval. Every prerelease shares one concurrency group
 # in publish-release.yml, so a run left waiting blocks every later canary
 # until someone approves or cancels it. The step's and the job's
 # timeout-minutes sit above the window to leave room for setup and cleanup.
