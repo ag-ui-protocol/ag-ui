@@ -19,7 +19,7 @@ export const MAX_BUFFER_SIZE = 10 * 1024 * 1024;
 /**
  * Parses a stream of HTTP events into a stream of JSON objects using Server-Sent Events (SSE) format.
  * Strictly follows the SSE standard where:
- * - Events are separated by double newlines ('\n\n')
+ * - A blank line delimits events (LF, CRLF, or CR)
  * - Only 'data:' prefixed lines are processed
  * - Multi-line data events are supported and joined
  * - Non-data fields (event, id, retry) are ignored
@@ -37,6 +37,7 @@ export const parseSSEStream = (
   // Create TextDecoder with stream option set to true to handle split UTF-8 characters
   const decoder = new TextDecoder("utf-8", { fatal: false });
   let buffer = "";
+  let previousChunkEndedInCR = false;
 
   // Subscribe to the source once and multicast to all subscribers
   source$.subscribe({
@@ -46,9 +47,16 @@ export const parseSSEStream = (
       }
 
       if (event.type === HttpEventType.DATA && event.data) {
-        // Decode chunk carefully to handle UTF-8
-        const text = decoder.decode(event.data, { stream: true });
-        buffer += text;
+        let text = decoder.decode(event.data, { stream: true });
+        if (!text) return;
+
+        // CR terminates a line immediately. A following LF belongs to that
+        // same line ending, even when the pair spans two reads.
+        if (previousChunkEndedInCR && text.startsWith("\n")) {
+          text = text.slice(1);
+        }
+        previousChunkEndedInCR = text.endsWith("\r");
+        buffer += text.replace(/\r\n?/g, "\n");
 
         // Process complete events (separated by double newlines)
         const events = buffer.split(/\n\n/);
@@ -77,12 +85,10 @@ export const parseSSEStream = (
     },
     error: (err) => jsonSubject.error(err),
     complete: () => {
-      // Use the final call to decoder.decode() to flush any remaining bytes
-      if (buffer) {
-        buffer += decoder.decode();
-        // Process any remaining SSE event data
-        processSSEEvent(buffer);
-      }
+      // SSE dispatch requires a terminating blank line. EOF must discard any
+      // pending data, even if it happens to contain a complete JSON value.
+      // https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation
+      buffer = "";
       jsonSubject.complete();
     },
   });
