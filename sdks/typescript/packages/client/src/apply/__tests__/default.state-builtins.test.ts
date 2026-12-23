@@ -58,4 +58,35 @@ describe("defaultApplyEvents - STATE_DELTA cannot reach Array built-ins", () => 
     // The delta is rejected and reported, not applied.
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("Failed to apply state patch"));
   });
+
+  // `toString` is inherited, not part of the state, so it is a missing key like
+  // any other: the whole delta is skipped with a warning.
+  it.each<StateDeltaEvent["delta"][number]>([
+    { op: "replace", path: "/toString", value: "x" },
+    { op: "remove", path: "/toString" },
+    { op: "move", from: "/toString", path: "/b" },
+    { op: "copy", from: "/toString", path: "/b" },
+  ])("skips and reports a delta with a $op of a key the state only inherits", async (operation) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const delta: StateDeltaEvent = {
+      type: EventType.STATE_DELTA,
+      delta: [{ op: "replace", path: "/count", value: 2 }, operation],
+    };
+    const agent = { messages: [], state: { count: 1 } } as unknown as AbstractAgent;
+    const input = {
+      messages: [],
+      state: { count: 1 },
+      threadId: "thread",
+      runId: "run",
+      tools: [],
+      context: [],
+    };
+
+    const updates = await firstValueFrom(
+      defaultApplyEvents(input, of(delta as BaseEvent), agent, []).pipe(toArray()),
+    );
+
+    expect(updates).toEqual([]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("Failed to apply state patch"));
+  });
 });
