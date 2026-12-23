@@ -143,14 +143,24 @@ def _handed_back_calls(
     return None
 
 
-def hand_back(run: AgentRun, event: Any, messages: list[Any]) -> None:
+def hand_back(
+    run: AgentRun,
+    event: Any,
+    messages: list[Any],
+    *,
+    message_id: str | None = None,
+    words: str | None = None,
+) -> bool:
     """Replace the reply a run ended on with the request tool calls it made.
 
     Runs in the event sink, as the reply is added: before any snapshot reads it.
+    ``message_id`` and ``words``: what the model said with those calls, as it
+    streamed. CrewAI keeps no words with a tool call, so the streamed ones stand.
+    True when the calls were handed back.
     """
     index = getattr(event, "message_index", None)
     if not isinstance(index, int) or not 0 <= index < len(messages):
-        return
+        return False
     reply = messages[index]
     found = _handed_back_calls(run, reply)
     if found is None:
@@ -159,15 +169,16 @@ def hand_back(run: AgentRun, event: Any, messages: list[Any]) -> None:
                 "ag-ui-crewai: a standalone Agent's run ended on a request tool, "
                 "but its reply does not say which call; the call is not handed back"
             )
-        return
+        return False
     content, calls = found
-    message_id = uuid.uuid4().hex
+    message_id = message_id or uuid.uuid4().hex
     metadata = {key: value for key, value in reply.metadata.items() if key != _TOOL_MESSAGES}
     messages[index] = reply.model_copy(
         update={
-            "content": content,
+            "content": content or words,
             "tool_calls": calls,
             "metadata": {**metadata, AGUI_MESSAGE_ID_KEY: message_id},
         }
     )
     object.__setattr__(event, HANDED_BACK_ATTR, (message_id, calls))
+    return True

@@ -149,6 +149,15 @@ immediately before** the current turn, so the model still sees them in order. Ea
 HTTP request finalizes its own CrewAI trace even if the Flow's conversation config
 would normally defer finalization across turns.
 
+A turn's own words stream. What CrewAI streams from the turn's model calls (an
+`LLM(stream=True)` the Flow calls, or a standalone Agent's run) goes out as
+`TEXT_MESSAGE_START` / `TEXT_MESSAGE_CONTENT` / `TEXT_MESSAGE_END`, one message per
+model call, under the id the reply keeps in every `MESSAGES_SNAPSHOT`. A Flow that
+streams through `copilotkit_stream` calls litellm itself, so CrewAI streams nothing
+for it to send twice. A crew task's agents are not the turn's reply, so a Crew the
+Flow kicks off does not stream into the conversation. Words the model says before
+a tool call stay with that call.
+
 Conversational mode requires CrewAI's ordered `StreamFrame` transport and a Flow
 that both sets `conversational=True` and exposes `stream_turn`. If any part of
 that contract is unavailable, the endpoint emits a correlated `RUN_ERROR` with

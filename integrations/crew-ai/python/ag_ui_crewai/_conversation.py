@@ -14,6 +14,7 @@ from typing import Any, Sequence, get_args
 from pydantic import BaseModel, model_serializer
 
 from ._config import resolve_max_conversation_workers
+from .sdk import AGUI_MESSAGE_ID_KEY
 from .utils import dump_agui_message
 
 
@@ -616,14 +617,27 @@ def _seeded_messages(
 
     ``as_models``: for a state that validates its history into message models.
     An assistant message that only calls tools has no ``content``, which
-    CrewAI's ``ConversationMessage`` requires, so it is given ``None``.
+    CrewAI's ``ConversationMessage`` requires, so it is given ``None``. Its
+    model has no ``id`` either, so the AG-UI id rides in its metadata, where
+    MESSAGES_SNAPSHOT reads it back; without it every snapshot renames the thread.
     """
     seeded = copy.deepcopy(turn.history)
     if turn.current_media:
         seeded.append({"role": "user", "content": copy.deepcopy(turn.current_media)})
     if as_models:
-        seeded = [{"content": None, **message} for message in seeded]
+        seeded = [_model_input(message) for message in seeded]
     return seeded
+
+
+def _model_input(message: dict[str, Any]) -> dict[str, Any]:
+    message = {"content": None, **message}
+    message_id = message.pop("id", None)
+    if isinstance(message_id, str):
+        message["metadata"] = {
+            **(message.get("metadata") or {}),
+            AGUI_MESSAGE_ID_KEY: message_id,
+        }
+    return message
 
 
 def _holds_message_models(state: Any) -> bool:

@@ -6,6 +6,7 @@ import logging
 import re
 import threading
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from inspect import isawaitable
 from typing import Any
@@ -22,7 +23,7 @@ from ._copyutil import safe_deepcopy, rebind_bound_methods
 # crewai capability probe (run once at import).
 from ._capabilities import flow_supports_stream_frames, flow_supports_conversational_stream, flow_supports_human_feedback, supported_checkpoint_kwargs, add_stream_sink, reset_stream_sinks, HITL_ENABLING_VERSIONS, HumanFeedbackPending
 from ._checkpoint import build_checkpoint_kwargs
-from ._frames import CREW_AGENT_LIFECYCLE_TYPES, StreamFrameTranslator, capture_method_emit_context, is_backend_tool_event, is_recognized_event, log_raw_loss, raw_event_for
+from ._frames import CREW_AGENT_LIFECYCLE_TYPES, STREAMED_MESSAGE_ATTR, StreamFrameTranslator, is_turn_text_chunk, capture_method_emit_context, is_backend_tool_event, is_recognized_event, log_raw_loss, raw_event_for
 from ._config import (
     DEFAULT_EMISSION_SHAPE,
     DEFAULT_FLOW_TIMEOUT_SECONDS,
@@ -258,6 +259,38 @@ def _copy_flow(flow: object) -> object:
     flow_copy = safe_deepcopy(flow, what="flow")
     rebind_bound_methods(flow_copy)
     return flow_copy
+
+
+def _stamp_agui_id(flow: Any, event: Any, message_id: str) -> bool:
+    """Give the message a ``conversation_message_added`` event names an AG-UI id.
+
+    A dict takes it as ``id``. A message model stays a model, the id riding in its
+    metadata: a Flow that reads its history as models (a standalone Agent's reads
+    ``message.metadata``) fails the turn on a dict. False when there was nothing
+    to stamp.
+    """
+    state = getattr(flow, "state", None)
+    messages = (
+        getattr(state, "messages", None)
+        if state is not None and not isinstance(state, dict)
+        else (state or {}).get("messages")
+    )
+    index = getattr(event, "message_index", None)
+    if not (isinstance(messages, list) and isinstance(index, int) and 0 <= index < len(messages)):
+        return False
+    stored = messages[index]
+    metadata = getattr(stored, "metadata", None)
+    if isinstance(stored, dict):
+        messages[index] = {**stored, "id": message_id}
+    elif isinstance(stored, BaseModel) and isinstance(metadata, dict):
+        messages[index] = stored.model_copy(
+            update={"metadata": {**metadata, AGUI_MESSAGE_ID_KEY: message_id}}
+        )
+    elif callable(getattr(stored, "model_dump", None)):
+        messages[index] = {**stored.model_dump(exclude_none=True), "id": message_id}
+    else:
+        return False
+    return True
 
 
 def _format_timeout_message(timeout: float | None) -> str:
@@ -806,8 +839,14 @@ async def _run_flow_frame_stream(
         (checkpoint_kwargs or {}).get("from_checkpoint"), "restore_from", None
     ) is not None
 
+    # The AG-UI message id of each model call that streams the turn's words, and
+    # the one the turn's reply takes when it is added.
+    streamed_message_ids: dict[Any, str] = {}
+    streamed_words: dict[str, str] = {}
+    reply_message_id: str | None = None
+
     def _sink(source: Any, event: Any) -> None:
-        nonlocal conversational_user_id_applied, regular_flow_started
+        nonlocal conversational_user_id_applied, regular_flow_started, reply_message_id
         if request_torn_down.is_set() or abandonment.abandoned:
             # Resetting our sink token unregisters us from the REQUEST context
             # only. The conversational worker copied the context at thread start,
@@ -849,59 +888,47 @@ async def _run_flow_frame_stream(
             and getattr(event, "type", None) == "conversation_message_added"
             and getattr(event, "role", None) == "user"
         ):
-            state = getattr(source, "state", None)
-            messages = (
-                getattr(state, "messages", None)
-                if state is not None and not isinstance(state, dict)
-                else (state or {}).get("messages")
+            conversational_user_id_applied = _stamp_agui_id(
+                source, event, conversational_user_id
             )
-            message_index = getattr(event, "message_index", None)
-            if (
-                isinstance(messages, list)
-                and isinstance(message_index, int)
-                and 0 <= message_index < len(messages)
-            ):
-                stored_message = messages[message_index]
-                stored_metadata = getattr(stored_message, "metadata", None)
-                stabilized_message: Any = None
-                if isinstance(stored_message, dict):
-                    stabilized_message = {
-                        **stored_message,
-                        "id": conversational_user_id,
-                    }
-                elif isinstance(stored_message, BaseModel) and isinstance(
-                    stored_metadata, dict
-                ):
-                    # Kept a model, the id riding in its metadata: a Flow that
-                    # reads its history as models (a standalone Agent's reads
-                    # ``message.metadata``) fails the turn on a dict.
-                    stabilized_message = stored_message.model_copy(
-                        update={
-                            "metadata": {
-                                **stored_metadata,
-                                AGUI_MESSAGE_ID_KEY: conversational_user_id,
-                            }
-                        }
-                    )
-                else:
-                    dump_message = getattr(stored_message, "model_dump", None)
-                    if callable(dump_message):
-                        stabilized_message = {
-                            **dump_message(exclude_none=True),
-                            "id": conversational_user_id,
-                        }
-                if stabilized_message is not None:
-                    messages[message_index] = stabilized_message
-                    conversational_user_id_applied = True
-        # A standalone Agent's run that ended on a request tool replies with a
-        # placeholder; swap it for the calls, before any snapshot reads it.
+        if conversational_turn is not None and is_turn_text_chunk(event):
+            # One AG-UI text message per model call of the turn's own (a crew
+            # task's agents think aloud; that is not the reply).
+            call_id = getattr(event, "call_id", None)
+            streamed_message_id = streamed_message_ids.setdefault(
+                call_id, uuid.uuid4().hex
+            )
+            object.__setattr__(event, STREAMED_MESSAGE_ATTR, streamed_message_id)
+            streamed_words[streamed_message_id] = (
+                streamed_words.get(streamed_message_id, "") + event.chunk
+            )
+            reply_message_id = streamed_message_id
+        elif conversational_turn is not None and is_backend_tool_event(event) and not (
+            agent_run is not None and is_handed_back_tool_event(agent_run, event)
+        ):
+            # Words streamed before a tool the turn runs itself go with that
+            # call (the translator files them there), not with the reply.
+            reply_message_id = None
         if (
-            agent_run is not None
+            conversational_turn is not None
             and source is flow_copy
             and getattr(event, "type", None) == "conversation_message_added"
             and getattr(event, "role", None) == "assistant"
         ):
-            hand_back(agent_run, event, flow_copy.state.messages)
+            # The reply keeps the id its words streamed under, so a snapshot
+            # replaces the streamed message rather than adding a second one. A
+            # standalone Agent's run that ended on a request tool replies with a
+            # placeholder; that is swapped for the calls, before any snapshot.
+            handed_back = agent_run is not None and hand_back(
+                agent_run,
+                event,
+                flow_copy.state.messages,
+                message_id=reply_message_id,
+                words=streamed_words.get(reply_message_id or ""),
+            )
+            if not handed_back and reply_message_id is not None:
+                _stamp_agui_id(source, event, reply_message_id)
+            reply_message_id = None
 
         # source is flow_copy isolates the outer run: its own lifecycle/method
         # events and our Bridged* events carry flow_copy as source, while a
@@ -931,6 +958,7 @@ async def _run_flow_frame_stream(
             or is_mcp_event(event)
             or is_backend_tool_event(event)
             or is_thinking_event(event)
+            or getattr(event, STREAMED_MESSAGE_ATTR, None) is not None
             or getattr(event, "type", None) in CREW_AGENT_LIFECYCLE_TYPES
         ):
             # Capture EMIT-TIME context (this sink runs synchronously on the

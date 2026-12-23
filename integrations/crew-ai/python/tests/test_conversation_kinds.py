@@ -23,7 +23,7 @@ from ag_ui.core import (
 )
 from crewai import Agent
 from crewai.flow.flow import Flow, listen
-from crewai.llms.base_llm import BaseLLM
+from crewai.llms.base_llm import BaseLLM, llm_call_context
 from crewai.tools import BaseTool
 from pydantic import BaseModel
 from fastapi import FastAPI
@@ -166,6 +166,20 @@ def test_the_model_is_sent_the_whole_thread(serve):
 
     for marker in ("EARLIER_QUESTION", "EARLIER_ANSWER", "LATEST_QUESTION"):
         assert marker in json.dumps(sent)
+
+
+def test_the_thread_keeps_its_ids_in_every_snapshot(serve):
+    events, _ = _answer(
+        serve,
+        [
+            UserMessage(id="u1", role="user", content="hi"),
+            AssistantMessage(id="a1", role="assistant", content="Hello."),
+            UserMessage(id="u2", role="user", content="And again?"),
+        ],
+    )
+
+    for snapshot in (e for e in events if e["type"] == "MESSAGES_SNAPSHOT"):
+        assert [m["id"] for m in snapshot["messages"][:3]] == ["u1", "a1", "u2"]
 
 
 _INSTRUCTED = [
@@ -343,3 +357,143 @@ def test_a_standalone_agent_is_served_only_as_a_conversation():
 
     with pytest.raises(ValueError, match="conversational=True"):
         add_crewai_flow_fastapi_endpoint(FastAPI(), agent, path="/")
+
+
+# Streaming. A model call's words stream as TEXT_MESSAGE_* under the id its
+# message keeps in every snapshot.
+
+
+class _StreamingLLM(_ToolCallingLLM):
+    """Like ``_ToolCallingLLM``, streaming each turn's words a word at a time.
+
+    A ``(words, calls)`` turn streams the words and then makes the calls.
+    ``task`` marks every chunk as a crew task's.
+    """
+
+    task: Any = None
+
+    def call(self, messages, tools=None, callbacks=None, available_functions=None,
+             from_task=None, from_agent=None, response_model=None):
+        super().call(messages, tools=tools)
+        turn = self.script[min(len(self.calls), len(self.script)) - 1]
+        words, calls = turn if isinstance(turn, tuple) else (
+            (turn, None) if isinstance(turn, str) else (None, turn)
+        )
+        with llm_call_context():
+            for index, piece in enumerate((words or "").split(" ") if words else []):
+                self._emit_stream_chunk_event(
+                    piece if index == 0 else f" {piece}",
+                    from_task=self.task,
+                    from_agent=from_agent,
+                )
+        return calls if calls is not None else words
+
+
+def _streamed(events):
+    """Each streamed text message's id and words, in order."""
+    texts: dict[str, str] = {}
+    for event in events:
+        if event["type"] == "TEXT_MESSAGE_START":
+            texts[event["messageId"]] = ""
+        elif event["type"] == "TEXT_MESSAGE_CONTENT":
+            texts[event["messageId"]] += event["delta"]
+    return list(texts.items())
+
+
+def _final(events):
+    return [e for e in events if e["type"] == "MESSAGES_SNAPSHOT"][-1]["messages"]
+
+
+def test_the_reply_streams_under_the_id_its_message_keeps(serve):
+    llm = _StreamingLLM(model="offline-test-model", script=["Hello there, friend."])
+
+    events = _run(serve(llm), [UserMessage(id="u1", role="user", content="hi")])
+
+    assert _run_events(events) == ["RUN_STARTED", "RUN_FINISHED"], events
+    [(message_id, words)] = _streamed(events)
+    assert words == "Hello there, friend."
+    replies = [m for m in _final(events) if m["role"] == "assistant"]
+    assert replies == [{"id": message_id, "role": "assistant", "content": words}]
+
+
+def test_a_crew_task_s_words_never_stream_as_the_reply():
+    from types import SimpleNamespace
+
+    llm = _StreamingLLM(model="offline-test-model", script=["thinking aloud"])
+    llm.task = SimpleNamespace(id="task-1", name="research")
+
+    events = _run(_conversational_flow(llm), [UserMessage(id="u1", role="user", content="hi")])
+
+    assert _run_events(events) == ["RUN_STARTED", "RUN_FINISHED"], events
+    assert _streamed(events) == []
+
+
+def test_words_before_the_agent_s_own_tool_call_stay_with_it():
+    llm = _StreamingLLM(
+        model="offline-test-model",
+        script=[
+            ("Let me check.", [_call("call-own", "lookup_plan", {"plan": "pro"})]),
+            "The pro plan.",
+        ],
+    )
+
+    events = _run(_standalone_agent(llm, tools=[_LookupPlan()]), _MAKE_IT_BLUE)
+
+    assert _run_events(events) == ["RUN_STARTED", "RUN_FINISHED"], events
+    [(before, said_before), (reply, said_after)] = _streamed(events)
+    assert (said_before, said_after) == ("Let me check.", "The pro plan.")
+    [start] = [e for e in events if e["type"] == "TOOL_CALL_START"]
+    assert start["parentMessageId"] == before
+    final = _final(events)
+    assert [(m["role"], m["id"]) for m in final[1:]] == [
+        ("assistant", before),
+        ("tool", final[2]["id"]),
+        ("assistant", reply),
+    ]
+    assert final[1]["content"] == "Let me check."
+    assert final[1]["toolCalls"][0]["function"]["name"] == "lookup_plan"
+    assert final[3]["content"] == "The pro plan."
+
+
+def test_words_with_a_handed_back_call_stay_with_it():
+    llm = _StreamingLLM(
+        model="offline-test-model",
+        script=[
+            ("Changing it now.", [_call("call-abc", "change_background", {"color": "blue"})]),
+        ],
+    )
+
+    events = _run(_standalone_agent(llm), _MAKE_IT_BLUE, tools=[_CHANGE_BACKGROUND])
+
+    assert _run_events(events) == ["RUN_STARTED", "RUN_FINISHED"], events
+    [(message_id, words)] = _streamed(events)
+    assert words == "Changing it now."
+    [start] = [e for e in events if e["type"] == "TOOL_CALL_START"]
+    assert (start["toolCallId"], start["parentMessageId"]) == ("call-abc", message_id)
+    assert _final(events)[-1] == {
+        "id": message_id,
+        "role": "assistant",
+        "content": "Changing it now.",
+        "toolCalls": [_call("call-abc", "change_background", {"color": "blue"})],
+    }
+
+
+def test_a_later_turn_s_tool_call_comes_after_its_question():
+    llm = _StreamingLLM(
+        model="offline-test-model",
+        script=[[_call("call-own", "lookup_plan", {"plan": "pro"})], "The pro plan."],
+    )
+
+    events = _run(
+        _standalone_agent(llm, tools=[_LookupPlan()]),
+        [
+            UserMessage(id="u1", role="user", content="hi"),
+            AssistantMessage(id="a1", role="assistant", content="Hello."),
+            UserMessage(id="u2", role="user", content="What does pro cost?"),
+        ],
+    )
+
+    assert _run_events(events) == ["RUN_STARTED", "RUN_FINISHED"], events
+    roles = [(m["role"], m.get("id")) for m in _final(events)]
+    assert roles[:3] == [("user", "u1"), ("assistant", "a1"), ("user", "u2")], roles
+    assert [role for role, _ in roles[3:]] == ["assistant", "tool", "assistant"], roles
