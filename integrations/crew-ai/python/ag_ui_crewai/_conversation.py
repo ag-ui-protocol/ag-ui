@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 import logging
 import threading
 import time
-from typing import Any, Sequence
+from typing import Any, Sequence, get_args
 
 from pydantic import BaseModel, model_serializer
 
@@ -609,12 +609,28 @@ def prepare_conversational_turn(
     )
 
 
-def _seeded_messages(turn: ConversationalTurn) -> list[dict[str, Any]]:
-    """One independent copy of the turn's history, plus its current media."""
+def _seeded_messages(
+    turn: ConversationalTurn, *, as_models: bool = False
+) -> list[dict[str, Any]]:
+    """One independent copy of the turn's history, plus its current media.
+
+    ``as_models``: for a state that validates its history into message models.
+    An assistant message that only calls tools has no ``content``, which
+    CrewAI's ``ConversationMessage`` requires, so it is given ``None``.
+    """
     seeded = copy.deepcopy(turn.history)
     if turn.current_media:
         seeded.append({"role": "user", "content": copy.deepcopy(turn.current_media)})
+    if as_models:
+        seeded = [{"content": None, **message} for message in seeded]
     return seeded
+
+
+def _holds_message_models(state: Any) -> bool:
+    """Whether ``state`` validates ``messages`` into models, not plain dicts."""
+    field = getattr(type(state), "model_fields", {}).get("messages")
+    item = next(iter(get_args(getattr(field, "annotation", None))), None)
+    return isinstance(item, type) and issubclass(item, BaseModel)
 
 
 def hydrate_conversational_flow(
@@ -639,12 +655,13 @@ def hydrate_conversational_flow(
     ``deepcopy`` is safe on these: every message came from
     :func:`~.utils.dump_agui_message`, whose output is JSON-shaped.
     """
-    hydrated = {**inputs, "messages": _seeded_messages(turn)}
+    state = getattr(flow, "_state", None)
+    as_models = _holds_message_models(state)
+    hydrated = {**inputs, "messages": _seeded_messages(turn, as_models=as_models)}
     # The flow's own set. Validation builds a new LIST for the pydantic branch but
     # passes the dicts inside it through, so both branches need this.
-    flow_inputs = {**hydrated, "messages": _seeded_messages(turn)}
+    flow_inputs = {**hydrated, "messages": _seeded_messages(turn, as_models=as_models)}
 
-    state = getattr(flow, "_state", None)
     if isinstance(state, dict):
         state.update(flow_inputs)
         return hydrated

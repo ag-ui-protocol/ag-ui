@@ -12,8 +12,11 @@ import json
 import pytest
 from ag_ui.core import (
     AssistantMessage,
+    FunctionCall,
     RunAgentInput,
     SystemMessage,
+    ToolCall,
+    ToolMessage,
     UserMessage,
 )
 from crewai import Agent
@@ -175,3 +178,30 @@ def test_any_other_request_s_instructions_never_reach_the_model(serve):
 
     assert "STANDING_ROLE" not in json.dumps(sent)
 
+
+def test_a_turn_carries_on_from_a_tool_result(serve):
+    _, sent = _answer(
+        serve,
+        [
+            UserMessage(id="u1", role="user", content="change the background"),
+            AssistantMessage(
+                id="a1",
+                role="assistant",
+                tool_calls=[
+                    ToolCall(
+                        id="call-1",
+                        type="function",
+                        function=FunctionCall(
+                            name="change_background", arguments='{"color":"blue"}'
+                        ),
+                    )
+                ],
+            ),
+            ToolMessage(id="t1", role="tool", tool_call_id="call-1", content="TOOL_RESULT"),
+        ],
+    )
+
+    roles = [message["role"] for message in sent]
+    assert roles[-2:] == ["assistant", "tool"], roles
+    assert sent[-1]["tool_call_id"] == "call-1"
+    assert sent[-1]["content"] == "TOOL_RESULT"
