@@ -307,8 +307,8 @@ importers:
         specifier: ^4.21.2
         version: 4.22.3
       fast-json-patch:
-        specifier: ^3.1.1
-        version: 3.1.1
+        specifier: ^3.2.0
+        version: 3.2.0
       hono:
         specifier: 4.12.27
         version: 4.12.27
@@ -1202,8 +1202,8 @@ importers:
         specifier: workspace:*
         version: link:../../../sdks/typescript/packages/a2ui-toolkit
       fast-json-patch:
-        specifier: ^3.1.1
-        version: 3.1.1
+        specifier: ^3.2.0
+        version: 3.2.0
       rxjs:
         specifier: 7.8.1
         version: 7.8.1
@@ -1807,8 +1807,8 @@ importers:
         specifier: ^6.1.1
         version: 6.1.1
       fast-json-patch:
-        specifier: ^3.1.1
-        version: 3.1.1
+        specifier: ^3.2.0
+        version: 3.2.0
       rxjs:
         specifier: 7.8.1
         version: 7.8.1
@@ -9351,8 +9351,8 @@ packages:
     resolution: {integrity: sha512-7MptL8U0cqcFdzIzwOTHoilX9x5BrNqye7Z/LuC7kCMRio1EMSyqRK3BEAUD7sXRq4iT4AzTVuZdhgQ2TCvYLg==}
     engines: {node: '>=8.6.0'}
 
-  fast-json-patch@3.1.1:
-    resolution: {integrity: sha512-vf6IHUX2SBcA+5/+4883dsIjpBTqmfBjmYiWK1savxQmFk4JfBMLa7ynTYOs1Rolp/T1betJxHiGD3g1Mn8lUQ==}
+  fast-json-patch@3.2.0:
+    resolution: {integrity: sha512-JQ78E0/weVAUtOee0I+slR2iSdCVy6X88YHHYe5iBQB/QBD61mjYa9DZ0JZexBPoBrf0saegEDmvb26me4FksQ==}
 
   fast-json-stable-stringify@2.1.0:
     resolution: {integrity: sha512-lhd/wF+Lk98HZoTCtlVraHtfh5XYijIjalXck7saUtuanSDyLMxnHhSXEDJqHxD7msR8D0uCmqlkwjCV8xvwHw==}
@@ -13793,7 +13793,7 @@ snapshots:
       '@ag-ui/proto': 1.0.1
       '@types/uuid': 10.0.0
       compare-versions: 6.1.1
-      fast-json-patch: 3.1.1
+      fast-json-patch: 3.2.0
       rxjs: 7.8.1
       untruncate-json: 0.0.1
       uuid: 11.1.0
@@ -13806,7 +13806,7 @@ snapshots:
       '@ag-ui/proto': 1.0.2
       '@types/uuid': 10.0.0
       compare-versions: 6.1.1
-      fast-json-patch: 3.1.1
+      fast-json-patch: 3.2.0
       rxjs: 7.8.1
       untruncate-json: 0.0.1
       uuid: 11.1.0
@@ -13819,7 +13819,7 @@ snapshots:
       '@ag-ui/proto': 1.0.4(zod@3.25.76)
       '@types/uuid': 10.0.0
       compare-versions: 6.1.1
-      fast-json-patch: 3.1.1
+      fast-json-patch: 3.2.0
       rxjs: 7.8.1
       untruncate-json: 0.0.1
       uuid: 11.1.0
@@ -20555,7 +20555,7 @@ snapshots:
       '@standard-schema/spec': 1.1.0
       '@tanstack/ai-event-client': 1.0.1
       '@tanstack/ai-utils': 1.1.0
-      fast-json-patch: 3.1.1
+      fast-json-patch: 3.2.0
       partial-json: 0.1.7
     optionalDependencies:
       '@opentelemetry/api': 1.9.0
@@ -23523,7 +23523,7 @@ snapshots:
       merge2: 1.4.1
       micromatch: 4.0.8
 
-  fast-json-patch@3.1.1: {}
+  fast-json-patch@3.2.0: {}
 
   fast-json-stable-stringify@2.1.0: {}
 
