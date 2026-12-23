@@ -20,6 +20,20 @@ pub enum AgUiClientError {
         context: String,
     },
 
+    /// Redirect status (any 3xx). Redirects are not followed: following one
+    /// would re-send the run request, with its body and headers, to the
+    /// `Location` host.
+    #[error(
+        "Refused a {} redirect from {origin}: redirects are not followed; configure the final URL instead",
+        .status.as_u16()
+    )]
+    Redirect {
+        status: reqwest::StatusCode,
+        /// Origin of the agent URL. Its path and query, which can carry
+        /// credentials, are left out.
+        origin: String,
+    },
+
     /// SSE parsing/framing/UTF-8 errors
     #[error("SSE parse error: {message}")]
     SseParse { message: String },

@@ -17,6 +17,10 @@ import {
   type SubmitToolResultContentBlock,
   type ToolCall,
 } from "@omnara/sdk";
+// AGUIError comes from @ag-ui/client, the module that throws it, not from
+// @ag-ui/core: when core resolves as a separate copy, the class in the client's
+// copy is a different class, and `instanceof` would miss the refusal.
+import { AGUIError, fetchWithoutRedirects } from "@ag-ui/client";
 
 export type {
   Actor,
@@ -119,24 +123,51 @@ export function codeOf(error: unknown): string | undefined {
 const CALL_TIMEOUT_MS = 30_000;
 const PAGE_LIMIT = 100;
 
+/**
+ * Sends an Omnara request without following redirects: a 3xx fails the call
+ * with an AGUIError instead of re-sending the request and its credentials to
+ * another URL. Resolved at call time, so a replaced global fetch still applies.
+ * `fetchHonorsManualRedirect` is the caller's opt-in (see
+ * `OmnaraAgentConfig.fetchHonorsManualRedirect`).
+ */
+function sendWithoutRedirects(
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+  fetchHonorsManualRedirect: boolean,
+): Promise<Response> {
+  return fetchWithoutRedirects(
+    (i: RequestInfo | URL, n: RequestInit) => fetch(i, n),
+    input,
+    init,
+    { fetchHonorsManualRedirect },
+  );
+}
+
 export function createOmnaraApi(options: {
   apiKey: string;
   orgId: string;
   projectId: string;
   baseUrl?: string;
+  /** See `OmnaraAgentConfig.fetchHonorsManualRedirect`. */
+  fetchHonorsManualRedirect?: boolean;
 }): OmnaraApi {
+  const auth = bearerToken(options.apiKey);
+  const fetchHonorsManualRedirect = options.fetchHonorsManualRedirect ?? false;
+  // Every call is bounded. The event stream, which is meant to stay open, uses
+  // its own client (see `stream`).
   const client = createOmnaraClient({
     baseUrl: options.baseUrl,
-    auth: bearerToken(options.apiKey),
-    // Every call is bounded, except the event stream, which is meant to stay open.
+    auth,
     fetch: (input, init) => {
-      const url = input instanceof Request ? input.url : String(input);
-      if (url.includes("/events/stream")) return fetch(input, init);
       const timeout = AbortSignal.timeout(CALL_TIMEOUT_MS);
       const signal = init?.signal
         ? AbortSignal.any([init.signal, timeout])
         : timeout;
-      return fetch(input, { ...init, signal });
+      return sendWithoutRedirects(
+        input,
+        { ...init, signal },
+        fetchHonorsManualRedirect,
+      );
     },
   });
   const project = { orgID: options.orgId, projectID: options.projectId };
@@ -266,15 +297,45 @@ export function createOmnaraApi(options: {
       });
     },
     stream(agentId, afterSequence, signal, onConnected) {
-      return openAgentEventStream({
-        client,
+      // The SDK reconnects after any failed request, a refused redirect
+      // included. A redirect is final, so it stops the stream instead, and the
+      // stream then fails with it.
+      const refusal = new AbortController();
+      let refused: AGUIError | undefined;
+      const streamClient = createOmnaraClient({
+        baseUrl: options.baseUrl,
+        auth,
+        fetch: async (input, init) => {
+          try {
+            return await sendWithoutRedirects(
+              input,
+              init,
+              fetchHonorsManualRedirect,
+            );
+          } catch (error) {
+            // Only the redirect refusal is an AGUIError here; a network
+            // failure is left to the SDK's reconnect.
+            if (error instanceof AGUIError) {
+              refused = error;
+              refusal.abort(error);
+            }
+            throw error;
+          }
+        },
+      });
+      const frames = openAgentEventStream({
+        client: streamClient,
         path: agent(agentId),
         query: { after_sequence: afterSequence, stream_deltas: true },
-        signal,
+        signal: AbortSignal.any([signal, refusal.signal]),
         onConnectionStateChange: (state) => {
           if (state.state === "connected") onConnected();
         },
       });
+      return (async function* () {
+        yield* frames;
+        if (refused) throw refused;
+      })();
     },
     async readyCustomCalls(agentId) {
       const { data } = await sdk.listToolCalls({

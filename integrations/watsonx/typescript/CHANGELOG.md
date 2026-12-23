@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.6 — 2026-12-21
+
+- New `fetchHonorsManualRedirect` option on `WatsonxAgentConfig` and `WatsonxRunsAgentConfig` (default `false`). Both agents send their IAM token and run requests through the global `fetch`. On React Native, and wherever the whatwg-fetch polyfill is installed, that `fetch` ignores `redirect: "manual"`, so these requests are now refused before they are sent unless this option is `true` (only a literal `true` opts in; any other value keeps the refusal). Set it only after you replace the global `fetch` with one that does not follow redirects. See the `@ag-ui/client` changelog.
+
+### Breaking changes
+
+- On React Native and with the whatwg-fetch polyfill, `WatsonxAgent` and `WatsonxRunsAgent` fail until you replace the global `fetch` as described above and set `fetchHonorsManualRedirect: true`.
+
 ## 0.0.5 — 2026-12-08
 
 - Adds `identity.type` declaration via `getCapabilities()`, allowing hosts to detect the adapter's framework (e.g. reported as `framework` in CopilotKit runtime telemetry).
