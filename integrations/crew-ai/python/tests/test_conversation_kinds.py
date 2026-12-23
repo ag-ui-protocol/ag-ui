@@ -1,15 +1,23 @@
-"""A standalone CrewAI Agent, served through its conversational Flow.
+"""The two kinds the conversational endpoint serves, run the same way.
 
-``Agent.as_flow()`` is the Flow a standalone Agent project runs its turns on.
-These drive a real Agent, its real Flow and the real endpoint; only the model
-call is replaced, so what the model is sent is what a live Agent would send.
+A conversational Flow, and a standalone CrewAI Agent through the Flow it runs
+its turns on (``Agent.as_flow()``). Both keep their history as CrewAI's
+``ConversationMessage`` models. These drive the real Flow and the real
+endpoint; only the model call is replaced, so what the model is sent is what a
+live run would send.
 """
 
 import json
 
 import pytest
-from ag_ui.core import AssistantMessage, RunAgentInput, SystemMessage, UserMessage
+from ag_ui.core import (
+    AssistantMessage,
+    RunAgentInput,
+    SystemMessage,
+    UserMessage,
+)
 from crewai import Agent
+from crewai.flow.flow import Flow, listen
 from crewai.llms.base_llm import BaseLLM
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -44,7 +52,7 @@ class _RecordingLLM(BaseLLM):
         return self.reply
 
 
-def _agent(llm):
+def _standalone_agent(llm):
     return Agent(
         role="Support",
         goal="Answer the person.",
@@ -52,13 +60,39 @@ def _agent(llm):
         llm=llm,
         conversational=True,
         verbose=False,
+    ).as_flow()
+
+
+def _conversational_flow(llm):
+    from crewai.experimental.conversational import (
+        ConversationConfig,
+        ConversationState,
     )
 
+    @ConversationConfig(defer_trace_finalization=False)
+    class _Conversation(Flow[ConversationState]):
+        conversational = True
 
-def _run(agent, messages, *, thread_id="thread-1", run_id="run-1", **endpoint_options):
+        def route_turn(self, _context):
+            return "reply"
+
+        @listen("reply")
+        def answer(self):
+            self.append_assistant_message(llm.call(self.conversation_messages))
+
+    return _Conversation()
+
+
+@pytest.fixture(params=[_standalone_agent, _conversational_flow], ids=["agent", "flow"])
+def serve(request):
+    """``serve(llm)``: the Flow of one kind, answering through ``llm``."""
+    return request.param
+
+
+def _run(flow, messages, *, thread_id="thread-1", run_id="run-1", **endpoint_options):
     app = FastAPI()
     add_crewai_flow_fastapi_endpoint(
-        app, agent.as_flow(), path="/", conversational=True, **endpoint_options
+        app, flow, path="/", conversational=True, **endpoint_options
     )
     input_data = RunAgentInput(
         thread_id=thread_id,
@@ -82,21 +116,23 @@ def _run_events(events):
     return [event["type"] for event in events if event["type"].startswith("RUN_")]
 
 
-def test_a_standalone_agent_answers_a_turn():
+def _answer(serve, messages, **endpoint_options):
+    """The run's events and the messages the model was last sent."""
     llm = _RecordingLLM(model="offline-test-model")
-
-    events = _run(_agent(llm), [UserMessage(id="u1", role="user", content="hello")])
-
+    events = _run(serve(llm), messages, **endpoint_options)
     assert _run_events(events) == ["RUN_STARTED", "RUN_FINISHED"], events
     assert llm.calls, "the model was never called"
-    assert "hello" in json.dumps(llm.calls[-1])
+    return events, llm.calls[-1]
 
 
-def test_the_turn_keeps_the_user_message_id_in_every_snapshot():
-    events = _run(
-        _agent(_RecordingLLM(model="offline-test-model")),
-        [UserMessage(id="u1", role="user", content="hello")],
-    )
+def test_a_turn_reaches_the_model(serve):
+    _, sent = _answer(serve, [UserMessage(id="u1", role="user", content="hello")])
+
+    assert "hello" in json.dumps(sent)
+
+
+def test_the_turn_keeps_the_user_message_id_in_every_snapshot(serve):
+    events, _ = _answer(serve, [UserMessage(id="u1", role="user", content="hello")])
 
     user_ids = {
         message["id"]
@@ -108,11 +144,9 @@ def test_the_turn_keeps_the_user_message_id_in_every_snapshot():
     assert user_ids == {"u1"}
 
 
-def test_the_model_is_sent_the_whole_thread():
-    llm = _RecordingLLM(model="offline-test-model")
-
-    events = _run(
-        _agent(llm),
+def test_the_model_is_sent_the_whole_thread(serve):
+    _, sent = _answer(
+        serve,
         [
             UserMessage(id="u1", role="user", content="EARLIER_QUESTION"),
             AssistantMessage(id="a1", role="assistant", content="EARLIER_ANSWER"),
@@ -120,7 +154,24 @@ def test_the_model_is_sent_the_whole_thread():
         ],
     )
 
-    assert _run_events(events) == ["RUN_STARTED", "RUN_FINISHED"], events
-    sent = json.dumps(llm.calls[-1])
     for marker in ("EARLIER_QUESTION", "EARLIER_ANSWER", "LATEST_QUESTION"):
-        assert marker in sent
+        assert marker in json.dumps(sent)
+
+
+_INSTRUCTED = [
+    SystemMessage(id="s1", role="system", content="STANDING_ROLE"),
+    UserMessage(id="u1", role="user", content="hello"),
+]
+
+
+def test_a_trusted_request_gives_the_model_its_instructions(serve):
+    _, sent = _answer(serve, _INSTRUCTED, trusted_ingress=True)
+
+    assert {"role": "system", "content": "STANDING_ROLE"} in sent
+
+
+def test_any_other_request_s_instructions_never_reach_the_model(serve):
+    _, sent = _answer(serve, _INSTRUCTED)
+
+    assert "STANDING_ROLE" not in json.dumps(sent)
+
