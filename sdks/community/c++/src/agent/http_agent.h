@@ -22,6 +22,21 @@ namespace agui {
 
 class HttpAgent : public IAgent {
 public:
+    /// Default maximum nesting depth (objects and arrays) of the agent state and of
+    /// activity content: 64. It applies to those values only: every SSE event
+    /// payload is parsed with one fixed bound, kEventPayloadDepthLimit (132).
+    ///
+    /// Copying, patching, serializing and destroying a JSON document recurse once
+    /// per nesting level. A Debug (-O0) build running on a std::thread with default
+    /// attributes (512 KB of stack on macOS) crashed at about 443 levels when
+    /// measured. The default stays well below a quarter of that.
+    static constexpr size_t kDefaultMaxJsonDepth = kDefaultJsonDepthLimit;
+
+    /// Largest value Builder::withMaxJsonDepth() accepts: 128, which is less than
+    /// a third of the measured crash depth above. A larger value makes build()
+    /// throw a Validation AgentError.
+    static constexpr size_t kMaxAllowedJsonDepth = kMaxJsonDepthLimit;
+
     class Builder {
     public:
         // Token struct: private constructor means only Builder (friend) can instantiate it,
@@ -40,13 +55,33 @@ public:
         Builder& withTimeout(uint32_t seconds);
         Builder& withAgentId(const AgentId& id);
         Builder& withInitialMessages(const std::vector<Message>& messages);
+        /// build() rejects a state nested deeper than the maximum JSON depth
+        /// with a Validation/ValidationError AgentError. A state nested deeper
+        /// than kMaxAllowedJsonDepth (128) is rejected here already, with the
+        /// same error, before the builder copies it.
         Builder& withInitialState(const nlohmann::json& state);
+        /**
+         * @brief Maximum nesting depth (objects and arrays) of the agent state and
+         *        of activity content.
+         *
+         * A state or activity content of exactly this depth is accepted from
+         * STATE_SNAPSHOT, STATE_DELTA, ACTIVITY_SNAPSHOT, ACTIVITY_DELTA and
+         * MESSAGES_SNAPSHOT; one level more fails the run with a
+         * Parse/ParseJsonError AgentError. The limit does not apply to the rest
+         * of an event: every SSE event payload is parsed with the fixed bound
+         * kEventPayloadDepthLimit (132), and a deeper payload fails the run with
+         * the same error. Defaults to HttpAgent::kDefaultMaxJsonDepth (64).
+         * Must be greater than zero and at most HttpAgent::kMaxAllowedJsonDepth (128);
+         * otherwise build() throws a Validation AgentError.
+         */
+        Builder& withMaxJsonDepth(size_t depth);
         std::unique_ptr<HttpAgent> build();
 
     private:
         std::string m_url;
         std::map<std::string, std::string> m_headers;
         uint32_t m_timeout;
+        size_t m_maxJsonDepth = kDefaultMaxJsonDepth;
         AgentId m_agentId;
         std::vector<Message> m_initialMessages;
         nlohmann::json m_initialState = nlohmann::json::object();
@@ -84,6 +119,8 @@ public:
     const nlohmann::json& state() const;
     void addMessage(const Message& message);
     void setMessages(const std::vector<Message>& messages);
+    /// Throws a Validation/ValidationError AgentError, and keeps the current
+    /// state, when @p state is nested deeper than the maximum JSON depth.
     void setState(const nlohmann::json& state);
 
     // Subscriber management (delegated to EventHandler)
@@ -123,6 +160,8 @@ private:
     bool processNextEvent(MiddlewareContext& middlewareContext);
     RunAgentResult collectResults();
     void invokeErrorCallback(AgentErrorCallback onError, const std::string& errorMessage);
+    // Adds the run's own subscribers to the EventHandler; cleanupPerRunSubscribers() removes them.
+    void addPerRunSubscribers(const std::vector<std::shared_ptr<IAgentSubscriber>>& subscribers);
     // Called from all runAgent() exit paths to prevent per-run subscriber accumulation.
     void cleanupPerRunSubscribers();
     // Returns true if a RunError was detected (caller should break the event loop).
@@ -134,6 +173,7 @@ private:
     std::map<std::string, std::string> m_headers;
     AgentId m_agentId;
     uint32_t m_timeoutSeconds;
+    size_t m_maxJsonDepth = kDefaultMaxJsonDepth;
 
     // Stored after middleware request processing so it can be passed as context.input
     // to MiddlewareContext during SSE streaming and response processing.

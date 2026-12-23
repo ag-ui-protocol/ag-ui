@@ -15,7 +15,7 @@ import {
   StateSnapshotEvent,
   StateDeltaEvent,
 } from "@ag-ui/core";
-import jsonpatch from "fast-json-patch";
+import { type CopyBudget, applyPatchWithinCopyBudget, createCopyBudget } from "../json-patch";
 import { structuredClone_ } from "../utils";
 
 /**
@@ -85,6 +85,9 @@ function collapseMetadata(events: BaseEvent[]): Metadata | undefined {
  * stay in the order they opened in and other events keep their arrival order.
  * Deltas are not combined across a MESSAGES_SNAPSHOT (see the ordering note on
  * `carryStartMetadata`).
+ * The copy operations of the state deltas in `events` may write 1,000,000 JSON
+ * values in all, because a copy can double the state; a delta whose copies go
+ * past that is skipped with a warning, like any delta that cannot be applied.
  *
  * @param events - Array of events to compact
  * @returns Compacted array of events
@@ -202,6 +205,10 @@ export function compactEvents(events: BaseEvent[]): BaseEvent[] {
 
   // State compaction: collects state events, flushed at RUN_STARTED (pre-run/inter-run), RUN_FINISHED/RUN_ERROR (in-run), and at end (trailing)
   let stateEvents: (StateSnapshotEvent | StateDeltaEvent)[] = [];
+  // One copy budget for every state window compacted here (see json-patch.ts):
+  // the compacted snapshots are all kept in the output, so a budget per window
+  // would let each run of the history build its own million values.
+  const copyBudget = createCopyBudget();
 
   for (const event of events) {
     // Handle text message streaming events
@@ -290,7 +297,7 @@ export function compactEvents(events: BaseEvent[]): BaseEvent[] {
       pendingToolCalls.delete(toolCallId);
     } else if (event.type === EventType.RUN_STARTED) {
       // Flush any pre-run state events before starting a new run
-      flushState(stateEvents, reserveSlot());
+      flushState(stateEvents, reserveSlot(), copyBudget);
       stateEvents = [];
       output.push(event);
     } else if (event.type === EventType.RUN_FINISHED || event.type === EventType.RUN_ERROR) {
@@ -300,7 +307,7 @@ export function compactEvents(events: BaseEvent[]): BaseEvent[] {
       flushPendingStreams();
 
       // Flush compacted state into output before the run boundary event
-      flushState(stateEvents, reserveSlot());
+      flushState(stateEvents, reserveSlot(), copyBudget);
       stateEvents = [];
       output.push(event);
     } else if (event.type === EventType.STATE_SNAPSHOT || event.type === EventType.STATE_DELTA) {
@@ -320,7 +327,7 @@ export function compactEvents(events: BaseEvent[]): BaseEvent[] {
   flushPendingStreams();
 
   // Flush any remaining state events (incomplete run or events outside runs)
-  flushState(stateEvents, reserveSlot());
+  flushState(stateEvents, reserveSlot(), copyBudget);
 
   const compacted: BaseEvent[] = [];
   for (const entry of output) {
@@ -461,6 +468,7 @@ const warnCompact = (message: string): void => {
 function flushState(
   stateEvents: (StateSnapshotEvent | StateDeltaEvent)[],
   compacted: BaseEvent[],
+  copyBudget: CopyBudget,
 ): void {
   if (stateEvents.length === 0) {
     return;
@@ -511,8 +519,7 @@ function flushState(
       // answering falsy. Warned and skipped, matching the reducer in
       // apply/default.ts, which faces exactly the same failure.
       try {
-        state = jsonpatch.applyPatch(state, structuredClone_(event.delta), true, false)
-          .newDocument;
+        state = applyPatchWithinCopyBudget(state, structuredClone_(event.delta), copyBudget);
       } catch (error: unknown) {
         const errorMessage = error instanceof Error ? error.message : String(error);
         warnCompact(

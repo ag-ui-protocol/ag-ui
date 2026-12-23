@@ -14,7 +14,7 @@ Or add to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  ag_ui: ^0.3.0
+  ag_ui: ^0.4.0
 ```
 
 ## Features
@@ -137,6 +137,13 @@ final client = AgUiClient(
   ),
 );
 ```
+
+Redirects are not followed; configure the final URL. A 3xx response fails the
+request with a `TransportError` that names the status and the origin of the
+request URL. `SseClient.connect` fails the same way. In a browser, the browser
+sends the request, and a redirect fails as a network error that does not name
+the status. This needs package:http 1.3.0 or later, which the SDK requires
+(it also requires Dart 3.4.0 or later).
 
 ### Stream Agent Responses
 

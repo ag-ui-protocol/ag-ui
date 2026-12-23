@@ -6,10 +6,14 @@ It runs entirely offline -- constructing an ``Agent`` does not start the Go
 subprocess -- so the resulting config object can be asserted on directly.
 """
 
+import asyncio
+
 import pytest
 from ag_ui.core import RunAgentInput, Tool as AGUITool, UserMessage
 from google.antigravity import CapabilitiesConfig, LocalOpenAIAgentConfig
 from google.antigravity import types as ag_types
+from google.antigravity.hooks import policy
+from google.antigravity.hooks.hook_runner import HookRunner
 
 from ag_ui_antigravity.agent import AntigravityAgent, _ResumableOpenAIConfig
 from ag_ui_antigravity.ui_bridge import UIBridge
@@ -205,6 +209,47 @@ class TestTools:
         assert tool_names(config) == ["set_theme"]
         assert bridge.frontend_tool_names == {"set_theme"}
 
+    @pytest.mark.parametrize(
+        "name",
+        [tool.value for tool in ag_types.BuiltinTools]
+        + [
+            "list_dir", "grep_search", "find_by_name", "write_to_file",
+            "replace_file_content", "multi_replace_file_content",
+            "invoke_subagent", "start_subagent", "define_subagent",
+            "manage_subagents", "send_message", "manage_task", "schedule",
+            "run_workflow", "skill_lookup", "list_skills", "lookup_skill",
+            "lookup_skills", "get_skill_resources",
+            "call_mcp_tool", "list_resources", "read_resource",
+            "send_command_input", "command_status", "read_terminal",
+            "view_code_item", "view_content_chunk", "codebase_search",
+            "browser_subagent", "notify_user", "task_boundary",
+            "  Send_Command_Input ", "CREATE_FILE", " write_to_file ",
+        ],
+    )
+    async def test_builtin_names_are_reserved_even_when_disabled(self, name):
+        agent = AntigravityAgent(capabilities=CapabilitiesConfig(enabled_tools=[]))
+        with pytest.raises(ValueError, match=name):
+            build(agent, input_data=run_input(tools=[frontend_tool(name)]))
+
+    async def test_ignored_frontend_tools_need_no_reserved_name_check(self):
+        config, bridge = build(
+            AntigravityAgent(enable_frontend_tools=False),
+            input_data=run_input(tools=[frontend_tool("create_file")]),
+        )
+        assert tool_names(config) == []
+        assert not bridge.frontend_tool_names
+
+    async def test_server_and_frontend_tools_cannot_share_the_same_name(self):
+        def lookup_weather():
+            """Look up the weather."""
+            return "sunny"
+
+        with pytest.raises(ValueError, match="lookup_weather"):
+            build(
+                AntigravityAgent(tools=[lookup_weather]),
+                input_data=run_input(tools=[frontend_tool("lookup_weather")]),
+            )
+
     async def test_frontend_tools_can_be_disabled(self):
         config, bridge = build(
             AntigravityAgent(enable_frontend_tools=False),
@@ -294,10 +339,56 @@ class TestHooksAndPolicies:
         config, _ = build(AntigravityAgent(tool_approval=False))
         assert "allow_all" in [p.name for p in config.policies]
 
-    async def test_approval_hook_replaces_the_allow_all_policy(self):
-        """The decide hook is itself the safety guard; allow_all would defeat it."""
+    async def test_approval_mode_keeps_a_policy_for_calls_that_pass_the_hook(self):
+        """Native policy evaluation denies unmatched calls in recent SDKs."""
         config, _ = build(AntigravityAgent(tool_approval=True))
-        assert "allow_all" not in [p.name for p in (config.policies or [])]
+        assert "allow_all" not in [p.name for p in config.policies]
+        assert any(
+            p.tool == "*" and p.decision == policy.Decision.APPROVE
+            for p in config.policies
+        )
+
+    @pytest.mark.parametrize("base_url", [None, "http://localhost:1234"])
+    @pytest.mark.parametrize("approved", [True, False])
+    async def test_command_approval_survives_sdk_policies(self, base_url, approved):
+        config, bridge = build(
+            AntigravityAgent(tool_approval=True, base_url=base_url, model="test")
+        )
+        # The SDK runs every decide hook until the first denial. A successful
+        # interrupt alone does not establish the final decision.
+        runner = HookRunner()
+        for hook in config.hooks:
+            runner.register_hook(hook)
+        if config.policies:
+            runner.register_hook(policy.enforce(config.policies))
+        _, turn = await runner.dispatch_pre_turn("test")
+        call = ag_types.ToolCall(name=ag_types.BuiltinTools.RUN_COMMAND)
+        task = asyncio.create_task(runner.dispatch_pre_tool_call(turn, call))
+        await asyncio.sleep(0)
+        (interrupt,) = bridge.pending_interrupts()
+        assert interrupt.metadata["tool_name"] == "run_command"
+        bridge.resolve_interrupt(interrupt.id, {"approved": approved}, cancelled=False)
+        decision, _, _ = await asyncio.wait_for(task, 1)
+        assert decision.allow is approved, decision.message
+
+    async def test_command_approval_keeps_workspace_limits(self, tmp_path):
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        config, _ = build(
+            AntigravityAgent(tool_approval=True, workspaces=[str(workspace)])
+        )
+        assert config.workspaces == [str(workspace)]
+        # Newer SDKs pass the workspace rules to the native harness.
+        # An empty list omits the policy configuration altogether.
+        guards = [p for p in config.policies if p.name == "workspace_only"]
+        assert "create_file" in {p.tool for p in guards}
+        if not any(p.when is not None for p in guards):
+            return
+        guard = policy.enforce(config.policies)
+        call = ag_types.ToolCall(
+            name="create_file", canonical_path=str(tmp_path / "outside.txt")
+        )
+        assert not (await guard.run(None, call)).allow
 
 
 class TestOptionalFields:

@@ -1395,6 +1395,27 @@ function reasoningBlockToAguiMessage(
   return message;
 }
 
+// Blocks that share a provider id are parts of one reasoning item, such as
+// the summary parts of an OpenAI reasoning item when each part has its own
+// block. Two messages cannot share an id, so the parts become one message,
+// joined the way reasoningBlockSummaryText joins the parts of one block.
+function appendReasoningMessage(
+  out: Message[],
+  reasoningById: Map<string, ReasoningMessage>,
+  message: ReasoningMessage,
+): void {
+  const existing = reasoningById.get(message.id);
+  if (!existing) {
+    reasoningById.set(message.id, message);
+    out.push(message);
+    return;
+  }
+  existing.content = [existing.content, message.content]
+    .filter(Boolean)
+    .join("\n");
+  if (message.encryptedValue) existing.encryptedValue = message.encryptedValue;
+}
+
 // Rebuild the LangChain reasoning content block from an AG-UI ReasoningMessage
 // (inverse of reasoningBlockToAguiMessage).
 function aguiReasoningMessageToBlock(
@@ -1458,6 +1479,7 @@ export function langchainMessagesToAgui(
         // placed BEFORE the assistant message (matching streaming order), so a
         // client with no persistent checkpoint can round-trip them.
         if (Array.isArray(message.content)) {
+          const reasoningById = new Map<string, ReasoningMessage>();
           message.content.forEach((block, index) => {
             if (isReasoningBlock(block)) {
               const reasoningMsg = reasoningBlockToAguiMessage(
@@ -1465,7 +1487,8 @@ export function langchainMessagesToAgui(
                 message.id!,
                 index,
               );
-              if (reasoningMsg) out.push(reasoningMsg);
+              if (reasoningMsg)
+                appendReasoningMessage(out, reasoningById, reasoningMsg);
             }
           });
         }
@@ -1513,6 +1536,7 @@ export function langchainMessagesToAgui(
           // Re-enter the "ai" branch for generic messages
           const aiMsg = message as any;
           if (Array.isArray(aiMsg.content)) {
+            const reasoningById = new Map<string, ReasoningMessage>();
             aiMsg.content.forEach((block: any, index: number) => {
               if (isReasoningBlock(block)) {
                 const reasoningMsg = reasoningBlockToAguiMessage(
@@ -1520,7 +1544,8 @@ export function langchainMessagesToAgui(
                   aiMsg.id,
                   index,
                 );
-                if (reasoningMsg) out.push(reasoningMsg);
+                if (reasoningMsg)
+                  appendReasoningMessage(out, reasoningById, reasoningMsg);
               }
             });
           }
@@ -1733,11 +1758,20 @@ export function resolveReasoningContent(
 
     // New LangChain standardized format: { type: "reasoning", reasoning: "..." }
     if (block.type === "reasoning" && block.reasoning) {
-      return {
+      const result: LangGraphReasoning = {
         text: block.reasoning,
         type: "text",
         index: block.index ?? 0,
       };
+      // @langchain/openai 1.2.3 and later copy each Responses summary delta
+      // here and keep the summary in additional_kwargs.reasoning. Before 1.4.4
+      // the copy has no index, so the part's index comes from the summary.
+      const summary = eventData.chunk?.additional_kwargs?.reasoning?.summary;
+      if (Array.isArray(summary)) {
+        result.summaryPart = true;
+        result.index = block.index ?? summary[0]?.index ?? 0;
+      }
+      return result;
     }
 
     // OpenAI Responses API v1 format: { type: "reasoning", summary: [{ text: "..." }] }
@@ -1751,9 +1785,10 @@ export function resolveReasoningContent(
     // reasoning message can adopt the canonical id — the id the snapshot
     // converter emits for the same block; handleReasoningEvent stashes the id
     // without opening a message, so summary-less (store=true) items still
-    // render nothing. Only the first summary part takes the id: later parts
-    // belong to the same item, and reusing its id would mint two messages
-    // with one id.
+    // render nothing. A part with neither text nor id is surfaced too: a
+    // chunk that is not reasoning closes the open reasoning message, which an
+    // earlier part of the same item may have opened. Only the first summary
+    // part takes the id, since later parts continue that message.
     if (block.type === "reasoning" && Array.isArray(block.summary)) {
       if (block.summary.length === 0 && block.id) {
         return {
@@ -1764,11 +1799,12 @@ export function resolveReasoningContent(
         };
       }
       const part = block.summary[0];
-      if (part && typeof part === "object" && (part.text || block.id)) {
+      if (part && typeof part === "object") {
         const result: LangGraphReasoning = {
           type: "text",
           text: part.text ?? "",
           index: part.index ?? 0,
+          summaryPart: true,
         };
         if (block.id && (part.index ?? 0) === 0) {
           result.id = String(block.id);
@@ -1787,14 +1823,15 @@ export function resolveReasoningContent(
     }
   }
 
-  // OpenAI legacy format via additional_kwargs
+  // OpenAI legacy format via additional_kwargs. A part without text, from
+  // the summary_part.added event, is surfaced for the same reason as above.
   if (eventData.chunk?.additional_kwargs?.reasoning?.summary?.[0]) {
     const data = eventData.chunk.additional_kwargs.reasoning.summary[0];
-    if (!data || !data.text) return null;
     return {
       type: "text",
-      text: data.text,
+      text: data.text ?? "",
       index: data.index ?? 0,
+      summaryPart: true,
     };
   }
 
@@ -1845,12 +1882,17 @@ export function resolveMessageContent(
   }
 
   if (Array.isArray(content) && content.length) {
-    // `c?.type`, not `c.type`: this array is whatever the graph put on the
-    // message, and a `null` entry in it would throw out of `find` — aborting
-    // the conversion of the whole message list rather than skipping the entry
-    // and finding the text block that follows it.
-    const contentText = content.find((c) => c?.type === "text")?.text;
-    return contentText ?? null;
+    const text: string[] = [];
+    for (const block of content) {
+      if (
+        block?.type === "text" &&
+        !("thought" in block && block.thought === true) &&
+        typeof block.text === "string"
+      ) {
+        text.push(block.text);
+      }
+    }
+    return text.length ? text.join("") : null;
   }
 
   return null;

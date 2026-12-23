@@ -64,6 +64,8 @@ from google.antigravity import types as ag_types
 from google.antigravity.hooks import hooks as ag_hooks
 from google.antigravity.tools.tool_runner import ToolWithSchema
 
+from .tool_names import is_custom_call, validate_frontend_tools
+
 logger = logging.getLogger(__name__)
 
 KIND_FRONTEND_TOOL = "frontend_tool"
@@ -226,6 +228,7 @@ class UIBridge:
         self._by_tool_call: Dict[str, str] = {}
         self._frontend_tool_names: set[str] = set()
         self._server_tool_names: set[str] = set()
+        self._mcp_steps: Dict[tuple[str, ag_types.StepStatus], ag_types.Step] = {}
         self._deduplicate = deduplicate_tool_calls
         # tool name -> (args, Future[result]) claimed by its first dispatch
         # this turn. Keyed on name alone, so a concurrent call with *different*
@@ -260,6 +263,31 @@ class UIBridge:
         previous turn that is still calling tools (see build_turn_start_hook).
         """
         self._turn_results.clear()
+        self._mcp_steps.clear()
+
+    def build_mcp_step_hooks(self) -> list[Any]:
+        """Keep MCP steps that the SDK mistakes for local tool duplicates.
+
+        The 0.1.x event processor strips calls by name before receive_steps().
+        Its step hooks see the original immediately before the queue is read.
+        """
+        local_names = self._frontend_tool_names | self._server_tool_names
+
+        async def remember(step: ag_types.Step) -> None:
+            if step.id and any(
+                call.server_name is not None and call.name in local_names
+                for call in step.tool_calls
+            ):
+                self._mcp_steps[step.id, step.status] = step
+
+        return [ag_hooks._pre_step(remember), ag_hooks._post_step(remember)]
+
+    def restore_mcp_calls(self, step: ag_types.Step) -> ag_types.Step:
+        """Restore only missing calls, keeping the normal step order and IDs."""
+        original = self._mcp_steps.pop((step.id, step.status), None)
+        if original is not None and not step.tool_calls:
+            return step.model_copy(update={"tool_calls": original.tool_calls})
+        return step
 
     def on_tool_budget_exhausted(self, halt: Callable[[], Awaitable[None]]) -> None:
         """Sets what the budget hook calls once a turn runs out of tool calls."""
@@ -501,10 +529,9 @@ class UIBridge:
 
     def build_frontend_tools(self, tools: List[AGUITool]) -> List[ToolWithSchema]:
         """Turns ``RunAgentInput.tools`` into parking Antigravity tools."""
-        built: List[ToolWithSchema] = []
-        for tool in tools:
-            built.append(self._build_frontend_tool(tool))
-            self._frontend_tool_names.add(tool.name)
+        validate_frontend_tools(tools, self._server_tool_names)
+        built = [self._build_frontend_tool(tool) for tool in tools]
+        self._frontend_tool_names.update(tool.name for tool in tools)
         return built
 
     def build_server_tools(
@@ -771,10 +798,17 @@ class UIBridge:
         @ag_hooks.pre_tool_call_decide
         async def _decide(call: ag_types.ToolCall) -> ag_types.HookResult:
             name = call.name.value if hasattr(call.name, "value") else str(call.name)
-            # Frontend tools are the client's own; approving them here would
-            # double-prompt the very user who supplied them.
-            if name in bridge._frontend_tool_names or name in allowed:
+            # A bare name never identifies a tool on an MCP server.
+            if call.server_name is None and name in allowed:
                 return ag_types.HookResult(allow=True)
+            if is_custom_call(call) and name in bridge._frontend_tool_names:
+                return ag_types.HookResult(allow=True)
+
+            target = name
+            metadata = {"tool_name": name, "args": _jsonable(call.args)}
+            if call.server_name is not None:
+                target = f"{call.server_name}/{name}"
+                metadata["server_name"] = call.server_name
 
             # ToolCall.id is None inside this hook, so mint a correlation id.
             interrupt_id = str(uuid.uuid4())
@@ -782,7 +816,7 @@ class UIBridge:
             interrupt = Interrupt(
                 id=interrupt_id,
                 reason="tool_approval",
-                message=f"Allow the agent to run `{name}`?",
+                message=f"Allow the agent to run `{target}`?",
                 response_schema={
                     "type": "object",
                     "properties": {
@@ -791,7 +825,7 @@ class UIBridge:
                     },
                     "required": ["approved"],
                 },
-                metadata={"tool_name": name, "args": _jsonable(call.args)},
+                metadata=metadata,
             )
             request = PendingRequest(
                 id=interrupt_id,
@@ -924,9 +958,11 @@ def _read_approval(payload: Any) -> tuple[bool, str, bool]:
         return False, "", False
     if isinstance(payload, dict):
         raw = payload.get("approved", payload.get("allow"))
-        if raw is None:
+        # An object response must match the advertised boolean schema.
+        # In particular, a nonempty string like "false" is truthy in Python.
+        if not isinstance(raw, bool):
             return False, "", False
-        return bool(raw), str(payload.get("message", "") or ""), True
+        return raw, str(payload.get("message", "") or ""), True
     return False, "", False
 
 

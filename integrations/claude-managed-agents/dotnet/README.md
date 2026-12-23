@@ -44,6 +44,8 @@ To drive a run yourself, call `agent.RunAsync(runAgentInput, cancellationToken)`
 
 The Anthropic client reads `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) from the environment. Set `AnthropicClient` to supply your own, or `Client` to swap the whole API surface.
 
+The default client follows no redirect, because following one would re-send the API key and the run input to the redirect target. A redirected request fails the run, and `OnError` gets the reason. If you set `ANTHROPIC_BASE_URL`, use the final URL. An `AnthropicClient` you pass is used as it is, so refusing redirects is then up to you.
+
 ## What it does
 
 | Managed Agents                                   | AG-UI                                                                                     |

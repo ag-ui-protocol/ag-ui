@@ -1,7 +1,7 @@
 {
   "name": "@ag-ui/client",
   "author": "Markus Ecker <markus.ecker@gmail.com>",
-  "version": "1.0.5",
+  "version": "1.0.7",
   "agui": {
     "protocolVersion": "1.0"
   },
@@ -41,7 +41,7 @@
     "@ag-ui/proto": "workspace:*",
     "@types/uuid": "^10.0.0",
     "compare-versions": "^6.1.1",
-    "fast-json-patch": "^3.1.1",
+    "fast-json-patch": "^3.2.0",
     "rxjs": "7.8.1",
     "untruncate-json": "^0.0.1",
     "uuid": "^11.1.0"
