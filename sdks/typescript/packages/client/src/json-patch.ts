@@ -251,7 +251,12 @@ const sourceIsMissing = (document: unknown, from: string) => {
       throw new TypeError(PROTOTYPE_KEY_ERROR);
     }
     // Object() reads a primitive document as `document[key]` does.
-    const value: unknown = Object(node)[key];
+    const holder = Object(node);
+    // An inherited member, such as `toString`, is not part of the document.
+    if (!Object.prototype.hasOwnProperty.call(holder, key)) {
+      return true;
+    }
+    const value: unknown = holder[key];
     if (value === undefined) {
       return true;
     }
@@ -375,9 +380,8 @@ const applyOperationAt = <T>(working: T, operation: Operation, index: number) =>
  * for each move or copy (see {@link applyOperationAt}), so a patch clones the
  * document once, however many operations it holds. Its results and errors
  * are applyPatch's, but for two cases: it refuses a move of the document into
- * one of its own members, and a pointer to a value JSON cannot hold, such as
- * a function copied in from `/x/constructor`, can resolve here where
- * applyPatch's JSON clone has dropped that value.
+ * one of its own members, and a pointer to a value JSON cannot hold can
+ * resolve here where applyPatch's JSON clone has dropped that value.
  *
  * Throws whatever applyPatch throws for the patch, an Error for a copy past
  * the budget, and an Error for a move of the document into one of its own
