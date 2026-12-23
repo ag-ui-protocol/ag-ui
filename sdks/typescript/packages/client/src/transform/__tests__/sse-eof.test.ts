@@ -97,6 +97,21 @@ describe("SSE end-of-stream framing", () => {
     },
   );
 
+  it("decodes split UTF-8 when LF and CRLF delimit the same event", () => {
+    const source = new Subject<HttpEvent>();
+    const received: unknown[] = [];
+    parseSSEStream(source).subscribe((event) => received.push(event));
+
+    const bytes = new TextEncoder().encode('data: {"type":"CUSTOM","name":"ação"}\n\r\n');
+    const split = bytes.indexOf(0xc3) + 1; // Between the two bytes of ç (C3 A7).
+    source.next({ type: HttpEventType.DATA, data: bytes.subarray(0, split) });
+    expect(received).toEqual([]);
+    source.next({ type: HttpEventType.DATA, data: bytes.subarray(split) });
+    expect(received).toEqual([{ type: "CUSTOM", name: "ação" }]);
+    source.complete();
+    expect(received).toHaveLength(1);
+  });
+
   it.each([
     ["", 0],
     ["\n", 0],
