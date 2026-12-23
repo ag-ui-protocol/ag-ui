@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from inspect import isawaitable
 from typing import Any
 from fastapi import APIRouter, FastAPI, Request
+from pydantic import BaseModel
 from fastapi.responses import StreamingResponse
 
 from ._env import _parse_env_float
@@ -57,7 +58,7 @@ from .utils import camel_to_snake, dump_agui_message
 # Toolkit split: routes the A2UI component-schema context entry (stamped by
 # ``@ag-ui/a2ui-middleware``) into ``state["ag-ui"]`` for the a2ui subagent tool.
 from ag_ui_a2ui_toolkit import split_a2ui_schema_context
-from .sdk import reset_node_snapshot_suppression
+from .sdk import AGUI_MESSAGE_ID_KEY, reset_node_snapshot_suppression
 from .crews import ChatWithCrewFlow, CrewBaseInstance
 from . import _conversation
 from ._conversation import (
@@ -852,17 +853,35 @@ async def _run_flow_frame_stream(
                 and 0 <= message_index < len(messages)
             ):
                 stored_message = messages[message_index]
+                stored_metadata = getattr(stored_message, "metadata", None)
+                stabilized_message: Any = None
                 if isinstance(stored_message, dict):
-                    stabilized_message = dict(stored_message)
+                    stabilized_message = {
+                        **stored_message,
+                        "id": conversational_user_id,
+                    }
+                elif isinstance(stored_message, BaseModel) and isinstance(
+                    stored_metadata, dict
+                ):
+                    # Kept a model, the id riding in its metadata: a Flow that
+                    # reads its history as models (a standalone Agent's reads
+                    # ``message.metadata``) fails the turn on a dict.
+                    stabilized_message = stored_message.model_copy(
+                        update={
+                            "metadata": {
+                                **stored_metadata,
+                                AGUI_MESSAGE_ID_KEY: conversational_user_id,
+                            }
+                        }
+                    )
                 else:
                     dump_message = getattr(stored_message, "model_dump", None)
-                    stabilized_message = (
-                        dump_message(exclude_none=True)
-                        if callable(dump_message)
-                        else None
-                    )
-                if isinstance(stabilized_message, dict):
-                    stabilized_message["id"] = conversational_user_id
+                    if callable(dump_message):
+                        stabilized_message = {
+                            **dump_message(exclude_none=True),
+                            "id": conversational_user_id,
+                        }
+                if stabilized_message is not None:
                     messages[message_index] = stabilized_message
                     conversational_user_id_applied = True
 
