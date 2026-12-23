@@ -30,56 +30,22 @@ const suspendedChunks = [
   },
 ];
 
-const never = new Promise<never>(() => {});
-
-class FakeDurableLocalAgent extends FakeLocalAgent {
-  async stream(messages: any, opts?: any) {
-    const response = await super.stream(messages, opts);
-    const source = response.fullStream;
-    return {
-      ...response,
-      fullStream: (async function* () {
-        yield* source;
-        if (!opts?.closeOnSuspend) await never;
-      })(),
-    };
-  }
-}
-
-class FakeDurableRemoteAgent extends FakeRemoteAgent {
-  async stream(messages: any, opts?: any) {
-    const response = await super.stream(messages, opts);
-    return {
-      ...response,
-      processDataStream: async (handlers: {
-        onChunk: (chunk: any) => Promise<void>;
-      }) => {
-        await response.processDataStream(handlers);
-        if (!opts?.closeOnSuspend) await never;
-      },
-    };
-  }
-}
-
 describe("durable agent suspension", () => {
-  it.each([
-    [
-      "local",
-      () => new FakeDurableLocalAgent({ streamChunks: suspendedChunks }),
-    ],
-    [
-      "remote",
-      () => new FakeDurableRemoteAgent({ streamChunks: suspendedChunks }),
-    ],
-  ])("finishes a %s run with the interrupt", async (_name, makeFake) => {
+  const modes = ["local", "remote"] as const;
+  it.each(modes)("finishes a %s run with the interrupt", async (kind) => {
+    const fake =
+      kind === "local"
+        ? new FakeLocalAgent({ streamChunks: suspendedChunks })
+        : new FakeRemoteAgent({ streamChunks: suspendedChunks });
     const agent = new MastraAgent({
       agentId: "test-agent",
-      agent: makeFake() as any,
+      agent: fake as any,
       resourceId: "resource-1",
     });
 
     const events = await collectEvents(agent, makeInput());
 
+    expect(fake.lastStreamOpts).toMatchObject({ closeOnSuspend: true });
     const finished = events[events.length - 1] as any;
     expect(finished.type).toBe(EventType.RUN_FINISHED);
     expect(finished.outcome.interrupts).toHaveLength(1);
