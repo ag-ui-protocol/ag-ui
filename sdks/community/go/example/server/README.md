@@ -75,7 +75,7 @@ http://localhost:8080/agentic
 ```
 
 Pass an explicit endpoint to the client if you run the server on a different
-host or port.
+host or port. The client does not follow redirects, so configure the final URL.
 
 ## Verification
 

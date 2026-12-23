@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.7 — 2026-12-21
+
+- JSON Patch `copy` operations now have a per-run budget. The copies of all `STATE_DELTA` and `ACTIVITY_DELTA` patches in one run may write at most 1,000,000 JSON values and 16 MiB (16,777,216 bytes) of estimated serialized size together. Each copy is charged before it is made.
+- The copy budget starts over only when the client starts a run. No server event resets it, including `RUN_STARTED`.
+- A patch whose copies do not fit is not applied: the state or activity content stays unchanged and a warning is logged. After the first refusal, every later copy in the same run is refused too. The error text is `JSON Patch copy size budget exceeded` for the size limit, and `JSON Patch operation <n> copies more than the <left> JSON values left of this run's copy budget (1000000 per run)` for the value limit.
+- On React Native, and wherever the whatwg-fetch polyfill is installed, `fetch` ignores `redirect: "manual"`. On these runtimes, `HttpAgent` and `fetchWithoutRedirects` now refuse to send a request and fail with an `AGUIError` that starts `Refused to send a request to <origin>`. To send from these runtimes, supply a `fetch` that does not follow redirects and set the new `HttpAgentConfig.fetchHonorsManualRedirect: true` (or pass `{ fetchHonorsManualRedirect: true }` to `fetchWithoutRedirects`). Only a literal `true` opts in: `"true"`, `1` or any other value (for example from untyped config) keeps the refusal. See the HttpAgent docs, "React Native".
+
+### Breaking changes
+
+- `HttpAgent` no longer follows redirects, in Node and browsers too: any redirect fails the run, including http to https and a trailing slash. Set `url` to the endpoint's final URL.
+- On React Native, and in any runtime with the whatwg-fetch polyfill installed (including test setups that install it globally), `HttpAgent` runs fail until the app supplies a `fetch` that does not follow redirects and sets `fetchHonorsManualRedirect: true`. Do not set the option with React Native's built-in `fetch`.
+- A run whose JSON Patch copies go past 1,000,000 values or 16 MiB no longer applies those patches.
+
 ## 1.0.6 — 2026-12-19
 
 - Fixed reducer state leaking across subscriptions; each subscription now starts from the agent's messages on subscribe.

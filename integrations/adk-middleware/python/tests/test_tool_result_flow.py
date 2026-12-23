@@ -1007,12 +1007,25 @@ class TestConfirmChangesFiltering:
 
         start_calls = []
 
-        async def mock_start_new_execution(input_data, *, tool_results=None, message_batch=None, on_accepted=None):
+        async def mock_start_new_execution(
+            input_data,
+            *,
+            tool_results=None,
+            message_batch=None,
+            confirm_decisions=None,
+            on_accepted=None,
+        ):
 
             if on_accepted is not None:
 
                 await on_accepted()
-            start_calls.append({"tool_results": tool_results, "message_batch": message_batch})
+            start_calls.append(
+                {
+                    "tool_results": tool_results,
+                    "message_batch": message_batch,
+                    "confirm_decisions": confirm_decisions,
+                }
+            )
             yield RunStartedEvent(
                 type=EventType.RUN_STARTED,
                 thread_id=input_data.thread_id,
@@ -1035,13 +1048,13 @@ class TestConfirmChangesFiltering:
         # Valid terminal stream, no error
         assert [e.type for e in events] == [EventType.RUN_STARTED, EventType.RUN_FINISHED]
 
-        # The decision rides in a user message, never as a tool result
+        # The decision is deferred until reservation and never passed as a tool result
         assert len(start_calls) == 1
         assert start_calls[0]["tool_results"] is None
-        batch = start_calls[0]["message_batch"]
-        assert len(batch) == 1
-        assert batch[0].role == "user"
-        assert [part.text for part in batch[0].content] == ["The user accepted the proposed changes."]
+        assert start_calls[0]["message_batch"] is None
+        decisions = start_calls[0]["confirm_decisions"]
+        assert len(decisions) == 1
+        assert decisions[0][1] == "The user accepted the proposed changes."
 
         # Confirm_changes tool message joins the seeded ids in test_user's bucket only
         assert processed_id_view(
@@ -1087,12 +1100,25 @@ class TestConfirmChangesFiltering:
         # Mock _start_new_execution to track calls
         start_calls = []
 
-        async def mock_start_new_execution(input_data, *, tool_results=None, message_batch=None, on_accepted=None):
+        async def mock_start_new_execution(
+            input_data,
+            *,
+            tool_results=None,
+            message_batch=None,
+            confirm_decisions=None,
+            on_accepted=None,
+        ):
 
             if on_accepted is not None:
 
                 await on_accepted()
-            start_calls.append({"tool_results": tool_results, "message_batch": message_batch})
+            start_calls.append(
+                {
+                    "tool_results": tool_results,
+                    "message_batch": message_batch,
+                    "confirm_decisions": confirm_decisions,
+                }
+            )
             yield RunStartedEvent(
                 type=EventType.RUN_STARTED,
                 thread_id=input_data.thread_id,
