@@ -114,6 +114,7 @@ from .sdk import (
     consume_node_exit_snapshot_suppression,
 )
 from .mcp import is_mcp_event, translate_mcp_event
+from ._standalone_agent import HANDED_BACK_ATTR
 from ._hitl import HITLOptions, build_agui_interrupt, build_interrupt_tail
 from ._reasoning import is_thinking_event, thinking_event_text
 from .attribution import (
@@ -898,6 +899,20 @@ class StreamFrameTranslator:
             if getattr(event, "tool_class", None) in _MCP_TOOL_CLASS_NAMES:
                 return []
             return self._backend_tool_events(event)
+
+        handed_back = getattr(event, HANDED_BACK_ATTR, None)
+        if handed_back is not None:
+            message_id, calls = handed_back
+            return [
+                tool_event
+                for call in calls
+                for tool_event in self._backend_tool_open_events(
+                    call["id"],
+                    call["function"]["name"],
+                    call["function"].get("arguments") or "{}",
+                    parent_message_id=message_id,
+                )
+            ]
 
         # crewai native llm / messages / lifecycle events and internal events
         # are intentionally dropped to keep the wire output identical to the

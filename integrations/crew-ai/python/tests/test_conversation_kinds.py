@@ -1,13 +1,14 @@
 """The two kinds the conversational endpoint serves, run the same way.
 
-A conversational Flow, and a standalone CrewAI Agent through the Flow it runs
-its turns on (``Agent.as_flow()``). Both keep their history as CrewAI's
-``ConversationMessage`` models. These drive the real Flow and the real
+A conversational Flow, and a standalone CrewAI Agent, which the endpoint serves
+through the Flow it runs its turns on (``Agent.as_flow()``). Both keep their
+history as CrewAI's ``ConversationMessage`` models. These drive the real Flow and the real
 endpoint; only the model call is replaced, so what the model is sent is what a
 live run would send.
 """
 
 import json
+from typing import Any
 
 import pytest
 from ag_ui.core import (
@@ -15,6 +16,7 @@ from ag_ui.core import (
     FunctionCall,
     RunAgentInput,
     SystemMessage,
+    Tool,
     ToolCall,
     ToolMessage,
     UserMessage,
@@ -22,6 +24,8 @@ from ag_ui.core import (
 from crewai import Agent
 from crewai.flow.flow import Flow, listen
 from crewai.llms.base_llm import BaseLLM
+from crewai.tools import BaseTool
+from pydantic import BaseModel
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -55,15 +59,16 @@ class _RecordingLLM(BaseLLM):
         return self.reply
 
 
-def _standalone_agent(llm):
+def _standalone_agent(llm, tools=()):
     return Agent(
         role="Support",
         goal="Answer the person.",
         backstory="A support agent.",
         llm=llm,
+        tools=list(tools),
         conversational=True,
         verbose=False,
-    ).as_flow()
+    )
 
 
 def _conversational_flow(llm):
@@ -92,7 +97,9 @@ def serve(request):
     return request.param
 
 
-def _run(flow, messages, *, thread_id="thread-1", run_id="run-1", **endpoint_options):
+def _run(
+    flow, messages, *, tools=(), thread_id="thread-1", run_id="run-1", **endpoint_options
+):
     app = FastAPI()
     add_crewai_flow_fastapi_endpoint(
         app, flow, path="/", conversational=True, **endpoint_options
@@ -102,7 +109,7 @@ def _run(flow, messages, *, thread_id="thread-1", run_id="run-1", **endpoint_opt
         run_id=run_id,
         state={},
         messages=messages,
-        tools=[],
+        tools=list(tools),
         context=[],
         forwarded_props={},
     )
@@ -205,3 +212,134 @@ def test_a_turn_carries_on_from_a_tool_result(serve):
     assert roles[-2:] == ["assistant", "tool"], roles
     assert sent[-1]["tool_call_id"] == "call-1"
     assert sent[-1]["content"] == "TOOL_RESULT"
+
+
+# A standalone Agent and the request's tools. A conversational Flow calls its
+# model itself, so it hands those to the model and back on its own.
+
+
+class _ToolCallingLLM(_RecordingLLM):
+    """Answers with ``script``, in order: a list is a turn of tool calls."""
+
+    script: list[Any] = []
+
+    def supports_function_calling(self):
+        return True
+
+    def call(self, messages, tools=None, **kwargs):
+        self.calls.append(
+            {
+                "messages": json.loads(json.dumps(messages, default=str)),
+                "tools": [tool["function"]["name"] for tool in tools or []],
+            }
+        )
+        return self.script[min(len(self.calls), len(self.script)) - 1]
+
+
+def _call(call_id, name, arguments):
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": name, "arguments": json.dumps(arguments)},
+    }
+
+
+_CHANGE_BACKGROUND = Tool(
+    name="change_background",
+    description="Change the page's background color.",
+    parameters={
+        "type": "object",
+        "properties": {"color": {"type": "string", "description": "A CSS color."}},
+        "required": ["color"],
+    },
+)
+_MAKE_IT_BLUE = [UserMessage(id="u1", role="user", content="make it blue")]
+
+
+class _LookupArgs(BaseModel):
+    plan: str
+
+
+class _LookupPlan(BaseTool):
+    name: str = "lookup_plan"
+    description: str = "Look up a plan."
+    args_schema: type[BaseModel] = _LookupArgs
+
+    def _run(self, plan: str) -> str:
+        return f"PLAN_{plan.upper()}"
+
+
+def test_the_model_is_offered_the_request_s_tools():
+    llm = _ToolCallingLLM(model="offline-test-model", script=["no tools needed"])
+
+    _run(_standalone_agent(llm), _MAKE_IT_BLUE, tools=[_CHANGE_BACKGROUND])
+
+    assert llm.calls[0]["tools"] == ["change_background"]
+
+
+def test_a_request_tool_call_is_handed_back_under_the_model_s_own_id():
+    llm = _ToolCallingLLM(
+        model="offline-test-model",
+        script=[[_call("call-abc", "change_background", {"color": "blue"})]],
+    )
+
+    events = _run(_standalone_agent(llm), _MAKE_IT_BLUE, tools=[_CHANGE_BACKGROUND])
+
+    assert _run_events(events) == ["RUN_STARTED", "RUN_FINISHED"], events
+    assert len(llm.calls) == 1, "the run went on after the call it hands back"
+    tool_events = [event for event in events if event["type"].startswith("TOOL_CALL")]
+    assert [event["type"] for event in tool_events] == [
+        "TOOL_CALL_START",
+        "TOOL_CALL_ARGS",
+        "TOOL_CALL_END",
+    ]
+    assert {event["toolCallId"] for event in tool_events} == {"call-abc"}
+    assert tool_events[0]["toolCallName"] == "change_background"
+    assert json.loads(tool_events[1]["delta"]) == {"color": "blue"}
+    last_snapshot = [e for e in events if e["type"] == "MESSAGES_SNAPSHOT"][-1]
+    assert last_snapshot["messages"][-1] == {
+        "id": tool_events[0]["parentMessageId"],
+        "role": "assistant",
+        "toolCalls": [_call("call-abc", "change_background", {"color": "blue"})],
+    }
+    assert "Handed to the application" not in json.dumps(events)
+
+
+def test_the_agent_s_own_tools_still_run_on_the_server():
+    llm = _ToolCallingLLM(
+        model="offline-test-model",
+        script=[[_call("call-own", "lookup_plan", {"plan": "pro"})], "The pro plan."],
+    )
+
+    events = _run(
+        _standalone_agent(llm, tools=[_LookupPlan()]),
+        _MAKE_IT_BLUE,
+        tools=[_CHANGE_BACKGROUND],
+    )
+
+    assert _run_events(events) == ["RUN_STARTED", "RUN_FINISHED"], events
+    assert llm.calls[0]["tools"] == ["lookup_plan", "change_background"]
+    assert "PLAN_PRO" in json.dumps(llm.calls[-1]["messages"])
+    results = [event for event in events if event["type"] == "TOOL_CALL_RESULT"]
+    assert [result["content"] for result in results] == ["PLAN_PRO"]
+    last_snapshot = [e for e in events if e["type"] == "MESSAGES_SNAPSHOT"][-1]
+    assert last_snapshot["messages"][-1]["content"] == "The pro plan."
+
+
+def test_a_run_never_changes_the_agent_it_serves():
+    llm = _ToolCallingLLM(
+        model="offline-test-model",
+        script=[[_call("call-abc", "change_background", {"color": "blue"})]],
+    )
+    agent = _standalone_agent(llm, tools=[_LookupPlan()])
+
+    _run(agent, _MAKE_IT_BLUE, tools=[_CHANGE_BACKGROUND])
+
+    assert [tool.name for tool in agent.tools] == ["lookup_plan"]
+
+
+def test_a_standalone_agent_is_served_only_as_a_conversation():
+    agent = _standalone_agent(_RecordingLLM(model="offline-test-model"))
+
+    with pytest.raises(ValueError, match="conversational=True"):
+        add_crewai_flow_fastapi_endpoint(FastAPI(), agent, path="/")

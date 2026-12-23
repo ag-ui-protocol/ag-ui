@@ -157,6 +157,32 @@ to a regular Flow kickoff. `get_capabilities()["conversationalFlows"]` declares
 whether the installed runtime exposes both the required transport and public
 turn API.
 
+#### Standalone Agents
+
+The same endpoint serves a standalone CrewAI `Agent` (one with `Agent.as_flow()`,
+such as a standalone agent project's) as a conversation. Pass the Agent itself:
+
+```python
+from crewai import Agent
+from crewai.project import load_agent_project
+
+agent = load_agent_project("./support_agent")  # or Agent(..., conversational=True)
+
+add_crewai_flow_fastapi_endpoint(app, agent, "/agent", conversational=True)
+```
+
+Each run gives a copy of the Agent the request's `tools` as well as its own. Those
+belong to the application: when the model calls one, the Agent's run ends and the
+call goes back as `TOOL_CALL_START` / `TOOL_CALL_ARGS` / `TOOL_CALL_END` under the
+model's own tool call id, with no `TOOL_CALL_RESULT`, and the run's last
+`MESSAGES_SNAPSHOT` ends on that call. The application's result arrives in the
+next run's messages and the Agent carries on from it. The Agent's own tools run on
+the server as before. A request tool named like one of the Agent's own is not
+given to it.
+
+A request with instruction authority keeps its system and developer messages for
+the Agent's model, as on any conversational Flow.
+
 #### Cancellation is containment, not termination
 
 CrewAI exposes no async turn stream, so conversational mode drives its

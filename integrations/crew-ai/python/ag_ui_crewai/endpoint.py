@@ -45,6 +45,7 @@ from .run_guidance import (
 )
 from ._memory import apply_thread_memory_scope
 from .mcp import is_mcp_event
+from crewai import Agent
 from crewai.flow.flow import Flow
 from crewai.types.streaming import AsyncStreamSession
 from crewai.utilities.streaming import create_async_frame_generator, create_frame_streaming_state
@@ -61,6 +62,13 @@ from ag_ui_a2ui_toolkit import split_a2ui_schema_context
 from .sdk import AGUI_MESSAGE_ID_KEY, reset_node_snapshot_suppression
 from .crews import ChatWithCrewFlow, CrewBaseInstance
 from . import _conversation
+from ._standalone_agent import (
+    AgentRun,
+    agent_run as standalone_agent_run,
+    hand_back,
+    is_handed_back_tool_event,
+    is_standalone_agent,
+)
 from ._conversation import (
     AbandonmentSignal,
     ConversationCapacityExceeded,
@@ -633,6 +641,7 @@ async def _run_flow_frame_stream(
     emission_shape: str = DEFAULT_EMISSION_SHAPE,
     conversational_turn: ConversationalTurn | None = None,
     resume_feedback: str | None = None,
+    agent_run: AgentRun | None = None,
 ):
     """StreamFrame-path driver: drive one flow turn and yield encoded AG-UI events.
 
@@ -884,6 +893,15 @@ async def _run_flow_frame_stream(
                 if stabilized_message is not None:
                     messages[message_index] = stabilized_message
                     conversational_user_id_applied = True
+        # A standalone Agent's run that ended on a request tool replies with a
+        # placeholder; swap it for the calls, before any snapshot reads it.
+        if (
+            agent_run is not None
+            and source is flow_copy
+            and getattr(event, "type", None) == "conversation_message_added"
+            and getattr(event, "role", None) == "assistant"
+        ):
+            hand_back(agent_run, event, flow_copy.state.messages)
 
         # source is flow_copy isolates the outer run: its own lifecycle/method
         # events and our Bridged* events carry flow_copy as source, while a
@@ -901,6 +919,12 @@ async def _run_flow_frame_stream(
         # (bounded buffer, oldest evicted with a log).
         event_id = getattr(event, "event_id", None)
         if event_id is None:
+            return
+        if (
+            agent_run is not None
+            and is_backend_tool_event(event)
+            and is_handed_back_tool_event(agent_run, event)
+        ):
             return
         if (
             source is flow_copy
@@ -1493,6 +1517,7 @@ def _run_flow_stream(
     emit_raw_events: bool = False,
     emission_shape: str = DEFAULT_EMISSION_SHAPE,
     conversational_turn: ConversationalTurn | None = None,
+    agent_run: AgentRun | None = None,
 ):
     """Require native streaming; custom kickoff-only flows are unsupported."""
     if conversational_turn is None and not flow_supports_stream_frames(flow_copy):
@@ -1502,6 +1527,7 @@ def _run_flow_stream(
         inputs=inputs, timeout=timeout, checkpoint_kwargs=checkpoint_kwargs,
         hitl_options=hitl_options, emit_raw_events=emit_raw_events,
         emission_shape=emission_shape, conversational_turn=conversational_turn,
+        agent_run=agent_run,
     )
 
 
@@ -1693,7 +1719,7 @@ async def _run_flow_resume_stream(
 
 def add_crewai_flow_fastapi_endpoint(
     app: FastAPI | APIRouter,
-    flow: Flow,
+    flow: Flow | Agent,
     path: str = "/",
     *,
     emit_interrupt_outcome: bool = False,
@@ -1722,6 +1748,13 @@ def add_crewai_flow_fastapi_endpoint(
     ``conversational=True`` drives CrewAI's public ``stream_turn`` API and maps
     AG-UI ``thread_id`` to CrewAI ``session_id``. It fails loudly when the
     supplied flow has not opted into CrewAI conversational mode.
+
+    ``flow`` can also be a standalone CrewAI ``Agent`` (``conversational=True``
+    on both), served through the Flow it runs its turns on (``Agent.as_flow()``).
+    Each run gives a copy of the Agent the request's tools as well as its own.
+    The application runs those: when the model calls one, the Agent's run ends
+    and the call is handed back under the model's own tool call id, with no
+    result, and the application's result arrives in the next run's messages.
 
     Async human-in-the-loop: when the flow pauses on an ``@human_feedback``
     method whose provider raises ``HumanFeedbackPending`` (see
@@ -1772,6 +1805,18 @@ def add_crewai_flow_fastapi_endpoint(
         )
     if enable_run_guidance and conversational:
         raise ValueError("Run guidance is supported on regular CrewAI Flows.")
+
+    agent = None
+    if is_standalone_agent(flow):
+        if not conversational or not hasattr(flow, "as_flow"):
+            raise ValueError(
+                "A standalone CrewAI Agent is served as a conversation: pass "
+                "conversational=True, with a crewai that has Agent.as_flow()."
+            )
+        agent = flow
+        # What the endpoint asks of the Flow it serves (conversation support, a
+        # paused turn's resume) it asks of one built as each run's is.
+        flow = standalone_agent_run(agent, []).flow
 
     async def guidance_is_trusted(request: Request) -> bool:
         if authorize_guidance is None:
@@ -1848,7 +1893,12 @@ def add_crewai_flow_fastapi_endpoint(
                 )
             )
 
-        flow_copy = _copy_flow(flow)
+        run = (
+            standalone_agent_run(agent, input_data.tools or [])
+            if agent is not None
+            else None
+        )
+        flow_copy = run.flow if run is not None else _copy_flow(flow)
         # Copying the flow does NOT isolate crew memory: crewai keeps it in a
         # shared on-disk store namespaced by crew name, so every threadId would
         # otherwise read and write the same namespace. Scope it here, before a
@@ -1889,6 +1939,7 @@ def add_crewai_flow_fastapi_endpoint(
                 emit_raw_events=resolved_emit_raw_events,
                 emission_shape=resolved_emission_shape,
                 conversational_turn=conversational_turn,
+                agent_run=run,
             )
         )
 
