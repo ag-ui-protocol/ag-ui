@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        sdk: ['3.3.0', stable]
+        sdk: ['3.4.0', stable]
     defaults:
       run:
         working-directory: sdks/community/dart/tool/minimum_sdk_consumer

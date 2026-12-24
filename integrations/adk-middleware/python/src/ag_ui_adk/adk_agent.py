@@ -647,6 +647,8 @@ class ADKAgent:
 
         # Tool execution tracking — keyed by (thread_id, user_id, app_name) to isolate scopes
         self._active_executions: Dict[Tuple[str, str, str], ExecutionState] = {}
+        self._pending_executions: Dict[Tuple[str, str, str], asyncio.Event] = {}
+        self._closed = False
         self._execution_timeout = execution_timeout_seconds
         self._tool_timeout = tool_timeout_seconds
         self._max_concurrent = max_concurrent_executions
@@ -2668,9 +2670,8 @@ class ADKAgent:
                     self._start_new_execution(
                         input,
                         tool_results=None,
-                        message_batch=self._with_confirm_changes_decisions(
-                            confirm_decisions, trailing_messages
-                        ),
+                        message_batch=trailing_messages,
+                        confirm_decisions=confirm_decisions,
                         on_accepted=accept_decisions,
                     )
                 ) as execution_events:
@@ -2944,9 +2945,7 @@ class ADKAgent:
 
             message_batch = trailing_messages if trailing_messages else (candidate_messages if include_message_batch else None)
             if confirm_decisions:
-                message_batch = self._with_confirm_changes_decisions(
-                    confirm_decisions, trailing_messages
-                )
+                message_batch = trailing_messages
 
             async with aclosing(
                 self._start_new_execution(
@@ -2954,6 +2953,7 @@ class ADKAgent:
                     tool_results=tool_results,
                     message_batch=message_batch,
                     on_accepted=accept_results,
+                    **({"confirm_decisions": confirm_decisions} if confirm_decisions else {}),
                 )
             ) as execution_events:
                 async for event in execution_events:
@@ -3325,6 +3325,7 @@ class ADKAgent:
         *,
         tool_results: Optional[List[Dict]] = None,
         message_batch: Optional[List[Any]] = None,
+        confirm_decisions: Optional[List[Tuple[Any, str]]] = None,
         on_accepted: Optional[Callable[[], Awaitable[None]]] = None,
         history_seed: Optional[List[Any]] = None,
     ) -> AsyncGenerator[BaseEvent, None]:
@@ -3354,6 +3355,7 @@ class ADKAgent:
         exec_key = (input.thread_id, user_id, app_name)
         session_cache_token = self._session_manager.start_session_read_cache()
         execution: Optional[ExecutionState] = None
+        pending_event: Optional[asyncio.Event] = None
 
         try:
             # Emit RUN_STARTED
@@ -3365,40 +3367,142 @@ class ADKAgent:
                 protocol_version=PROTOCOL_VERSION,
             )
             
-            # Check concurrent execution limit
-            async with self._execution_lock:
-                if len(self._active_executions) >= self._max_concurrent:
-                    # Clean up stale executions
-                    await self._cleanup_stale_executions()
-                    
-                    if len(self._active_executions) >= self._max_concurrent:
-                        raise RuntimeError(
-                            f"Maximum concurrent executions ({self._max_concurrent}) reached"
-                        )
-                
-                # Check if there's an existing execution for this thread+user and wait for it
-                existing_execution = self._active_executions.get(exec_key)
+            # Atomically check shutdown state, wait for any active or starting
+            # execution on exec_key outside the lock, and reserve exec_key before
+            # creating a producer so concurrent waiters cannot overlap.
+            waited = False
+            while True:
+                wait_task: Optional[asyncio.Task] = None
+                wait_event: Optional[asyncio.Event] = None
+                async with self._execution_lock:
+                    if self._closed:
+                        raise RuntimeError("ADKAgent is closed; refusing to start execution")
 
-            # If there was an existing execution, wait for it to complete
-            if existing_execution and not existing_execution.is_complete:
-                logger.debug(f"Waiting for existing execution to complete for thread {input.thread_id}")
-                try:
-                    await existing_execution.task
-                except Exception as e:
-                    logger.debug(f"Previous execution completed with error: {e}")
-            
-            # Start background execution
+                    if (
+                        len(self._active_executions.keys() | self._pending_executions.keys())
+                        >= self._max_concurrent
+                    ):
+                        # Clean up stale executions in an isolated task before
+                        # choosing whether to wait or reserve so ExecutionState.cancel()
+                        # cannot swallow caller cancellation.
+                        cleanup_task = asyncio.create_task(self._cleanup_stale_executions())
+                        caller_cancelled = False
+                        while not cleanup_task.done():
+                            try:
+                                await asyncio.shield(cleanup_task)
+                            except asyncio.CancelledError:
+                                caller_cancelled = True
+                        cleanup_task.result()
+                        if caller_cancelled:
+                            raise asyncio.CancelledError()
+
+                    existing_execution = self._active_executions.get(exec_key)
+                    current_pending = self._pending_executions.get(exec_key)
+                    if (
+                        existing_execution is not None
+                        and not existing_execution.task.done()
+                    ):
+                        wait_task = existing_execution.task
+                    elif current_pending is not None:
+                        wait_event = current_pending
+                    else:
+                        if (
+                            len(
+                                self._active_executions.keys()
+                                | self._pending_executions.keys()
+                                | {exec_key}
+                            )
+                            > self._max_concurrent
+                        ):
+                            raise RuntimeError(
+                                f"Maximum concurrent executions ({self._max_concurrent}) reached"
+                            )
+
+                        pending_event = asyncio.Event()
+                        self._pending_executions[exec_key] = pending_event
+                        break
+
+                waited = True
+                if wait_task is not None:
+                    logger.debug(f"Waiting for existing execution to complete for thread {input.thread_id}")
+                    await asyncio.wait({wait_task})
+                    if wait_task.cancelled():
+                        logger.debug(f"Previous execution was cancelled for thread {input.thread_id}")
+                    elif (exc := wait_task.exception()) is not None:
+                        logger.debug(f"Previous execution completed with error: {exc}")
+                elif wait_event is not None:
+                    logger.debug(f"Waiting for pending execution start for thread {input.thread_id}")
+                    await wait_event.wait()
+
+            # Taking the lock or sweeping stale runs can also yield long enough
+            # for a confirmation to be saved. Recheck under the reservation.
+            if self._emit_interrupt_outcome:
+                logger.debug("Rechecking interrupts under reservation (waited for same key=%s)", waited)
+                self._session_manager.stop_session_read_cache(session_cache_token)
+                session_cache_token = self._session_manager.start_session_read_cache()
+                rejection = await self._check_interrupt_resume(input, user_id, app_name=app_name)
+                if rejection is not None:
+                    yield rejection
+                    return
+
+            # Defer folding confirm_changes decision text until the reservation
+            # is held and filter out confirmations already consumed while queued.
+            if confirm_decisions:
+                if waited and not self._emit_interrupt_outcome:
+                    self._session_manager.stop_session_read_cache(session_cache_token)
+                    session_cache_token = self._session_manager.start_session_read_cache()
+                pending_confirm_ids = set(
+                    await self._get_pending_confirm_changes(
+                        input.thread_id, user_id, app_name=app_name
+                    )
+                )
+                live_decisions = [
+                    decision
+                    for decision in confirm_decisions
+                    if getattr(decision[0], "tool_call_id", None) in pending_confirm_ids
+                ]
+                if live_decisions:
+                    message_batch = self._with_confirm_changes_decisions(
+                        live_decisions, message_batch
+                    )
+                elif not tool_results and not message_batch:
+                    if on_accepted is not None:
+                        await on_accepted()
+                    yield RunFinishedEvent(
+                        type=EventType.RUN_FINISHED,
+                        thread_id=input.thread_id,
+                        run_id=input.run_id,
+                        protocol_version=PROTOCOL_VERSION,
+                    )
+                    return
+
+            # Start background execution paused behind start_event until
+            # registration succeeds so rejected starts cannot consume inputs.
+            start_event = asyncio.Event()
             execution = await self._start_background_execution(
                 input,
                 tool_results=tool_results,
                 message_batch=message_batch,
+                start_event=start_event,
                 **({"on_accepted": on_accepted} if on_accepted is not None else {}),
                 **({"history_seed": history_seed} if history_seed else {}),
             )
-            
-            # Store execution (replacing any previous one)
+
+            # Publish execution if close() did not invalidate our reservation
             async with self._execution_lock:
+                still_reserved = (
+                    pending_event is not None
+                    and self._pending_executions.get(exec_key) is pending_event
+                )
+                if still_reserved:
+                    del self._pending_executions[exec_key]
+                    pending_event.set()
+                    pending_event = None
+                if self._closed or not still_reserved:
+                    await execution.cancel()
+                    raise RuntimeError("ADKAgent is closed; refusing to start execution")
                 self._active_executions[exec_key] = execution
+                start_event.set()
             
             # Stream events and track tool calls
             logger.debug(f"Starting to stream events for execution {execution.thread_id}")
@@ -3492,6 +3596,12 @@ class ADKAgent:
                     self._session_manager.disable_session_read_cache()
                     # Clean up execution if complete and no pending tool calls (HITL scenarios)
                     async with self._execution_lock:
+                        if (
+                            pending_event is not None
+                            and self._pending_executions.get(exec_key) is pending_event
+                        ):
+                            del self._pending_executions[exec_key]
+                            pending_event.set()
                         if execution is not None and self._active_executions.get(exec_key) is execution:
                             execution.is_complete = True
 
@@ -3589,6 +3699,7 @@ class ADKAgent:
         message_batch: Optional[List[Any]] = None,
         on_accepted: Optional[Callable[[], Awaitable[None]]] = None,
         history_seed: Optional[List[Any]] = None,
+        start_event: Optional[asyncio.Event] = None,
     ) -> ExecutionState:
         """Start ADK execution in background with tool support.
 
@@ -3866,6 +3977,9 @@ class ADKAgent:
         if history_seed:
             run_kwargs["history_seed"] = history_seed
 
+        if start_event is not None:
+            run_kwargs["start_event"] = start_event
+
         task = asyncio.create_task(self._run_adk_in_background(**run_kwargs))
         logger.debug(f"Background task created for thread {input.thread_id}: {task}")
 
@@ -3890,6 +4004,7 @@ class ADKAgent:
         message_batch: Optional[List[Any]] = None,
         on_accepted: Optional[Callable[[], Awaitable[None]]] = None,
         history_seed: Optional[List[Any]] = None,
+        start_event: Optional[asyncio.Event] = None,
     ):
         """Run ADK agent in background, emitting events to queue.
 
@@ -3928,6 +4043,9 @@ class ADKAgent:
         logger.debug(f"[BG_EXEC] _run_adk_in_background called for thread={input.thread_id}")
         logger.debug(f"[BG_EXEC]   tool_results={len(tool_results) if tool_results else 0}, message_batch={len(message_batch) if message_batch else 0}")
         try:
+            if start_event is not None:
+                await start_event.wait()
+
             # Agent is already prepared with tools and SystemMessage instructions (if any)
             # from _start_background_execution, so no additional agent copying needed here
 
@@ -4873,6 +4991,10 @@ class ADKAgent:
         stale_keys: List[Tuple[str, str, str]] = []
 
         for exec_key, execution in self._active_executions.items():
+            # Keep a completed stream registered until its producer task finishes
+            # closing the runner and flushing final state (e.g. LRO ID remap).
+            if execution.is_complete and not execution.task.done():
+                continue
             if execution.is_stale(self._execution_timeout):
                 stale_keys.append(exec_key)
 
@@ -4884,11 +5006,15 @@ class ADKAgent:
 
     async def close(self):
         """Clean up resources including active executions."""
-        # Cancel all active executions
+        # Prevent waiting/starting runs from registering new executions, then cancel active ones
         async with self._execution_lock:
+            self._closed = True
             for execution in self._active_executions.values():
                 await execution.cancel()
             self._active_executions.clear()
+            for pending in self._pending_executions.values():
+                pending.set()
+            self._pending_executions.clear()
 
         # Clear session lookup cache and related tracking sets
         self._session_lookup_cache.clear()

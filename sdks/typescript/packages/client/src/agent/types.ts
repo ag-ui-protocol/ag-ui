@@ -52,6 +52,16 @@ export interface HttpAgentConfig extends AgentConfig {
   url: string;
   headers?: Record<string, string>;
   fetch?: HttpAgentFetchFn;
+  /**
+   * Declares that `fetch` does not follow redirects itself. On React Native,
+   * and wherever the whatwg-fetch polyfill is installed, fetch ignores
+   * `redirect: "manual"`, so HttpAgent refuses to send a run unless this is
+   * true. Set it only together with a `fetch` that returns the 3xx instead of
+   * following it (for example, one over a native HTTP client with redirects
+   * turned off); with any other fetch, a redirect re-sends the headers and the
+   * body to the redirect target.
+   */
+  fetchHonorsManualRedirect?: boolean;
 }
 
 export interface RunAgentParameters

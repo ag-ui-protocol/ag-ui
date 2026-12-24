@@ -21,8 +21,53 @@ When creating an HTTP agent, you need to provide an `HttpAgentConfig` object:
 interface HttpAgentConfig extends AgentConfig {
   url: string // Endpoint URL for the agent service
   headers?: Record<string, string> // Optional HTTP headers
+  fetch?: (url: string, init: RequestInit) => Promise<Response> // Optional fetch
+  fetchHonorsManualRedirect?: boolean // Set only for a fetch that does not follow redirects
 }
 ```
+
+`HttpAgent` does not follow redirects: a redirect response fails the run, so set
+`url` to the endpoint's final URL (for example, with the trailing slash or the
+`https://` the server would redirect to).
+
+`HttpAgent` sends each request with `redirect: "manual"`. Node and browsers
+honor it, so the redirect target receives no request.
+
+### React Native
+
+React Native's `fetch`, and the whatwg-fetch polyfill in any runtime, ignore
+`redirect: "manual"`. They follow a redirect before `HttpAgent` can see it, and
+send your headers (for example, an API key) and, on 307 or 308, the request body
+to the redirect target. On these runtimes, `HttpAgent` therefore refuses to send
+a run, and the run fails with an `AGUIError`.
+
+To use `HttpAgent` on React Native:
+
+1. Supply a `fetch` that does not follow redirects. When it receives a 3xx, it
+   must return that response. Usually you build it over a native HTTP client
+   with redirects turned off. For example, use OkHttp with
+   `followRedirects(false)` on Android. On iOS, use an `NSURLSession` delegate
+   that rejects `willPerformHTTPRedirection`.
+2. Set `fetchHonorsManualRedirect: true`.
+
+```typescript
+const agent = new HttpAgent({
+  url: "https://api.example.com/v1/agent",
+  headers: { Authorization: "Bearer your-api-key" },
+  fetch: nonRedirectingFetch, // your fetch that returns 3xx responses
+  fetchHonorsManualRedirect: true,
+})
+```
+
+`HttpAgent` then refuses the 3xx response. Do not set
+`fetchHonorsManualRedirect` with React Native's built-in `fetch`. If you do, a
+redirect sends your headers and body to the redirect target before the run
+fails.
+
+A custom `fetch` in any runtime must not follow redirects itself. `HttpAgent`
+also refuses a response that such a fetch reached through a redirect, but by
+then the redirect target has the request. It cannot detect the redirect when the
+fetch returns a new `Response(...)`.
 
 ## Creating an HttpAgent
 
@@ -104,6 +149,7 @@ Default implementation:
   },
   body: JSON.stringify(input),
   signal: this.abortController.signal,
+  redirect: "manual",
 }
 ```
 

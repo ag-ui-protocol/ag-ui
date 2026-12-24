@@ -24,14 +24,28 @@ import Foundation
 /// let request = URLRequest(url: url)
 /// let response = try await client.execute(request)
 /// ```
+///
+/// ## Redirects
+///
+/// No redirect is followed. Following one would re-send the request, with its
+/// credential headers and, for 307 and 308, its body, to the host the
+/// `Location` header names. `execute(_:)` returns a 3xx response as it is, and
+/// `HttpTransport` fails the run with `ClientError.redirectRefused`. Configure
+/// the final URL instead.
 public actor URLSessionHTTPClient: HTTPClient {
     private let session: URLSession
+
+    /// Refuses every redirect. Stateless, so one instance serves every task.
+    private static let redirectRefusal = RedirectRefusingDelegate()
 
     /// Creates a new URLSession HTTP client with the specified session.
     ///
     /// This is the primary initializer that accepts a URLSession instance,
     /// enabling full control over session configuration and injection of
     /// mock sessions for testing.
+    ///
+    /// Each request still refuses every redirect, through a task delegate
+    /// that takes precedence over the session's own delegate.
     ///
     /// - Parameter session: The URLSession to use for requests
     ///
@@ -71,14 +85,15 @@ public actor URLSessionHTTPClient: HTTPClient {
     public static func create(
         configuration: URLSessionConfiguration = .default
     ) -> URLSessionHTTPClient {
-        let session = URLSession(configuration: configuration)
+        let session = URLSession(configuration: configuration, delegate: redirectRefusal, delegateQueue: nil)
         return URLSessionHTTPClient(session: session)
     }
 
     /// Executes an HTTP request using URLSession.
     ///
     /// - Parameter request: The URL request to execute
-    /// - Returns: An HTTP response containing streaming bytes and metadata
+    /// - Returns: An HTTP response containing streaming bytes and metadata.
+    ///   A redirect is not followed: its 3xx response is returned as it is.
     /// - Throws: `ClientError` if the request fails
     ///
     /// ## Error Mapping
@@ -91,7 +106,8 @@ public actor URLSessionHTTPClient: HTTPClient {
         let (bytes, response): (URLSession.AsyncBytes, URLResponse)
 
         do {
-            (bytes, response) = try await session.bytes(for: request)
+            // The task delegate refuses redirects even on a supplied session.
+            (bytes, response) = try await session.bytes(for: request, delegate: Self.redirectRefusal)
         } catch let error as URLError {
             throw Self.mapURLError(error)
         } catch {
@@ -134,5 +150,19 @@ public actor URLSessionHTTPClient: HTTPClient {
         default:
             return .networkError(error)
         }
+    }
+}
+
+/// A URLSession delegate that refuses every redirect, so the task completes
+/// with the 3xx response instead of sending the request to its `Location`.
+private final class RedirectRefusingDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
     }
 }

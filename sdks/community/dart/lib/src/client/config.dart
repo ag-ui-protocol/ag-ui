@@ -15,6 +15,8 @@ import '../sse/backoff_strategy.dart';
 /// ```
 class AgUiClientConfig {
   /// Base URL for the AG-UI server.
+  ///
+  /// Redirects are not followed, so this must be the final URL.
   final String baseUrl;
 
   /// Default headers to include with all requests

@@ -4,6 +4,7 @@ pub mod agent;
 pub mod error;
 pub mod event_handler;
 pub mod http;
+pub(crate) mod patch;
 pub mod sse;
 pub(crate) mod stream;
 pub mod subscriber;

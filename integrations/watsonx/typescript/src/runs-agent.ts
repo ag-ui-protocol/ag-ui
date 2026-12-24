@@ -19,9 +19,11 @@ import {
   type RawEvent,
   PROTOCOL_VERSION,
   contentToText,
+  fetchWithoutRedirects,
 } from "@ag-ui/client";
 import { Observable, type Subscriber } from "rxjs";
 import type { AgentCapabilities } from "@ag-ui/core";
+import { globalFetch } from "./global-fetch";
 
 const IAM_TOKEN_URL = "https://iam.cloud.ibm.com/identity/token";
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -85,6 +87,16 @@ export interface WatsonxRunsAgentConfig {
   baseUrl?: string;
   /** Maximum duration of a run, in milliseconds. Defaults to 120 000. */
   timeoutMs?: number;
+  /**
+   * Declares that the global `fetch` does not follow redirects itself. On
+   * React Native, and wherever the whatwg-fetch polyfill is installed, fetch
+   * ignores `redirect: "manual"`, so the agent refuses to send a request
+   * unless this is true. Set it only after replacing the global `fetch` with
+   * one that returns the 3xx instead of following it (for example, one over a
+   * native HTTP client with redirects turned off); with any other fetch, a
+   * redirect re-sends the credentials and the body to the redirect target.
+   */
+  fetchHonorsManualRedirect?: boolean;
   onToolResult?: WatsonxToolResultHandler;
   threadStore?: WatsonxThreadStore;
 }
@@ -581,11 +593,16 @@ export class WatsonxRunsAgent extends AbstractAgent {
   }
 
   private async refreshToken(apiKey: string): Promise<string> {
-    const response = await fetch(IAM_TOKEN_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: `grant_type=urn:ibm:params:oauth:grant-type:apikey&apikey=${encodeURIComponent(apiKey)}`,
-    });
+    const response = await fetchWithoutRedirects(
+      globalFetch,
+      IAM_TOKEN_URL,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: `grant_type=urn:ibm:params:oauth:grant-type:apikey&apikey=${encodeURIComponent(apiKey)}`,
+      },
+      { fetchHonorsManualRedirect: this.config.fetchHonorsManualRedirect },
+    );
 
     if (!response.ok) {
       throw new Error(
@@ -721,7 +738,8 @@ export class WatsonxRunsAgent extends AbstractAgent {
     if (watsonxThreadId) body.thread_id = watsonxThreadId;
 
     const token = await this.getToken();
-    const response = await fetch(
+    const response = await fetchWithoutRedirects(
+      globalFetch,
       `${this.baseUrl}/v1/orchestrate/runs/stream?stream_timeout=${timeoutMs}`,
       {
         method: "POST",
@@ -733,6 +751,7 @@ export class WatsonxRunsAgent extends AbstractAgent {
         body: JSON.stringify(body),
         signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
       },
+      { fetchHonorsManualRedirect: this.config.fetchHonorsManualRedirect },
     );
 
     if (!response.ok || !response.body) {

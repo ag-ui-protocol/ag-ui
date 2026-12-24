@@ -206,6 +206,103 @@ describe("ADKJSAgent abort", () => {
     await verified(events);
   });
 
+  it("closes open streams and finishes as cancelled when aborted during a sub-agent in default subagents=off mode", async () => {
+    let signalStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      signalStarted = resolve;
+    });
+    const child = new ScriptedAgent(() => [], { name: "child" });
+    const root = new ScriptedAgent(
+      async function* (context) {
+        yield createEvent({
+          id: "child-partial",
+          author: "child",
+          partial: true,
+          content: { role: "model", parts: [{ text: "working" }] },
+        });
+        signalStarted();
+        await new Promise<void>((resolve) => {
+          context.abortSignal?.addEventListener("abort", () => resolve(), {
+            once: true,
+          });
+        });
+      },
+      { name: "root", subAgents: [child] },
+    );
+    const bridge = new ADKJSAgent({
+      userId: "user-1",
+      runner: new Runner({
+        appName: "test-app",
+        sessionService: new InMemorySessionService(),
+        agent: root,
+      }),
+    });
+
+    const result = collect(bridge, runInput());
+    await started;
+    bridge.abortRun();
+    const events = await result;
+
+    const types = events.map((event) => event.type);
+    expect(types).not.toContain(EventType.SUBAGENT_STARTED);
+    expect(types).not.toContain(EventType.STEP_STARTED);
+    expect(types).toContain(EventType.TEXT_MESSAGE_START);
+    expect(types).toContain(EventType.TEXT_MESSAGE_END);
+    expect(events.at(-1)).toMatchObject({
+      type: EventType.RUN_FINISHED,
+      outcome: { type: "cancelled" },
+    });
+    await verified(events);
+  });
+
+  it("emits RUN_ERROR when aborted with an open step in subagents=steps mode", async () => {
+    let signalStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      signalStarted = resolve;
+    });
+    const child = new ScriptedAgent(() => [], { name: "child" });
+    const root = new ScriptedAgent(
+      async function* (context) {
+        yield createEvent({
+          id: "child-partial",
+          author: "child",
+          partial: true,
+          content: { role: "model", parts: [{ text: "working" }] },
+        });
+        signalStarted();
+        await new Promise<void>((resolve) => {
+          context.abortSignal?.addEventListener("abort", () => resolve(), {
+            once: true,
+          });
+        });
+      },
+      { name: "root", subAgents: [child] },
+    );
+    const bridge = new ADKJSAgent({
+      userId: "user-1",
+      subagents: "steps",
+      runner: new Runner({
+        appName: "test-app",
+        sessionService: new InMemorySessionService(),
+        agent: root,
+      }),
+    });
+
+    const result = collect(bridge, runInput());
+    await started;
+    bridge.abortRun();
+    const events = await result;
+
+    const types = events.map((event) => event.type);
+    expect(types).toContain(EventType.STEP_STARTED);
+    expect(types).not.toContain(EventType.STEP_FINISHED);
+    expect(events.at(-1)).toMatchObject({
+      type: EventType.RUN_ERROR,
+      code: "ABORTED",
+    });
+    await verified(events);
+  });
+
   it.each(["off", "attributed"] as const)(
     "preserves pending tool history across cancellation and a new turn (subagents=%s)",
     async (subagents) => {
