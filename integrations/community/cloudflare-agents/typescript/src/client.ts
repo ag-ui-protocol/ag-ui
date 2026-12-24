@@ -9,6 +9,7 @@ import {
   HttpAgent,
   enforceOutgoingInput,
   runHttpRequest,
+  transformHttpEventStream,
   type AgentConfig,
   type BaseEvent,
   type HttpAgentConfig,
@@ -54,7 +55,8 @@ export class CloudflareAgentsHttpAgent extends HttpAgent {
           this.requestInit(enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries })),
         ),
       );
-      const parser = this.resolveStreamParser();
+      // Older `@ag-ui/client` peers in our range have no `resolveStreamParser`.
+      const parser = this.resolveStreamParser?.() ?? transformHttpEventStream;
       return parser(events, this.debugLogger);
     });
   }

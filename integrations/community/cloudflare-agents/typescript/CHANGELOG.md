@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `CloudflareAgentsHttpAgent` now uses `streamParser` from `HttpAgentConfig` when set; omitted, it still auto-detects SSE vs protobuf.
+- `CloudflareAgentsHttpAgent` now uses `streamParser` from `HttpAgentConfig` when set; omitted, it still auto-detects SSE vs protobuf. `@ag-ui/client` versions without `streamParser` support ignore the option and keep auto-detecting.
 
 ### Breaking changes
 

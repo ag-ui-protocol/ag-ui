@@ -631,4 +631,20 @@ describe("CloudflareAgentsHttpAgent streamParser", () => {
     expect(urls).toEqual(["https://worker.example/agents/todo-agent/thread%2Fparser-default"]);
     expect(client.messages.at(-1)).toMatchObject({ role: "assistant", content: "Hello!" });
   });
+
+  it("falls back to auto-detect on client peers without resolveStreamParser", async () => {
+    const agent = new TodoAgent({ todos: [] });
+    const client = new CloudflareAgentsHttpAgent({
+      url: "https://worker.example/agents/todo-agent",
+      fetch: async (url, init) => agent.onRequest(new Request(url, init)),
+    });
+    // Shadow the inherited method to look like an older `HttpAgent`.
+    Object.assign(client, { resolveStreamParser: undefined });
+    client.threadId = "thread-older-peer";
+    client.messages = [user("Hi")];
+
+    await client.runAgent();
+
+    expect(client.messages.at(-1)).toMatchObject({ role: "assistant", content: "Hello!" });
+  });
 });
