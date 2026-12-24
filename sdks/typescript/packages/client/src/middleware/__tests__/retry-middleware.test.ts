@@ -822,4 +822,53 @@ describe("RetryMiddleware", () => {
     expect(posts.filter((body) => body.includes('"runId":"run-a"')).length).toBe(1);
     expect(posts.some((body) => body.includes('"runId":"run-b"'))).toBe(true);
   });
+
+  it("abortRun during a legacy bridged run's backoff cancels its retry", async () => {
+    const gate = new Subject<void>();
+    const posts: string[] = [];
+    let enteredBackoff = false;
+    const fetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const { runId } = JSON.parse(String(init?.body ?? "")) as { runId: string };
+      posts.push(runId);
+      if (runId === "run-a") {
+        return jsonErrorResponse(503);
+      }
+      return sseResponse([
+        { type: "RUN_STARTED", threadId: "http-thread", runId },
+        { type: "RUN_FINISHED", threadId: "http-thread", runId },
+      ]);
+    });
+
+    const agent = new HttpAgent({
+      url: "https://example.test/agent",
+      threadId: "http-thread",
+      fetch,
+    });
+    agent.use(
+      new RetryMiddleware({
+        jitter: false,
+        sleep: () => gate.pipe(take(1)),
+        maxRetries: 3,
+        onRetry: () => {
+          enteredBackoff = true;
+        },
+      }),
+    );
+
+    const onError = vi.fn();
+    const runA = agent
+      .legacy_to_be_removed_runAgentBridged({ runId: "run-a" })
+      .subscribe({ error: onError });
+    await vi.waitFor(() => expect(enteredBackoff).toBe(true));
+
+    agent.abortRun();
+    const runB = agent.runAgent({ runId: "run-b" });
+    gate.next();
+    await runB;
+
+    expect(posts).toEqual(["run-a", "run-b"]);
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0][0]).toMatchObject({ name: "AbortError" });
+    runA.unsubscribe();
+  });
 });

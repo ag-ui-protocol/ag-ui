@@ -1007,6 +1007,11 @@ export abstract class AbstractAgent {
             get state() {
               return nextAgent.state;
             },
+            // Same forwarding as runAgent(), so an aborted bridged run does
+            // not leave a RetryMiddleware backoff pending.
+            get abortController() {
+              return nextAgent.abortController;
+            },
           }) as AbstractAgent,
         this,
       );
