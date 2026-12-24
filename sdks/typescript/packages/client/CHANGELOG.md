@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.8 — 2026-12-24
+
+- `fast-json-patch` 3.2.0 or later is now required (was 3.1.1).
+- A `STATE_DELTA` or `ACTIVITY_DELTA` that replaces, removes, moves or copies a key the state or activity content only inherits and does not hold itself (for example `toString` or `constructor`) is now handled like one for any other missing key: the whole delta is skipped and a `Failed to apply state patch` or `Failed to apply activity patch` warning is logged. Before, `replace` and `remove` on such a key were applied, and a `move` or `copy` from it could end the event stream with an error.
+- `add` for such a key works as before, and so do all operations on a key the state holds itself.
+
+Reported by Tomek Wytrębowicz (@tomalec), fast-json-patch maintainer. Thank you!
+
+### Breaking changes
+
+- Most apps need no change beyond the update. If your agent sends `replace` or `remove` for a key with an inherited name that the state does not hold yet, send `add` first. Deltas made with `compare` from `fast-json-patch` already do this.
+
 ## 1.0.7 — 2026-12-21
 
 - JSON Patch `copy` operations now have a per-run budget. The copies of all `STATE_DELTA` and `ACTIVITY_DELTA` patches in one run may write at most 1,000,000 JSON values and 16 MiB (16,777,216 bytes) of estimated serialized size together. Each copy is charged before it is made.
