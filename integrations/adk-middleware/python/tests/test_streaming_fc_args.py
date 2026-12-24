@@ -648,7 +648,15 @@ async def test_streaming_fc_nested_paths_primitives_containers_and_final_chunk_a
     if final_resp:
         adk_events.append(Event(author="agent", content=final_resp.content, partial=False))
 
-    expected_args = adk_events[-1].get_function_calls()[0].args
+    expected_args = {
+        "customer": {"name": "Alice"},
+        "items": [{"qty": 0}],
+        "rush": False,
+        "tags": [],
+        "meta": {},
+        "coupon": None,
+        "note": "leave at door",
+    }
     translator = EventTranslator(streaming_function_call_arguments=True)
     agui_events = []
     for ev in adk_events:
@@ -718,6 +726,53 @@ async def test_streaming_fc_out_of_order_sparse_array_indices():
     events += await _collect_events(translator, ev2)
     concatenated = "".join(e.delta for e in events if "TOOL_CALL_ARGS" in str(e.type))
     assert json.loads(concatenated) == {"items": ["first", "second"]}
+
+
+@pytest.mark.asyncio
+async def test_streaming_fc_sparse_array_multichunk_string_before_unset_slot():
+    """Multi-chunk string at an index ahead of an unset slot keeps its quote open across continuations."""
+    from google.adk.events import Event
+    from google.genai import types
+
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    frames = [
+        types.FunctionCall(
+            name="batch_op",
+            will_continue=True,
+            partial_args=[
+                types.PartialArg(json_path="$.items[2]", string_value="third", will_continue=False)
+            ],
+        ),
+        types.FunctionCall(
+            will_continue=True,
+            partial_args=[
+                types.PartialArg(json_path="$.items[0]", string_value="fir", will_continue=True)
+            ],
+        ),
+        types.FunctionCall(
+            will_continue=True,
+            partial_args=[
+                types.PartialArg(json_path="$.items[0]", string_value="st", will_continue=False)
+            ],
+        ),
+        types.FunctionCall(
+            will_continue=False,
+            partial_args=[
+                types.PartialArg(json_path="$.items[1]", string_value="second", will_continue=False)
+            ],
+        ),
+    ]
+    events = []
+    for fc in frames:
+        ev = Event(
+            author="agent",
+            partial=True,
+            content=types.Content(role="model", parts=[types.Part(function_call=fc)]),
+        )
+        events.extend(await _collect_events(translator, ev))
+
+    concatenated = "".join(e.delta for e in events if "TOOL_CALL_ARGS" in str(e.type))
+    assert json.loads(concatenated) == {"items": ["first", "second", "third"]}
 
 
 @pytest.mark.asyncio

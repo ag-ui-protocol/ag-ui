@@ -1648,15 +1648,28 @@ def _replace_unset_fc_slots(node: Any) -> Any:
     return node
 
 
-def _serialize_until_unset_fc_slot(node: Any) -> tuple[str, bool]:
+def _serialize_until_unset_fc_slot(
+    node: Any,
+    active_path: List[Any],
+    depth: int = 0,
+) -> tuple[str, bool]:
     if node is _UNSET_FC_ARRAY_SLOT:
         return "", True
+    if active_path and depth == len(active_path):
+        if isinstance(node, str):
+            return json.dumps(node, ensure_ascii=False)[:-1], True
+        return json.dumps(node, ensure_ascii=False), True
     if isinstance(node, dict):
         parts = ["{"]
         for idx, (k, v) in enumerate(node.items()):
             prefix = ", " if idx > 0 else ""
             key_json = json.dumps(k, ensure_ascii=False) + ": "
-            val_json, halted = _serialize_until_unset_fc_slot(v)
+            on_active = depth < len(active_path) and active_path[depth] == k
+            val_json, halted = _serialize_until_unset_fc_slot(
+                v,
+                active_path if on_active else [],
+                depth + 1 if on_active else 0,
+            )
             parts.append(prefix + key_json + val_json)
             if halted:
                 return "".join(parts), True
@@ -1669,7 +1682,12 @@ def _serialize_until_unset_fc_slot(node: Any) -> tuple[str, bool]:
             if item is _UNSET_FC_ARRAY_SLOT:
                 parts.append(prefix)
                 return "".join(parts), True
-            item_json, halted = _serialize_until_unset_fc_slot(item)
+            on_active = depth < len(active_path) and active_path[depth] == idx
+            item_json, halted = _serialize_until_unset_fc_slot(
+                item,
+                active_path if on_active else [],
+                depth + 1 if on_active else 0,
+            )
             parts.append(prefix + item_json)
             if halted:
                 return "".join(parts), True
@@ -1679,23 +1697,8 @@ def _serialize_until_unset_fc_slot(node: Any) -> tuple[str, bool]:
 
 
 def _committed_fc_json_prefix(tree: Dict[str, Any], active_path: List[Any]) -> str:
-    raw, halted = _serialize_until_unset_fc_slot(tree)
-    if halted:
-        return raw
-
-    cur: Any = tree
-    for part in active_path:
-        if isinstance(part, str):
-            if not isinstance(cur, dict) or not cur or part != next(reversed(cur)):
-                return ""
-            cur = cur[part]
-        elif isinstance(part, int):
-            if not isinstance(cur, list) or part != len(cur) - 1:
-                return ""
-            cur = cur[part]
-
-    trim = len(active_path) + (1 if isinstance(cur, str) else 0)
-    return raw[:-trim] if trim and len(raw) > trim else raw
+    raw, _ = _serialize_until_unset_fc_slot(tree, active_path, 0)
+    return raw
 
 
 def _translate_function_calls_to_tool_calls(function_calls: List[Any]) -> List[ToolCall]:
