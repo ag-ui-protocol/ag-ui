@@ -302,7 +302,7 @@ export class A2UIMiddleware extends Middleware {
           this.injectToolAndFlag(withSchema, catalog.protocolVersion),
           catalog.protocolVersion,
         )
-      : withSchema;
+      : this.dropRefusedFlag(withSchema);
 
     return new Observable((subscriber) => {
       // First observation fixes ownership for this subscription. Later optional
@@ -509,6 +509,22 @@ export class A2UIMiddleware extends Middleware {
       },
       tools: [...filteredTools, tool],
     };
+  }
+
+  /**
+   * With an explicit `injectA2UITool: false`, drop a client-sent flag that turns
+   * injection on, so the agent's own config decides. A client-sent `false` stays:
+   * adapters let it override a backend `true`.
+   */
+  private dropRefusedFlag(input: RunAgentInput): RunAgentInput {
+    if (
+      this.config.injectA2UITool !== false ||
+      !input.forwardedProps?.injectA2UITool
+    ) {
+      return input;
+    }
+    const { injectA2UITool: _, ...forwardedProps } = input.forwardedProps;
+    return { ...input, forwardedProps };
   }
 
   /**

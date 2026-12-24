@@ -25,7 +25,9 @@ app serves an adapter from its own endpoint and passes the request body to
 The Mastra, Strands and ADK adapters, the .NET SDK and CrewAI's
 `plan_a2ui_injection` let the backend refuse it: set `injectA2UITool` to
 `false` in their A2UI config (`inject_a2ui_tool` in Python, `InjectA2UITool` in
-.NET), and a forwarded `true` no longer injects `generate_a2ui`. The LangGraph
+.NET), and a forwarded `true` no longer injects `generate_a2ui`. An
+`A2UIMiddleware` with an explicit `injectA2UITool: false` also drops a
+client-sent flag that turns injection on before it reaches the agent. The LangGraph
 adapter has no such setting: it copies the flag into graph state as
 `inject_a2ui_tool`, so the graph decides, and A2UI tools the graph binds itself
 stay until you remove them from its wiring.

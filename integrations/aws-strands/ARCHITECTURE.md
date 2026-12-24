@@ -219,7 +219,7 @@ both are SDK features that a plain `Agent` can use too, so they live in
 | `thread_agent_kwargs`                     | Callable returning extra constructor kwargs for one thread's `StrandsAgentCore`. TypeScript's `threadAgentConfig` returns a partial `AgentConfig` instead.                             |
 | `emit_messages_snapshot`                  | Global opt-out of the four-point `MESSAGES_SNAPSHOT` emission. Default `True`.                                                                                                         |
 | `replay_history_into_strands`             | Global opt-out of the per-run Strands history reconciliation. Default `True`.                                                                                                          |
-| `a2ui`                                    | A2UI injection config: names the catalog the auto-injected `generate_a2ui` tool composes against, and can opt in on a host that does not forward `injectA2UITool`.                     |
+| `a2ui`                                    | A2UI injection config: names the catalog the auto-injected `generate_a2ui` tool composes against, and can opt in on a host that does not forward `injectA2UITool`. An explicit `false` turns injection off, even when the flag is forwarded.                     |
 | `url_fetch_policy`                        | Policy governing the server-side fetch of URL-borne media. Defaults to the deny-private-networks policy in `utils.py`. TypeScript's equivalent field is `urlFetchPolicy`, same policy. |
 
 `ToolBehavior` captures how the adapter should react:
