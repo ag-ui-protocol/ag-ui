@@ -2978,7 +2978,7 @@ def _build_strands_history(
     # Normalize so Bedrock's toolUse/toolResult pairing holds even when results
     # arrive out of order, are wedged apart by other messages, or span multiple
     # consecutive tool-call turns (parallel tool calls).
-    return _normalize_tool_turns(out)
+    return _normalize_tool_turns(out, dropped_tool_result_ids=dropped_tool_result_ids)
 
 
 def _is_tooluse_only_assistant(m):
@@ -3005,7 +3005,19 @@ def _is_toolresult_only_user(m):
     )
 
 
-def _normalize_tool_turns(msgs):
+def _record_dropped_tool_result(tool_call_id, dropped_tool_result_ids):
+    if not tool_call_id:
+        return
+    logger.warning(
+        "History replay dropped a tool result no replayed tool call "
+        "answers: tool_call_id=%s",
+        tool_call_id,
+    )
+    if dropped_tool_result_ids is not None:
+        dropped_tool_result_ids.add(tool_call_id)
+
+
+def _normalize_tool_turns(msgs, dropped_tool_result_ids=None):
     """Merge same-turn toolUse into one assistant msg and their toolResults
     into the immediately following user msg, moving any non-result messages
     wedged between a toolUse turn and its toolResults after the toolResults
@@ -3021,6 +3033,14 @@ def _normalize_tool_turns(msgs):
     while i < n:
         m = msgs[i]
         if not _has_tooluse_assistant(m):
+            if _is_toolresult_only_user(m):
+                for b in m["content"]:
+                    _record_dropped_tool_result(
+                        b["toolResult"].get("toolUseId"),
+                        dropped_tool_result_ids,
+                    )
+                i += 1
+                continue
             out.append(m)
             i += 1
             continue
@@ -3077,11 +3097,16 @@ def _normalize_tool_turns(msgs):
             i = j
             continue
 
-        wedged = [
-            msgs[w]
-            for w in range(j, last_match_idx)
-            if not _is_toolresult_only_user(msgs[w])
-        ]
+        wedged = []
+        for w in range(j, last_match_idx + 1):
+            mw = msgs[w]
+            if _is_toolresult_only_user(mw):
+                for b in mw["content"]:
+                    rid = b["toolResult"].get("toolUseId")
+                    if rid not in seen_ids:
+                        _record_dropped_tool_result(rid, dropped_tool_result_ids)
+            elif w < last_match_idx:
+                wedged.append(mw)
         paired_tooluse = [
             b for b in merged_tooluse if b["toolUse"]["toolUseId"] in results_by_id
         ]

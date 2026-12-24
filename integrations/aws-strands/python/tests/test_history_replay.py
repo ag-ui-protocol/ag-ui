@@ -288,3 +288,24 @@ class TestUnansweredToolTurns:
         assert [result["toolUseId"] for result in _tool_results(history)] == ["dup_id"]
         assert history[3]["role"] == "assistant"
         assert history[4]["role"] == "user"
+
+    def test_late_tool_result_after_new_assistant_turn_is_dropped_and_reported(self):
+        dropped: set[str] = set()
+        history = _build_strands_history(
+            [
+                UserMessage(id="u1", content="hi"),
+                AssistantMessage(id="a1", tool_calls=[_tool_call("tc_late")]),
+                AssistantMessage(id="a2", content="moving on"),
+                ToolMessage(id="t_late", tool_call_id="tc_late", content="stale"),
+                UserMessage(id="u2", content="next question"),
+            ],
+            dropped_tool_result_ids=dropped,
+        )
+
+        assert _tool_use_ids(history) == []
+        assert _tool_results(history) == []
+        assert dropped == {"tc_late"}
+        assert history[-1] == {
+            "role": "user",
+            "content": [{"text": "next question"}],
+        }
