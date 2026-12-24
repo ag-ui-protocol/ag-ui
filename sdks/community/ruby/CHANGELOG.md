@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [`RunStartedEvent`](https://docs.ag-ui.com/spec/draft/schema#runstartedevent), [`RunAgentInput`](https://docs.ag-ui.com/spec/draft/schema#runagentinput) can be created with an optional `protocol_version` parameter as defined by the specification.
 
+### Fixed
+
+- `EventEncoder#content_type` always returns `text/event-stream`, the format `encode` produces. It used to return the request's `Accept` header verbatim, so a response could be labelled `application/vnd.ag-ui.event+proto` or `*/*` while carrying SSE.
+
 ## [0.2.0] - 2026-05-26
 
 ### Added
