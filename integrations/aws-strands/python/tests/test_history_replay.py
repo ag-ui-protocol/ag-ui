@@ -375,3 +375,109 @@ class TestUnansweredToolTurns:
             {"role": "assistant", "content": [{"text": "moving on"}]},
             {"role": "user", "content": [{"text": "Which city?"}]},
         ]
+
+    @pytest.mark.asyncio
+    async def test_e2e_dropped_frontend_results_recovered_by_occurrence_with_valid_adjacency(self):
+        import copy
+        import strands
+        from strands.models.model import Model
+        from ag_ui.core import Tool
+        from ag_ui_strands import StrandsAgent
+        from ag_ui_strands.agent import describe_model_bound_history
+
+        class _RecordingModel(Model):
+            def __init__(self) -> None:
+                self.calls: list[list[dict]] = []
+                self.config: dict = {}
+
+            def update_config(self, **kwargs) -> None:
+                self.config.update(kwargs)
+
+            def get_config(self) -> dict:
+                return self.config
+
+            async def structured_output(self, *args, **kwargs):
+                raise NotImplementedError
+
+            async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+                self.calls.append(copy.deepcopy(messages))
+                yield {"messageStart": {"role": "assistant"}}
+                yield {"contentBlockStart": {"start": {}, "contentBlockIndex": 0}}
+                yield {"contentBlockDelta": {"delta": {"text": "ok"}, "contentBlockIndex": 0}}
+                yield {"contentBlockStop": {"contentBlockIndex": 0}}
+                yield {"messageStop": {"stopReason": "end_turn"}}
+
+        ui_tool = Tool(name="pick_city", description="Pick a city", parameters={"type": "object"})
+
+        # 1) Late frontend answer followed by another user turn (no session_manager) + reused ID:
+        #    only the stale dropped occurrence ("Lyon") is carried as text; the fresh paired
+        #    occurrence ("Tokyo") stays in toolResult once without duplication.
+        model1 = _RecordingModel()
+        adapter1 = StrandsAgent(strands.Agent(model=model1, callback_handler=None), name="ui_bot_1")
+        history1 = [
+            UserMessage(id="u1", content="Start"),
+            AssistantMessage(id="a1", tool_calls=[_tool_call("dup_ui", name="pick_city")]),
+            AssistantMessage(id="a2", content="moving on"),
+            ToolMessage(id="t_stale", tool_call_id="dup_ui", content="Lyon"),
+            UserMessage(id="u2", content="retry"),
+            AssistantMessage(id="a3", tool_calls=[_tool_call("dup_ui", name="pick_city")]),
+            ToolMessage(id="t_fresh", tool_call_id="dup_ui", content="Tokyo"),
+            AssistantMessage(id="a4", content="Got Tokyo."),
+            UserMessage(id="u3", content="Summarize choices"),
+        ]
+        _ = [
+            ev
+            async for ev in adapter1.run(
+                RunAgentInput(
+                    thread_id="reused-ui-thread",
+                    run_id="r1",
+                    state={},
+                    messages=history1,
+                    tools=[ui_tool],
+                    context=[],
+                    forwarded_props={},
+                )
+            )
+        ]
+        sent1 = model1.calls[0]
+        assert "tool-call adjacency=ok role alternation=ok" in describe_model_bound_history(sent1)
+        all_user_texts_1 = "\n".join(
+            b.get("text", "") for m in sent1 if m["role"] == "user" for b in m["content"] if "text" in b
+        )
+        assert "Lyon" in all_user_texts_1
+        assert "Tokyo" not in all_user_texts_1
+        assert [r["content"][0]["text"] for r in _tool_results(sent1)] == ["Tokyo"]
+
+        # 2) Retained tool-result tail: dropped frontend answer lands via _place_user_text
+        #    in the question turn instead of breaking assistant(toolUse)->user(toolResult) adjacency.
+        model2 = _RecordingModel()
+        adapter2 = StrandsAgent(strands.Agent(model=model2, callback_handler=None), name="ui_bot_2")
+        history2 = [
+            UserMessage(id="u1", content="Compare"),
+            AssistantMessage(id="a1", tool_calls=[_tool_call("old_ui", name="pick_city")]),
+            AssistantMessage(
+                id="a2",
+                content="Checking current",
+                tool_calls=[_tool_call("cur_ui", name="pick_city")],
+            ),
+            ToolMessage(id="t_cur", tool_call_id="cur_ui", content="Berlin"),
+            ToolMessage(id="t_old", tool_call_id="old_ui", content="Madrid"),
+        ]
+        _ = [
+            ev
+            async for ev in adapter2.run(
+                RunAgentInput(
+                    thread_id="tail-adj-thread",
+                    run_id="r2",
+                    state={},
+                    messages=history2,
+                    tools=[ui_tool],
+                    context=[],
+                    forwarded_props={},
+                )
+            )
+        ]
+        sent2 = model2.calls[0]
+        assert "tool-call adjacency=ok role alternation=ok" in describe_model_bound_history(sent2)
+        assert "Madrid" in sent2[0]["content"][0]["text"]
+        assert [r["content"][0]["text"] for r in _tool_results(sent2)] == ["Berlin"]

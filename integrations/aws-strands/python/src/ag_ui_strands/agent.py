@@ -2826,6 +2826,7 @@ def _build_strands_history(
     dropped_media: List[Dict[str, str]] | None = None,
     *,
     audio_input_supported: bool = False,
+    dropped_tool_result_indices: set[int] | None = None,
 ) -> List[Dict[str, Any]]:
     """Convert ``RunAgentInput.messages`` to Strands native ``Messages``.
 
@@ -2876,7 +2877,7 @@ def _build_strands_history(
         out.append({"role": "user", "content": list(pending_tool_results)})
         pending_tool_results.clear()
 
-    for msg in input_messages or []:
+    for msg_idx, msg in enumerate(input_messages or []):
         role = getattr(msg, "role", None)
         if role == "tool":
             tool_call_id = getattr(msg, "tool_call_id", "") or ""
@@ -2888,6 +2889,8 @@ def _build_strands_history(
                 )
                 if dropped_tool_result_ids is not None:
                     dropped_tool_result_ids.add(tool_call_id)
+                if dropped_tool_result_indices is not None:
+                    dropped_tool_result_indices.add(msg_idx)
                 continue
             pending_tool_results.append(
                 {
@@ -2904,7 +2907,8 @@ def _build_strands_history(
                         # so a client-reported tool failure is not asserted to the model as
                         # a success.
                         "status": "error" if getattr(msg, "error", None) else "success",
-                    }
+                    },
+                    "_ag_ui_input_msg_idx": msg_idx,
                 }
             )
             continue
@@ -2978,7 +2982,11 @@ def _build_strands_history(
     # Normalize so Bedrock's toolUse/toolResult pairing holds even when results
     # arrive out of order, are wedged apart by other messages, or span multiple
     # consecutive tool-call turns (parallel tool calls).
-    return _normalize_tool_turns(out, dropped_tool_result_ids=dropped_tool_result_ids)
+    return _normalize_tool_turns(
+        out,
+        dropped_tool_result_ids=dropped_tool_result_ids,
+        dropped_tool_result_indices=dropped_tool_result_indices,
+    )
 
 
 def _is_tooluse_only_assistant(m):
@@ -3005,7 +3013,12 @@ def _is_toolresult_only_user(m):
     )
 
 
-def _record_dropped_tool_result(tool_call_id, dropped_tool_result_ids):
+def _record_dropped_tool_result(
+    tool_call_id,
+    dropped_tool_result_ids,
+    msg_idx=None,
+    dropped_tool_result_indices=None,
+):
     if not tool_call_id:
         return
     logger.warning(
@@ -3015,9 +3028,15 @@ def _record_dropped_tool_result(tool_call_id, dropped_tool_result_ids):
     )
     if dropped_tool_result_ids is not None:
         dropped_tool_result_ids.add(tool_call_id)
+    if dropped_tool_result_indices is not None and isinstance(msg_idx, int):
+        dropped_tool_result_indices.add(msg_idx)
 
 
-def _normalize_tool_turns(msgs, dropped_tool_result_ids=None):
+def _normalize_tool_turns(
+    msgs,
+    dropped_tool_result_ids=None,
+    dropped_tool_result_indices=None,
+):
     """Merge same-turn toolUse into one assistant msg and their toolResults
     into the immediately following user msg, moving any non-result messages
     wedged between a toolUse turn and its toolResults after the toolResults
@@ -3038,6 +3057,8 @@ def _normalize_tool_turns(msgs, dropped_tool_result_ids=None):
                     _record_dropped_tool_result(
                         b["toolResult"].get("toolUseId"),
                         dropped_tool_result_ids,
+                        b.get("_ag_ui_input_msg_idx"),
+                        dropped_tool_result_indices,
                     )
                 i += 1
                 continue
@@ -3082,7 +3103,7 @@ def _normalize_tool_turns(msgs, dropped_tool_result_ids=None):
                 for b in mk["content"]:
                     rid = b["toolResult"].get("toolUseId")
                     if rid in seen_ids and rid not in results_by_id:
-                        results_by_id[rid] = b
+                        results_by_id[rid] = {"toolResult": b["toolResult"]}
                         matched_here = True
                 if matched_here:
                     last_match_idx = k
@@ -3104,7 +3125,12 @@ def _normalize_tool_turns(msgs, dropped_tool_result_ids=None):
                 for b in mw["content"]:
                     rid = b["toolResult"].get("toolUseId")
                     if rid not in seen_ids:
-                        _record_dropped_tool_result(rid, dropped_tool_result_ids)
+                        _record_dropped_tool_result(
+                            rid,
+                            dropped_tool_result_ids,
+                            b.get("_ag_ui_input_msg_idx"),
+                            dropped_tool_result_indices,
+                        )
             elif w < last_match_idx:
                 wedged.append(mw)
         paired_tooluse = [
@@ -6727,6 +6753,7 @@ class StrandsAgent:
                     "Strands agent does not expose a hook registry for transient context"
                 )
             dropped_replay_result_ids: set[str] = set()
+            dropped_replay_result_indices: set[int] = set()
             dropped_replay_media: List[Dict[str, str]] = []
             if replay_history:
                 native_history = await asyncio.to_thread(
@@ -6736,6 +6763,7 @@ class StrandsAgent:
                     dropped_replay_result_ids,
                     dropped_replay_media,
                     audio_input_supported=self.config.audio_input_supported,
+                    dropped_tool_result_indices=dropped_replay_result_indices,
                 )
                 if dropped_replay_media:
                     # Same event the user branch publishes for a message's
@@ -6769,44 +6797,38 @@ class StrandsAgent:
                     result["tool_call_id"] for result in frontend_results
                 ]
             elif replay_history:
-                if dropped_replay_result_ids and frontend_results:
+                if dropped_replay_result_indices:
                     _dropped_carry_lines: list[str] = []
-                    for result in frontend_results:
-                        if result["tool_call_id"] not in dropped_replay_result_ids:
+                    for _idx in sorted(dropped_replay_result_indices):
+                        if not (0 <= _idx < len(input_messages)):
                             continue
-                        carried_name = _tool_call_id_to_name.get(result["tool_call_id"])
-                        if carried_name:
-                            _dropped_carry_lines.append(
-                                _continuation_result_line(
-                                    carried_name, result["text"], result["error"]
-                                )
-                            )
-                    if _dropped_carry_lines:
-                        _dropped_preamble = "\n".join(_dropped_carry_lines)
-                        if (
-                            native_history
-                            and native_history[-1].get("role") == "user"
-                            and isinstance(native_history[-1].get("content"), list)
+                        _dropped_msg = input_messages[_idx]
+                        _tc_id = getattr(_dropped_msg, "tool_call_id", None) or ""
+                        _carried_name = _tool_call_id_to_name.get(_tc_id)
+                        if not _carried_name or (
+                            _carried_name not in frontend_tool_names
+                            and _tc_id not in client_executed_ids
                         ):
-                            if (
-                                native_history[-1]["content"]
-                                and "text" in native_history[-1]["content"][0]
-                            ):
-                                native_history[-1]["content"][0]["text"] = (
-                                    f"{_dropped_preamble}\n"
-                                    f"{native_history[-1]['content'][0]['text']}"
-                                )
-                            else:
-                                native_history[-1]["content"].insert(
-                                    0, {"text": _dropped_preamble}
-                                )
-                        else:
-                            native_history.append(
-                                {
-                                    "role": "user",
-                                    "content": [{"text": _dropped_preamble}],
-                                }
+                            continue
+                        _raw_content = getattr(_dropped_msg, "content", "")
+                        _text = (
+                            _raw_content
+                            if isinstance(_raw_content, str)
+                            else (flatten_content_to_text(_raw_content) or "")
+                        )
+                        _dropped_carry_lines.append(
+                            _continuation_result_line(
+                                _carried_name,
+                                _text,
+                                getattr(_dropped_msg, "error", None),
                             )
+                        )
+                    if _dropped_carry_lines:
+                        _place_user_text(
+                            native_history,
+                            "\n".join(_dropped_carry_lines),
+                            placement="prepend",
+                        )
                 # Apply ``state_context_builder`` to the last user-text
                 # message in the reconciled history rather than to the
                 # synthetic ``user_message`` string. This matches what the
