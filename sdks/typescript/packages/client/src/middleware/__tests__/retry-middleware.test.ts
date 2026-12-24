@@ -6,7 +6,15 @@ import {
   DEFAULT_RETRY_INITIAL_DELAY_MS,
 } from "@/middleware";
 import { BaseEvent, EventType, RunAgentInput } from "@ag-ui/core";
-import { EMPTY, Observable, Subject, Subscription, of, type SchedulerLike } from "rxjs";
+import {
+  EMPTY,
+  Observable,
+  Subject,
+  Subscription,
+  of,
+  queueScheduler,
+  type SchedulerLike,
+} from "rxjs";
 import { take } from "rxjs/operators";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -773,6 +781,81 @@ describe("RetryMiddleware", () => {
       EventType.RUN_STARTED,
       EventType.RUN_FINISHED,
     ]);
+  });
+
+  it("closes a second sequential run that fails after the first one finished", async () => {
+    const agent = new ScriptedAgent((attempt, runInput) => {
+      const started = (runId: string): BaseEvent => ({
+        type: EventType.RUN_STARTED,
+        threadId: runInput.threadId,
+        runId,
+      });
+      const finished = (runId: string): BaseEvent => ({
+        type: EventType.RUN_FINISHED,
+        threadId: runInput.threadId,
+        runId,
+      });
+      return new Observable((subscriber) => {
+        subscriber.next(started("run-a"));
+        subscriber.next(finished("run-a"));
+        subscriber.next(started("run-b"));
+        if (attempt === 1) {
+          subscriber.error(httpError(503));
+          return;
+        }
+        subscriber.next(finished("run-b"));
+        subscriber.complete();
+      });
+    });
+    agent.use(
+      new RetryMiddleware({
+        retryAfterEvents: true,
+        jitter: false,
+        sleep: instantSleep,
+        maxRetries: 3,
+      }),
+    );
+
+    const seen: EventType[] = [];
+    await agent.runAgent(
+      { runId: "run-a" },
+      {
+        onEvent: ({ event }) => {
+          seen.push(event.type);
+        },
+      },
+    );
+
+    expect(agent.attempts).toBe(2);
+    expect(seen).toEqual([
+      EventType.RUN_STARTED,
+      EventType.RUN_FINISHED,
+      EventType.RUN_STARTED,
+      EventType.RUN_ERROR,
+      EventType.RUN_STARTED,
+      EventType.RUN_FINISHED,
+      EventType.RUN_STARTED,
+      EventType.RUN_FINISHED,
+    ]);
+  });
+
+  it("clears a pending backoff timer registered during a synchronous wait", () => {
+    vi.useFakeTimers();
+    const agent = failThenSucceed(99);
+    // queueScheduler runs a zero delay synchronously and a positive one on a timer.
+    const randomValues = [0, 1];
+    const middleware = new RetryMiddleware({
+      initialDelayMs: 1000,
+      random: () => randomValues.shift() ?? 1,
+      scheduler: queueScheduler,
+    });
+
+    const subscription = middleware.run(input, agent).subscribe({ error: () => {} });
+    expect(agent.attempts).toBe(2);
+    expect(vi.getTimerCount()).toBe(1);
+
+    subscription.unsubscribe();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("abortRun during backoff cancels retry even if another run starts after", async () => {

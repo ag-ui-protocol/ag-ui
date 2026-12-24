@@ -377,7 +377,12 @@ export class RetryMiddleware extends Middleware {
           next: (event) => {
             if (stopped || subscriber.closed || generation !== attemptGeneration) return;
             emittedEvents = true;
-            if (event.type === EventType.RUN_FINISHED || event.type === EventType.RUN_ERROR) {
+            if (event.type === EventType.RUN_STARTED) {
+              lifecycleClosed = false;
+            } else if (
+              event.type === EventType.RUN_FINISHED ||
+              event.type === EventType.RUN_ERROR
+            ) {
               lifecycleClosed = true;
             }
             subscriber.next(event);
@@ -436,24 +441,30 @@ export class RetryMiddleware extends Middleware {
             delayAbort = new AbortController();
             const signal = delayAbort.signal;
             let waitEmitted = false;
-            delaySub = delay$(delayMs, signal).subscribe({
-              next: () => {
-                if (stopped || subscriber.closed || signal.aborted) return;
-                waitEmitted = true;
-                teardownDelay();
-                runAttempt();
-              },
-              complete: () => {
-                if (stopped || subscriber.closed || signal.aborted) return;
-                if (!waitEmitted) {
-                  fail(error);
-                }
-              },
-              error: (delayError: unknown) => {
-                if (stopped || subscriber.closed || signal.aborted) return;
-                fail(delayError);
-              },
-            });
+            // Register the wait before subscribing: a synchronous emission can start
+            // the next attempt, whose own wait must not be overwritten here.
+            const waitSub = new Subscription();
+            delaySub = waitSub;
+            waitSub.add(
+              delay$(delayMs, signal).subscribe({
+                next: () => {
+                  if (stopped || subscriber.closed || signal.aborted) return;
+                  waitEmitted = true;
+                  teardownDelay();
+                  runAttempt();
+                },
+                complete: () => {
+                  if (stopped || subscriber.closed || signal.aborted) return;
+                  if (!waitEmitted) {
+                    fail(error);
+                  }
+                },
+                error: (delayError: unknown) => {
+                  if (stopped || subscriber.closed || signal.aborted) return;
+                  fail(delayError);
+                },
+              }),
+            );
           },
         });
 
