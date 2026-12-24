@@ -35,6 +35,7 @@ std::string SseParser::nextEvent() {
 void SseParser::clear() {
     m_buffer.clear();
     m_processed_pos = 0;
+    m_pendingCr = false;
     while (!m_eventStrings.empty()) {
         m_eventStrings.pop();
     }
@@ -43,6 +44,7 @@ void SseParser::clear() {
 
 void SseParser::flush() {
     processBuffer();
+    m_pendingCr = false;
 
     // Process any remaining partial line that has no trailing newline
     if (!m_buffer.empty()) {
@@ -50,9 +52,6 @@ void SseParser::flush() {
         m_buffer.clear();
         m_processed_pos = 0;
 
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
-        }
         if (!line.empty()) {
             parseLine(line);
         }
@@ -66,15 +65,28 @@ void SseParser::flush() {
 
 void SseParser::processBuffer() {
     size_t start = m_processed_pos;
+
+    // If the previous chunk ended with '\r' and the next byte is '\n',
+    // consume that '\n' as the second half of a single CRLF terminator.
+    if (m_pendingCr && start < m_buffer.size()) {
+        m_pendingCr = false;
+        if (m_buffer[start] == '\n') {
+            ++start;
+        }
+    }
+
     size_t pos;
-
-    while ((pos = m_buffer.find('\n', start)) != std::string::npos) {
+    while ((pos = m_buffer.find_first_of("\r\n", start)) != std::string::npos) {
         std::string line = m_buffer.substr(start, pos - start);
-        start = pos + 1;
-
-        // Remove trailing \r
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
+        if (m_buffer[pos] == '\r') {
+            if (pos + 1 < m_buffer.size()) {
+                start = (m_buffer[pos + 1] == '\n') ? pos + 2 : pos + 1;
+            } else {
+                start = pos + 1;
+                m_pendingCr = true;
+            }
+        } else {
+            start = pos + 1;
         }
 
         // Empty line indicates end of event
