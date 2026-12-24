@@ -230,8 +230,11 @@ agent = ADKAgent(
 )
 
 # 3. Use directly with AG-UI RunAgentInput
-async for event in agent.run(input_data):
-    print(f"Event: {event.type}")
+async def run_agent(input_data):
+    async for event in agent.run(input_data):
+        print(f"Event: {event.type}")
+
+# From an async function: await run_agent(input_data)
 ```
 
 ### Option 2: FastAPI Server
@@ -449,6 +452,7 @@ def my_tool(tool_context: ToolContext) -> str:
 ### In Instruction Providers via Session State
 
 ```python
+from google.adk.agents import Agent
 from google.adk.agents.readonly_context import ReadonlyContext
 from ag_ui_adk import CONTEXT_STATE_KEY
 
