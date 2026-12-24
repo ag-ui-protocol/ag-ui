@@ -462,6 +462,12 @@ export class SubagentLane {
   readonly failedCalls = new Set<string>();
   /** A tool of this sub-agent paused for approval or suspended. */
   suspended = false;
+  /**
+   * The call that actually paused, when the pause names it: a delegation that
+   * re-raises a deeper pause carries the leaf's call. Tells equally deep
+   * paused invocations apart.
+   */
+  suspendedToolCallId?: string;
   aborted = false;
   error?: string;
   tripwire?: string;
@@ -497,8 +503,9 @@ export class SubagentLane {
     return false;
   }
 
-  markSuspended(): void {
+  markSuspended(toolCallId?: string): void {
     this.suspended = true;
+    this.suspendedToolCallId = toolCallId;
   }
 
   markAborted(): void {
@@ -608,19 +615,31 @@ export class SubagentTracker {
 
   /**
    * The invocation a pause of the supervisor's call `toolCallId` comes from:
-   * the deepest open invocation under it whose own tool paused, else the
-   * invocation the call started.
+   * the deepest open invocation under it whose own tool paused, preferring the
+   * one whose paused call `suspendedToolCallId` names, else the invocation the
+   * call started.
    */
-  suspensionOrigin(toolCallId: string): string | undefined {
+  suspensionOrigin(
+    toolCallId: string,
+    suspendedToolCallId?: string,
+  ): string | undefined {
     const lane = this.open.get(toolCallId);
     if (!lane) return undefined;
+    const paused = [...this.open.values()].filter(
+      (candidate) => candidate.suspended && candidate.isWithin(lane),
+    );
+    // Mastra names the call that actually paused, which tells paused
+    // invocations at the same depth apart; older streams name nothing.
+    const named =
+      suspendedToolCallId === undefined
+        ? []
+        : paused.filter(
+            (candidate) =>
+              candidate.suspendedToolCallId === suspendedToolCallId,
+          );
     let origin = lane;
-    for (const candidate of this.open.values()) {
-      if (
-        candidate.suspended &&
-        candidate.isWithin(lane) &&
-        (!origin.suspended || candidate.depth > origin.depth)
-      ) {
+    for (const candidate of named.length > 0 ? named : paused) {
+      if (!origin.suspended || candidate.depth > origin.depth) {
         origin = candidate;
       }
     }

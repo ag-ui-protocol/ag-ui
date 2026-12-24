@@ -923,6 +923,10 @@ interface MastraAgentStreamOptions {
     suspendPayload: any;
     args: Record<string, any>;
     resumeSchema: string;
+    // The call that actually paused, when a delegation re-raises a deeper
+    // pause (Mastra >= 1.89). It identifies the paused invocation; the
+    // delegating call in `toolCallId` only identifies its parent.
+    delegatedToolCallId?: string;
     // The runId Mastra associated with the suspended run, taken from the
     // suspend chunk. Mastra keys the suspended workflow snapshot by this id —
     // which is NOT necessarily the AG-UI RunAgentInput.runId — so resume must
@@ -1221,7 +1225,8 @@ export class MastraAgent extends AbstractAgent {
           : undefined;
       lifecycle.attachSubagents(subagents);
       const suspensionOrigin = subagents
-        ? (toolCallId: string) => subagents.suspensionOrigin(toolCallId)
+        ? (toolCallId: string, suspendedToolCallId?: string) =>
+            subagents.suspensionOrigin(toolCallId, suspendedToolCallId)
         : undefined;
 
       // The frontend tools this run offered Mastra, which is what a run that
@@ -1945,7 +1950,8 @@ export class MastraAgent extends AbstractAgent {
         ...callbacks,
         onStateSnapshot: undefined,
         onStateDelta: undefined,
-        onToolSuspended: () => lane.markSuspended(),
+        onToolSuspended: (payload) =>
+          lane.markSuspended(payload.delegatedToolCallId ?? payload.toolCallId),
         onError: (error) => lane.recordError(error.message),
         onAbort: () => lane.markAborted(),
         delegations: lane.scope,
@@ -2372,7 +2378,10 @@ export class MastraAgent extends AbstractAgent {
     runId: string,
     pendingInterrupts: Interrupt[],
     historyMessages: Message[] = [],
-    suspensionOrigin?: (toolCallId: string) => string | undefined,
+    suspensionOrigin?: (
+      toolCallId: string,
+      suspendedToolCallId?: string,
+    ) => string | undefined,
   ): Omit<MastraAgentStreamOptions, "onError" | "onRunFinished" | "onAbort"> {
     let reasoningMessageId: string | null = null;
     let isReasoning = false;
@@ -2688,7 +2697,10 @@ export class MastraAgent extends AbstractAgent {
           );
           return;
         }
-        const subagentRunId = suspensionOrigin?.(payload.toolCallId);
+        const subagentRunId = suspensionOrigin?.(
+          payload.toolCallId,
+          payload.delegatedToolCallId,
+        );
         pendingInterrupts.push(
           this.suspendToInterrupt(
             subagentRunId ? { ...payload, subagentRunId } : payload,
@@ -3835,6 +3847,9 @@ export class MastraAgent extends AbstractAgent {
             suspendPayload: chunk.payload.suspendPayload,
             args: chunk.payload.args,
             resumeSchema: chunk.payload.resumeSchema,
+            ...(typeof chunk.payload.delegatedToolCallId === "string"
+              ? { delegatedToolCallId: chunk.payload.delegatedToolCallId }
+              : {}),
             // Mastra keys the suspended snapshot by the run's id, surfaced on
             // the chunk (`payload.runId`, else the chunk-level `runId`). This
             // can differ from the AG-UI RunAgentInput.runId, so it must be the
