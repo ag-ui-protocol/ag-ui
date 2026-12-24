@@ -309,3 +309,69 @@ class TestUnansweredToolTurns:
             "role": "user",
             "content": [{"text": "next question"}],
         }
+
+    @pytest.mark.asyncio
+    async def test_e2e_late_historical_tool_result_preserves_full_replayed_conversation(self):
+        import copy
+        import strands
+        from strands.models.model import Model
+        from ag_ui_strands import StrandsAgent
+
+        class _RecordingModel(Model):
+            def __init__(self) -> None:
+                self.calls: list[list[dict]] = []
+                self.config: dict = {}
+
+            def update_config(self, **kwargs) -> None:
+                self.config.update(kwargs)
+
+            def get_config(self) -> dict:
+                return self.config
+
+            async def structured_output(self, *args, **kwargs):
+                raise NotImplementedError
+
+            async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+                self.calls.append(copy.deepcopy(messages))
+                yield {"messageStart": {"role": "assistant"}}
+                yield {"contentBlockStart": {"start": {}, "contentBlockIndex": 0}}
+                yield {"contentBlockDelta": {"delta": {"text": "Paris."}, "contentBlockIndex": 0}}
+                yield {"contentBlockStop": {"contentBlockIndex": 0}}
+                yield {"messageStop": {"stopReason": "end_turn"}}
+
+        model = _RecordingModel()
+        adapter = StrandsAgent(
+            strands.Agent(model=model, callback_handler=None),
+            name="memory_bot",
+        )
+        history = [
+            UserMessage(id="u1", content="Remember Paris"),
+            AssistantMessage(id="a1", tool_calls=[_tool_call("tc_late")]),
+            AssistantMessage(id="a2", content="moving on"),
+            ToolMessage(id="t_late", tool_call_id="tc_late", content="stale"),
+            UserMessage(id="u2", content="Which city?"),
+        ]
+
+        events = [
+            event
+            async for event in adapter.run(
+                RunAgentInput(
+                    thread_id="late-result-e2e-thread",
+                    run_id="r2",
+                    state={},
+                    messages=history,
+                    tools=[],
+                    context=[],
+                    forwarded_props={},
+                )
+            )
+        ]
+
+        assert [event for event in events if event.type == EventType.RUN_ERROR] == []
+        assert events[-1].type == EventType.RUN_FINISHED
+        assert len(model.calls) == 1
+        assert model.calls[0] == [
+            {"role": "user", "content": [{"text": "Remember Paris"}]},
+            {"role": "assistant", "content": [{"text": "moving on"}]},
+            {"role": "user", "content": [{"text": "Which city?"}]},
+        ]

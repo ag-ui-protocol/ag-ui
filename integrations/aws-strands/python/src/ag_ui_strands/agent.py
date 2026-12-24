@@ -6751,14 +6751,14 @@ class StrandsAgent:
                             "delivered": _replayed_tool_media_count(native_history),
                         },
                     )
-            if replay_history and dropped_replay_result_ids:
+            if replay_history and dropped_replay_result_ids and (
+                is_delta_payload or not native_history
+            ):
                 # The rebuilt history has no home for those results, so replaying
-                # it would hand the model a turn the client's answer is missing
-                # from -- and on a delta-only payload, which carries the result
-                # without the assistant message that opened the call, it would
-                # replace the whole cached conversation with what little the
-                # payload rebuilt. The legacy continuation path says the answer
-                # instead, over a history this run leaves alone.
+                # a delta-only (or empty) payload would replace the whole cached
+                # conversation with what little the payload rebuilt. The legacy
+                # continuation path says the answer instead, over a history this
+                # run leaves alone.
                 logger.warning(
                     "History replay would drop the client's answer for tool_call_ids "
                     "%s, so this turn carries it in the continuation prompt and "
@@ -6769,6 +6769,44 @@ class StrandsAgent:
                     result["tool_call_id"] for result in frontend_results
                 ]
             elif replay_history:
+                if dropped_replay_result_ids and frontend_results:
+                    _dropped_carry_lines: list[str] = []
+                    for result in frontend_results:
+                        if result["tool_call_id"] not in dropped_replay_result_ids:
+                            continue
+                        carried_name = _tool_call_id_to_name.get(result["tool_call_id"])
+                        if carried_name:
+                            _dropped_carry_lines.append(
+                                _continuation_result_line(
+                                    carried_name, result["text"], result["error"]
+                                )
+                            )
+                    if _dropped_carry_lines:
+                        _dropped_preamble = "\n".join(_dropped_carry_lines)
+                        if (
+                            native_history
+                            and native_history[-1].get("role") == "user"
+                            and isinstance(native_history[-1].get("content"), list)
+                        ):
+                            if (
+                                native_history[-1]["content"]
+                                and "text" in native_history[-1]["content"][0]
+                            ):
+                                native_history[-1]["content"][0]["text"] = (
+                                    f"{_dropped_preamble}\n"
+                                    f"{native_history[-1]['content'][0]['text']}"
+                                )
+                            else:
+                                native_history[-1]["content"].insert(
+                                    0, {"text": _dropped_preamble}
+                                )
+                        else:
+                            native_history.append(
+                                {
+                                    "role": "user",
+                                    "content": [{"text": _dropped_preamble}],
+                                }
+                            )
                 # Apply ``state_context_builder`` to the last user-text
                 # message in the reconciled history rather than to the
                 # synthetic ``user_message`` string. This matches what the
