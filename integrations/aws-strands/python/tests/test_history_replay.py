@@ -153,3 +153,138 @@ class TestReplayedAudio:
         [request] = requests
         assert [message["role"] for message in request["messages"]] == ["user", "assistant", "user"]
         assert request["messages"][0]["content"] == [{"text": "listen", "type": "text"}]
+
+
+class TestUnansweredToolTurns:
+    @pytest.mark.asyncio
+    async def test_abandoned_tool_call_is_not_re_executed_and_later_prompt_reaches_model(self):
+        import copy
+        import strands
+        from strands.models.model import Model
+        from ag_ui_strands import StrandsAgent
+
+        executed_steps: list[int] = []
+
+        @strands.tool
+        def record_step(step: int) -> str:
+            """Record an execution step."""
+            executed_steps.append(step)
+            return f"executed_{step}"
+
+        class _RecordingModel(Model):
+            def __init__(self) -> None:
+                self.calls: list[list[dict]] = []
+                self.config: dict = {}
+
+            def update_config(self, **kwargs) -> None:
+                self.config.update(kwargs)
+
+            def get_config(self) -> dict:
+                return self.config
+
+            async def structured_output(self, *args, **kwargs):
+                raise NotImplementedError
+
+            async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+                self.calls.append(copy.deepcopy(messages))
+                yield {"messageStart": {"role": "assistant"}}
+                yield {"contentBlockStart": {"start": {}, "contentBlockIndex": 0}}
+                yield {"contentBlockDelta": {"delta": {"text": "2 + 2 is 4."}, "contentBlockIndex": 0}}
+                yield {"contentBlockStop": {"contentBlockIndex": 0}}
+                yield {"messageStop": {"stopReason": "end_turn"}}
+
+        model = _RecordingModel()
+        adapter = StrandsAgent(
+            strands.Agent(model=model, tools=[record_step], callback_handler=None),
+            name="step_bot",
+        )
+        history = [
+            UserMessage(id="u1", content="Run step 99"),
+            AssistantMessage(
+                id="a1",
+                content=None,
+                tool_calls=[
+                    ToolCall(
+                        id="tc_abandoned_99",
+                        function=FunctionCall(name="record_step", arguments='{"step": 99}'),
+                    )
+                ],
+            ),
+            UserMessage(id="u2", content="Stop, do not run step 99. What is 2 + 2?"),
+        ]
+
+        events = [
+            event
+            async for event in adapter.run(
+                RunAgentInput(
+                    thread_id="abandoned-tool-thread",
+                    run_id="r2",
+                    state={},
+                    messages=history,
+                    tools=[],
+                    context=[],
+                    forwarded_props={},
+                )
+            )
+        ]
+
+        assert [event for event in events if event.type == EventType.RUN_ERROR] == []
+        assert events[-1].type == EventType.RUN_FINISHED
+        assert executed_steps == []
+        assert len(model.calls) == 1
+        sent_texts = [
+            block.get("text")
+            for msg in model.calls[0]
+            for block in msg["content"]
+            if "text" in block
+        ]
+        assert "Stop, do not run step 99. What is 2 + 2?" in sent_texts
+        assert _tool_use_ids(model.calls[0]) == []
+
+    def test_partial_parallel_batch_with_assistant_text_strips_unanswered_call_and_keeps_next_turn(self):
+        history = _build_strands_history(
+            [
+                UserMessage(id="u1", content="Check Paris and Tokyo"),
+                AssistantMessage(
+                    id="a1",
+                    content="Checking cities...",
+                    tool_calls=[
+                        ToolCall(
+                            id="tc_1",
+                            function=FunctionCall(name="weather", arguments='{"city":"Paris"}'),
+                        ),
+                        ToolCall(
+                            id="tc_2",
+                            function=FunctionCall(name="weather", arguments='{"city":"Tokyo"}'),
+                        ),
+                    ],
+                ),
+                ToolMessage(id="t1", tool_call_id="tc_1", content='{"temp":"20C"}'),
+                UserMessage(id="u2", content="Just summarize Paris for me"),
+            ]
+        )
+
+        assert _tool_use_ids(history) == ["tc_1"]
+        assert [result["toolUseId"] for result in _tool_results(history)] == ["tc_1"]
+        assert history[1]["content"][0] == {"text": "Checking cities..."}
+        assert history[-1] == {
+            "role": "user",
+            "content": [{"text": "Just summarize Paris for me"}],
+        }
+
+    def test_unanswered_call_does_not_steal_reused_id_from_later_assistant_turn(self):
+        history = _build_strands_history(
+            [
+                UserMessage(id="u1", content="first"),
+                AssistantMessage(id="a1", content="first try", tool_calls=[_tool_call("dup_id")]),
+                UserMessage(id="u2", content="retry"),
+                AssistantMessage(id="a2", tool_calls=[_tool_call("dup_id")]),
+                ToolMessage(id="t2", tool_call_id="dup_id", content="ok"),
+            ]
+        )
+
+        assert history[1] == {"role": "assistant", "content": [{"text": "first try"}]}
+        assert _tool_use_ids(history) == ["dup_id"]
+        assert [result["toolUseId"] for result in _tool_results(history)] == ["dup_id"]
+        assert history[3]["role"] == "assistant"
+        assert history[4]["role"] == "user"

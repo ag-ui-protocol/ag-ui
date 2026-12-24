@@ -2989,6 +2989,14 @@ def _is_tooluse_only_assistant(m):
     )
 
 
+def _has_tooluse_assistant(m):
+    return (
+        m.get("role") == "assistant"
+        and m.get("content")
+        and any("toolUse" in b for b in m["content"])
+    )
+
+
 def _is_toolresult_only_user(m):
     return (
         m.get("role") == "user"
@@ -2999,29 +3007,36 @@ def _is_toolresult_only_user(m):
 
 def _normalize_tool_turns(msgs):
     """Merge same-turn toolUse into one assistant msg and their toolResults
-    into the immediately following user msg, dropping any messages wedged
-    between a toolUse turn and its toolResults so Bedrock accepts the history.
+    into the immediately following user msg, moving any non-result messages
+    wedged between a toolUse turn and its toolResults after the toolResults
+    so Bedrock accepts the history without losing user text.
 
-    Messages that legitimately *follow* a completed toolUse/toolResult pair are
-    preserved in place; only messages wedged *between* the toolUse turn and its
-    results are dropped.
+    Historical toolUse blocks that never received a toolResult before later
+    messages are stripped rather than swallowing subsequent turns or leaving
+    an unanswered trailing toolUse that Strands would re-execute.
     """
     out = []
     i = 0
     n = len(msgs)
     while i < n:
         m = msgs[i]
-        if not _is_tooluse_only_assistant(m):
+        if not _has_tooluse_assistant(m):
             out.append(m)
             i += 1
             continue
 
-        # Collect consecutive toolUse-only assistant messages into one.
-        merged_tooluse = list(m["content"])
+        text_blocks = [b for b in m["content"] if "toolUse" not in b]
+        merged_tooluse = [b for b in m["content"] if "toolUse" in b]
         j = i + 1
         while j < n and _is_tooluse_only_assistant(msgs[j]):
             merged_tooluse.extend(msgs[j]["content"])
             j += 1
+
+        # A pending toolUse at the very end of the transcript is left intact.
+        if j == n:
+            out.append({"role": "assistant", "content": text_blocks + merged_tooluse})
+            break
+
         # Preserve first-seen order and de-duplicate ids: a repeated toolUseId
         # must not later emit a duplicate toolResult (Bedrock rejects that).
         tooluse_ids = []
@@ -3032,31 +3047,52 @@ def _normalize_tool_turns(msgs):
                 seen_ids.add(rid)
                 tooluse_ids.append(rid)
 
-        # Scan forward for the matching toolResults. Anything that is not a
-        # matching result and appears *before* results are complete is "wedged"
-        # and dropped; once every result is collected, the remaining messages
-        # are left untouched to be processed in place by the outer loop.
+        # Bound the search to the current turn (before the next assistant turn)
+        # so reused IDs or late messages in later turns cannot cross turn boundaries.
+        turn_limit = j
+        while turn_limit < n and msgs[turn_limit].get("role") != "assistant":
+            turn_limit += 1
+
         results_by_id = {}
-        k = j
-        while k < n and len(results_by_id) < len(tooluse_ids):
+        last_match_idx = -1
+        for k in range(j, turn_limit):
             mk = msgs[k]
             if _is_toolresult_only_user(mk):
+                matched_here = False
                 for b in mk["content"]:
                     rid = b["toolResult"].get("toolUseId")
                     if rid in seen_ids and rid not in results_by_id:
                         results_by_id[rid] = b
-                    # non-matching / duplicate result blocks wedged in are dropped
-            # non-toolResult messages wedged before completion are dropped
-            k += 1
+                        matched_here = True
+                if matched_here:
+                    last_match_idx = k
+                    if len(results_by_id) == len(tooluse_ids):
+                        break
 
-        # Emit merged assistant(toolUse) + merged user(toolResult) adjacently.
-        out.append({"role": "assistant", "content": merged_tooluse})
+        if not results_by_id:
+            # Abandoned/unanswered historical toolUse followed by later messages:
+            # preserve any assistant text blocks and keep all subsequent messages.
+            if text_blocks:
+                out.append({"role": "assistant", "content": text_blocks})
+            i = j
+            continue
+
+        wedged = [
+            msgs[w]
+            for w in range(j, last_match_idx)
+            if not _is_toolresult_only_user(msgs[w])
+        ]
+        paired_tooluse = [
+            b for b in merged_tooluse if b["toolUse"]["toolUseId"] in results_by_id
+        ]
+        out.append({"role": "assistant", "content": text_blocks + paired_tooluse})
         ordered = [results_by_id[tid] for tid in tooluse_ids if tid in results_by_id]
         if ordered:
             out.append({"role": "user", "content": ordered})
+        out.extend(wedged)
 
-        # Continue with whatever legitimately follows, in place (no reordering).
-        i = k
+        # Continue immediately after the last matched toolResult message.
+        i = last_match_idx + 1
     return out
 
 
