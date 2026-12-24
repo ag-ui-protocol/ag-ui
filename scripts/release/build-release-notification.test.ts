@@ -1052,18 +1052,68 @@ test("build failure with NO Maven intent and no detected packages → Maven lane
   assert.equal(r.message, "");
 });
 
-test("cancelled Maven lane is neutral — never a failure line", () => {
+// ---- detected packages whose publish job was stopped ------------------------
+test("a failed lane names the packages it kept the later lanes from publishing", () => {
   const r = buildReleaseNotification(
     base({
       mode: "stable",
-      mavenIntended: "true",
+      buildResult: "success",
+      npmResult: "failure",
+      tsPackages: ts("@ag-ui/core"),
+      pyBuildResult: "success",
+      pyResult: "failure",
+      nugetBuildResult: "success",
+      nugetPackages: nuget("AGUI.Client"),
+      mavenBuildResult: "success",
+      mavenPackages: maven("java-core"),
+      kotlinBuildResult: "success",
+      kotlinResult: "skipped",
+      kotlinPackages: maven("kotlin-core"),
+    }),
+  );
+  const blocked = (lane: string, name: string) =>
+    `🟡 *ag-ui ${lane} release not published*, stopped by another job: ${name} · <${RUN_URL}|View run>`;
+  assert.deepEqual(r.message.split("\n"), [
+    `🔴 *ag-ui npm release failed* · <${RUN_URL}|View run>`,
+    blocked("NuGet", "AGUI.Client"),
+    blocked("Java", "java-core"),
+    blocked("Kotlin", "kotlin-core"),
+  ]);
+});
+
+test("a failed Kotlin build reports the npm and PyPI packages it blocked", () => {
+  const r = buildReleaseNotification(
+    base({
+      mode: "stable",
+      buildResult: "success",
+      tsPackages: ts("@ag-ui/core"),
+      pyBuildResult: "success",
+      pyPackages: py("ag-ui-protocol"),
+      kotlinBuildResult: "failure",
+      kotlinResult: "skipped",
+      kotlinPackages: maven("kotlin-core"),
+    }),
+  );
+  assert.match(r.message, /Maven Central release failed/);
+  assert.match(r.message, /npm release not published.*: @ag-ui\/core/);
+  assert.match(r.message, /PyPI release not published.*: ag-ui-protocol/);
+  assert.doesNotMatch(r.message, /Kotlin release not published/);
+});
+
+test("a cancelled or timed-out publish with detected packages is reported, not as a failure", () => {
+  const r = buildReleaseNotification(
+    base({
+      mode: "stable",
       mavenResult: "cancelled",
-      mavenBuildResult: "cancelled",
+      mavenBuildResult: "success",
       mavenPackages: maven("java-core"),
     }),
   );
-  assert.equal(r.shouldPost, false);
-  assert.equal(r.message, "");
+  assert.equal(r.shouldPost, true);
+  assert.equal(
+    r.message,
+    `🟡 *ag-ui Java release cancelled or timed out*, some packages may be live: java-core · <${RUN_URL}|View run>`,
+  );
 });
 
 test("canary (prerelease) fully suppresses the Maven lane", () => {

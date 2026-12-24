@@ -202,4 +202,36 @@ describe("AntigravityAgent fetch and URL resolution", () => {
       /not absolute and there is no document origin/,
     );
   });
+
+  it("pins redirect mode to manual on capabilities requests", async () => {
+    const fetchMock = stubFetch({ ok: true, json: async () => ({}) });
+    const agent = new AntigravityAgent({
+      url: "https://api.example.com/agentic_chat",
+      headers: { Authorization: "Bearer secret-token" },
+    });
+
+    await agent.getCapabilities();
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0][1]?.redirect).toBe("manual");
+  });
+
+  it("enforces redirect policy with custom capabilities headers", async () => {
+    class CustomAgent extends AntigravityAgent {
+      protected override capabilitiesRequestInit(): RequestInit {
+        return { headers: { "X-Tenant": "acme" }, credentials: "omit" };
+      }
+    }
+    const fetchMock = stubFetch({ ok: true, json: async () => ({}) });
+    const agent = new CustomAgent({ url: "https://api.example.com/agentic_chat" });
+
+    await agent.getCapabilities();
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({
+      headers: { "X-Tenant": "acme" },
+      credentials: "omit",
+      redirect: "manual",
+    });
+  });
 });

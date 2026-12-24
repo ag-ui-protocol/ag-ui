@@ -9,6 +9,31 @@
 
 None.
 
+## 1.0.8 — 2026-12-24
+
+- `fast-json-patch` 3.2.0 or later is now required (was 3.1.1).
+- A `STATE_DELTA` or `ACTIVITY_DELTA` that replaces, removes, moves or copies a key the state or activity content only inherits and does not hold itself (for example `toString` or `constructor`) is now handled like one for any other missing key: the whole delta is skipped and a `Failed to apply state patch` or `Failed to apply activity patch` warning is logged. Before, `replace` and `remove` on such a key were applied, and a `move` or `copy` from it could end the event stream with an error.
+- `add` for such a key works as before, and so do all operations on a key the state holds itself.
+
+Reported by Tomek Wytrębowicz (@tomalec), fast-json-patch maintainer. Thank you!
+
+### Breaking changes
+
+- Most apps need no change beyond the update. If your agent sends `replace` or `remove` for a key with an inherited name that the state does not hold yet, send `add` first. Deltas made with `compare` from `fast-json-patch` already do this.
+
+## 1.0.7 — 2026-12-21
+
+- JSON Patch `copy` operations now have a per-run budget. The copies of all `STATE_DELTA` and `ACTIVITY_DELTA` patches in one run may write at most 1,000,000 JSON values and 16 MiB (16,777,216 bytes) of estimated serialized size together. Each copy is charged before it is made.
+- The copy budget starts over only when the client starts a run. No server event resets it, including `RUN_STARTED`.
+- A patch whose copies do not fit is not applied: the state or activity content stays unchanged and a warning is logged. After the first refusal, every later copy in the same run is refused too. The error text is `JSON Patch copy size budget exceeded` for the size limit, and `JSON Patch operation <n> copies more than the <left> JSON values left of this run's copy budget (1000000 per run)` for the value limit.
+- On React Native, and wherever the whatwg-fetch polyfill is installed, `fetch` ignores `redirect: "manual"`. On these runtimes, `HttpAgent` and `fetchWithoutRedirects` now refuse to send a request and fail with an `AGUIError` that starts `Refused to send a request to <origin>`. To send from these runtimes, supply a `fetch` that does not follow redirects and set the new `HttpAgentConfig.fetchHonorsManualRedirect: true` (or pass `{ fetchHonorsManualRedirect: true }` to `fetchWithoutRedirects`). Only a literal `true` opts in: `"true"`, `1` or any other value (for example from untyped config) keeps the refusal. See the HttpAgent docs, "React Native".
+
+### Breaking changes
+
+- `HttpAgent` no longer follows redirects, in Node and browsers too: any redirect fails the run, including http to https and a trailing slash. Set `url` to the endpoint's final URL.
+- On React Native, and in any runtime with the whatwg-fetch polyfill installed (including test setups that install it globally), `HttpAgent` runs fail until the app supplies a `fetch` that does not follow redirects and sets `fetchHonorsManualRedirect: true`. Do not set the option with React Native's built-in `fetch`.
+- A run whose JSON Patch copies go past 1,000,000 values or 16 MiB no longer applies those patches.
+
 ## 1.0.6 — 2026-12-19
 
 - Fixed reducer state leaking across subscriptions; each subscription now starts from the agent's messages on subscribe.

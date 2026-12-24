@@ -8,6 +8,14 @@
 
 None.
 
+## 0.2.2 — 2026-12-21
+
+- `CloudflareAgentsHttpAgent.run()` now passes the `fetchHonorsManualRedirect` option it inherits from `HttpAgentConfig`. On React Native, and wherever the whatwg-fetch polyfill is installed, a run is refused before it is sent unless the agent has a `fetch` that does not follow redirects and `fetchHonorsManualRedirect: true`. Only a literal `true` opts in; any other value keeps the refusal. See the `@ag-ui/client` changelog.
+
+### Breaking changes
+
+- On React Native and with the whatwg-fetch polyfill, runs fail until you set `fetch` and `fetchHonorsManualRedirect: true` as described above.
+
 ## 0.2.1 — 2026-12-08
 
 - Adapter now declares `identity.type` via `getCapabilities()`, letting hosts identify the agent framework (e.g. reported as `framework` in CopilotKit usage telemetry).

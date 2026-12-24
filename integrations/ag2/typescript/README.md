@@ -16,7 +16,7 @@ yarn add @ag-ui/ag2
 import { Ag2Agent } from "@ag-ui/ag2";
 
 const agent = new Ag2Agent({
-  url: "http://localhost:8018/agentic_chat",
+  url: "http://localhost:8018/agentic_chat/",
 });
 
 const result = await agent.runAgent({

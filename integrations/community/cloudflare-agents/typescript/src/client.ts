@@ -8,6 +8,7 @@ import {
   EventType,
   HttpAgent,
   enforceOutgoingInput,
+  fetchWithoutRedirects,
   runHttpRequest,
   transformHttpEventStream,
   type AgentConfig,
@@ -49,10 +50,14 @@ export class CloudflareAgentsHttpAgent extends HttpAgent {
   run(input: RunAgentInput): Observable<BaseEvent> {
     return defer(() => {
       const url = threadUrl(this.url, input.threadId);
+      // Like HttpAgent.run(), following no redirect, and with its
+      // fetchHonorsManualRedirect opt-in (needed on React Native).
       const events = runHttpRequest(() =>
-        this.fetch(
+        fetchWithoutRedirects(
+          (input: string, init: RequestInit) => this.fetch(input, init),
           url,
           this.requestInit(enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries })),
+          { fetchHonorsManualRedirect: this.fetchHonorsManualRedirect },
         ),
       );
       // Older `@ag-ui/client` peers in our range have no `resolveStreamParser`.
