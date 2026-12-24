@@ -103,6 +103,10 @@ export const parseFramedHttpEventStream = (
       },
       complete: () => {
         bufferSubject.complete();
+        // No parser was attached, so nothing else would settle the output.
+        if (!parserInitialized) {
+          failStream(new Error("No headers event received before the stream completed"));
+        }
       },
     });
 

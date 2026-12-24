@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Observable, Subject, firstValueFrom, of } from "rxjs";
+import { EMPTY, Observable, Subject, firstValueFrom, lastValueFrom, of } from "rxjs";
 import { EventType } from "@ag-ui/core";
 import { HttpEvent, HttpEventType } from "../../run/http-request";
 import { sseStreamParser } from "../sse-http";
@@ -131,6 +131,15 @@ describe("sseStreamParser", () => {
     const error = await errorPromise;
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toContain("No headers event received before data events");
+  });
+
+  it("errors when the source completes before HEADERS", async () => {
+    const error = await lastValueFrom(sseStreamParser(EMPTY)).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain(
+      "No headers event received before the stream completed",
+    );
   });
 
   it("errors when the frame is not a JSON object", async () => {
