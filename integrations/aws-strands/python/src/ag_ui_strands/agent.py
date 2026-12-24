@@ -2827,6 +2827,7 @@ def _build_strands_history(
     *,
     audio_input_supported: bool = False,
     dropped_tool_result_indices: set[int] | None = None,
+    unoffered_tool_result_ids: set[str] | None = None,
 ) -> List[Dict[str, Any]]:
     """Convert ``RunAgentInput.messages`` to Strands native ``Messages``.
 
@@ -2889,6 +2890,8 @@ def _build_strands_history(
                 )
                 if dropped_tool_result_ids is not None:
                     dropped_tool_result_ids.add(tool_call_id)
+                if unoffered_tool_result_ids is not None:
+                    unoffered_tool_result_ids.add(tool_call_id)
                 if dropped_tool_result_indices is not None:
                     dropped_tool_result_indices.add(msg_idx)
                 continue
@@ -3095,6 +3098,7 @@ def _normalize_tool_turns(
             turn_limit += 1
 
         results_by_id = {}
+        matched_block_ids: set[int] = set()
         last_match_idx = -1
         for k in range(j, turn_limit):
             mk = msgs[k]
@@ -3104,6 +3108,7 @@ def _normalize_tool_turns(
                     rid = b["toolResult"].get("toolUseId")
                     if rid in seen_ids and rid not in results_by_id:
                         results_by_id[rid] = {"toolResult": b["toolResult"]}
+                        matched_block_ids.add(id(b))
                         matched_here = True
                 if matched_here:
                     last_match_idx = k
@@ -3123,10 +3128,9 @@ def _normalize_tool_turns(
             mw = msgs[w]
             if _is_toolresult_only_user(mw):
                 for b in mw["content"]:
-                    rid = b["toolResult"].get("toolUseId")
-                    if rid not in seen_ids:
+                    if id(b) not in matched_block_ids:
                         _record_dropped_tool_result(
-                            rid,
+                            b["toolResult"].get("toolUseId"),
                             dropped_tool_result_ids,
                             b.get("_ag_ui_input_msg_idx"),
                             dropped_tool_result_indices,
@@ -6754,7 +6758,9 @@ class StrandsAgent:
                 )
             dropped_replay_result_ids: set[str] = set()
             dropped_replay_result_indices: set[int] = set()
+            unoffered_replay_result_ids: set[str] = set()
             dropped_replay_media: List[Dict[str, str]] = []
+            native_history: List[Dict[str, Any]] = []
             if replay_history:
                 native_history = await asyncio.to_thread(
                     _build_strands_history,
@@ -6764,6 +6770,7 @@ class StrandsAgent:
                     dropped_replay_media,
                     audio_input_supported=self.config.audio_input_supported,
                     dropped_tool_result_indices=dropped_replay_result_indices,
+                    unoffered_tool_result_ids=unoffered_replay_result_ids,
                 )
                 if dropped_replay_media:
                     # Same event the user branch publishes for a message's
@@ -6779,9 +6786,12 @@ class StrandsAgent:
                             "delivered": _replayed_tool_media_count(native_history),
                         },
                     )
-            if replay_history and dropped_replay_result_ids and (
-                is_delta_payload or not native_history
-            ):
+            is_partial_replay_payload = (
+                is_delta_payload
+                or not native_history
+                or (bool(session_msgs) and bool(unoffered_replay_result_ids))
+            )
+            if replay_history and dropped_replay_result_ids and is_partial_replay_payload:
                 # The rebuilt history has no home for those results, so replaying
                 # a delta-only (or empty) payload would replace the whole cached
                 # conversation with what little the payload rebuilt. The legacy
@@ -6799,12 +6809,30 @@ class StrandsAgent:
             elif replay_history:
                 if dropped_replay_result_indices:
                     _dropped_carry_lines: list[str] = []
+                    _dropped_carry_media: list[Dict[str, Any]] = []
+                    _carry_fetch_budget = _FetchBudget(self.config.url_fetch_policy)
                     for _idx in sorted(dropped_replay_result_indices):
                         if not (0 <= _idx < len(input_messages)):
                             continue
                         _dropped_msg = input_messages[_idx]
                         _tc_id = getattr(_dropped_msg, "tool_call_id", None) or ""
-                        _carried_name = _tool_call_id_to_name.get(_tc_id)
+                        _carried_name: str | None = None
+                        for _prev in reversed(input_messages[:_idx]):
+                            if getattr(_prev, "role", None) != "assistant":
+                                continue
+                            for _tc in getattr(_prev, "tool_calls", None) or []:
+                                if getattr(_tc, "id", None) == _tc_id:
+                                    _fn = getattr(_tc, "function", None)
+                                    _carried_name = (
+                                        _fn.get("name")
+                                        if isinstance(_fn, dict)
+                                        else getattr(_fn, "name", None)
+                                    )
+                                    break
+                            if _carried_name:
+                                break
+                        if not _carried_name:
+                            _carried_name = _tool_call_id_to_name.get(_tc_id)
                         if not _carried_name or (
                             _carried_name not in frontend_tool_names
                             and _tc_id not in client_executed_ids
@@ -6816,6 +6844,27 @@ class StrandsAgent:
                             if isinstance(_raw_content, str)
                             else (flatten_content_to_text(_raw_content) or "")
                         )
+                        _msg_media_blocks: list[Dict[str, Any]] = []
+                        if isinstance(_raw_content, list) and any(
+                            getattr(_part, "type", None)
+                            in ("image", "audio", "video", "document")
+                            for _part in _raw_content
+                        ):
+                            _converted = await asyncio.to_thread(
+                                convert_agui_content_to_strands,
+                                _raw_content,
+                                self.config.url_fetch_policy,
+                                _carry_fetch_budget,
+                                message_id=getattr(_dropped_msg, "id", None),
+                                audio_input_supported=self.config.audio_input_supported,
+                            )
+                            if isinstance(_converted, list):
+                                _msg_media_blocks = [
+                                    _b for _b in _converted if "text" not in _b
+                                ]
+                                _dropped_carry_media.extend(_msg_media_blocks)
+                        if not _text and _msg_media_blocks:
+                            _text = "[attached media]"
                         _dropped_carry_lines.append(
                             _continuation_result_line(
                                 _carried_name,
@@ -6829,6 +6878,14 @@ class StrandsAgent:
                             "\n".join(_dropped_carry_lines),
                             placement="prepend",
                         )
+                    if _dropped_carry_media:
+                        _q_idx = _latest_question_index(native_history)
+                        if _q_idx >= 0 and isinstance(
+                            native_history[_q_idx].get("content"), list
+                        ):
+                            native_history[_q_idx]["content"].extend(
+                                _dropped_carry_media
+                            )
                 # Apply ``state_context_builder`` to the last user-text
                 # message in the reconciled history rather than to the
                 # synthetic ``user_message`` string. This matches what the

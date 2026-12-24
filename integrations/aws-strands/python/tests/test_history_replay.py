@@ -481,3 +481,73 @@ class TestUnansweredToolTurns:
         assert "tool-call adjacency=ok role alternation=ok" in describe_model_bound_history(sent2)
         assert "Madrid" in sent2[0]["content"][0]["text"]
         assert [r["content"][0]["text"] for r in _tool_results(sent2)] == ["Berlin"]
+
+        # 3) Equal-length delta payload ([ToolMessage(a), ToolMessage(b), UserMessage]) on an
+        #    active cached thread must NOT wipe cached strands_agent.messages.
+        model3 = _RecordingModel()
+        inner3 = strands.Agent(model=model3, callback_handler=None)
+        inner3.messages = [
+            {"role": "user", "content": [{"text": "Cached original question"}]},
+            {"role": "assistant", "content": [{"text": "Cached earlier answer"}]},
+            {"role": "user", "content": [{"text": "Cached follow-up"}]},
+        ]
+        adapter3 = StrandsAgent(inner3, name="ui_bot_3")
+        adapter3._agents_by_thread["cached-delta-thread"] = inner3
+        delta3 = [
+            ToolMessage(id="t_d1", tool_call_id="unoffered_a", content="res_a"),
+            ToolMessage(id="t_d2", tool_call_id="unoffered_b", content="res_b"),
+            UserMessage(id="u_d3", content="Continue from cache"),
+        ]
+        _ = [
+            ev
+            async for ev in adapter3.run(
+                RunAgentInput(
+                    thread_id="cached-delta-thread",
+                    run_id="r3",
+                    state={},
+                    messages=delta3,
+                    tools=[ui_tool],
+                    context=[],
+                    forwarded_props={},
+                )
+            )
+        ]
+        sent3 = model3.calls[0]
+        assert any(
+            "Cached original question" in b.get("text", "")
+            for m in sent3
+            for b in m["content"]
+            if "text" in b
+        )
+
+        # 4) Reused tool_call_id across frontend tool ("pick_city") then backend tool ("get_weather"):
+        #    dropped earlier occurrence resolves to "pick_city" (its preceding call), not last-write-wins.
+        model4 = _RecordingModel()
+        adapter4 = StrandsAgent(strands.Agent(model=model4, callback_handler=None), name="ui_bot_4")
+        history4 = [
+            UserMessage(id="u1", content="Start"),
+            AssistantMessage(id="a1", tool_calls=[_tool_call("shared_id", name="pick_city")]),
+            AssistantMessage(id="a2", content="moving on"),
+            ToolMessage(id="t_old", tool_call_id="shared_id", content="Lyon"),
+            UserMessage(id="u2", content="now weather"),
+            AssistantMessage(id="a3", tool_calls=[_tool_call("shared_id", name="get_weather")]),
+            ToolMessage(id="t_new", tool_call_id="shared_id", content="20C"),
+            AssistantMessage(id="a4", content="Sunny."),
+            UserMessage(id="u3", content="Recap"),
+        ]
+        _ = [
+            ev
+            async for ev in adapter4.run(
+                RunAgentInput(
+                    thread_id="cross-name-thread",
+                    run_id="r4",
+                    state={},
+                    messages=history4,
+                    tools=[ui_tool],
+                    context=[],
+                    forwarded_props={},
+                )
+            )
+        ]
+        sent4 = model4.calls[0]
+        assert "pick_city returned: Lyon" in sent4[-1]["content"][0]["text"]
