@@ -774,3 +774,55 @@ async def test_streaming_fc_same_name_parallel_confirmed_call_not_swallowed():
     assert len(starts) == 2
     assert translator._confirmed_to_streaming_id["conf-1"] == starts[0].tool_call_id
     assert "conf-2" not in translator._confirmed_to_streaming_id
+
+
+@pytest.mark.asyncio
+async def test_streaming_fc_unicode_keys_and_literal_sentinel_like_strings():
+    """Unicode property names ($.café) and arbitrary user strings are preserved verbatim."""
+    from google.adk.events import Event
+    from google.genai import types
+
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    ev1 = Event(
+        author="agent",
+        partial=True,
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        name="search_menu",
+                        will_continue=True,
+                        partial_args=[
+                            types.PartialArg(
+                                json_path="$.café",
+                                string_value="crème",
+                                will_continue=False,
+                            ),
+                            types.PartialArg(
+                                json_path="$.q",
+                                string_value="__agui_unset_fc_array_slot__",
+                                will_continue=False,
+                            ),
+                        ],
+                    )
+                )
+            ],
+        ),
+    )
+    ev2 = Event(
+        author="agent",
+        partial=True,
+        content=types.Content(
+            role="model",
+            parts=[types.Part(function_call=types.FunctionCall(will_continue=False))],
+        ),
+    )
+
+    events = await _collect_events(translator, ev1)
+    events += await _collect_events(translator, ev2)
+    concatenated = "".join(e.delta for e in events if "TOOL_CALL_ARGS" in str(e.type))
+    assert json.loads(concatenated) == {
+        "café": "crème",
+        "q": "__agui_unset_fc_array_slot__",
+    }

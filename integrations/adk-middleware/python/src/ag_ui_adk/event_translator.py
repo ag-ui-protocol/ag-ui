@@ -1573,24 +1573,29 @@ class EventTranslator:
         logger.debug("Reset EventTranslator state (including streaming, thinking, and streaming FC state)")
 
 
-_UNSET_FC_ARRAY_SLOT = "__agui_unset_fc_array_slot__"
-_UNSET_FC_ARRAY_SLOT_JSON = json.dumps(_UNSET_FC_ARRAY_SLOT)
+_UNSET_FC_ARRAY_SLOT = object()
 _FC_JSON_PATH_RE = re.compile(
-    r"""(?:\.|^)(?:([a-zA-Z0-9_-]+)|\[['"]([^'"]+)['"]\])|\[(\d+)\]"""
+    r"""(?:\.|^)(?:([^\.\[\]'"]+)|\[['"]([^'"]+)['"]\])|\[(\d+)\]"""
 )
 
 
 def _parse_fc_json_path(json_path: str) -> List[Any]:
     path = json_path[2:] if json_path.startswith("$.") else json_path.lstrip("$")
+    if not path:
+        return []
     tokens: List[Any] = []
+    pos = 0
     for m in _FC_JSON_PATH_RE.finditer(path):
+        if m.start() != pos:
+            return []
+        pos = m.end()
         if m.group(1) is not None:
             tokens.append(m.group(1))
         elif m.group(2) is not None:
             tokens.append(m.group(2))
         elif m.group(3) is not None:
             tokens.append(int(m.group(3)))
-    return tokens
+    return tokens if pos == len(path) else []
 
 
 def _set_fc_json_path(
@@ -1606,7 +1611,7 @@ def _set_fc_json_path(
         if isinstance(part, str):
             if not isinstance(cur, dict):
                 return
-            if part not in cur or cur[part] == _UNSET_FC_ARRAY_SLOT:
+            if part not in cur or cur[part] is _UNSET_FC_ARRAY_SLOT:
                 cur[part] = [] if isinstance(nxt, int) else {}
             cur = cur[part]
         elif isinstance(part, int):
@@ -1614,7 +1619,7 @@ def _set_fc_json_path(
                 return
             while len(cur) <= part:
                 cur.append(_UNSET_FC_ARRAY_SLOT)
-            if cur[part] == _UNSET_FC_ARRAY_SLOT or cur[part] is None:
+            if cur[part] is _UNSET_FC_ARRAY_SLOT or cur[part] is None:
                 cur[part] = [] if isinstance(nxt, int) else {}
             cur = cur[part]
 
@@ -1634,7 +1639,7 @@ def _set_fc_json_path(
 
 
 def _replace_unset_fc_slots(node: Any) -> Any:
-    if node == _UNSET_FC_ARRAY_SLOT:
+    if node is _UNSET_FC_ARRAY_SLOT:
         return None
     if isinstance(node, list):
         return [_replace_unset_fc_slots(x) for x in node]
@@ -1643,11 +1648,40 @@ def _replace_unset_fc_slots(node: Any) -> Any:
     return node
 
 
+def _serialize_until_unset_fc_slot(node: Any) -> tuple[str, bool]:
+    if node is _UNSET_FC_ARRAY_SLOT:
+        return "", True
+    if isinstance(node, dict):
+        parts = ["{"]
+        for idx, (k, v) in enumerate(node.items()):
+            prefix = ", " if idx > 0 else ""
+            key_json = json.dumps(k, ensure_ascii=False) + ": "
+            val_json, halted = _serialize_until_unset_fc_slot(v)
+            parts.append(prefix + key_json + val_json)
+            if halted:
+                return "".join(parts), True
+        parts.append("}")
+        return "".join(parts), False
+    if isinstance(node, list):
+        parts = ["["]
+        for idx, item in enumerate(node):
+            prefix = ", " if idx > 0 else ""
+            if item is _UNSET_FC_ARRAY_SLOT:
+                parts.append(prefix)
+                return "".join(parts), True
+            item_json, halted = _serialize_until_unset_fc_slot(item)
+            parts.append(prefix + item_json)
+            if halted:
+                return "".join(parts), True
+        parts.append("]")
+        return "".join(parts), False
+    return json.dumps(node, ensure_ascii=False), False
+
+
 def _committed_fc_json_prefix(tree: Dict[str, Any], active_path: List[Any]) -> str:
-    raw = json.dumps(tree, ensure_ascii=False)
-    unset_pos = raw.find(_UNSET_FC_ARRAY_SLOT_JSON)
-    if unset_pos != -1:
-        return raw[:unset_pos]
+    raw, halted = _serialize_until_unset_fc_slot(tree)
+    if halted:
+        return raw
 
     cur: Any = tree
     for part in active_path:
