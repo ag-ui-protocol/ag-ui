@@ -21,6 +21,9 @@ import java.util.Objects;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.part.MessagePart;
+import org.springframework.ai.chat.messages.part.ReasoningPart;
+import org.springframework.ai.chat.messages.part.TextPart;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.Generation;
 
@@ -195,6 +198,226 @@ class SpringAiEventTranslatorTest {
     }
 
     @Test
+    void mapsNativeReasoningPartsAndTextPartsInOrder() {
+        AssistantMessage message = AssistantMessage.builder()
+                .parts(List.of(
+                        TextPart.of("before"),
+                        ReasoningPart.of("thinking"),
+                        TextPart.of("after")))
+                .build();
+        List<Event> events = translate(new ChatResponse(List.of(new Generation(message))));
+
+        assertEquals(
+                List.of(
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END,
+                        EventType.REASONING_START,
+                        EventType.REASONING_MESSAGE_START,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_END,
+                        EventType.REASONING_END,
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END),
+                types(events));
+        assertEquals("before", assertInstanceOf(TextMessageContentEvent.class, events.get(1)).delta());
+        assertEquals("thinking",
+                assertInstanceOf(ReasoningMessageContentEvent.class, events.get(5)).delta());
+        assertEquals("after", assertInstanceOf(TextMessageContentEvent.class, events.get(9)).delta());
+    }
+
+    @Test
+    void preservesSplitClosingThinkTagAcrossNativeReasoningPart() {
+        List<Event> events = translate(
+                chunk("<think>plan</thi"),
+                partChunk(ReasoningPart.of("native")),
+                chunk("nk>answer"));
+
+        assertEquals(
+                List.of(
+                        EventType.REASONING_START,
+                        EventType.REASONING_MESSAGE_START,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_END,
+                        EventType.REASONING_END,
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END),
+                types(events));
+        assertEquals(
+                List.of("plan", "native"),
+                events.stream()
+                        .filter(ReasoningMessageContentEvent.class::isInstance)
+                        .map(ReasoningMessageContentEvent.class::cast)
+                        .map(ReasoningMessageContentEvent::delta)
+                        .toList());
+        assertEquals("answer",
+                assertInstanceOf(TextMessageContentEvent.class, events.get(7)).delta());
+    }
+
+    @Test
+    void preservesSplitOpeningThinkTagAndSkipsEmptyNativeReasoningPart() {
+        List<Event> events = translate(
+                chunk("<th"),
+                partChunk(ReasoningPart.of("")),
+                partChunk(ReasoningPart.of("native")),
+                chunk("ink>answer"));
+
+        assertEquals(
+                List.of(
+                        EventType.REASONING_START,
+                        EventType.REASONING_MESSAGE_START,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_END,
+                        EventType.REASONING_END),
+                types(events));
+        assertEquals(
+                List.of("native", "answer"),
+                events.stream()
+                        .filter(ReasoningMessageContentEvent.class::isInstance)
+                        .map(ReasoningMessageContentEvent.class::cast)
+                        .map(ReasoningMessageContentEvent::delta)
+                        .toList());
+    }
+
+    @Test
+    void retainsNativePartPositionWhenExtendedPrefixBecomesLiteral() {
+        List<Event> events = translate(
+                chunk("<"),
+                partChunk(ReasoningPart.of("native")),
+                chunk("th"),
+                chunk("x"));
+
+        assertEquals(
+                List.of(
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END,
+                        EventType.REASONING_START,
+                        EventType.REASONING_MESSAGE_START,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_END,
+                        EventType.REASONING_END,
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END),
+                types(events));
+        assertEquals(
+                List.of("<", "th", "x"),
+                events.stream()
+                        .filter(TextMessageContentEvent.class::isInstance)
+                        .map(TextMessageContentEvent.class::cast)
+                        .map(TextMessageContentEvent::delta)
+                        .toList());
+        assertEquals(
+                "native",
+                assertInstanceOf(ReasoningMessageContentEvent.class, events.get(5)).delta());
+    }
+
+    @Test
+    void retainsNativePartPositionWhenExtendedPrefixIsFlushedAtEndOfStream() {
+        List<Event> events = translate(
+                chunk("<"),
+                partChunk(ReasoningPart.of("native")),
+                chunk("th"));
+
+        assertEquals(
+                List.of(
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END,
+                        EventType.REASONING_START,
+                        EventType.REASONING_MESSAGE_START,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_END,
+                        EventType.REASONING_END,
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END),
+                types(events));
+        assertEquals("<", assertInstanceOf(TextMessageContentEvent.class, events.get(1)).delta());
+        assertEquals("native",
+                assertInstanceOf(ReasoningMessageContentEvent.class, events.get(5)).delta());
+        assertEquals("th", assertInstanceOf(TextMessageContentEvent.class, events.get(9)).delta());
+    }
+
+    @Test
+    void emitsPendingNonTagTextBeforeDeferredNativeReasoning() {
+        List<Event> events = translate(
+                chunk("before<"),
+                partChunk(ReasoningPart.of("native")),
+                chunk("x"));
+
+        assertEquals(
+                List.of(
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END,
+                        EventType.REASONING_START,
+                        EventType.REASONING_MESSAGE_START,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_END,
+                        EventType.REASONING_END,
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END),
+                types(events));
+        assertEquals(
+                List.of("before", "<", "x"),
+                events.stream()
+                        .filter(TextMessageContentEvent.class::isInstance)
+                        .map(TextMessageContentEvent.class::cast)
+                        .map(TextMessageContentEvent::delta)
+                        .toList());
+        assertEquals("native",
+                events.stream()
+                        .filter(ReasoningMessageContentEvent.class::isInstance)
+                        .map(ReasoningMessageContentEvent.class::cast)
+                        .map(ReasoningMessageContentEvent::delta)
+                        .findFirst()
+                        .orElseThrow());
+        assertTrue(events.indexOf(events.stream()
+                .filter(e -> e instanceof TextMessageContentEvent text && text.delta().equals("<"))
+                .findFirst()
+                .orElseThrow()) < events.indexOf(events.stream()
+                        .filter(ReasoningMessageContentEvent.class::isInstance)
+                        .findFirst()
+                        .orElseThrow()));
+    }
+
+    @Test
+    void emitsDeferredNativeReasoningBeforeToolCallEvents() {
+        List<Event> events = translate(
+                chunk("<"),
+                partChunk(ReasoningPart.of("native")),
+                toolChunk("call-1", "lookup", "{}"));
+
+        assertEquals(
+                List.of(
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END,
+                        EventType.REASONING_START,
+                        EventType.REASONING_MESSAGE_START,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_END,
+                        EventType.REASONING_END,
+                        EventType.TOOL_CALL_START,
+                        EventType.TOOL_CALL_ARGS,
+                        EventType.TOOL_CALL_END),
+                types(events));
+        assertEquals("<", assertInstanceOf(TextMessageContentEvent.class, events.get(1)).delta());
+        assertEquals(
+                "native",
+                assertInstanceOf(ReasoningMessageContentEvent.class, events.get(5)).delta());
+    }
+
+    @Test
     void interceptsStateToolCallAsStateSnapshot() {
         List<Event> events = translateWithStateTool(
                 toolChunk("call-1", "update_state", "{\"state\":{\"count\":5}}"));
@@ -272,6 +495,11 @@ class SpringAiEventTranslatorTest {
 
     private static ChatResponse chunk(String text) {
         return new ChatResponse(List.of(new Generation(new AssistantMessage(text))));
+    }
+
+    private static ChatResponse partChunk(MessagePart part) {
+        AssistantMessage message = AssistantMessage.builder().part(part).build();
+        return new ChatResponse(List.of(new Generation(message)));
     }
 
     private static ChatResponse toolChunk(String id, String name, String arguments) {
