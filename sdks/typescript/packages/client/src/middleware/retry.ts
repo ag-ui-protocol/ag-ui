@@ -122,6 +122,18 @@ function isAbortError(error: unknown): boolean {
   return false;
 }
 
+/** True when any error below `error` in its `cause` chain is an abort. */
+function hasAbortCause(error: object): boolean {
+  const seen = new Set<unknown>([error]);
+  let cause = (error as { cause?: unknown }).cause;
+  while (cause != null && typeof cause === "object" && !seen.has(cause)) {
+    if (isAbortError(cause)) return true;
+    seen.add(cause);
+    cause = (cause as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 function getHttpStatus(error: unknown): number | undefined {
   if (error == null) return undefined;
   if (typeof Response !== "undefined" && error instanceof Response) {
@@ -182,6 +194,10 @@ function isNetworkError(error: unknown, depth: number): boolean {
     }
     if (isNetworkError(e.cause, depth + 1)) return true;
   }
+
+  // An abort can sit below an intermediate wrapper, so check the whole chain
+  // before trusting this error's message.
+  if (hasAbortCause(error)) return false;
 
   if (typeof e.message === "string" && isNetworkMessage(e.message)) return true;
   if (

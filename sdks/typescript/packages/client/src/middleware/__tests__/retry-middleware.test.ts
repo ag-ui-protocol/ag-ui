@@ -161,6 +161,20 @@ describe("isRetryableError", () => {
     ).toBe(false);
   });
 
+  it("does not retry a fetch-failed wrapper with an AbortError deeper in the cause chain", () => {
+    const wrapper = Object.assign(new Error("wrapper"), { cause: abortError() });
+    expect(isRetryableError(Object.assign(new TypeError("fetch failed"), { cause: wrapper }))).toBe(
+      false,
+    );
+  });
+
+  it("classifies a fetch-failed wrapper whose cause chain is cyclic", () => {
+    const inner: Error & { cause?: unknown } = new Error("inner");
+    const outer = Object.assign(new TypeError("fetch failed"), { cause: inner });
+    inner.cause = outer;
+    expect(isRetryableError(outer)).toBe(true);
+  });
+
   it("retries a fetch-failed wrapper whose cause is UND_ERR_CONNECT_TIMEOUT", () => {
     expect(
       isRetryableError(
