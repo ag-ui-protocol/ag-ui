@@ -1,0 +1,24 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "target": "ES2024",
+    "types": ["node"],
+    "incremental": false
+  },
+  "include": [
+    "byteplus-managed-agents-fake.ts",
+    "byteplus-managed-agents-fake.test.ts",
+    "byteplus-managed-agents-dojo.test.ts",
+    "tests/byteplusManagedAgentsTypescriptTests/features.spec.ts",
+    "tests/byteplusManagedAgentsTypescriptTests/features.live.spec.ts",
+    "../src/components/byteplus-chat.tsx",
+    "../src/components/byteplus-approval.tsx",
+    "../src/app/api/copilotkit/[integrationId]/[[...slug]]/route.ts",
+    "../src/app/[integrationId]/feature/(v2)/agentic_chat/page.tsx",
+    "../src/app/[integrationId]/feature/(v2)/backend_tool_rendering/page.tsx",
+    "../src/app/[integrationId]/feature/(v2)/human_in_the_loop/page.tsx",
+    "../src/app/[integrationId]/feature/(v2)/tool_based_generative_ui/page.tsx",
+    "../src/app/[integrationId]/feature/(v2)/shared_state/page.tsx"
+  ],
+  "exclude": ["node_modules"]
+}

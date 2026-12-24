@@ -70,6 +70,7 @@ export const PROTOCOL_VERSION_LANES: ReadonlySet<string> = new Set([
   "claude-managed-agents-python",
   "claude-managed-agents-typescript",
   "claude-managed-agents-dotnet",
+  "byteplus-managed-agents-typescript",
 ]);
 
 const COPILOTKIT_ROUTE = /^\/api\/copilotkit(?:next)?\/([^/]+)(?:\/|$)/;
