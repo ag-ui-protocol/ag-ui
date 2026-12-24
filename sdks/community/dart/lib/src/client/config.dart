@@ -37,6 +37,10 @@ class AgUiClientConfig {
   /// Maximum number of retry attempts
   final int maxRetries;
 
+  /// Declare AG-UI 1.0 on outgoing runs. Disable only for a peer known to
+  /// predate the protocolVersion input field.
+  final bool declareProtocolVersion;
+
   /// Whether to include credentials in requests
   final bool withCredentials;
 
@@ -48,6 +52,7 @@ class AgUiClientConfig {
     BackoffStrategy? backoffStrategy,
     this.maxRetries = 3,
     this.withCredentials = false,
+    this.declareProtocolVersion = true,
   }) : backoffStrategy = backoffStrategy ?? ExponentialBackoff();
 
   /// Create a copy with modified fields
@@ -59,6 +64,7 @@ class AgUiClientConfig {
     BackoffStrategy? backoffStrategy,
     int? maxRetries,
     bool? withCredentials,
+    bool? declareProtocolVersion,
   }) {
     return AgUiClientConfig(
       baseUrl: baseUrl ?? this.baseUrl,
@@ -68,6 +74,8 @@ class AgUiClientConfig {
       backoffStrategy: backoffStrategy ?? this.backoffStrategy,
       maxRetries: maxRetries ?? this.maxRetries,
       withCredentials: withCredentials ?? this.withCredentials,
+      declareProtocolVersion:
+          declareProtocolVersion ?? this.declareProtocolVersion,
     );
   }
 }

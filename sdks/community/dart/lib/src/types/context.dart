@@ -83,6 +83,9 @@ class Context extends AGUIModel {
 class RunAgentInput extends AGUIModel {
   final String threadId;
   final String runId;
+
+  /// Wire version declared by the sender, absent for a legacy peer.
+  final String? protocolVersion;
   final String? parentRunId;
   final dynamic state;
   final List<Message> messages;
@@ -94,6 +97,7 @@ class RunAgentInput extends AGUIModel {
   const RunAgentInput({
     required this.threadId,
     required this.runId,
+    this.protocolVersion,
     this.parentRunId,
     this.state,
     required this.messages,
@@ -115,6 +119,11 @@ class RunAgentInput extends AGUIModel {
           json,
           'runId',
           'run_id',
+        ),
+        protocolVersion: JsonDecoder.optionalEitherField<String>(
+          json,
+          'protocolVersion',
+          'protocol_version',
         ),
         parentRunId: JsonDecoder.optionalEitherField<String>(
           json,
@@ -228,6 +237,7 @@ class RunAgentInput extends AGUIModel {
   Map<String, dynamic> toJson() => {
         'threadId': threadId,
         'runId': runId,
+        if (protocolVersion != null) 'protocolVersion': protocolVersion,
         if (parentRunId != null) 'parentRunId': parentRunId,
         if (state != null) 'state': state,
         'messages': messages.map((m) => m.toJson()).toList(),
@@ -245,6 +255,7 @@ class RunAgentInput extends AGUIModel {
   RunAgentInput copyWith({
     String? threadId,
     String? runId,
+    Object? protocolVersion = kUnsetSentinel,
     Object? parentRunId = kUnsetSentinel,
     Object? state = kUnsetSentinel,
     List<Message>? messages,
@@ -256,6 +267,9 @@ class RunAgentInput extends AGUIModel {
     return RunAgentInput(
       threadId: threadId ?? this.threadId,
       runId: runId ?? this.runId,
+      protocolVersion: identical(protocolVersion, kUnsetSentinel)
+          ? this.protocolVersion
+          : protocolVersion as String?,
       parentRunId: identical(parentRunId, kUnsetSentinel)
           ? this.parentRunId
           : parentRunId as String?,

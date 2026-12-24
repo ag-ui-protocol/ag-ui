@@ -72,7 +72,64 @@ Stream<BaseEvent> _run(
           );
 
 void main() {
+  test(
+      'version declarations round-trip independently on a producer event and its input',
+      () {
+    for (final eventVersion in [null, '1.1']) {
+      for (final inputVersion in [null, '1.0']) {
+        final input = {
+          'threadId': 't',
+          'runId': 'requested',
+          'messages': <Object?>[],
+          'tools': <Object?>[],
+          'context': <Object?>[],
+          if (inputVersion != null) 'protocolVersion': inputVersion,
+        };
+        final wire = {
+          ..._start('requested'),
+          'input': input,
+          if (eventVersion != null) 'protocolVersion': eventVersion,
+        };
+        final event = RunStartedEvent.fromJson(wire);
+        expect(event.copyWith().toJson(), wire);
+        expect(event.input!.copyWith().toJson(), input);
+        expect(
+          event.copyWith(protocolVersion: null).toJson(),
+          isNot(contains('protocolVersion')),
+        );
+        expect(
+          event.input!.copyWith(protocolVersion: null).toJson(),
+          isNot(contains('protocolVersion')),
+        );
+      }
+    }
+  });
+
   for (final canonical in [false, true]) {
+    for (final legacy in [false, true]) {
+      test(
+          'canonical=$canonical legacy=$legacy declares the version on the HTTP request',
+          () async {
+        final config = _config();
+        final client = AgUiClient(
+          config:
+              legacy ? config.copyWith(declareProtocolVersion: false) : config,
+          httpClient: _Transport((request) async {
+            final body = jsonDecode((request as http.Request).body)
+                as Map<String, dynamic>;
+            if (legacy) {
+              expect(body, isNot(contains('protocolVersion')));
+            } else {
+              expect(body['protocolVersion'], '1.0');
+            }
+            final events = [_start('requested'), _finish('requested')];
+            return _response(Stream.value(_frames(events)));
+          }),
+        );
+        addTearDown(client.close);
+        await _run(client, canonical).drain<void>();
+      });
+    }
     for (final historicalError in [false, true]) {
       test(
           '${canonical ? 'typed' : 'simple'} request reads past historical ${historicalError ? 'error' : 'success'}',

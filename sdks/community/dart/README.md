@@ -26,6 +26,14 @@ dependencies:
 - 🛠️ **Tool interactions** – Full support for tool calls and generative UI
 - ⚡ **High performance** – Efficient event decoding with backpressure handling
 
+## Wire protocol version
+
+Both `runAgent` and `runAgentInput` send `"protocolVersion": "1.0"`.
+For an endpoint known to predate this field, set
+`declareProtocolVersion: false` in its `AgUiClientConfig` to omit it.
+A decoded `RunStartedEvent.protocolVersion` is the producer's own declaration
+and can be absent even when the client declared its version.
+
 ## Quick example
 
 ```dart
