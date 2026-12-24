@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from importlib.metadata import version as distribution_version
 from typing import (
     Any,
+    AsyncGenerator,
     AsyncIterator,
     Container,
     Dict,
@@ -581,7 +582,7 @@ def _terminal_error_code(exc: BaseException) -> str:
 
 async def _stream_with_model_context(
     stream: AsyncIterator[Any], context_block: str, *, guidance: RunGuidance = RunGuidance()
-) -> AsyncIterator[Any]:
+) -> AsyncGenerator[Any, None]:
     """Scope request context to one model-stream pull at a time.
 
     A consumer of ``run`` may pull successive events from different tasks,
@@ -2358,7 +2359,7 @@ async def _forward_inner_agent_events(
     inner_event: Any,
     parent_tool_use: Dict[str, Any],
     inner_tool_calls_seen: Dict[str, Dict[str, Any]],
-) -> AsyncIterator[Any]:
+) -> AsyncGenerator[Any, None]:
     """Translate one agent-as-tool inner event into AG-UI tool-call events.
 
     A Strands generator tool that wraps another ``Agent`` (the agent-as-tool
@@ -4618,7 +4619,7 @@ class StrandsAgent:
         input_data: RunAgentInput,
         *,
         invocation_state: Optional[Dict[str, Any]] = None,
-    ) -> AsyncIterator[Any]:
+    ) -> AsyncGenerator[Any, None]:
         """Drive a multi-agent orchestrator and translate its event stream.
 
         Mirrors the TypeScript adapter's orchestrator path. Per-thread agent
@@ -5082,7 +5083,7 @@ class StrandsAgent:
         *,
         invocation_state: dict[str, Any] | None = None,
         trusted_guidance: bool = False,
-    ) -> AsyncIterator[Any]:
+    ) -> AsyncGenerator[Any, None]:
         """Run the Strands agent and yield AG-UI events.
 
         Args:
@@ -5178,7 +5179,7 @@ class StrandsAgent:
         invocation_state: dict[str, Any] | None = None,
         snapshot_seed: List[Any] | None = None,
         guidance: RunGuidance = RunGuidance(),
-    ) -> AsyncIterator[Any]:
+    ) -> AsyncGenerator[Any, None]:
         """Body of :meth:`run`, without the same-thread concurrency guard."""
         subagents = SubagentRuns(
             self.config.subagent_visibility, _forward_inner_agent_events
