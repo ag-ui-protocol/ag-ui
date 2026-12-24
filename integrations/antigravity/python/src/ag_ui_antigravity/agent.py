@@ -679,6 +679,14 @@ class AntigravityAgent:
             stale_failure = await session.reset_stream()
             session.raise_if_closed()
             if stale_failure is not None:
+                if _is_harness_lost(stale_failure):
+                    session.harness_lost = True
+                    logger.warning(
+                        "Harness lost for thread %s (%s); the session will be "
+                        "rebuilt on the next run.",
+                        input_data.thread_id,
+                        type(stale_failure).__name__,
+                    )
                 yield _stale_failure_error(stale_failure)
                 return
             session.raise_if_closed()
@@ -701,6 +709,14 @@ class AntigravityAgent:
                 # be answered; release it or `is_parked` pins the session.
                 bridge.abandon_pending()
                 await session.reset_stream()
+                if _is_harness_lost(stale_failure):
+                    session.harness_lost = True
+                    logger.warning(
+                        "Harness lost for thread %s (%s); the session will be "
+                        "rebuilt on the next run.",
+                        input_data.thread_id,
+                        type(stale_failure).__name__,
+                    )
                 yield _stale_failure_error(stale_failure)
                 return
             session.raise_if_closed()

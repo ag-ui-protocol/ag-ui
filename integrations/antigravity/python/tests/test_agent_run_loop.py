@@ -1429,6 +1429,69 @@ class TestPromptRecordedOnlyAfterSend:
         assert "m1" not in session.forwarded_prompts
         assert conversation.sent == []
 
+    async def test_stale_harness_lost_marks_session_for_rebuild(self):
+        """A harness-lost stale failure must set session.harness_lost = True
+        on both the new-prompt and prompt-with-resume early-return paths so
+        SessionManager rebuilds the session on the next run.
+        """
+        # 1) New user prompt (not resumed)
+        agent = AntigravityAgent()
+        conversation = FakeConversation([[text_step("ok", done=True)]])
+        session = make_session(conversation)
+        failed: asyncio.Future = asyncio.get_running_loop().create_future()
+        failed.set_exception(ConnectionError("harness socket closed"))
+        session.pending_step = failed
+
+        events = await drain(
+            agent._run_locked(
+                session,
+                run_input(messages=[UserMessage(id="m1", role="user", content="hi")]),
+            )
+        )
+        assert events[-1].type == "RUN_ERROR"
+        assert session.harness_lost is True
+
+        # 2) Resumption that also carries new user text
+        bridge = UIBridge()
+        hook = bridge.build_interaction_hook()
+        spec = ag_types.AskQuestionInteractionSpec(
+            questions=[ag_types.AskQuestionEntry(question="Which?", options=[])]
+        )
+        question = asyncio.create_task(hook.run(None, spec))
+        await asyncio.sleep(0.05)
+        interrupt_id = bridge.pending_interrupts()[0].id
+
+        session2 = make_session(
+            FakeConversation([[text_step("ignored", done=True)]]),
+            bridge,
+            forwarded={"m1"},
+        )
+        failed2: asyncio.Future = asyncio.get_running_loop().create_future()
+        failed2.set_exception(ConnectionError("harness socket closed"))
+        session2.pending_step = failed2
+
+        events2 = await drain(
+            agent._run_locked(
+                session2,
+                run_input(
+                    messages=[
+                        UserMessage(id="m1", role="user", content="hi"),
+                        UserMessage(id="m2", role="user", content="next"),
+                    ],
+                    resume=[
+                        ResumeEntry(
+                            interrupt_id=interrupt_id,
+                            payload="blue",
+                            status="resolved",
+                        )
+                    ],
+                ),
+            )
+        )
+        await asyncio.wait_for(question, 1)
+        assert events2[-1].type == "RUN_ERROR"
+        assert session2.harness_lost is True
+
 
 class TestMultimodalPrompt:
     async def test_text_parts_of_a_list_message_are_forwarded(self):
