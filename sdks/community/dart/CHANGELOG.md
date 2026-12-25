@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.4.0] - 2026-12-21
 
+### Changed
+- Tool results now carry the 1.0 `string | ContentPart[]` union
+  (`ToolResultContent`): multipart `TOOL_CALL_RESULT` / `ToolMessage` content
+  decodes, displays in the Flutter example, and replays through
+  `AgUiClient.runAgent`, including an empty parts list (`content: []`).
+- Migration notes (Dart source breaks): the plain-string constructors of
+  `ToolCallResultEvent` / `ToolMessage` still work but are no longer `const`
+  (they wrap the string in `TextToolResultContent`); drop `const` at call
+  sites or use `.fromContent` with a `const TextToolResultContent(...)`.
+  `ToolMessage.content` is now nullable (`String?`): it projects the text
+  for plain-text results and is `null` for multipart content. Use
+  `messageContent` (`ToolResultContent`) for the full union.
+  `ToolCallResultEvent.content` is likewise now a `ToolResultContent`
+  (was `String`), and `ToolCallResultEvent.copyWith(content: …)` takes a
+  `ToolResultContent` — wrap plain text in `TextToolResultContent(...)`.
+  `ToolMessage.copyWith(messageContent: …)` similarly takes a
+  `ToolResultContent`; there is no `content:` parameter. A legacy
+  `BinaryInputContent` part is not a valid tool result (it remains valid
+  in user messages): `runAgent` rejects it before making a request.
+
 ### Added
 - Add `SubagentStartedEvent`, `SubagentFinishedEvent`, and `SubagentErrorEvent`
   with canonical linkage fields, metadata, and success or suspended outcomes.

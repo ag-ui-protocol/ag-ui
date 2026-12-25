@@ -237,9 +237,9 @@ void main() {
           metadata: {'role': 'user'},
           subagentRunId: 'child-user',
         ),
-        const ToolMessage(
+        const ToolMessage.fromContent(
           id: 'tool',
-          content: 'content',
+          messageContent: TextToolResultContent('content'),
           toolCallId: 'call',
           metadata: {'role': 'tool'},
           subagentRunId: 'child-tool',

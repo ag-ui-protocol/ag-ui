@@ -327,10 +327,10 @@ void main() {
           ),
           const ToolCallArgsEvent(toolCallId: 'tool-1', delta: '"2+2"}'),
           const ToolCallEndEvent(toolCallId: 'tool-1'),
-          const ToolCallResultEvent(
+          const ToolCallResultEvent.fromContent(
             messageId: 'tool-result-1',
             toolCallId: 'tool-1',
-            content: '{"result":4}',
+            content: TextToolResultContent('{"result":4}'),
           ),
           MessagesSnapshotEvent(
             messages: [
@@ -363,6 +363,114 @@ void main() {
       expect(tool.isStreaming, isFalse);
     },
   );
+  test(
+    'snapshot multipart tool result replaces streamed text, then empty '
+    'parts clear the row (#3606)',
+    () async {
+      const toolCall = ToolCall(
+        id: 'tool-1',
+        function: FunctionCall(
+          name: 'get_invoice',
+          arguments: '{"id":"INV-2291"}',
+        ),
+      );
+      final multipart = ToolMessage.multipart(
+        id: 'snapshot-result',
+        toolCallId: 'tool-1',
+        parts: const [
+          TextInputContent('Invoice INV-2291 attached.'),
+          DocumentInputContent(
+            id: 'toolparts-doc',
+            source: UrlSource(
+              value: 'https://example.com/invoices/INV-2291.pdf',
+              mimeType: 'application/pdf',
+            ),
+          ),
+        ],
+      );
+      final cleared = ToolMessage.multipart(
+        id: 'snapshot-result',
+        toolCallId: 'tool-1',
+        parts: const [],
+      );
+      final service = _FakeService([
+        Stream<BaseEvent>.fromIterable([
+          const ToolCallStartEvent(
+            toolCallId: 'tool-1',
+            toolCallName: 'get_invoice',
+          ),
+          const ToolCallArgsEvent(
+            toolCallId: 'tool-1',
+            delta: '{"id":"INV-2291"}',
+          ),
+          const ToolCallEndEvent(toolCallId: 'tool-1'),
+          const ToolCallResultEvent.fromContent(
+            messageId: 'streamed-result',
+            toolCallId: 'tool-1',
+            content: TextToolResultContent('old streamed text'),
+          ),
+          MessagesSnapshotEvent(
+            messages: [
+              const AssistantMessage(id: 'assistant-1', toolCalls: [toolCall]),
+              multipart,
+            ],
+          ),
+          const RunFinishedEvent(threadId: 'thread', runId: 'run-1'),
+        ]),
+        Stream<BaseEvent>.fromIterable([
+          MessagesSnapshotEvent(
+            messages: [
+              const AssistantMessage(id: 'assistant-1', toolCalls: [toolCall]),
+              cleared,
+            ],
+          ),
+          const RunFinishedEvent(threadId: 'thread', runId: 'run-2'),
+        ]),
+        const Stream<BaseEvent>.empty(),
+      ]);
+      final state = ChatPageState(endpoint: _endpoint, service: service);
+      addTearDown(() async {
+        state.dispose();
+        await service.statuses.close();
+      });
+
+      state.sendMessage('invoice');
+      await pumpEventQueue();
+      var row = state.messages
+          .where((message) => message.toolCallId == 'tool-1')
+          .single;
+      expect(row.toolResult, 'Invoice INV-2291 attached.');
+      expect(row.content, isNot(contains('old streamed text')));
+
+      // The full typed parts (not just the display text) stay in history
+      // for the next request.
+      state.sendMessage('again');
+      await pumpEventQueue();
+      final historyResult =
+          service.requests[1].whereType<ToolMessage>().single;
+      final historyParts =
+          (historyResult.messageContent as PartsToolResultContent).parts;
+      expect(historyParts, hasLength(2));
+      expect(historyParts[1], isA<DocumentInputContent>());
+
+      row = state.messages
+          .where((message) => message.toolCallId == 'tool-1')
+          .single;
+      expect(row.toolResult, '');
+      expect(row.content, isNot(contains('Invoice INV-2291 attached.')));
+      expect(row.content, isNot(contains('Result:')));
+
+      state.sendMessage('third');
+      await pumpEventQueue();
+      final clearedResult =
+          service.requests[2].whereType<ToolMessage>().single;
+      expect(
+        (clearedResult.messageContent as PartsToolResultContent).parts,
+        isEmpty,
+      );
+    },
+  );
+
   test('reasoning span events do not create a message row', () {
     final projection = _Projection()..beginRun();
     projection.handleCommonEvent(const ReasoningStartEvent(messageId: 'span'));
