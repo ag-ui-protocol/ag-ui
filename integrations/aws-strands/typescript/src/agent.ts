@@ -95,6 +95,7 @@ import {
   type DroppedMedia,
   type MediaConversionOptions,
 } from "./utils";
+import { AguiMessageIds } from "./message-ids";
 import type { SeenToolCall } from "./types";
 import {
   activeProxyPlaceholderIds,
@@ -3293,6 +3294,8 @@ export class StrandsAgent {
       let droppedMedia: DroppedMedia[] = [];
       // Filenames the client gave this turn's attachments.
       let promptFilenames: AttachmentFilename[] = [];
+      // The AG-UI ids of this run's native messages.
+      const messageIds = new AguiMessageIds();
       // Trailing tool results this derivation could not name. Whether that is
       // fatal depends on which prompt the run ends up sending, which is only
       // settled once `invokeArgs` is, so the report waits until then.
@@ -3361,6 +3364,9 @@ export class StrandsAgent {
             (msg.role === "user" || msg.role === "tool") &&
             msg.content != null
           ) {
+            // A prompt built from tool results gets no id, so a hook cannot
+            // take it for a question.
+            if (msg.role === "user" && msg.id) messageIds.setPromptId(msg.id);
             if (Array.isArray(msg.content)) {
               const hasMedia = _contentHasMedia(msg.content);
               if (hasMedia) {
@@ -4014,18 +4020,28 @@ export class StrandsAgent {
         );
       }
 
-      // A named attachment goes in as a whole user message, so the filenames
-      // ride on its metadata into the session store.
-      if (
-        !resumeSubmitted &&
-        promptFilenames.length > 0 &&
-        Array.isArray(invokeArgs)
-      ) {
-        const content = invokeArgs as ContentBlock[];
-        const metadata = attachmentMetadata(content, promptFilenames);
+      // The prompt goes in as a whole user message when there is something to
+      // record on it, so it rides on the message's metadata into the session
+      // store and reaches `MessageAddedEvent` hooks: the client's filenames,
+      // and the id of the client's user message it was built from. Only a
+      // prompt Strands would turn into a message is wrapped.
+      const promptContent =
+        typeof invokeArgs === "string"
+          ? [new TextBlock(invokeArgs)]
+          : Array.isArray(invokeArgs) && invokeArgs.length > 0
+            ? (invokeArgs as ContentBlock[])
+            : undefined;
+      if (!resumeSubmitted && promptContent) {
+        const metadata = messageIds.addPromptIdTo(
+          attachmentMetadata(promptContent, promptFilenames),
+        );
         if (metadata) {
           invokeArgs = [
-            new StrandsMessage({ role: "user", content, metadata }),
+            new StrandsMessage({
+              role: "user",
+              content: promptContent,
+              metadata,
+            }),
           ];
         }
       }
@@ -4119,6 +4135,22 @@ export class StrandsAgent {
           const event = unwrapStrandsEvent(next.value);
           const kind = getEventKind(event);
 
+          // Each model call starts its own message, so a failed call's ids do
+          // not carry over to the retry.
+          if (kind === "beforeModelCallEvent") messageIds.clearStreamedIds();
+
+          // The finished model message, or the reply Strands makes up for a
+          // model call a hook cancelled, after the `AfterModelCallEvent` hooks
+          // and before Strands appends it and fires `MessageAddedEvent`. Ahead
+          // of every halt below, since the text it streamed is on the wire
+          // whatever happens to the rest of the run.
+          if (kind === "afterModelCallEvent") {
+            const message = (
+              event as { stopData?: { message?: StrandsMessage } }
+            ).stopData?.message;
+            if (message) messageIds.writeStreamedIdsTo(message);
+          }
+
           // End of the tool batch, and so the frontend halt's latch point: it
           // arrives once every tool in the batch has produced its result, so a
           // backend sibling of the frontend call still reaches the wire below.
@@ -4170,6 +4202,7 @@ export class StrandsAgent {
                 };
                 messageStarted = true;
               }
+              messageIds.addStreamedId(messageId);
               accumulatedText += delta.text;
               citations.advance(delta.text);
               yield {

@@ -44,6 +44,16 @@ function recordingAgent() {
   return { stub, calls };
 }
 
+/**
+ * The text of the prompt `stream()` was given. A prompt built from a client
+ * message goes in as a whole user message, which records that message's id.
+ */
+function promptTextOf(args: unknown): string | undefined {
+  if (typeof args === "string") return args;
+  const [message] = args as { content: { text?: string }[] }[];
+  return message?.content.map((block) => block.text ?? "").join("");
+}
+
 describe("replayHistoryIntoStrands", () => {
   it("rebuilds agent.messages before stream() and calls stream(undefined)", async () => {
     const { stub, calls } = recordingAgent();
@@ -313,8 +323,8 @@ describe("replayHistoryIntoStrands", () => {
         messages: [{ id: "u1", role: "user", content: "hello" }],
       }),
     );
-    // Falls back to the legacy path: stream("hello"), agent.messages empty.
-    expect(calls[0]!.args).toBe("hello");
+    // Falls back to the legacy path: the prompt alone, agent.messages empty.
+    expect(promptTextOf(calls[0]!.args)).toBe("hello");
     expect(calls[0]!.messages).toHaveLength(0);
   });
 
@@ -330,7 +340,7 @@ describe("replayHistoryIntoStrands", () => {
         messages: [{ id: "u1", role: "user", content: "hello" }],
       }),
     );
-    expect(calls[0]!.args).toBe("hello");
+    expect(promptTextOf(calls[0]!.args)).toBe("hello");
     expect(calls[0]!.messages).toHaveLength(0);
   });
   it("carries a client-reported tool failure onto the toolResult status", async () => {
