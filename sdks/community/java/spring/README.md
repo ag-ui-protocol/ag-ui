@@ -64,8 +64,9 @@ Central Portal rejects SNAPSHOT dependencies.
 
 - **Java 17+**
 - **Spring Boot 4.2.x** (Spring Framework 7.1) / **Spring AI 2.1.x**
-- The `ag-ui` artifacts (`com.ag-ui.community:java-core`, `:java-server`) — resolved from
-  Maven Central (currently `0.1.1`; see `ag-ui.version` in each sub-reactor POM).
+- For local 1.0 builds, install the matching SDK first. Run `mvn -B install`
+  in `../ag-ui`. Both Spring lines use the `ag-ui.version` property. The
+  Spring server core tests also need `java-client` to replay the SSE corpus.
 
 ## Quick start
 
@@ -96,9 +97,7 @@ the `HttpAgent` client at it.
 mvn clean install
 ```
 
-> Requires the `ag-ui` artifacts in your local repository (or a configured
-> repository) first. Until `ag-ui` is published to Maven Central, run
-> `mvn install` in the `ag-ui` project.
+> The SDK and Spring reactor must use matching protocol models.
 
 ## Contributing
 

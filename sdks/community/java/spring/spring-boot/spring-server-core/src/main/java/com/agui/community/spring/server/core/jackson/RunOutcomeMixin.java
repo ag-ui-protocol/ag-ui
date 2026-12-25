@@ -1,15 +1,16 @@
 package com.agui.community.spring.server.core.jackson;
 
-import com.fasterxml.jackson.annotation.JsonSubTypes;
-import com.fasterxml.jackson.annotation.JsonSubTypes.Type;
-import com.fasterxml.jackson.annotation.JsonTypeInfo;
+import com.agui.community.core.interrupt.CancelledOutcome;
 import com.agui.community.core.interrupt.InterruptOutcome;
 import com.agui.community.core.interrupt.SuccessOutcome;
+import com.fasterxml.jackson.annotation.JsonSubTypes.Type;
+import com.fasterxml.jackson.annotation.JsonSubTypes;
+import com.fasterxml.jackson.annotation.JsonTypeInfo;
 
 /**
  * Jackson mix-in that maps the {@link com.agui.community.core.interrupt.RunOutcome}
  * sealed hierarchy to its {@code type} discriminator on the wire
- * ({@code "success"} / {@code "interrupt"}), matching
+ * ({@code "success"} / {@code "interrupt"} / {@code "cancelled"}), matching
  * {@link com.agui.community.core.interrupt.OutcomeType}. Applied to {@code RunOutcome}
  * via {@code ObjectMapper#addMixIn} so the {@code core} module stays free of Jackson
  * annotations.
@@ -20,6 +21,7 @@ import com.agui.community.core.interrupt.SuccessOutcome;
  */
 @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, include = JsonTypeInfo.As.PROPERTY, property = "type")
 @JsonSubTypes({
+        @Type(value = CancelledOutcome.class, name = "cancelled"),
         @Type(value = SuccessOutcome.class, name = "success"),
         @Type(value = InterruptOutcome.class, name = "interrupt"),
 })

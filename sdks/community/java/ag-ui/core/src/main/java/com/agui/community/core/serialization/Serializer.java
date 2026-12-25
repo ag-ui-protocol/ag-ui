@@ -21,6 +21,23 @@ import java.util.List;
 public interface Serializer {
 
     /**
+     * Parses plain JSON values. Objects are insertion-ordered string-keyed maps,
+     * arrays are lists and explicit nulls remain present, including inside maps.
+     */
+    default Object parseTree(String json) {
+        return deserialize(json, Object.class);
+    }
+
+    /**
+     * Binds a checked tree without scalar coercion. A number in a string field
+     * or a string in a numeric field must fail with SerializationException.
+     * Preserve open objects, including metadata and JSON Patch extensions.
+     */
+    default <T> T bind(Object tree, Class<T> type) {
+        return deserialize(serialize(tree), type);
+    }
+
+    /**
      * Serializes the given value to its JSON representation.
      *
      * @param value the value to serialize

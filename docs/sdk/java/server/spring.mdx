@@ -35,7 +35,8 @@ class AgentConfig {
         return input -> JdkFlowAdapter.publisherToFlowPublisher(Flux.defer(() -> {
             String messageId = java.util.UUID.randomUUID().toString();
             return Flux.just(
-                    new RunStartedEvent(input.threadId(), input.runId()),
+                    new RunStartedEvent(input.threadId(), input.runId(), input.parentRunId(),
+                            null, null, null, com.agui.community.core.Protocol.PROTOCOL_VERSION),
                     new TextMessageStartEvent(messageId, Role.ASSISTANT),
                     new TextMessageContentEvent(messageId, "Hello from Spring!"),
                     new TextMessageEndEvent(messageId),

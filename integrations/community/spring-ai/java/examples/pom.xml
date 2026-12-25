@@ -9,9 +9,8 @@
       (apps/dojo/src/agents.ts). Not published.
 
       The ag-ui-spring-* versions match the in-repo SDK (sdks/community/java/spring).
-      The Dojo prep step (apps/dojo/scripts/prep-dojo-everything.js) runs
-      `mvn install` on that reactor first, so the lane runs against the SDK in this
-      checkout. Without that step, Maven fetches the same versions from Maven Central.
+      The Dojo prep step (apps/dojo/scripts/prep-dojo-everything.js) installs the
+      Java SDK, then the Spring modules from this checkout before packaging this server.
     -->
     <parent>
         <groupId>org.springframework.boot</groupId>

@@ -27,6 +27,7 @@ on:
       - "sdks/python/**"
       - "sdks/typescript/**"
       - "sdks/dotnet/**"
+      - "sdks/community/java/ag-ui/**"
       - "sdks/community/java/spring/**"
   pull_request:
     branches: [main]
@@ -40,6 +41,7 @@ on:
       - "sdks/python/**"
       - "sdks/typescript/**"
       - "sdks/dotnet/**"
+      - "sdks/community/java/ag-ui/**"
       - "sdks/community/java/spring/**"
 
 permissions:
@@ -516,6 +518,7 @@ jobs:
           distribution: "temurin"
           cache: maven
           cache-dependency-path: |
+            sdks/community/java/ag-ui/**/pom.xml
             sdks/community/java/spring/**/pom.xml
             integrations/community/spring-ai/java/examples/pom.xml
 

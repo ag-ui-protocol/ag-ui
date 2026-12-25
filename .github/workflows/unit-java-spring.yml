@@ -4,14 +4,14 @@ on:
   push:
     branches: [main]
     paths:
-      - "sdks/community/java/spring/**"
+      - "sdks/community/java/**"
       - ".github/workflows/unit-java-spring.yml"
       - "scripts/release/release.config.json"
       - "scripts/release/verify-maven-artifacts.py"
   pull_request:
     branches: [main]
     paths:
-      - "sdks/community/java/spring/**"
+      - "sdks/community/java/**"
       - ".github/workflows/unit-java-spring.yml"
       - "scripts/release/release.config.json"
       - "scripts/release/verify-maven-artifacts.py"
@@ -34,16 +34,16 @@ jobs:
         with:
           persist-credentials: false
 
-      # JDK 17 matches the Spring reactor's maven.compiler.release (the modules
-      # pin to Java 17). The ag-ui core/client/server dependencies resolve from
-      # Maven Central, so this build is independent of the ag-ui reactor and
-      # fork-safe (fork PRs can't write to the base repo cache).
       - name: Set up JDK 17
         uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad  # v6.1.0
         with:
           java-version: "17"
           distribution: "temurin"
           cache: maven
+
+      - name: Install the SDK under test
+        working-directory: sdks/community/java/ag-ui
+        run: mvn -B -Dmaven.test.skip=true install
 
       - name: Run tests and build release artifacts
         working-directory: sdks/community/java/spring
@@ -95,5 +95,5 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: java-spring-surefire-reports
-          path: sdks/community/java/spring/**/target/surefire-reports/
+          path: sdks/community/java/**/target/surefire-reports/
           retention-days: 7

@@ -43,6 +43,26 @@
     ]
   },
   "expectOverrides": {
+    "java": {
+      "intentional": "Check the delivered payload before reduction. Later events can overwrite individual values.",
+      "eventPaths": {
+        "1.metadata": {
+          "a": 1,
+          "b": 1,
+          "trace": [
+            "one",
+            "two"
+          ]
+        },
+        "2.metadata": {
+          "b": 2,
+          "c": 3,
+          "trace": [
+            "three"
+          ]
+        }
+      }
+    },
     "dotnet": {
       "intentional": "Message metadata is a wire-level field in .NET: TEXT_MESSAGE_START and TEXT_MESSAGE_END yield no ChatResponseUpdate, so there is no merged metadata on the conversation surface to test last-write-wins against. Deliberate and documented in docs/concepts/metadata.mdx.",
       "messages": [

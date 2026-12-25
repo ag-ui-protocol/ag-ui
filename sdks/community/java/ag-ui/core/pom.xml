@@ -23,5 +23,38 @@
             <version>2.21.7</version>
             <scope>test</scope>
         </dependency>
+        <dependency>
+            <groupId>com.networknt</groupId>
+            <artifactId>json-schema-validator</artifactId>
+            <version>2.0.8</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
+
+    <!-- Exercise the actual wire adapter without a runtime dependency or a
+         cycle between the independently published SDK and Spring reactors. -->
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>default-testCompile</id>
+                        <configuration>
+                            <compileSourceRoots>
+                                <compileSourceRoot>${project.basedir}/src/test/java</compileSourceRoot>
+                                <compileSourceRoot>${project.basedir}/../../spring/spring-boot/spring-server-core/src/main/java</compileSourceRoot>
+                            </compileSourceRoots>
+                            <testIncludes>
+                                <testInclude>com/agui/community/core/**/*.java</testInclude>
+                                <testInclude>**/JacksonSerializer.java</testInclude>
+                                <testInclude>**/jackson/*.java</testInclude>
+                            </testIncludes>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
 </project>

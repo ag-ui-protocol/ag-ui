@@ -1,5 +1,6 @@
 package com.agui.community.core.event;
 
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -11,10 +12,18 @@ import java.util.Objects;
  * @param code a machine-readable error code, or {@code null} (optional)
  * @param timestamp the creation time in epoch milliseconds, or {@code null} (optional)
  * @param rawEvent the original provider event, or {@code null} (optional)
+ * @param metadata open application metadata, or null when omitted
  * @see <a href="https://docs.ag-ui.com/concepts/events">AG-UI Events</a>
  */
 public record SubagentErrorEvent(String subagentRunId, String message, String code,
-                                 Long timestamp, Object rawEvent) implements Event {
+                                 Long timestamp, Object rawEvent,
+                                 Map<String, Object> metadata) implements Event {
+
+    /** Retains the previous constructor for callers omitting metadata. */
+    public SubagentErrorEvent(String subagentRunId, String message, String code,
+                              Long timestamp, Object rawEvent) {
+        this(subagentRunId, message, code, timestamp, rawEvent, null);
+    }
 
     public SubagentErrorEvent {
         Objects.requireNonNull(subagentRunId, "subagentRunId must not be null");
