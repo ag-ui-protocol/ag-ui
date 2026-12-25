@@ -261,6 +261,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Reconstruct valid incremental JSON across multi-argument, nested JSONPath
+  (`$.a.b`, `$.items[0].qty`), non-string scalar (`bool`, `number`, `null`),
+  empty-container (`[]`, `{}`), out-of-order array index, and final-chunk
+  `partial_args` + `will_continue=False` streams in
+  `EventTranslator._translate_streaming_function_call`, and match completed
+  streamed calls one-for-one in FIFO order so parallel same-name confirmed
+  calls are not suppressed (#3748).
 - A client tool result now resumes the agent on ADK 2.12 when the client's
   history does not include the assistant message with the tool call (#3103).
   The `FunctionResponse` was named `"unknown"`, and ADK 2.12 re-dispatches a

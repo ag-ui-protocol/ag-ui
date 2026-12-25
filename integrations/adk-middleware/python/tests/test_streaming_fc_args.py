@@ -546,3 +546,338 @@ async def test_streaming_fc_deferred_end_for_stream_tool_call():
 
     # TOOL_CALL_END should NOT be emitted (deferred)
     assert "TOOL_CALL_END" not in types
+
+
+# ============================================================================
+# Real google.genai PartialArg + ADK StreamingResponseAggregator tests
+# ============================================================================
+
+
+@pytest.mark.asyncio
+async def test_streaming_fc_nested_paths_primitives_containers_and_final_chunk_args():
+    """Nested JSONPaths, bool/number/null scalars, empty containers, and final-chunk partial_args reconstruct valid JSON matching ADK."""
+    from google.adk.events import Event
+    from google.adk.utils.streaming_utils import StreamingResponseAggregator
+    from google.genai import types
+
+    chunks = [
+        types.GenerateContentResponse(
+            candidates=[
+                types.Candidate(
+                    content=types.Content(
+                        role="model",
+                        parts=[
+                            types.Part(
+                                function_call=types.FunctionCall(
+                                    name="submit_order",
+                                    will_continue=True,
+                                    partial_args=[
+                                        types.PartialArg(
+                                            json_path="$.customer.name",
+                                            string_value="Ali",
+                                            will_continue=True,
+                                        )
+                                    ],
+                                )
+                            )
+                        ],
+                    )
+                )
+            ]
+        ),
+        types.GenerateContentResponse(
+            candidates=[
+                types.Candidate(
+                    content=types.Content(
+                        role="model",
+                        parts=[
+                            types.Part(
+                                function_call=types.FunctionCall(
+                                    will_continue=True,
+                                    partial_args=[
+                                        types.PartialArg(
+                                            json_path="$.customer.name",
+                                            string_value="ce",
+                                            will_continue=False,
+                                        ),
+                                        types.PartialArg(json_path="$.items[0].qty", number_value=0),
+                                        types.PartialArg(json_path="$.rush", bool_value=False),
+                                        types.PartialArg(json_path="$.tags[]"),
+                                        types.PartialArg(json_path="$.meta{}"),
+                                    ],
+                                )
+                            )
+                        ],
+                    )
+                )
+            ]
+        ),
+        types.GenerateContentResponse(
+            candidates=[
+                types.Candidate(
+                    content=types.Content(
+                        role="model",
+                        parts=[
+                            types.Part(
+                                function_call=types.FunctionCall(
+                                    will_continue=False,
+                                    partial_args=[
+                                        types.PartialArg(json_path="$.coupon", null_value="NULL_VALUE"),
+                                        types.PartialArg(
+                                            json_path="$.note",
+                                            string_value="leave at door",
+                                            will_continue=False,
+                                        ),
+                                    ],
+                                )
+                            )
+                        ],
+                    ),
+                    finish_reason=types.FinishReason.STOP,
+                )
+            ]
+        ),
+    ]
+
+    agg = StreamingResponseAggregator()
+    adk_events = []
+    for ch in chunks:
+        async for resp in agg.process_response(ch):
+            adk_events.append(Event(author="agent", content=resp.content, partial=bool(resp.partial)))
+    final_resp = agg.close()
+    if final_resp:
+        adk_events.append(Event(author="agent", content=final_resp.content, partial=False))
+
+    expected_args = {
+        "customer": {"name": "Alice"},
+        "items": [{"qty": 0}],
+        "rush": False,
+        "tags": [],
+        "meta": {},
+        "coupon": None,
+        "note": "leave at door",
+    }
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    agui_events = []
+    for ev in adk_events:
+        agui_events.extend(await _collect_events(translator, ev))
+
+    types_out = _event_types(agui_events)
+    assert types_out.count("TOOL_CALL_START") == 1
+    assert types_out.count("TOOL_CALL_END") == 1
+    concatenated = "".join(
+        e.delta for e in agui_events if "TOOL_CALL_ARGS" in str(e.type)
+    )
+    assert json.loads(concatenated) == expected_args
+
+
+@pytest.mark.asyncio
+async def test_streaming_fc_out_of_order_sparse_array_indices():
+    """Out-of-order array indices ($.items[1] before $.items[0]) hold back unset slots until filled."""
+    from google.adk.events import Event
+    from google.genai import types
+
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    ev1 = Event(
+        author="agent",
+        partial=True,
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        name="batch_op",
+                        will_continue=True,
+                        partial_args=[
+                            types.PartialArg(
+                                json_path="$.items[1]",
+                                string_value="second",
+                                will_continue=False,
+                            )
+                        ],
+                    )
+                )
+            ],
+        ),
+    )
+    ev2 = Event(
+        author="agent",
+        partial=True,
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        will_continue=False,
+                        partial_args=[
+                            types.PartialArg(
+                                json_path="$.items[0]",
+                                string_value="first",
+                                will_continue=False,
+                            )
+                        ],
+                    )
+                )
+            ],
+        ),
+    )
+
+    events = await _collect_events(translator, ev1)
+    events += await _collect_events(translator, ev2)
+    concatenated = "".join(e.delta for e in events if "TOOL_CALL_ARGS" in str(e.type))
+    assert json.loads(concatenated) == {"items": ["first", "second"]}
+
+
+@pytest.mark.asyncio
+async def test_streaming_fc_sparse_array_multichunk_string_before_unset_slot():
+    """Multi-chunk string at an index ahead of an unset slot keeps its quote open across continuations."""
+    from google.adk.events import Event
+    from google.genai import types
+
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    frames = [
+        types.FunctionCall(
+            name="batch_op",
+            will_continue=True,
+            partial_args=[
+                types.PartialArg(json_path="$.items[2]", string_value="third", will_continue=False)
+            ],
+        ),
+        types.FunctionCall(
+            will_continue=True,
+            partial_args=[
+                types.PartialArg(json_path="$.items[0]", string_value="fir", will_continue=True)
+            ],
+        ),
+        types.FunctionCall(
+            will_continue=True,
+            partial_args=[
+                types.PartialArg(json_path="$.items[0]", string_value="st", will_continue=False)
+            ],
+        ),
+        types.FunctionCall(
+            will_continue=False,
+            partial_args=[
+                types.PartialArg(json_path="$.items[1]", string_value="second", will_continue=False)
+            ],
+        ),
+    ]
+    events = []
+    for fc in frames:
+        ev = Event(
+            author="agent",
+            partial=True,
+            content=types.Content(role="model", parts=[types.Part(function_call=fc)]),
+        )
+        events.extend(await _collect_events(translator, ev))
+
+    concatenated = "".join(e.delta for e in events if "TOOL_CALL_ARGS" in str(e.type))
+    assert json.loads(concatenated) == {"items": ["first", "second", "third"]}
+
+
+@pytest.mark.asyncio
+async def test_streaming_fc_same_name_parallel_confirmed_call_not_swallowed():
+    """One streamed call suppresses only one matching confirmed call, preserving a second same-name call."""
+    from google.adk.events import Event
+    from google.genai import types
+
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    stream_start = Event(
+        author="agent",
+        partial=True,
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        id="adk-s1",
+                        name="lookup",
+                        will_continue=True,
+                        partial_args=[
+                            types.PartialArg(json_path="$.q", string_value="alpha", will_continue=False)
+                        ],
+                    )
+                )
+            ],
+        ),
+    )
+    stream_end = Event(
+        author="agent",
+        partial=True,
+        content=types.Content(
+            role="model",
+            parts=[types.Part(function_call=types.FunctionCall(id="adk-s1-end", will_continue=False))],
+        ),
+    )
+    confirmed = Event(
+        author="agent",
+        partial=False,
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(function_call=types.FunctionCall(id="conf-1", name="lookup", args={"q": "alpha"})),
+                types.Part(function_call=types.FunctionCall(id="conf-2", name="lookup", args={"q": "beta"})),
+            ],
+        ),
+    )
+
+    all_events = []
+    for src in (stream_start, stream_end, confirmed):
+        all_events.extend(await _collect_events(translator, src))
+
+    starts = [e for e in all_events if "TOOL_CALL_START" in str(e.type)]
+    assert len(starts) == 2
+    assert translator._confirmed_to_streaming_id["conf-1"] == starts[0].tool_call_id
+    assert "conf-2" not in translator._confirmed_to_streaming_id
+
+
+@pytest.mark.asyncio
+async def test_streaming_fc_unicode_keys_and_literal_sentinel_like_strings():
+    """Unicode property names ($.café) and arbitrary user strings are preserved verbatim."""
+    from google.adk.events import Event
+    from google.genai import types
+
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    ev1 = Event(
+        author="agent",
+        partial=True,
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        name="search_menu",
+                        will_continue=True,
+                        partial_args=[
+                            types.PartialArg(
+                                json_path="$.café",
+                                string_value="crème",
+                                will_continue=False,
+                            ),
+                            types.PartialArg(
+                                json_path="$.q",
+                                string_value="__agui_unset_fc_array_slot__",
+                                will_continue=False,
+                            ),
+                        ],
+                    )
+                )
+            ],
+        ),
+    )
+    ev2 = Event(
+        author="agent",
+        partial=True,
+        content=types.Content(
+            role="model",
+            parts=[types.Part(function_call=types.FunctionCall(will_continue=False))],
+        ),
+    )
+
+    events = await _collect_events(translator, ev1)
+    events += await _collect_events(translator, ev2)
+    concatenated = "".join(e.delta for e in events if "TOOL_CALL_ARGS" in str(e.type))
+    assert json.loads(concatenated) == {
+        "café": "crème",
+        "q": "__agui_unset_fc_array_slot__",
+    }

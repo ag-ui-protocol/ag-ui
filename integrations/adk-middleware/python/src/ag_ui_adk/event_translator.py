@@ -25,6 +25,7 @@ from ag_ui.core import (
     Interrupt,
 )
 import json
+import re
 from google.adk.events import Event as ADKEvent
 
 from .config import PredictStateMapping, normalize_predict_state
@@ -393,8 +394,14 @@ class EventTranslator:
         self._streaming_fc_open_paths: List[str] = []
         # JSON paths that have already had their key prefix emitted.
         self._streaming_fc_started_paths: set[str] = set()
+        # Reconstructed nested argument object and monotonic emitted JSON prefix.
+        self._streaming_fc_args: Dict[str, Any] = {}
+        self._streaming_fc_emitted_json: str = ""
         # Tool names that were fully streamed (for suppressing final aggregated event).
         self._completed_streaming_fc_names: set[str] = set()
+        # FIFO queue of completed (tool_name, streaming_fc_id) pairs so each
+        # streamed call suppresses and remaps at most one confirmed call.
+        self._completed_streaming_fc_queue: List[tuple[str, str]] = []
         # Last completed streaming FC name/id — used for one-shot suppression of
         # the next confirmed event with this name, then cleared.
         self._last_completed_streaming_fc_name: Optional[str] = None
@@ -513,21 +520,32 @@ class EventTranslator:
                     # and tool calls already emitted by ClientProxyTool
                     all_lro_ids = lro_ids | set(self.long_running_tool_ids)
 
-                    non_lro_calls = [
-                        fc for fc in function_calls
-                        if getattr(fc, 'id', None) not in all_lro_ids
-                        and getattr(fc, 'id', None) not in self._client_emitted_tool_call_ids
-                        and getattr(fc, 'name', None) not in self._client_tool_names
-                        and getattr(fc, 'name', None) != self._last_completed_streaming_fc_name
-                    ]
+                    non_lro_calls = []
+                    for fc in function_calls:
+                        fc_id = getattr(fc, 'id', None)
+                        fc_name = getattr(fc, 'name', None)
+                        if (
+                            fc_id in all_lro_ids
+                            or fc_id in self._client_emitted_tool_call_ids
+                            or fc_name in self._client_tool_names
+                        ):
+                            continue
+                        matched_idx = next(
+                            (
+                                idx
+                                for idx, (q_name, _) in enumerate(self._completed_streaming_fc_queue)
+                                if q_name == fc_name
+                            ),
+                            None,
+                        )
+                        if matched_idx is not None:
+                            _, streamed_id = self._completed_streaming_fc_queue.pop(matched_idx)
+                            if fc_id and streamed_id:
+                                self._confirmed_to_streaming_id[fc_id] = streamed_id
+                            continue
+                        non_lro_calls.append(fc)
 
-                    # Map confirmed FC ids to streaming FC ids for result remapping
-                    if self._last_completed_streaming_fc_name:
-                        for fc in function_calls:
-                            fc_name = getattr(fc, 'name', None)
-                            fc_id = getattr(fc, 'id', None)
-                            if fc_name == self._last_completed_streaming_fc_name and fc_id and self._last_completed_streaming_fc_id:
-                                self._confirmed_to_streaming_id[fc_id] = self._last_completed_streaming_fc_id
+                    if not self._completed_streaming_fc_queue:
                         self._last_completed_streaming_fc_name = None
                         self._last_completed_streaming_fc_id = None
 
@@ -1248,12 +1266,14 @@ class EventTranslator:
         partial_args = getattr(func_call, 'partial_args', None)
         will_continue = getattr(func_call, 'will_continue', None)
 
-        # --- First chunk: has name + will_continue ---
-        if tool_name and will_continue and self._active_streaming_fc_id is None:
+        # --- First chunk: has name + (will_continue or partial_args) ---
+        if tool_name and (will_continue or partial_args) and self._active_streaming_fc_id is None:
             self._active_streaming_fc_id = str(uuid.uuid4())
             self._active_streaming_fc_name = tool_name
             self._streaming_fc_open_paths = []
             self._streaming_fc_started_paths = set()
+            self._streaming_fc_args = {}
+            self._streaming_fc_emitted_json = ""
 
             # Close any active text message stream before tool calls
             async for event in self.force_close_streaming_message():
@@ -1290,47 +1310,79 @@ class EventTranslator:
 
         tool_call_id = self._active_streaming_fc_id
 
-        # --- Continuation chunks: emit partial_args as TOOL_CALL_ARGS deltas ---
+        # --- Continuation chunks: update JSONPath tree & emit safe monotonic JSON deltas ---
         if partial_args:
             for partial_arg in partial_args:
+                raw_path = getattr(partial_arg, 'json_path', None) or ''
+                if not raw_path:
+                    continue
+
                 string_value = getattr(partial_arg, 'string_value', None)
-                if string_value is None:
-                    continue
-                json_path = getattr(partial_arg, 'json_path', None) or ''
+                bool_value = getattr(partial_arg, 'bool_value', None)
+                number_value = getattr(partial_arg, 'number_value', None)
+                null_value = getattr(partial_arg, 'null_value', None)
 
-                if json_path and json_path not in self._streaming_fc_started_paths:
-                    # First occurrence of this json_path: emit JSON key prefix
-                    key = json_path.lstrip('$.')
-                    # Build opening: {"key": "escaped_start...
-                    # We use json.dumps for proper key quoting, then append escaped value
-                    escaped_value = json.dumps(string_value)[1:-1]  # strip wrapping quotes
-                    delta = '{' + json.dumps(key) + ': "' + escaped_value
-                    self._streaming_fc_started_paths.add(json_path)
-                    self._streaming_fc_open_paths.append(json_path)
-                elif string_value:
-                    # Continuation: just the escaped string fragment
-                    delta = json.dumps(string_value)[1:-1]  # strip wrapping quotes
+                has_str = isinstance(string_value, str)
+                has_bool = isinstance(bool_value, bool)
+                has_num = isinstance(number_value, (int, float)) and not isinstance(number_value, bool)
+                has_null = str(getattr(null_value, 'value', null_value)) == 'NULL_VALUE'
+
+                empty_container = None
+                target_path = raw_path
+                if not (has_str or has_bool or has_num or has_null):
+                    if raw_path.endswith('[]'):
+                        target_path, empty_container = raw_path[:-2], []
+                    elif raw_path.endswith('{}'):
+                        target_path, empty_container = raw_path[:-2], {}
+                    else:
+                        continue
+
+                parsed_path = _parse_fc_json_path(target_path)
+                if not parsed_path:
+                    continue
+
+                if empty_container is not None:
+                    _set_fc_json_path(self._streaming_fc_args, parsed_path, empty_container)
+                elif has_str:
+                    _set_fc_json_path(
+                        self._streaming_fc_args,
+                        parsed_path,
+                        string_value,
+                        append_str=target_path in self._streaming_fc_started_paths,
+                    )
                 else:
-                    continue
+                    scalar_val = bool_value if has_bool else (number_value if has_num else None)
+                    _set_fc_json_path(self._streaming_fc_args, parsed_path, scalar_val)
 
-                if delta:
+                self._streaming_fc_started_paths.add(target_path)
+                safe_prefix = _committed_fc_json_prefix(self._streaming_fc_args, parsed_path)
+                if (
+                    len(safe_prefix) > len(self._streaming_fc_emitted_json)
+                    and safe_prefix.startswith(self._streaming_fc_emitted_json)
+                ):
+                    delta = safe_prefix[len(self._streaming_fc_emitted_json):]
+                    self._streaming_fc_emitted_json = safe_prefix
                     yield ToolCallArgsEvent(
                         type=EventType.TOOL_CALL_ARGS,
                         tool_call_id=tool_call_id,
                         delta=delta,
                     )
 
-        # --- End marker: no partial_args, will_continue is None/False ---
-        if not partial_args and not will_continue:
+        # --- End of stream: will_continue is False/None (even if partial_args was on this final chunk) ---
+        if not will_continue:
             resolved_name = self._active_streaming_fc_name
 
-            # Close any open JSON paths with closing quote + brace
-            if self._streaming_fc_open_paths:
-                yield ToolCallArgsEvent(
-                    type=EventType.TOOL_CALL_ARGS,
-                    tool_call_id=tool_call_id,
-                    delta='"}',
-                )
+            if self._streaming_fc_args or self._streaming_fc_emitted_json:
+                clean_args = _replace_unset_fc_slots(self._streaming_fc_args)
+                final_json = json.dumps(clean_args, ensure_ascii=False)
+                if final_json.startswith(self._streaming_fc_emitted_json):
+                    closing_delta = final_json[len(self._streaming_fc_emitted_json):]
+                    if closing_delta:
+                        yield ToolCallArgsEvent(
+                            type=EventType.TOOL_CALL_ARGS,
+                            tool_call_id=tool_call_id,
+                            delta=closing_delta,
+                        )
 
             # Determine if TOOL_CALL_END should be deferred (streaming LRO)
             should_defer_end = (
@@ -1344,9 +1396,10 @@ class EventTranslator:
                     tool_call_id=tool_call_id,
                 )
 
-            # Record completion for duplicate suppression
+            # Record completion for one-shot duplicate suppression & ID remapping
             if resolved_name:
                 self._completed_streaming_fc_names.add(resolved_name)
+                self._completed_streaming_fc_queue.append((resolved_name, tool_call_id))
                 self._last_completed_streaming_fc_name = resolved_name
                 self._last_completed_streaming_fc_id = tool_call_id
 
@@ -1357,6 +1410,8 @@ class EventTranslator:
             self._active_streaming_fc_name = None
             self._streaming_fc_open_paths = []
             self._streaming_fc_started_paths = set()
+            self._streaming_fc_args = {}
+            self._streaming_fc_emitted_json = ""
 
     async def _translate_function_response(
         self,
@@ -1508,11 +1563,142 @@ class EventTranslator:
         self._active_streaming_fc_name = None
         self._streaming_fc_open_paths.clear()
         self._streaming_fc_started_paths.clear()
+        self._streaming_fc_args.clear()
+        self._streaming_fc_emitted_json = ""
         self._completed_streaming_fc_names.clear()
+        self._completed_streaming_fc_queue.clear()
         self._last_completed_streaming_fc_name = None
         self._last_completed_streaming_fc_id = None
         self._confirmed_to_streaming_id.clear()
         logger.debug("Reset EventTranslator state (including streaming, thinking, and streaming FC state)")
+
+
+_UNSET_FC_ARRAY_SLOT = object()
+_FC_JSON_PATH_RE = re.compile(
+    r"""(?:\.|^)(?:([^\.\[\]'"]+)|\[['"]([^'"]+)['"]\])|\[(\d+)\]"""
+)
+
+
+def _parse_fc_json_path(json_path: str) -> List[Any]:
+    path = json_path[2:] if json_path.startswith("$.") else json_path.lstrip("$")
+    if not path:
+        return []
+    tokens: List[Any] = []
+    pos = 0
+    for m in _FC_JSON_PATH_RE.finditer(path):
+        if m.start() != pos:
+            return []
+        pos = m.end()
+        if m.group(1) is not None:
+            tokens.append(m.group(1))
+        elif m.group(2) is not None:
+            tokens.append(m.group(2))
+        elif m.group(3) is not None:
+            tokens.append(int(m.group(3)))
+    return tokens if pos == len(path) else []
+
+
+def _set_fc_json_path(
+    target: Any,
+    parsed_path: List[Any],
+    value: Any,
+    *,
+    append_str: bool = False,
+) -> None:
+    cur = target
+    for idx, part in enumerate(parsed_path[:-1]):
+        nxt = parsed_path[idx + 1]
+        if isinstance(part, str):
+            if not isinstance(cur, dict):
+                return
+            if part not in cur or cur[part] is _UNSET_FC_ARRAY_SLOT:
+                cur[part] = [] if isinstance(nxt, int) else {}
+            cur = cur[part]
+        elif isinstance(part, int):
+            if not isinstance(cur, list) or part < 0 or part > 10000:
+                return
+            while len(cur) <= part:
+                cur.append(_UNSET_FC_ARRAY_SLOT)
+            if cur[part] is _UNSET_FC_ARRAY_SLOT or cur[part] is None:
+                cur[part] = [] if isinstance(nxt, int) else {}
+            cur = cur[part]
+
+    last = parsed_path[-1]
+    if isinstance(last, str) and isinstance(cur, dict):
+        if append_str and isinstance(cur.get(last), str) and isinstance(value, str):
+            cur[last] = cur[last] + value
+        else:
+            cur[last] = value
+    elif isinstance(last, int) and isinstance(cur, list) and 0 <= last <= 10000:
+        while len(cur) <= last:
+            cur.append(_UNSET_FC_ARRAY_SLOT)
+        if append_str and isinstance(cur[last], str) and isinstance(value, str):
+            cur[last] = cur[last] + value
+        else:
+            cur[last] = value
+
+
+def _replace_unset_fc_slots(node: Any) -> Any:
+    if node is _UNSET_FC_ARRAY_SLOT:
+        return None
+    if isinstance(node, list):
+        return [_replace_unset_fc_slots(x) for x in node]
+    if isinstance(node, dict):
+        return {k: _replace_unset_fc_slots(v) for k, v in node.items()}
+    return node
+
+
+def _serialize_until_unset_fc_slot(
+    node: Any,
+    active_path: List[Any],
+    depth: int = 0,
+) -> tuple[str, bool]:
+    if node is _UNSET_FC_ARRAY_SLOT:
+        return "", True
+    if active_path and depth == len(active_path):
+        if isinstance(node, str):
+            return json.dumps(node, ensure_ascii=False)[:-1], True
+        return json.dumps(node, ensure_ascii=False), True
+    if isinstance(node, dict):
+        parts = ["{"]
+        for idx, (k, v) in enumerate(node.items()):
+            prefix = ", " if idx > 0 else ""
+            key_json = json.dumps(k, ensure_ascii=False) + ": "
+            on_active = depth < len(active_path) and active_path[depth] == k
+            val_json, halted = _serialize_until_unset_fc_slot(
+                v,
+                active_path if on_active else [],
+                depth + 1 if on_active else 0,
+            )
+            parts.append(prefix + key_json + val_json)
+            if halted:
+                return "".join(parts), True
+        parts.append("}")
+        return "".join(parts), False
+    if isinstance(node, list):
+        parts = ["["]
+        for idx, item in enumerate(node):
+            prefix = ", " if idx > 0 else ""
+            if item is _UNSET_FC_ARRAY_SLOT:
+                parts.append(prefix)
+                return "".join(parts), True
+            on_active = depth < len(active_path) and active_path[depth] == idx
+            item_json, halted = _serialize_until_unset_fc_slot(
+                item,
+                active_path if on_active else [],
+                depth + 1 if on_active else 0,
+            )
+            parts.append(prefix + item_json)
+            if halted:
+                return "".join(parts), True
+        parts.append("]")
+        return "".join(parts), False
+    return json.dumps(node, ensure_ascii=False), False
+
+
+def _committed_fc_json_prefix(tree: Dict[str, Any], active_path: List[Any]) -> str:
+    raw, _ = _serialize_until_unset_fc_slot(tree, active_path, 0)
+    return raw
 
 
 def _translate_function_calls_to_tool_calls(function_calls: List[Any]) -> List[ToolCall]:
