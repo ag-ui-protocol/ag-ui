@@ -122,6 +122,14 @@ jobs:
       - name: Verify both zod majors (both module formats)
         run: node sdks/typescript/packages/core/scripts/verify-zod-matrix.mjs
 
+      # @ag-ui/langchain takes zod as the peer `^3.25.67 || ^4.0.0`. The matrix
+      # installs the packed package with zod 3.25.67 and 4, each with
+      # @langchain/core 0.3.0, the latest 0.3 and 1, without --legacy-peer-deps,
+      # and checks that bindTools still sees the tool schema and that the
+      # package resolves the application's zod.
+      - name: Verify @ag-ui/langchain under both zod majors
+        run: node integrations/langchain/typescript/scripts/verify-zod-matrix.mjs
+
   # The lane above runs against the SDK version the lockfile pins. The
   # aws-strands package declares an open-ended `@strands-agents/sdk` peer, and
   # consumers install it prebuilt, so they can be running a newer SDK than the
