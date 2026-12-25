@@ -22,8 +22,9 @@ import (
 // persists across Run calls (the same model instance is reused), which lets a single
 // test drive a multi-turn loop and an interrupt->resume cycle.
 type scriptedModel struct {
-	mu    sync.Mutex
-	turns [][]*schema.Message
+	mu       sync.Mutex
+	turns    [][]*schema.Message
+	onStream func([]*schema.Message)
 }
 
 func (m *scriptedModel) next() []*schema.Message {
@@ -41,7 +42,10 @@ func (m *scriptedModel) Generate(_ context.Context, _ []*schema.Message, _ ...mo
 	return schema.ConcatMessages(m.next())
 }
 
-func (m *scriptedModel) Stream(_ context.Context, _ []*schema.Message, _ ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+func (m *scriptedModel) Stream(_ context.Context, messages []*schema.Message, _ ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	if m.onStream != nil {
+		m.onStream(messages)
+	}
 	chunks := m.next()
 	sr, sw := schema.Pipe[*schema.Message](len(chunks) + 1)
 	go func() {
@@ -220,13 +224,13 @@ func TestStreamTurnConcurrentSharedModel(t *testing.T) {
 			var buf bytes.Buffer
 			w := bufio.NewWriter(&buf)
 			emit := NewEmitter(context.Background(), w, sse.NewSSEWriter(), "t", "r", nil)
-			msg, err := streamTurn(context.Background(), emit, shared, nil, false)
+			turn, err := streamTurn(context.Background(), emit, shared, nil, false)
 			if err != nil {
 				t.Errorf("streamTurn: %v", err)
 				return
 			}
-			if msg.Content != "hello" {
-				t.Errorf("content = %q, want hello", msg.Content)
+			if turn.Assistant.Content != "hello" {
+				t.Errorf("content = %q, want hello", turn.Assistant.Content)
 			}
 		}()
 	}
