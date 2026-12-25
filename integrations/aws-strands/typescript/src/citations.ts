@@ -22,7 +22,7 @@
  * reader to discover.
  */
 
-import { DEFAULT_LOGGER, type Logger } from "./logger";
+import { SILENT_LOGGER, type Logger } from "./logger";
 
 /**
  * Metadata key carrying the citation list on an assistant message.
@@ -348,7 +348,7 @@ function normalizeCitation(
  */
 export function copyCitationMetadata(
   metadata: Record<string, AguiCitation[]> | undefined,
-  log: Logger = DEFAULT_LOGGER,
+  log: Logger = SILENT_LOGGER,
 ): Record<string, AguiCitation[]> | undefined {
   if (metadata === undefined) return undefined;
   const copied = jsonRoundTrip(metadata);
@@ -378,7 +378,7 @@ export class CitationAccumulator {
   private unpublished = false;
   private offset = 0;
 
-  constructor(private readonly log: Logger = DEFAULT_LOGGER) {}
+  constructor(private readonly log: Logger = SILENT_LOGGER) {}
 
   /**
    * Record text emitted for the open message.
@@ -511,7 +511,7 @@ export class CitationAccumulator {
 export function discardOrphanCitations(
   citations: CitationAccumulator,
   context: string | undefined,
-  log: Logger,
+  log: Logger = SILENT_LOGGER,
 ): void {
   const dropped = citations.size;
   citations.take();

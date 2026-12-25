@@ -29,7 +29,10 @@ import { z } from "zod";
 
 const root = join(__dirname, "..", "..");
 const readme = readFileSync(join(root, "README.md"), "utf8");
-const source = readFileSync(join(root, "src", "agent.ts"), "utf8");
+const source = [
+  readFileSync(join(root, "src", "agent.ts"), "utf8"),
+  readFileSync(join(root, "src", "event-mapping.ts"), "utf8"),
+].join("\n");
 
 describe("README claims that the code has to back", () => {
   it("names only error codes the adapter actually emits", () => {

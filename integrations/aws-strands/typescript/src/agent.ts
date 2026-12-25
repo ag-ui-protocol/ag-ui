@@ -20,13 +20,11 @@ import {
   type AgentResult as StrandsAgentResult,
   type AgentStreamEvent,
   type ContentBlock,
-  type Interrupt as StrandsInterrupt,
   type JSONValue,
   type Plugin,
 } from "@strands-agents/sdk";
 import {
   EventType,
-  aggregateTokenUsage,
   type AssistantMessage as AguiAssistantMessage,
   type BaseEvent,
   type Interrupt as AguiInterrupt,
@@ -36,8 +34,6 @@ import {
   type TokenUsage,
   type ToolCall as AguiToolCall,
   type ToolMessage as AguiToolMessage,
-  type UserMessage as AguiUserMessage,
-  PROTOCOL_VERSION,
 } from "@ag-ui/core";
 import { InterruptSchema as AguiInterruptSchema } from "@ag-ui/core/schemas";
 
@@ -55,7 +51,6 @@ import {
   citationMetadata,
   copyCitationMetadata,
   discardOrphanCitations,
-  jsonRoundTrip,
 } from "./citations";
 import { isProxyTool, syncProxyTools } from "./client-proxy-tool";
 import {
@@ -113,11 +108,52 @@ import {
   tokenUsageFromStrandsUsage,
   type StrandsModelIdentity,
 } from "./token-usage";
+import { encodeBase64 } from "./pure-utils";
+import {
+  ABNORMAL_STOP_REASONS,
+  FrontendToolIdentityError,
+  INTERRUPT_CANCELLED,
+  RAW_SKIPPED_EVENT_KINDS,
+  TOOL_APPROVAL_NAME_PREFIX,
+  _ForeignFault,
+  _errorMessage,
+  _errorName,
+  _resolveToolUseId as resolveToolUseIdPure,
+  _terminalErrorCode,
+  _trackedByNativeId,
+  approvalReasonFields,
+  buildAgentStoppedEvent as _agentStopped,
+  buildRunErrorEvent as _runError,
+  buildRunStartedEvent as _runStarted,
+  buildRunUsageField as _runUsage,
+  buildSnapshotMessages as buildSnapshotMessagesPure,
+  buildStateSnapshotPayload as _stateSnapshotPayload,
+  collapseToChunkEvents,
+  drainPendingToolCalls as _drainPendingToolCalls,
+  extractToolResultData,
+  formatStepName as _stepName,
+  getStrandsEventKind as getEventKind,
+  isAssembledContentBlock,
+  isPlainStateObject as _isPlainStateObject,
+  isToolApprovalInterrupt,
+  plainObject,
+  sanitizeRawEvent,
+  serializeToolResultData as _serializeToolResultData,
+  strandsInterruptToAgui,
+  toolApprovalResponseSchema,
+  unwrapStrandsEvent,
+  type BuildSnapshotMessagesOptions,
+  type ResolveToolUseIdArgs as PureResolveToolUseIdArgs,
+} from "./event-mapping";
 
-// `_buildToolResultContent` lives in ./utils so reconciliation can build the
-// same content without importing this module, which would be a cycle. This
-// stays its established import path.
-export { _buildToolResultContent };
+// `_buildToolResultContent` lives in ./pure-utils (re-exported via ./utils) so
+// reconciliation can build the same content without importing this module,
+// which would be a cycle. This stays its established import path.
+export {
+  _buildToolResultContent,
+  INTERRUPT_CANCELLED,
+  FrontendToolIdentityError,
+};
 
 const LOG_PREFIX = "[@ag-ui/aws-strands]";
 
@@ -168,46 +204,6 @@ const FRONTEND_HALT_TURN_TEXT = "Awaiting the client's tool result.";
 const FORCE_STOP_FALLBACK_MESSAGE = "The Strands agent stopped unexpectedly.";
 
 /**
- * Abnormal terminal stop reasons, keyed by what the SDK reports and valued with
- * the provider spelling the Python adapter puts on the wire.
- *
- * The TS SDK canonicalises provider stop reasons to camelCase (see
- * `dist/src/models/bedrock.js`, which maps Bedrock's `content_filtered` to
- * `contentFiltered`); Python forwards the provider spelling untouched. The
- * hint event carries Python's spelling from both bridges so a client matches
- * one value, not one per language. `StopReason` widens to `string`, so a model
- * that hands the provider value straight through is keyed here too.
- *
- * A `Map` and not an object literal, because the key arrives from the provider:
- * an object literal answers `toString` / `constructor` / `valueOf` /
- * `__proto__` off `Object.prototype`, and an inherited function passes a
- * truthiness guard and puts a `stop_reason` that is not a stop reason on the
- * wire.
- *
- * `maxTokens` stays keyed so this is a literal mirror of Python's tuple, which
- * lists `max_tokens`. The entry is dead on both bridges for the same reason:
- * the layer under the adapter raises before a token-limit truncation can reach
- * a terminal result (`MaxTokensError` from `Model.streamAggregated` here,
- * `MaxTokensReachedException` from `event_loop` there).
- *
- * Any reason absent from the table carries no hint. That covers the normal
- * `endTurn` and `toolUse`, the other stops Python's tuple has no entry for
- * (`cancelled`, `stopSequence`, `interrupt` and `modelContextWindowExceeded`,
- * the last of which Python's own `StopReason` does not spell at all) and a
- * provider value forwarded untranslated such as Anthropic's `refusal`.
- * Mirroring runs one way: where Python has no counterpart value, this stays
- * silent rather than inventing one.
- */
-const ABNORMAL_STOP_REASONS = new Map<string, string>([
-  ["maxTokens", "max_tokens"],
-  ["max_tokens", "max_tokens"],
-  ["guardrailIntervened", "guardrail_intervened"],
-  ["guardrail_intervened", "guardrail_intervened"],
-  ["contentFiltered", "content_filtered"],
-  ["content_filtered", "content_filtered"],
-]);
-
-/**
  * SDK error names that must not be reported as a forced stop, keyed by
  * `Error.name`.
  *
@@ -248,27 +244,6 @@ const STREAM_ERROR_BYPASS_NAMES = new Set<string>([
   "MaxTokensError",
   "StructuredOutputError",
 ]);
-
-/**
- * `Error.name` when the thrown value carries a string one, else `undefined`.
- *
- * Total for every thrown value, for the same reason `_forceStopMessage` is.
- * Inside `ForcedStop.record` it runs before anything is latched, so a throw
- * escaping here would leave the outer handler reporting a provider failure as
- * `ADAPTER_BUG`; it also runs inside `_isFrontendHaltSentinel`, where a throw
- * would do the same from the frontend-halt window. Reading `name` can itself
- * throw, from a getter that raises or from a `Proxy` whose `get` trap does. A
- * name that cannot be read is treated as an absent one, which is the reading a
- * value carrying no name already gets.
- */
-function _errorName(e: unknown): string | undefined {
-  try {
-    const name = (e as { name?: unknown } | null | undefined)?.name;
-    return typeof name === "string" ? name : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 /**
  * True when the thrown value carries a `cause`.
@@ -351,25 +326,6 @@ function _isFrontendHaltSentinel(e: unknown): boolean {
   const name = _errorName(e);
   if (name !== "ModelError" && name !== "Error") return false;
   return !_carriesCause(e);
-}
-
-/**
- * The `stepName` for a node's STEP_STARTED / STEP_FINISHED pair.
- *
- * One function because the two events must spell it identically for a frontend
- * to pair them (events.mdx §StepFinished), and both run paths emit both.
- */
-function _stepName(ev: { nodeId?: string; nodeType?: string }): string {
-  return `${ev.nodeType ?? "agent"}:${ev.nodeId ?? "unknown"}`;
-}
-
-/** Hint event for a non-normal stop. Same name and payload shape as Python. */
-function _agentStopped(stopReason: string): BaseEvent {
-  return {
-    type: EventType.CUSTOM,
-    name: "AgentStopped",
-    value: { stop_reason: stopReason },
-  } as BaseEvent;
 }
 
 /**
@@ -524,77 +480,6 @@ class ForcedStop {
  *
  * Everything else falls through to a RAW event.
  */
-const RAW_SKIPPED_EVENT_KINDS = new Set<string>([
-  // 1. Lifecycle / plumbing brackets.
-  "initializedEvent",
-  "beforeInvocationEvent",
-  "afterInvocationEvent",
-  "beforeModelCallEvent",
-  "afterModelCallEvent",
-  "beforeToolsEvent",
-  "afterToolsEvent",
-  "beforeToolCallEvent",
-  "modelMessageStartEvent",
-  "modelMessageStopEvent",
-  // 2. Payloads already represented by a mapped AG-UI event.
-  "agentResultEvent",
-  "modelMessageEvent",
-  "toolResultEvent",
-  "messageAddedEvent",
-]);
-
-/**
- * Context keys Strands hangs off its events that are never model output.
- *
- * `agent` is a live `LocalAgent` — system prompt, full message history, model
- * configuration — and `invocationState` transitively holds the same. Hook events
- * define a `toJSON()` that drops both, but the model-layer events that reach the
- * RAW fallback after unwrapping (`modelMetadataEvent` and friends) do not, so
- * the keys are stripped by name rather than trusted to `toJSON()`.
- *
- * Mirrors `_RAW_INVOCATION_STATE_KEYS` in the Python adapter.
- */
-const RAW_STRIPPED_EVENT_KEYS = new Set<string>([
-  "agent",
-  "invocationState",
-  "requestState",
-]);
-
-/**
- * Reduce a Strands event to a JSON-safe RAW payload, or `undefined` to drop it.
- *
- * Two passes, both mandatory:
- *  1. Drop the context keys above, so no agent internals reach a client.
- *  2. Round-trip through JSON, so what we emit is plain data an in-process
- *     consumer cannot follow back to a live object.
- *
- * Anything that will not serialize is dropped rather than coerced. Coercing
- * unserializable values to strings is precisely how an agent's internals would
- * end up on the wire, so it is never an option here.
- */
-function sanitizeRawEvent(event: unknown): unknown | undefined {
-  if (!event || typeof event !== "object") return undefined;
-
-  const payload: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(event as Record<string, unknown>)) {
-    if (RAW_STRIPPED_EVENT_KEYS.has(key)) continue;
-    payload[key] = value;
-  }
-  if (Object.keys(payload).length === 0) return undefined;
-
-  try {
-    const serialized = JSON.stringify(payload);
-    if (serialized === undefined) return undefined;
-    const decoded = JSON.parse(serialized) as Record<string, unknown>;
-    // A nested `toJSON()` could reintroduce a stripped key; strip once more on
-    // the decoded, plain-data copy.
-    for (const key of RAW_STRIPPED_EVENT_KEYS) delete decoded[key];
-    return decoded;
-  } catch {
-    return undefined;
-  }
-}
-
 /**
  * Structural interface for a Strands multi-agent orchestrator (Graph/Swarm).
  * TypeScript-only: the Python SDK currently has no orchestrator equivalent.
@@ -965,11 +850,6 @@ function _continuationResultLine(
   return `${name} executed successfully with no return value.`;
 }
 
-/** Return ``value`` if it is a non-empty string, else a fresh UUID. */
-function _coerceId(value: unknown): string {
-  return typeof value === "string" && value.length > 0 ? value : uuid();
-}
-
 /**
  * Human-readable description of what the busy guard is protecting.
  *
@@ -982,86 +862,6 @@ function _coerceId(value: unknown): string {
  */
 function _busyScope(threadId: string): string {
   return `thread "${threadId}"`;
-}
-
-/** Extract a human-readable message from an unknown error. */
-function _errorMessage(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
-
-/**
- * A failure this adapter reports but did not cause.
- *
- * `TypeError` and `ReferenceError` are what a defect in this adapter's own
- * code throws, which is why the terminal-error classifier reads them as
- * `ADAPTER_BUG`. They are also what an integrator's tool throws, and what
- * `JSON.stringify` throws over a value from outside this adapter. Throwing
- * this instead at the places that know the fault came from outside keeps
- * `ADAPTER_BUG` pointing at code the maintainer of this adapter can fix.
- *
- * It carries the original failure's message so the wire text is unchanged, and
- * the original value as `cause` so the stack still names the real origin. A
- * `prefix` is how a caller adds its own framing without replacing either.
- * Python's `_ForeignFault` is the same arm.
- *
- * Constructing one is total. Deriving the message is a call into arbitrary
- * code (`_errorMessage` reads `message` off the thrown value, which a getter
- * or a `Proxy` trap can define), and a wrapper that throws while wrapping
- * hands the classifier the very `TypeError` it was built to suppress.
- */
-class _ForeignFault extends Error {
-  constructor(cause: unknown, prefix?: string) {
-    const text = _safeErrorMessage(cause);
-    super(prefix ? `${prefix}: ${text}` : text);
-    this.name = "ForeignFault";
-    this.cause = cause;
-  }
-}
-
-/**
- * `_errorMessage` that cannot itself throw.
- *
- * A value whose text cannot be read falls back to its name, which is what
- * Python's `_exception_text` falls back to, and to a constant when there is no
- * readable name either.
- */
-function _safeErrorMessage(e: unknown): string {
-  try {
-    return _errorMessage(e);
-  } catch {
-    return _errorName(e) ?? "Unknown error";
-  }
-}
-
-/**
- * The RUN_ERROR code for a failure that escaped a run loop.
- *
- * `FRONTEND_TOOL_IDENTITY_ERROR` is claimed first and on identity alone: a
- * frontend call this bridge cannot correlate through Strands' native tool-use
- * id is neither a fault from outside nor a defect here, and the exception
- * carries the sentence the client reads. Only what gets past it is classified
- * by type below.
- *
- * `ADAPTER_BUG` says the fault is in this adapter and sends the developer
- * reading it here rather than to the provider or the SDK, so it is claimed
- * only for the types a code defect throws AND only when nothing upstream has
- * established that the fault came from elsewhere. A `_ForeignFault` is that
- * establishment: the orchestrator's stream boundary and the tool-result
- * serializer throw it for failures this adapter merely reported.
- *
- * The claim is still made on type alone, so it is a claim and not a proof.
- * Adapter code that runs inside the Strands call (a registered hook, a proxy
- * tool) throws from where the SDK does and so is never reported as this
- * adapter's defect either, which is the direction that costs a developer a
- * wrong-looking code rather than a wrong place to look.
- */
-function _terminalErrorCode(e: unknown): string {
-  if (e instanceof FrontendToolIdentityError) {
-    return "FRONTEND_TOOL_IDENTITY_ERROR";
-  }
-  return e instanceof TypeError || e instanceof ReferenceError
-    ? "ADAPTER_BUG"
-    : "STRANDS_ERROR";
 }
 
 /**
@@ -1095,53 +895,6 @@ async function* _foreignStreamFaults<T>(
     if (next.done) return;
     yield next.value;
   }
-}
-
-/**
- * Serialize a tool result for the AG-UI string field.
- *
- * The value comes from an integrator's tool, and `JSON.stringify` throws a
- * `TypeError` over two shapes a tool can hold without noticing: a `BigInt`,
- * and a structure that refers back to itself. Both are that tool's contract to
- * fix rather than a defect here, which is what the terminal-error classifier
- * would otherwise read them as. Python's `_serialize_tool_result_data` is the
- * same arm over `json.dumps`.
- */
-function _serializeToolResultData(resultData: unknown): string {
-  if (resultData == null) return "";
-  try {
-    return JSON.stringify(resultData);
-  } catch (e) {
-    throw new _ForeignFault(e, "Tool result is not JSON serializable");
-  }
-}
-
-/**
- * The initial STATE_SNAPSHOT payload, or `undefined` for no snapshot.
- *
- * AG-UI types `state` as any value, so a client is free to send something that
- * is not a keyed object. Only a keyed object can carry the `messages` key the
- * frontend manages separately and does not want echoed back, which is what the
- * filter is for; an array taken through the same filter reaches the wire as an
- * index-keyed object nobody asked for, and a scalar reaches it as a snapshot
- * that is not an object at all. Neither is a payload this event has carried
- * before, so a non-object gets no snapshot. Python's
- * `_state_snapshot_payload` is the same arm.
- */
-function _stateSnapshotPayload(
-  state: unknown,
-): Record<string, unknown> | undefined {
-  if (!_isPlainStateObject(state)) return undefined;
-  const snapshot: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(state as Record<string, unknown>)) {
-    if (k !== "messages") snapshot[k] = v;
-  }
-  return snapshot;
-}
-
-/** Whether a client-supplied `state` is a keyed object rather than a value. */
-function _isPlainStateObject(state: unknown): boolean {
-  return state !== null && typeof state === "object" && !Array.isArray(state);
 }
 
 /**
@@ -1299,88 +1052,6 @@ function _legacyResumeResponse(entry: ResumeEntry): unknown {
  * Reserved means reserved: an interrupt raised anywhere else under this prefix
  * is classified, schema-checked and answered as an approval.
  */
-const TOOL_APPROVAL_NAME_PREFIX = "ag_ui:tool_call:";
-
-/**
- * The shape a paused `context.interrupt()` is answered with when the client
- * cancels (`ResumeEntry.status === "cancelled"`) rather than resolving, so a
- * generic tool can treat the pause as a denial.
- *
- * Compare by value, not by identity: every answer is a fresh copy, so that a
- * tool mutating what it received cannot poison later cancellations. Frozen for
- * the same reason. A cancelled tool approval is answered `{ approved: false }`
- * instead, which is the denial its own hook reads.
- */
-export const INTERRUPT_CANCELLED = Object.freeze({ cancelled: true } as const);
-
-/**
- * The response contract advertised for a tool-approval interrupt.
- *
- * Single source for both the schema published on the AG-UI `Interrupt` and the
- * resume-payload validation, so a resume can still be checked when the AG-UI
- * bookkeeping did not survive a process restart.
- */
-function toolApprovalResponseSchema(): Record<string, unknown> {
-  return {
-    type: "object",
-    properties: { approved: { type: "boolean" } },
-    required: ["approved"],
-  };
-}
-
-/**
- * True when a native Strands interrupt came from the approval hook.
- *
- * The reserved name prefix is the whole test. It also decides whether a resume
- * is answered raw or wrapped, so it deliberately does not additionally require
- * the reason: an approval whose reason did not survive a restart still has to
- * be answered in the shape its own hook reads.
- */
-function isToolApprovalInterrupt(interrupt: unknown): boolean {
-  const name = (interrupt as { name?: unknown } | null)?.name;
-  return typeof name === "string" && name.startsWith(TOOL_APPROVAL_NAME_PREFIX);
-}
-
-/** A frontend call cannot be correlated through Strands' native ID. */
-export class FrontendToolIdentityError extends Error {
-  constructor(message: string) {
-    super(message);
-    // Without this, name-based inspection reports the base "Error".
-    this.name = "FrontendToolIdentityError";
-  }
-}
-
-function _missingFrontendToolIdentityError(
-  toolName: string,
-): FrontendToolIdentityError {
-  return new FrontendToolIdentityError(
-    `Frontend tool '${toolName}' requires a non-empty, unique native ` +
-      "toolUseId from Strands. Upgrade the Strands model provider or use " +
-      "one that supplies stable tool-use IDs.",
-  );
-}
-
-function _duplicateFrontendToolIdentityError(
-  nativeToolUseId: string,
-): FrontendToolIdentityError {
-  return new FrontendToolIdentityError(
-    "Frontend tools require a non-empty, unique native toolUseId for each " +
-      `call, but Strands reused '${nativeToolUseId}'. Upgrade the Strands ` +
-      "model provider or avoid parallel frontend calls with that provider.",
-  );
-}
-
-function _reusedFrontendToolIdentityError(
-  nativeToolUseId: string,
-): FrontendToolIdentityError {
-  return new FrontendToolIdentityError(
-    "Frontend tools require a transcript-unique native toolUseId, but " +
-      `Strands reused '${nativeToolUseId}' from prior thread history. ` +
-      "Upgrade the Strands model provider or use one that supplies stable " +
-      "tool-use IDs.",
-  );
-}
-
 /**
  * Every `toolUse` an assistant message carries, as `(id, name)` pairs.
  *
@@ -1474,223 +1145,27 @@ function _nativeAssistantToolCallIds(agent: unknown): Set<string> {
  * The map is keyed by the AG-UI id, which for a backend call can differ from
  * Strands' own, so the native id has to be searched for rather than looked up.
  */
-function _trackedByNativeId(
-  seen: Map<string, SeenToolCall>,
-  strandsToolId: string,
-): SeenToolCall | undefined {
-  for (const data of seen.values()) {
-    if (data.strandsToolId === strandsToolId) return data;
-  }
-  return undefined;
-}
-
-interface ResolveToolUseIdArgs {
-  seen: Map<string, SeenToolCall>;
-  /** Tool name, reported when Strands supplies no usable native id. */
-  toolName: string;
-  /** Exactly what Strands supplied; frontend identity is asserted on this. */
-  nativeToolUseId: string | undefined;
-  /** Id a BACKEND tool falls back to when Strands supplied none. */
-  fallbackToolUseId: string;
-  isFrontendTool: boolean;
-  /** Native ids already in this thread's history, before this run streamed. */
-  priorToolCallIds: ReadonlySet<string>;
-  /** Called once, when a new frontend call is admitted under its native id. */
-  onNewFrontendCall: (toolUseId: string) => void;
-  /**
-   * True for the assembled `ToolUseBlock` re-delivering a call already tracked
-   * under this native id, so a closed envelope on that id is the same call
-   * rather than a reused one. Must be false for every other assembled sighting:
-   * a provider emitting no deltas at all reaches this branch with genuinely new
-   * calls, and a second sighting under an id already spent is a real reuse.
-   */
-  isAssembledRedelivery?: boolean;
+function _resolveToolUseId(
+  args: Omit<PureResolveToolUseIdArgs, "generateId">,
+): string {
+  return resolveToolUseIdPure({ ...args, generateId: uuid });
 }
 
 /**
- * Resolve the AG-UI-side tool call id from an incoming Strands tool use.
+ * Convert `RunAgentInput.messages` to AG-UI message objects.
  *
- * - If we've already seen this Strands tool (by internal id), reuse the
- *   existing AG-UI id so every envelope event carries the same id.
- * - Frontend tools carry Strands' native identity onto the wire, so the id the
- *   client answers under is the id Strands persisted the placeholder
- *   `toolResult` against. A separate id here leaves that placeholder unfindable
- *   on a later run, and so uncorrectable.
- * - Backend tools reuse Strands' own id so result lookup works.
- *
- * @throws FrontendToolIdentityError when a frontend call has no usable native
- * id, because a wire id that names nothing in the persisted history is worse
- * than refusing the call.
+ * Delegates to the shared pure implementation in `./event-mapping`, defaulting
+ * missing IDs to `crypto.randomUUID()` for backwards compatibility on the main
+ * package entry.
  */
-function _resolveToolUseId(args: ResolveToolUseIdArgs): string {
-  const {
-    seen,
-    toolName,
-    nativeToolUseId,
-    fallbackToolUseId,
-    isFrontendTool,
-    priorToolCallIds,
-    onNewFrontendCall,
-    isAssembledRedelivery = false,
-  } = args;
-  const strandsToolId = nativeToolUseId ?? fallbackToolUseId;
-
-  // A cumulative update for a call already in flight, before cross-call
-  // uniqueness applies. A frontend entry whose envelope already closed is not
-  // one of those: it is a second call landing on a reused id.
-  let existingEntry: string | undefined;
-  let endedFrontendEntry = false;
-  for (const [tid, data] of seen) {
-    if (data.strandsToolId !== strandsToolId) continue;
-    if (isFrontendTool && data.endEmitted && !isAssembledRedelivery) {
-      endedFrontendEntry = true;
-      break;
-    }
-    existingEntry = tid;
-    break;
-  }
-
-  if (isFrontendTool) {
-    if (typeof nativeToolUseId !== "string" || !nativeToolUseId.trim()) {
-      throw _missingFrontendToolIdentityError(toolName);
-    }
-    if (endedFrontendEntry) {
-      throw _duplicateFrontendToolIdentityError(nativeToolUseId);
-    }
-    if (existingEntry === undefined && priorToolCallIds.has(nativeToolUseId)) {
-      throw _reusedFrontendToolIdentityError(nativeToolUseId);
-    }
-  }
-
-  if (existingEntry !== undefined) return existingEntry;
-  if (isFrontendTool) {
-    onNewFrontendCall(nativeToolUseId!);
-    return nativeToolUseId!;
-  }
-  return strandsToolId || uuid();
-}
-
-/**
- * Emit a TOOL_CALL_END for every tracked tool call that started but never
- * ended, so the stream is left with no active tool calls.
- *
- * Parallel tool fan-out (e.g. gpt-4o chaining weather + flights + dice in one
- * turn) can leave sibling calls mid-flight: when a `stopStreamingAfterResult`
- * tool returns first it halts the stream before the other calls reach their
- * `contentBlockStop`/TOOL_CALL_END. Without draining them, the terminal
- * RUN_FINISHED trips the AG-UI client verifier's "tool calls still active"
- * guard (runtimeErrorCode INCOMPLETE_STREAM). Idempotent: flips `endEmitted`
- * so a second drain (or a normal-path call after the events already went out)
- * is a no-op.
- */
-function* _drainPendingToolCalls(
-  seen: Map<string, SeenToolCall>,
-): Generator<BaseEvent> {
-  for (const [toolCallId, entry] of seen) {
-    if (entry.startEmitted && !entry.endEmitted) {
-      entry.endEmitted = true;
-      yield { type: EventType.TOOL_CALL_END, toolCallId } as BaseEvent;
-    }
-  }
-}
-
-/**
- * Convert ``RunAgentInput.messages`` to AG-UI message objects.
- *
- * Used to seed the running ``MessagesSnapshotEvent`` payload so each snapshot
- * carries the full thread history.
- */
-/**
- * The message's own metadata, when it is something the wire can carry.
- *
- * `buildSnapshotMessages` is handed unvalidated objects and coerces every other
- * field it reads, so metadata gets the same treatment: anything that is not a
- * plain object is dropped rather than forwarded.
- */
-function _carriedMetadata(msg: unknown): Record<string, unknown> | undefined {
-  const metadata = (msg as { metadata?: unknown } | null)?.metadata;
-  if (typeof metadata !== "object" || metadata === null) return undefined;
-  if (Array.isArray(metadata)) return undefined;
-  // Copied, not referenced: the rebuilt message is retained and re-emitted in
-  // every later snapshot, so handing back the caller's object would alias the
-  // client's own input into all of them. A value that will not encode is
-  // dropped rather than carried, matching the citation path.
-  return jsonRoundTrip(metadata as Record<string, unknown>);
-}
-
 export function buildSnapshotMessages(
   input_messages: AguiMessage[],
+  options?: BuildSnapshotMessagesOptions,
 ): AguiMessage[] {
-  const out: AguiMessage[] = [];
-  for (const msg of input_messages ?? []) {
-    const role = msg.role;
-    if (role !== "user" && role !== "assistant" && role !== "tool") continue;
-    const msgId = _coerceId((msg as { id?: string }).id);
-    if (role === "user") {
-      const user: AguiUserMessage = {
-        id: msgId,
-        role: "user",
-        content: Array.isArray(msg.content)
-          ? msg.content
-          : _coerceText(msg.content),
-      };
-      const userMetadata = _carriedMetadata(msg);
-      if (userMetadata) user.metadata = userMetadata;
-      out.push(user);
-    } else if (role === "assistant") {
-      const rawToolCalls = (msg as { toolCalls?: AguiToolCall[] }).toolCalls;
-      let toolCalls: AguiToolCall[] | undefined;
-      if (rawToolCalls && rawToolCalls.length > 0) {
-        toolCalls = rawToolCalls.map((tc) => {
-          const fn = tc.function as
-            | { name?: string; arguments?: string }
-            | undefined;
-          return {
-            id: _coerceId(tc.id),
-            type: "function" as const,
-            function: {
-              name: fn?.name ?? "unknown",
-              arguments: fn?.arguments ?? "{}",
-            },
-          };
-        });
-      }
-      const assistant: AguiAssistantMessage = {
-        id: msgId,
-        role: "assistant",
-        content: _coerceText(msg.content),
-      };
-      if (toolCalls) assistant.toolCalls = toolCalls;
-      // Same reason the tool branch below preserves error/encryptedValue: this
-      // is an AG-UI -> AG-UI rebuild of the client's own message, and a
-      // snapshot REPLACES what the client assembled. Dropping metadata here
-      // erases the previous turn's citations the moment turn two starts.
-      const assistantMetadata = _carriedMetadata(msg);
-      if (assistantMetadata) assistant.metadata = assistantMetadata;
-      out.push(assistant);
-    } else {
-      const toolCallId = (msg as { toolCallId?: string }).toolCallId ?? "";
-      const { error, encryptedValue } = msg as {
-        error?: string;
-        encryptedValue?: string;
-      };
-      const tool = {
-        id: msgId,
-        role: "tool",
-        content: _coerceText(msg.content),
-        toolCallId,
-      } as AguiToolMessage;
-      // This is an AG-UI -> AG-UI rebuild of the client's own message, so
-      // preserve its error/encryptedValue on the snapshot echo instead of
-      // silently dropping the client's own fields.
-      if (error !== undefined) tool.error = error;
-      if (encryptedValue !== undefined) tool.encryptedValue = encryptedValue;
-      const toolMetadata = _carriedMetadata(msg);
-      if (toolMetadata) tool.metadata = toolMetadata;
-      out.push(tool);
-    }
-  }
-  return out;
+  return buildSnapshotMessagesPure(input_messages, {
+    ...options,
+    generateId: options?.generateId ?? uuid,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -4237,9 +3712,7 @@ export class StrandsAgent {
                   type: EventType.REASONING_ENCRYPTED_VALUE,
                   subtype: "message",
                   entityId: reasoningMessageId!,
-                  encryptedValue: Buffer.from(delta.redactedContent).toString(
-                    "base64",
-                  ),
+                  encryptedValue: encodeBase64(delta.redactedContent),
                 };
               }
               continue;
@@ -4730,52 +4203,13 @@ export class StrandsAgent {
             // malformed tools. A void tool call (returns undefined/null) is
             // legitimate — emit an empty TOOL_CALL_RESULT so the UI still
             // renders a result card.
-            let resultData: unknown = null;
-            const fallbackResultData: unknown[] = [];
-            let matchedTextResult = false;
-            const contentBlocks = hookEvent.result?.content;
-            if (Array.isArray(contentBlocks)) {
-              for (const cb of contentBlocks) {
-                if (cb instanceof TextBlock) {
-                  matchedTextResult = true;
-                  try {
-                    resultData = JSON.parse(cb.text);
-                  } catch {
-                    try {
-                      resultData = JSON.parse(cb.text.replace(/'/g, '"'));
-                    } catch (e) {
-                      this._log.warn(
-                        `${LOG_PREFIX} tool result JSON parse failed for ${toolName}; using raw text`,
-                        e,
-                      );
-                      resultData = cb.text;
-                    }
-                  }
-                  break;
-                }
-                const maybeJson = (cb as unknown as { json?: unknown }).json;
-                if (maybeJson !== undefined) {
-                  fallbackResultData.push(maybeJson);
-                  continue;
-                }
-
-                const serializableBlock = cb as unknown as {
-                  toJSON?: () => unknown;
-                };
-                fallbackResultData.push(
-                  typeof serializableBlock.toJSON === "function"
-                    ? serializableBlock.toJSON()
-                    : cb,
-                );
-              }
-            }
-
-            if (!matchedTextResult && fallbackResultData.length > 0) {
-              resultData =
-                fallbackResultData.length === 1
-                  ? fallbackResultData[0]
-                  : fallbackResultData;
-            }
+            const resultData = extractToolResultData(
+              hookEvent.result?.content,
+              {
+                toolName,
+                logger: this._log,
+              },
+            );
 
             if (!resultToolId) continue;
 
@@ -6077,51 +5511,6 @@ class AsyncMutex {
   }
 }
 
-function _runStarted(input: RunAgentInput): BaseEvent {
-  return {
-    type: EventType.RUN_STARTED,
-    threadId: input.threadId,
-    runId: input.runId,
-    protocolVersion: PROTOCOL_VERSION,
-  };
-}
-
-/**
- * A terminal failure, optionally carrying the usage the run had already
- * accumulated.
- *
- * The counts are real spend whatever the run went on to do with them, so a
- * failure after one or more model calls reports what it used. `usage` is passed
- * only by the sites a model call can precede; everywhere else the default
- * leaves the field off, which is what tells a consumer nothing was measured
- * rather than that nothing was spent.
- */
-function _runError(
-  message: string,
-  code: string,
-  usage: TokenUsage[] = [],
-): BaseEvent {
-  return {
-    type: EventType.RUN_ERROR,
-    message,
-    code,
-    ..._runUsage(usage),
-  };
-}
-
-/**
- * The `usage` field for a terminal event, or nothing at all.
- *
- * Aggregated per `(provider, model)` through the published shared helper rather
- * than a local sum, so every AG-UI producer groups identically. An empty result
- * omits the field: `[]` and a zeroed entry both read as a measured zero, and
- * "not measured" has to stay distinguishable from "measured as nothing".
- */
-function _runUsage(entries: TokenUsage[]): { usage?: TokenUsage[] } {
-  const aggregated = aggregateTokenUsage(entries);
-  return aggregated.length > 0 ? { usage: aggregated } : {};
-}
-
 /**
  * Remove the assistant turn `AfterToolsEvent.endTurn` appended for a frontend
  * halt, identified by the exact content the adapter asked for so no other
@@ -6527,333 +5916,6 @@ function persistInterruptBookkeeping(
     log?.warn(
       `${LOG_PREFIX} Failed to persist interrupt bookkeeping to strandsAgent.appState: ${_errorMessage(e)}`,
     );
-  }
-}
-
-/** Strands `Interrupt` → AG-UI `Interrupt`. */
-function strandsInterruptToAgui(
-  interrupt: StrandsInterrupt,
-  log?: Logger,
-): AguiInterrupt {
-  const reasonRaw = interrupt.reason;
-  // Only interrupts raised by our own interruptOnCall hook (identified by
-  // the "ag_ui:tool_call:" name prefix it always uses) are tool-call
-  // approvals with the {tool_call, tool_name, tool_input, tool_use_id}
-  // reason shape. Any other interrupt — e.g. one a user's own tool or hook
-  // raises directly via event.interrupt() for a generic human-in-the-loop
-  // purpose — must stay generic: preserve its native name/reason payload
-  // rather than guessing tool-approval semantics out of an unrelated
-  // object.
-  if (!isToolApprovalInterrupt(interrupt)) {
-    const out: AguiInterrupt = {
-      id: interrupt.id,
-      reason: interrupt.name ?? "interrupt",
-    };
-    if (reasonRaw !== undefined && reasonRaw !== null) {
-      out.metadata = { reason: reasonRaw };
-    }
-    return out;
-  }
-
-  // An approval carries the same keys on both bridges, so a client renders one
-  // the same way whichever language served it: a message, the response schema,
-  // and tool_name / tool_input / strandsName in metadata are always present,
-  // standing in the same defaults as the Python adapter. Two keys are
-  // conditional: toolCallId, which an approval raised without a native tool use
-  // has none of, and reason, added below only when nothing else carried it.
-  const { toolName, toolInput } = approvalReasonFields(reasonRaw, log);
-  const out: AguiInterrupt = {
-    id: interrupt.id,
-    reason: "tool_call",
-    message: `Approve call to ${toolName}?`,
-    responseSchema: toolApprovalResponseSchema(),
-    metadata: {
-      tool_name: toolName,
-      tool_input: toolInput,
-      strandsName: interrupt.name,
-    },
-  };
-  // Reported only when it is a usable string, matching the Python adapter,
-  // whose `Interrupt.tool_call_id` rejects anything else outright.
-  const toolUseId = plainObject(reasonRaw).tool_use_id;
-  if (typeof toolUseId === "string" && toolUseId) out.toolCallId = toolUseId;
-  // An approval whose reason carried nothing the three keys above could hold
-  // still publishes that reason, rather than reaching the client as nothing but
-  // the defaults. The test is what was actually extracted, not whether the
-  // reason was empty: a mapping like `{ question: "..." }` has keys and is still
-  // entirely unrepresented by tool_name / tool_input / toolCallId. Detached like
-  // everything else published, since a reason can be an array or a nested object.
-  const carriedNothing =
-    toolName === "unknown" &&
-    Object.keys(toolInput).length === 0 &&
-    out.toolCallId === undefined;
-  if (reasonRaw !== undefined && reasonRaw !== null && carriedNothing) {
-    (out.metadata as Record<string, unknown>).reason = detachedValue(
-      reasonRaw,
-      log,
-    );
-  }
-  return out;
-}
-
-/** `value` as a plain object, or an empty one. */
-function plainObject(value: unknown): Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-/**
- * A detached copy of any JSON-shaped value, at every depth.
- *
- * The object form below is the common case; this one also takes an array, a
- * string or a number, which is what an unusable interrupt reason can be.
- */
-function detachedValue(value: unknown, log?: Logger): unknown {
-  try {
-    return structuredClone(value);
-  } catch (e) {
-    // Saying so matters: the caller published this expecting a copy, and what
-    // it actually got is a handle on the live interrupt reason. Inside its own
-    // `try` because a caller-supplied logger is arbitrary code that can throw,
-    // and a throw escaping here would turn a successfully raised interrupt into
-    // a run error.
-    try {
-      log?.warn(
-        `${LOG_PREFIX} could not detach an interrupt reason for publication; it is shared with the live checkpoint: ${_errorMessage(e)}`,
-      );
-    } catch {
-      // Nothing to do: the value below is still returned either way.
-    }
-    return value;
-  }
-}
-
-/**
- * A detached copy of JSON-shaped data, at every depth.
- *
- * A shallow copy is not enough for anything published to a client: the nested
- * values would still be handles on the live native interrupt's reason. Falls
- * back to a shallow copy for the rare reason carrying something unclonable,
- * which is still better than aliasing the whole object.
- */
-function detachedCopy(
-  value: Record<string, unknown>,
-  log?: Logger,
-): Record<string, unknown> {
-  try {
-    return structuredClone(value);
-  } catch (e) {
-    // A shallow copy still leaves the nested values shared, so this is a
-    // degraded result and not the guarantee the caller asked for. Logged inside
-    // its own `try` for the same reason as above.
-    try {
-      log?.warn(
-        `${LOG_PREFIX} could not fully detach a tool input for publication; its nested values are shared with the live checkpoint: ${_errorMessage(e)}`,
-      );
-    } catch {
-      // Nothing to do: the copy below is still returned either way.
-    }
-    return { ...value };
-  }
-}
-
-/**
- * The tool identity an approval publishes, read out of its native reason.
- *
- * The reason can be missing or malformed, most plausibly because it did not
- * survive a restart, so both fields fall back. The same defaults and the same
- * "is it usable?" tests as the Python adapter, so an approval published from
- * either language reads identically.
- */
-function approvalReasonFields(
-  reasonRaw: unknown,
-  log?: Logger,
-): {
-  toolName: string;
-  toolInput: Record<string, unknown>;
-} {
-  const reason = plainObject(reasonRaw);
-  const name = reason.tool_name;
-  return {
-    toolName: typeof name === "string" && name ? name : "unknown",
-    // Detached at every depth, not merely copied at the top: the published
-    // metadata must not be a handle on the live native interrupt's reason at
-    // ANY level. Same guarantee in Python.
-    toolInput: detachedCopy(plainObject(reason.tool_input), log),
-  };
-}
-
-function getEventKind(event: unknown): string | undefined {
-  if (event && typeof event === "object" && "type" in event) {
-    const t = (event as { type: unknown }).type;
-    return typeof t === "string" ? t : undefined;
-  }
-  return undefined;
-}
-
-/**
- * True if `event` is a `ContentBlockEvent` — an assembled content block.
- *
- * `Agent.stream()` yields one of these for EVERY completed content block: any
- * value from `model.streamAggregated` that is not a `ModelStreamEvent` gets
- * wrapped as `new ContentBlockEvent({ contentBlock })`. A content block is by
- * construction the assembled form of deltas the adapter has *already* streamed
- * — `textBlock` is the finished text of a turn that went out chunk by chunk as
- * `TEXT_MESSAGE_CONTENT`, `reasoningBlock` the finished reasoning that went out
- * as `REASONING_MESSAGE_CONTENT`.
- *
- * The dispatch chain translates only `toolUseBlock`, so with a terminal RAW
- * fallback in place every other block kind would fall through and re-deliver
- * the whole assistant message a second time, immediately after it streamed.
- * That is the same duplication the Python adapter's explicit
- * `ModelMessageEvent` skip prevents.
- *
- * Tested against the real `ContentBlockEvent` / `TextBlock` / `ReasoningBlock`
- * classes rather than object literals — see `raw-content-block.test.ts`.
- *
- * Must be evaluated before `unwrapStrandsEvent`, which discards the wrapper.
- */
-function isAssembledContentBlock(event: unknown): boolean {
-  return getEventKind(event) === "contentBlockEvent";
-}
-
-/**
- * Unwrap wrapper hook events the Strands v1 SDK uses to decorate raw model,
- * content-block, and tool-stream events:
- *   `ModelStreamUpdateEvent → .event`
- *   `ContentBlockEvent → .contentBlock`
- *   `ToolStreamUpdateEvent → .event` (inner `ToolStreamEvent` carries
- *     the per-yield payload a tool's async generator produces)
- * Anything else passes through.
- */
-function unwrapStrandsEvent(event: unknown): unknown {
-  if (!event || typeof event !== "object") return event;
-  const kind = (event as { type?: unknown }).type;
-  if (kind === "modelStreamUpdateEvent" && "event" in event) {
-    return (event as { event: unknown }).event;
-  }
-  if (kind === "toolStreamUpdateEvent" && "event" in event) {
-    return (event as { event: unknown }).event;
-  }
-  if (kind === "contentBlockEvent" && "contentBlock" in event) {
-    return (event as { contentBlock: unknown }).contentBlock;
-  }
-  return event;
-}
-
-/**
- * Transform explicit START/CONTENT/END triples into self-expanding chunk
- * equivalents, driven by `StrandsAgentConfig.emitChunkEvents`.
- *
- * Per `concepts/events.mdx` (TextMessageChunk):
- * - First chunk carries `messageId` (+ optional `role`) — the client
- *   transformer auto-emits `TEXT_MESSAGE_START`.
- * - Each chunk with a `delta` auto-emits `TEXT_MESSAGE_CONTENT`.
- * - `TEXT_MESSAGE_END` is auto-emitted by the client transformer when
- *   ids change or the stream ends, so we drop our explicit END event, but not
- *   its metadata: that rides a final metadata-only chunk, which is how a
- *   trailing citation survives this mode.
- *
- * Same pattern for `TOOL_CALL_*` and `REASONING_MESSAGE_*`.
- */
-async function* collapseToChunkEvents(
-  source: AsyncGenerator<BaseEvent, void, void>,
-): AsyncGenerator<BaseEvent, void, void> {
-  for await (const event of source) {
-    switch (event.type) {
-      case EventType.TEXT_MESSAGE_START: {
-        const e = event as { messageId?: string; role?: string };
-        yield {
-          type: EventType.TEXT_MESSAGE_CHUNK,
-          messageId: e.messageId,
-          role: e.role,
-          ...(event.metadata !== undefined && { metadata: event.metadata }),
-        } as BaseEvent;
-        break;
-      }
-      case EventType.TEXT_MESSAGE_CONTENT: {
-        const e = event as { messageId?: string; delta?: string };
-        yield {
-          type: EventType.TEXT_MESSAGE_CHUNK,
-          messageId: e.messageId,
-          delta: e.delta,
-          // Rebuilding the event drops anything not copied across, and metadata
-          // merges into the message rather than describing the envelope, so it
-          // has to travel. The dropped END below is why a citation arriving
-          // after the last text delta only reaches a chunk-mode client through
-          // the MESSAGES_SNAPSHOT.
-          ...(event.metadata !== undefined && { metadata: event.metadata }),
-        } as BaseEvent;
-        break;
-      }
-      case EventType.TEXT_MESSAGE_END: {
-        // The END itself is dropped: the client transformer closes the message
-        // on its own. Its metadata is not, because a citation that arrives
-        // after the last text delta rides only this event, and the message
-        // snapshot is not always there to carry it: the multi-agent
-        // orchestrator path emits none at all.
-        //
-        // A continuation chunk carrying only metadata is the transform's own
-        // route for this. It synthesizes no START and no delta, and turns into
-        // a zero-delta content event so the value still reaches the reducer.
-        const e = event as { messageId?: string };
-        if (event.metadata !== undefined && e.messageId !== undefined) {
-          yield {
-            type: EventType.TEXT_MESSAGE_CHUNK,
-            messageId: e.messageId,
-            metadata: event.metadata,
-          } as BaseEvent;
-        }
-        break;
-      }
-      case EventType.TOOL_CALL_START: {
-        const e = event as {
-          toolCallId?: string;
-          toolCallName?: string;
-          parentMessageId?: string;
-        };
-        yield {
-          type: EventType.TOOL_CALL_CHUNK,
-          toolCallId: e.toolCallId,
-          toolCallName: e.toolCallName,
-          parentMessageId: e.parentMessageId,
-        } as BaseEvent;
-        break;
-      }
-      case EventType.TOOL_CALL_ARGS: {
-        const e = event as { toolCallId?: string; delta?: string };
-        yield {
-          type: EventType.TOOL_CALL_CHUNK,
-          toolCallId: e.toolCallId,
-          delta: e.delta,
-        } as BaseEvent;
-        break;
-      }
-      case EventType.TOOL_CALL_END:
-        break;
-      case EventType.REASONING_MESSAGE_START: {
-        const e = event as { messageId?: string };
-        yield {
-          type: EventType.REASONING_MESSAGE_CHUNK,
-          messageId: e.messageId,
-        } as BaseEvent;
-        break;
-      }
-      case EventType.REASONING_MESSAGE_CONTENT: {
-        const e = event as { messageId?: string; delta?: string };
-        yield {
-          type: EventType.REASONING_MESSAGE_CHUNK,
-          messageId: e.messageId,
-          delta: e.delta,
-        } as BaseEvent;
-        break;
-      }
-      case EventType.REASONING_MESSAGE_END:
-        break;
-      default:
-        yield event;
-    }
   }
 }
 

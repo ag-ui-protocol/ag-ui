@@ -3,6 +3,7 @@
 import { describe, it, expect } from "vitest";
 import * as pkg from "../index";
 import * as serverPkg from "../server";
+import * as mappingPkg from "../mapping";
 
 describe("public export surface", () => {
   it("main entry exposes the adapter, proxy helpers, content helpers, and context helper", () => {
@@ -42,6 +43,81 @@ describe("public export surface", () => {
     for (const name of expected) {
       expect(serverPkg).toHaveProperty(name);
       expect((serverPkg as Record<string, unknown>)[name]).toBeDefined();
+    }
+  });
+
+  it("mapping subpath exposes the sandbox-safe mapping primitives", () => {
+    const expected = [
+      "StrandsEventMapper",
+      "mapStrandsStream",
+      "buildSnapshotMessages",
+      "buildStateSnapshotPayload",
+      "isPlainStateObject",
+      "buildRunStartedEvent",
+      "buildRunErrorEvent",
+      "buildRunUsageField",
+      "buildAgentStoppedEvent",
+      "formatStepName",
+      "unwrapStrandsEvent",
+      "getStrandsEventKind",
+      "isAssembledContentBlock",
+      "sanitizeRawEvent",
+      "collapseEventToChunk",
+      "collapseToChunkEvents",
+      "extractToolResultData",
+      "serializeToolResultData",
+      "drainPendingToolCalls",
+      "strandsInterruptToAgui",
+      "isToolApprovalInterrupt",
+      "FrontendToolIdentityError",
+      "ABNORMAL_STOP_REASONS",
+      "RAW_SKIPPED_EVENT_KINDS",
+      "RAW_STRIPPED_EVENT_KEYS",
+      "TOOL_APPROVAL_NAME_PREFIX",
+      "INTERRUPT_CANCELLED",
+      "flattenContentToText",
+      "coerceText",
+      "buildToolResultContent",
+      "encodeBase64",
+      "A2UI_STREAM_KEY",
+      "isProxyTool",
+      "CITATIONS_METADATA_KEY",
+      "CitationAccumulator",
+      "citationMetadata",
+      "copyCitationMetadata",
+      "discardOrphanCitations",
+      "jsonRoundTrip",
+      "tokenUsageFromStrandsUsage",
+      "strandsModelIdentity",
+      "buildContextExtras",
+      "predictStateMappingToPayload",
+      "normalizePredictState",
+    ];
+    for (const name of expected) {
+      expect(mappingPkg).toHaveProperty(name);
+      expect((mappingPkg as Record<string, unknown>)[name]).toBeDefined();
+    }
+  });
+
+  it("mapping subpath does NOT expose runtime, I/O, or server helpers", () => {
+    const excluded = [
+      "StrandsAgent",
+      "AWSStrandsAgent",
+      "createStrandsApp",
+      "addStrandsExpressEndpoint",
+      "convertAguiContentToStrands",
+      "buildStrandsSeed",
+      "convertMessagesForStrandsSeed",
+      "createProxyTool",
+      "syncProxyTools",
+      "syncTemplateTools",
+      "getA2UITools",
+      "planA2UIInjection",
+      "DEFAULT_URL_FETCH_POLICY",
+      "UrlFetchPolicyError",
+    ];
+    for (const name of excluded) {
+      expect(mappingPkg).not.toHaveProperty(name);
     }
   });
 
