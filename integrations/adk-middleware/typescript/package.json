@@ -1,6 +1,6 @@
 {
   "name": "@ag-ui/adk",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "description": "AG-UI integration for Google ADK (Agent Development Kit) - thin TypeScript client for ADK-backed AG-UI agents",
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
@@ -32,7 +32,7 @@
   },
   "peerDependencies": {
     "@ag-ui/core": ">=1.0.0",
-    "@ag-ui/client": ">=1.0.0",
+    "@ag-ui/client": ">=1.0.7",
     "rxjs": "7.8.1"
   },
   "dependencies": {

@@ -155,6 +155,10 @@ public:
     RunAgentParams& addTool(const Tool& tool);
     RunAgentParams& addContext(const Context& ctx);
     RunAgentParams& withForwardedProps(const nlohmann::json& props);
+    /// Throws a Validation/ValidationError AgentError, before it copies the
+    /// state, if the state is nested deeper than kMaxJsonDepthLimit (128).
+    /// HttpAgent::runAgent() fails a run whose state is nested deeper than the
+    /// agent's configured limit, with the same error, and sends no request.
     RunAgentParams& withState(const nlohmann::json& s);
     RunAgentParams& addMessage(const Message& msg);
     RunAgentParams& addUserMessage(const std::string& content);

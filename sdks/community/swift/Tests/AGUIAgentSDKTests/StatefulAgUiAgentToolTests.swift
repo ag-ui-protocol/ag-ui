@@ -706,6 +706,95 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual(try json(inputs[1].state), ["mode": "server"])
     }
 
+    // MARK: - Follow-up state: JSON Patch copy budget
+
+    /// `{"a":{}}`: 19 copies of `/a` into itself use 524,287 values of the copy budget and
+    /// leave 524,289 values in the state; a 20th copy fits only in a new budget.
+    private let copySeed = Data(#"{"a":{}}"#.utf8)
+    private let valuesAfter19Copies = 524_289
+
+    /// Copies of `/a` into itself, one per key: each doubles `/a`.
+    private func selfCopies(keys: Range<Int>) -> StateDeltaEvent {
+        let operations = keys.map { #"{"op":"copy","from":"/a","path":"/a/k\#($0)"}"# }
+        return StateDeltaEvent(delta: Data("[\(operations.joined(separator: ","))]".utf8))
+    }
+
+    /// The number of JSON values in `data`, the root included.
+    private func jsonValueCount(_ data: Data) throws -> Int {
+        var count = 0
+        var pending: [Any] = try [JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)]
+        while let value = pending.popLast() {
+            count += 1
+            if let object = value as? [String: Any] {
+                pending.append(contentsOf: object.values)
+            } else if let array = value as? [Any] {
+                pending.append(contentsOf: array)
+            }
+        }
+        return count
+    }
+
+    func test_followUpRun_stateSkipsADeltaWhoseCopiesPassTheBudget() async throws {
+        // Given: the first run sends 21 copies of /a into itself (2^21 values), then a tool call
+        let (agent, transport) = try await makeAgent(
+            scripts: [
+                run("r1", [selfCopies(keys: 0 ..< 21)] + toolCall("c1", "barChart", args: chartArgs)),
+                run("r2", text("a2", "Done.")),
+            ]
+        )
+
+        // When
+        try await drain(agent.sendMessage(message: "Chart", threadId: "t1", state: copySeed, includeSystemPrompt: false))
+
+        // Then: the follow-up carries the message's state without the delta
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 2)
+        XCTAssertEqual(inputs[1].state, copySeed)
+    }
+
+    func test_followUpRuns_shareTheMessagesCopyBudget() async throws {
+        // Given: the first run uses most of the budget, and its follow-up copies once more
+        let (agent, transport) = try await makeAgent(
+            scripts: [
+                run("r1", [selfCopies(keys: 0 ..< 19)] + toolCall("c1", "barChart", args: chartArgs)),
+                run("r2", [selfCopies(keys: 19 ..< 20)] + toolCall("c2", "barChart", args: chartArgs)),
+                run("r3", text("a3", "Done.")),
+            ]
+        )
+
+        // When
+        try await drain(agent.sendMessage(message: "Chart", threadId: "t1", state: copySeed, includeSystemPrompt: false))
+
+        // Then: the follow-up's copy did not fit in the message's budget, so it was skipped
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 3)
+        XCTAssertEqual(try jsonValueCount(inputs[2].state), valuesAfter19Copies)
+    }
+
+    func test_followUpRuns_shareTheAgentStateCopyBudget() async throws {
+        // Given: the agent-wide state takes the same deltas across the first run and its follow-up
+        let (agent, transport) = try await makeAgent(
+            scripts: [
+                run(
+                    "r1",
+                    [StateSnapshotEvent(snapshot: copySeed), selfCopies(keys: 0 ..< 19)]
+                        + toolCall("c1", "barChart", args: chartArgs)
+                ),
+                run("r2", [selfCopies(keys: 19 ..< 20)] + text("a2", "Done.")),
+                run("r3", []),
+            ]
+        )
+        try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+        // When: the next message is sent with the agent-wide state
+        try await drain(agent.chat(message: "Again", threadId: "t1"))
+
+        // Then: the follow-up's copy was skipped there too
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 3)
+        XCTAssertEqual(try jsonValueCount(inputs[2].state), valuesAfter19Copies)
+    }
+
     // MARK: - Parent message
 
     func test_toolCallWithParentMessageId_isAddedToThatRecordedMessage() async throws {

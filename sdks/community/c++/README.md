@@ -34,7 +34,8 @@ The synchronous behavior is implemented using libcurl's blocking I/O. Events are
 - **CMake** (>= 3.10)
 - **C++17 Compiler** (GCC 7+, Clang 5+, MSVC 2017+)
 - **nlohmann_json** (>= 3.2.0) - JSON library
-- **libcurl** - HTTP client library
+- **libcurl** (>= 7.62.0) - HTTP client library. 7.62.0 added the URL API
+  (`curl_url`) that the SDK uses to name the origin of a refused redirect.
 
 ### Test Dependencies (Optional)
 
@@ -126,6 +127,33 @@ int main() {
     return 0;
 }
 ```
+
+### JSON Patch copy budget
+
+The `copy` operations of a run's `STATE_DELTA` and `ACTIVITY_DELTA` patches
+share one budget: together they may write at most 1,000,000 JSON nodes
+(`kMaxCopiedJsonNodesPerRun`) and 16 MiB of estimated serialized size
+(`kMaxCopyBytes`, 16,777,216 bytes). Both are in `core/json_depth.h`. Each
+copy is measured and charged before it is made. The budget starts over only
+when the client starts a run (`HttpAgent::runAgent()`), never on a server event
+such as `RUN_STARTED`.
+
+A patch whose copies do not fit is not applied. On the agent path, the run
+fails with a Parse/ParseJsonError `AgentError` whose message ends with:
+
+- `JSON Patch copy size budget exceeded` (size);
+- `copy operations in this run exceed the budget of 1000000 copied JSON nodes` (nodes).
+
+A budget that is spent stays spent, so every later copy in the run fails too.
+
+`ApplyModule::applyJsonPatch(state, patch)` gives each call a new budget. To
+share one across calls, use the new overload
+`ApplyModule::applyJsonPatch(state, patch, JsonCopyBudget&)` and reset the
+budget to `JsonCopyBudget{}` when you start a run. Both throw a
+State/StatePatchFailed `AgentError` and leave `state` unchanged when a copy
+does not fit. `core/json_depth.h` also adds the public types `JsonCopyBudget`
+(nodes and bytes spent), `JsonCopyLimit` (`None`, `Nodes`, `Bytes`) and
+`JsonCopyCost`, with `measureJsonCopy()` and `chargeJsonCopy()`.
 
 ## Testing
 

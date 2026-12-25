@@ -13,6 +13,16 @@ public enum ClientError: Error {
     /// HTTP error with status code.
     case httpError(statusCode: Int)
 
+    /// The server answered with a redirect (any 3xx), which is never followed.
+    ///
+    /// Following a redirect would re-send the request, with its credential
+    /// headers and, for 307 and 308, its body, to the host the `Location`
+    /// header names. Configure the final URL instead.
+    ///
+    /// `origin` is the scheme, host and port of the request URL. The path and
+    /// query, which can carry credentials, are never included.
+    case redirectRefused(statusCode: Int, origin: String)
+
     /// Network error occurred.
     case networkError(Error)
 
@@ -41,6 +51,9 @@ extension ClientError: LocalizedError {
             return "Received invalid response from server"
         case .httpError(let code):
             return "HTTP error: \(code)"
+        case .redirectRefused(let code, let origin):
+            return "Refused a \(code) redirect from \(origin): "
+                + "redirects are not followed; configure the final URL instead"
         case .networkError(let error):
             return "Network error: \(error.localizedDescription)"
         case .encodingError(let error):
@@ -67,6 +80,8 @@ extension ClientError: Equatable {
             return true
         case (.httpError(let lcode), .httpError(let rcode)):
             return lcode == rcode
+        case (.redirectRefused(let lcode, let lorigin), .redirectRefused(let rcode, let rorigin)):
+            return lcode == rcode && lorigin == rorigin
         case (.streamError(let lmsg), .streamError(let rmsg)):
             return lmsg == rmsg
         case (.networkError(let lerr), .networkError(let rerr)):

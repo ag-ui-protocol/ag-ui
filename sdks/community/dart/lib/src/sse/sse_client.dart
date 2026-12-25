@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:http/http.dart' as http;
 
+import '../internal/redirects.dart';
 import 'backoff_strategy.dart';
 import 'sse_message.dart';
 import 'sse_parser.dart';
@@ -67,6 +68,9 @@ class SseClient {
   }
 
   /// Connect to an SSE endpoint and return a stream of messages.
+  ///
+  /// A redirect (any 3xx) is never followed: the connection attempt fails
+  /// with a `TransportError`, so configure the final URL.
   ///
   /// [url] - The SSE endpoint URL.
   /// [headers] - Optional additional headers to send with the request.
@@ -153,9 +157,11 @@ class SseClient {
         requestHeaders['Last-Event-ID'] = _lastEventId!;
       }
 
-      // Create the request
-      final request = http.Request('GET', url);
-      request.headers.addAll(requestHeaders);
+      // Create the request. No redirect is followed: a 3xx fails the
+      // connection (see refuseRedirect).
+      final request = http.Request('GET', url)
+        ..headers.addAll(requestHeaders)
+        ..followRedirects = false;
 
       // Send the request with optional timeout
       final responseFuture = _httpClient.send(request);
@@ -178,6 +184,7 @@ class SseClient {
         await _discardResponse(response);
         return;
       }
+      await refuseRedirect(response, url);
       _currentResponse = response;
 
       // Check for successful response

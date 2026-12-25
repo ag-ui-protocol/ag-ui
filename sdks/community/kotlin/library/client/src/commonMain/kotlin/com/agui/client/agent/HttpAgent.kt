@@ -7,6 +7,7 @@ import io.ktor.client.plugins.*
 import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.client.plugins.sse.*
 import io.ktor.client.request.*
+import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import kotlinx.coroutines.*
@@ -18,6 +19,11 @@ private val logger = Logger.withTag("HttpAgent")
 /**
  * HTTP-based agent implementation using Ktor client.
  * Extends AbstractAgent to provide HTTP/SSE transport.
+ * The client it creates follows no redirect: a redirect response fails the run with a [RunErrorEvent].
+ *
+ * @param httpClient Client to use instead of one created for this agent. It must not follow
+ *   redirects (`followRedirects = false`): following one re-sends the run request, with
+ *   [HttpAgentConfig.headers] and, on 307 and 308, its body, to the host the `Location` names.
  */
 class HttpAgent(
     private val config: HttpAgentConfig,
@@ -76,7 +82,9 @@ class HttpAgent(
         } catch (e: SSEClientException) {
             // Unwrap SSE exception to get the root cause
             val cause = e.cause
+            val refusedRedirect = refusedRedirectMessage(e.response)
             val (message, code) = when {
+                refusedRedirect != null -> Pair(refusedRedirect, "TRANSPORT_ERROR")
                 cause?.message?.contains("Serializer for class") == true -> {
                     // This usually means the server returned a non-SSE response (404, JSON error, etc.)
                     Pair("Server did not return an SSE stream. Check the endpoint URL is correct and the server supports AG-UI protocol.", "INVALID_RESPONSE")
@@ -151,4 +159,18 @@ class HttpAgent(
         }
         super.dispose()
     }
+}
+
+/**
+ * The error message for [response] if it is a redirect, else null. A browser's fetch with
+ * `redirect: "manual"` reports a redirect as an opaque response with status 0. The message
+ * names only the origin of the request, since its path and query can carry credentials.
+ */
+private fun refusedRedirectMessage(response: HttpResponse?): String? {
+    val status = response?.status?.value ?: return null
+    if (status != 0 && status !in 300..399) return null
+    val url = response.request.url
+    val redirect = if (status == 0) "a redirect" else "a $status redirect"
+    return "Refused $redirect from ${url.protocol.name}://${url.hostWithPortIfSpecified}: " +
+        "redirects are not followed; configure the final URL instead"
 }

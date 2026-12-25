@@ -61,6 +61,16 @@ export interface OmnaraAgentConfig extends AgentConfig {
   projectId: string;
   /** Defaults to hosted Omnara (`https://api.omnara.com/v1`). */
   baseUrl?: string;
+  /**
+   * Declares that the global `fetch` does not follow redirects itself. On
+   * React Native, and wherever the whatwg-fetch polyfill is installed, fetch
+   * ignores `redirect: "manual"`, so the agent refuses to send a request
+   * unless this is true. Set it only after replacing the global `fetch` with
+   * one that returns the 3xx instead of following it (for example, one over a
+   * native HTTP client with redirects turned off); with any other fetch, a
+   * redirect re-sends the API key and the body to the redirect target.
+   */
+  fetchHonorsManualRedirect?: boolean;
   /** Profile id (`aprf_...`) or name. Give exactly one of `profile` and `definition`. */
   profile?: string;
   /** Inline agent definition. Give exactly one of `profile` and `definition`. */

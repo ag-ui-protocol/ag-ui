@@ -189,6 +189,10 @@ public final class StatefulAgUiAgent: Sendable {
     /// This method provides complete control over the message sending process,
     /// including custom state and system prompt inclusion.
     ///
+    /// Each call is one run: the copy operations of its `STATE_DELTA` events, those of its
+    /// follow-up runs included, share one `PatchApplicator.CopyBudget`. A delta that cannot be
+    /// applied, one whose copies do not fit included, leaves the state unchanged.
+    ///
     /// - Parameters:
     ///   - message: The user's message text
     ///   - threadId: The conversation thread ID
@@ -371,6 +375,11 @@ public final class StatefulAgUiAgent: Sendable {
     ) -> AsyncThrowingStream<any AGUIEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
+                // The copy budgets of this sendMessage call, shared by the STATE_DELTA events
+                // of its first run and its follow-up runs: one for the agent-wide state, one
+                // for the state this conversation sends. RUN_STARTED from the server never
+                // starts a new one.
+                var budgets = CopyBudgets()
                 do {
                     var input = firstInput
                     var stream = firstStream
@@ -381,7 +390,7 @@ public final class StatefulAgUiAgent: Sendable {
                         do {
                             outcome = try await self.trackRun(
                                 stream: stream, threadId: threadId, generation: generation,
-                                state: state, continuation: continuation
+                                state: state, copyBudgets: &budgets, continuation: continuation
                             )
                         } catch {
                             // Keep the results of tools that completed, stop collecting this
@@ -432,7 +441,9 @@ public final class StatefulAgUiAgent: Sendable {
     ///
     /// Does not finish `continuation`: the caller may continue with a follow-up run.
     ///
-    /// - Parameter state: The state the run was sent with.
+    /// - Parameters:
+    ///   - state: The state the run was sent with.
+    ///   - copyBudgets: The copy budgets of the `sendMessage` call this run belongs to.
     /// - Returns: The run's outcome: `state` updated by its `STATE_SNAPSHOT` and `STATE_DELTA`
     ///   events, and whether its last run finished successfully.
     private func trackRun(
@@ -440,6 +451,7 @@ public final class StatefulAgUiAgent: Sendable {
         threadId: String,
         generation: Int,
         state: State,
+        copyBudgets: inout CopyBudgets,
         continuation: AsyncThrowingStream<any AGUIEvent, Error>.Continuation
     ) async throws -> RunOutcome {
         var runState = state
@@ -542,10 +554,18 @@ public final class StatefulAgUiAgent: Sendable {
 
             case let delta as StateDeltaEvent:
                 let currentState = await self.stateManager.currentState()
-                if let newState = try? patchApplicator.apply(patch: delta.delta, to: currentState) {
+                if let newState = try? patchApplicator.apply(
+                    patch: delta.delta,
+                    to: currentState,
+                    copyBudget: &copyBudgets.agentState
+                ) {
                     await self.stateManager.updateState(newState)
                 }
-                if let newRunState = try? patchApplicator.apply(patch: delta.delta, to: runState) {
+                if let newRunState = try? patchApplicator.apply(
+                    patch: delta.delta,
+                    to: runState,
+                    copyBudget: &copyBudgets.conversationState
+                ) {
                     runState = newRunState
                 }
 
@@ -688,6 +708,17 @@ private struct RunOutcome {
     /// Whether the stream's last run finished successfully, so its tool results can be sent
     /// back in a follow-up run.
     let canFollowUp: Bool
+}
+
+// MARK: - CopyBudgets
+
+/// The JSON Patch copy budgets of one ``StatefulAgUiAgent/sendMessage(message:threadId:state:includeSystemPrompt:)``
+/// call. Each `STATE_DELTA` is applied to two states, so each has its own budget.
+private struct CopyBudgets {
+    /// For the agent-wide state.
+    var agentState = PatchApplicator.CopyBudget()
+    /// For the state the conversation sends with its follow-up runs.
+    var conversationState = PatchApplicator.CopyBudget()
 }
 
 // MARK: - StateManager

@@ -5,7 +5,7 @@ All notable changes to the AG-UI Dart SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-21
 
 ### Added
 - Add `SubagentStartedEvent`, `SubagentFinishedEvent`, and `SubagentErrorEvent`
@@ -27,6 +27,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `EventType.subagentError`. Existing enum values retain their indexes.
   Exhaustive switches over `EventType` or `BaseEvent` must handle the new cases.
   Existing constructors and legacy thinking events remain available.
+
+### Changed
+
+- **Breaking:** the minimum Dart SDK is now 3.4.0 (was 3.3.0), and the
+  minimum `package:http` is now 1.3.0 (`http: ^1.3.0`, was `^1.1.0`).
+  http 1.3.0 is the first release whose browser client can turn redirects
+  off, and it requires Dart 3.4.0. Projects on Dart 3.3, or on Flutter
+  releases that ship Dart 3.3, must upgrade.
 
 ### Fixed
 
@@ -641,6 +649,7 @@ matching the existing scrub in `MessagesSnapshotEvent.fromJson`.
 - Advanced retry strategies planned for future release
 - Event caching and offline support planned for future release
 
+[0.4.0]: https://github.com/ag-ui-protocol/ag-ui/releases/tag/dart-v0.4.0
 [0.3.0]: https://github.com/ag-ui-protocol/ag-ui/releases/tag/dart-v0.3.0
 [0.2.0]: https://github.com/ag-ui-protocol/ag-ui/releases/tag/dart-v0.2.0
 [0.1.0]: https://github.com/ag-ui-protocol/ag-ui/releases/tag/dart-v0.1.0

@@ -1,7 +1,9 @@
+using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Anthropic;
+using Anthropic.Core;
 using Anthropic.Models.Beta.Agents;
 using Anthropic.Models.Beta.Sessions;
 using Anthropic.Models.Beta.Sessions.Events;
@@ -31,12 +33,31 @@ public sealed class AnthropicManagedAgentsClient : IManagedAgentsClient
 
     /// <summary>
     /// Initializes a new instance of the <see cref="AnthropicManagedAgentsClient"/> class over a
-    /// default <see cref="AnthropicClient"/>, which reads its API key from the environment.
+    /// default <see cref="AnthropicClient"/>, which reads its API key from the environment and
+    /// follows no redirect.
     /// </summary>
     public AnthropicManagedAgentsClient()
-        : this(new AnthropicClient())
+        : this(CreateDefaultClient())
     {
     }
+
+    /// <summary>
+    /// Creates <c>new AnthropicClient()</c>, but following no redirect. Following one would re-send
+    /// the API key (<see cref="HttpClient"/> drops only Authorization) and, for a 307 or 308, the
+    /// run input to the Location URL. The other settings are those of the SDK's own HTTP client:
+    /// GZip, and no timeout, because the SDK applies its own.
+    /// </summary>
+    private static AnthropicClient CreateDefaultClient() => new(new ClientOptions
+    {
+        HttpClient = new HttpClient(new HttpClientHandler
+        {
+            AllowAutoRedirect = false,
+            AutomaticDecompression = DecompressionMethods.GZip,
+        })
+        {
+            Timeout = Timeout.InfiniteTimeSpan,
+        },
+    });
 
     /// <inheritdoc />
     public async Task<string> CreateSessionAsync(ManagedAgentSessionRequest request, CancellationToken cancellationToken)
