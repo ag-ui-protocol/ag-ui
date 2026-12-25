@@ -18,10 +18,11 @@ import pytest
 from ag_ui.core import PROTOCOL_VERSION
 from ag_ui.core.events import (
     EventType,
-    TextMessageChunkEvent,
     ToolCallChunkEvent,
     ToolCallResultEvent,
 )
+
+from pyagentspec.tracing.spans import LlmGenerationSpan
 
 from ag_ui_agentspec.agentspec_tracing_exporter import (
     AgUiSpanProcessor,
@@ -166,16 +167,21 @@ class TestRunLifecycle:
 # ---------------------------------------------------------------------------
 
 class TestLlmTextStreaming:
-    def test_chunk_emits_text_message_chunk(self):
+    def test_chunk_emits_start_then_content(self):
         proc = AgUiSpanProcessor(runtime="wayflow")
         span = make_span(id="llm-1")
         events = proc._gather_events_for_event(
             llm_chunk(content="hello", completion_id="msg-1"), span
         )
-        assert len(events) == 1
-        assert isinstance(events[0], TextMessageChunkEvent)
-        assert events[0].delta == "hello"
+        # The first chunk for a span opens the message, then carries its delta.
+        assert [e.type for e in events] == [
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_CONTENT,
+        ]
         assert events[0].message_id == "msg-1"
+        assert events[0].role == "assistant"
+        assert events[1].message_id == "msg-1"
+        assert events[1].delta == "hello"
 
     def test_chunk_content_is_html_escaped(self):
         proc = AgUiSpanProcessor(runtime="wayflow")
@@ -183,7 +189,7 @@ class TestLlmTextStreaming:
         events = proc._gather_events_for_event(
             llm_chunk(content="<b>", completion_id="msg-1"), span
         )
-        assert events[0].delta == "&lt;b&gt;"
+        assert events[-1].delta == "&lt;b&gt;"
 
     def test_chunk_falls_back_to_request_id_when_no_completion_id(self):
         # WayFlow does not assign completion_id in streaming.
@@ -212,15 +218,21 @@ class TestLlmTextStreaming:
                 llm_response(content="answer", request_id="req-1", completion_id=None), span
             )
 
-    def test_response_emits_full_text_when_no_chunks_streamed(self):
+    def test_response_emits_full_message_triad_when_no_chunks_streamed(self):
         proc = AgUiSpanProcessor(runtime="wayflow")
         span = make_span(id="llm-1")
         events = proc._gather_events_for_event(
             llm_response(content="full answer", completion_id="msg-1"), span
         )
-        assert len(events) == 1
-        assert isinstance(events[0], TextMessageChunkEvent)
-        assert events[0].delta == "full answer"
+        assert [e.type for e in events] == [
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_END,
+        ]
+        assert events[0].role == "assistant"
+        assert events[1].delta == "full answer"
+        # The triad is closed, so nothing is left open for later events.
+        assert proc._open_text_message.get(span.id) is None
 
     def test_response_suppresses_text_when_chunks_already_streamed(self):
         proc = AgUiSpanProcessor(runtime="wayflow")
@@ -229,12 +241,204 @@ class TestLlmTextStreaming:
         proc._gather_events_for_event(
             llm_chunk(content="partial", completion_id="msg-1"), span
         )
-        # ...so the final response must not re-emit the (now duplicate) text.
+        # ...so the final response must not re-emit the (now duplicate) text;
+        # it only closes the message the chunks opened.
         events = proc._gather_events_for_event(
             llm_response(content="partial", completion_id="msg-1"), span
         )
-        text_events = [e for e in events if isinstance(e, TextMessageChunkEvent)]
-        assert text_events == []
+        assert [e.type for e in events] == [EventType.TEXT_MESSAGE_END]
+        assert events[0].message_id == "msg-1"
+
+
+# ---------------------------------------------------------------------------
+# Text streaming wire shape (regression: issue #1625)
+# ---------------------------------------------------------------------------
+
+class TestTextStreamWireShape:
+    """The Agent Spec exporter must emit the explicit open-content-close triad.
+
+    Issue #1625: the exporter emitted only TEXT_MESSAGE_CHUNK. Chunk expansion is
+    a *consumer* obligation in the 1.0 spec
+    (``spec/1.0/basic/patterns/streaming.mdx``), and no Python consumer in this
+    repository performs it, so a chunk-only stream left clients with no rendered
+    message. The tests above check each event in isolation; these check the
+    shape of a whole streamed message, which is what the missing coverage let
+    slip through.
+    """
+
+    def _drive(self, proc, span, chunks, response=None):
+        proc._gather_start_events(span)
+        events = []
+        for chunk in chunks:
+            events.extend(proc._gather_events_for_event(chunk, span))
+        if response is not None:
+            events.extend(proc._gather_events_for_event(response, span))
+        events.extend(proc._gather_end_events(span))
+        return events
+
+    def test_streamed_message_is_start_content_end(self):
+        proc = AgUiSpanProcessor(runtime="wayflow")
+        span = make_span(id="llm-1")
+        events = self._drive(
+            proc,
+            span,
+            [
+                llm_chunk(content="Hello, ", completion_id="msg-1"),
+                llm_chunk(content="world.", completion_id="msg-1"),
+            ],
+            llm_response(content="Hello, world.", completion_id="msg-1"),
+        )
+        assert [e.type for e in events] == [
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_END,
+        ]
+
+    def test_no_chunk_events_are_emitted(self):
+        proc = AgUiSpanProcessor(runtime="wayflow")
+        span = make_span(id="llm-1")
+        events = self._drive(
+            proc,
+            span,
+            [llm_chunk(content="a", completion_id="msg-1")],
+            llm_response(content="a", completion_id="msg-1"),
+        )
+        assert not [e for e in events if e.type == EventType.TEXT_MESSAGE_CHUNK]
+
+    def test_deltas_concatenate_to_the_completion_text(self):
+        proc = AgUiSpanProcessor(runtime="wayflow")
+        span = make_span(id="llm-1")
+        events = self._drive(
+            proc,
+            span,
+            [
+                llm_chunk(content="Hello, ", completion_id="msg-1"),
+                llm_chunk(content="world.", completion_id="msg-1"),
+            ],
+            llm_response(content="Hello, world.", completion_id="msg-1"),
+        )
+        deltas = "".join(
+            e.delta for e in events if e.type == EventType.TEXT_MESSAGE_CONTENT
+        )
+        assert deltas == "Hello, world."
+
+    def test_message_stays_open_across_chunks_and_closes_once(self):
+        # Streaming is preserved: one CONTENT per chunk, a single START, and a
+        # single END - not a buffered single-shot emit.
+        proc = AgUiSpanProcessor(runtime="wayflow")
+        span = make_span(id="llm-1")
+        events = self._drive(
+            proc,
+            span,
+            [
+                llm_chunk(content="one ", completion_id="msg-1"),
+                llm_chunk(content="two ", completion_id="msg-1"),
+                llm_chunk(content="three", completion_id="msg-1"),
+            ],
+            llm_response(content="one two three", completion_id="msg-1"),
+        )
+        types = [e.type for e in events]
+        assert types.count(EventType.TEXT_MESSAGE_START) == 1
+        assert types.count(EventType.TEXT_MESSAGE_CONTENT) == 3
+        assert types.count(EventType.TEXT_MESSAGE_END) == 1
+
+    def test_span_ending_without_a_response_closes_the_message(self):
+        # A span that streams text but never yields LlmGenerationResponse must
+        # not strand an open message: the streaming pattern makes a message left
+        # open when the run finishes a violation.
+        proc = AgUiSpanProcessor(runtime="wayflow")
+        span = LlmGenerationSpan.model_construct(id="llm-1")
+        events = self._drive(
+            proc,
+            span,
+            [llm_chunk(content="orphan", completion_id="msg-1")],
+        )
+        assert events[-1].type == EventType.TEXT_MESSAGE_END
+        assert events[-1].message_id == "msg-1"
+
+    def test_wayflow_response_id_differs_from_streamed_id(self):
+        # WayFlow streamed chunks carry no completion_id, so the processor keys
+        # them by request_id (= span id). The response reports the message's own
+        # id, which is a fresh UUID. The streamed message must still be the one
+        # that closes, and the response text must not be emitted a second time.
+        proc = AgUiSpanProcessor(runtime="wayflow")
+        span = make_span(id="span-abc")
+        events = self._drive(
+            proc,
+            span,
+            [
+                llm_chunk(content="Hello ", request_id="span-abc", completion_id=None),
+                llm_chunk(content="world", request_id="span-abc", completion_id=None),
+            ],
+            llm_response(content="Hello world", request_id="span-abc", completion_id="msg-real"),
+        )
+        assert [e.type for e in events] == [
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_END,
+        ]
+        # One message only, under the id the client saw the START for.
+        assert {e.message_id for e in events} == {"span-abc"}
+        # And exactly the streamed text - not the full completion appended again.
+        deltas = "".join(
+            e.delta for e in events if e.type == EventType.TEXT_MESSAGE_CONTENT
+        )
+        assert deltas == "Hello world"
+
+    def test_response_tool_call_parents_the_streamed_message(self):
+        # A tool call announced on a response whose id differs from the streamed
+        # message's must hang off the message the client actually saw, or the
+        # client has a tool call parented to a message it never received.
+        proc = AgUiSpanProcessor(runtime="wayflow")
+        span = make_span(id="span-abc")
+        tc = FakeToolCall(call_id="tc-1", tool_name="get_weather", arguments="{}")
+        events = self._drive(
+            proc,
+            span,
+            [llm_chunk(content="checking", request_id="span-abc", completion_id=None)],
+            llm_response(
+                content="checking", request_id="span-abc",
+                completion_id="msg-real", tool_calls=[tc],
+            ),
+        )
+        parents = {
+            e.parent_message_id
+            for e in events
+            if e.type == EventType.TOOL_CALL_CHUNK
+        }
+        assert parents == {"span-abc"}
+
+    def test_second_message_id_mid_span_closes_the_first(self):
+        # The open-message map holds one id per span, so a second id arriving
+        # mid-span must close the first rather than orphan it - nothing later
+        # can match the first id to close it.
+        proc = AgUiSpanProcessor(runtime="wayflow")
+        span = LlmGenerationSpan.model_construct(id="llm-1")
+        events = self._drive(
+            proc,
+            span,
+            [
+                llm_chunk(content="first ", completion_id="msg-A"),
+                llm_chunk(content="second", completion_id="msg-B"),
+            ],
+            llm_response(content="first second", completion_id="msg-B"),
+        )
+        assert [e.type for e in events] == [
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_END,
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_END,
+        ]
+        assert [e.message_id for e in events if e.type == EventType.TEXT_MESSAGE_END] == [
+            "msg-A",
+            "msg-B",
+        ]
+        # Balanced: every START has a matching END, so nothing is stranded.
+        assert proc._open_text_message == {}
 
 
 # ---------------------------------------------------------------------------
@@ -376,8 +580,35 @@ class TestToolExecutionWayflow:
 
 
 class TestExceptionRaised:
-    def test_exception_event_raises_runtime_error(self):
+    def test_exception_closes_open_message(self):
+        """A span exception must not leave a message open.
+
+        ``Span.__aexit__`` delivers ``ExceptionRaised`` *before* ending the span,
+        so ``_gather_end_events`` never runs on this path. The exception case is
+        therefore the last chance to close a streamed message: raising here
+        would skip ``end_async`` and strand START/CONTENT with no END before
+        RUN_FINISHED.
+        """
         proc = AgUiSpanProcessor(runtime="langgraph")
         span = make_span(id="span-1")
-        with pytest.raises(RuntimeError, match="ExceptionRaised occurred"):
-            proc._gather_events_for_event(exception_raised(message="kaboom"), span)
+        proc._open_text_message[span.id] = "msg-1"
+
+        events = proc._gather_events_for_event(exception_raised(message="kaboom"), span)
+
+        assert [e.type for e in events] == [EventType.TEXT_MESSAGE_END]
+        assert events[0].message_id == "msg-1"
+        assert span.id not in proc._open_text_message
+
+    def test_exception_with_no_open_message_emits_nothing(self):
+        """No open message, nothing to close.
+
+        The failure is reported by the caller: the exception still propagates out
+        of the Trace and ``endpoint.py`` forwards it as a RunErrorEvent. Emitting
+        one here too would double-report the error.
+        """
+        proc = AgUiSpanProcessor(runtime="langgraph")
+        span = make_span(id="span-1")
+
+        events = proc._gather_events_for_event(exception_raised(message="kaboom"), span)
+
+        assert events == []
