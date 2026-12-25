@@ -216,10 +216,13 @@ session, tool configuration, result ownership and approval checks.
 
 Parent completion, an Agent launch result, and task completion notifications do
 not resolve a child's tool call. The adapter tracks observed child tool uses
-until a native result matches both the tool ID and `parent_tool_use_id`. At
-parent completion, unresolved calls are retained in `unsupportedPendingTools`
-with their original ID, name, input and `parentToolUseId`; the run emits
-`RUN_ERROR`. Persist this field unchanged. Cold continuation is rejected before
+that are deferred by its hook (`deferTools` or frontend tools) or by a host
+`PreToolUse` hook until a native result matches both the tool ID and
+`parent_tool_use_id`. At parent completion,
+unresolved deferred calls are retained in `unsupportedPendingTools` with their
+original ID, name, input and `parentToolUseId`; the run emits `RUN_ERROR`.
+Other tools still running in a background subagent do not block parent
+completion. Persist this field unchanged. Cold continuation is rejected before
 starting the SDK, even when only one child call is unresolved. Child identities
 are never exposed as actionable parent-session approvals.
 

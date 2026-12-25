@@ -5,6 +5,7 @@ import {
   unresolvedToolUses,
   historicalToolResults,
   type SessionBinding,
+  type SessionBindingStore,
 } from "./recovery";
 import {
   getSessionInfo,
@@ -63,6 +64,70 @@ import {
 } from "./utils";
 import { handleToolUseBlock } from "./handlers";
 import type { AgentCapabilities } from "@ag-ui/core";
+
+function abortableStore<T>(
+  operation: () => Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  if (signal.aborted)
+    return Promise.reject(
+      new Error("Run cancelled before recovery store completed."),
+    );
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () =>
+      reject(new Error("Run cancelled before recovery store completed."));
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve()
+      .then(operation)
+      .then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (error) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(error);
+        },
+      );
+  });
+}
+
+// A cancelled run can abandon a store write that is still in flight. Keep one
+// write chain per store and thread so a later run's checkpoint can never be
+// overwritten by an earlier, abandoned commit. The store interface has no
+// cancellation or version token, so ordering the underlying saves is the only
+// way to fence them from the adapter side.
+const storeWrites = new WeakMap<
+  SessionBindingStore,
+  Map<string, Promise<void>>
+>();
+
+function pendingStoreWrite(
+  store: SessionBindingStore,
+  threadId: string,
+): Promise<void> {
+  return storeWrites.get(store)?.get(threadId) ?? Promise.resolve();
+}
+
+function fenceStoreWrite<T>(
+  store: SessionBindingStore,
+  threadId: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const writes = storeWrites.get(store) ?? new Map<string, Promise<void>>();
+  storeWrites.set(store, writes);
+  const previous = writes.get(threadId) ?? Promise.resolve();
+  const current = previous.catch(() => undefined).then(operation);
+  const fence = current.then(
+    () => undefined,
+    () => undefined,
+  );
+  writes.set(threadId, fence);
+  fence.then(() => {
+    if (writes.get(threadId) === fence) writes.delete(threadId);
+  });
+  return current;
+}
 
 /**
  * AG-UI adapter for the Anthropic Claude Agent SDK.
@@ -199,17 +264,22 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       }
       this.admitted.add(threadId);
       const runInput = input;
+      const runAbort = new AbortController();
 
-      this.translateStream(runInput, subscriber).catch((error) => {
+      this.translateStream(runInput, subscriber, runAbort).catch((error) => {
         subscriber.error(error);
       });
-      return () => this.activeQueries.get(threadId)?.close?.();
+      return () => {
+        runAbort.abort();
+        this.activeQueries.get(threadId)?.close?.();
+      };
     });
   }
 
   private async translateStream(
     input: RunAgentInput,
     subscriber: Subscriber<ProcessedEvent>,
+    runAbort: AbortController,
   ): Promise<void> {
     const queryKey = input.threadId ?? "default";
     const threadId = input.threadId ?? randomUUID();
@@ -224,6 +294,20 @@ export class ClaudeAgentAdapter extends AbstractAgent {
     };
 
     try {
+      // Start the deadline before any recovery store wait so a later run cannot
+      // hang indefinitely behind an abandoned write from a previous run.
+      const timeoutMs = this.config.queryTimeoutMs;
+      const timeoutEnabled = timeoutMs !== undefined && timeoutMs > 0;
+      const deadline = timeoutEnabled ? Date.now() + timeoutMs! : undefined;
+      const abortController = timeoutEnabled
+        ? new AbortController()
+        : undefined;
+      if (abortController) {
+        timeoutHandle = setTimeout(() => {
+          runAbort.abort();
+          abortController.abort();
+        }, timeoutMs!);
+      }
       if (input.parentRunId) {
         console.debug(
           `[ClaudeAdapter] Run ${runId.slice(0, 8)}... branched from ${input.parentRunId.slice(0, 8)}...`,
@@ -242,8 +326,26 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       const cachedSession = this.sessions.get(threadId);
       if (cachedSession) cachedSession.active = true;
       const recoveryConfig = this.config.sessionRecovery;
+      const persistBinding = async (value: SessionBinding) => {
+        if (!recoveryConfig) return;
+        const store = recoveryConfig.store;
+        const snapshot = structuredClone(value);
+        await abortableStore(
+          () =>
+            fenceStoreWrite(store, threadId, () =>
+              store.save(threadId, snapshot),
+            ),
+          runAbort.signal,
+        );
+      };
       let binding = recoveryConfig
-        ? await recoveryConfig.store.load(threadId)
+        ? await abortableStore(
+            () =>
+              pendingStoreWrite(recoveryConfig.store, threadId).then(() =>
+                recoveryConfig.store.load(threadId),
+              ),
+            runAbort.signal,
+          )
         : this.bindings.get(threadId);
       binding = binding ? structuredClone(binding) : undefined;
       const requested =
@@ -318,12 +420,16 @@ export class ClaudeAgentAdapter extends AbstractAgent {
         options.sessionId = options.resume
           ? undefined
           : (options.sessionId ?? randomUUID());
-        if (this.config.queryTimeoutMs)
+        if (deadline !== undefined) {
+          if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
           timeoutHandle = setTimeout(
-            () =>
-              native.abort("SDK query timed out; parent remains unresolved"),
-            this.config.queryTimeoutMs,
+            () => {
+              runAbort.abort();
+              native.abort("SDK query timed out; parent remains unresolved");
+            },
+            Math.max(0, deadline - Date.now()),
           );
+        }
         if (hasState(input.state))
           subscriber.next({
             type: EventType.STATE_SNAPSHOT,
@@ -352,8 +458,8 @@ export class ClaudeAgentAdapter extends AbstractAgent {
         );
         if (native.sessionId) {
           const saved = { sessionId: native.sessionId, profile };
+          await persistBinding(saved);
           this.bindings.set(threadId, saved);
-          if (recoveryConfig) await recoveryConfig.store.save(threadId, saved);
         }
         subscriber.next({
           type: EventType.RUN_FINISHED,
@@ -378,8 +484,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
           unresolved.some((call) => call.id === binding.pending!.id)
         ) {
           binding.unsupportedPendingTools = unresolved;
-          if (recoveryConfig)
-            await recoveryConfig.store.save(threadId, structuredClone(binding));
+          await persistBinding(binding);
           this.bindings.set(threadId, structuredClone(binding));
         }
       }
@@ -462,22 +567,86 @@ export class ClaudeAgentAdapter extends AbstractAgent {
           if (!recovery.binding) return;
           const snapshot = structuredClone(recovery.binding);
           if (recoveryConfig)
-            await recoveryConfig.store.save(threadId, snapshot);
+            await abortableStore(
+              () =>
+                fenceStoreWrite(recoveryConfig.store, threadId, () =>
+                  recoveryConfig.store.save(threadId, snapshot),
+                ),
+              runAbort.signal,
+            );
           this.bindings.set(threadId, snapshot);
         } finally {
           release();
         }
       };
+      const checkpointFailed = () => ({
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse" as const,
+          permissionDecision: "deny" as const,
+          permissionDecisionReason:
+            "Recovery binding could not be persisted; deferred tool call was blocked.",
+        },
+      });
       const durableHook: HookCallback = async (...args) => {
         const output = await recovery.hook(...args);
-        if (recovery.checkpointDeferred(args[0].session_id, profile))
-          await saveRecoveryBinding();
+        if (recovery.checkpointDeferred(args[0].session_id, profile)) {
+          try {
+            await saveRecoveryBinding();
+          } catch (error) {
+            console.error(
+              "[ClaudeAdapter] Failed to persist deferred tool batch:",
+              error,
+            );
+            return checkpointFailed();
+          }
+        }
         return output;
       };
       options.hooks = {
         ...options.hooks,
         PreToolUse: [
-          ...(options.hooks?.PreToolUse ?? []),
+          ...(options.hooks?.PreToolUse ?? []).map((matcher) => ({
+            ...matcher,
+            hooks: matcher.hooks.map(
+              (hook): HookCallback =>
+                async (hookInput, toolUseId, hookOptions) => {
+                  const output = await hook(hookInput, toolUseId, hookOptions);
+                  if (
+                    hookInput.hook_event_name === "PreToolUse" &&
+                    (
+                      output as {
+                        hookSpecificOutput?: {
+                          permissionDecision?: string;
+                        };
+                      }
+                    ).hookSpecificOutput?.permissionDecision === "defer"
+                  ) {
+                    try {
+                      recovery.observeHostDeferral(
+                        {
+                          id: hookInput.tool_use_id,
+                          name: hookInput.tool_name,
+                          input: hookInput.tool_input as Record<
+                            string,
+                            unknown
+                          >,
+                        },
+                        Boolean(hookInput.agent_id),
+                      );
+                      recovery.observe(hookInput.session_id, profile);
+                      await saveRecoveryBinding();
+                    } catch (error) {
+                      console.error(
+                        "[ClaudeAdapter] Failed to persist host-deferred child recovery:",
+                        error,
+                      );
+                      return checkpointFailed();
+                    }
+                  }
+                  return output;
+                },
+            ),
+          })),
           { hooks: [durableHook] },
         ],
       };
@@ -523,16 +692,6 @@ export class ClaudeAgentAdapter extends AbstractAgent {
           name: "claude:unsupported_input",
           value: notice,
         });
-      }
-
-      const abortController = this.config.queryTimeoutMs
-        ? new AbortController()
-        : undefined;
-      if (abortController) {
-        timeoutHandle = setTimeout(
-          () => abortController.abort(),
-          this.config.queryTimeoutMs!,
-        );
       }
 
       if (subscriber.closed) return;
@@ -628,16 +787,25 @@ export class ClaudeAgentAdapter extends AbstractAgent {
   ): AsyncIterable<SDKMessage> {
     for await (const message of stream) {
       if (message.type === "assistant" && message.parent_tool_use_id) {
+        let promoted = false;
         for (const block of message.message.content) {
           if (block.type === "tool_use")
-            recovery.observeChildTool(
-              {
-                id: block.id,
-                name: block.name,
-                input: block.input as Record<string, unknown>,
-              },
-              message.parent_tool_use_id,
-            );
+            promoted =
+              recovery.observeChildTool(
+                {
+                  id: block.id,
+                  name: block.name,
+                  input: block.input as Record<string, unknown>,
+                },
+                message.parent_tool_use_id,
+              ) || promoted;
+        }
+        if (promoted) {
+          const sessionId = message.session_id ?? recovery.binding?.sessionId;
+          if (sessionId) {
+            recovery.observe(sessionId, profile);
+            if (recovery.binding) await saveBinding();
+          }
         }
       }
       if (message.type === "user" && Array.isArray(message.message.content)) {

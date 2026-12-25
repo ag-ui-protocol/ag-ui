@@ -19,6 +19,7 @@ export interface SessionBinding {
   /** Unresolved batch/child calls retained for diagnosis, never independently replayed. */
   unsupportedPendingTools?: (SDKDeferredToolUse & {
     parentToolUseId?: string;
+    deferredChild?: true;
   })[];
   frontendTools?: RunAgentInput["tools"];
 }
@@ -96,25 +97,58 @@ export class RecoveryRun {
   private deferredTools = new Map<string, SDKDeferredToolUse>();
   private childTools = new Map<
     string,
-    SDKDeferredToolUse & { parentToolUseId: string }
+    SDKDeferredToolUse & { parentToolUseId: string; deferredChild?: true }
   >();
+  private observedChildTools = new Map<
+    string,
+    SDKDeferredToolUse & { parentToolUseId: string; deferredChild?: true }
+  >();
+  private hostDeferredTools = new Set<string>();
   observeChildTool(tool: SDKDeferredToolUse, parentToolUseId: string) {
-    this.childTools.set(tool.id, structuredClone({ ...tool, parentToolUseId }));
+    const child = structuredClone({ ...tool, parentToolUseId });
+    this.observedChildTools.set(tool.id, child);
+    // A child only needs recovery when it is deferred by our hook or a host hook.
+    // Ordinary native tools still running in a background subagent do not block
+    // parent completion.
+    if (
+      this.frontendNames.has(tool.name) ||
+      this.hostDeferredTools.has(tool.id)
+    ) {
+      this.childTools.set(tool.id, structuredClone(child));
+      return true;
+    }
+    return false;
+  }
+  observeHostDeferral(tool: SDKDeferredToolUse, childContext = false) {
+    this.hostDeferredTools.add(tool.id);
+    const observed = this.observedChildTools.get(tool.id);
+    if (observed) {
+      this.childTools.set(tool.id, structuredClone(observed));
+      return;
+    }
+    if (!childContext) return;
+    // The hook can arrive before its assistant record. Retain the identity from
+    // the hook so cancellation cannot lose the child diagnostic.
+    const child = structuredClone({
+      ...tool,
+      parentToolUseId: "",
+      deferredChild: true as const,
+    });
+    this.observedChildTools.set(tool.id, child);
+    this.childTools.set(tool.id, structuredClone(child));
   }
   checkpointDeferred(sessionId: string, profile: string): boolean {
     if (this.deferredTools.size < 2) return false;
     if (!sessionId)
       throw new Error("Deferred batch is missing its original session UUID.");
     this.observe(sessionId, profile);
-    this.binding!.unsupportedPendingTools = structuredClone([
-      ...this.deferredTools.values(),
-    ]);
+    this.recordUnsupportedPendingTools();
     return true;
   }
   assertSupported() {
     if (
       this.binding?.unsupportedPendingTools?.some(
-        (tool) => tool.parentToolUseId,
+        (tool) => tool.parentToolUseId || tool.deferredChild,
       )
     )
       throw new Error(
@@ -368,11 +402,16 @@ export class RecoveryRun {
     toolUseId: string,
     parentToolUseId?: string | null,
   ): boolean {
-    const child = this.childTools.get(toolUseId);
-    if (child && child.parentToolUseId !== parentToolUseId) return false;
+    const deferredChild = this.childTools.get(toolUseId);
+    const child = deferredChild ?? this.observedChildTools.get(toolUseId);
+    if (child?.parentToolUseId && child.parentToolUseId !== parentToolUseId)
+      return false;
+    this.observedChildTools.delete(toolUseId);
+    this.hostDeferredTools.delete(toolUseId);
     this.childTools.delete(toolUseId);
     // A correlated child result can complete the last outstanding call in a batch.
-    const observed = this.deferredTools.delete(toolUseId) || child !== undefined;
+    const observed =
+      this.deferredTools.delete(toolUseId) || deferredChild !== undefined;
     const changed = this.observePendingToolResult(toolUseId);
     if (
       observed &&
@@ -396,6 +435,14 @@ export class RecoveryRun {
     delete this.binding.pending;
     return true;
   }
+  private recordUnsupportedPendingTools() {
+    this.binding!.unsupportedPendingTools = [
+      ...new Map([...this.deferredTools, ...this.childTools]).values(),
+    ];
+    // Child identities are diagnostic, never parent-session resume targets.
+    if (this.binding!.pending && this.childTools.has(this.binding!.pending.id))
+      delete this.binding!.pending;
+  }
   observe(
     sessionId: string,
     profile: string,
@@ -411,7 +458,10 @@ export class RecoveryRun {
     this.binding ??= { sessionId, profile };
     if (this.tools.length || this.binding.frontendTools)
       this.binding.frontendTools = structuredClone(this.tools);
-    if (!result) return;
+    if (!result) {
+      if (this.childTools.size) this.recordUnsupportedPendingTools();
+      return;
+    }
     if (result.stop_reason === "tool_deferred_unavailable")
       throw new Error(
         "Deferred tool is unavailable. Restore the original tool/MCP configuration before resuming.",
@@ -439,12 +489,7 @@ export class RecoveryRun {
       delete this.binding.pending;
     }
     if (this.deferredTools.size > 1 || this.childTools.size) {
-      this.binding.unsupportedPendingTools = [
-        ...new Map([...this.deferredTools, ...this.childTools]).values(),
-      ];
-      // Child identities are diagnostic, never parent-session resume targets.
-      if (this.binding.pending && this.childTools.has(this.binding.pending.id))
-        delete this.binding.pending;
+      this.recordUnsupportedPendingTools();
     } else if (!result.is_error) delete this.binding.unsupportedPendingTools;
   }
 }
