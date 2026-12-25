@@ -905,6 +905,10 @@ export function planA2UIInjection<TModel = Model>(
 ): A2UIInjectionPlan | null {
   const { input, existingToolNames, config, log = DEFAULT_LOGGER } = args;
 
+  // An explicit backend opt-out wins even over a forwarded `true`:
+  // `forwardedProps` is client input when the adapter is exposed directly.
+  if (config?.injectA2UITool === false) return null;
+
   const forwarded = input.forwardedProps as
     | { injectA2UITool?: boolean | string }
     | undefined;

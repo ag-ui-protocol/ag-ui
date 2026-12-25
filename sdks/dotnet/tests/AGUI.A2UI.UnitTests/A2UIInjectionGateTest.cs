@@ -61,6 +61,15 @@ public sealed class A2UIInjectionGateTest
     }
 
     [Fact]
+    public async Task BackendExplicitFalse_BeatsForwardedTrueAsync()
+    {
+        // The forwarded flag is client input when the agent is exposed directly, so an explicit
+        // backend opt-out must hold even when a request forwards true.
+        var planner = await RunAsync(new A2UIChatClientOptions { InjectA2UITool = false }, """{"injectA2UITool":true}""");
+        Assert.DoesNotContain(GenerateTool, planner.LastToolNames);
+    }
+
+    [Fact]
     public async Task ForwardedNonBooleanNonString_TreatedAsAbsentAsync()
     {
         // A number is not a usable flag; fall through to the backend option rather than silently

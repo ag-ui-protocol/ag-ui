@@ -1090,6 +1090,18 @@ def test_explicit_runtime_false_disables_backend_override():
     assert plan is None
 
 
+def test_explicit_backend_false_beats_forwarded_true():
+    """forwardedProps is client input when the adapter is exposed directly, so
+    an explicit backend opt-out must not be overridden by a forwarded True."""
+    plan = plan_a2ui_injection(
+        model=STUB_MODEL,
+        input=_input(forwarded_props={"injectA2UITool": True}),
+        existing_tool_names=[],
+        config={"inject_a2ui_tool": False},
+    )
+    assert plan is None
+
+
 @pytest.mark.asyncio
 async def test_stream_update_intent_reuses_prior_surface(monkeypatch):
     """The auto-inject glue's purpose: `intent:"update"` resolves the prior surface

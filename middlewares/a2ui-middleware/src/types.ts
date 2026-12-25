@@ -79,7 +79,9 @@ export interface A2UIMiddlewareConfig {
    * - `string` — injects the tool with the given custom name.
    * - `false` / omitted — no tool is injected; the middleware relies on
    *   the agent producing A2UI JSON through its own means and will still
-   *   detect and render any valid A2UI JSON in the event stream.
+   *   detect and render any valid A2UI JSON in the event stream. An explicit
+   *   `false` also drops a client-sent `forwardedProps.injectA2UITool` that
+   *   turns injection on; when omitted, that flag reaches the agent.
    */
   injectA2UITool?: boolean | string;
 
