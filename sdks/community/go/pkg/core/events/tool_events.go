@@ -243,6 +243,10 @@ func (e *ToolCallResultEvent) Validate() error {
 		return fmt.Errorf("ToolCallResultEvent validation failed: content field is required")
 	}
 
+	if e.Role != nil && *e.Role != "tool" {
+		return fmt.Errorf("ToolCallResultEvent validation failed: role field must be 'tool'")
+	}
+
 	return nil
 }
 

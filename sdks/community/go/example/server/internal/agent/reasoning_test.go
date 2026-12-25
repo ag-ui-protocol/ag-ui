@@ -51,8 +51,16 @@ func TestStreamTurnEmitsReasoningThenText(t *testing.T) {
 	if err != nil {
 		t.Fatalf("streamTurn: %v", err)
 	}
+	if err := emit.EncErr(); err != nil {
+		t.Fatalf("reasoning stream encoding: %v", err)
+	}
 	_ = w.Flush()
 	out := buf.String()
+	for _, event := range sseData(t, out) {
+		if event["type"] == "REASONING_MESSAGE_START" && event["role"] != "reasoning" {
+			t.Errorf("reasoning message role = %v, want reasoning", event["role"])
+		}
+	}
 
 	for _, want := range []string{
 		`"type":"REASONING_START"`,

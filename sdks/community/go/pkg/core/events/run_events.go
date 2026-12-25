@@ -150,6 +150,19 @@ type RunFinishedEvent struct {
 	Usage []TokenUsage `json:"usage,omitempty"`
 }
 
+// MarshalJSON preserves a present empty usage array and omits absent usage.
+func (e RunFinishedEvent) MarshalJSON() ([]byte, error) {
+	type wire RunFinishedEvent
+	var usage *[]TokenUsage
+	if e.Usage != nil {
+		usage = &e.Usage
+	}
+	return json.Marshal(struct {
+		wire
+		Usage *[]TokenUsage `json:"usage,omitempty"`
+	}{wire: wire(e), Usage: usage})
+}
+
 // NewRunFinishedEvent creates a new run finished event
 func NewRunFinishedEvent(threadID, runID string) *RunFinishedEvent {
 	return &RunFinishedEvent{
@@ -286,6 +299,19 @@ type RunErrorEvent struct {
 	// Usage is optional partial token usage for a run that failed after one or
 	// more model calls completed. Same numeric-only shape as RUN_FINISHED.
 	Usage []TokenUsage `json:"usage,omitempty"`
+}
+
+// MarshalJSON preserves a present empty usage array and omits absent usage.
+func (e RunErrorEvent) MarshalJSON() ([]byte, error) {
+	type wire RunErrorEvent
+	var usage *[]TokenUsage
+	if e.Usage != nil {
+		usage = &e.Usage
+	}
+	return json.Marshal(struct {
+		wire
+		Usage *[]TokenUsage `json:"usage,omitempty"`
+	}{wire: wire(e), Usage: usage})
 }
 
 // NewRunErrorEvent creates a new run error event
