@@ -3,6 +3,8 @@ export type { RunAgentResult } from "./agent";
 export { HttpAgent } from "./http";
 export type {
   AgentConfig,
+  EventStreamInput,
+  FoldEventsOptions,
   HttpAgentConfig,
   HttpAgentFetchFn,
   RunAgentParameters,
