@@ -19,8 +19,11 @@ import com.agui.community.core.message.Message;
 import com.agui.community.core.message.Role;
 import com.agui.community.core.tool.Tool;
 import com.agui.community.core.tool.ToolParameters;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -98,6 +101,18 @@ import reactor.core.publisher.Flux;
  * folds back in as tool results. Backend-declared interrupt tools (see
  * {@link Builder#interruptTools(java.util.List)}) are advertised but never executed;
  * a call to one always pauses the run this way, whatever the flag.
+ *
+ * <p>If the history the run is given already carries an interrupt-tool call that
+ * nothing answers — no tool result and no {@link RunAgentInput#resume() resume} entry —
+ * the run does not call the model. It rejects the input before the run starts with a
+ * {@link RunErrorEvent} naming the still-open interrupts instead of finishing as
+ * success, so an approval omitted from {@code resume} is never silently treated as
+ * granted or abandoned. Rejecting rather than reissuing also keeps a partial resume
+ * from discarding the answers it did carry: the consumer retries with the complete
+ * coverage. A resume entry that answers an interrupt-tool call is also emitted as that
+ * call's {@code TOOL_CALL_RESULT}, so the answer becomes a tool message in the
+ * conversation history and a later run can tell the answered call apart from a
+ * still-open one.
  *
  * <p>When state sharing is enabled (see {@link #builder(ChatClient)}), the agent
  * advertises an {@code update_state} tool and injects the current state into the
@@ -403,11 +418,26 @@ public final class SpringAiAgent implements Agent {
         Objects.requireNonNull(input, "input must not be null");
         boolean stateAvailable = shareState && Objects.nonNull(input.state());
 
+        // An interrupt-tool call in the history that neither a tool result nor a resume
+        // entry answers is an interrupt this run can see is still open. The protocol
+        // forbids ending a run as success while such an interrupt stands unanswered, and
+        // forbids reading the omission as approval or abandonment. Reject the input before
+        // the run starts: reissuing a partial set would drop the answers the resume list
+        // did carry, so successive partial resumes could keep reopening answered calls.
+        OpenInterrupts open = findOpenInterrupts(input.messages(), input.resume());
+        if (!open.ids().isEmpty()) {
+            Flux<Event> rejected = Flux.<Event>just(new RunErrorEvent(
+                    "Unanswered interrupt(s) in the conversation history: " + String.join(", ", open.ids())
+                            + ". Supply a resolved or cancelled resume entry, or a tool result, for each.",
+                    "uncovered_interrupt", null, null));
+            return JdkFlowAdapter.publisherToFlowPublisher(rejected);
+        }
+
         List<org.springframework.ai.chat.messages.Message> baseMessages =
                 toSpringAiMessages(input.messages());
         // Fold any human-in-the-loop answers to the previous run's interrupts back in as
         // tool results, so the model sees the interrupted tool calls as completed.
-        appendResumeResponses(baseMessages, input.resume());
+        appendResumeResponses(baseMessages, input.resume(), answeredToolCallIds(input.messages()));
         if (stateAvailable) {
             // Give the model the current state so it can update it meaningfully.
             String prompt = statePrompt.apply(input.state());
@@ -444,32 +474,29 @@ public final class SpringAiAgent implements Agent {
         String stateToolName = shareState ? STATE_TOOL_NAME : null;
         boolean emitDeltas = shareState && stateUpdates == StateUpdates.DELTA;
 
-        // The tool loop records the run outcome (e.g. an interrupt) when it pauses; the
-        // terminal RUN_FINISHED, deferred so it runs after the loop, reads it.
-        AtomicReference<RunOutcome> outcome = new AtomicReference<>();
-
-        // The durable conversation messages produced this run, accumulated as the tool
-        // loop runs so a MESSAGES_SNAPSHOT can be emitted before RUN_FINISHED. Null (and
-        // never populated) unless the snapshot is enabled. Thread-safe for visibility
-        // across the reactive pipeline's sequential steps.
-        List<Message> produced =
-                emitMessagesSnapshot ? Collections.synchronizedList(new ArrayList<>()) : null;
-
-        // Deferred so each subscription runs its own tool loop.
-        Flux<Event> events = Flux.<Event>defer(() -> Flux.concat(
-                        Flux.<Event>just(new RunStartedEvent(input.threadId(), input.runId())),
-                        stateAvailable
-                                ? Flux.<Event>just(new StateSnapshotEvent(input.state()))
-                                : Flux.<Event>empty(),
-                        runTurn(baseMessages, advertised, backendToolNames, effectiveBackendTools,
-                                stateToolName, emitDeltas, input.state(), 0, outcome, produced),
-                        Flux.<Event>defer(() -> Objects.nonNull(produced)
-                                ? Flux.<Event>just(new MessagesSnapshotEvent(
-                                        snapshotMessages(input.messages(), produced)))
-                                : Flux.<Event>empty()),
-                        Flux.<Event>defer(() -> Flux.<Event>just(new RunFinishedEvent(
-                                input.threadId(), input.runId(), outcome.get(), null, null, null)))))
-                .onErrorResume(throwable -> Flux.just(new RunErrorEvent(describe(throwable))));
+        // Deferred so each subscription runs its own tool loop, with its own outcome and
+        // produced-message list. Allocating those per subscription keeps a resubscribe
+        // (or a second subscriber) from reusing messages the previous one accumulated —
+        // notably the resume-result messages appended below.
+        Flux<Event> events = Flux.<Event>defer(() -> {
+            AtomicReference<RunOutcome> outcome = new AtomicReference<>();
+            List<Message> produced =
+                    emitMessagesSnapshot ? Collections.synchronizedList(new ArrayList<>()) : null;
+            return Flux.concat(
+                    Flux.<Event>just(new RunStartedEvent(input.threadId(), input.runId())),
+                    stateAvailable
+                            ? Flux.<Event>just(new StateSnapshotEvent(input.state()))
+                            : Flux.<Event>empty(),
+                    resumeResultEvents(open.answered(), produced),
+                    runTurn(baseMessages, advertised, backendToolNames, effectiveBackendTools,
+                            stateToolName, emitDeltas, input.state(), 0, outcome, produced),
+                    Flux.<Event>defer(() -> Objects.nonNull(produced)
+                            ? Flux.<Event>just(new MessagesSnapshotEvent(
+                                    snapshotMessages(input.messages(), produced)))
+                            : Flux.<Event>empty()),
+                    Flux.<Event>defer(() -> Flux.<Event>just(new RunFinishedEvent(
+                            input.threadId(), input.runId(), outcome.get(), null, null, null))));
+        }).onErrorResume(throwable -> Flux.just(new RunErrorEvent(describe(throwable))));
 
         return JdkFlowAdapter.publisherToFlowPublisher(events);
     }
@@ -605,6 +632,89 @@ public final class SpringAiAgent implements Agent {
     }
 
     /**
+     * The interrupt-tool calls the conversation history leaves unanswered — no tool
+     * result message and no {@code resume} entry answers them — plus the resume entries
+     * that did answer one. These are the interrupts the run can see are still open from
+     * the history alone.
+     *
+     * <p>Results are paired with calls in order, per tool-call id, so a result that
+     * answered an earlier turn cannot mask a later call that reuses the same id
+     * (providers reuse ids such as {@code call_0}).
+     */
+    private OpenInterrupts findOpenInterrupts(List<Message> messages, List<Resume> resume) {
+        if (interruptToolNames.isEmpty() || Objects.isNull(messages) || messages.isEmpty()) {
+            return new OpenInterrupts(List.of(), List.of());
+        }
+        // One stack of outstanding calls per tool-call id, newest first. Every call pushes
+        // whether it targets an interrupt tool; every tool result pops the newest
+        // outstanding call with that id. Tracking non-interrupt calls too keeps a reused id
+        // from being credited to the wrong call: a result meant for a later ordinary call
+        // must not clear an earlier interrupt call that shares the id.
+        Map<String, Deque<Boolean>> outstanding = new LinkedHashMap<>();
+        for (Message message : messages) {
+            if (message instanceof com.agui.community.core.message.AssistantMessage assistant) {
+                if (Objects.isNull(assistant.toolCalls())) {
+                    continue;
+                }
+                for (com.agui.community.core.message.ToolCall call : assistant.toolCalls()) {
+                    com.agui.community.core.message.FunctionCall function = call.function();
+                    String name = Objects.nonNull(function) ? function.name() : "";
+                    outstanding.computeIfAbsent(call.id(), id -> new ArrayDeque<>())
+                            .push(interruptToolNames.contains(name));
+                }
+            } else if (message instanceof com.agui.community.core.message.ToolMessage toolMessage) {
+                Deque<Boolean> calls = outstanding.get(toolMessage.toolCallId());
+                if (Objects.nonNull(calls) && !calls.isEmpty()) {
+                    calls.pop();
+                }
+            }
+        }
+        // Both resolved and cancelled resume entries answer the interrupt explicitly.
+        List<Resume> answered = new ArrayList<>();
+        for (Resume entry : resume) {
+            Deque<Boolean> calls = outstanding.get(entry.interruptId());
+            if (Objects.nonNull(calls) && !calls.isEmpty() && calls.pop()) {
+                answered.add(entry);
+            }
+        }
+        List<String> open = new ArrayList<>();
+        for (Map.Entry<String, Deque<Boolean>> entry : outstanding.entrySet()) {
+            if (entry.getValue().stream().anyMatch(Boolean::booleanValue)) {
+                open.add(entry.getKey());
+            }
+        }
+        return new OpenInterrupts(List.copyOf(open), List.copyOf(answered));
+    }
+
+    /** The interrupt ids the history leaves open, and the resume entries that answered one. */
+    private record OpenInterrupts(List<String> ids, List<Resume> answered) {
+    }
+
+    /**
+     * Emits a {@code TOOL_CALL_RESULT} for each resume entry that answered an interrupt
+     * tool call, so the answer becomes a tool message in the conversation history. That
+     * leaves evidence of the answered call for a later run, which can then tell it apart
+     * from a still-open one.
+     */
+    private Flux<Event> resumeResultEvents(List<Resume> answers, List<Message> produced) {
+        if (answers.isEmpty()) {
+            return Flux.empty();
+        }
+        List<Event> events = new ArrayList<>();
+        for (Resume entry : answers) {
+            String messageId = messageIdGenerator.get();
+            String content = resumeContent(entry);
+            events.add(new ToolCallResultEvent(
+                    messageId, entry.interruptId(), content, Role.TOOL, null, null));
+            if (Objects.nonNull(produced)) {
+                produced.add(new com.agui.community.core.message.ToolMessage(
+                        messageId, content, entry.interruptId()));
+            }
+        }
+        return Flux.fromIterable(events);
+    }
+
+    /**
      * Records an interrupt outcome for the pending calls that paused the run. Emitted when
      * interrupt outcomes are enabled, or whenever a backend interrupt tool is among them
      * (interrupt tools always interrupt).
@@ -623,25 +733,51 @@ public final class SpringAiAgent implements Agent {
 
     private Interrupt toInterrupt(AssistantMessage.ToolCall call) {
         String arguments = Objects.nonNull(call.arguments()) ? call.arguments() : "";
-        boolean isInterruptTool = interruptToolNames.contains(call.name());
+        return toInterrupt(call.id(), call.name(), arguments);
+    }
+
+    private Interrupt toInterrupt(String callId, String callName, String arguments) {
+        boolean isInterruptTool = interruptToolNames.contains(callName);
         String reason = isInterruptTool ? "input_required" : "tool_call";
-        Object responseSchema = isInterruptTool ? interruptToolSchemas.get(call.name()) : null;
-        return new Interrupt(call.id(), reason, call.name(), call.id(), responseSchema, null,
-                Map.of("toolName", call.name(), "arguments", arguments));
+        Object responseSchema = isInterruptTool ? interruptToolSchemas.get(callName) : null;
+        return new Interrupt(callId, reason, callName, callId, responseSchema, null,
+                Map.of("toolName", callName, "arguments", arguments));
     }
 
     /**
      * Appends each {@code resume} entry as a tool response linked to the interrupt's
      * {@code toolCallId}, so the model sees the interrupted tool call as answered.
+     *
+     * <p>A resume entry whose call already has a tool result in the history is skipped:
+     * a client may resend the answer on a retry after its own transcript already recorded
+     * it (for example when the previous run failed after the answer was applied), and
+     * folding it in twice would put two responses for one call in the prompt.
      */
     private static void appendResumeResponses(List<org.springframework.ai.chat.messages.Message> messages,
-            List<Resume> resume) {
+            List<Resume> resume, Set<String> answeredInHistory) {
         for (Resume entry : resume) {
+            if (answeredInHistory.contains(entry.interruptId())) {
+                continue;
+            }
             messages.add(org.springframework.ai.chat.messages.ToolResponseMessage.builder()
                     .responses(List.of(new org.springframework.ai.chat.messages.ToolResponseMessage.ToolResponse(
                             entry.interruptId(), "", resumeContent(entry))))
                     .build());
         }
+    }
+
+    /** The tool-call ids that already have a tool result message in the history. */
+    private static Set<String> answeredToolCallIds(List<Message> messages) {
+        Set<String> ids = new LinkedHashSet<>();
+        if (Objects.isNull(messages)) {
+            return ids;
+        }
+        for (Message message : messages) {
+            if (message instanceof com.agui.community.core.message.ToolMessage toolMessage) {
+                ids.add(toolMessage.toolCallId());
+            }
+        }
+        return ids;
     }
 
     private static String resumeContent(Resume entry) {

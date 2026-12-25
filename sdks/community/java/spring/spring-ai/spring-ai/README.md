@@ -78,6 +78,23 @@ reconstructs these as Spring AI `AssistantMessage` (carrying the `ToolCall`s) an
 `ToolResponseMessage` — so the model sees that a client tool it requested has
 already run and responds, instead of re-issuing the same call every turn.
 
+**Interrupts and resume**: an interrupt tool (`SpringAiAgent.builder(client).interruptTools(...)`)
+pauses the run with an `InterruptOutcome`, and the human's answer comes back on the
+next run through `RunAgentInput.resume()`. When the history a run is given already
+carries an interrupt-tool call that nothing answers — no tool result and no `resume`
+entry — the agent does not call the model: it rejects the run before it starts with a
+`RUN_ERROR` naming the still-open interrupts, so an approval omitted from `resume` is
+never read as granted or abandoned. Partial resumes are rejected for the same reason:
+reissuing only the uncovered calls would discard the answers the list did carry, so
+the consumer retries with complete coverage. An answered interrupt-tool call is also
+emitted as that call's `TOOL_CALL_RESULT`, so the answer becomes a tool message in the
+conversation history and a later run does not mistake the call for open. A resume entry
+whose call already has a tool result in history is not folded in again, so retries do not
+send two responses for one call. Upgrading from a version that did not record resume
+answers: a transcript that still shows an approval call with no tool result (for example a
+resumed run whose model only updated state) is rejected on its next run — resolve or cancel
+that interrupt explicitly, or supply its tool result, to continue.
+
 **Generative UI**: each `TOOL_CALL_RESULT` is emitted as its **own** conversation
 message — a fresh `messageId` (distinct from the assistant turn that made the call)
 with `role: tool`. Front ends such as CopilotKit key messages by id, so reusing the
