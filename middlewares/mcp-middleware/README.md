@@ -29,8 +29,8 @@ agent.use(
   truncated to 64 characters, and de-duplicated with a `_N` suffix on
   collision). `serverId` defaults to `server{index}` when omitted. Listing
   happens once per middleware instance and is cached.
-- **Execution loop.** When a finished run leaves MCP tool calls open, the
-  middleware executes them (in parallel), emits a `TOOL_CALL_RESULT` for each,
+- **Execution loop.** When a run finishes with a `success` (or omitted) outcome
+  and leaves MCP tool calls open, the middleware executes them (in parallel), emits a `TOOL_CALL_RESULT` for each,
   and — if nothing else is open — starts another run with the results appended.
   If non-MCP tool calls remain open (e.g. frontend tools), it stops and hands
   off to the frontend. Tool calls that don't target an injected MCP tool are
