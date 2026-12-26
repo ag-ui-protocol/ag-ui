@@ -19,6 +19,8 @@ export interface SessionBinding {
   /** Unresolved batch/child calls retained for diagnosis, never independently replayed. */
   unsupportedPendingTools?: (SDKDeferredToolUse & {
     parentToolUseId?: string;
+    /** Set on a child call the SDK genuinely deferred; it keeps blocking the thread. */
+    deferred?: boolean;
   })[];
   frontendTools?: RunAgentInput["tools"];
 }
@@ -34,6 +36,15 @@ export interface SessionRecoveryConfig {
   /** Native tools whose single calls require a durable decision. */
   deferTools?: string[];
 }
+
+/**
+ * Content of the TOOL_CALL_RESULT that closes a subagent child call the turn
+ * ended without answering. It says the call did not finish; it is not a result
+ * the tool produced. The tool message in MESSAGES_SNAPSHOT carries the same
+ * text as its `error`.
+ */
+export const ABANDONED_CHILD_TOOL_RESULT =
+  "The subagent ended before this call returned a result.";
 
 class UnmatchedToolResult extends Error {
   constructor() {
@@ -76,6 +87,42 @@ export function historicalToolResults(
   return results;
 }
 
+/**
+ * Release a binding blocked only by abandoned subagent children. Earlier
+ * releases retained every child call still open when the parent turn ended
+ * (background subagents, error results). The parent session never resumes
+ * those, so a request whose last message is a new user message may proceed;
+ * an empty, assistant-last or tool-result request, or a resume, leaves the
+ * binding untouched. Children marked `deferred` keep
+ * blocking. Bindings saved by older releases carry no marker, so a genuinely
+ * deferred child saved by an older release is cleared too, unless that child
+ * is the binding's pending call. Clears `binding` in place; returns true
+ * when the caller must save it. Call it, and save on true, before
+ * `RecoveryRun.restore`: the restore never clears, so a binding still holding
+ * children makes it throw.
+ */
+export function clearStaleChildren(
+  binding: SessionBinding | undefined,
+  input: RunAgentInput,
+): boolean {
+  const tools = binding?.unsupportedPendingTools;
+  if (
+    !binding ||
+    !tools?.length ||
+    !tools.every((tool) => tool.parentToolUseId && !tool.deferred)
+  )
+    return false;
+  const pending = binding.pending;
+  if (pending && tools.some((tool) => tool.id === pending.id)) return false;
+  if (input.resume?.length || input.messages.at(-1)?.role !== "user")
+    return false;
+  console.info(
+    "[ClaudeAdapter] Clearing abandoned subagent child tool calls for a new user turn:",
+    tools.map((tool) => tool.id),
+  );
+  delete binding.unsupportedPendingTools;
+  return true;
+}
 export class RecoveryRun {
   static async restore(
     binding: SessionBinding | undefined,
@@ -94,6 +141,12 @@ export class RecoveryRun {
   }
 
   private deferredTools = new Map<string, SDKDeferredToolUse>();
+  /**
+   * Child calls dropped at a turn end without a result. The adapter closes
+   * each one the client saw start with {@link ABANDONED_CHILD_TOOL_RESULT},
+   * so a finished run leaves none of them pending.
+   */
+  readonly abandonedChildren = new Set<string>();
   private childTools = new Map<
     string,
     SDKDeferredToolUse & { parentToolUseId: string }
@@ -136,7 +189,7 @@ export class RecoveryRun {
     content: ToolMessage["content"];
     error?: ToolMessage["error"];
   };
-  readonly tools: RunAgentInput["tools"];
+  readonly tools: NonNullable<RunAgentInput["tools"]>;
   private delivered = false;
   private failure?: string;
   private frontendNames: Set<string>;
@@ -148,9 +201,9 @@ export class RecoveryRun {
   ) {
     this.assertSupported();
     this.tools = structuredClone(
-      binding?.pending && binding.frontendTools
+      (binding?.pending && binding.frontendTools
         ? binding.frontendTools
-        : input.tools,
+        : input.tools) ?? [],
     );
     this.frontendNames = new Set([
       ...this.tools.map((tool) => `mcp__ag_ui__${tool.name}`),
@@ -372,7 +425,8 @@ export class RecoveryRun {
     if (child && child.parentToolUseId !== parentToolUseId) return false;
     this.childTools.delete(toolUseId);
     // A correlated child result can complete the last outstanding call in a batch.
-    const observed = this.deferredTools.delete(toolUseId) || child !== undefined;
+    const observed =
+      this.deferredTools.delete(toolUseId) || child !== undefined;
     const changed = this.observePendingToolResult(toolUseId);
     if (
       observed &&
@@ -438,14 +492,42 @@ export class RecoveryRun {
         throw new Error("SDK did not replay the saved deferred tool call.");
       delete this.binding.pending;
     }
-    if (this.deferredTools.size > 1 || this.childTools.size) {
+    // Only a genuinely deferred child blocks the thread. Other open children
+    // live in a subagent transcript the parent session never resumes (for
+    // example background subagents or an error result mid-subagent).
+    const pendingId = this.binding.pending?.id;
+    const deferredChildren = new Map<
+      string,
+      SDKDeferredToolUse & { parentToolUseId: string; deferred: true }
+    >();
+    const abandoned: string[] = [];
+    for (const [id, child] of this.childTools) {
+      if (this.deferredTools.has(id) || id === pendingId)
+        deferredChildren.set(id, { ...child, deferred: true });
+      else abandoned.push(id);
+    }
+    if (abandoned.length) {
+      console.info(
+        "[ClaudeAdapter] Dropping unresolved subagent child tool calls at turn end; they are not deferred:",
+        abandoned,
+      );
+      for (const id of abandoned) {
+        this.childTools.delete(id);
+        this.abandonedChildren.add(id);
+      }
+    }
+    if (this.deferredTools.size > 1 || deferredChildren.size) {
       this.binding.unsupportedPendingTools = [
-        ...new Map([...this.deferredTools, ...this.childTools]).values(),
+        ...new Map<string, SDKDeferredToolUse>([
+          ...this.deferredTools,
+          ...deferredChildren,
+        ]).values(),
       ];
       // Child identities are diagnostic, never parent-session resume targets.
-      if (this.binding.pending && this.childTools.has(this.binding.pending.id))
+      if (pendingId && deferredChildren.has(pendingId))
         delete this.binding.pending;
-    } else if (!result.is_error) delete this.binding.unsupportedPendingTools;
+    } else if (!result.is_error || this.deferredTools.size === 0)
+      delete this.binding.unsupportedPendingTools;
   }
 }
 function sameJson(a: unknown, b: unknown): boolean {

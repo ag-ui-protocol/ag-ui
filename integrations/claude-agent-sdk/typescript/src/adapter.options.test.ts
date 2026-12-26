@@ -21,7 +21,13 @@ vi.mock("@anthropic-ai/sdk/resources/beta/messages/messages", () => ({}));
 
 import { ClaudeAgentAdapter } from "./adapter";
 
-const input = { threadId: "t1", runId: "r1", messages: [], tools: [], context: [] };
+const input = {
+  threadId: "t1",
+  runId: "r1",
+  messages: [],
+  tools: [],
+  context: [],
+};
 
 describe("ClaudeAgentAdapter.buildOptions settingSources", () => {
   it("loads no filesystem settings by default", () => {
@@ -37,5 +43,39 @@ describe("ClaudeAgentAdapter.buildOptions settingSources", () => {
       settingSources: ["project"],
     });
     expect(adapter.buildOptions(input).settingSources).toEqual(["project"]);
+  });
+});
+
+describe("ClaudeAgentAdapter queryTimeoutMs validation", () => {
+  it.each([undefined, null, 0, 1, 300_000, 2_147_483_647])(
+    "accepts %s",
+    (ms) => {
+      expect(
+        () => new ClaudeAgentAdapter({ queryTimeoutMs: ms }),
+      ).not.toThrow();
+    },
+  );
+
+  it.each([-1, -0.5, NaN, Infinity, -Infinity, 2_147_483_648, 3e9])(
+    "rejects %s at construction",
+    (ms) => {
+      expect(() => new ClaudeAgentAdapter({ queryTimeoutMs: ms })).toThrow(
+        "queryTimeoutMs",
+      );
+    },
+  );
+
+  it("rejects a value that is not a number", () => {
+    expect(
+      () =>
+        new ClaudeAgentAdapter({
+          queryTimeoutMs: "5000" as unknown as number,
+        }),
+    ).toThrow("queryTimeoutMs");
+  });
+
+  it("does not hand queryTimeoutMs to the SDK", () => {
+    const adapter = new ClaudeAgentAdapter({ queryTimeoutMs: 1_000 });
+    expect(adapter.buildOptions(input)).not.toHaveProperty("queryTimeoutMs");
   });
 });

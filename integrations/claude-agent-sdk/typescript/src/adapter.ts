@@ -1,7 +1,11 @@
 import { NativeChildRecovery } from "./native-recovery";
 import { startLoopbackMcp } from "./loopback-mcp";
+import { resolveHeartbeatIntervalMs, withHeartbeat } from "./heartbeat";
+import { validateQueryTimeoutMs } from "./config";
 import {
+  ABANDONED_CHILD_TOOL_RESULT,
   RecoveryRun,
+  clearStaleChildren,
   unresolvedToolUses,
   historicalToolResults,
   type SessionBinding,
@@ -115,9 +119,20 @@ export class ClaudeAgentAdapter extends AbstractAgent {
     { sessionId: string; lastUsed: number; active: boolean }
   >();
 
+  /**
+   * Resolved once, here: a bad value fails construction, and an env var that
+   * changes later can never make `run()` throw. `clone()` copies it.
+   */
+  private heartbeatIntervalMs: number;
+
   constructor(config: ClaudeAgentAdapterConfig = {}) {
     super(config);
     this.config = config;
+    // Fail at construction, not on the first run, on a bad value.
+    this.heartbeatIntervalMs = resolveHeartbeatIntervalMs(
+      config.heartbeatIntervalMs,
+    );
+    validateQueryTimeoutMs(config.queryTimeoutMs);
   }
 
   private evictSessions(): void {
@@ -168,6 +183,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
     cloned.activeQueries = this.activeQueries;
     cloned.sessions = this.sessions;
     cloned.config = { ...this.config };
+    cloned.heartbeatIntervalMs = this.heartbeatIntervalMs;
     if (this.headers) {
       cloned.headers = { ...this.headers };
     }
@@ -180,7 +196,17 @@ export class ClaudeAgentAdapter extends AbstractAgent {
     }
   }
 
+  /**
+   * While the run is open and nothing has been sent for `heartbeatIntervalMs`
+   * (a long tool call, say), a keepalive `CUSTOM` event named
+   * `HEARTBEAT_EVENT_NAME` is sent so hosts and proxies do not take the quiet
+   * run for a dead connection.
+   */
   run(input: RunAgentInput): Observable<BaseEvent> {
+    return withHeartbeat(this.runEvents(input), this.heartbeatIntervalMs);
+  }
+
+  private runEvents(input: RunAgentInput): Observable<ProcessedEvent> {
     return new Observable<ProcessedEvent>((subscriber) => {
       if (this.headers && Object.keys(this.headers).length > 0) {
         console.debug(
@@ -367,6 +393,17 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       let nativeHistory:
         | Awaited<ReturnType<typeof getSessionMessages>>
         | undefined;
+      // Clear abandoned children first so a binding left with only its
+      // pending call still gets the sibling check below. Persist before the
+      // SDK starts so a failed run cannot restore the block. RecoveryRun.restore
+      // does not clear abandoned children (it rejects a binding still holding
+      // them); RecoveryRun.observe and observeToolResult update the list only
+      // from what this run sees.
+      if (clearStaleChildren(binding, input)) {
+        if (recoveryConfig)
+          await recoveryConfig.store.save(threadId, structuredClone(binding!));
+        this.bindings.set(threadId, structuredClone(binding!));
+      }
       if (binding?.pending && !binding.unsupportedPendingTools?.length) {
         nativeHistory = await getSessionMessages(binding.sessionId, {
           dir: options.cwd,
@@ -576,6 +613,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
         frontendToolNames,
         subscriber,
         runCtx,
+        recovery.abandonedChildren,
       );
 
       await loopback?.close();
@@ -709,6 +747,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       maxSessions: _maxSessions,
       sessionTtlMs: _sessionTtlMs,
       queryTimeoutMs: _queryTimeoutMs,
+      heartbeatIntervalMs: _heartbeatIntervalMs,
       ...sdkOptions
     } = this.config;
 
@@ -834,6 +873,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       currentState: unknown;
       lastResultData: Record<string, unknown> | undefined;
     },
+    abandonedChildren?: ReadonlySet<string>,
   ): Promise<void> {
     // Per-run state (local to this invocation)
     let currentMessageId: string | null = null;
@@ -850,6 +890,47 @@ export class ClaudeAgentAdapter extends AbstractAgent {
     let accumulatedToolJson = "";
 
     const processedToolIds = new Set<string>();
+
+    // Subagent child calls stream live. A child the turn abandons (see
+    // RecoveryRun.abandonedChildren) never gets a result from the SDK, and the
+    // AG-UI client counts every started call without one as pending when
+    // RUN_FINISHED names none. At turn end each such child the client saw
+    // start is closed with a result that says it did not finish; a late SDK
+    // answer for it is then not sent a second time.
+    const startedToolCalls = new Set<string>();
+    const answeredToolCalls = new Set<string>();
+    const closedChildCalls = new Set<string>();
+    const closeAbandonedChildCalls = () => {
+      for (const toolCallId of abandonedChildren ?? []) {
+        if (
+          !startedToolCalls.has(toolCallId) ||
+          answeredToolCalls.has(toolCallId) ||
+          closedChildCalls.has(toolCallId)
+        )
+          continue;
+        closedChildCalls.add(toolCallId);
+        console.info(
+          `[ClaudeAdapter] Closing abandoned subagent child tool call ${toolCallId} as not finished`,
+        );
+        const toolMsg: Message = {
+          id: `${toolCallId}-result`,
+          role: "tool",
+          toolCallId,
+          content: ABANDONED_CHILD_TOOL_RESULT,
+          error: ABANDONED_CHILD_TOOL_RESULT,
+        };
+        upsertMessage(toolMsg);
+        subscriber.next({
+          type: EventType.TOOL_CALL_RESULT,
+          threadId,
+          runId,
+          messageId: toolMsg.id,
+          toolCallId,
+          content: ABANDONED_CHILD_TOOL_RESULT,
+          role: "tool",
+        });
+      }
+    };
 
     // ── MESSAGES_SNAPSHOT accumulation ──
     const runMessages: Message[] = [];
@@ -1010,6 +1091,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
               if (currentToolCallId) {
                 currentToolDisplayName = stripMcpPrefix(currentToolCallName);
                 processedToolIds.add(currentToolCallId);
+                startedToolCalls.add(currentToolCallId);
 
                 subscriber.next({
                   type: EventType.TOOL_CALL_START,
@@ -1195,6 +1277,8 @@ export class ClaudeAgentAdapter extends AbstractAgent {
               subscriber,
             );
             if (toolBlock.id) processedToolIds.add(toolBlock.id);
+            if (toolBlock.id && !isStateManagementTool(toolBlock.name ?? ""))
+              startedToolCalls.add(toolBlock.id);
             if (updatedState !== null) runCtx.currentState = updatedState;
           }
         }
@@ -1213,6 +1297,13 @@ export class ClaudeAgentAdapter extends AbstractAgent {
               if (block.type === "tool_result" && block.tool_use_id) {
                 const toolUseId = block.tool_use_id as string;
                 const resultContent = block.content;
+                if (closedChildCalls.has(toolUseId)) {
+                  console.info(
+                    `[ClaudeAdapter] Ignoring a late result for subagent child tool call ${toolUseId}, already closed as not finished`,
+                  );
+                  continue;
+                }
+                answeredToolCalls.add(toolUseId);
 
                 const toolMsg = buildAguiToolMessage(
                   toolUseId,
@@ -1281,6 +1372,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
         // Handle result messages
         else if (message.type === "result") {
           const resultMsg = message as SDKResultMessage;
+          closeAbandonedChildCalls();
 
           runCtx.lastResultData = {
             isError: (resultMsg as { is_error?: boolean }).is_error ?? false,

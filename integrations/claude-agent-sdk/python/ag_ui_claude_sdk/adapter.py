@@ -26,6 +26,8 @@ from ag_ui.core import (
     ToolCallStartEvent,
     ToolCallArgsEvent,
     ToolCallEndEvent,
+    ToolCallResultEvent,
+    ToolMessage as AguiToolMessage,
     StateSnapshotEvent,
     MessagesSnapshotEvent,
     CustomEvent,
@@ -68,9 +70,11 @@ from .handlers import (
     open_task_activity,
 )
 from .session import SessionWorker
+from .heartbeat import resolve_heartbeat_interval, with_heartbeat
+from .config import resolve_query_timeout
 from .loopback_mcp import LoopbackMcpServer
 from .utils import recovery_user_messages
-from .recovery import unresolved_tool_uses, historical_tool_results, SessionBinding, RecoveryRun
+from .recovery import unresolved_tool_uses, historical_tool_results, SessionBinding, RecoveryRun, clear_stale_children, ABANDONED_CHILD_TOOL_RESULT
 from .run_guidance import append_prompt, prepare_run_guidance
 from . import prompt_files
 
@@ -81,6 +85,37 @@ if not logger.handlers:
     handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
     logger.addHandler(handler)
     logger.setLevel(getattr(logging, os.getenv("LOGLEVEL", "INFO").upper(), logging.INFO))
+
+
+class _QueryDeadline:
+    """The SDK message stream, ending in ``TimeoutError`` once ``seconds`` have passed.
+
+    The clock runs from construction, so the cap is on the whole query, and
+    time the consumer spends away (backpressure) counts too. The timeout is
+    armed only while a message is being awaited, never across the run's own
+    ``yield``: ``asyncio.timeout`` cancels the task that entered it, and
+    between yields that task is busy elsewhere (the heartbeat pump waiting for
+    the next pull, or the consumer itself), where the cancellation would end
+    the run as a bare cancellation instead of a ``RUN_ERROR``. A deadline that
+    passed while nobody was pulling is reported at the next pull.
+    """
+
+    def __init__(self, stream, seconds: float):
+        self._stream = stream.__aiter__()
+        self._deadline = asyncio.get_running_loop().time() + seconds
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if asyncio.get_running_loop().time() >= self._deadline:
+            raise TimeoutError()
+        async with asyncio.timeout_at(self._deadline):
+            return await self._stream.__anext__()
+
+
+def _with_query_deadline(stream, seconds: Optional[float]):
+    return _QueryDeadline(stream, seconds) if seconds else stream
 
 
 class ClaudeAgentAdapter:
@@ -98,7 +133,7 @@ class ClaudeAgentAdapter:
         description: str = "",
         max_workers: int = 1000,
         worker_ttl_seconds: float = 1800,   # 30 min
-        query_timeout_seconds: Optional[float] = 300,   # 5 min; bounds a hung/slow worker
+        query_timeout_seconds: Optional[float] = 300,   # None or 0: no cap
         *,
         session_binding_store=None,
         resolve_profile=None,
@@ -106,8 +141,12 @@ class ClaudeAgentAdapter:
         defer_tools: tuple[str, ...] = (),
         native_child_recovery=None,
         run_guidance: bool = False,
+        heartbeat_interval: Optional[float] = None,
     ):
         self.name = name
+        # Seconds of quiet in an open run before a keepalive CUSTOM event is
+        # sent (heartbeat.py). None: AG_UI_HEARTBEAT_SECONDS, else 30. 0: off.
+        self._heartbeat_interval = resolve_heartbeat_interval(heartbeat_interval)
         self.description = description
         self._options = options
         if (session_binding_store is None) != (resolve_profile is None):
@@ -122,7 +161,11 @@ class ClaudeAgentAdapter:
         self._run_guidance = run_guidance
         self._max_workers = max_workers
         self._worker_ttl_seconds = worker_ttl_seconds
-        self._query_timeout_seconds = query_timeout_seconds
+        # Cap on the whole query's duration, 300 s by default. Heartbeats do
+        # not extend it: a worker can stay alive without answering, so long
+        # runs opt in with a larger cap or None / 0 (no cap). Validated here so
+        # a bad value fails at construction.
+        self._query_timeout_seconds = resolve_query_timeout(query_timeout_seconds)
         # thread_id -> {"worker": SessionWorker, "last_used": datetime, "active": bool, "active_runs": int}
         self._workers: Dict[str, Dict] = {}
         self._state_locks: Dict[str, asyncio.Lock] = {}
@@ -147,6 +190,11 @@ class ClaudeAgentAdapter:
         # garbage-collected mid-flight before the worker actually shuts down.
         # We discard each task from the set when it completes. (Item 7)
         self._pending_tasks: set = set()
+
+    # Seconds a run's cleanup waits for its worker to stop a query whose
+    # consumer has left (see ``SessionWorker.abandon_inflight``) before the
+    # worker is retired instead.
+    _ABANDON_TIMEOUT_SECONDS = 5.0
 
     def _spawn_cleanup_task(self, coro) -> "asyncio.Task":
         """Schedule a fire-and-forget cleanup coroutine, retaining a strong
@@ -281,10 +329,24 @@ class ClaudeAgentAdapter:
         self._per_thread_state.pop(thread_id, None)
         self._drop_thread_results(thread_id)
 
-    async def run(
+    def run(
         self, input_data: RunAgentInput, *, trusted_guidance: bool = False,
     ) -> AsyncIterator[BaseEvent]:
-        """Run the agent. Only a host that has authorized this run may set trusted_guidance."""
+        """Run the agent. Only a host that has authorized this run may set trusted_guidance.
+
+        While the run is open and nothing has been sent for ``heartbeat_interval``
+        seconds (a long tool call, say), a keepalive ``CUSTOM`` event named
+        ``HEARTBEAT_EVENT_NAME`` is sent so hosts and proxies do not take the
+        quiet run for a dead connection.
+        """
+        return with_heartbeat(
+            self._run_events(input_data, trusted_guidance=trusted_guidance),
+            self._heartbeat_interval,
+        )
+
+    async def _run_events(
+        self, input_data: RunAgentInput, *, trusted_guidance: bool = False,
+    ) -> AsyncIterator[BaseEvent]:
         from .utils import process_messages
 
         guidance = ""
@@ -362,6 +424,11 @@ class ClaudeAgentAdapter:
         # path, whose process ends with the run) are released in ``finally``.
         built_options = None
         worker_options = None
+        # The SessionWorker this run queried, if any, and whether its query
+        # ran to the end. A query cut short may still be running in the
+        # worker; ``finally`` stops it.
+        worker = None
+        query_finished = False
 
         # Task tool calls with an AG-UI activity still open. ``_stream_claude_sdk``
         # fills this and drains it on every path it survives, but a timeout or an
@@ -396,9 +463,9 @@ class ClaudeAgentAdapter:
                 native = NativeChildRecovery(self._native_child_recovery, {STATE_MANAGEMENT_TOOL_FULL_NAME: execute_state})
                 yield RunStartedEvent(type=EventType.RUN_STARTED, thread_id=thread_id, run_id=run_id)
                 try:
-                    async with asyncio.timeout(self._query_timeout_seconds):
-                        async for event in self._stream_claude_sdk(native.run(input_data, options, prompt), thread_id, run_id, input_data, {t.name for t in input_data.tools}, open_task_activities):
-                            yield event
+                    native_stream = _with_query_deadline(native.run(input_data, options, prompt), self._query_timeout_seconds)
+                    async for event in self._stream_claude_sdk(native_stream, thread_id, run_id, input_data, {t.name for t in input_data.tools}, open_task_activities):
+                        yield event
                 finally:
                     native.stop()
                 if native.session_id:
@@ -449,6 +516,14 @@ class ClaudeAgentAdapter:
                     else:
                         messages = get_session_messages(binding.session_id, directory=directory)
                     return messages
+                # Clear abandoned children first so a binding left with only its
+                # pending call still gets the sibling check below. Persist
+                # before the SDK starts so a failed run cannot restore the block.
+                # RecoveryRun.restore does not clear abandoned children (it
+                # rejects a binding still holding them); RecoveryRun.observe and
+                # observe_tool_result update the list only from what this run sees.
+                if clear_stale_children(binding, input_data):
+                    await self._save_binding(thread_id, binding)
                 if binding and binding.pending and not binding.unsupported_pending_tools:
                     native_history = await load_native_history()
                     unresolved = unresolved_tool_uses(native_history)
@@ -626,20 +701,16 @@ class ClaudeAgentAdapter:
                     snapshot=input_data.state
                 )
             
-            # Translate Claude SDK messages into AG-UI events
-            if self._query_timeout_seconds:
-                async with asyncio.timeout(self._query_timeout_seconds):
-                    async for event in self._stream_claude_sdk(
-                        message_stream, thread_id, run_id, input_data,
-                        frontend_tool_names, open_task_activities,
-                    ):
-                        yield event
-            else:
-                async for event in self._stream_claude_sdk(
-                    message_stream, thread_id, run_id, input_data,
-                    frontend_tool_names, open_task_activities,
-                ):
-                    yield event
+            # Translate Claude SDK messages into AG-UI events. The deadline
+            # wraps the SDK stream, not this loop: see _QueryDeadline.
+            message_stream = _with_query_deadline(message_stream, self._query_timeout_seconds)
+            async for event in self._stream_claude_sdk(
+                message_stream, thread_id, run_id, input_data,
+                frontend_tool_names, open_task_activities,
+                abandoned_children=recovery.abandoned_children if recovery else None,
+            ):
+                yield event
+            query_finished = True
             
             # Terminal event — owned by run(), one per run. On a turn whose
             # ResultMessage carried is_error (API failure, #2145) RUN_ERROR
@@ -738,6 +809,20 @@ class ClaudeAgentAdapter:
                 entry["last_used"] = datetime.now()
 
             try:
+                # The run ended before its query did: the consumer left, or the
+                # run was cancelled or timed out. If the thread keeps this
+                # worker, stop that query so the next run does not queue behind
+                # work nobody reads; a worker that will not stop is retired.
+                # (The error path has already stopped and dropped its worker.)
+                cached = self._workers.get(thread_id)
+                if (worker is not None and not query_finished
+                        and cached is not None and cached["worker"] is worker):
+                    if not await worker.abandon_inflight(self._ABANDON_TIMEOUT_SECONDS):
+                        logger.warning(
+                            f"Worker for thread={thread_id} did not stop its abandoned query; retiring it"
+                        )
+                        self._workers.pop(thread_id, None)
+                        await worker.stop(timeout=0)
                 if loopback is not None:
                     # Disconnect the SDK before stopping its tool transport.
                     owned_entry = self._workers.pop(thread_id, None)
@@ -1010,8 +1095,19 @@ class ClaudeAgentAdapter:
         input_data: RunAgentInput,
         frontend_tool_names: set[str],
         open_task_activities: Optional[dict] = None,
+        abandoned_children: Optional[set[str]] = None,
     ) -> AsyncIterator[BaseEvent]:
         """Translate a Claude SDK message stream into AG-UI events.
+
+        ``abandoned_children`` is the recovery run's live set of subagent child
+        calls dropped at a turn end without a result. Child calls stream live;
+        at each turn end, every abandoned child the client saw start and that
+        has no result is closed with a TOOL_CALL_RESULT carrying
+        ``ABANDONED_CHILD_TOOL_RESULT``, which says it did not finish. The AG-UI
+        client counts a started call without a result as pending when
+        ``RUN_FINISHED`` names none, so without this a successful run would
+        leave the child pending. A late SDK answer for a closed child is not
+        sent a second time.
 
         ``open_task_activities`` is the run's registry of Task tool calls with
         an open AG-UI activity. run() passes its own, so that a timeout or an
@@ -1037,6 +1133,24 @@ class ClaudeAgentAdapter:
         
         # Track which tools we've already emitted START for (to avoid duplicates)
         processed_tool_ids: set = set()
+
+        # Abandoned subagent child calls closed as not finished (see docstring).
+        started_tool_calls: set[str] = set()
+        answered_tool_calls: set[str] = set()
+        closed_child_calls: set[str] = set()
+
+        def close_abandoned_child_calls():
+            events = []
+            for call_id in list(abandoned_children or ()):
+                if call_id not in started_tool_calls or call_id in answered_tool_calls or call_id in closed_child_calls:
+                    continue
+                closed_child_calls.add(call_id)
+                logger.info('Closing abandoned subagent child tool call %s as not finished', call_id)
+                upsert_message(AguiToolMessage(id=f"{call_id}-result", role="tool", tool_call_id=call_id,
+                                           content=ABANDONED_CHILD_TOOL_RESULT, error=ABANDONED_CHILD_TOOL_RESULT))
+                events.append(ToolCallResultEvent(type=EventType.TOOL_CALL_RESULT, message_id=f"{call_id}-result",
+                                                  tool_call_id=call_id, content=ABANDONED_CHILD_TOOL_RESULT, role="tool"))
+            return events
 
         # Task tool calls with an open AG-UI activity, mapped to the
         # activity_type they were opened with, so the matching ToolResultBlock
@@ -1194,6 +1308,7 @@ class ClaudeAgentAdapter:
                         if current_tool_call_id:
                             current_tool_display_name = strip_mcp_prefix(current_tool_call_name)
                             processed_tool_ids.add(current_tool_call_id)
+                            started_tool_calls.add(current_tool_call_id)
                             
                             yield ToolCallStartEvent(
                                 type=EventType.TOOL_CALL_START,
@@ -1373,6 +1488,8 @@ class ClaudeAgentAdapter:
                         )
                         if tool_id:
                             processed_tool_ids.add(tool_id)
+                            if not _is_state_management_tool(getattr(block, 'name', '') or ''):
+                                started_tool_calls.add(tool_id)
                         if updated_state is not None:
                             self._per_thread_state[thread_id] = updated_state
                         async for event in tool_events:
@@ -1382,6 +1499,10 @@ class ClaudeAgentAdapter:
                     elif isinstance(block, ToolResultBlock):
                         tool_use_id = getattr(block, 'tool_use_id', None)
                         block_content = getattr(block, 'content', None)
+                        if tool_use_id in closed_child_calls:
+                            logger.info('Ignoring a late result for subagent child tool call %s, already closed as not finished', tool_use_id)
+                            continue
+                        answered_tool_calls.add(tool_use_id)
                         if tool_use_id:
                             upsert_message(build_agui_tool_message(tool_use_id, block_content, bool(getattr(block, "is_error", False))))
                         parent_id = getattr(message, 'parent_tool_use_id', None)
@@ -1403,6 +1524,8 @@ class ClaudeAgentAdapter:
                 )
             
             elif isinstance(message, ResultMessage):
+                for closing_event in close_abandoned_child_calls():
+                    yield closing_event
                 is_error = getattr(message, 'is_error', None)
                 result_text = getattr(message, 'result', None)
                 

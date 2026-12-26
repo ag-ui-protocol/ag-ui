@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- A subagent tool call still open when the parent turn ends (for example under a background subagent, or after an error result mid-subagent) no longer blocks the thread with "Claude SDK child tool calls remain unresolved". Only a genuinely deferred child call is retained and refused.
+- A subagent child tool call dropped at turn end without a result is closed before `RUN_FINISHED` with a `TOOL_CALL_RESULT` saying it did not finish (`ag_ui_claude_sdk.ABANDONED_CHILD_TOOL_RESULT`), so a successful run no longer leaves it in the client's pending tool calls. Child calls still stream live; a late answer for a closed child is not sent, and deferred calls stay pending.
+- Threads already blocked by such a binding recover on the next new user message: the stale child entries are cleared and saved. A request that does not end in a user message (empty history, assistant-last, a trailing tool result or a resume) leaves the binding unchanged. Bindings saved by older releases do not record which child calls were deferred, so a genuinely deferred child call saved by an older release is cleared too, unless it is the binding's pending call.
+- Long-running tool calls no longer let a run go silent: while a run is open and nothing has been sent for `heartbeat_interval` seconds (default 30, or `AG_UI_HEARTBEAT_SECONDS` in plain decimal seconds, read the same way by the TypeScript adapter; `0` disables; otherwise from 1 to 2147483.647, checked when the adapter is constructed, and any bad value, a string or `bool` included, raises `ValueError`), the adapter sends a `CUSTOM` `claude:heartbeat` event so hosts and proxies do not cut the connection.
+- `query_timeout_seconds` is validated when the adapter is built: `None` or `0` means no timeout; a negative, NaN or infinite value, a `bool`, a non-number, or a value above 2147483.647 s (the TypeScript adapter's maximum) raises `ValueError`. The default stays 300 s; heartbeats do not extend it.
+- A query timeout that runs out while the client is not reading (backpressure) now ends the run with `RUN_ERROR` when the client reads again, instead of cancelling the run. An external cancellation is still a cancellation.
+- A run that ends before its query does (the client leaves, the run is cancelled or times out) now interrupts that query, so the thread's next run no longer queues behind it. A worker that does not stop within 5 s is replaced. A run that completes keeps its worker and session as before.
+- `forwarded_props` keys starting with `openbot` (OpenBot host metadata such as `openbotRun`, `openbotThreadId`) are no longer logged as a warning on every run. They are dropped at debug level and never applied to Claude options, even if a custom whitelist names one. Other unknown keys still warn.
+
 ## 0.3.1 — 2026-12-18
 
 - Requires the bundled Claude Code CLI 2.1.350 at runtime; upgrades Python and TypeScript Agent SDKs together.

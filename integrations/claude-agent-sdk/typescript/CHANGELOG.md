@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- A subagent tool call still open when the parent turn ends (for example under a background subagent, or after an error result mid-subagent) no longer blocks the thread with "Claude SDK child tool calls remain unresolved". Only a genuinely deferred child call is retained and refused.
+- A subagent child tool call dropped at turn end without a result is closed before `RUN_FINISHED` with a `TOOL_CALL_RESULT` saying it did not finish (`ABANDONED_CHILD_TOOL_RESULT`), so a successful run no longer leaves it in the client's pending tool calls. Child calls still stream live; a late answer for a closed child is not sent, and deferred calls stay pending.
+- Threads already blocked by such a binding recover on the next new user message: the stale child entries are cleared and saved. A request that does not end in a user message (empty history, assistant-last, a trailing tool result or a resume) leaves the binding unchanged. Bindings saved by older releases do not record which child calls were deferred, so a genuinely deferred child call saved by an older release is cleared too, unless it is the binding's pending call.
+- Long-running tool calls no longer let a run go silent: while a run is open and nothing has been sent for `heartbeatIntervalMs` (default 30 s, or `AG_UI_HEARTBEAT_SECONDS` in plain decimal seconds, read the same way by the Python adapter, so `0x10` or `1e1` is rejected; `0` disables; otherwise at least 1 s and at most 2147483647 ms, checked when the adapter is constructed), the adapter sends a `CUSTOM` `claude:heartbeat` event so hosts and proxies do not cut the connection.
+- `null` means unset for `heartbeatIntervalMs`, as it does for `queryTimeoutMs`.
+- `forwardedProps` keys starting with `openbot` (OpenBot host metadata such as `openbotRun`, `openbotThreadId`) are no longer logged as a warning on every run. They are dropped at debug level and never applied to Claude options, even if a custom whitelist names one. Other unknown keys still warn.
+
+### Breaking changes
+
+- `queryTimeoutMs` is validated when the adapter is built: `undefined`, `null` or `0` means no timeout; a negative value, `NaN`, `Infinity`, a value above 2147483647 ms or a non-number now throws. Before, a value past 2147483647 made `setTimeout` fire after 1 ms.
+
 ## 0.0.11 — 2026-12-18
 
 - Upgraded Python and TypeScript Agent SDKs to use Claude Code CLI 2.1.350, with native recovery checks.

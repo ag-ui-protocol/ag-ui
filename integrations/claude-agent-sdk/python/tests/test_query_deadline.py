@@ -1,0 +1,145 @@
+"""``query_timeout_seconds`` ends a run with ``RUN_ERROR``, however the consumer reads it.
+
+The deadline caps the whole query. It must surface as exactly one
+``RUN_ERROR`` even when it runs out while the consumer is not reading (a
+slow client applying backpressure), and it must never be confused with an
+external cancellation, which stays a cancellation. Heartbeats neither extend
+the deadline nor depend on it.
+"""
+
+import asyncio
+import time
+
+import pytest
+
+from ag_ui.core import EventType
+from ag_ui_claude_sdk.adapter import ClaudeAgentAdapter
+from ag_ui_claude_sdk.heartbeat import HEARTBEAT_EVENT_NAME
+
+from .conftest import stream_event
+
+
+class _StreamsThenHangsWorker:
+    """Streams one text delta, then never answers again."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def start(self):
+        pass
+
+    def is_alive(self):
+        return True
+
+    def query(self, prompt, session_id="default"):
+        async def _gen():
+            yield stream_event({"type": "message_start"})
+            yield stream_event({
+                "type": "content_block_delta",
+                "delta": {"type": "text_delta", "text": "working"},
+            })
+            await asyncio.sleep(3600)
+            yield  # pragma: no cover
+
+        return _gen()
+
+    async def abandon_inflight(self, timeout):
+        return True
+
+    async def stop(self):
+        pass
+
+
+def _input(make_input):
+    return make_input(thread_id="deadline", run_id="r1",
+                      messages=[{"id": "1", "role": "user", "content": "hi"}])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heartbeat", [30, 0], ids=["heartbeat-on", "heartbeat-off"])
+async def test_deadline_during_backpressure_ends_in_one_run_error(make_input, monkeypatch, heartbeat):
+    # The consumer stops reading right after a streamed event and stays away
+    # past the deadline. When it comes back, the run ends in exactly one
+    # RUN_ERROR; the deadline must not cancel whatever task happens to be
+    # waiting (the heartbeat pump, or the consumer itself) instead.
+    monkeypatch.setattr("ag_ui_claude_sdk.adapter.SessionWorker", _StreamsThenHangsWorker)
+    adapter = ClaudeAgentAdapter(name="t", query_timeout_seconds=0.1, heartbeat_interval=heartbeat)
+    events = []
+
+    async def consume():
+        async for event in adapter.run(_input(make_input)):
+            events.append(event)
+            if event.type == EventType.TEXT_MESSAGE_CONTENT:
+                await asyncio.sleep(0.4)  # backpressure, well past the deadline
+
+    try:
+        try:
+            await asyncio.wait_for(consume(), timeout=5.0)
+        except asyncio.CancelledError:
+            pytest.fail("the deadline cancelled the run instead of ending it with RUN_ERROR")
+    finally:
+        await adapter.shutdown()
+
+    types = [e.type for e in events]
+    assert EventType.TEXT_MESSAGE_CONTENT in types
+    assert EventType.RUN_FINISHED not in types
+    errors = [e for e in events if e.type == EventType.RUN_ERROR]
+    assert [e.message for e in errors] == ["Query timed out after 0.1s"]
+    assert types[-1] == EventType.RUN_ERROR
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heartbeat", [30, 0], ids=["heartbeat-on", "heartbeat-off"])
+async def test_external_cancellation_stays_a_cancellation(make_input, monkeypatch, heartbeat):
+    # A caller that cancels the run (or a consumer that leaves) is not a
+    # deadline: no RUN_ERROR is produced and the cancellation propagates.
+    monkeypatch.setattr("ag_ui_claude_sdk.adapter.SessionWorker", _StreamsThenHangsWorker)
+    adapter = ClaudeAgentAdapter(name="t", query_timeout_seconds=30, heartbeat_interval=heartbeat)
+    events = []
+    streaming = asyncio.Event()
+
+    async def consume():
+        async for event in adapter.run(_input(make_input)):
+            events.append(event)
+            if event.type == EventType.TEXT_MESSAGE_CONTENT:
+                streaming.set()
+
+    task = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(streaming.wait(), timeout=5.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5.0)
+    finally:
+        await adapter.shutdown()
+    assert task.cancelled()
+    assert EventType.RUN_ERROR not in [e.type for e in events]
+
+
+@pytest.mark.asyncio
+async def test_heartbeats_do_not_extend_the_deadline(make_input, monkeypatch):
+    # Heartbeats keep flowing while the query is quiet, and the deadline still
+    # ends the run on time: a keepalive is not progress.
+    monkeypatch.setattr("ag_ui_claude_sdk.adapter.SessionWorker", _StreamsThenHangsWorker)
+    adapter = ClaudeAgentAdapter(name="t", query_timeout_seconds=0.3)
+    # Below the public 1 s minimum so the test stays fast; with_heartbeat
+    # itself takes any interval.
+    adapter._heartbeat_interval = 0.02
+    started = time.monotonic()
+    try:
+        events = await asyncio.wait_for(
+            _collect(adapter.run(_input(make_input))), timeout=5.0
+        )
+    finally:
+        await adapter.shutdown()
+    elapsed = time.monotonic() - started
+
+    heartbeats = [e for e in events if e.type == EventType.CUSTOM and e.name == HEARTBEAT_EVENT_NAME]
+    assert len(heartbeats) >= 3
+    assert [e.message for e in events if e.type == EventType.RUN_ERROR] == ["Query timed out after 0.3s"]
+    assert events[-1].type == EventType.RUN_ERROR
+    assert elapsed < 2.0
+
+
+async def _collect(stream):
+    return [event async for event in stream]
