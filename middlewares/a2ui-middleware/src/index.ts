@@ -43,7 +43,9 @@ import {
 import {
   validateA2UIComponents,
   MAX_A2UI_ATTEMPTS,
+  type A2UIValidateHook,
   type A2UIValidationCatalog,
+  type A2UIValidationError,
 } from "@ag-ui/a2ui-toolkit";
 import {
   basicCatalogId,
@@ -598,6 +600,7 @@ export class A2UIMiddleware extends Middleware {
           outerCallId: string | null; // the outer tool call this streaming inner was started inside (null if direct)
           componentsEmitted: boolean; // updateComponents sent (atomic)
           componentsRejected: boolean; // components closed but failed semantic validation (OSS-162) — never paint
+          rejectedErrors?: A2UIValidationError[]; // paint-time validation errors (e.g. from the `validate` hook)
           dataItemsKey: string; // repeated-array key derived from components
           dataItemsCount: number; // number of data items emitted so far
           dataComplete: boolean; // full (closed) data model emitted
@@ -749,6 +752,52 @@ export class A2UIMiddleware extends Middleware {
           : new Set(this.config.a2uiGenerationToolNames);
       let currentOuterCall: ToolCallStartEvent | null = null;
 
+      // Catalog ownership: the host/factory decides the catalog, not
+      // the subagent. Resolution order:
+      //   1. configured defaultCatalogId — explicit host override.
+      //   2. frontendCatalogId — the id of the catalog the renderer
+      //      actually registered (shipped on the run as the A2UI
+      //      schema context entry). Zero-config: an app whose only
+      //      catalog declaration is `<CopilotKit a2ui={{ catalog }}>`
+      //      gets the right id with no server-side setting.
+      //   3. a streamed catalogId (legacy) or the basic catalog.
+      // This keeps the streamed createSurface from referencing a
+      // catalog the frontend never registered (e.g. "basic" when the
+      // app uses a custom catalog) — which throws "Catalog not found".
+      //
+      // Treat an empty-string defaultCatalogId as unset: a `??`
+      // alone would propagate "" into the emitted createSurface and
+      // surface as "Catalog not found: " in the renderer, hiding
+      // the real cause (misconfiguration).
+      const catalogIdFor = (args: string): string => {
+        const configCatalogId =
+          this.config.defaultCatalogId &&
+          this.config.defaultCatalogId.length > 0
+            ? this.config.defaultCatalogId
+            : undefined;
+        const streamedCatalogId = extractStringField(args, "catalogId");
+        return (
+          configCatalogId ??
+          frontendCatalogId ??
+          (streamedCatalogId && streamedCatalogId !== "basic"
+            ? streamedCatalogId
+            : basicCatalogId(protocolVersion))
+        );
+      };
+      // The consumer's `validate` hook, bound to one call's context so the
+      // toolkit validator can run it after its own checks pass.
+      const validateHookFor = (
+        surfaceId: string,
+        catalogId: string,
+      ): A2UIValidateHook | undefined => {
+        const validate = this.config.validate;
+        return (
+          validate &&
+          ((input) =>
+            validate({ ...input, surfaceId, catalogId, protocolVersion }))
+        );
+      };
+
       // Explicit result envelopes can resolve a call even when argument
       // extraction did not paint. Preserve those paints and adapter failures.
       const settledActivityKeys = new Set<string>();
@@ -775,13 +824,19 @@ export class A2UIMiddleware extends Middleware {
           components: args.components,
           data: args.data,
           catalog,
+          validate: validateHookFor(args.surfaceId, catalogIdFor(entry.args)),
         });
-        if (!validation.valid) {
+        // A paint-time rejection (by the hook, checked before `data` arrived)
+        // stands: report its errors rather than the generic failure below.
+        const errors = validation.valid
+          ? (entry.rejectedErrors ?? [])
+          : validation.errors;
+        if (errors.length > 0) {
           return {
             error:
               "Invalid A2UI components: " +
-              validation.errors.map((e) => e.message).join("; "),
-            errors: validation.errors,
+              errors.map((e) => e.message).join("; "),
+            errors,
           };
         }
         if (!entry.componentsEmitted || entry.componentsRejected) {
@@ -934,38 +989,7 @@ export class A2UIMiddleware extends Middleware {
 
                 // Nothing actionable until we know which surface we're building.
                 if (surfaceId) {
-                  // Catalog ownership: the host/factory decides the catalog, not
-                  // the subagent. Resolution order:
-                  //   1. configured defaultCatalogId — explicit host override.
-                  //   2. frontendCatalogId — the id of the catalog the renderer
-                  //      actually registered (shipped on the run as the A2UI
-                  //      schema context entry). Zero-config: an app whose only
-                  //      catalog declaration is `<CopilotKit a2ui={{ catalog }}>`
-                  //      gets the right id with no server-side setting.
-                  //   3. a streamed catalogId (legacy) or the basic catalog.
-                  // This keeps the streamed createSurface from referencing a
-                  // catalog the frontend never registered (e.g. "basic" when the
-                  // app uses a custom catalog) — which throws "Catalog not found".
-                  //
-                  // Treat an empty-string defaultCatalogId as unset: a `??`
-                  // alone would propagate "" into the emitted createSurface and
-                  // surface as "Catalog not found: " in the renderer, hiding
-                  // the real cause (misconfiguration).
-                  const configCatalogId =
-                    this.config.defaultCatalogId &&
-                    this.config.defaultCatalogId.length > 0
-                      ? this.config.defaultCatalogId
-                      : undefined;
-                  const streamedCatalogId = extractStringField(
-                    streaming.args,
-                    "catalogId",
-                  );
-                  const catalogId =
-                    configCatalogId ??
-                    frontendCatalogId ??
-                    (streamedCatalogId && streamedCatalogId !== "basic"
-                      ? streamedCatalogId
-                      : basicCatalogId(protocolVersion));
+                  const catalogId = catalogIdFor(streaming.args);
 
                   // (2) Components — emit ONCE, only when the array is fully
                   // closed and every component has a `component` type. Partial
@@ -994,6 +1018,7 @@ export class A2UIMiddleware extends Middleware {
                         components,
                         catalog,
                         validateBindings: false,
+                        validate: validateHookFor(surfaceId, catalogId),
                       });
                       // The payload must be written in the protocol the catalog
                       // declares: v0.9 and 1.0 spell bindings differently, and a
@@ -1005,7 +1030,7 @@ export class A2UIMiddleware extends Middleware {
                             protocolVersion,
                             detectProtocolMarkers(components),
                           )
-                        : validation.errors;
+                        : (streaming.rejectedErrors = validation.errors);
                       if (errors.length === 0) {
                         streaming.schema = { surfaceId, catalogId, components };
                         streaming.dataItemsKey =

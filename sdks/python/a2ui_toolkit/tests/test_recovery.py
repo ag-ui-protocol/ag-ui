@@ -160,5 +160,35 @@ class TestGenerationDiagnostics(unittest.TestCase):
             )
 
 
+class TestValidateHook(unittest.TestCase):
+    def test_hook_rejection_triggers_a_retry_with_its_message_in_the_feedback(self):
+        prompts = []
+
+        def invoke(prompt, attempt):
+            prompts.append(prompt)
+            card = {**GOOD_CARD, "variant": "body1" if attempt == 1 else "body"}
+            return {**GOOD_ARGS, "components": [ROOT, card]}
+
+        def validate(hook_input):
+            if any(c.get("variant") == "body1" for c in hook_input["components"]):
+                return {"path": "/components/1/variant", "message": "Invalid enum value 'body1'"}
+            return None
+
+        res = run_a2ui_generation_with_recovery(
+            base_prompt="P",
+            invoke_subagent=invoke,
+            build_envelope=build_envelope,
+            catalog=CATALOG,
+            validate=validate,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual([a["ok"] for a in res["attempts"]], [False, True])
+        self.assertEqual(
+            res["attempts"][0]["errors"],
+            [{"code": "custom_validation_failed", "path": "/components/1/variant", "message": "Invalid enum value 'body1'"}],
+        )
+        self.assertIn("- [custom_validation_failed] /components/1/variant: Invalid enum value 'body1'", prompts[1])
+
+
 if __name__ == "__main__":
     unittest.main()
