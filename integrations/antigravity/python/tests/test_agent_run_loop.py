@@ -637,6 +637,51 @@ class TestParking:
         # A client must not dispatch its own tool for the server's event.
         assert events[0].tool_call_name == "calendar/set_theme"
 
+    async def test_mixed_mcp_calls_survive_partial_sdk_name_filtering(self):
+        """A filtered call must be restored beside calls the SDK retained."""
+        agent = AntigravityAgent(
+            mcp_servers=[ag_types.McpStdioServer(name="calendar", command="unused")]
+        )
+        bridge = UIBridge()
+        data = run_input(
+            tools=[AGUITool(name="set_theme", description="", parameters={})]
+        )
+        config = agent._build_agent(bridge, data, None)._config
+        runner = HookRunner()
+        for hook in config.hooks:
+            runner.register_hook(hook)
+        _, turn = await runner.dispatch_pre_turn("test")
+        original_calls = [
+            ag_types.ToolCall(name="set_theme", server_name="calendar"),
+            ag_types.ToolCall(name="list_events", server_name="calendar"),
+        ]
+        active = ag_types.Step(
+            id="traj:1",
+            step_index=1,
+            type=ag_types.StepType.TOOL_CALL,
+            source=ag_types.StepSource.MODEL,
+            status=ag_types.StepStatus.ACTIVE,
+            tool_calls=original_calls,
+        )
+        done = active.model_copy(update={"status": ag_types.StepStatus.DONE})
+        filtered_active = active.model_copy(update={"tool_calls": original_calls[1:]})
+        filtered_done = done.model_copy(update={"tool_calls": original_calls[1:]})
+
+        async def on_send():
+            await runner.dispatch_pre_step(turn, active)
+            await runner.dispatch_post_step(turn, done)
+
+        session = make_session(
+            FakeConversation([[filtered_active, filtered_done, filtered_done]], on_send),
+            bridge,
+        )
+        events = await drain(agent._run_locked(session, data))
+        starts = [event for event in events if event.type == "TOOL_CALL_START"]
+        assert [event.tool_call_name for event in starts] == [
+            "calendar/set_theme",
+            "calendar/list_events",
+        ]
+
     async def test_frontend_tools_are_suppressed_in_the_translator(self):
         """Both the bridge and the translator see the call; only one may emit."""
         agent = AntigravityAgent()
