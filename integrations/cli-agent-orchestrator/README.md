@@ -44,31 +44,20 @@ answer was ignored.
   before you start the demo. Being logged in is not enough; on a clean machine the demo agent
   otherwise stops at that setup and never reaches the permission prompt. The demo uses the
   `haiku` model and costs a few hundred tokens.
-- **Claude Code 2.1.334.** Current Claude Code (2.1.351) rewords its permission prompt, and CAO
-  2.5.5 and 2.6.0 do not recognise the new wording: the agent waits at its prompt and no card
-  appears. Use 2.1.334 until a CAO release after 2.6.0 says it supports the new wording, for
-  example with `npm install -g @anthropic-ai/claude-code@2.1.334`, and check `claude --version`
-  before you start. An npm-installed Claude Code otherwise updates itself in the background.
+- **Claude Code**, any version up to 2.1.358, the newest one checked, with CAO 2.7.0. No pin or
+  downgrade is needed. CAO 2.5.5 and 2.6.0 do not recognise the permission prompt of Claude Code
+  2.1.351 and later (no card appears), so with those CAO versions use Claude Code 2.1.334.
   `scripts/run-local.sh` starts the demo's agent with `DISABLE_AUTOUPDATER=1` (through
-  `cao launch --env`), which stops that while the demo runs.
+  `cao launch --env`), so its version stays fixed while the demo runs.
 
 ## Run it
 
-1. **Install CAO.** The demo needs CAO fixes (the run finishing after a decision, detecting Claude
-   Code's permission prompt, and starting current Claude Code versions) that were first released in
-   CAO 2.5.5. CAO 2.6.0, the newest release on PyPI, includes them. This integration was checked
-   with CAO 2.6.0 and Claude Code 2.1.334 on 2026-12-18:
+1. **Install CAO.** The demo needs CAO 2.7.0, the newest release on PyPI (released 2026-12-24).
+   This integration was checked with CAO 2.7.0 and Claude Code 2.1.358 on 2026-12-25:
 
    ```bash
-   uv tool install 'cli-agent-orchestrator[agui]==2.6.0'
+   uv tool install 'cli-agent-orchestrator[agui]==2.7.0'
    ```
-
-   With that pair, the card names the prompt `claude-code:permission_request`, because CAO 2.6.0
-   classifies Claude Code's prompt from its raw output
-   ([cli-agent-orchestrator#1515](https://github.com/awslabs/cli-agent-orchestrator/pull/1515)).
-   CAO 2.5.5 also runs the demo, but with Claude Code 2.1.334 its card names the prompt
-   `claude-code:unknown_prompt`. Approve and Reject behave the same on both. That comparison is
-   from an earlier check; 2.5.5 was not part of the 2026-12-18 run.
 
 2. **Start CAO and the agent.** All the commands below use paths relative to **the checkout root**
    (the top-level directory of your ag-ui clone, not a subdirectory such as `apps/dojo`). Start
@@ -88,21 +77,20 @@ answer was ignored.
    repository, and prints `RUN_DIR`, `CAO_URL` and `SESSION`. Keep the `RUN_DIR` line: teardown
    needs it.
 
-   **The demo can change one setting of yours.** CAO 2.5.5 and 2.6.0 set
-   `skipDangerousModePermissionPrompt` to `true` in `~/.claude/settings.json` every time they
-   launch Claude Code, whatever the permission mode
-   ([CAO issue #1781](https://github.com/awslabs/cli-agent-orchestrator/issues/1781)). A CAO that
-   writes the key only when it launches Claude Code with `--dangerously-skip-permissions` would not
-   touch your file with this demo, which uses the default permission mode. `run-local.sh` records
-   that one key before CAO starts (never the rest of the file). `--down` sets it back to what it was
-   when the key is `true` at that moment and was not `true` before, so a `true` that you or Claude
-   Code added during the run is undone too. Other settings you change while the demo runs stay. CAO
-   rewrites the file when it sets the key, so its indentation may differ afterwards. If the file
-   isn't valid JSON, the script won't start, because those CAO versions would replace it. If
-   `--down` can't restore the key, or can't hand it to another demo that is still running, it says
-   so, keeps the run directory so you can run `--down` on it again, and, when the file is the
-   problem, prints the line to fix by hand. With two demos running on the same settings file, the
-   last one to stop restores it; a demo run with another `HOME` restores its own file.
+   **Settings.** CAO 2.7.0 does not write `skipDangerousModePermissionPrompt` into
+   `~/.claude/settings.json` for this demo. CAO 2.5.5 and 2.6.0 do, every time they launch Claude
+   Code, whatever the permission mode
+   ([CAO issue #1781](https://github.com/awslabs/cli-agent-orchestrator/issues/1781)), so the
+   script still records that one key before CAO starts (never the rest of the file). `--down` sets
+   it back to what it was when the key is `true` at that moment and was not `true` before. If the
+   file isn't valid JSON, the script won't start, because those CAO versions would replace it. If
+   `--down` can't restore the key, it says so, keeps the run directory so you can run `--down` on
+   it again, and prints the line to fix by hand when the file is the problem.
+
+   The script also writes `.claude/settings.local.json` in the agent's temp directory with
+   `{"preferredNotifChannel":"notifications_disabled"}`, so Claude Code sends no desktop
+   notification while the prompt waits (see the last troubleshooting entry below). Your own
+   settings are not touched, and teardown removes it.
 
 3. **Watch the agent** (optional, in another terminal):
 
@@ -203,10 +191,14 @@ integrations/cli-agent-orchestrator/scripts/e2e-local.sh
 - **No card appears.** The agent may not be at its prompt yet. Check the pane, then send the
   message again. A message sent while nothing is pending just finishes with no card.
 - **The agent waits at a prompt, but no card appears.** CAO detects permission prompts by their
-  on-screen layout. If a Claude Code update changes that layout, CAO raises no interrupt and the
-  agent waits at its prompt in tmux. Check with `tmux attach -t <SESSION>`. Current Claude Code
-  (2.1.351) does exactly this with CAO 2.5.5 and 2.6.0, because it rewords its permission prompt;
-  use Claude Code 2.1.334 (see [Prerequisites](#prerequisites)).
+  on-screen wording. Check the pane with `tmux attach -t <SESSION>`. CAO 2.5.5 and 2.6.0 do not
+  recognise the wording of Claude Code 2.1.351 and later; use CAO 2.7.0 (see
+  [Prerequisites](#prerequisites)).
+- **Approve fails with "the cursor is not on a 'Yes' option, so Enter was not sent".** CAO 2.7.0
+  checks its copy of the screen before it presses Enter. A desktop notification from Claude Code
+  (seen with iTerm2, about 6 seconds after the prompt appears) can corrupt that copy, and then
+  every Approve is refused, retries included. The tmux pane itself is fine: answer the prompt there.
+  The script's notification setting is meant to prevent this.
 - **`port 9898 is already in use`.** Something else listens there, or an earlier run is still up.
   Tear that run down with its `RUN_DIR`, or set `CAO_PORT` to a free port (and use the same port in
   the Dojo's `CAO_URL`).

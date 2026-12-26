@@ -17,7 +17,8 @@
 #
 # The demo can change one setting of yours. CAO 2.5.5 and 2.6.0 write
 # "skipDangerousModePermissionPrompt": true into ~/.claude/settings.json every time they launch
-# Claude Code, whatever the permission mode (this demo uses the default one). Before CAO starts,
+# Claude Code, whatever the permission mode (this demo uses the default one). CAO 2.7.0 does not
+# write it for this demo. Before CAO starts,
 # this script records what that one key was (claude-skip-prompt.mjs; it keeps the key and nothing
 # else of the file). --down restores it when the key is true at that moment and was not true
 # before, so a true that you or Claude Code added during the run is undone too. It leaves the rest
@@ -25,8 +26,8 @@
 # CAO issue 1781 (https://github.com/awslabs/cli-agent-orchestrator/issues/1781) is about this write;
 # a CAO that writes the key only with --dangerously-skip-permissions would not touch the file here.
 #
-# The agent's Claude Code runs with DISABLE_AUTOUPDATER=1 (passed with cao launch --env), so it
-# cannot replace itself with a newer version during the demo.
+# The agent's Claude Code runs with DISABLE_AUTOUPDATER=1 (passed with cao launch --env), so its
+# version stays fixed while the demo runs.
 #
 # Written for bash 3.2, which is what macOS ships.
 set -euo pipefail
@@ -38,7 +39,7 @@ PROFILE="agui-approver"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROFILE_FILE="$SCRIPT_DIR/../agui-approver.md"
 SETTING_HELPER="$SCRIPT_DIR/claude-skip-prompt.mjs"
-CLAUDE_SETTINGS="${HOME:-}/.claude/settings.json"   # where CAO 2.5.5 and 2.6.0 write the key
+CLAUDE_SETTINGS="${HOME:-}/.claude/settings.json"   # where CAO 2.5.5 and 2.6.0 write the key (2.7.0 does not)
 TMP_ROOT="${TMPDIR:-/tmp}"
 TMP_ROOT="${TMP_ROOT%/}"
 START_TIMEOUT="${CAO_START_TIMEOUT:-60}"   # seconds to wait for cao-server /health
@@ -213,9 +214,9 @@ on_exit() {
 trap on_exit EXIT
 trap 'exit 130' INT TERM HUP
 
-# Record the one setting that CAO 2.5.5 and 2.6.0 are about to write, before anything starts.
+# Record the one setting that CAO 2.5.5 and 2.6.0 are about to write (2.7.0 does not), before anything starts.
 node "$SETTING_HELPER" record "$CLAUDE_SETTINGS" "$RUN_DIR/claude-setting.before" || exit 1
-echo "note: CAO 2.5.5 and 2.6.0 set skipDangerousModePermissionPrompt in $CLAUDE_SETTINGS; --down sets it back if it is true then and was not true before"
+echo "note: CAO 2.5.5 and 2.6.0 set skipDangerousModePermissionPrompt in $CLAUDE_SETTINGS, 2.7.0 does not; --down sets it back if it is true then and was not true before"
 
 echo "starting cao-server at $BASE (run dir: $RUN_DIR)"
 # Hand the server over to the run directory: its start time first, then its pid, so a pid file always
@@ -260,12 +261,19 @@ WORKDIR="$RUN_DIR/work"
 mkdir -m 700 "$WORKDIR"
 echo "$WORKDIR" >"$RUN_DIR/workdir"
 
+# Turn off Claude Code's desktop notification in this work dir only. About 6 seconds after a prompt
+# appears, some terminals (seen with iTerm2) get a notification, which tmux passes through as an
+# escape sequence. CAO 2.7.0 draws that text over the "Yes" row of its copy of the screen, then
+# refuses every Approve because the cursor is not on "Yes". It is in the run dir, so teardown
+# removes it, and your own Claude Code settings are not touched.
+mkdir -m 700 "$WORKDIR/.claude"
+printf '%s\n' '{"preferredNotifChannel":"notifications_disabled"}' >"$WORKDIR/.claude/settings.local.json"
+
 echo "launching $PROFILE in $WORKDIR (Claude Code takes ~20s to start)"
 # --auto-approve only skips cao launch's confirmation prompt. It does not change
 # the tool policy: permission prompts still reach the Dojo as approval cards.
-# DISABLE_AUTOUPDATER=1 keeps the agent's Claude Code from updating itself during the demo: a
-# version newer than 2.1.334 rewords the permission prompt, CAO does not recognise it, and no card
-# appears. It goes through --env because cao-server does not pass its own environment to the agent.
+# DISABLE_AUTOUPDATER=1 keeps the version of the agent's Claude Code fixed while the demo runs: a
+# later version may reword the permission prompt again. It goes through --env because cao-server does not pass its own environment to the agent.
 cao launch --agents "$PROFILE" --session-name "$SESSION" --working-directory "$WORKDIR" \
   --env DISABLE_AUTOUPDATER=1 --headless --auto-approve --async "Do your task now." >/dev/null
 

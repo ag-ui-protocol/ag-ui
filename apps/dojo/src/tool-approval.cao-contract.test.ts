@@ -1,25 +1,30 @@
 // CAO's interrupt contract, as read from awslabs/cli-agent-orchestrator at the
-// release the integration README installs (cli-agent-orchestrator 2.5.5). The cited
-// files under services/agui/ are unchanged from f8da9364, where they were first read:
+// release the integration README installs (cli-agent-orchestrator 2.7.0), in
+// services/agui/run_plane.py and services/agui/handoff_approval.py:
 //
 // - Every interrupt the /agui/v1/run run plane reports is built from one place,
-//   `AgUiInterrupt(...)` (services/agui/run_plane.py:403-418), from the single
-//   interrupt type `Interrupt(...)` (services/agui/handoff_approval.py:487).
+//   `AgUiInterrupt(...)` (run_plane.py:403-415), from the single interrupt type
+//   `Interrupt(...)` (handoff_approval.py:761).
 // - Its `reason` is `<namespace>:<local>`, from `classify_reason`
-//   (handoff_approval.py:74-99): the namespace is kiro, claude-code, codex or
-//   a kebab-cased provider name; the local part is one of permission_request,
-//   trust_prompt, approval_request or unknown_prompt (:102-137).
+//   (handoff_approval.py:97-122): the namespace is kiro, claude-code, codex or
+//   a kebab-cased provider name. The local part is one of permission_request,
+//   trust_prompt, approval_request or unknown_prompt, and for claude-code also
+//   plan_approval, bypass_prompt or model_upgrade_prompt (:159-217).
 // - Every interrupt's `responseSchema` is `{ approved: boolean }` (required),
 //   plus an optional `editedArgs` string only when "edit" is among its options
-//   (run_plane.py:159-177). Options come from handoff_approval.py:345-375 and
-//   are always a subset of approve / deny / edit.
-// - A resume entry is read by `_map_resume_payload` (run_plane.py:95-127):
-//   `{ approved: true }` approves, `{ approved: false }` denies, anything else
-//   without `approved` or `editedArgs` is an error (run_plane.py:306-320).
-//   An entry with status "cancelled" denies (run_plane.py:307-308).
+//   (run_plane.py:159-177). Options come from handoff_approval.py:566-607 and
+//   :730-760 and are a subset of approve / deny / edit. They can omit "approve"
+//   (bypass_prompt offers deny only; approve is dropped when the cursor is not
+//   on the "Yes" row) and can be empty (model_upgrade_prompt). claude-code
+//   permission_request offers approve and deny, not edit.
+// - A resume entry is read by `_map_resume_payload` (run_plane.py:95-126):
+//   `{ approved: true }` approves, `{ approved: false }` denies, a non-blank
+//   `editedArgs` means edit, and anything else is an error
+//   (run_plane.py:309-320). An entry with status "cancelled" denies
+//   (run_plane.py:307-308).
 //
 // So every CAO interrupt takes `{ approved }`; none asks a question that needs
-// a different payload. The fixtures below have the shape run_plane.py:386-413
+// a different payload. The fixtures below have the shape run_plane.py:388-415
 // puts on the wire (camelCase metadata, empty message).
 import assert from "node:assert/strict";
 import test from "node:test";
