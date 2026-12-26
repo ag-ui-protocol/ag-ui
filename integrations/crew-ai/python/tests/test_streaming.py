@@ -902,15 +902,127 @@ def test_tool_args_to_json_branches():
     assert _json.loads(f({"a": 1})) == {"a": 1}
 
 
-def test_translator_backend_tool_started_is_dropped():
-    """``tool_usage_started`` emits nothing; the whole call+result is emitted
-    atomically on ``tool_usage_finished`` (no dangling call)."""
+def test_translator_backend_tool_started_opens_call_and_finished_closes_it():
+    """``tool_usage_started`` opens the call (START/ARGS/END) so the client can
+    render a running tool, and ``tool_usage_finished`` closes it with just a
+    TOOL_CALL_RESULT under the SAME ``tool_call_id`` (paired through
+    ``started_event_id``, which crewai's event bus stamps on the finished event
+    from the started event's ``event_id``). Fixes #3589: previously the whole
+    call+result arrived atomically on ``finished``, after the tool returned."""
     tr = frames_mod.StreamFrameTranslator(
         thread_id="t", run_id="r", state_provider=dict,
     )
-    assert tr.translate(_ev(
-        "tool_usage_started", tool_name="get_weather", tool_args={"location": "SF"},
-    )) == []
+    opened = tr.translate(_ev(
+        "tool_usage_started", event_id="ev-start-1",
+        tool_name="get_weather", tool_args={"location": "SF"},
+    ))
+    assert [e.type for e in opened] == [
+        EventType.TOOL_CALL_START,
+        EventType.TOOL_CALL_ARGS,
+        EventType.TOOL_CALL_END,
+    ]
+    start, args, end = opened
+    assert start.tool_call_name == "get_weather"
+    assert start.parent_message_id  # tied to the assistant message
+    assert _json.loads(args.delta) == {"location": "SF"}
+    assert len({e.tool_call_id for e in opened}) == 1
+    tool_call_id = start.tool_call_id
+
+    closed = tr.translate(_ev(
+        "tool_usage_finished", event_id="ev-finish-1",
+        started_event_id="ev-start-1",
+        tool_name="get_weather", tool_args={"location": "SF"},
+        output='{"temperature": 20}',
+    ))
+    assert [e.type for e in closed] == [EventType.TOOL_CALL_RESULT]
+    assert closed[0].tool_call_id == tool_call_id
+    assert closed[0].content == '{"temperature": 20}'
+    assert closed[0].role == "tool"
+
+
+def test_translator_backend_tool_split_call_survives_messages_snapshot():
+    """A split started/finished call survives the method-finish
+    MESSAGES_SNAPSHOT exactly like the atomic path: the snapshot AssistantMessage
+    id equals the streamed START ``parent_message_id`` so the client does not
+    remount, and a second snapshot does not duplicate the pair."""
+    state = {"messages": [
+        {"role": "user", "content": "weather in SF", "id": "u1"},
+        {"role": "assistant", "content": "It is sunny in SF.", "id": "a1"},
+    ]}
+    tr = frames_mod.StreamFrameTranslator(
+        thread_id="t", run_id="r", state_provider=lambda: state,
+    )
+    opened = tr.translate(_ev(
+        "tool_usage_started", event_id="ev-start-1",
+        tool_name="get_weather", tool_args={"location": "SF"},
+    ))
+    tr.translate(_ev(
+        "tool_usage_finished", event_id="ev-finish-1",
+        started_event_id="ev-start-1",
+        tool_name="get_weather", tool_args={"location": "SF"},
+        output='{"temperature": 20}',
+    ))
+    snapshot = tr.translate(_ev("method_execution_finished", method_name="chat"))[0]
+    assert snapshot.type == EventType.MESSAGES_SNAPSHOT
+    assert [m.role for m in snapshot.messages] == [
+        "user", "assistant", "tool", "assistant",
+    ]
+    assert snapshot.messages[1].id == opened[0].parent_message_id
+    assert snapshot.messages[1].tool_calls[0].id == opened[0].tool_call_id
+    assert snapshot.messages[2].tool_call_id == opened[0].tool_call_id
+    again = tr.translate(_ev("method_execution_finished", method_name="chat"))
+    assert [m.role for m in again[0].messages] == [
+        "user", "assistant", "tool", "assistant",
+    ]
+
+
+def test_translator_backend_tool_concurrent_identical_calls_stay_separate():
+    """Two concurrent calls of the same tool with identical args are paired by
+    ``event_id``/``started_event_id``, not by (name, args): each RESULT lands on
+    its own call's ``tool_call_id``."""
+    tr = frames_mod.StreamFrameTranslator(
+        thread_id="t", run_id="r", state_provider=dict,
+    )
+    first = tr.translate(_ev(
+        "tool_usage_started", event_id="ev-start-1",
+        tool_name="slow_tool", tool_args={"seconds": 5},
+    ))
+    second = tr.translate(_ev(
+        "tool_usage_started", event_id="ev-start-2",
+        tool_name="slow_tool", tool_args={"seconds": 5},
+    ))
+    assert first[0].tool_call_id != second[0].tool_call_id
+    # Finish the SECOND call first: its RESULT must carry the second id.
+    out2 = tr.translate(_ev(
+        "tool_usage_finished", event_id="ev-finish-2",
+        started_event_id="ev-start-2",
+        tool_name="slow_tool", tool_args={"seconds": 5}, output="ok-2",
+    ))
+    assert [e.type for e in out2] == [EventType.TOOL_CALL_RESULT]
+    assert out2[0].tool_call_id == second[0].tool_call_id
+    assert out2[0].content == "ok-2"
+    out1 = tr.translate(_ev(
+        "tool_usage_finished", event_id="ev-finish-1",
+        started_event_id="ev-start-1",
+        tool_name="slow_tool", tool_args={"seconds": 5}, output="ok-1",
+    ))
+    assert [e.type for e in out1] == [EventType.TOOL_CALL_RESULT]
+    assert out1[0].tool_call_id == first[0].tool_call_id
+    assert out1[0].content == "ok-1"
+
+
+def test_translator_backend_tool_mcp_started_is_dropped():
+    """An MCP tool's ``tool_usage_started`` is dropped like its ``finished``:
+    MCP tools have their own translation seam, so the backend path must not
+    open a duplicate card for them."""
+    tr = frames_mod.StreamFrameTranslator(
+        thread_id="t", run_id="r", state_provider=dict,
+    )
+    for cls in ("MCPToolWrapper", "MCPNativeTool"):
+        assert tr.translate(_ev(
+            "tool_usage_started", tool_name="search", tool_args={},
+            tool_class=cls,
+        )) == [], cls
 
 
 def test_translator_backend_tool_error_events_are_dropped():
@@ -986,7 +1098,7 @@ def test_is_backend_tool_event_predicate():
 
 def test_is_recognized_event_covers_mapped_channels():
     """RAW passthrough must not duplicate a mapped event. is_recognized_event
-    covers backend ToolUsage (incl. the suppressed ``started``), crew/agent
+    covers backend ToolUsage (incl. the ``started`` opener), crew/agent
     lifecycle, and MCP, alongside the base types."""
     for t in (
         "tool_usage_started", "tool_usage_finished",
