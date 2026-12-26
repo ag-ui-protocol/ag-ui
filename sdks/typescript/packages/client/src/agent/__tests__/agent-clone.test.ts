@@ -42,6 +42,120 @@ describe("AbstractAgent cloning", () => {
     expect(cloned.state).toEqual(agent.state);
     expect(cloned.state).not.toBe(agent.state);
   });
+
+  it("keeps public methods bound on new and cloned agents", () => {
+    const agent = new CloneableTestAgent();
+
+    for (const target of [agent, agent.clone()]) {
+      const { subscribe, use, addMessage, addMessages, setMessages, setState } = target;
+      const subscription = subscribe({});
+
+      expect(use((input: RunAgentInput, next: AbstractAgent) => next.run(input))).toBe(target);
+      addMessage({ id: "msg-2", role: "user", content: "Second" });
+      addMessages([{ id: "msg-3", role: "user", content: "Third" }]);
+      setMessages([{ id: "msg-4", role: "user", content: "Fourth" }]);
+      setState({ stage: "updated" });
+
+      expect(target.messages).toHaveLength(1);
+      expect(target.messages[0].id).toBe("msg-4");
+      expect(target.state).toEqual({ stage: "updated" });
+      subscription.unsubscribe();
+    }
+  });
+
+  it("binds subclass overrides", () => {
+    class OverridingAgent extends CloneableTestAgent {
+      calls = 0;
+
+      override addMessage(message: Message) {
+        this.calls++;
+        super.addMessage(message);
+      }
+    }
+
+    const agent = new OverridingAgent();
+    const { addMessage } = agent;
+
+    addMessage({ id: "msg-2", role: "user", content: "Second" });
+
+    expect(agent.calls).toBe(1);
+    expect(agent.messages).toHaveLength(2);
+  });
+});
+
+describe("destructured run and lifecycle methods", () => {
+  class RunningTestAgent extends CloneableTestAgent {
+    run(input: RunAgentInput): Observable<BaseEvent> {
+      return new Observable<BaseEvent>((subscriber) => {
+        subscriber.next({
+          type: EventType.RUN_STARTED,
+          threadId: input.threadId,
+          runId: input.runId,
+        } as RunStartedEvent);
+        subscriber.next({
+          type: EventType.TEXT_MESSAGE_START,
+          messageId: "reply",
+          role: "assistant",
+        } as BaseEvent);
+        subscriber.next({
+          type: EventType.TEXT_MESSAGE_CONTENT,
+          messageId: "reply",
+          delta: "Hi",
+        } as BaseEvent);
+        subscriber.next({
+          type: EventType.TEXT_MESSAGE_END,
+          messageId: "reply",
+        } as BaseEvent);
+        subscriber.next({
+          type: EventType.RUN_FINISHED,
+          threadId: input.threadId,
+          runId: input.runId,
+        } as BaseEvent);
+        subscriber.complete();
+      });
+    }
+  }
+
+  it("runs through a destructured runAgent on new and cloned agents", async () => {
+    const agent = new RunningTestAgent();
+
+    const targets: AbstractAgent[] = [agent, agent.clone()];
+    for (const target of targets) {
+      const { runAgent } = target;
+
+      const { newMessages } = await runAgent();
+
+      expect(newMessages.map((m) => [m.id, m.content])).toEqual([["reply", "Hi"]]);
+      expect(target.messages.at(-1)?.id).toBe("reply");
+    }
+    // The clone's run did not write into the original.
+    expect(agent.messages.filter((m) => m.id === "reply")).toHaveLength(1);
+  });
+
+  it("clones through a destructured clone", () => {
+    const agent = new RunningTestAgent();
+    const { clone } = agent;
+
+    const cloned = clone();
+
+    expect(cloned).toBeInstanceOf(RunningTestAgent);
+    expect(cloned).not.toBe(agent);
+  });
+
+  it("aborts the HttpAgent's own run through a destructured abortRun", () => {
+    const agent = new HttpAgent({ url: "https://example.com/agent" });
+    const cloned = agent.clone() as HttpAgent;
+
+    // HttpAgent's override is the one bound, and each copy aborts its own run.
+    const { abortRun } = cloned;
+    abortRun();
+
+    expect(cloned.abortController.signal.aborted).toBe(true);
+    expect(agent.abortController.signal.aborted).toBe(false);
+
+    agent.abortRun.call(undefined);
+    expect(agent.abortController.signal.aborted).toBe(true);
+  });
 });
 
 describe("HttpAgent cloning", () => {
