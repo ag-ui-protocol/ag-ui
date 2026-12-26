@@ -273,6 +273,160 @@ describe("delegated call arguments (PNI-549)", () => {
   });
 
   it.each([
+    ["an unfinished call", false],
+    ["an unfinished call and an existing reply", true],
+  ])(
+    "places a replayed delegation result before newer messages for %s",
+    async (_label, withExistingReply) => {
+      const financeCallId = "call-finance";
+      const answeredCallId = "call-finance-answered";
+      const itCallId = "call-it";
+      const financeParent = "assistant-finance";
+      const itParent = "assistant-it";
+      const financeArgs = JSON.stringify({
+        agentName: "Finance Agent",
+        task: "Look up the reference for invoice 42.",
+      });
+      const itArgs = JSON.stringify({
+        agentName: "IT Agent",
+        task: "Look up the reference for ticket 73.",
+      });
+      const delegation = (
+        toolCallId: string,
+        parentMessageId: string,
+        args: string,
+      ) =>
+        streamedArgsEvents(args)
+          .slice(1, -1)
+          .map((event) => ({
+            ...event,
+            toolCallId,
+            ...(event.type === EventType.TOOL_CALL_START && {
+              parentMessageId,
+            }),
+          }));
+      const start = {
+        type: EventType.RUN_STARTED,
+        threadId: "t1",
+        runId: "r1",
+      };
+      const finish = {
+        type: EventType.RUN_FINISHED,
+        threadId: "t1",
+        runId: "r1",
+      };
+      const orchestrationAgent = new StubOrchestrationAgent([
+        start,
+        ...delegation(itCallId, itParent, itArgs),
+        ...delegation(financeCallId, financeParent, financeArgs),
+        finish,
+      ]);
+      const nextRun = new StubOrchestrationAgent([start, finish]);
+      const continuation = vi.fn((input: RunAgentInput) => nextRun.run(input));
+      const firstRun = orchestrationAgent.run.bind(orchestrationAgent);
+      vi.spyOn(orchestrationAgent, "run")
+        .mockImplementationOnce(firstRun)
+        .mockImplementation(continuation);
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string, init?: RequestInit) => {
+          const { origin, hostname } = new URL(url);
+          const finance = hostname === "finance.example";
+          return init?.method === "POST"
+            ? Response.json({
+                jsonrpc: "2.0",
+                id: JSON.parse(String(init.body)).id,
+                result: {
+                  kind: "message",
+                  messageId: finance ? "finance-result" : "it-result",
+                  role: "agent",
+                  parts: [{ kind: "text", text: finance ? "FIN-42" : "IT-73" }],
+                },
+              })
+            : Response.json({
+                name: finance ? "Finance Agent" : "IT Agent",
+                description: finance ? "Invoice lookups" : "IT ticket lookups",
+                url: origin,
+                version: "1.0.0",
+                capabilities: {},
+                defaultInputModes: ["text"],
+                defaultOutputModes: ["text"],
+                skills: [],
+              });
+        }),
+      );
+
+      try {
+        const agent = new A2AMiddlewareAgent({
+          agentUrls: ["https://finance.example", "https://it.example"],
+          orchestrationAgent,
+        });
+        const input = makeInput();
+        const answeredCall = {
+          id: answeredCallId,
+          type: "function" as const,
+          function: { name: TOOL_NAME, arguments: financeArgs },
+        };
+        const existingReply = {
+          id: "answered-finance-result",
+          role: "tool" as const,
+          toolCallId: answeredCallId,
+          content: "FIN-41",
+        };
+        const laterUserMessage = {
+          id: "later-request",
+          role: "user" as const,
+          content: "Please include the IT ticket too.",
+        };
+        input.messages.push(
+          {
+            id: "request",
+            role: "user",
+            content: "Find the invoice and ticket references.",
+          },
+          {
+            id: financeParent,
+            role: "assistant",
+            toolCalls: [
+              ...(withExistingReply ? [answeredCall] : []),
+              {
+                id: financeCallId,
+                type: "function",
+                function: { name: TOOL_NAME, arguments: financeArgs },
+              },
+            ],
+          },
+        );
+        if (withExistingReply) {
+          input.messages.push(existingReply, laterUserMessage);
+        }
+        const result = await collect(agent, input);
+        expect(result.completed).toBe(true);
+        expect(continuation).toHaveBeenCalledTimes(1);
+        const messages = continuation.mock.calls[0][0].messages.slice(2);
+        expect(messages).toMatchObject([
+          {
+            id: financeParent,
+            role: "assistant",
+            toolCalls: [
+              ...(withExistingReply ? [{ id: answeredCallId }] : []),
+              { id: financeCallId },
+            ],
+          },
+          ...(withExistingReply ? [existingReply] : []),
+          { role: "tool", toolCallId: financeCallId, content: "FIN-42" },
+          ...(withExistingReply ? [laterUserMessage] : []),
+          { id: itParent, role: "assistant", toolCalls: [{ id: itCallId }] },
+          { role: "tool", toolCallId: itCallId, content: "IT-73" },
+        ]);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it.each([
     ["a single call", ["finance-request"]],
     [
       "parallel calls in the same assistant message",
