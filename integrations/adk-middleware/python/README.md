@@ -210,13 +210,13 @@ pytest tests/test_adk_agent.py
 ### Option 1: Direct Usage
 
 ```python
-from ag_ui_adk import ADKAgent
+from ag_ui_adk import ADKAgent, AGUIToolset
 from google.adk.agents import Agent
 
 # 1. Create your ADK agent
 my_agent = Agent(
     name="assistant",
-    instruction="You are a helpful assistant."
+    instruction="You are a helpful assistant.",
     tools=[
         AGUIToolset(), # Add the tools provided by the AG-UI client
     ]
@@ -230,21 +230,24 @@ agent = ADKAgent(
 )
 
 # 3. Use directly with AG-UI RunAgentInput
-async for event in agent.run(input_data):
-    print(f"Event: {event.type}")
+async def run_agent(input_data):
+    async for event in agent.run(input_data):
+        print(f"Event: {event.type}")
+
+# From an async function: await run_agent(input_data)
 ```
 
 ### Option 2: FastAPI Server
 
 ```python
 from fastapi import FastAPI
-from ag_ui_adk import ADKAgent, add_adk_fastapi_endpoint
+from ag_ui_adk import ADKAgent, add_adk_fastapi_endpoint, AGUIToolset
 from google.adk.agents import Agent
 
 # 1. Create your ADK agent
 my_agent = Agent(
     name="assistant",
-    instruction="You are a helpful assistant."
+    instruction="You are a helpful assistant.",
     tools=[
         AGUIToolset(), # Add the tools provided by the AG-UI client
     ]
@@ -349,7 +352,7 @@ This will start a FastAPI server that connects your ADK middleware to the Dojo a
 
 ```python
 import asyncio
-from ag_ui_adk import ADKAgent
+from ag_ui_adk import ADKAgent, AGUIToolset
 from google.adk.agents import Agent
 from ag_ui.core import RunAgentInput, UserMessage
 
@@ -449,6 +452,7 @@ def my_tool(tool_context: ToolContext) -> str:
 ### In Instruction Providers via Session State
 
 ```python
+from google.adk.agents import Agent
 from google.adk.agents.readonly_context import ReadonlyContext
 from ag_ui_adk import CONTEXT_STATE_KEY
 
@@ -461,7 +465,7 @@ def dynamic_instructions(ctx: ReadonlyContext) -> str:
 
     return instructions
 
-agent = LlmAgent(
+agent = Agent(
     name="assistant",
     instruction=dynamic_instructions,  # Callable instruction provider
 )
@@ -538,7 +542,7 @@ Use the AGUIToolset to expose tools from the AG-UI client to the ADK agent. By d
 
 ```python
 from ag_ui_adk import ADKAgent, AGUIToolset
-from google.adk.agents import Agent
+from google.adk.agents import LlmAgent
 
 hello_agent = LlmAgent(
     name='HelloAgent',

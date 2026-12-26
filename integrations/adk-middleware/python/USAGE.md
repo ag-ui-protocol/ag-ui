@@ -191,7 +191,7 @@ use the `from_app()` constructor:
 from google.adk.apps import App
 from google.adk.agents import Agent
 from google.adk.plugins.logging_plugin import LoggingPlugin
-from ag_ui_adk import ADKAgent, add_adk_fastapi_endpoint
+from ag_ui_adk import ADKAgent, AGUIToolset, add_adk_fastapi_endpoint
 
 # Create ADK App with plugins and configs
 app = App(

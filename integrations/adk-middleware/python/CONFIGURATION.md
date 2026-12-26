@@ -24,7 +24,7 @@ from google.adk.agents import Agent
 # Create your ADK agent
 my_agent = Agent(
     name="assistant",
-    instruction="You are a helpful assistant."
+    instruction="You are a helpful assistant.",
     tools=[
         AGUIToolset(), # Add the tools provided by the AG-UI client
     ]
