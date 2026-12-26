@@ -283,11 +283,47 @@ class UIBridge:
         return [ag_hooks._pre_step(remember), ag_hooks._post_step(remember)]
 
     def restore_mcp_calls(self, step: ag_types.Step) -> ag_types.Step:
-        """Restore only missing calls, keeping the normal step order and IDs."""
+        """Re-insert calls the SDK stripped, keeping the ones it returned as-is.
+
+        Calls are matched to the hook snapshot by `id`, falling back to
+        `(name, server_name)`, one snapshot call per step call. A matched call
+        keeps the step's version (the SDK may have normalized it); only calls
+        with no match are restored, at their original positions. Calls the
+        step has that the snapshot lacks stay after the snapshot's calls.
+        """
         original = self._mcp_steps.pop((step.id, step.status), None)
-        if original is not None and not step.tool_calls:
-            return step.model_copy(update={"tool_calls": original.tool_calls})
-        return step
+        if original is None:
+            return step
+
+        returned = list(step.tool_calls)
+        matched: Dict[int, ag_types.ToolCall] = {}
+        taken: set[int] = set()
+        for i, call in enumerate(original.tool_calls):
+            if not call.id:
+                continue
+            for j, kept in enumerate(returned):
+                if j not in taken and kept.id == call.id:
+                    matched[i] = kept
+                    taken.add(j)
+                    break
+        for i, call in enumerate(original.tool_calls):
+            if i in matched:
+                continue
+            for j, kept in enumerate(returned):
+                if (
+                    j not in taken
+                    and kept.name == call.name
+                    and kept.server_name == call.server_name
+                ):
+                    matched[i] = kept
+                    taken.add(j)
+                    break
+
+        if len(matched) == len(original.tool_calls):
+            return step
+        merged = [matched.get(i, call) for i, call in enumerate(original.tool_calls)]
+        merged.extend(kept for j, kept in enumerate(returned) if j not in taken)
+        return step.model_copy(update={"tool_calls": merged})
 
     def on_tool_budget_exhausted(self, halt: Callable[[], Awaitable[None]]) -> None:
         """Sets what the budget hook calls once a turn runs out of tool calls."""
