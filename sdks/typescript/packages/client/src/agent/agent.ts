@@ -136,6 +136,12 @@ export abstract class AbstractAgent {
    * See MastraAgent.clone().
    */
   protected middlewares: Middleware[] = [];
+  /**
+   * When present (HttpAgent), abortRun() aborts this controller. Middleware
+   * wrappers forward it so RetryMiddleware can cancel a pending backoff for
+   * the originating run.
+   */
+  public abortController?: AbortController;
   // Emits to immediately detach from the active run (stop processing its stream)
   private activeRunDetach$?: Subject<void>;
   private activeRunCompletionPromise?: Promise<void>;
@@ -385,6 +391,11 @@ export abstract class AbstractAgent {
                 },
                 get state() {
                   return nextAgent.state;
+                },
+                // Forward HttpAgent.abortController so RetryMiddleware can bind
+                // backoff cancellation to the originating run's abort signal.
+                get abortController() {
+                  return nextAgent.abortController;
                 },
               }) as AbstractAgent,
             this, // Original agent is the final 'next'
@@ -995,6 +1006,11 @@ export abstract class AbstractAgent {
             },
             get state() {
               return nextAgent.state;
+            },
+            // Same forwarding as runAgent(), so an aborted bridged run does
+            // not leave a RetryMiddleware backoff pending.
+            get abortController() {
+              return nextAgent.abortController;
             },
           }) as AbstractAgent,
         this,

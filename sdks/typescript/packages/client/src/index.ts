@@ -11,7 +11,17 @@ export * from "./chunks";
 export * from "./middleware";
 export * from "./interrupts";
 
-export { Middleware, FilterToolCallsMiddleware } from "./middleware";
-export type { MiddlewareFunction } from "./middleware";
+export {
+  Middleware,
+  FilterToolCallsMiddleware,
+  RetryMiddleware,
+  isRetryableError,
+} from "./middleware";
+export type {
+  MiddlewareFunction,
+  RetryMiddlewareConfig,
+  RetryInfo,
+  RetrySleep,
+} from "./middleware";
 export * from "./enforce";
 export * from "./activity-history";
