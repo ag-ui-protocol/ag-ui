@@ -97,6 +97,18 @@ function mediaSource(data: string, mediaType: string | undefined): PartSource {
   };
 }
 
+/**
+ * A stored attachment (a Mastra `file` part: base64, a data URI, or a URL in
+ * `data`) as the AG-UI content part it came from, with its filename.
+ */
+export function storedFileToContentPart(
+  data: string,
+  mimeType: string | undefined,
+  filename?: unknown,
+): ContentPart {
+  return mediaPart(mediaSource(data, mimeType || undefined), filename);
+}
+
 function mediaPart(source: PartSource, filename?: unknown): ContentPart {
   return {
     type: mediaPartType(source.mimeType),

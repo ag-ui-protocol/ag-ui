@@ -1,9 +1,18 @@
 import type { MastraRunGuidanceOptions } from "./run-guidance";
-import type { Message, PartSource, TextPart } from "@ag-ui/client";
+import type {
+  AssistantMessage,
+  InputContent,
+  Message,
+  PartSource,
+  TextPart,
+  ToolCall,
+  ToolMessage,
+} from "@ag-ui/client";
 import { AbstractAgent, contentToText } from "@ag-ui/client";
 import type { MastraClient } from "@mastra/client-js";
 import type { Mastra } from "@mastra/core";
 import type { CoreMessage } from "@mastra/core/llm";
+import type { MastraDBMessage, MastraMessagePart } from "@mastra/core/agent";
 import { Agent as LocalMastraAgent } from "@mastra/core/agent";
 import { RequestContext } from "@mastra/core/request-context";
 import {
@@ -15,9 +24,20 @@ import {
 import {
   canOwnReasoning,
   decodeReasoningArtifact,
+  encodeReasoningArtifact,
+  isEmptyReasoningArtifact,
+  mergeReasoningArtifact,
+  readReasoningArtifact,
   reasoningArtifactToMastraParts,
 } from "./encrypted-reasoning";
-import { contentPartsToModelOutput } from "./tool-results";
+import {
+  contentPartsToModelOutput,
+  modelOutputToContentParts,
+  readModelOutput,
+  storedFileToContentPart,
+  toolResultContent,
+} from "./tool-results";
+import { continuationMessageId, toolResultMessageId } from "./message-ids";
 
 /**
  * CoreMessage extended with an optional `id` field.
@@ -521,6 +541,341 @@ export function convertAGUIMessagesToMastra(
           !skippedToolCallIds.has(part.toolCallId),
       ),
   );
+}
+
+/**
+ * Turns the ordered parts of a stored Mastra USER message into AG-UI user
+ * content. A single text part collapses to a plain string (the shape the live
+ * bridge and every AG-UI client produce for typed input); anything richer
+ * becomes an InputContent array.
+ */
+function mastraPartsToAGUIUserContent(
+  parts: MastraMessagePart[],
+): string | InputContent[] {
+  const content: InputContent[] = [];
+  for (const part of parts) {
+    if (part.type === "text") {
+      if (part.text) content.push({ type: "text", text: part.text });
+    } else if (part.type === "file") {
+      // Mastra keeps the attachment as the client sent it: base64, a data URI,
+      // or a URL. The live tool-result path parses the same three forms.
+      content.push(
+        storedFileToContentPart(
+          part.data,
+          part.mimeType,
+          (part as { filename?: unknown }).filename,
+        ) as InputContent,
+      );
+    }
+    // `source`, `source-document`, `step-start`, `data-*`: no AG-UI input
+    // equivalent, so they are dropped rather than guessed at.
+  }
+  if (content.length === 1 && content[0]!.type === "text") {
+    return (content[0] as Extract<InputContent, { type: "text" }>).text;
+  }
+  return content;
+}
+
+/**
+ * The parts to convert. A message saved in Mastra's older flat form has no
+ * usable parts and keeps its text in `content.content`, so that text stands in
+ * for them (the same fallback the system branch uses).
+ */
+function usableParts(message: MastraDBMessage): MastraMessagePart[] {
+  const parts = message.content?.parts ?? [];
+  const usable = parts.some(
+    (part) =>
+      part.type === "text" ||
+      part.type === "file" ||
+      part.type === "tool-invocation" ||
+      part.type === "reasoning",
+  );
+  const legacy = message.content?.content;
+  if (!usable && typeof legacy === "string" && legacy !== "") {
+    return [{ type: "text", text: legacy } as MastraMessagePart];
+  }
+  return parts;
+}
+
+/**
+ * A stored reasoning part as an AG-UI reasoning message's text and opaque
+ * provider artefact. Mastra can leave `reasoning` empty and keep the visible
+ * text, an Anthropic signature or a redacted block in `details`, with the
+ * provider's metadata beside it. The artefact is encoded the way the live
+ * bridge encodes REASONING_ENCRYPTED_VALUE, so the next run hands it back to
+ * the provider.
+ */
+function storedReasoning(part: MastraMessagePart): {
+  text: string;
+  encryptedValue?: string;
+} {
+  const stored = part as {
+    reasoning?: unknown;
+    details?: unknown;
+    providerMetadata?: unknown;
+  };
+  const details = Array.isArray(stored.details) ? stored.details : [];
+  let detailText = "";
+  let signature: string | undefined;
+  let redactedData: unknown;
+  for (const detail of details) {
+    if (typeof detail !== "object" || detail === null) continue;
+    const item = detail as {
+      type?: unknown;
+      text?: unknown;
+      signature?: unknown;
+      data?: unknown;
+    };
+    if (item.type === "text" && typeof item.text === "string") {
+      detailText += item.text;
+      if (typeof item.signature === "string" && item.signature !== "") {
+        signature = item.signature;
+      }
+    } else if (
+      item.type === "redacted" &&
+      item.data !== undefined &&
+      item.data !== ""
+    ) {
+      redactedData = item.data;
+    }
+  }
+  const text =
+    typeof stored.reasoning === "string" && stored.reasoning !== ""
+      ? stored.reasoning
+      : detailText;
+  const artifact = mergeReasoningArtifact(
+    readReasoningArtifact({ providerMetadata: stored.providerMetadata }) ?? {},
+    {
+      ...(signature !== undefined ? { signature } : {}),
+      ...(redactedData !== undefined ? { redactedData } : {}),
+    },
+  );
+  return isEmptyReasoningArtifact(artifact)
+    ? { text }
+    : { text, encryptedValue: encodeReasoningArtifact(artifact) };
+}
+
+/**
+ * A settled tool invocation's AG-UI result content: the parts of the model
+ * output Mastra stored beside it (what the model was sent, e.g. an image from
+ * `toModelOutput`), as the live bridge emits them, otherwise the raw result.
+ */
+function storedToolResultContent(
+  part: MastraMessagePart,
+  result: unknown,
+): ToolMessage["content"] {
+  const parts = modelOutputToContentParts(
+    readModelOutput((part as { providerMetadata?: unknown }).providerMetadata),
+  );
+  if (parts) return parts;
+  if (typeof result === "string") return result;
+  return toolResultContent(result, undefined);
+}
+
+/** Concatenated text of a stored message's text parts. */
+function mastraPartsToText(parts: MastraMessagePart[]): string {
+  return parts
+    .filter(
+      (part): part is Extract<MastraMessagePart, { type: "text" }> =>
+        part.type === "text",
+    )
+    .map((part) => part.text)
+    .join("");
+}
+
+/** Stored tool-invocation states that carry a settled result. */
+const SETTLED_TOOL_STATES = new Set([
+  "result",
+  "output-error",
+  "output-denied",
+]);
+
+/**
+ * Converts stored Mastra messages into AG-UI messages — the inverse of
+ * {@link convertAGUIMessagesToMastra}.
+ *
+ * The input is what Mastra's own history APIs return: `memory.recall()` on a
+ * local agent, or `MastraClient.getMemoryThread(...).listMessages()` against a
+ * Mastra server. Both hand back `MastraDBMessage[]`. Use it to rehydrate a
+ * thread that Mastra Memory already owns (e.g. after a page reload on a
+ * self-hosted runtime, where there is no CopilotKit-side event store to replay
+ * from) by seeding the client with the returned messages, or by emitting them
+ * as a MESSAGES_SNAPSHOT.
+ *
+ * A Mastra assistant turn stores text, tool calls, tool results and further
+ * text as ordered parts of ONE message, while AG-UI models the same turn as
+ * assistant -> tool -> assistant. The turn is therefore split at each tool
+ * boundary, reusing the live bridge's continuation ids (see `./message-ids`) so
+ * the restored history dedups against Mastra's stored ids on the next run
+ * instead of being persisted again.
+ *
+ * A `step-start` part between tool calls marks a new model step, so calls in
+ * different steps become separate assistant messages while calls in one step
+ * stay together. A tool result restores the model output Mastra stored beside
+ * it (the parts the model saw, e.g. an image from `toModelOutput`) the way the
+ * live bridge emits it. Reasoning is read from `reasoning` or, when that is
+ * empty, from `details`, and any provider artefact (signature, redacted block,
+ * provider metadata) travels as the message's `encryptedValue`.
+ *
+ * What storage cannot recover: Mastra stores a tool that threw as
+ * `state: "result"` with the error message as a string, so it is restored as
+ * that text without an `error` flag. Only `output-error` / `output-denied`
+ * states are restored as failures.
+ *
+ * Parts with no AG-UI equivalent (`source`, `source-document`, `data-*`) are
+ * dropped. `signal` messages are Mastra-internal and skipped.
+ */
+export function convertMastraMessagesToAGUI(
+  messages: MastraDBMessage[],
+): Message[] {
+  const result: Message[] = [];
+
+  for (const message of messages) {
+    if (message.role === "signal") continue;
+
+    const parts = usableParts(message);
+
+    if (message.role === "system") {
+      const text = mastraPartsToText(parts) || message.content?.content || "";
+      if (text) {
+        result.push({ id: message.id, role: "system", content: text });
+      }
+      continue;
+    }
+
+    if (message.role === "user") {
+      const content = mastraPartsToAGUIUserContent(parts);
+      const isEmpty = typeof content === "string" ? !content : !content.length;
+      if (!isEmpty) {
+        result.push({ id: message.id, role: "user", content });
+      }
+      continue;
+    }
+
+    // assistant: walk the parts in order, flushing a segment at every
+    // tool -> text boundary so the transcript keeps call -> result -> text.
+    let text = "";
+    let toolCalls: ToolCall[] = [];
+    let toolResults: ToolMessage[] = [];
+    // Reasoning for the segment being built, and reasoning that arrived after
+    // its tool call and therefore belongs to the NEXT segment (the trailing
+    // text), kept apart so a flush cannot hoist it above the tool result.
+    let reasoning: Message[] = [];
+    let carriedReasoning: Message[] = [];
+    let reasoningCount = 0;
+    let segment = 0;
+
+    const flush = () => {
+      // Reasoning leads its segment: the model reasons, then answers.
+      result.push(...reasoning);
+      if (text || toolCalls.length > 0) {
+        const assistant: AssistantMessage = {
+          id:
+            segment === 0
+              ? message.id
+              : continuationMessageId(message.id, segment),
+          role: "assistant",
+          ...(text ? { content: text } : {}),
+          ...(toolCalls.length > 0 ? { toolCalls } : {}),
+        };
+        result.push(assistant);
+      }
+      result.push(...toolResults);
+      text = "";
+      toolCalls = [];
+      toolResults = [];
+      reasoning = carriedReasoning;
+      carriedReasoning = [];
+      segment += 1;
+    };
+
+    for (const part of parts) {
+      if (part.type === "step-start") {
+        // Mastra opens a step for each model call. Calls made in one step are
+        // parallel; a call after a step boundary answered the previous step's
+        // results, so it starts a new AG-UI message rather than joining them.
+        if (toolCalls.length > 0) flush();
+        continue;
+      }
+
+      if (part.type === "text") {
+        // Text that follows a tool call belongs to the next AG-UI message.
+        if (toolCalls.length > 0) flush();
+        text += part.text;
+        continue;
+      }
+
+      if (part.type === "tool-invocation") {
+        const invocation = part.toolInvocation;
+        toolCalls.push({
+          id: invocation.toolCallId,
+          type: "function",
+          function: {
+            name: invocation.toolName,
+            arguments: JSON.stringify(invocation.args ?? {}),
+          },
+        });
+        if (SETTLED_TOOL_STATES.has(invocation.state)) {
+          // Only `output-error` and `output-denied` mark a failure. A tool
+          // that threw is stored by Mastra 1.x as `state: "result"` with the
+          // error message as a plain string result, which storage cannot tell
+          // apart from a successful string result: it is restored as that
+          // text, without the `error` field.
+          const failed = invocation.state !== "result";
+          const toolMessage: ToolMessage = {
+            id: toolResultMessageId(invocation.toolCallId),
+            role: "tool",
+            toolCallId: invocation.toolCallId,
+            // Passed as stored: an explicit `null` serializes to "null" like
+            // the live bridge's result, and only `undefined` becomes "".
+            content: storedToolResultContent(part, invocation.result),
+            ...(failed
+              ? {
+                  error:
+                    invocation.errorText ??
+                    (invocation.state === "output-denied"
+                      ? "tool call denied"
+                      : "tool call failed"),
+                }
+              : {}),
+          };
+          toolResults.push(toolMessage);
+        }
+        continue;
+      }
+
+      if (part.type === "reasoning") {
+        // Held until the segment flushes rather than emitted inline: flushing
+        // here would either reorder the segment's text or split it across two
+        // messages sharing one id. Only a tool boundary opens a new segment,
+        // matching the live bridge's id scheme.
+        const { text: reasoningText, encryptedValue } = storedReasoning(part);
+        // A redacted block has no visible text but still has to go back to
+        // the provider, so an artefact alone is enough to keep the message.
+        if (reasoningText || encryptedValue) {
+          reasoningCount += 1;
+          const reasoningMessage: Message = {
+            id: `${message.id}-reasoning-${reasoningCount}`,
+            role: "reasoning",
+            content: reasoningText,
+            ...(encryptedValue ? { encryptedValue } : {}),
+          };
+          // After a tool call, hold it for the next segment so it renders below
+          // the tool result rather than above the call that produced it.
+          if (toolCalls.length > 0) carriedReasoning.push(reasoningMessage);
+          else reasoning.push(reasoningMessage);
+        }
+        continue;
+      }
+    }
+    flush();
+    // Reasoning that followed the last tool result with no answer after it:
+    // flush() moved it into `reasoning` for a segment that never comes. Emit it
+    // after the result, without an empty assistant message.
+    result.push(...reasoning);
+  }
+
+  return result;
 }
 
 export interface GetRemoteAgentsOptions {
