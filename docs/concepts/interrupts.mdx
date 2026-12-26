@@ -455,8 +455,9 @@ set `payload`, so a producer may also accept the receipt there.
 The resumed run should emit `RunError`, and the tool should not run, when:
 
 - the action drifted, for example the destination, resource, or effect changed;
-- the receipt is missing, or its signature cannot be verified;
-- the receipt records a denial while the payload says `approved: true`.
+- a receipt is required and is missing, or its signature cannot be verified;
+- the receipt records a denial while the payload says `approved: true`;
+- the answer arrives after the interrupt's `expiresAt`.
 
 A repeated resume stays safe to replay (contract rule 5): return the recorded
 result and do not run the tool a second time.
