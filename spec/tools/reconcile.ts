@@ -163,8 +163,10 @@ function parsePython(): Model {
         .find((base) => /^[A-Z]\w*$/.test(base) && base !== "BaseModel");
       const fields: Shape = new Map();
       for (const line of block.split("\n")) {
+        // The spaces tell a field's default from a keyword argument inside its
+        // annotation, as in `Annotated[List[X], Field(fail_fast=True)]`.
         const match =
-          /^ {4}([a-z_][a-z0-9_]*)\s*:\s*([^=]+?)(\s*=\s*(.+))?$/.exec(line);
+          /^ {4}([a-z_][a-z0-9_]*)\s*:\s*(.+?)(\s+=\s+(.+))?$/.exec(line);
         if (!match) continue;
         const [, field, annotation, , fallback] = match;
         if (field === "model_config") continue;

@@ -535,6 +535,21 @@ describe("the Python emitter", () => {
       "List[Annotated[int, Field(ge=0)]]",
     );
   });
+
+  it("makes every list inside RunAgentInput fail fast, and no other", () => {
+    const schema = realSchema();
+    schema.$defs.Context.properties.tags = {
+      type: "array",
+      items: { type: "string", description: "A tag." },
+      description: "A list added later.",
+    };
+    const models = emitModels(buildModel(schema));
+    expect(models).toContain(
+      "tags: Optional[Annotated[List[str], Field(fail_fast=True)]]",
+    );
+    // An event's own list is read by a client, not taken from one.
+    expect(models).toContain("    messages: List[Message]\n");
+  });
 });
 
 describe("the schema reference page", () => {
