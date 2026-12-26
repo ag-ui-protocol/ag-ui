@@ -99,6 +99,38 @@ class TestCatalogSemantics(unittest.TestCase):
         self.assertTrue(r["valid"])
 
 
+class TestCatalogAllOfConstraints(unittest.TestCase):
+    def test_required_props_nested_in_all_of_are_enforced(self):
+        # Real A2UI 1.0 catalogs declare most required props inside `allOf`
+        # branches alongside `$ref` mixins (Button: component/child/action).
+        # The TypeScript toolkit enforces those cumulatively and ignores
+        # `anyOf` alternatives; the Python validator must agree.
+        catalog = {
+            "components": {
+                "Metric": {
+                    "allOf": [
+                        {"$ref": "common_types.json#/$defs/ComponentCommon"},
+                        {"required": ["label", "value"]},
+                    ],
+                    "anyOf": [{"required": ["optionalAlternative"]}],
+                }
+            }
+        }
+        r = validate_a2ui_components(
+            components=[{"id": "root", "component": "Metric", "value": "42"}],
+            catalog=catalog,
+        )
+        self.assertFalse(r["valid"])
+        self.assertEqual(
+            [e for e in r["errors"] if e["code"] == "missing_required_prop"],
+            [{
+                "code": "missing_required_prop",
+                "path": "components[0].label",
+                "message": "Component 'Metric' (index 0) is missing required prop 'label'",
+            }],
+        )
+
+
 class TestChildRefs(unittest.TestCase):
     def test_structural_child_unresolved(self):
         comps = [{"id": "root", "component": "Row", "children": {"componentId": "ghost", "path": "/items"}}]
