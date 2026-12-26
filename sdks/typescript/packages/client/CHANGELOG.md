@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.9 — 2026-12-26
+
+- Maintenance release; no consumer-facing changes identified.
+
+### Breaking changes
+
+None.
+
 ## 1.0.8 — 2026-12-24
 
 - `fast-json-patch` 3.2.0 or later is now required (was 3.1.1).
