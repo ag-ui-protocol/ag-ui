@@ -9,6 +9,9 @@ const agentConfigs = menuIntegrations.map((integration) => ({
 }));
 
 const featureFiles = ["page.tsx", "style.css", "README.mdx"];
+// Shown only when a feature has them, e.g. a component moved out of page.tsx
+// so it can be tested (page files may export only page fields).
+const optionalFeatureFiles = ["steps.tsx"];
 
 async function getFile(_filePath: string | undefined, _fileName?: string) {
   if (!_filePath) {
@@ -92,6 +95,11 @@ async function getFeatureFrontendFiles(featureId: string) {
 
   for (const fileName of featureFiles) {
     retrievedFiles.push(await getFile(featurePath, fileName));
+  }
+  for (const fileName of optionalFeatureFiles) {
+    if (fs.existsSync(path.join(featurePath, fileName))) {
+      retrievedFiles.push(await getFile(featurePath, fileName));
+    }
   }
 
   return retrievedFiles;
