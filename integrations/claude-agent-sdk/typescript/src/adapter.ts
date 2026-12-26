@@ -355,6 +355,11 @@ export class ClaudeAgentAdapter extends AbstractAgent {
           this.bindings.set(threadId, saved);
           if (recoveryConfig) await recoveryConfig.store.save(threadId, saved);
         }
+        if (runCtx.lastResultData?.isError) {
+          throw new Error(
+            "SDK resume/run failed; check the original files, tools, credentials and execution configuration.",
+          );
+        }
         subscriber.next({
           type: EventType.RUN_FINISHED,
           threadId,
@@ -1281,9 +1286,12 @@ export class ClaudeAgentAdapter extends AbstractAgent {
         // Handle result messages
         else if (message.type === "result") {
           const resultMsg = message as SDKResultMessage;
+          const isError =
+            (resultMsg as { is_error?: boolean }).is_error ?? false;
+          const resultText = (resultMsg as { result?: string }).result;
 
           runCtx.lastResultData = {
-            isError: (resultMsg as { is_error?: boolean }).is_error ?? false,
+            isError,
             durationMs: (resultMsg as { duration_ms?: number }).duration_ms,
             durationApiMs: (resultMsg as { duration_api_ms?: number })
               .duration_api_ms,
@@ -1296,8 +1304,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
               .structured_output,
           };
 
-          const resultText = (resultMsg as { result?: string }).result;
-          if (!hasStreamedText && resultText) {
+          if (!hasStreamedText && resultText && !isError) {
             // With partial streaming disabled, ResultMessage repeats the last
             // complete assistant message. Preserve its canonical identity.
             const lastAssistant = runMessages

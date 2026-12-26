@@ -15,6 +15,7 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async (original) => ({
   ...sdk,
 }));
 import { ClaudeAgentAdapter } from "./adapter";
+import { NATIVE_CLI_VERSION, NativeHistory } from "./native-history";
 import type { SessionBinding } from "./recovery";
 const pending = {
   id: "original-call",
@@ -1049,5 +1050,76 @@ it.each([[], ["FINAL"], ["OTHER"], ["FINAL", "FINAL"]])(
     const start = events.find((e) => e.type === "TEXT_MESSAGE_START");
     expect(start.messageId).toBe(assistants.at(-1).id);
     if (matches) expect(start.messageId).toBe(`canonical-${texts.length - 1}`);
+  },
+);
+
+it.each([
+  {
+    name: "result text on API error",
+    result: {
+      type: "result",
+      subtype: "success",
+      is_error: true,
+      result: "API rate limit exceeded",
+      session_id: "11111111-1111-4111-8111-111111111111",
+    },
+  },
+  {
+    name: "errors array on SDKResultError",
+    result: {
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      errors: ["Execution failed", "Worker exited"],
+      session_id: "11111111-1111-4111-8111-111111111111",
+    },
+  },
+])(
+  "emits one safe RUN_ERROR without assistant fallback in nativeChildRecovery ($name)",
+  async ({ result }) => {
+    const childrenSpy = vi
+      .spyOn(NativeHistory.prototype, "children")
+      .mockResolvedValue([]);
+    sdk.query.mockImplementationOnce(() =>
+      Object.assign(
+        (async function* () {
+          yield {
+            type: "system",
+            subtype: "init",
+            claude_code_version: NATIVE_CLI_VERSION,
+            session_id: "11111111-1111-4111-8111-111111111111",
+          };
+          yield result;
+        })(),
+        { close: vi.fn() },
+      ),
+    );
+    try {
+      const adapter = new ClaudeAgentAdapter({
+        nativeChildRecovery: {
+          directory: "unused",
+          tools: ["Read"],
+          execute: vi.fn(),
+          acquire: async () => async () => {},
+        },
+      });
+      const events = await collect(adapter, {
+        ...request(),
+        state: null,
+        messages: [{ id: "u1", role: "user", content: "hello" }],
+      });
+      const types = events.map((event) => event.type);
+      expect(types).not.toContain("TEXT_MESSAGE_START");
+      expect(types).not.toContain("MESSAGES_SNAPSHOT");
+      expect(types).not.toContain("RUN_FINISHED");
+      expect(types.filter((type) => type === "RUN_ERROR")).toHaveLength(1);
+      expect(events.at(-1)).toMatchObject({
+        type: "RUN_ERROR",
+        message:
+          "SDK resume/run failed; check the original files, tools, credentials and execution configuration.",
+      });
+    } finally {
+      childrenSpy.mockRestore();
+    }
   },
 );
