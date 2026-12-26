@@ -1,0 +1,50 @@
+{
+  "name": "activity-implicit-transfer",
+  "area": "activity",
+  "description": "A snapshot without replace transfers ownership.",
+  "specPage": "/spec/1.0/events/activity",
+  "kill": "Check a replacing snapshot against the original owner.",
+  "stream": [
+    {
+      "type": "RUN_STARTED",
+      "threadId": "t",
+      "runId": "r",
+      "protocolVersion": "1.0"
+    },
+    {
+      "type": "ACTIVITY_SNAPSHOT",
+      "messageId": "m",
+      "activityType": "search",
+      "content": {},
+      "subagentRunId": "s1"
+    },
+    {
+      "type": "ACTIVITY_SNAPSHOT",
+      "messageId": "m",
+      "activityType": "search",
+      "content": {},
+      "subagentRunId": "s2"
+    },
+    {
+      "type": "RUN_FINISHED",
+      "threadId": "t",
+      "runId": "r"
+    }
+  ],
+  "expect": {
+    "outcome": "completed",
+    "eventTypes": [
+      "RUN_STARTED",
+      "ACTIVITY_SNAPSHOT",
+      "ACTIVITY_SNAPSHOT",
+      "RUN_FINISHED"
+    ],
+    "messages": [
+      {
+        "id": "m",
+        "role": "activity",
+        "subagentRunId": "s2"
+      }
+    ]
+  }
+}
