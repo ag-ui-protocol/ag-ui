@@ -431,6 +431,10 @@ try {
         );
       };
     }
+    // A person answers later than a script does. About 6 seconds after a prompt appears, Claude Code
+    // may send a desktop notification, and CAO 2.7.0 then refuses Approve. Waiting here tests the
+    // click at that later time.
+    if (phase === "approve") await sleep(10_000);
     const decideAt = runs.length;
     const decisionAt = Date.now();
     await page

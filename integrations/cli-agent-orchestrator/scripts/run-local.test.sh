@@ -203,10 +203,12 @@ CAO_PORT=9898 "$RUN_LOCAL" >"$ROOT/w.out" 2>&1
 W_DIR="$(field RUN_DIR "$ROOT/w.out")"
 W_WORK="$(cat "$W_DIR/workdir")"
 check "the recorded workdir is a directory inside the run dir" test "$W_WORK" = "$W_DIR/work" -a -d "$W_WORK"
+check "the workdir turns off Claude Code's notification, with exactly that one setting" test "$(cat "$W_WORK/.claude/settings.local.json")" = '{"preferredNotifChannel":"notifications_disabled"}'
 mkdir "$ROOT/other-tmp"
 TMPDIR="$ROOT/other-tmp" "$RUN_LOCAL" --down "$W_DIR" >"$ROOT/w2.out" 2>&1; rw=$?
 check "--down under a different TMPDIR succeeded" test "$rw" -eq 0
 check "the run dir and the workdir are both gone" test ! -e "$W_DIR" -a ! -e "$W_WORK"
+check "the notification setting went away with the run dir" test ! -e "$W_WORK/.claude/settings.local.json"
 
 echo "== --down refuses a directory that is not a run directory"
 world
