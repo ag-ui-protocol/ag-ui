@@ -6,6 +6,15 @@
 - Sends audio only when the new `audioInputSupported` config is `true`; omitted, audio stays disabled, since a provider class cannot tell whether the selected model accepts audio input. Refused clips are reported in `MediaDropped` as `configured model does not support audio input` and kept out of the seed, replayed history and session history; an audio-only message ends in `MEDIA_RESOLUTION_FAILED`.
 - Keeps the client's original attachment filenames (`metadata.filename` or `metadata.fileName`) in native persistence: the user message records each named image, document, video and delivered audio block under `metadata.custom["ag-ui"].attachments`, which Strands writes into session snapshots and leaves out of provider requests. The model-visible document name stays neutral.
 
+## 1.0.4 — 2026-12-26
+
+- Validation of `RunAgentInput` lists now stops at the first invalid item instead of reporting one issue per invalid item.
+- The Strands endpoint lists at most ten issues in its 400 reply.
+
+### Breaking changes
+
+- Error responses for invalid run input lists now report fewer issues (stops at first invalid item; max ten per 400). Re-verify any code parsing validation error details.
+
 ## 1.0.3 — 2026-12-08
 
 - Added `identity.type` declaration via `getCapabilities()` so hosts can detect the adapter's framework.
