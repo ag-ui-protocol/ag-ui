@@ -235,6 +235,23 @@ AG-UI 1.0 defines 31 event types in eight families. See the [spec](https://docs.
 | [Subagents](https://docs.ag-ui.com/spec/1.0/events/subagents) | `SUBAGENT_STARTED` `SUBAGENT_FINISHED` `SUBAGENT_ERROR` |
 | [Passthrough](https://docs.ag-ui.com/spec/1.0/events/passthrough) | `RAW` `CUSTOM` |
 
+## Agent skills
+
+This repo ships an agent-skills plugin marketplace so coding agents can load
+project-accurate guidance (protocol events, building agents, adding
+integrations, A2UI). The `ag-ui` plugin package is under
+[`plugins/ag-ui/`](plugins/ag-ui) (skills, manifests, and assets — kept separate
+from the monorepo-root [`.mcp.json`](.mcp.json) used for local Nx/Playwright
+development). The agent-agnostic catalog is
+[`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json).
+Codex and Claude Code manifests are
+[`plugins/ag-ui/.codex-plugin/plugin.json`](plugins/ag-ui/.codex-plugin/plugin.json)
+and [`plugins/ag-ui/.claude-plugin/plugin.json`](plugins/ag-ui/.claude-plugin/plugin.json).
+
+```bash
+npx skills add ag-ui-protocol/ag-ui
+```
+
 ## Community
 
 - **Questions and ideas:** [Discord](https://discord.gg/Jd3FzfdJa8) and [GitHub Discussions](https://github.com/ag-ui-protocol/ag-ui/discussions)
