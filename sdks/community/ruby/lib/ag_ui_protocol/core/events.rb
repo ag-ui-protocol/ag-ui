@@ -117,7 +117,7 @@ module AgUiProtocol
           {
             type: @type,
             timestamp: @timestamp,
-            raw_event: @raw_event
+            raw_event: @raw_event.nil? ? nil : AgUiProtocol::Util::Opaque.new(@raw_event)
           }
         end
       end
@@ -744,7 +744,7 @@ module AgUiProtocol
           super.merge(
             message_id: @message_id,
             activity_type: @activity_type,
-            content: @content,
+            content: @content.nil? ? nil : AgUiProtocol::Util::Opaque.new(@content),
             replace: @replace
           )
         end
@@ -785,7 +785,7 @@ module AgUiProtocol
           super.merge(
             message_id: @message_id,
             activity_type: @activity_type,
-            patch: @patch
+            patch: @patch.nil? ? nil : AgUiProtocol::Util::Opaque.new(@patch)
           )
         end
       end
@@ -1052,7 +1052,12 @@ module AgUiProtocol
 
         sig { returns(T::Hash[Symbol, T.untyped]) }
         def to_h
-          super.merge(thread_id: @thread_id, run_id: @run_id, result: @result, outcome: @outcome)
+          super.merge(
+            thread_id: @thread_id,
+            run_id: @run_id,
+            result: @result.nil? ? nil : AgUiProtocol::Util::Opaque.new(@result),
+            outcome: @outcome
+          )
         end
       end
 

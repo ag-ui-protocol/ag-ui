@@ -570,6 +570,34 @@ class TypesTest < Minitest::Test
       end
     end
 
+    context "media input content metadata" do
+      should "preserve user-supplied keys and nulls verbatim" do
+        metadata = { "alt_text" => "a cat", "caption" => nil }
+        [
+          AgUiProtocol::Core::Types::ImageInputContent,
+          AgUiProtocol::Core::Types::AudioInputContent,
+          AgUiProtocol::Core::Types::VideoInputContent,
+          AgUiProtocol::Core::Types::DocumentInputContent
+        ].each do |klass|
+          obj = klass.new(source: { type: "url", value: "https://example.com/a" }, metadata: metadata)
+          payload = JSON.parse(obj.to_json)
+          assert_equal metadata, payload["metadata"], klass.name
+        end
+      end
+
+      should "omit metadata when nil" do
+        [
+          AgUiProtocol::Core::Types::ImageInputContent,
+          AgUiProtocol::Core::Types::AudioInputContent,
+          AgUiProtocol::Core::Types::VideoInputContent,
+          AgUiProtocol::Core::Types::DocumentInputContent
+        ].each do |klass|
+          obj = klass.new(source: { type: "url", value: "https://example.com/a" })
+          refute JSON.parse(obj.to_json).key?("metadata"), klass.name
+        end
+      end
+    end
+
     context "AudioInputContent" do
       should "serialize to JSON" do
         obj = AgUiProtocol::Core::Types::AudioInputContent.new(source: { type: "url", value: "https://example.com/a.mp3", mime_type: "audio/mp3" })
