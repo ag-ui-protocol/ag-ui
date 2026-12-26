@@ -72,6 +72,7 @@ import copy
 import json
 import logging
 import uuid
+from types import SimpleNamespace
 from collections.abc import Callable
 from typing import Any
 
@@ -114,6 +115,7 @@ from .sdk import (
     consume_node_exit_snapshot_suppression,
 )
 from .mcp import is_mcp_event, translate_mcp_event
+from ._standalone_agent import HANDED_BACK_ATTR
 from ._hitl import HITLOptions, build_agui_interrupt, build_interrupt_tail
 from ._reasoning import is_thinking_event, thinking_event_text
 from .attribution import (
@@ -191,6 +193,25 @@ def is_backend_tool_event(event: Any) -> bool:
     executor as source (never ``flow_copy``), so the source gate would drop them.
     """
     return getattr(event, "type", None) in BACKEND_TOOL_EVENT_TYPES
+
+# crewai's streamed model output. A conversational turn's own words are
+# translated to TEXT_MESSAGE_*; the sink stamps each such chunk with the AG-UI
+# message id it streams under, one per model call.
+_LLM_STREAM_CHUNK = "llm_stream_chunk"
+STREAMED_MESSAGE_ATTR = "_ag_ui_streamed_message_id"
+
+
+def is_turn_text_chunk(event: Any) -> bool:
+    """A chunk of words from one of the turn's own model calls.
+
+    Not a tool call's arguments, and not a crew task's agent thinking aloud.
+    """
+    return (
+        getattr(event, "type", None) == _LLM_STREAM_CHUNK
+        and getattr(event, "tool_call", None) is None
+        and getattr(event, "task_id", None) is None
+        and bool(getattr(event, "chunk", None))
+    )
 
 _SUPPORTED_EMISSION_SHAPES = frozenset({"chunks", "triples"})
 
@@ -616,6 +637,9 @@ class StreamFrameTranslator:
         # we stash each surfaced call+result pair and merge it into the snapshot
         # or the streamed tool card is wiped at method-finish.
         self._backend_tool_messages: list[Any] = []
+        # The words a model call streamed that no message has taken yet:
+        # ``(message id, text)``. A backend tool call that follows takes them.
+        self._unfiled_words: tuple[str, str] | None = None
 
     # -- public API --------------------------------------------------------
 
@@ -898,6 +922,39 @@ class StreamFrameTranslator:
             if getattr(event, "tool_class", None) in _MCP_TOOL_CLASS_NAMES:
                 return []
             return self._backend_tool_events(event)
+
+        streamed_message_id = getattr(event, STREAMED_MESSAGE_ATTR, None)
+        if streamed_message_id is not None:
+            chunk = getattr(event, "chunk", "")
+            words = (
+                self._unfiled_words[1]
+                if self._unfiled_words and self._unfiled_words[0] == streamed_message_id
+                else ""
+            )
+            self._unfiled_words = (streamed_message_id, words + chunk)
+            return self._shaper.text(
+                SimpleNamespace(
+                    message_id=streamed_message_id, role="assistant", delta=chunk
+                )
+            )
+
+        if event_type == "conversation_message_added":
+            # The reply, or the calls handed back with them, took the words.
+            self._unfiled_words = None
+
+        handed_back = getattr(event, HANDED_BACK_ATTR, None)
+        if handed_back is not None:
+            message_id, calls = handed_back
+            return [
+                tool_event
+                for call in calls
+                for tool_event in self._backend_tool_open_events(
+                    call["id"],
+                    call["function"]["name"],
+                    call["function"].get("arguments") or "{}",
+                    parent_message_id=message_id,
+                )
+            ]
 
         # crewai native llm / messages / lifecycle events and internal events
         # are intentionally dropped to keep the wire output identical to the
@@ -1316,7 +1373,10 @@ class StreamFrameTranslator:
         args_json = self._tool_args_to_json(getattr(event, "tool_args", None))
         content = self._stringify_tool_output(getattr(event, "output", None))
         tool_call_id = uuid.uuid4().hex
-        assistant_message_id = uuid.uuid4().hex
+        # Words the model streamed before making this call stay with it, under
+        # the id they streamed with, or the snapshot would drop them.
+        assistant_message_id, words = self._unfiled_words or (uuid.uuid4().hex, None)
+        self._unfiled_words = None
         result_message_id = uuid.uuid4().hex
 
         events: list[Any] = self._backend_tool_open_events(
@@ -1339,6 +1399,7 @@ class StreamFrameTranslator:
             args_json=args_json,
             result_message_id=result_message_id,
             content=content,
+            words=words,
         )
         return events
 
@@ -1351,6 +1412,7 @@ class StreamFrameTranslator:
         args_json: str,
         result_message_id: str,
         content: str,
+        words: str | None = None,
     ) -> None:
         """Stash the AssistantMessage(tool_call) + ToolMessage for the snapshot.
 
@@ -1363,6 +1425,7 @@ class StreamFrameTranslator:
             AssistantMessage(
                 id=assistant_message_id,
                 role="assistant",
+                content=words,
                 tool_calls=[
                     ToolCall(
                         id=tool_call_id,
@@ -1384,11 +1447,13 @@ class StreamFrameTranslator:
     def _merge_backend_tool_messages(self, messages: list[Any]) -> list[Any]:
         """Insert accumulated backend tool messages into a snapshot message list.
 
-        Inserted right after the LEADING system/user preamble (natural order:
-        system? -> user -> tool call -> tool result -> assistant answer). The
-        id-dedup is defensive: these ids are translator-minted and never appear
-        in the state-derived snapshot, so it is currently a no-op guard against a
-        flow that later copies them into ``state.messages``.
+        This run's calls go just before its answer: before the snapshot's last
+        message when that is an assistant's (the answer), else at the end (natural
+        order: ... -> user -> tool call -> tool result -> assistant answer). The
+        history before them stays in place however long it is. The id-dedup is
+        defensive: these ids are translator-minted and never appear in the
+        state-derived snapshot, so it is currently a no-op guard against a flow
+        that later copies them into ``state.messages``.
         """
         if not self._backend_tool_messages:
             return messages
@@ -1400,15 +1465,9 @@ class StreamFrameTranslator:
         ]
         if not to_insert:
             return messages
-        # Anchor on the leading preamble only: stop at the first non-system/user
-        # message so the tool call is never spliced past later assistant/tool
-        # turns (which a whole-list scan would do once history accumulates).
-        insert_at = 0
-        for m in messages:
-            if getattr(m, "role", None) in ("system", "user"):
-                insert_at += 1
-            else:
-                break
+        insert_at = len(messages)
+        if messages and getattr(messages[-1], "role", None) == "assistant":
+            insert_at -= 1
         return messages[:insert_at] + to_insert + messages[insert_at:]
 
     def _backend_tool_open_events(
