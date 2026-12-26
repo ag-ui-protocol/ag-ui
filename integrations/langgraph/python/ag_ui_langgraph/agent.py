@@ -3900,30 +3900,8 @@ class LangGraphAgent:
                 return
 
             if reasoning_data is None and reasoning_process is not None:
-                reasoning_message_id = reasoning_process["message_id"]
-                # Emit signature as encrypted value if accumulated during reasoning
-                if reasoning_process.get("signature"):
-                    yield self._dispatch_event(
-                        ReasoningEncryptedValueEvent(
-                            type=EventType.REASONING_ENCRYPTED_VALUE,
-                            subtype="message",
-                            entity_id=reasoning_message_id,
-                            encrypted_value=reasoning_process["signature"],
-                        )
-                    )
-                yield self._dispatch_event(
-                    ReasoningMessageEndEvent(
-                        type=EventType.REASONING_MESSAGE_END,
-                        message_id=reasoning_message_id,
-                    )
-                )
-                yield self._dispatch_event(
-                    ReasoningEndEvent(
-                        type=EventType.REASONING_END,
-                        message_id=reasoning_message_id,
-                    )
-                )
-                self._set_reasoning_process(None)
+                for event_str in self._close_reasoning_process(reasoning_process):
+                    yield event_str
 
             if tool_call_used_to_predict_state:
                 yield self._dispatch_event(
@@ -4118,6 +4096,11 @@ class LangGraphAgent:
             if _is_internal_model_call(event):
                 return
             self._record_tool_call_owners(output_message)
+
+            reasoning_process = self._get_reasoning_process()
+            if reasoning_process is not None:
+                for event_str in self._close_reasoning_process(reasoning_process):
+                    yield event_str
 
             if self.get_message_in_progress(self.active_run["id"]) and self.get_message_in_progress(self.active_run["id"]).get("tool_call_id"):
                 resolved = self._dispatch_event(
@@ -4366,6 +4349,37 @@ class LangGraphAgent:
             )
         )
 
+    def _close_reasoning_process(
+        self,
+        reasoning_process: ThinkingProcess,
+        lane: Optional[str] = None,
+    ) -> Generator[ProcessedEvents, Any, None]:
+        lane = lane if lane is not None else self._current_lane()
+        reasoning_message_id = reasoning_process["message_id"]
+        if reasoning_process.get("signature"):
+            yield self._dispatch_event(
+                ReasoningEncryptedValueEvent(
+                    type=EventType.REASONING_ENCRYPTED_VALUE,
+                    subtype="message",
+                    entity_id=reasoning_message_id,
+                    encrypted_value=reasoning_process["signature"],
+                )
+            )
+        if reasoning_process.get("type"):
+            yield self._dispatch_event(
+                ReasoningMessageEndEvent(
+                    type=EventType.REASONING_MESSAGE_END,
+                    message_id=reasoning_message_id,
+                )
+            )
+        yield self._dispatch_event(
+            ReasoningEndEvent(
+                type=EventType.REASONING_END,
+                message_id=reasoning_message_id,
+            )
+        )
+        self._set_reasoning_process(None, lane)
+
     def handle_reasoning_event(self, reasoning_data: LangGraphReasoning) -> Generator[ProcessedEvents, Any, None]:
         # Invariant: reasoning events are dispatched from _handle_single_event,
         # which itself runs inside an active run.
@@ -4392,6 +4406,10 @@ class LangGraphAgent:
         if not reasoning_data["text"]:
             if reasoning_data.get("id"):
                 self.active_run.setdefault("pending_reasoning_ids", {})[lane] = reasoning_data["id"]
+            if reasoning_data.get("signature"):
+                reasoning_process = self._get_reasoning_process(lane)
+                if reasoning_process is not None:
+                    reasoning_process["signature"] = reasoning_data["signature"]
             return
 
         reasoning_step_index = reasoning_data.get("index", 0)
@@ -4415,21 +4433,7 @@ class LangGraphAgent:
                     )
                 )
             else:
-                reasoning_message_id = reasoning_process["message_id"]
-                if reasoning_process.get("type"):
-                    yield self._dispatch_event(
-                        ReasoningMessageEndEvent(
-                            type=EventType.REASONING_MESSAGE_END,
-                            message_id=reasoning_message_id,
-                        )
-                    )
-                yield self._dispatch_event(
-                    ReasoningEndEvent(
-                        type=EventType.REASONING_END,
-                        message_id=reasoning_message_id,
-                    )
-                )
-                self._set_reasoning_process(None, lane)
+                yield from self._close_reasoning_process(reasoning_process, lane)
                 reasoning_process = None
 
         if not reasoning_process:
