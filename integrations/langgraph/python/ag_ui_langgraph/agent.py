@@ -20,9 +20,15 @@ except ImportError:
 from langchain_core.runnables import RunnableConfig, ensure_config
 from langchain_core.runnables.config import merge_configs
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.channels.binop import BinaryOperatorAggregate
 from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
 from pydantic_core import to_jsonable_python
+
+try:
+    from langgraph.types import Overwrite
+except ImportError:  # langgraph < 1.0.2
+    Overwrite = None
 
 from .types import (
     State,
@@ -2811,9 +2817,47 @@ class LangGraphAgent:
                 "forking only at %r (other branches are not replayed)",
                 next_nodes, next_nodes[0],
             )
+        values = time_travel_checkpoint.values
+        channels = getattr(self.graph, "channels", {})
+        reducer_keys = {
+            key
+            for key in values
+            if Overwrite is not None
+            and key != "messages"
+            and isinstance(channels.get(key), BinaryOperatorAggregate)
+        }
+
+        # The fork point predates the edited message, so a tool call it ends
+        # on may have been answered by a result that arrived with that
+        # message. Only ``message_checkpoint`` reaches the merge here, so the
+        # cancelled-call repair cannot see that result and must stay off.
+        self._skip_cancelled_tool_repair = True
+        try:
+            # Merge from the full snapshot so values derived from it (the
+            # ag-ui tools and copilotkit actions lists) see checkpoint-only
+            # entries as well as the request's.
+            merged_input = self.langgraph_default_merge_state(values, [message_checkpoint], input)
+        finally:
+            self._skip_cancelled_tool_repair = False
+
+        # Writing a reducer channel (e.g. operator.add) back would combine its
+        # value with what the fork already holds, so each reducer channel gets
+        # its merged value (for ``tools``, the request's tools too) exactly
+        # once, through the fork, and the run input leaves it out. Overwrite
+        # replaces a value the fork base holds. A key the base lacks (state
+        # sent with the edited message) is written plain: an empty channel
+        # stores its first update as is, and would store the Overwrite itself.
+        # Messages stay: add_messages replaces by id.
+        fork_values = dict(values)
+        if reducer_keys:
+            base_values = (await self.graph.aget_state(time_travel_checkpoint.config)).values
+            for key in reducer_keys:
+                value = merged_input.get(key, values[key])
+                fork_values[key] = Overwrite(value) if key in base_values else value
+
         fork = await self.graph.aupdate_state(
             time_travel_checkpoint.config,
-            time_travel_checkpoint.values,
+            fork_values,
             as_node=next_nodes[0] if next_nodes else "__start__",
         )
 
@@ -2827,15 +2871,7 @@ class LangGraphAgent:
         # everything else is preserved.  Fixes #1749.
         merged_config = merge_configs(config, fork)
 
-        # The fork point predates the edited message, so a tool call it ends
-        # on may have been answered by a result that arrived with that
-        # message. Only ``message_checkpoint`` reaches the merge here, so the
-        # cancelled-call repair cannot see that result and must stay off.
-        self._skip_cancelled_tool_repair = True
-        try:
-            stream_input = self.langgraph_default_merge_state(time_travel_checkpoint.values, [message_checkpoint], input)
-        finally:
-            self._skip_cancelled_tool_repair = False
+        stream_input = {k: v for k, v in merged_input.items() if k not in reducer_keys}
         subgraphs_stream_enabled = input.forwarded_props.get('stream_subgraphs', True) if input.forwarded_props else True
 
         kwargs = self.get_stream_kwargs(
