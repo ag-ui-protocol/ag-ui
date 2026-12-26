@@ -27,7 +27,7 @@ import adkExpressLive from "./fixtures/adk-express-1.0-live.json";
 const V1_CATALOG_ID =
   "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json";
 const V0_9_CATALOG_ID =
-  "https://a2ui.org/specification/v0_9/basic_catalog.json";
+  "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json";
 const SURFACE = "validation-surface";
 
 const v1Components = [
