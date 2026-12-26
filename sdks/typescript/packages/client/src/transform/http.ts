@@ -64,14 +64,20 @@ export const transformHttpEventStream = (
       if (event.type === HttpEventType.HEADERS && !parserInitialized) {
         parserInitialized = true;
         const contentType = event.headers.get("content-type");
+        // Media types are case-insensitive, and parameters after `;` are not
+        // part of the type. Compare the essence only: a charset or a differently
+        // cased spelling is still the protobuf binding, and sending that body
+        // through the SSE reader drops every frame and completes the run empty.
+        const mediaType = contentType?.split(";", 1)[0]?.trim().toLowerCase();
+        const isProtobuf = mediaType === proto.AGUI_MEDIA_TYPE;
 
         log?.lifecycle("HTTP", "Stream format detected:", {
           contentType,
-          parser: contentType === proto.AGUI_MEDIA_TYPE ? "protobuf" : "sse",
+          parser: isProtobuf ? "protobuf" : "sse",
         });
 
         // Choose parser based on content type
-        if (contentType === proto.AGUI_MEDIA_TYPE) {
+        if (isProtobuf) {
           // Use protocol buffer parser
           parseProtoStream(bufferSubject, log).subscribe({
             next: (event) => eventSubject.next(event),
