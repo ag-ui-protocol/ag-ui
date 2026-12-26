@@ -10,7 +10,7 @@
  *
  * Ported from CopilotKit's scripts/release/lib/build-release-notification.ts.
  * The truth table (suppression rules, lane independence, intent gating,
- * cancelled-is-neutral, page-on-uncertainty) is preserved verbatim in spirit;
+ * cancelled-is-no-failure, page-on-uncertainty) is preserved verbatim in spirit;
  * the only divergence is the SUCCESS message shape. CopilotKit resolves a
  * package COUNT from release.config.json and renders one summary line; ag-ui
  * instead receives the actual published-package SETS from the build job's
@@ -94,11 +94,15 @@
  *         never emitted publish outputs, and keeps routine non-Python merges
  *         quiet.
  *
- *   - cancelled is NEUTRAL everywhere — never a failure line. (GitHub has no
- *     timeout-specific result; a job hitting timeout-minutes reports
- *     "cancelled", which correctly stays neutral.)
+ *   - cancelled is never a FAILURE line. But GitHub has no timeout-specific
+ *     result (a job hitting timeout-minutes reports "cancelled"), so a stable
+ *     publish job that was cancelled with detected packages posts a "cancelled
+ *     or timed out" line: some packages may be live.
  *
- *   - a skipped lane contributes NOTHING (no false red).
+ *   - a skipped lane with no detected packages contributes NOTHING (no false
+ *     red). With detected packages on a stable run it was stopped by another
+ *     job, and posts a "not published" line.
+ *
  *   - shouldPost is true iff ≥1 line (success OR failure) was emitted; an empty
  *     message never posts.
  *
@@ -110,8 +114,8 @@ export type ReleaseMode = "stable" | "prerelease" | "";
 /**
  * GitHub Actions `result` values for a needed job. These are the ONLY values
  * GitHub emits: success | failure | cancelled | skipped (plus "" when unset).
- * We only treat "success" and "failure" as actionable;
- * "skipped"/"cancelled"/"" are neutral.
+ * "skipped" and "cancelled" matter only for a stable publish job that had
+ * detected packages; "" is neutral.
  */
 export type JobResult = "success" | "failure" | "skipped" | "cancelled" | "";
 
@@ -179,7 +183,7 @@ export interface BuildReleaseNotificationInput {
   nugetIntended: string;
   /** needs.publish-dotnet.result mapped to the NuGet lane. */
   nugetResult: JobResult;
-  /** needs.build.result mapped to the NuGet lane. */
+  /** needs.build-dotnet.result, or "failure" when the shared build failed. */
   nugetBuildResult: JobResult;
   /** needs.build.outputs.dotnet_packages — the published NuGet package set. */
   nugetPackages: PublishedPackage[];
@@ -195,6 +199,11 @@ export interface BuildReleaseNotificationInput {
   mavenBuildResult: JobResult;
   /** needs.build.outputs.java_packages — the published Maven package set. */
   mavenPackages: PublishedPackage[];
+  /** Independent Kotlin build/publish lane; optional for existing Java callers. */
+  kotlinIntended?: string;
+  kotlinResult?: JobResult;
+  kotlinBuildResult?: JobResult;
+  kotlinPackages?: PublishedPackage[];
   /** needs.build.outputs.scope. Reserved for future use; not rendered today. */
   scope: string;
   /** inputs.dry_run — true on a dry-run dispatch. */
@@ -379,7 +388,7 @@ export function buildReleaseNotification(
     // publish itself succeeded, so never say "npm publish failed".
     lines.push(`🔴 *ag-ui npm release failed* · <${input.runUrl}|View run>`);
   }
-  // cancelled / skipped on the npm lane are NEUTRAL → no line.
+  // cancelled / skipped with detected packages: see the stopped lanes below.
 
   // --- PyPI lane (stable only — canary already short-circuited above) -----
   if (
@@ -449,34 +458,76 @@ export function buildReleaseNotification(
     lines.push(`🔴 *ag-ui NuGet release failed* · <${input.runUrl}|View run>`);
   }
 
-  // --- Maven Central lane ------------------------------------------------
-  // The Maven lane is stable-only by construction (Maven Central has no canary
-  // channel and the build job rejects a prerelease dispatch that resolves to a
-  // Maven scope), so the mode === "prerelease" early-return above never has a
-  // real Maven publish to suppress. The mode === "stable" gate is still
-  // required, symmetric with the other lanes, so a degraded empty MODE cannot
-  // claim a success.
-  if (
-    input.mode === "stable" &&
-    input.mavenResult === "success" &&
-    input.mavenPackages.length > 0
-  ) {
-    const count = input.mavenPackages.length;
-    const names = renderNameList(input.mavenPackages.map((p) => p.name));
-    const flagship = input.mavenPackages[0].name;
-    lines.push(
-      `☕ *ag-ui release* · ${pluralize(count, "Maven package")} published ` +
-        `(${names}) · ` +
-        `<${input.mavenBaseUrl}/com.ag-ui.community/${flagship}|Maven Central>`,
-    );
-  } else if (
-    (input.mavenResult === "failure" || input.mavenBuildResult === "failure") &&
-    (input.mavenPackages.length > 0 ||
-      (input.mavenBuildResult === "failure" && mavenIntended))
-  ) {
+  // Java and Kotlin are independent release lanes at the same registry.
+  // Emit each verified success and at most one registry-level failure alert.
+  let mavenFailed = false;
+  for (const lane of [
+    {
+      result: input.mavenResult,
+      build: input.mavenBuildResult,
+      intended: mavenIntended,
+      packages: input.mavenPackages,
+    },
+    {
+      result: input.kotlinResult ?? "",
+      build: input.kotlinBuildResult ?? "",
+      intended: input.kotlinIntended === "true",
+      packages: input.kotlinPackages ?? [],
+    },
+  ]) {
+    if (
+      input.mode === "stable" &&
+      lane.result === "success" &&
+      lane.packages.length > 0
+    ) {
+      const count = lane.packages.length;
+      const names = renderNameList(lane.packages.map((p) => p.name));
+      lines.push(
+        `☕ *ag-ui release* · ${pluralize(count, "Maven package")} published ` +
+          `(${names}) · ` +
+          `<${input.mavenBaseUrl}/com.ag-ui.community/${lane.packages[0].name}|Maven Central>`,
+      );
+    }
+    if (
+      (lane.result === "failure" || lane.build === "failure") &&
+      (lane.packages.length > 0 || (lane.build === "failure" && lane.intended))
+    ) {
+      mavenFailed = true;
+    }
+  }
+  if (mavenFailed) {
     lines.push(
       `🔴 *ag-ui Maven Central release failed* · <${input.runUrl}|View run>`,
     );
+  }
+
+  // --- Stopped lanes: packages were detected but their publish job did not
+  // finish. A lane whose build failed already has its failure line above. ---
+  if (input.mode === "stable") {
+    for (const [lane, result, build, packages] of [
+      ["npm", input.npmResult, input.buildResult, input.tsPackages],
+      ["PyPI", input.pyResult, input.pyBuildResult, input.pyPackages],
+      ["NuGet", input.nugetResult, input.nugetBuildResult, input.nugetPackages],
+      ["Java", input.mavenResult, input.mavenBuildResult, input.mavenPackages],
+      [
+        "Kotlin",
+        input.kotlinResult,
+        input.kotlinBuildResult,
+        input.kotlinPackages ?? [],
+      ],
+    ] as const) {
+      if (packages.length === 0 || build === "failure") continue;
+      const names = renderNameList(packages.map((p) => p.name));
+      if (result === "skipped") {
+        lines.push(
+          `🟡 *ag-ui ${lane} release not published*, stopped by another job: ${names} · <${input.runUrl}|View run>`,
+        );
+      } else if (result === "cancelled") {
+        lines.push(
+          `🟡 *ag-ui ${lane} release cancelled or timed out*, some packages may be live: ${names} · <${input.runUrl}|View run>`,
+        );
+      }
+    }
   }
 
   if (lines.length === 0) {

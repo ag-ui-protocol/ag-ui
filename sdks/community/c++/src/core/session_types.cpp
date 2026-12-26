@@ -1,6 +1,7 @@
 #include "session_types.h"
 
 #include "error.h"
+#include "json_depth.h"
 #include "uuid.h"
 #include "logger.h"
 
@@ -320,6 +321,10 @@ RunAgentParams& RunAgentParams::withForwardedProps(const nlohmann::json& props) 
 }
 
 RunAgentParams& RunAgentParams::withState(const nlohmann::json& s) {
+    // Copying a document recurses once per level, so the depth is checked
+    // before the copy. The agent's configured limit is not known here, so this
+    // checks the hard cap; runAgent() checks the configured limit.
+    validateSuppliedStateDepth(s, kMaxJsonDepthLimit, "RunAgentParams::withState()");
     state = s;
     return *this;
 }

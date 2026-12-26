@@ -8,12 +8,8 @@ import type {
   Response,
 } from "express";
 import { STATUS_CODES } from "http";
-import {
-  EventType,
-  RunAgentInputSchema,
-  type BaseEvent,
-  type RunAgentInput,
-} from "@ag-ui/core";
+import { EventType, type BaseEvent, type RunAgentInput } from "@ag-ui/core";
+import { RunAgentInputSchema } from "@ag-ui/core/schemas";
 import { EventEncoder } from "@ag-ui/encoder";
 import type { StrandsAgent } from "./agent";
 import { resolveLogger, type Logger } from "./logger";
@@ -297,6 +293,9 @@ function normalizeRunAgentInputKeys(raw: unknown): unknown {
   return out;
 }
 
+/** How many validation issues a rejected request's reply lists. */
+const MAX_REPORTED_ISSUES = 10;
+
 function isJsonContentType(req: Request): boolean {
   // `req.is()` returns false for absent/mismatching Content-Type and tolerates
   // subtypes like `application/vnd.custom+json`.
@@ -344,7 +343,7 @@ export function addStrandsExpressEndpoint(
     if (!parsed.success) {
       res.status(400).json({
         error: "Invalid RunAgentInput",
-        issues: parsed.error.issues.map((i) => ({
+        issues: parsed.error.issues.slice(0, MAX_REPORTED_ISSUES).map((i) => ({
           path: i.path,
           message: i.message,
         })),

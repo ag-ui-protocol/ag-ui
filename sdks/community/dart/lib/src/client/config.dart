@@ -15,6 +15,8 @@ import '../sse/backoff_strategy.dart';
 /// ```
 class AgUiClientConfig {
   /// Base URL for the AG-UI server.
+  ///
+  /// Redirects are not followed, so this must be the final URL.
   final String baseUrl;
 
   /// Default headers to include with all requests
@@ -23,7 +25,10 @@ class AgUiClientConfig {
   /// Request timeout duration
   final Duration requestTimeout;
 
-  /// Connection timeout for SSE
+  /// Connection timeout for SSE.
+  ///
+  /// After the requested run's terminal event, also bounds response draining
+  /// until transport EOF. This absolute limit is not reset by keepalives.
   final Duration connectionTimeout;
 
   /// Backoff strategy for retries

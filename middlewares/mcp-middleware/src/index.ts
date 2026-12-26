@@ -5,6 +5,7 @@ import {
   type BaseEvent,
   type Message,
   type RunAgentInput,
+  type RunFinishedEvent,
   type Tool,
   type ToolCall,
   type ToolCallResultEvent,
@@ -14,6 +15,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 // Type-only: erased at compile time, so it never enters the runtime graph.
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { createTrustedFetch } from "./trusted-fetch";
 
 /**
  * MCP Client configuration for HTTP (streamable) transport.
@@ -69,6 +71,15 @@ export interface MCPMiddlewareOptions {
    * looping and lets the run finish. Defaults to {@link DEFAULT_MAX_ITERATIONS}.
    */
   maxIterations?: number;
+  /**
+   * Declares that the global fetch does not follow redirects itself. On a
+   * runtime whose fetch ignores `redirect: "manual"` (React Native, or the
+   * whatwg-fetch polyfill), no request to an MCP server is sent unless this
+   * is exactly `true`: such a fetch would follow a redirect and re-send the
+   * configured headers and the request body to its target. Set it only when
+   * the installed global fetch returns redirects instead of following them.
+   */
+  fetchHonorsManualRedirect?: boolean;
 }
 
 /**
@@ -195,7 +206,7 @@ interface ListedTool {
  * them into the agent run (namespaced as `mcp__{server}__{tool}`), and
  * executes the resulting MCP tool calls server-side.
  *
- * Loop, on each agent `RUN_FINISHED`:
+ * Loop, on each agent `RUN_FINISHED` with a success (or omitted) outcome:
  *   - Find open tool calls (assistant calls without a result message).
  *   - Of those, execute the ones that target our injected MCP tools and emit
  *     a `TOOL_CALL_RESULT` for each.
@@ -210,6 +221,7 @@ interface ListedTool {
 export class MCPMiddleware extends Middleware {
   private readonly mcpServers: MCPClientConfig[];
   private readonly maxIterations: number;
+  private readonly fetchHonorsManualRedirect: boolean;
   /**
    * Lazily-populated cache of the full `listTools` result across every
    * configured server. Populated on the first `run()` and reused for the
@@ -231,6 +243,7 @@ export class MCPMiddleware extends Middleware {
     this.maxIterations = Number.isFinite(requested)
       ? Math.max(1, Math.floor(requested))
       : DEFAULT_MAX_ITERATIONS;
+    this.fetchHonorsManualRedirect = options.fetchHonorsManualRedirect === true;
   }
 
   run(input: RunAgentInput, next: AbstractAgent): Observable<BaseEvent> {
@@ -323,6 +336,16 @@ export class MCPMiddleware extends Middleware {
         // The run errored — do not execute tools or loop; the RUN_ERROR has
         // already been forwarded. There's no RUN_FINISHED to flush.
         if (errored) {
+          subscriber.complete();
+          return;
+        }
+
+        // Only a run that finished successfully (an omitted outcome means
+        // success) hands its open calls to us. After an interrupt they wait
+        // for the user's answer; a cancelled or cut-off run executes nothing.
+        const outcome = (bufferedRunFinished as RunFinishedEvent | null)?.outcome;
+        if (!bufferedRunFinished || (outcome && outcome.type !== "success")) {
+          if (bufferedRunFinished) subscriber.next(bufferedRunFinished);
           subscriber.complete();
           return;
         }
@@ -553,14 +576,21 @@ export class MCPMiddleware extends Middleware {
   /**
    * Open a connected MCP client for a server config. If `headers` is set on
    * the config, they're stamped on every outbound request via the
-   * transport's `requestInit`. This is the seam the runtime uses to forward
-   * per-request auth (e.g. `Authorization: Bearer …`, `X-Cpki-User-Id: …`):
-   * the middleware is constructed per request, so static headers in the
-   * config are effectively per-request.
+   * transport's `requestInit`, on both the streamable HTTP and the SSE
+   * transport (the event stream as well as the POSTs). This is the seam the
+   * runtime uses to forward per-request auth (e.g. `Authorization: Bearer …`,
+   * `X-Cpki-User-Id: …`): the middleware is constructed per request, so
+   * static headers in the config are effectively per-request.
    *
-   * Caveat: for the SSE transport, `requestInit.headers` only applies to
-   * the POST channel — the SSE event stream uses `eventSourceInit`. For
-   * streamable HTTP (the typical case) it covers all traffic.
+   * No request follows a redirect, or leaves the server's origin: following
+   * one would re-send those headers, and the tool arguments, to the Location
+   * URL. Every request goes through a fetch bound to the server's origin that
+   * sends it with `redirect: "manual"` and throws on any redirect response
+   * (see createTrustedFetch), so a server behind a redirect fails to connect
+   * and must be configured with its final URL. `redirect: "error"` is not
+   * used: Cloudflare Workers rejects it by default. Where fetch follows
+   * redirects itself (React Native, the whatwg-fetch polyfill), nothing is
+   * sent unless `fetchHonorsManualRedirect` was set.
    *
    * The SSE transport is imported lazily so that `eventsource` — which it
    * pulls in transitively, and which only some consumers ever need — stays out
@@ -570,9 +600,16 @@ export class MCPMiddleware extends Middleware {
    * async module back and throws.
    */
   private async connect(serverConfig: MCPClientConfig): Promise<Client> {
-    const opts = serverConfig.headers
-      ? { requestInit: { headers: serverConfig.headers } }
-      : undefined;
+    const requestInit: RequestInit = {
+      headers: serverConfig.headers,
+      redirect: "manual",
+    };
+    const opts = {
+      requestInit,
+      fetch: createTrustedFetch(new URL(serverConfig.url).origin, {
+        fetchHonorsManualRedirect: this.fetchHonorsManualRedirect,
+      }),
+    };
     let transport: Transport;
     if (serverConfig.type === "sse") {
       const { SSEClientTransport } = await import(
@@ -589,7 +626,15 @@ export class MCPMiddleware extends Middleware {
       name: "ag-ui-mcp-middleware",
       version: "0.0.1",
     });
-    await client.connect(transport);
+    try {
+      await client.connect(transport);
+    } catch (error) {
+      // A transport that failed to start is left open by the SDK: an SSE
+      // event source whose request failed (a refused redirect, a refused
+      // connection) would go on retrying it every few seconds.
+      await safeClose(client);
+      throw error;
+    }
     return client;
   }
 }

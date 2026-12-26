@@ -72,6 +72,12 @@ SchemaKeys = TypedDict("SchemaKeys", {
     "output": NotRequired[Optional[List[str]]],
     "config": NotRequired[Optional[List[str]]],
     "context": NotRequired[Optional[List[str]]],
+    # False when the input schema could not be introspected and the input keys
+    # fell back to the integration constants. Callers that validate
+    # client-supplied data against the input keys use this to surface a clear
+    # error instead of silently dropping values the schema never got a chance
+    # to declare.
+    "input_resolved": NotRequired[bool],
 })
 
 ThinkingProcess = TypedDict("ThinkingProcess", {
@@ -79,6 +85,7 @@ ThinkingProcess = TypedDict("ThinkingProcess", {
     "message_id": NotRequired[str],
     "type": NotRequired[Optional[str]],
     "signature": NotRequired[Optional[str]],
+    "summary_part": NotRequired[bool],
 })
 
 MessageInProgress = TypedDict("MessageInProgress", {
@@ -112,6 +119,11 @@ RunMetadata = TypedDict("RunMetadata", {
     # flag, and the outer tool's OnToolEnd would then re-emit its Args,
     # producing duplicate / concatenated payloads in persisted history.
     "streamed_tool_call_ids": NotRequired[Set[str]],
+    # The assistant message that made each tool call, recorded at
+    # OnChatModelEnd and keyed lane -> raw tool_call_id -> public message id.
+    # OnToolEnd names it as the parent when it announces a call that never
+    # streamed. Without it that announcement had no owner to name.
+    "tool_call_owners": NotRequired[Dict[str, Dict[str, str]]],
     "model_made_tool_call": NotRequired[bool],
     "state_reliable": NotRequired[bool],
     # Message / state data
@@ -301,4 +313,7 @@ LangGraphReasoning = TypedDict("LangGraphReasoning", {
     # message id so the streamed message reconciles with the snapshot copy
     # emitted by ``_reasoning_block_to_agui_message`` under the same id.
     "id": NotRequired[Optional[str]],
+    # A summary part of an OpenAI reasoning item, where ``index`` is the
+    # part's index within the item.
+    "summary_part": NotRequired[bool],
 })

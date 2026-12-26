@@ -4,6 +4,37 @@ Implementation of the AG-UI protocol for LangGraph.
 
 Connects LangGraph graphs to frontend applications via the AG-UI protocol. Supports both local TypeScript graphs and remote LangGraph Cloud deployments with full state management and interrupt handling.
 
+## Media inputs
+
+Audio and document attachments keep their LangChain content type: audio becomes
+`audio`, and documents become `file`. Inline bytes, base64 data URLs, and remote
+URLs retain their payload and supplied filename; the adapter does not fetch URLs.
+Images and videos retain their existing `image_url` representation. For inline
+video, the data URL preserves the video MIME type and bytes so existing Gemini
+translation continues to work. A supplied image or video filename is recorded on
+the user message as `additional_kwargs["ag-ui"].attachments` (block index, block
+type and filename), because the `image_url` block has no field providers accept
+for it, and is restored onto the same part when the thread is read back. A remote
+video URL still reads back as an image, since nothing in it names the modality.
+
+Conversion does not imply model support. The graph's provider, model, and API
+must support the supplied media type and source. Provider rejections are reported
+as a `RUN_ERROR`. Existing inline WAV/MP3 MIME aliases are normalized for
+compatibility, while other audio MIME types remain unchanged. Provider file
+handles remain unsupported and are skipped with a warning.
+
+## Run errors
+
+Graph/provider and stream failures are delivered as a terminal `RUN_ERROR`
+event, followed by stream completion without `RUN_FINISHED`. This also applies
+to text-only runs.
+
+When using `runAgent()`, handle these failures in `onRunErrorEvent`. When
+subscribing to `run()`, inspect the emitted `RUN_ERROR` event. These producer
+failures no longer reject the `runAgent()` promise or invoke the Observable's
+`error` callback. Consumer and client-side validation failures retain their
+existing error behavior.
+
 ## Installation
 
 ```bash
@@ -27,6 +58,39 @@ const agent = new LangGraphAgent({
 // Run with streaming
 const result = await agent.runAgent({
   messages: [{ role: "user", content: "Start the workflow" }],
+});
+```
+
+## Redirects
+
+- **Final URL.** The client `LangGraphAgent` builds follows no redirect. Every
+  request goes through `fetchWithoutRedirects` from `@ag-ui/client` and is sent
+  with `redirect: "manual"`. A redirect response fails the call, or the stream
+  it belongs to, without a retry. The error names only the status and the
+  origin, such as `Refused a 307 redirect from <origin>`. This includes the run
+  status check the LangGraph SDK makes when a stream ends early: if it is
+  redirected, the stream fails. Configure `deploymentUrl` with its
+  final URL. A deployment reached through a redirect (http to https, a trailing
+  slash, a moved path) does not work.
+- **React Native and the whatwg-fetch polyfill.** On a runtime whose fetch
+  follows redirects itself, no request to the deployment is sent: such a fetch
+  would re-send the API key, the other headers and the run input to a redirect
+  target. To send from such a runtime, install a global fetch that does not
+  follow redirects and set `fetchHonorsManualRedirect: true`. Only a literal
+  `true` opts in: `"true"`, `1` or any other value keeps the refusal.
+- **Your own client.** A client passed as `client` is used as it is. Refusing
+  redirects is then up to that client, and `fetchHonorsManualRedirect` does not
+  apply to it. The same holds for a `fetch` or a transport object you pass to
+  `agent.client.threads.stream()`. Without one, thread streams follow the rules
+  above.
+
+```ts
+const agent = new LangGraphAgent({
+  graphId: "my-graph",
+  deploymentUrl: "https://your-langgraph-deployment.com",
+  // Only for a runtime whose fetch ignores redirect: "manual" (React Native,
+  // the whatwg-fetch polyfill), after you replace that fetch.
+  fetchHonorsManualRedirect: true,
 });
 ```
 
@@ -62,7 +126,7 @@ The LangGraph integration now supports the AG-UI standard interrupt protocol. Ke
 
 ### Detecting a paused run
 
-When the structured outcome is enabled (`emitInterruptOutcome: true`, opt-in — see the callout below), `RunFinishedEvent.outcome.type === "interrupt"` is the canonical signal that a run has paused for human input. The `outcome.interrupts` array contains AG-UI `Interrupt` objects with `id`, `reason`, `message`, `toolCallId`, `responseSchema`, `expiresAt`, and `metadata` fields. LangGraph-specific data (raw interrupt value, `ns`, `resumable`, `when`) is preserved under `metadata.langgraph`.
+When the structured outcome is enabled (`emitInterruptOutcome: true`, opt-in — see the callout below), `RunFinishedEvent.outcome.type === "interrupt"` is the canonical signal that a run has paused for human input. The `outcome.interrupts` array contains AG-UI `Interrupt` objects with `id`, `reason`, `message`, `toolCallId`, `responseSchema`, `expiresAt`, and `metadata` fields. LangGraph-specific data (raw interrupt value, `ns`, `resumable`, `when`) is preserved under `metadata.langgraph`. `responseSchema` is LangGraph's own `Interrupt.response_schema` (set by `interrupt(value, response_schema=...)`, langgraph >= 1.2.12) when present, and otherwise a `responseSchema` or `response_schema` key in a dict interrupt value.
 
 ```ts
 // New: read interrupts from outcome
@@ -154,7 +218,11 @@ class HITLLangGraphAgent extends LangGraphAgent {
     const out: AGUIInterrupt[] = [];
     for (const lg of list) {
       const value = lg.value;
-      if (typeof value === "object" && value !== null && "action_requests" in value) {
+      if (
+        typeof value === "object" &&
+        value !== null &&
+        "action_requests" in value
+      ) {
         out.push(...myActionRequestsToAGUI(value));
       } else {
         out.push(langGraphInterruptToAGUI(lg));

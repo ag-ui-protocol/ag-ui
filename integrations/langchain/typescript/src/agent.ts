@@ -10,11 +10,12 @@ import {
 import { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import { BaseMessage } from "@langchain/core/messages";
 import { DynamicStructuredTool } from "@langchain/core/tools";
-import { TokenUsage, aggregateTokenUsage } from "@ag-ui/core";
+import { PROTOCOL_VERSION, TokenUsage, aggregateTokenUsage } from "@ag-ui/core";
 import { LangChainResponse, streamLangChainResponse } from "./streaming";
 import { convertAGUIToolsToLangChain } from "./tools";
 import { Observable } from "rxjs";
 import { convertAGUIMessagesToLangChain } from "./messages";
+import type { AgentCapabilities } from "@ag-ui/core";
 
 /**
  * Best-effort provider/model identity from a LangChain chat model instance.
@@ -137,6 +138,16 @@ function isChainFnConfig(
  * ```
  */
 export class LangChainAgent extends AbstractAgent {
+  /**
+   * Declares this agent's framework. A host reads `identity.type` to tell
+   * which framework an agent runs on; a bundler can rename the class, so the
+   * class name cannot tell it. Other capabilities stay undeclared, which AG-UI
+   * reads as unknown, not as unsupported.
+   */
+  override async getCapabilities(): Promise<AgentCapabilities> {
+    return { identity: { type: "langchain" } };
+  }
+
   private abortController?: AbortController;
 
   /**
@@ -157,6 +168,7 @@ export class LangChainAgent extends AbstractAgent {
         type: EventType.RUN_STARTED,
         threadId: input.threadId,
         runId: input.runId,
+        protocolVersion: PROTOCOL_VERSION,
       };
       subscriber.next(startEvent);
 

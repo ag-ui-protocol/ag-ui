@@ -1052,18 +1052,68 @@ test("build failure with NO Maven intent and no detected packages → Maven lane
   assert.equal(r.message, "");
 });
 
-test("cancelled Maven lane is neutral — never a failure line", () => {
+// ---- detected packages whose publish job was stopped ------------------------
+test("a failed lane names the packages it kept the later lanes from publishing", () => {
   const r = buildReleaseNotification(
     base({
       mode: "stable",
-      mavenIntended: "true",
+      buildResult: "success",
+      npmResult: "failure",
+      tsPackages: ts("@ag-ui/core"),
+      pyBuildResult: "success",
+      pyResult: "failure",
+      nugetBuildResult: "success",
+      nugetPackages: nuget("AGUI.Client"),
+      mavenBuildResult: "success",
+      mavenPackages: maven("java-core"),
+      kotlinBuildResult: "success",
+      kotlinResult: "skipped",
+      kotlinPackages: maven("kotlin-core"),
+    }),
+  );
+  const blocked = (lane: string, name: string) =>
+    `🟡 *ag-ui ${lane} release not published*, stopped by another job: ${name} · <${RUN_URL}|View run>`;
+  assert.deepEqual(r.message.split("\n"), [
+    `🔴 *ag-ui npm release failed* · <${RUN_URL}|View run>`,
+    blocked("NuGet", "AGUI.Client"),
+    blocked("Java", "java-core"),
+    blocked("Kotlin", "kotlin-core"),
+  ]);
+});
+
+test("a failed Kotlin build reports the npm and PyPI packages it blocked", () => {
+  const r = buildReleaseNotification(
+    base({
+      mode: "stable",
+      buildResult: "success",
+      tsPackages: ts("@ag-ui/core"),
+      pyBuildResult: "success",
+      pyPackages: py("ag-ui-protocol"),
+      kotlinBuildResult: "failure",
+      kotlinResult: "skipped",
+      kotlinPackages: maven("kotlin-core"),
+    }),
+  );
+  assert.match(r.message, /Maven Central release failed/);
+  assert.match(r.message, /npm release not published.*: @ag-ui\/core/);
+  assert.match(r.message, /PyPI release not published.*: ag-ui-protocol/);
+  assert.doesNotMatch(r.message, /Kotlin release not published/);
+});
+
+test("a cancelled or timed-out publish with detected packages is reported, not as a failure", () => {
+  const r = buildReleaseNotification(
+    base({
+      mode: "stable",
       mavenResult: "cancelled",
-      mavenBuildResult: "cancelled",
+      mavenBuildResult: "success",
       mavenPackages: maven("java-core"),
     }),
   );
-  assert.equal(r.shouldPost, false);
-  assert.equal(r.message, "");
+  assert.equal(r.shouldPost, true);
+  assert.equal(
+    r.message,
+    `🟡 *ag-ui Java release cancelled or timed out*, some packages may be live: java-core · <${RUN_URL}|View run>`,
+  );
 });
 
 test("canary (prerelease) fully suppresses the Maven lane", () => {
@@ -1145,3 +1195,77 @@ test("a Maven-only failure does not red the other lanes", () => {
     `🔴 *ag-ui Maven Central release failed* · <${RUN_URL}|View run>`,
   );
 });
+
+// Java and Kotlin share one registry destination but have independent jobs.
+for (const java of ["success", "failure", "skipped", "cancelled"] as const) {
+  for (const kotlin of [
+    "success",
+    "failure",
+    "skipped",
+    "cancelled",
+  ] as const) {
+    test(`Maven independent outcomes: Java ${java}, Kotlin ${kotlin}`, () => {
+      const r = buildReleaseNotification(
+        base({
+          mode: "stable",
+          mavenResult: java,
+          mavenPackages: maven("java-core"),
+          kotlinResult: kotlin,
+          kotlinBuildResult: "success",
+          kotlinPackages: maven("kotlin-core"),
+        }),
+      );
+      assert.equal(r.message.includes("(java-core)"), java === "success");
+      assert.equal(r.message.includes("(kotlin-core)"), kotlin === "success");
+      assert.equal(
+        r.message.includes("Maven Central release failed"),
+        java === "failure" || kotlin === "failure",
+      );
+    });
+  }
+}
+for (const result of ["failure", "cancelled", "skipped"] as const) {
+  test(`Kotlin early detection build ${result} uses independent intended fallback`, () => {
+    const r = buildReleaseNotification(
+      base({
+        kotlinIntended: "true",
+        kotlinBuildResult: result,
+        kotlinResult: "skipped",
+        kotlinPackages: [],
+      }),
+    );
+    assert.equal(r.shouldPost, result === "failure");
+  });
+}
+test("Kotlin verified metadata-only success reports logical packages, empty successful set does not", () => {
+  assert.equal(
+    buildReleaseNotification(
+      base({ mode: "stable", kotlinResult: "success", kotlinPackages: [] }),
+    ).shouldPost,
+    false,
+  );
+  const r = buildReleaseNotification(
+    base({
+      mode: "stable",
+      kotlinResult: "success",
+      kotlinPackages: maven("kotlin-core", "kotlin-client", "kotlin-tools"),
+    }),
+  );
+  assert.match(r.message, /3 Maven packages/);
+});
+for (const overrides of [{ mode: "prerelease" as const }, { dryRun: true }]) {
+  test(`Kotlin suppression ${JSON.stringify(overrides)}`, () => {
+    assert.equal(
+      buildReleaseNotification(
+        base({
+          mode: "stable",
+          kotlinResult: "failure",
+          kotlinIntended: "true",
+          kotlinBuildResult: "failure",
+          ...overrides,
+        }),
+      ).shouldPost,
+      false,
+    );
+  });
+}

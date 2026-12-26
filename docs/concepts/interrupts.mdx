@@ -205,6 +205,21 @@ call and its resolution span two runs. The full audit trail is:
 The agent does **not** re-emit `ToolCallStart`/`ToolCallArgs`/`ToolCallEnd` in
 the resumed run — it emits `ToolCallResult` against the original `toolCallId`.
 
+### Server-owned tool execution
+
+A producer can mark a tool-bound interrupt with
+`metadata: { "ag-ui:tool-execution": "server" }` to explicitly identify a
+server-owned tool. Clients send the user's approval or rejection in `resume` and
+must not synthesize a tool-result message from that decision. The server
+provides the actual execution outcome against the original `toolCallId`. The
+.NET adapter emits this marker for native tool approval requests.
+
+Keep this metadata when persisting or restoring pending interrupts. Its absence
+does not establish tool ownership; existing frontend completion contracts remain
+unchanged. The marker describes execution ownership to clients and is not an
+authorization credential: servers must still validate decisions and reject
+client-supplied results for server-owned tools.
+
 ### Approve with edits
 
 The recommended `responseSchema` pattern for tool-bound interrupts that support
@@ -360,10 +375,10 @@ In this pattern:
 1. The agent proposes a tool call and emits an interrupt.
 2. The interrupt metadata carries a fingerprint of the proposed action.
 3. The client resumes with an approval payload that echoes the approved
-   fingerprint and, optionally, a verifier receipt.
-4. Before emitting `ToolCallResult`, the agent or server recomputes the
-   fingerprint over the actual execution arguments and rejects the resume if it
-   no longer matches.
+   fingerprint. If another party recorded the decision, its signed receipt
+   travels in the resume `metadata`.
+4. Before the tool runs, the agent or server recomputes the fingerprint over the
+   actual execution arguments and rejects the resume if it no longer matches.
 
 Example interrupt:
 
@@ -384,8 +399,7 @@ Example interrupt:
           "type": "object",
           "properties": {
             "approved": { "type": "boolean" },
-            "approvedActionFingerprint": { "type": "string" },
-            "verifierReceipt": { "type": "object" }
+            "approvedActionFingerprint": { "type": "string" }
           },
           "required": ["approved", "approvedActionFingerprint"]
         },
@@ -414,10 +428,15 @@ Client resume:
       "status": "resolved",
       "payload": {
         "approved": true,
-        "approvedActionFingerprint": "sha256:8f1b...",
+        "approvedActionFingerprint": "sha256:8f1b..."
+      },
+      "metadata": {
         "verifierReceipt": {
-          "decisionRef": "sha256:4c2a...",
-          "verdict": "approve_with_concerns"
+          "actionFingerprint": "sha256:8f1b...",
+          "decision": "approved",
+          "decidedBy": "user:alice@example.com",
+          "decidedAt": "2026-01-15T10:32:00Z",
+          "signature": "base64:MEUC..."
         }
       }
     }
@@ -425,11 +444,22 @@ Client resume:
 }
 ```
 
-The client is only carrying the decision material. The enforcing agent or server
-remains responsible for comparing the approved fingerprint with the actual tool
-arguments before execution. If the action drifts — for example, the destination,
-resource, or effect changes — the resumed run should emit `RunError` rather than
-a successful `ToolCallResult`.
+The echoed fingerprint shows which action the response is about. It does not
+show that a person approved it, because any client can copy the value from the
+interrupt. When the client is not trusted to make the decision, the agent or
+server verifies the receipt before the tool runs: the signature belongs to a
+party it already trusts, the receipt covers the same fingerprint, and
+`decidedBy` is allowed to approve this action. Some client libraries can only
+set `payload`, so a producer may also accept the receipt there.
+
+The resumed run should emit `RunError`, and the tool should not run, when:
+
+- the action drifted, for example the destination, resource, or effect changed;
+- the receipt is missing, or its signature cannot be verified;
+- the receipt records a denial while the payload says `approved: true`.
+
+A repeated resume stays safe to replay (contract rule 5): return the recorded
+result and do not run the tool a second time.
 
 ### Parallel interrupts
 

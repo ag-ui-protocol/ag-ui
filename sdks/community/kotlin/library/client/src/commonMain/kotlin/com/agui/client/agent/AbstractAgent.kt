@@ -2,6 +2,7 @@ package com.agui.client.agent
 
 import com.agui.core.types.*
 import com.agui.client.chunks.transformChunks
+import com.agui.client.state.JsonPatchCopyBudget
 import com.agui.client.state.defaultApplyEvents
 import com.agui.client.verify.verifyEvents
 import kotlinx.coroutines.*
@@ -57,6 +58,14 @@ abstract class AbstractAgent(
     // Current run job for cancellation
     private var currentRunJob: Job? = null
 
+    /**
+     * What the copy operations of the current run's state deltas may still write (see
+     * [JsonPatchCopyBudget]). Only [runAgent] and [runAgentObservable] start a new one: the client
+     * starts runs, and RUN_STARTED comes from the server, which can send it at will.
+     */
+    internal var copyBudget = JsonPatchCopyBudget()
+        private set
+
     // Registered subscribers for lifecycle and event hooks
     private val subscribers = mutableListOf<AgentSubscriber>()
     
@@ -92,6 +101,7 @@ abstract class AbstractAgent(
         val input = prepareRunAgentInput(parameters)
         messages = input.messages
         state = input.state
+        copyBudget = JsonPatchCopyBudget()
         val activeSubscribers = subscribers.toMutableList().apply {
             subscriber?.let { add(it) }
         }
@@ -100,7 +110,7 @@ abstract class AbstractAgent(
 
         currentRunJob = agentScope.launch {
             try {
-                run(input)
+                run(input.withoutActivityMessages())
                     .transformChunks(debug)
                     .verifyEvents(debug)
                     .let { events -> apply(input, events, activeSubscribers) }
@@ -165,29 +175,26 @@ abstract class AbstractAgent(
         agentId = agentId ?: generateId()
         messages = input.messages
         state = input.state
+        copyBudget = JsonPatchCopyBudget()
         val activeSubscribers = subscribers.toMutableList().apply {
             subscriber?.let { add(it) }
         }
 
-        return run(input)
+        return run(input.withoutActivityMessages())
             .transformChunks(debug)
             .verifyEvents(debug)
             .onStart {
                 notifyRunInitialized(input, activeSubscribers)
             }
             .onEach { event ->
-                try {
-                    val updatedInput = input.copy(
-                        state = state,
-                        messages = messages.toList()
-                    )
-                    flowOf(event)
-                        .let { events -> apply(updatedInput, events, activeSubscribers) }
-                        .let { states -> processApplyEvents(input, states, activeSubscribers) }
-                        .collect()
-                } catch (e: Exception) {
-                    logger.w(e) { "Error in state management pipeline for event: ${event.eventType}" }
-                }
+                val updatedInput = input.copy(
+                    state = state,
+                    messages = messages.toList()
+                )
+                flowOf(event)
+                    .let { events -> apply(updatedInput, events, activeSubscribers) }
+                    .let { states -> processApplyEvents(input, states, activeSubscribers) }
+                    .collect()
             }
             .catch { error ->
                 val stopPropagation = notifyRunFailed(input, activeSubscribers, error)
@@ -326,6 +333,15 @@ abstract class AbstractAgent(
         )
     }
     
+    /**
+     * Activity messages are the consumer's rendering material, not conversation the agent
+     * resumes from, so they never travel back to the agent. Only the input handed to [run]
+     * is filtered; [messages] and the state pipeline keep them.
+     */
+    private fun RunAgentInput.withoutActivityMessages(): RunAgentInput =
+        if (messages.none { it is ActivityMessage }) this
+        else copy(messages = messages.filterNot { it is ActivityMessage })
+
     /**
      * Called when an error occurs during agent execution.
      * Override this method to implement custom error handling logic.
@@ -525,7 +541,7 @@ open class AgentConfig(
  * HTTP-specific agent configuration extending AgentConfig.
  * Includes URL and HTTP headers for HTTP-based agent implementations.
  * 
- * @property url The HTTP endpoint URL for the agent
+ * @property url The HTTP endpoint URL for the agent. Redirects are not followed, so this must be the final URL.
  * @property headers Additional HTTP headers to send with requests
  * @property requestTimeout Timeout for HTTP requests in milliseconds (default: 10 minutes)
  * @property connectTimeout Timeout for establishing HTTP connections in milliseconds (default: 30 seconds)

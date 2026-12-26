@@ -11,6 +11,7 @@ import inspect
 import json
 import logging
 import math
+import time
 import collections.abc
 from copy import deepcopy
 import types
@@ -25,6 +26,7 @@ from typing import (
     AsyncIterator,
     Container,
     Dict,
+    FrozenSet,
     List,
     Mapping,
     Optional,
@@ -33,9 +35,24 @@ from typing import (
 )
 
 from strands import Agent as StrandsAgentCore
-from strands.hooks import AfterModelCallEvent, BeforeModelCallEvent
+from strands.agent.conversation_manager import ConversationManager
+from strands.hooks import (
+    AfterInvocationEvent,
+    AfterModelCallEvent,
+    BeforeModelCallEvent,
+    HookOrder,
+)
+from strands.interventions.actions import default_evaluate as _sdk_default_evaluate
 from strands.session import SessionManager
+from strands.types.content import SystemContentBlock
 from strands.types.interrupt import InterruptResponseContent
+
+from .run_guidance import (
+    CAPABILITY,
+    STATEFUL_MODEL_ERROR,
+    RunGuidance,
+    prepare_run_guidance,
+)
 
 # Params handled explicitly by StrandsAgent — excluded from auto-forwarding.
 # "messages" is excluded: per-thread agents start with no history;
@@ -63,6 +80,35 @@ _AGUI_EXPLICIT_PARAMS = {
 
 _MISSING = object()
 _AGENT_BOUND = object()
+
+
+def _copy_template_conversation_manager(manager: Any) -> Any:
+    """Copy configuration only from an unused template, never its runtime state."""
+    factory_hint = (
+        "Supply a fresh conversation_manager through "
+        "StrandsAgentConfig.thread_agent_kwargs."
+    )
+    if isinstance(manager, ConversationManager):
+        # The SDK snapshot omits its one-time pinning flag. Copying that flag
+        # would skip pinning in the new conversation even when counters are zero.
+        # There is no generic reset API, so refuse known runtime state rather
+        # than guessing which fields to clear.
+        if getattr(manager, "_pin_first_applied", False) or any(
+            value for key, value in manager.get_state().items() if key != "__name__"
+        ):
+            raise ValueError(
+                "The template conversation_manager contains runtime state. "
+                + factory_hint
+            )
+    try:
+        return deepcopy(manager)
+    except Exception as exc:
+        # SDK summarizers with a nested Agent contain an uncopyable lock too;
+        # the supported factory route is not limited to custom managers.
+        raise ValueError(
+            "The template conversation_manager cannot be deep-copied. "
+            + factory_hint
+        ) from exc
 
 
 def _candidate_attributes(name: str) -> tuple[str, ...]:
@@ -282,6 +328,32 @@ def _looks_like(value: Any, annotation: Any) -> bool:
         return True
 
 
+def _is_fallback_property(agent: Any, name: str) -> bool:
+    """Whether ``name`` reads back a fallback rather than what was passed.
+
+    Some params are exposed as a property over a private ``_name`` field, and
+    the property substitutes another setting when the field is empty: since
+    Strands 1.58, ``agent.aux_model`` returns ``agent.model`` when no
+    ``aux_model`` was given. Reading the property would forward that borrowed
+    value as if the caller had set it, pinning every per-thread agent's
+    ``aux_model`` to the template's model object. An empty backing field under
+    a property that still returns something therefore means "not set". A
+    property that merely passes an empty field through (``context_manager``)
+    is not substituting anything, so it is left to the usual probing.
+    Recognised by the storage convention, not by param name, so the next
+    property of this shape is covered too.
+    """
+    if not isinstance(inspect.getattr_static(type(agent), name, None), property):
+        return False
+    try:
+        backing = getattr(agent, f"_{name}", _MISSING)
+        if backing is not None:
+            return False
+        return getattr(agent, name) is not None
+    except Exception:  # noqa: BLE001 - mirrors _resolve_template_param's probing
+        return False
+
+
 def _resolve_template_param(agent: Any, name: str, annotation: Any = None) -> Any:
     """Recover constructor param ``name`` from a built agent.
 
@@ -293,6 +365,9 @@ def _resolve_template_param(agent: Any, name: str, annotation: Any = None) -> An
     exposes a param under its own name before it is populated, and stopping
     there would mask the alias that actually holds the value.
     """
+    if _is_fallback_property(agent, name):
+        # Nothing was set; the property is lending another setting's value.
+        return None
     fallback = _MISSING
     for attr in _candidate_attributes(name):
         try:
@@ -327,6 +402,28 @@ def _resolve_template_param(agent: Any, name: str, annotation: Any = None) -> An
             continue
         return value
     return fallback
+
+
+def _is_sdk_owned_plugin(value: Any) -> bool:
+    """Whether ``value`` is a plugin the SDK itself built and registered.
+
+    Strands resolves some constructor params into a plugin instance bound to
+    the agent that received them: since 1.56, ``context_manager="auto"``
+    becomes a ``ContextManager`` plugin carrying that agent's stash, hooks and
+    retrieval-tool bookkeeping, and the agent exposes the instance under the
+    param's own name. Reading it back and handing it to every per-thread agent
+    would make the threads share one stash, so such a value is the template's,
+    exactly as a ``session_manager`` is. Recognised by the SDK's own plugin
+    naming (``strands:...``) and the plugin protocol rather than by class, so a
+    manager the SDK adds next release is caught without naming it here; a
+    caller's own plugin instance is not affected, because its name is theirs.
+    """
+    name = getattr(value, "name", None)
+    return (
+        isinstance(name, str)
+        and name.startswith(_SDK_PLUGIN_NAME_PREFIX)
+        and callable(getattr(value, "init_agent", None))
+    )
 
 
 def _forwardable_parameters() -> List[Tuple[str, Any]]:
@@ -380,6 +477,8 @@ def _extract_agent_kwargs(
         if value is _MISSING:
             unreadable.append(name)
             continue
+        if _is_sdk_owned_plugin(value):
+            value = _AGENT_BOUND
         if value is _AGENT_BOUND:
             template_owned.append(name)
             continue
@@ -411,8 +510,8 @@ _TOOL_CALL_MAP_MAX = 512
 # Request-scoped model context. A ContextVar keeps concurrent runs isolated;
 # the hook below injects it only for the model call and restores the durable
 # conversation immediately afterward.
-_MODEL_CONTEXT_BLOCK: ContextVar[str] = ContextVar(
-    "ag_ui_strands_model_context_block", default=""
+_MODEL_CONTEXT: ContextVar[tuple[str, RunGuidance]] = ContextVar(
+    "ag_ui_strands_model_context", default=("", RunGuidance())
 )
 _MODEL_CONTEXT_HOOK_MARKER = "_ag_ui_transient_model_context_hook"
 _MODEL_CONTEXT_MUTATION_MARKER = "_ag_ui_transient_model_context_mutation"
@@ -481,15 +580,16 @@ def _terminal_error_code(exc: BaseException) -> str:
 
 
 async def _stream_with_model_context(
-    stream: AsyncIterator[Any], context_block: str
+    stream: AsyncIterator[Any], context_block: str, *, guidance: RunGuidance = RunGuidance()
 ) -> AsyncIterator[Any]:
     """Scope request context to one model-stream pull at a time.
 
-    The FastAPI endpoint deliberately runs every ``__anext__`` call in a fresh
-    task so disconnect cancellation cannot interrupt agent cleanup. A
-    ContextVar token therefore cannot be held across an adapter yield: the
-    later reset may run in a different task context. Set and restore around
-    each pull instead, before yielding the resulting event to the endpoint.
+    A consumer of ``run`` may pull successive events from different tasks,
+    and so from different contextvars Contexts. The FastAPI endpoint keeps a
+    run in one task, but other consumers need not. A ContextVar token
+    therefore cannot be held across an adapter yield: the later reset may run
+    in a different Context. Set and restore around each pull instead, before
+    yielding the resulting event to the consumer.
 
     This is also the one place both run loops pull the Strands stream through,
     which makes it the boundary between this adapter's code and everything the
@@ -501,7 +601,7 @@ async def _stream_with_model_context(
     """
     iterator = stream.__aiter__()
     while True:
-        token = _MODEL_CONTEXT_BLOCK.set(context_block)
+        token = _MODEL_CONTEXT.set((context_block, guidance))
         try:
             event = await iterator.__anext__()
         except StopAsyncIteration:
@@ -509,7 +609,7 @@ async def _stream_with_model_context(
         except Exception as exc:
             raise _ForeignFault(exc) from exc
         finally:
-            _MODEL_CONTEXT_BLOCK.reset(token)
+            _MODEL_CONTEXT.reset(token)
         yield event
 
 
@@ -538,6 +638,17 @@ INTERRUPT_CANCELLED = _interrupt_cancelled()
 # reserved: an interrupt raised anywhere else under this prefix is classified,
 # schema-checked and answered as an approval.
 _TOOL_APPROVAL_NAME_PREFIX = "ag_ui:tool_call:"
+
+
+# The name Strands' own approval gate raises its interrupts under: the
+# ``HumanInTheLoop`` intervention handler, which is also what the Strands
+# harness builds from ``interventions="ask"`` / ``"smart"``. The handler is
+# registered at most once per agent under this fixed name, and the SDK raises
+# the interrupt with the handler's name, so the name alone identifies it.
+_SDK_APPROVAL_INTERRUPT_NAME = "strands:human-in-the-loop"
+
+# ``BeforeToolCallEvent._interrupt_id``: ``v1:before_tool_call:<toolUseId>:<uuid5>``.
+_BEFORE_TOOL_CALL_INTERRUPT_PREFIX = "v1:before_tool_call:"
 
 
 def _strands_uses_presence_based_interrupt_responses(installed_version: str) -> bool:
@@ -587,6 +698,142 @@ def _is_tool_approval_interrupt(native_interrupt: Any) -> bool:
     return isinstance(name, str) and name.startswith(_TOOL_APPROVAL_NAME_PREFIX)
 
 
+def _is_waiting_on_an_answer(agent: Any) -> bool:
+    """Whether a thread's agent is parked on an interrupt nobody has answered.
+
+    Read from the native checkpoint, which holds every wait: a published
+    AG-UI interrupt and a frontend tool waiting for its result alike.
+    """
+    state = getattr(agent, "_interrupt_state", None)
+    if state is None or not getattr(state, "activated", False):
+        return False
+    return bool(_open_native_interrupts(getattr(state, "interrupts", None)))
+
+
+async def _shut_down_agent(agent: Any) -> None:
+    """Shut one thread's agent down, where it has a way to be.
+
+    A plain agent may hold MCP connections; a harness also holds background
+    tasks and memory it has not written yet. A failure is logged and goes no
+    further: the agent is being let go either way.
+    """
+    if agent is None:
+        return
+    try:
+        shutdown_async = getattr(agent, "shutdown_async", None)
+        if callable(shutdown_async):
+            await shutdown_async()
+        elif callable(getattr(agent, "shutdown", None)):
+            agent.shutdown()
+    except Exception as e:  # noqa: BLE001 - one agent must not strand the rest
+        logger.warning("Shutting down a thread's agent failed: %s", e, exc_info=True)
+
+
+def _sdk_approval_gate(agent: Any) -> Any:
+    """The ``HumanInTheLoop`` handler registered on ``agent``, or ``None``."""
+    registry = getattr(agent, "_intervention_registry", None)
+    for handler in getattr(registry, "_handlers", None) or []:
+        if getattr(handler, "name", None) == _SDK_APPROVAL_INTERRUPT_NAME:
+            return handler
+    return None
+
+
+_warned_that_the_sdk_gate_was_not_found = False
+
+
+def _warn_that_the_sdk_gate_was_not_found() -> None:
+    """Say, once, that an SDK approval arrived from a gate this cannot find.
+
+    The gate is found through SDK internals (``_intervention_registry``). If
+    a release moves them, every such approval falls back to the generic
+    envelope, which that gate reads as a denial whatever the person answered.
+    Nothing else would say so.
+    """
+    global _warned_that_the_sdk_gate_was_not_found
+    if _warned_that_the_sdk_gate_was_not_found:
+        return
+    _warned_that_the_sdk_gate_was_not_found = True
+    logger.warning(
+        "An interrupt named %r arrived, but no HumanInTheLoop gate was found "
+        "on the agent. It is published as a generic interrupt, which the SDK's "
+        "gate reads as a denial. The installed strands-agents may have moved "
+        "the internals ag_ui_strands reads to find the gate.",
+        _SDK_APPROVAL_INTERRUPT_NAME,
+    )
+
+
+def _is_sdk_approval_interrupt(native_interrupt: Any, agent: Any = None) -> bool:
+    """True when a native interrupt is a ``HumanInTheLoop`` pause this adapter
+    can answer as an approval.
+
+    That gate reads its answer with ``default_evaluate``: ``True`` or a yes
+    string approves and everything else denies. The generic envelope this
+    adapter hands every other native interrupt (``{"response": ...}``) is
+    neither, so an approval forwarded that way is always a denial. These are
+    therefore published as tool-call approvals and answered with a plain bool.
+
+    Only for the gate as the SDK ships it, read off ``agent``. A gate built with
+    its own ``evaluate``, or with ``enable_trust``, reads answers a bool cannot
+    express, and one written against the envelope works today: those stay
+    generic interrupts, as does any interrupt whose agent is not known (a
+    multi-agent orchestrator's node).
+    """
+    if getattr(native_interrupt, "name", None) != _SDK_APPROVAL_INTERRUPT_NAME:
+        return False
+    gate = _sdk_approval_gate(agent)
+    if gate is None and agent is not None:
+        _warn_that_the_sdk_gate_was_not_found()
+    return (
+        gate is not None
+        and getattr(gate, "_evaluate", None) is _sdk_default_evaluate
+        and not getattr(gate, "_enable_trust", False)
+    )
+
+
+def _sdk_approval_granted(entry: Any) -> bool:
+    """Whether a resume entry approves an SDK-gated call. Strict, like the
+    adapter's own gate: only a resolved ``{"approved": True}`` grants."""
+    payload = getattr(entry, "payload", None)
+    return (
+        getattr(entry, "status", None) == "resolved"
+        and isinstance(payload, Mapping)
+        and payload.get("approved") is True
+    )
+
+
+def _sdk_approval_tool_use_id(native_interrupt: Any) -> Optional[str]:
+    """The native tool use an SDK approval gates, read out of its interrupt id."""
+    interrupt_id = getattr(native_interrupt, "id", None)
+    if not isinstance(interrupt_id, str) or not interrupt_id.startswith(
+        _BEFORE_TOOL_CALL_INTERRUPT_PREFIX
+    ):
+        return None
+    # The trailing component is a uuid5, which has no colon; a tool use id may.
+    tool_use_id, _, _ = interrupt_id[
+        len(_BEFORE_TOOL_CALL_INTERRUPT_PREFIX) :
+    ].rpartition(":")
+    return tool_use_id or None
+
+
+def _find_native_tool_use(agent: Any, tool_use_id: Optional[str]) -> Optional[Mapping]:
+    """The ``toolUse`` block with this id in the agent's own conversation.
+
+    ``None`` when the agent does not hold it, which is the case for a call a
+    delegate made: the interrupt reaches the parent, the delegate's
+    conversation does not.
+    """
+    if not tool_use_id:
+        return None
+    for message in reversed(getattr(agent, "messages", None) or []):
+        if not isinstance(message, Mapping) or message.get("role") != "assistant":
+            continue
+        for block in message.get("content") or []:
+            tool_use = block.get("toolUse") if isinstance(block, Mapping) else None
+            if isinstance(tool_use, Mapping) and tool_use.get("toolUseId") == tool_use_id:
+                return tool_use
+    return None
+
+
 def _wrap_resume_response(status: str, payload: Any) -> dict:
     """Package a ``ResumeEntry`` for Strands' ``interruptResponse`` shape.
 
@@ -623,7 +870,9 @@ def _frontend_tool_resume_content(entry: Any) -> tuple[str, bool]:
     return content, is_error
 
 
-def _native_resume_response(entry: Any, native_interrupt: Any) -> Any:
+def _native_resume_response(
+    entry: Any, native_interrupt: Any, agent: Any = None
+) -> Any:
     """Return the answer Strands records when this entry is forwarded.
 
     One definition, read both by the batch the run forwards and by the replay
@@ -638,13 +887,20 @@ def _native_resume_response(entry: Any, native_interrupt: Any) -> Any:
         # its equivalent guard the same way, and tests it, because its own types
         # are structural rather than validated at the boundary.
         return entry.payload if entry.status == "resolved" else {"approved": False}
+    if _is_sdk_approval_interrupt(native_interrupt, agent):
+        # A bare bool, which is what the SDK's gate evaluates. ``False`` is a
+        # recorded answer on every supported release: the floor reads a
+        # response by presence, not truthiness.
+        return _sdk_approval_granted(entry)
     if is_frontend_tool_interrupt(native_interrupt):
         content, is_error = _frontend_tool_resume_content(entry)
         return wrap_frontend_tool_response(content, is_error=is_error)
     return _wrap_resume_response(entry.status, entry.payload)
 
 
-def _legacy_resume_response(entry: Any, native_interrupt: Any) -> Any:
+def _legacy_resume_response(
+    entry: Any, native_interrupt: Any, agent: Any = None
+) -> Any:
     """The answer the previous release recorded for this interrupt, or ``None``.
 
     Only one interrupt changes shape across this release. A reserved-prefix
@@ -658,6 +914,12 @@ def _legacy_resume_response(entry: Any, native_interrupt: Any) -> Any:
     loosens: the envelope predates this release on this side, and a checkpoint
     parked on anything else already holds the shape still computed for it.
     """
+    if _is_sdk_approval_interrupt(native_interrupt, agent):
+        # Classified generic before, so a checkpoint parked by the previous
+        # release holds the generic envelope for it.
+        return _wrap_resume_response(
+            getattr(entry, "status", None), getattr(entry, "payload", None)
+        )
     if not _is_tool_approval_interrupt(native_interrupt):
         return None
     if isinstance(getattr(native_interrupt, "reason", None), Mapping):
@@ -668,7 +930,9 @@ def _legacy_resume_response(entry: Any, native_interrupt: Any) -> Any:
     )
 
 
-def _replays_recorded_answers(interrupt_state: Any, resume_entries: Any) -> bool:
+def _replays_recorded_answers(
+    interrupt_state: Any, resume_entries: Any, agent: Any = None
+) -> bool:
     """True when this batch re-submits exactly the answers the checkpoint holds.
 
     Strands records the submitted answers before it reruns hooks and the parked
@@ -696,13 +960,84 @@ def _replays_recorded_answers(interrupt_state: Any, resume_entries: Any) -> bool
         if not _native_interrupt_is_answered(native_interrupt):
             return False
         if native_interrupt.response == _native_resume_response(
-            entry, native_interrupt
+            entry, native_interrupt, agent
         ):
             continue
-        legacy = _legacy_resume_response(entry, native_interrupt)
+        legacy = _legacy_resume_response(entry, native_interrupt, agent)
         if legacy is None or native_interrupt.response != legacy:
             return False
     return True
+
+
+def _is_background_task_delivery(tool_use: Any) -> bool:
+    """True for the tool use Strands writes to hand back a background task.
+
+    Background Tasks reports a finished task by appending a tool use and its
+    result to the conversation itself: a ``get`` on the task, under the task's
+    own id. Nothing is streamed for either block. The shape is the test rather
+    than the tool's name, which a caller can change (``manage_tool_name``).
+    """
+    if not isinstance(tool_use, Mapping):
+        return False
+    tool_input = tool_use.get("input")
+    tool_use_id = tool_use.get("toolUseId")
+    return (
+        isinstance(tool_input, Mapping)
+        and isinstance(tool_use_id, str)
+        and bool(tool_use_id)
+        and tool_input.get("mode") == "get"
+        and tool_input.get("task_id") == tool_use_id
+    )
+
+
+def _background_task_deliveries(
+    agent: Any, announced: set
+) -> List[Tuple[Mapping, Mapping]]:
+    """The background-task results at the end of the conversation not yet announced.
+
+    Returned oldest first as ``(toolUse, toolResult)``. Only the tail is read:
+    Strands appends deliveries as a continuation immediately before the model
+    call that reads them, so the walk back ends at the first message that is
+    neither a tool-result turn nor an assistant turn carrying a delivery.
+    """
+    messages = getattr(agent, "messages", None) or []
+    results: Dict[str, Mapping] = {}
+    found: List[Tuple[Mapping, Mapping]] = []
+    for message in reversed(messages):
+        if not isinstance(message, Mapping):
+            break
+        content = message.get("content") or []
+        if message.get("role") == "user":
+            tool_results = [
+                block["toolResult"]
+                for block in content
+                if isinstance(block, Mapping)
+                and isinstance(block.get("toolResult"), Mapping)
+            ]
+            # Any tool result makes this a tool-result turn. Other blocks may
+            # sit beside it: a context injector writes its note into the latest
+            # user turn before the model is called, which is this one.
+            if not tool_results:
+                break
+            for tool_result in tool_results:
+                results[tool_result.get("toolUseId")] = tool_result
+            continue
+        deliveries = [
+            block["toolUse"]
+            for block in content
+            if isinstance(block, Mapping)
+            and _is_background_task_delivery(block.get("toolUse"))
+        ]
+        for tool_use in reversed(deliveries):
+            tool_use_id = tool_use["toolUseId"]
+            if tool_use_id in results and tool_use_id not in announced:
+                found.append((tool_use, results[tool_use_id]))
+        # A turn that carries anything else is where the model last spoke: a
+        # delivery merged into it is read, and nothing older is a delivery.
+        if not deliveries or len(deliveries) != len(content):
+            break
+    found.reverse()
+    return found
 
 
 def _get_strands_session_manager(agent: Any) -> Any:
@@ -823,12 +1158,17 @@ def _approval_metadata(
     return metadata
 
 
-def _strands_interrupt_to_agui(strands_interrupt: Any) -> "Interrupt":
+def _strands_interrupt_to_agui(
+    strands_interrupt: Any, agent: Any = None
+) -> "Interrupt":
     """Map a native Strands ``Interrupt`` onto an AG-UI ``Interrupt``.
 
     Interrupts raised by this adapter's approval hook use its reserved
-    ``ag_ui:tool_call:`` name prefix and map to AG-UI tool-call approvals.
-    All other native interrupts retain their generic name and reason payload.
+    ``ag_ui:tool_call:`` name prefix and map to AG-UI tool-call approvals. So do
+    the ones Strands' own ``HumanInTheLoop`` gate raises; ``agent`` is where
+    the call such a gate is asking about is looked up, since its native reason
+    is only a prompt. All other native interrupts retain their generic name and
+    reason payload.
     """
     s_id = getattr(strands_interrupt, "id", "")
     name = getattr(strands_interrupt, "name", None) or "interrupt"
@@ -848,6 +1188,42 @@ def _strands_interrupt_to_agui(strands_interrupt: Any) -> "Interrupt":
             tool_call_id=_approval_tool_use_id(raw_reason),
             response_schema=_tool_approval_response_schema(),
             metadata=_approval_metadata(name, tool_name, tool_input, raw_reason),
+        )
+
+    if _is_sdk_approval_interrupt(strands_interrupt, agent):
+        # The same shape as the adapter's own approvals, so a client renders
+        # and answers one without knowing which gate raised it. The gate's
+        # reason is its prompt, which names the call and, under a risk
+        # classifier, why it was flagged: that is the message. The call itself
+        # is published only when this agent's conversation holds it. A call a
+        # delegate made was never streamed to the client, so naming it as
+        # ``tool_call_id`` would point at a card that does not exist.
+        tool_use = _find_native_tool_use(
+            agent, _sdk_approval_tool_use_id(strands_interrupt)
+        )
+        tool_name, tool_input = _approval_reason_fields(
+            {
+                "tool_name": tool_use.get("name"),
+                "tool_input": tool_use.get("input"),
+            }
+            if tool_use
+            else None
+        )
+        prompt = raw_reason if isinstance(raw_reason, str) and raw_reason else None
+        metadata: dict = {
+            "tool_name": tool_name,
+            "tool_input": tool_input,
+            "strandsName": name,
+        }
+        if prompt is not None and tool_use is None:
+            metadata["reason"] = prompt
+        return Interrupt(
+            id=s_id,
+            reason="tool_call",
+            message=prompt or f"Approve call to {tool_name}?",
+            tool_call_id=tool_use.get("toolUseId") if tool_use else None,
+            response_schema=_tool_approval_response_schema(),
+            metadata=metadata,
         )
 
     return Interrupt(
@@ -962,8 +1338,8 @@ def _interrupt_session_capability_error(
         type=EventType.RUN_ERROR,
         message=(
             "Mixed frontend-proxy/native interrupt state requires session_id, "
-            "a stable agent_id, and a session_repository exposing "
-            "list_messages() and update_message()"
+            "a stable agent_id, and either a session_repository exposing "
+            "list_messages() and update_message() or a SnapshotSessionManager"
         ),
         code="INTERRUPT_SESSION_CAPABILITY_ERROR",
         usage=usage,
@@ -1230,7 +1606,7 @@ def _preflight_resume_entries(
     # parked mid-resume (see _replays_recorded_answers). The interrupts an exact
     # replay may address are the answered ones it is replaying.
     replaying_recorded_answers = _replays_recorded_answers(
-        interrupt_state, resume_entries
+        interrupt_state, resume_entries, agent
     )
     if replaying_recorded_answers:
         addressable = dict(getattr(interrupt_state, "interrupts", {}) or {})
@@ -1299,7 +1675,7 @@ def _preflight_resume_entries(
         # expired checkpoint is still refused, because an answer nobody may act
         # on any more is not made actionable by having been recorded early.
         if replaying_recorded_answers and native is not None:
-            legacy = _legacy_resume_response(entry, native)
+            legacy = _legacy_resume_response(entry, native, agent)
             if legacy is not None and getattr(native, "response", None) == legacy:
                 continue
 
@@ -1313,7 +1689,9 @@ def _preflight_resume_entries(
             # interrupt is restored. Adapter-owned interrupts have a fixed
             # contract, so validate against it rather than waving the payload
             # through.
-            if _is_tool_approval_interrupt(native):
+            if _is_tool_approval_interrupt(native) or _is_sdk_approval_interrupt(
+                native, agent
+            ):
                 schema = _tool_approval_response_schema()
             elif is_frontend_tool_interrupt(native):
                 schema = frontend_tool_response_schema()
@@ -1374,6 +1752,7 @@ def _error_events(
             type=EventType.RUN_STARTED,
             thread_id=input_data.thread_id,
             run_id=input_data.run_id,
+            protocol_version=PROTOCOL_VERSION,
         ),
         RunErrorEvent(
             type=EventType.RUN_ERROR,
@@ -1403,6 +1782,7 @@ from ag_ui.core import (
     RunFinishedEvent,
     RunFinishedInterruptOutcome,
     RunFinishedSuccessOutcome,
+    PROTOCOL_VERSION,
     RunStartedEvent,
     StateSnapshotEvent,
     StepFinishedEvent,
@@ -1442,6 +1822,7 @@ from .client_proxy_tool import (
     waits_for_frontend_call,
 )
 from .template_tools import (
+    THREAD_TEMPLATE_TOOLS_ATTR,
     TemplateToolsNarrowingHook,
     apply_template_tool_selection,
     index_template_tools,
@@ -1460,10 +1841,17 @@ from .session_reconcile import (
     AG_UI_FRONTEND_CALL_IDS_STATE_KEY,
     AG_UI_TOOL_CALL_MAP_STATE_KEY,
     recorded_frontend_call_ids,
-    _supports_repository_reconciliation,
     active_proxy_placeholder_ids,
     has_placeholder_results,
+    prune_corrected_call_ids,
     reconcile_frontend_tool_results,
+    reconcile_snapshot_tool_results,
+    session_reconciliation_kind,
+)
+from .subagents import (
+    INNER_TOOL_ID_SEP as _INNER_TOOL_ID_SEP,
+    SubagentRuns,
+    strip_subagent_messages,
 )
 from .config import (
     StrandsAgentConfig,
@@ -1476,9 +1864,12 @@ from .config import (
 from .utils import (
     UrlFetchPolicy,
     _FetchBudget,
+    attachment_metadata,
     convert_agui_content_to_strands,
     dumps_wire,
     flatten_content_to_text,
+    media_format_allowed,
+    replayed_document_name,
 )
 
 
@@ -1487,17 +1878,42 @@ from .utils import (
 # that is the real ceiling. Mirrors the SDK's own limit.
 _MAX_TOKEN_COUNT = 2**53 - 1
 
-# Strands ``Usage`` (camelCase) -> AG-UI ``TokenUsage`` (snake_case).
-# ``cacheWriteInputTokens`` is absent on purpose: AG-UI has no slot for it and
-# folding it into a neighbouring count would overstate that count. Strands
-# reports no reasoning-token count at all, so ``reasoning_tokens`` is never set
-# from this channel.
+# Strands ``Usage`` (camelCase) -> AG-UI ``TokenUsage`` (snake_case). Both cache
+# counts map. Strands reports no reasoning-token count at all, so
+# ``reasoning_tokens`` is never set from this channel.
 _STRANDS_USAGE_FIELDS: Tuple[Tuple[str, str], ...] = (
     ("input_tokens", "inputTokens"),
     ("output_tokens", "outputTokens"),
     ("total_tokens", "totalTokens"),
     ("cached_input_tokens", "cacheReadInputTokens"),
+    ("cache_write_input_tokens", "cacheWriteInputTokens"),
 )
+
+# Providers whose Strands ``Usage`` reports the cache counts BESIDE
+# ``inputTokens`` rather than within it. Anthropic's API counts ``input_tokens``
+# net of both cache reads and cache writes and Strands' ``AnthropicModel``
+# passes that through; Bedrock's Converse API counts the same way and
+# ``BedrockModel`` forwards its usage unchanged. Every other provider Strands
+# ships (OpenAI, Gemini, ...) already reports an inclusive input count.
+#
+# AG-UI's accounting is the inclusive one: ``cached_input_tokens`` and
+# ``cache_write_input_tokens`` are parts of ``input_tokens``, never additions to
+# it. So for these two the cache counts are added into ``input_tokens``, and
+# ``total_tokens`` recomputed from the adjusted input, before the entry leaves.
+# Keyed on the canonical provider label, the one thing both bridges spell
+# identically; an unlabelled entry says nothing about which way it counts and
+# is left alone. Shared verbatim with the TypeScript bridge.
+_CACHE_BESIDE_INPUT_PROVIDERS: FrozenSet[str] = frozenset({"anthropic", "bedrock"})
+
+# Whether the installed ag-ui-protocol declares the cache-write field. This
+# bridge consumes the PUBLISHED SDK, and ``TokenUsage`` there allows extras: an
+# undeclared ``cache_write_input_tokens`` would not be rejected but serialised
+# under its snake_case Python name, which is not the wire key and which every
+# consumer strips as unknown. So the count is carried only when the SDK can
+# spell it, and dropped — never folded into a neighbouring count — otherwise.
+# The fold into ``input_tokens`` above does not depend on this: it reads the
+# raw Strands count, and the inclusive input is right either way.
+_SDK_CARRIES_CACHE_WRITE: bool = "cache_write_input_tokens" in TokenUsage.model_fields
 
 # Model class name -> canonical provider label, shared verbatim with the
 # TypeScript bridge so one vendor reports one label whichever bridge served the
@@ -1596,11 +2012,31 @@ def _record_metadata_usage(
         agui_key: _usage_count(_plain_mapping(usage).get(strands_key))
         for agui_key, strands_key in _STRANDS_USAGE_FIELDS
     }
+    provider, model_id = _model_usage_labels(model)
+    if provider in _CACHE_BESIDE_INPUT_PROVIDERS and counts["input_tokens"] is not None:
+        cached = (counts["cached_input_tokens"] or 0) + (
+            counts["cache_write_input_tokens"] or 0
+        )
+        if cached:
+            # Re-guarded: the sum can leave the wire range even though each part
+            # was inside it, and then it is dropped like any other uncarriable
+            # count. The provider's total summed the counts IT reported, so it is
+            # recomputed from the adjusted input, or dropped when either half is
+            # missing, rather than carried as a total that no longer equals
+            # input plus output.
+            counts["input_tokens"] = _usage_count(counts["input_tokens"] + cached)
+            counts["total_tokens"] = (
+                _usage_count(counts["input_tokens"] + counts["output_tokens"])
+                if counts["input_tokens"] is not None
+                and counts["output_tokens"] is not None
+                else None
+            )
+    if not _SDK_CARRIES_CACHE_WRITE:
+        counts.pop("cache_write_input_tokens")
     if all(value is None for value in counts.values()):
         # A labels-only entry is not usage. Adding nothing keeps an unreported
         # run's field omitted rather than present as zeros.
         return
-    provider, model_id = _model_usage_labels(model)
     fields: Dict[str, Any] = {
         key: value for key, value in counts.items() if value is not None
     }
@@ -1727,14 +2163,6 @@ def _coerce_text(content: Any) -> str:
 def _coerce_id(value: Any) -> str:
     """Return ``value`` if it is a non-empty string, else a fresh UUID."""
     return value if isinstance(value, str) and value else str(uuid.uuid4())
-
-
-# Separator for namespacing a sub-agent's tool call ids under the parent tool
-# call that owns them. Two agents mint toolUseIds independently, so an inner id
-# can be byte-identical to a parent one; without a namespace the inner result
-# would resolve the PARENT's tool card (and vice versa). "::" is not produced by
-# any Strands/Bedrock id generator, so the prefix is unambiguous.
-_INNER_TOOL_ID_SEP = "::"
 
 
 # Keys Strands' event loop injects into the *payload* of any event carrying a
@@ -2072,7 +2500,30 @@ def _carried_metadata(msg: Any) -> "Dict[str, Any] | None":
     return carried
 
 
-def _build_snapshot_messages(input_messages: List[Any]) -> List[Any]:
+def _carried_subagent_run_id(msg: Any) -> "str | None":
+    """The message's subagent attribution, kept on the snapshot echo.
+
+    A snapshot replaces what the client assembled, so dropping the tag here
+    would ungroup every earlier turn's sub-agent work the moment a new turn
+    starts.
+    """
+    value = getattr(msg, "subagent_run_id", None)
+    return value if isinstance(value, str) and value else None
+
+
+def _tool_description(strands_agent: Any, tool_name: str) -> "str | None":
+    """The registered tool's description, used to describe a subagent."""
+    try:
+        spec = strands_agent.tool_registry.registry[tool_name].tool_spec
+    except (AttributeError, KeyError, TypeError):
+        return None
+    description = spec.get("description") if isinstance(spec, dict) else None
+    return description if isinstance(description, str) and description else None
+
+
+def _build_snapshot_messages(
+    input_messages: List[Any], *, carry_subagent_run_id: bool = False
+) -> List[Any]:
     """Convert ``RunAgentInput.messages`` to AG-UI message objects.
 
     Used to seed the running ``MessagesSnapshotEvent`` payload so each
@@ -2095,6 +2546,9 @@ def _build_snapshot_messages(input_messages: List[Any]) -> List[Any]:
                     role="user",
                     content=content,
                     metadata=_carried_metadata(msg),
+                    subagent_run_id=(
+                        _carried_subagent_run_id(msg) if carry_subagent_run_id else None
+                    ),
                 )
             )
         elif role == "assistant":
@@ -2133,6 +2587,9 @@ def _build_snapshot_messages(input_messages: List[Any]) -> List[Any]:
                     # client assembled. Dropping metadata here erases the
                     # previous turn's citations the moment turn two starts.
                     metadata=_carried_metadata(msg),
+                    subagent_run_id=(
+                        _carried_subagent_run_id(msg) if carry_subagent_run_id else None
+                    ),
                 )
             )
         elif role == "tool":
@@ -2151,6 +2608,9 @@ def _build_snapshot_messages(input_messages: List[Any]) -> List[Any]:
                     error=getattr(msg, "error", None),
                     encrypted_value=getattr(msg, "encrypted_value", None),
                     metadata=_carried_metadata(msg),
+                    subagent_run_id=(
+                        _carried_subagent_run_id(msg) if carry_subagent_run_id else None
+                    ),
                 )
             )
     return out
@@ -2184,10 +2644,188 @@ def _continuation_result_line(
     return f"{tool_name} executed successfully with no return value."
 
 
+def _decode_serialized_media_block(
+    block: Any, *, message_id: Any = None, document_index: int = 0
+) -> Dict[str, Any] | None:
+    """One native media block rebuilt from the text this module serialized.
+
+    ``_extract_tool_result_data`` keeps a Strands media block whole and
+    ``_serialize_tool_result_data`` base64-encodes its bytes, so a tool result
+    carrying an image leaves this adapter as the JSON text of that same block.
+    This reverses exactly that shape and nothing else: a tool whose own result
+    happens to be an object with an ``image`` key stays text, because its value
+    does not carry the ``format`` and base64 ``source.bytes`` pair the
+    serializer writes. Returns ``None`` for anything that does not match.
+
+    ``format`` is held to the same sets the parts path resolves a MIME type
+    against. Every field here arrives from the client on a stateless replay, so
+    an unchecked format would turn a harmless text replay into a native block
+    the provider rejects — and a rejected block fails the whole run.
+
+    A document's ``name`` is derived rather than carried for the same reason:
+    Bedrock restricts the name, and the payload's copy is the client's.
+    """
+    if not isinstance(block, dict) or len(block) != 1:
+        return None
+    kind, payload = next(iter(block.items()))
+    if kind not in ("image", "document", "video") or not isinstance(payload, dict):
+        return None
+    if not isinstance(payload.get("format"), str):
+        return None
+    if not media_format_allowed(kind, payload["format"]):
+        return None
+    source = payload.get("source")
+    if not isinstance(source, dict) or not isinstance(source.get("bytes"), str):
+        return None
+    try:
+        raw = base64.b64decode(source["bytes"], validate=True)
+    except Exception:  # noqa: BLE001 - a payload that does not decode is not ours
+        return None
+    if not raw:
+        return None
+    rebuilt = {key: value for key, value in payload.items() if key != "source"}
+    rebuilt["source"] = {"bytes": raw}
+    if kind == "document":
+        rebuilt["name"] = replayed_document_name(
+            raw, message_id=message_id, document_index=document_index
+        )
+    return {kind: rebuilt}
+
+
+def _tool_result_content_blocks(
+    content: Any,
+    url_fetch_policy: "UrlFetchPolicy | None",
+    fetch_budget: "_FetchBudget",
+    message_id: Any,
+    dropped: List[Dict[str, str]],
+) -> List[Dict[str, Any]]:
+    """The ``toolResult`` content for one replayed AG-UI tool message.
+
+    Two shapes arrive. A 1.0 client sends ``content`` as a list of parts, which
+    converts the way the user branch converts a user message's media. Every
+    other client — and this adapter's own emission path — sends text, and when
+    a tool returned media that text is the JSON of the block
+    ``_serialize_tool_result_data`` wrote, so it is decoded back into a native
+    block here. Anything else stays text, exactly as before.
+
+    Only text, image and document go into a ``toolResult``. Those are the
+    ``ToolResultContent`` arms a provider formats; ``json`` is the fourth, and
+    nothing here builds it. Video and audio have no arm in any strands-agents
+    release this package supports, even where a message can carry them.
+    Anthropic fails the run on such a block, and OpenAI fails it up to 1.30
+    and drops it without a warning from 1.31. So the kinds that pass are
+    listed, not the kinds that fail: a kind the converter starts to return
+    later is dropped until it is added here. Each dropped block is reported
+    through *dropped*, and a result left with nothing keeps the text it
+    already had.
+    """
+    blocks: List[Dict[str, Any]] = []
+    # What this result says when no block survives. A list of parts renders
+    # through the text flattener, never through ``str()``: stringifying the
+    # parts is the defect this function exists to remove, and an edge that
+    # carried only an unsupported part would walk straight back into it.
+    fallback_text = (
+        flatten_content_to_text(content)
+        if isinstance(content, list)
+        else _coerce_text(content)
+    )
+
+    if isinstance(content, list):
+        blocks = convert_agui_content_to_strands(
+            content,
+            url_fetch_policy,
+            fetch_budget,
+            message_id=message_id,
+            dropped=dropped,
+        )
+    # Bounded peek: a result can be megabytes of base64, and only its first
+    # non-space character decides whether parsing it as JSON is worth trying.
+    elif isinstance(content, str) and content[:64].lstrip()[:1] in ("{", "["):
+        try:
+            payload = json.loads(content)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            payload = None
+        candidates = payload if isinstance(payload, list) else [payload]
+        decoded: List[Dict[str, Any] | None] = []
+        # Counted the way the parts path counts a message's documents, so two
+        # copies of one file in a single result do not land on one name.
+        document_index = 0
+        for item in candidates:
+            rebuilt = _decode_serialized_media_block(
+                item, message_id=message_id, document_index=document_index
+            )
+            if rebuilt is not None and "document" in rebuilt:
+                document_index += 1
+            decoded.append(rebuilt)
+        # All or nothing: a list that mixes a serialized block with anything
+        # else was not written by the serializer, and decoding half of it would
+        # hand the model a result the tool never produced.
+        if decoded and all(item is not None for item in decoded):
+            blocks = [item for item in decoded if item is not None]
+
+    if not blocks:
+        return [{"text": fallback_text}]
+
+    kept: List[Dict[str, Any]] = []
+    for block in blocks:
+        kind = next(iter(block), "unknown")
+        if kind not in ("text", "image", "document"):
+            dropped.append(
+                {"type": kind, "reason": f"a tool result cannot carry {kind}"}
+            )
+            continue
+        kept.append(block)
+
+    if not kept:
+        return [{"text": fallback_text}]
+
+    # Same rule the content converter applies to a message: Bedrock rejects a
+    # document with no text beside it. The converter has already applied it to
+    # the list shape above, so this only covers the decoded-text shape.
+    if any("document" in block for block in kept) and not any(
+        "text" in block for block in kept
+    ):
+        kept.insert(0, {"text": " "})
+
+    return kept
+
+
+def _replayed_tool_media_count(history: List[Dict[str, Any]]) -> int:
+    """Media blocks the rebuilt tool results carry.
+
+    The counterpart of the ``dropped`` list published beside it: a consumer
+    told only what was lost cannot tell "one of two" from "none of one". Scoped
+    to tool results, because that is what the list beside it reports — a user
+    message's attachments are counted by the event ``run()`` already publishes
+    for them.
+    """
+    total = 0
+    for message in history:
+        content = message.get("content") if isinstance(message, dict) else None
+        for entry in content or []:
+            if not isinstance(entry, dict) or not isinstance(
+                entry.get("toolResult"), dict
+            ):
+                continue
+            blocks = entry["toolResult"].get("content")
+            if not isinstance(blocks, list):
+                continue
+            total += sum(
+                1
+                for block in blocks
+                if isinstance(block, dict)
+                and any(kind in block for kind in ("image", "document", "video"))
+            )
+    return total
+
+
 def _build_strands_history(
     input_messages: List[Any],
     url_fetch_policy: "UrlFetchPolicy | None" = None,
     dropped_tool_result_ids: set[str] | None = None,
+    dropped_media: List[Dict[str, str]] | None = None,
+    *,
+    audio_input_supported: bool = False,
 ) -> List[Dict[str, Any]]:
     """Convert ``RunAgentInput.messages`` to Strands native ``Messages``.
 
@@ -2211,9 +2849,23 @@ def _build_strands_history(
     caller has to know: pass *dropped_tool_result_ids* and it is filled with the
     ids left out, which is the signal to reach the model some other way rather
     than to replay a history the client's answer is missing from.
+
+    A tool result's media is carried the same way a user message's is, and what
+    cannot be carried is reported rather than dropped in silence: pass
+    *dropped_media* and it is filled with one client-safe reason per attachment
+    left out, which the caller publishes as ``MediaDropped``. It never holds a
+    source URL or any payload bytes.
+
+    Audio is converted under the same *audio_input_supported* rule as the live
+    turn, so a rebuilt history never carries a clip the model cannot take.
     """
     out: List[Dict[str, Any]] = []
     fetch_budget = _FetchBudget(url_fetch_policy)
+    # One list either way, so the conversion below does not branch on whether a
+    # caller asked for the report.
+    media_report: List[Dict[str, str]] = (
+        dropped_media if dropped_media is not None else []
+    )
     pending_tool_results: List[Dict[str, Any]] = []
     # Every ``toolUse`` id the history built so far offers a result a home.
     offered_tool_use_ids: set[str] = set()
@@ -2241,7 +2893,13 @@ def _build_strands_history(
                 {
                     "toolResult": {
                         "toolUseId": tool_call_id,
-                        "content": [{"text": _coerce_text(msg.content)}],
+                        "content": _tool_result_content_blocks(
+                            msg.content,
+                            url_fetch_policy,
+                            fetch_budget,
+                            getattr(msg, "id", None),
+                            media_report,
+                        ),
                         # Carry the AG-UI failure signal onto Bedrock's toolResult status,
                         # so a client-reported tool failure is not asserted to the model as
                         # a success.
@@ -2261,12 +2919,23 @@ def _build_strands_history(
                     for item in content
                 )
                 if has_media:
+                    # No ``dropped`` here: a user message's attachments are
+                    # already reported by the prompt-derivation branch in
+                    # ``run()``, and filling the report from both places would
+                    # publish two ``MediaDropped`` events for one attachment.
+                    filenames: List[tuple[Dict[str, Any], str]] = []
                     blocks = convert_agui_content_to_strands(
                         content, url_fetch_policy, fetch_budget,
                         message_id=getattr(msg, "id", None),
+                        audio_input_supported=audio_input_supported,
+                        filenames=filenames,
                     )
                     if isinstance(blocks, list) and blocks:
-                        out.append({"role": "user", "content": blocks})
+                        replayed: Dict[str, Any] = {"role": "user", "content": blocks}
+                        metadata = attachment_metadata(blocks, filenames)
+                        if metadata is not None:
+                            replayed["metadata"] = metadata
+                        out.append(replayed)
                         continue
                 text = flatten_content_to_text(content) or ""
                 out.append({"role": "user", "content": [{"text": text}]})
@@ -3270,28 +3939,56 @@ def _place_user_text(
     return ("insert", messages, index, added)
 
 
+def _system_prompt(agent: Any) -> str | list[SystemContentBlock] | None:
+    blocks = getattr(agent, "system_prompt_content", None)
+    return blocks if isinstance(blocks, list) else agent.system_prompt
+
+
 class _TransientModelContextHook:
-    """Expose request context to the model without persisting it as history."""
+    """Apply request context and instructions for the current model call."""
 
     def register_hooks(self, registry: Any, **kwargs: Any) -> None:
         registry.add_callback(BeforeModelCallEvent, self._before_model_call)
-        registry.add_callback(AfterModelCallEvent, self._after_model_call)
+        registry.add_callback(AfterModelCallEvent, self._restore_model_context)
+        # Closing a model stream can skip AfterModelCallEvent. Restore before
+        # the invocation hooks capture the agent's session snapshot.
+        registry.add_callback(
+            AfterInvocationEvent, self._restore_model_context, order=HookOrder.SDK_FIRST
+        )
 
     def _before_model_call(self, event: Any) -> None:
-        context_block = _MODEL_CONTEXT_BLOCK.get()
-        if not context_block:
+        context_block, guidance = _MODEL_CONTEXT.get()
+        if not (context_block or guidance.user_text or guidance.instructions):
             return
-        if event.agent.__dict__.get(_MODEL_CONTEXT_MUTATION_MARKER) is not None:
+        agent = event.agent
+        if (guidance.user_text or guidance.instructions) and agent.model.stateful:
+            # A provider-managed conversation can retain even transient user
+            # messages through a response ID and reintroduce them next run.
+            raise ValueError(STATEFUL_MODEL_ERROR)
+        if agent.__dict__.get(_MODEL_CONTEXT_MUTATION_MARKER) is not None:
             raise RuntimeError("Transient AG-UI model context was not restored")
 
-        # The placement is ``_place_user_text``, so the block lands where no
-        # provider formatter refuses it, and it is undone afterwards so the
-        # durable conversation is untouched.
-        mutation = _place_user_text(event.agent.messages, context_block, "prepend")
-        if mutation is not None:
-            setattr(event.agent, _MODEL_CONTEXT_MUTATION_MARKER, [mutation])
+        mutations = []
+        setattr(agent, _MODEL_CONTEXT_MUTATION_MARKER, mutations)
+        if guidance.user_text:
+            context_block = "\n\n".join(
+                text for text in (context_block, guidance.user_text) if text
+            )
+        if context_block:
+            mutation = _place_user_text(agent.messages, context_block, "prepend")
+            if mutation is not None:
+                mutations.append(mutation)
+        if guidance.instructions:
+            original = _system_prompt(agent)
+            mutations.append(("prompt", agent, original))
+            if isinstance(original, list):
+                agent.system_prompt = [*original, {"text": guidance.instructions}]
+            else:
+                agent.system_prompt = "\n\n".join(
+                    text for text in (original, guidance.instructions) if text
+                )
 
-    def _after_model_call(self, event: Any) -> None:
+    def _restore_model_context(self, event: Any) -> None:
         _restore_transient_model_context(event.agent)
 
 
@@ -3304,12 +4001,43 @@ def _restore_transient_model_context(agent: Any) -> None:
     # when it was applied.
     for mutation in reversed(applied):
         _undo_one(mutation)
+        _undo_in_copied_turns(mutation, getattr(agent, "messages", None))
     delattr(agent, _MODEL_CONTEXT_MUTATION_MARKER)
+
+
+def _undo_in_copied_turns(mutation: Tuple[Any, ...], messages: Any) -> None:
+    """Undo a placement in turns that were copied while it was applied.
+
+    Strands' context injectors (the SDK's ``ContextInjector``, which the
+    harness's environment and todo notes are) run between this hook's two
+    callbacks and replace the latest user turn with a copy whose content is a
+    new list. That list holds the placed block, by identity, and is not the
+    list ``_undo_one`` was given, so without this the request's context would
+    stay in the conversation for good."""
+    kind = mutation[0]
+    if kind not in ("replace", "splice") or not isinstance(messages, list):
+        return
+    placed = mutation[-1]
+    original = mutation[3] if kind == "replace" else None
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list) or content is mutation[1]:
+            continue
+        for index, block in enumerate(content):
+            if block is placed:
+                if kind == "replace":
+                    content[index] = original
+                else:
+                    content.pop(index)
+                break
 
 
 def _undo_one(mutation: Tuple[Any, ...]) -> None:
     kind = mutation[0]
-    if kind == "replace":
+    if kind == "prompt":
+        _, agent, original = mutation
+        agent.system_prompt = original
+    elif kind == "replace":
         _, content, index, original, inserted = mutation
         if index < len(content) and content[index] is inserted:
             content[index] = original
@@ -3379,8 +4107,22 @@ def _restore_orchestrator_context(orchestrator: Any, _depth: int = 0) -> None:
             _restore_orchestrator_context(executor, _depth + 1)
 
 
+class _ThreadAgentBuildError(Exception):
+    """A per-thread agent could not be built; ends the run as a ``RUN_ERROR``."""
+
+    def __init__(self, message: str, code: str) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
 class StrandsAgent:
     """AWS Strands Agent wrapper for AG-UI integration."""
+
+    # Whether each thread's agent is cloned from the ``agent`` template the
+    # constructor is given. A subclass that builds every thread's agent itself
+    # (see ``_build_thread_agent``) has no template to read and sets this False.
+    _clones_template: bool = True
 
     def __init__(
         self,
@@ -3418,6 +4160,11 @@ class StrandsAgent:
         else:
             self._orchestrator = agent if _is_orchestrator(agent) else None
 
+        self.config = config or StrandsAgentConfig()
+        self._run_guidance_enabled = self.config.run_guidance is True
+        if self._run_guidance_enabled and self._orchestrator is not None:
+            raise ValueError("Run guidance requires a single Strands Agent.")
+
         # A shared instance is reused across runs, so its node conversations
         # are snapshotted and restored around each one. Warn when that is not
         # possible rather than letting one run's history reach the next.
@@ -3437,9 +4184,15 @@ class StrandsAgent:
 
         # Store template agent configuration for creating fresh instances.
         # Orchestrators are invoked directly, so there is no template to clone.
-        if self._orchestrator is None:
+        if self._orchestrator is None and self._clones_template:
             self._model = agent.model
-            self._system_prompt = agent.system_prompt
+            if self._run_guidance_enabled and self._model.stateful:
+                raise ValueError(STATEFUL_MODEL_ERROR)
+            self._system_prompt = (
+                deepcopy(_system_prompt(agent))
+                if self._run_guidance_enabled
+                else agent.system_prompt
+            )
             # A plugin's tool can retain a callback bound to the template's
             # manager even when that manager is excluded from the kwargs.
             self._tools = [
@@ -3471,7 +4224,11 @@ class StrandsAgent:
         # it and cannot report it. A template built with plugins is still a
         # dropped setting, so record it here and let it be reported through the
         # same route as every other param that will not carry.
-        if self._orchestrator is None and _template_plugin_names(agent):
+        if (
+            self._orchestrator is None
+            and self._clones_template
+            and _template_plugin_names(agent)
+        ):
             self._template_owned_params.append("plugins")
 
         # Both kinds of param will fail to reach per-thread agents, and both
@@ -3546,8 +4303,6 @@ class StrandsAgent:
 
         self.name = name
         self.description = description
-        self.config = config or StrandsAgentConfig()
-
         # Auto-register StrandsInterruptHook when any tool has interrupt_on_call=True.
         # Prepend so it fires before any caller-supplied hooks.
         interrupt_tools = {
@@ -3584,6 +4339,20 @@ class StrandsAgent:
 
         # Dictionary to store agent instances per thread
         self._agents_by_thread: Dict[str, StrandsAgentCore] = agents_by_thread if agents_by_thread is not None else {}
+        # A map the caller handed in may be in use by another wrapper, whose
+        # runs this one cannot see: closing an agent in it could close one
+        # under a run. So only a map of this wrapper's own is ever cleaned up.
+        self._owns_agents_by_thread = agents_by_thread is None
+        if (
+            not self._owns_agents_by_thread
+            and self.config.thread_idle_timeout is not None
+        ):
+            raise ValueError(
+                "thread_idle_timeout cannot be used with agents_by_thread: "
+                "another wrapper may be running on an agent in that map, and "
+                "this one cannot tell. Let go of idle threads where the map "
+                "is owned."
+            )
         # Track proxy tool names registered per thread
         self._proxy_tool_names_by_thread: Dict[str, set] = {}
         # AG-UI interrupt metadata per thread: the answer shape advertised to
@@ -3613,6 +4382,111 @@ class StrandsAgent:
         # has to reach the instance that paused; a fresh one was never
         # interrupted and rejects the response.
         self._parked_orchestrators_by_thread: Dict[str, Any] = {}
+        # When each thread's last run ended, for ``thread_idle_timeout``.
+        self._thread_last_run_ended: Dict[str, float] = {}
+        # Agents already forgotten and still closing. Each closes in a task of
+        # its own, so a cancelled request does not leave the rest open.
+        self._closing_agents: set[asyncio.Task] = set()
+        # Set while no run is in flight, for a shutdown that waits for them.
+        self._no_runs_in_flight = asyncio.Event()
+        self._no_runs_in_flight.set()
+        # True while ``_shut_down_threads`` is at work: no run is let in.
+        self._shutting_down = False
+        # The one drain every caller of ``_shut_down_threads`` waits on.
+        self._draining: "asyncio.Future | None" = None
+
+    def _forget_thread(self, thread_id: str) -> Any:
+        """Drop everything kept for a thread. Returns its agent, if it had one."""
+        self._proxy_tool_names_by_thread.pop(thread_id, None)
+        self._pending_interrupts_by_thread.pop(thread_id, None)
+        self._last_resume_fingerprint.pop(thread_id, None)
+        self._frontend_wait_bridge_by_thread.pop(thread_id, None)
+        self._thread_last_run_ended.pop(thread_id, None)
+        return self._agents_by_thread.pop(thread_id, None)
+
+    async def _forget_idle_threads(self) -> None:
+        """Let go of every thread idle past ``thread_idle_timeout``.
+
+        Forgotten first and shut down after, with no await in between: a run
+        that arrives for one of them while its agent is closing finds no agent
+        and builds a new one, never the one being closed.
+        """
+        timeout = self.config.thread_idle_timeout
+        if timeout is None:
+            return
+        now = time.monotonic()
+        idle = [
+            thread_id
+            for thread_id, ended in self._thread_last_run_ended.items()
+            if now - ended >= timeout
+            and thread_id not in self._active_runs_by_thread
+            # Waiting on an answer, an approval or a frontend tool's result:
+            # the wait lives on this agent, and an answer sent to a rebuilt
+            # one names an interrupt it never raised.
+            and not self._pending_interrupts_by_thread.get(thread_id)
+            and not _is_waiting_on_an_answer(self._agents_by_thread.get(thread_id))
+            and thread_id not in self._parked_orchestrators_by_thread
+        ]
+        await self._close_forgotten(
+            [self._forget_thread(thread_id) for thread_id in idle]
+        )
+
+    async def _close_forgotten(self, agents: List[Any]) -> None:
+        """Shut down agents that have been forgotten, and wait for them.
+
+        The closing is a task of its own and the wait is shielded: cancelling
+        the caller stops the wait, never the closing, so no agent is left
+        open with nothing holding it.
+        """
+        agents = [agent for agent in agents if agent is not None]
+        if not agents:
+            return
+
+        async def close() -> None:
+            for agent in agents:
+                await _shut_down_agent(agent)
+
+        closing = asyncio.ensure_future(close())
+        self._closing_agents.add(closing)
+        closing.add_done_callback(self._closing_agents.discard)
+        await asyncio.shield(closing)
+
+    async def _shut_down_threads(self) -> None:
+        """Shut down every thread's agent once nothing is using one.
+
+        No run is let in while this is at work, so no agent is built behind
+        it. It waits for the runs in flight, which covers a thread still being
+        set up, and for agents an idle sweep is still closing. There is no
+        giving up on a run: one let in keeps its agent until it ends, so an
+        agent it is still building cannot appear after the others are closed.
+
+        Every caller waits on the same drain, which is a task of its own:
+        cancelling a caller stops its wait, never the drain, and runs stay
+        refused until the drain is done whoever is still waiting on it.
+        """
+        if not self._owns_agents_by_thread:
+            raise RuntimeError(
+                "This agent was given its agents_by_thread, so it cannot shut "
+                "the agents in it down: another wrapper may be running on one. "
+                "Shut them down where the map is owned."
+            )
+        if self._draining is None:
+            self._shutting_down = True
+            self._draining = asyncio.ensure_future(self._drain_threads())
+        await asyncio.shield(self._draining)
+
+    async def _drain_threads(self) -> None:
+        try:
+            await self._no_runs_in_flight.wait()
+            threads = list(self._agents_by_thread)
+            await self._close_forgotten(
+                [self._forget_thread(thread_id) for thread_id in threads]
+            )
+            if self._closing_agents:
+                await asyncio.gather(*self._closing_agents, return_exceptions=True)
+        finally:
+            self._shutting_down = False
+            self._draining = None
 
     def _will_emit_tool_snapshot(self, behavior: Any, emit_snapshots: bool) -> bool:
         # ``emit_snapshots`` is the per-run gate (config flag AND not a
@@ -3659,7 +4533,8 @@ class StrandsAgent:
         is resumable through ``RunAgentInput.resume`` on the next turn.
         """
         ag_ui_interrupts = [
-            _strands_interrupt_to_agui(interrupt) for interrupt in native_interrupts
+            _strands_interrupt_to_agui(interrupt, strands_agent)
+            for interrupt in native_interrupts
         ]
         self._pending_interrupts_by_thread[thread_id] = {
             interrupt.id: interrupt for interrupt in ag_ui_interrupts
@@ -3754,6 +4629,7 @@ class StrandsAgent:
             type=EventType.RUN_STARTED,
             thread_id=input_data.thread_id,
             run_id=input_data.run_id,
+            protocol_version=PROTOCOL_VERSION,
         )
 
         # Bound before the try so the except path can always close them, even
@@ -4051,6 +4927,91 @@ class StrandsAgent:
                 self._pending_interrupts_by_thread.pop(thread_id, None)
                 self._parked_orchestrators_by_thread.pop(thread_id, None)
 
+    async def _build_thread_agent(
+        self, input_data: RunAgentInput, session_manager: Any
+    ) -> StrandsAgentCore:
+        """Build the Strands agent that serves one thread.
+
+        Called once per ``thread_id``, under the thread-init lock, with the
+        session manager ``session_manager_provider`` returned for it (or
+        ``None``). This implementation clones the template the adapter was
+        given. A subclass that assembles each thread's agent some other way
+        overrides it, and everything else about a run stays the same.
+
+        Raise ``_ThreadAgentBuildError`` to end the run with a ``RUN_ERROR``
+        instead: the thread is not cached, so the next request retries it.
+        """
+        # Only forward ``hooks`` when the caller actually
+        # supplied providers. Passing ``hooks=None`` or
+        # ``hooks=[]`` risks being interpreted differently by
+        # future StrandsAgentCore versions (e.g. as "disable
+        # default hooks"), so we omit the kwarg entirely when
+        # there's nothing to forward.
+        core_kwargs = dict(self._agent_kwargs)
+        if self._hooks:
+            core_kwargs["hooks"] = list(self._hooks)
+        # Same falsy-omission rule as hooks, for the same reason:
+        # ``plugins=[]`` is a value a future StrandsAgentCore could
+        # read as "disable the defaults", which is not what an
+        # absent setting means.
+        if self._plugins:
+            core_kwargs["plugins"] = list(self._plugins)
+        # The caller's per-thread kwargs go on last, so they can
+        # supply what the template cannot carry and override what
+        # it can. See StrandsAgentConfig.thread_agent_kwargs.
+        try:
+            extra = (
+                dict(self.config.thread_agent_kwargs(input_data) or {})
+                if self.config.thread_agent_kwargs is not None
+                else {}
+            )
+            # Each thread owns its trimming counters and summary
+            # state. A shared manager can save another thread's
+            # offset, causing a restart to skip history and append
+            # over message zero. Explicit per-thread factories can
+            # supply managers that cannot be copied.
+            if (
+                "conversation_manager" in core_kwargs
+                and "conversation_manager" not in extra
+            ):
+                core_kwargs["conversation_manager"] = _copy_template_conversation_manager(
+                    core_kwargs["conversation_manager"]
+                )
+        except Exception as e:  # noqa: BLE001 - surfaced as RUN_ERROR
+            logger.error(
+                "thread_agent_kwargs failed: %s", e, exc_info=True
+            )
+            raise _ThreadAgentBuildError(
+                f"Failed to build per-thread agent kwargs: {e}",
+                "THREAD_AGENT_KWARGS_ERROR",
+            ) from e
+        core_kwargs.update(extra)
+        self._report_uncarried_params(core_kwargs)
+        # Re-asserted after the caller: these keep threads apart
+        # and a run coherent, so they stay the adapter's to set.
+        for owned in ("model", "system_prompt", "tools", "session_manager"):
+            core_kwargs.pop(owned, None)
+        return StrandsAgentCore(
+            model=self._model,
+            system_prompt=(
+                deepcopy(self._system_prompt)
+                if isinstance(self._system_prompt, list)
+                else self._system_prompt
+            ),
+            tools=self._tools,
+            session_manager=session_manager,
+            **core_kwargs,
+        )
+
+    def _template_tools_of(self, strands_agent: Any) -> List[Any]:
+        """The tools ``template_tools_provider`` chooses among for this thread.
+
+        The template's own, unless the thread's agent was built with a set of
+        its own and carries it (``THREAD_TEMPLATE_TOOLS_ATTR``).
+        """
+        own = getattr(strands_agent, THREAD_TEMPLATE_TOOLS_ATTR, None)
+        return own if own is not None else self._tools
+
     def _report_uncarried_params(self, core_kwargs: dict) -> None:
         """Name the params that will not reach this thread's agent.
 
@@ -4109,11 +5070,18 @@ class StrandsAgent:
                 route,
             )
 
+    def get_capabilities(self) -> dict[str, Any] | None:
+        """Return the adapter's run guidance declaration when enabled."""
+        if self._run_guidance_enabled:
+            return {"custom": {CAPABILITY: {"version": 1}}}
+        return None
+
     async def run(
         self,
         input_data: RunAgentInput,
         *,
         invocation_state: dict[str, Any] | None = None,
+        trusted_guidance: bool = False,
     ) -> AsyncIterator[Any]:
         """Run the Strands agent and yield AG-UI events.
 
@@ -4123,6 +5091,8 @@ class StrandsAgent:
                 forwarded to the underlying Strands invocation. The state is
                 available to hooks and tools but is not added to the model
                 context.
+            trusted_guidance: Set by the host after authorizing this request
+                for instruction-channel guidance.
         """
         # Neither a per-thread cached agent nor an orchestrator can be
         # multiplexed across invocations, so overlapping runs on one thread
@@ -4132,11 +5102,21 @@ class StrandsAgent:
         # starts once the earlier run's generator has been torn down, which is
         # what frees the slot. Torn down, not merely finished.
         thread_id = input_data.thread_id or "default"
+        if self._shutting_down:
+            ev_started, ev_error = _error_events(
+                input_data,
+                "This agent is shutting down and is not taking new runs.",
+                "SHUTTING_DOWN",
+            )
+            yield ev_started
+            yield ev_error
+            return
         if thread_id in self._active_runs_by_thread:
             yield RunStartedEvent(
                 type=EventType.RUN_STARTED,
                 thread_id=input_data.thread_id,
                 run_id=input_data.run_id,
+                protocol_version=PROTOCOL_VERSION,
             )
             yield RunErrorEvent(
                 type=EventType.RUN_ERROR,
@@ -4148,12 +5128,38 @@ class StrandsAgent:
             )
             return
 
+        guidance = RunGuidance()
+        if self._run_guidance_enabled:
+            input_data, guidance = prepare_run_guidance(
+                input_data, trusted=trusted_guidance
+            )
+
         self._active_runs_by_thread.add(thread_id)
+        self._no_runs_in_flight.clear()
+        # With attributed sub-agents, the sub-agent messages a client sends
+        # back never reach Strands, which persists only the parent
+        # conversation; the snapshot still echoes the client's full history,
+        # so the client keeps them.
+        snapshot_seed = input_data.messages
+        if self.config.subagent_visibility == "attributed":
+            parent_messages = strip_subagent_messages(snapshot_seed or [])
+            if parent_messages != list(snapshot_seed or []):
+                input_data = input_data.model_copy(
+                    update={"messages": parent_messages}
+                )
         # Close the delegate explicitly: an abandoned consumer would otherwise
         # leave the inner generator suspended until GC, so its teardown would
         # not have run by the time the slot is released.
-        events = self._run_raw(input_data, invocation_state=invocation_state)
+        events = self._run_raw(
+            input_data,
+            invocation_state=invocation_state,
+            snapshot_seed=snapshot_seed,
+            guidance=guidance,
+        )
         try:
+            # Inside the ``try``: cancelled while an idle agent closes, this
+            # run still gives its slot back.
+            await self._forget_idle_threads()
             async for event in events:
                 yield event
         finally:
@@ -4161,14 +5167,22 @@ class StrandsAgent:
                 await events.aclose()
             finally:
                 self._active_runs_by_thread.discard(thread_id)
+                if not self._active_runs_by_thread:
+                    self._no_runs_in_flight.set()
+                self._thread_last_run_ended[thread_id] = time.monotonic()
 
     async def _run_raw(
         self,
         input_data: RunAgentInput,
         *,
         invocation_state: dict[str, Any] | None = None,
+        snapshot_seed: List[Any] | None = None,
+        guidance: RunGuidance = RunGuidance(),
     ) -> AsyncIterator[Any]:
         """Body of :meth:`run`, without the same-thread concurrency guard."""
+        subagents = SubagentRuns(
+            self.config.subagent_visibility, _forward_inner_agent_events
+        )
 
         run_invocation_state = (
             dict(invocation_state) if invocation_state is not None else None
@@ -4225,6 +5239,7 @@ class StrandsAgent:
                     type=EventType.RUN_STARTED,
                     thread_id=input_data.thread_id,
                     run_id=input_data.run_id,
+                    protocol_version=PROTOCOL_VERSION,
                 )
                 yield RunErrorEvent(
                     type=EventType.RUN_ERROR,
@@ -4325,61 +5340,22 @@ class StrandsAgent:
                             f"session_manager_provider returned None for thread_id={thread_id}; "
                             "agent will run without session persistence"
                         )
-                    # Only forward ``hooks`` when the caller actually
-                    # supplied providers. Passing ``hooks=None`` or
-                    # ``hooks=[]`` risks being interpreted differently by
-                    # future StrandsAgentCore versions (e.g. as "disable
-                    # default hooks"), so we omit the kwarg entirely when
-                    # there's nothing to forward.
-                    core_kwargs = dict(self._agent_kwargs)
-                    if self._hooks:
-                        core_kwargs["hooks"] = list(self._hooks)
-                    # Same falsy-omission rule as hooks, for the same reason:
-                    # ``plugins=[]`` is a value a future StrandsAgentCore could
-                    # read as "disable the defaults", which is not what an
-                    # absent setting means.
-                    if self._plugins:
-                        core_kwargs["plugins"] = list(self._plugins)
-                    # The caller's per-thread kwargs go on last, so they can
-                    # supply what the template cannot carry and override what
-                    # it can. See StrandsAgentConfig.thread_agent_kwargs.
-                    if self.config.thread_agent_kwargs is not None:
-                        try:
-                            extra = self.config.thread_agent_kwargs(input_data)
-                        except Exception as e:  # noqa: BLE001 - surfaced as RUN_ERROR
-                            logger.error(
-                                "thread_agent_kwargs failed: %s", e, exc_info=True
+                    try:
+                        self._agents_by_thread[thread_id] = (
+                            await self._build_thread_agent(
+                                input_data, session_manager
                             )
-                            # RUN_STARTED first: a run that reports only an
-                            # error leaves a client that brackets on the
-                            # lifecycle events with an unopened run.
-                            yield RunStartedEvent(
-                                type=EventType.RUN_STARTED,
-                                thread_id=input_data.thread_id,
-                                run_id=input_data.run_id,
-                            )
-                            yield RunErrorEvent(
-                                type=EventType.RUN_ERROR,
-                                message=(
-                                    "Failed to build per-thread agent kwargs: "
-                                    f"{e}"
-                                ),
-                                code="THREAD_AGENT_KWARGS_ERROR",
-                            )
-                            return
-                        core_kwargs.update(dict(extra or {}))
-                    self._report_uncarried_params(core_kwargs)
-                    # Re-asserted after the caller: these keep threads apart
-                    # and a run coherent, so they stay the adapter's to set.
-                    for owned in ("model", "system_prompt", "tools", "session_manager"):
-                        core_kwargs.pop(owned, None)
-                    self._agents_by_thread[thread_id] = StrandsAgentCore(
-                        model=self._model,
-                        system_prompt=self._system_prompt,
-                        tools=self._tools,
-                        session_manager=session_manager,
-                        **core_kwargs,
-                    )
+                        )
+                    except _ThreadAgentBuildError as e:
+                        # RUN_STARTED first: a run that reports only an error
+                        # leaves a client that brackets on the lifecycle events
+                        # with an unopened run.
+                        ev_started, ev_error = _error_events(
+                            input_data, e.message, e.code
+                        )
+                        yield ev_started
+                        yield ev_error
+                        return
         strands_agent = self._agents_by_thread[thread_id]
 
         # A waiting frontend tool is answered by the client's ordinary
@@ -4496,6 +5472,7 @@ class StrandsAgent:
                     type=EventType.RUN_STARTED,
                     thread_id=input_data.thread_id,
                     run_id=input_data.run_id,
+                    protocol_version=PROTOCOL_VERSION,
                 )
                 visible_still_open = [
                     interrupt
@@ -4568,6 +5545,7 @@ class StrandsAgent:
                     type=EventType.RUN_STARTED,
                     thread_id=input_data.thread_id,
                     run_id=input_data.run_id,
+                    protocol_version=PROTOCOL_VERSION,
                 )
                 yield resume_error
                 return
@@ -4599,6 +5577,7 @@ class StrandsAgent:
                 type=EventType.RUN_STARTED,
                 thread_id=input_data.thread_id,
                 run_id=input_data.run_id,
+                protocol_version=PROTOCOL_VERSION,
             )
             fingerprint = _resume_fingerprint(
                 resume_entries + fingerprint_only_entries
@@ -4630,6 +5609,9 @@ class StrandsAgent:
             return
 
         session_manager = _get_strands_session_manager(strands_agent)
+        reconciliation_kind = session_reconciliation_kind(
+            session_manager, strands_agent
+        )
         has_active_interrupt = bool(
             getattr(
                 getattr(strands_agent, "_interrupt_state", None),
@@ -4641,9 +5623,7 @@ class StrandsAgent:
         if active_proxy_native_ids:
             if session_manager is None:
                 session_error = _interrupt_session_required_error()
-            elif not _supports_repository_reconciliation(
-                session_manager, strands_agent
-            ):
+            elif reconciliation_kind is None:
                 session_error = _interrupt_session_capability_error()
             else:
                 session_error = None
@@ -4652,6 +5632,7 @@ class StrandsAgent:
                     type=EventType.RUN_STARTED,
                     thread_id=input_data.thread_id,
                     run_id=input_data.run_id,
+                    protocol_version=PROTOCOL_VERSION,
                 )
                 yield session_error
                 return
@@ -4686,7 +5667,7 @@ class StrandsAgent:
                     await maybe_await(
                         self.config.template_tools_provider(input_data)
                     ),
-                    index_template_tools(self._tools),
+                    index_template_tools(self._template_tools_of(strands_agent)),
                 )
             except Exception as e:  # noqa: BLE001 - surfaced as RUN_ERROR
                 logger.error(
@@ -4709,7 +5690,7 @@ class StrandsAgent:
             try:
                 apply_template_tool_selection(
                     strands_agent.tool_registry,
-                    self._tools,
+                    self._template_tools_of(strands_agent),
                     template_tool_allowed,
                     exempt_names=parked_batch_tool_names(strands_agent),
                 )
@@ -4892,6 +5873,14 @@ class StrandsAgent:
         # resumes from its checkpoint.  Cancelled resumes end the run cleanly.
         _resume_prompt: list | None = None
         _resumed_tool_call_ids: set = set()
+        # Names of the calls an approval on this resume lets run. A client's
+        # tool among them still has to be handed to the client: see where
+        # ``pending_halt`` is seeded.
+        _approved_gated_tool_names: set = set()
+        # Native ids of the calls an answer on this resume keeps from running.
+        # The gate answers such a call itself; where it is a client's tool,
+        # that answer is the call's only result and is sent like any other.
+        _denied_gated_tool_use_ids: set = set()
         resume_entries: list[ResumeEntry] = list(resume_entries or [])
 
         if resume_entries:
@@ -4910,10 +5899,18 @@ class StrandsAgent:
                         "interruptResponse": {
                             "interruptId": entry.interrupt_id,
                             "response": _native_resume_response(
-                                entry, native_interrupt
+                                entry, native_interrupt, strands_agent
                             ),
                         }
                     })
+                    if _is_sdk_approval_interrupt(native_interrupt, strands_agent):
+                        _gated_id = _sdk_approval_tool_use_id(native_interrupt)
+                        if _sdk_approval_granted(entry):
+                            _gated = _find_native_tool_use(strands_agent, _gated_id)
+                            if _gated and _gated.get("name"):
+                                _approved_gated_tool_names.add(_gated["name"])
+                        elif _gated_id:
+                            _denied_gated_tool_use_ids.add(_gated_id)
                     # Track tool_call_ids so the tool card is not re-emitted.
                     # A frontend wait carries its tool call on the native
                     # interrupt too, so the card stays suppressed even when the
@@ -4955,6 +5952,7 @@ class StrandsAgent:
             type=EventType.RUN_STARTED,
             thread_id=input_data.thread_id,
             run_id=input_data.run_id,
+            protocol_version=PROTOCOL_VERSION,
         )
 
         try:
@@ -4972,7 +5970,11 @@ class StrandsAgent:
             session_msgs = getattr(strands_agent, "messages", None) or []
             is_delta_payload = (
                 bool(session_msgs)
-                and len(session_msgs) > len(input_data.messages or [])
+                and len(session_msgs)
+                > len(
+                    (input_data.messages if snapshot_seed is None else snapshot_seed)
+                    or []
+                )
             )
             emit_snapshots = (
                 self.config.emit_messages_snapshot and not is_delta_payload
@@ -4982,10 +5984,19 @@ class StrandsAgent:
             # full conversation history sent by the client. Each emitted
             # snapshot then carries prior turns + whatever this turn adds.
             snapshot_messages: List[Any] = (
-                _build_snapshot_messages(input_data.messages)
+                _build_snapshot_messages(
+                    input_data.messages if snapshot_seed is None else snapshot_seed,
+                    carry_subagent_run_id=subagents.attributed,
+                )
                 if emit_snapshots
                 else []
             )
+
+            prior_resume_results = {
+                message.tool_call_id: message
+                for message in input_data.messages
+                if resume_entries and getattr(message, "role", None) == "tool"
+            }
 
             # Emit state snapshot if provided
             initial_snapshot = _state_snapshot_payload(
@@ -5026,6 +6037,16 @@ class StrandsAgent:
             # the registry rather than this thread's bookkeeping, which is
             # per-process and empty on a recreated wrapper.
             frontend_tool_names |= registered_proxies
+            # A name the registry holds as a tool of the agent's own is that
+            # tool, whatever the client declared under it: no proxy was
+            # registered for it, so the model's call runs here. Filed as a
+            # client tool it would lose its result, and an approved call to
+            # it would end the run for a client that has nothing to execute.
+            frontend_tool_names -= {
+                name
+                for name in strands_agent.tool_registry.registry
+                if name not in registered_proxies
+            }
 
             # Collect tool_call_ids that already have results in the message history
             # so we suppress duplicate TOOL_CALL_START events only for those specific calls
@@ -5189,6 +6210,8 @@ class StrandsAgent:
             # understands the context and can generate a proper conclusion.
             # Skip derivation on the interrupt resume path — _resume_prompt is used instead.
             user_message: Any = ""
+            # Filenames the client gave this turn's attachments, as (block, name).
+            prompt_filenames: List[tuple[Dict[str, Any], str]] = []
             if _resume_prompt is not None:
                 # Resume path: pass interruptResponse dicts directly to Strands.
                 user_message = _resume_prompt
@@ -5295,6 +6318,8 @@ class StrandsAgent:
                                     self.config.url_fetch_policy,
                                     message_id=getattr(msg, "id", None),
                                     dropped=dropped_media,
+                                    audio_input_supported=self.config.audio_input_supported,
+                                    filenames=prompt_filenames,
                                 )
                                 if dropped_media:
                                     yield CustomEvent(
@@ -5303,7 +6328,7 @@ class StrandsAgent:
                                         value={
                                             "dropped": dropped_media,
                                             "delivered": sum(
-                                                any(kind in block for kind in ("image", "document", "video"))
+                                                any(kind in block for kind in ("image", "audio", "document", "video"))
                                                 for block in user_message
                                             ),
                                         },
@@ -5378,7 +6403,17 @@ class StrandsAgent:
             )
             stop_text_streaming = False
             halt_event_stream = False
-            pending_halt = False
+            # A client tool that Strands' approval gate held was streamed, and
+            # its card sent, on the run that paused. Approved, it executes on
+            # this one with no stream event to latch the halt on, and its
+            # placeholder result would send the model on as if the client had
+            # answered. Latch it here instead, so the run stops after the
+            # batch and the client runs the tool it was shown.
+            pending_halt = any(
+                name in frontend_tool_names
+                and self.config.tool_behaviors.get(name) is None
+                for name in _approved_gated_tool_names
+            )
             # Frontend-tool ToolCallEnd ids are buffered here so the client's
             # "execute this frontend tool" signal is delayed until AFTER this
             # turn's backend tool results have been emitted. This prevents the
@@ -5586,7 +6621,8 @@ class StrandsAgent:
             # No session manager: rebuild history in-memory and stream it.
             # With a session manager (which owns persistence): overwrite the
             # persisted placeholder toolResult(s) with the real client result
-            # via the session repository, then continue from the corrected
+            # (per message in a repository, or in one save of a snapshot
+            # session), then continue from the corrected
             # native history — keeping a single source of truth rather than a
             # placeholder plus a synthetic "tool returned: X" message.
             replay_history = (
@@ -5597,7 +6633,7 @@ class StrandsAgent:
             # proxy placeholders do, including when the client result is void.
             reconcile_session_results = (
                 reconciliation_setup_error is None
-                and _supports_repository_reconciliation(session_manager, strands_agent)
+                and reconciliation_kind is not None
                 and (
                     (
                         self.config.replay_history_into_strands
@@ -5622,18 +6658,38 @@ class StrandsAgent:
             # has to. Filled in by whichever branch below settles it.
             uncarried_result_ids: list[str] = []
             context_block = _format_agui_context(model_context)
-            if context_block and not _ensure_transient_context_hook(strands_agent):
+            if (
+                (context_block or guidance.user_text or guidance.instructions)
+                and not _ensure_transient_context_hook(strands_agent)
+            ):
                 raise RuntimeError(
                     "Strands agent does not expose a hook registry for transient context"
                 )
             dropped_replay_result_ids: set[str] = set()
+            dropped_replay_media: List[Dict[str, str]] = []
             if replay_history:
                 native_history = await asyncio.to_thread(
                     _build_strands_history,
                     input_data.messages,
                     self.config.url_fetch_policy,
                     dropped_replay_result_ids,
+                    dropped_replay_media,
+                    audio_input_supported=self.config.audio_input_supported,
                 )
+                if dropped_replay_media:
+                    # Same event the user branch publishes for a message's
+                    # attachments. A replayed turn can lose media too — a video
+                    # a tool returned has no home in a ``toolResult`` — and the
+                    # client is told rather than left to infer it from a reply
+                    # that never mentions the attachment.
+                    yield CustomEvent(
+                        type=EventType.CUSTOM,
+                        name="MediaDropped",
+                        value={
+                            "dropped": dropped_replay_media,
+                            "delivered": _replayed_tool_media_count(native_history),
+                        },
+                    )
             if replay_history and dropped_replay_result_ids:
                 # The rebuilt history has no home for those results, so replaying
                 # it would hand the model a turn the client's answer is missing
@@ -5693,9 +6749,18 @@ class StrandsAgent:
                 resume_prompt = None
             elif reconcile_session_results:
                 try:
-                    corrected_native_ids = reconcile_frontend_tool_results(
-                        session_manager, strands_agent, resolved_native_results
-                    )
+                    if reconciliation_kind == "repository":
+                        corrected_native_ids = reconcile_frontend_tool_results(
+                            session_manager, strands_agent, resolved_native_results
+                        )
+                    else:
+                        # Prunes the corrected ids itself, before it saves.
+                        corrected_native_ids = await reconcile_snapshot_tool_results(
+                            session_manager,
+                            strands_agent,
+                            resolved_native_results,
+                            client_call_ids,
+                        )
                 except Exception as e:  # noqa: BLE001 — degrade, don't crash the turn
                     if has_active_interrupt:
                         logger.error(
@@ -5869,16 +6934,9 @@ class StrandsAgent:
             # (Genuinely-abandoned ids are bounded by the size cap applied at
             # emission.) Order is preserved so that cap keeps dropping oldest
             # first.
-            if client_call_ids and corrected_native_ids:
-                remaining = [
-                    call_id
-                    for call_id in client_call_ids
-                    if call_id not in corrected_native_ids
-                ]
-                if len(remaining) != len(client_call_ids):
-                    strands_agent.state.set(
-                        AG_UI_FRONTEND_CALL_IDS_STATE_KEY, remaining
-                    )
+            prune_corrected_call_ids(
+                strands_agent, client_call_ids, corrected_native_ids
+            )
 
             # Nothing reshapes the history here. The prompt goes to
             # ``stream_async`` and Strands appends it as its own user turn,
@@ -5894,10 +6952,33 @@ class StrandsAgent:
             prior_tool_call_ids = _native_assistant_tool_call_ids(
                 getattr(strands_agent, "messages", None) or []
             )
+            # A named attachment goes in as a whole user message, so the
+            # filenames ride on its metadata into the session store.
+            if (
+                prompt_filenames
+                and not resume_submitted
+                and isinstance(resume_prompt, list)
+            ):
+                prompt_metadata = attachment_metadata(resume_prompt, prompt_filenames)
+                if prompt_metadata is not None:
+                    resume_prompt = [
+                        {"role": "user", "content": resume_prompt, "metadata": prompt_metadata}
+                    ]
             agent_stream = strands_agent.stream_async(resume_prompt, **stream_kwargs)
+            # Background-task results Strands wrote into the conversation
+            # without streaming them, and the conversation length at which they
+            # were last looked for, so the look costs one comparison per event.
+            announced_background_deliveries: set = set()
+            # The last message's identity as well as the count: a manager that
+            # drops as many turns as a delivery adds leaves the count where it was.
+            _native_messages = getattr(strands_agent, "messages", None) or []
+            background_delivery_scan_mark = (
+                len(_native_messages),
+                id(_native_messages[-1]) if _native_messages else None,
+            )
             try:
                 async for event in _stream_with_model_context(
-                    agent_stream, context_block
+                    agent_stream, context_block, guidance=guidance
                 ):
                     # Capture the terminal ``AgentResult`` (always emitted last
                     # by ``stream_async``) so a native interrupt pause can be
@@ -5928,6 +7009,115 @@ class StrandsAgent:
                         break
 
                     logger.debug(f"Received event: {event}")
+
+                    # A finished background task comes back as a tool use and
+                    # its result appended to the conversation, with no stream
+                    # event for either, right before the model call that reads
+                    # them. Announce the pair here, before that call's output,
+                    # so the client sees the result the model is about to
+                    # answer and the snapshot keeps the turns apart. Without
+                    # this the result never reaches the client at all and the
+                    # model's answers on either side of it run together into
+                    # one message.
+                    _native_messages = getattr(strands_agent, "messages", None) or []
+                    _native_mark = (
+                        len(_native_messages),
+                        id(_native_messages[-1]) if _native_messages else None,
+                    )
+                    if _native_mark != background_delivery_scan_mark:
+                        background_delivery_scan_mark = _native_mark
+                        for _bg_use, _bg_result in _background_task_deliveries(
+                            strands_agent, announced_background_deliveries
+                        ):
+                            _bg_id = _bg_use["toolUseId"]
+                            announced_background_deliveries.add(_bg_id)
+                            _bg_name = _bg_use.get("name") or "unknown"
+                            _bg_args = dumps_wire(_bg_use.get("input") or {})
+                            if not message_started:
+                                discard_orphans(
+                                    citations, f"thread_id={input_data.thread_id}"
+                                )
+                            if message_started:
+                                citation_metadata = citations.take()
+                                yield TextMessageEndEvent(
+                                    type=EventType.TEXT_MESSAGE_END,
+                                    message_id=message_id,
+                                    metadata=citation_metadata,
+                                )
+                                if emit_snapshots and accumulated_text:
+                                    snapshot_messages.append(
+                                        AssistantMessage(
+                                            id=message_id,
+                                            role="assistant",
+                                            content=accumulated_text,
+                                            metadata=copy_metadata(citation_metadata),
+                                        )
+                                    )
+                                    accumulated_text = ""
+                                message_started = False
+                                message_id = str(uuid.uuid4())
+                            yield ToolCallStartEvent(
+                                type=EventType.TOOL_CALL_START,
+                                tool_call_id=_bg_id,
+                                tool_call_name=_bg_name,
+                                parent_message_id=(
+                                    message_id
+                                    if emit_snapshots
+                                    else last_emitted_text_message_id
+                                ),
+                            )
+                            yield ToolCallArgsEvent(
+                                type=EventType.TOOL_CALL_ARGS,
+                                tool_call_id=_bg_id,
+                                delta=_bg_args,
+                            )
+                            yield ToolCallEndEvent(
+                                type=EventType.TOOL_CALL_END,
+                                tool_call_id=_bg_id,
+                            )
+                            _bg_result_message_id = str(uuid.uuid4())
+                            _bg_content = _serialize_tool_result_data(
+                                _extract_tool_result_data(
+                                    _bg_result.get("content", [])
+                                )
+                            )
+                            yield ToolCallResultEvent(
+                                type=EventType.TOOL_CALL_RESULT,
+                                tool_call_id=_bg_id,
+                                message_id=_bg_result_message_id,
+                                content=_bg_content,
+                            )
+                            if emit_snapshots:
+                                snapshot_messages.append(
+                                    AssistantMessage(
+                                        id=message_id,
+                                        role="assistant",
+                                        content="",
+                                        tool_calls=[
+                                            ToolCall(
+                                                id=_bg_id,
+                                                type="function",
+                                                function=FunctionCall(
+                                                    name=_bg_name,
+                                                    arguments=_bg_args,
+                                                ),
+                                            )
+                                        ],
+                                    )
+                                )
+                                snapshot_messages.append(
+                                    ToolMessage(
+                                        id=_bg_result_message_id,
+                                        role="tool",
+                                        content=_bg_content,
+                                        tool_call_id=_bg_id,
+                                    )
+                                )
+                                yield MessagesSnapshotEvent(
+                                    type=EventType.MESSAGES_SNAPSHOT,
+                                    messages=list(snapshot_messages),
+                                )
+                                message_id = str(uuid.uuid4())
 
                     # Skip lifecycle events. ``start`` is Strands' deprecated
                     # alias of ``start_event_loop`` and is emitted alongside it;
@@ -6174,6 +7364,15 @@ class StrandsAgent:
                         _tse_tool_use = tool_stream.get("tool_use", {})
                         _tse_tool_name = _tse_tool_use.get("name", "")
                         _tse_tool_use_id = _tse_tool_use.get("toolUseId")
+                        _tse_behavior = self.config.tool_behaviors.get(_tse_tool_name) if _tse_tool_name else None
+
+                        # ``subagent_visibility="hidden"`` covers all a
+                        # sub-agent's wrapper yields, on every path below.
+                        # Only an explicit handler still claims its payloads.
+                        if subagents.conceals(_tse_tool_use, stream_data) and not (
+                            _tse_behavior and _tse_behavior.tool_stream_event_handler
+                        ):
+                            pass
 
                         # A2UI sub-agent streaming: re-emit the
                         # generate_a2ui tool's inner render_a2ui progress as
@@ -6184,7 +7383,7 @@ class StrandsAgent:
                         # This path is keyed off A2UI_STREAM_KEY in the
                         # payload, not the tool's toolUseId, so it must run
                         # even when toolUseId is absent.
-                        if (
+                        elif (
                             isinstance(stream_data, dict)
                             and isinstance(stream_data.get(A2UI_STREAM_KEY), dict)
                         ):
@@ -6215,8 +7414,6 @@ class StrandsAgent:
                                 "tool_stream_event missing toolUseId — skipping handler dispatch"
                             )
                         else:
-                            _tse_behavior = self.config.tool_behaviors.get(_tse_tool_name) if _tse_tool_name else None
-
                             if _tse_behavior and _tse_behavior.tool_stream_event_handler:
                                 _tse_ctx = ToolStreamEventContext(
                                     tool_use_id=_tse_tool_use_id,
@@ -6260,10 +7457,15 @@ class StrandsAgent:
                                 # sub-agent isn't an opaque black box (issue #2304).
                                 # Reached only when no explicit handler claimed the
                                 # payload and it is not a state snapshot.
-                                async for inner_agui_event in _forward_inner_agent_events(
+                                # How much of it reaches the client is
+                                # ``subagent_visibility``'s call.
+                                async for inner_agui_event in subagents.forward(
                                     stream_data,
                                     tool_stream.get("tool_use") or {},
                                     inner_tool_calls_seen,
+                                    description=_tool_description(
+                                        strands_agent, _tse_tool_name
+                                    ),
                                 ):
                                     yield inner_agui_event
 
@@ -6304,6 +7506,8 @@ class StrandsAgent:
                             result_data = _extract_tool_result_data(result_content)
 
                             if not result_tool_id:
+                                continue
+                            if result_tool_id in announced_background_deliveries:
                                 continue
 
                             # Every call is keyed by Strands' own tool-use ID.
@@ -6360,49 +7564,115 @@ class StrandsAgent:
 
                             # Skip emitting the placeholder result for forwarded/proxy tools
                             # – the real execution happens on the client side.
-                            if tool_name and tool_name in frontend_tool_names:
+                            # Not for a call the approval gate refused: the
+                            # client never runs that one, so the refusal is its
+                            # result, and a call left without one reads to a
+                            # client as its own to run.
+                            if (
+                                tool_name
+                                and tool_name in frontend_tool_names
+                                and result_tool_id not in _denied_gated_tool_use_ids
+                            ):
                                 continue
 
-                            # Emit ToolCallResultEvent WITHOUT role field to complete the tool in UI
-                            # but prevent it from being added to conversation history.
-                            # A fresh message ID is used so CopilotKit creates a proper standalone
-                            # ToolMessage and closes the spinner correctly.
-                            tool_result_message_id = str(uuid.uuid4())
+                            # New results receive a standalone ToolMessage ID;
+                            # corrected resume results retain their original ID.
                             tool_result_content = _serialize_tool_result_data(
                                 result_data
                             )
-                            yield ToolCallResultEvent(
-                                type=EventType.TOOL_CALL_RESULT,
-                                tool_call_id=result_tool_id,
-                                message_id=tool_result_message_id,
-                                content=tool_result_content,
-                                # role is intentionally omitted - without role="tool",
-                                # the frontend won't add this to conversation history
-                            )
 
-                            # Splice point 3 of 4: append the ToolMessage
-                            # carrying the backend tool result to the
-                            # running snapshot so the frontend can pair
-                            # call + result in the message tree.
-                            if (
-                                emit_snapshots
-                                and not (
-                                    behavior
-                                    and behavior.skip_messages_snapshot
-                                )
+                            # A sub-agent this call spawned ends with its
+                            # result, and its messages precede that result in
+                            # the snapshot.
+                            for _subagent_event in subagents.finish(
+                                result_tool_id,
+                                str(tool_result.get("status") or ""),
+                                tool_result_content,
                             ):
-                                snapshot_messages.append(
-                                    ToolMessage(
+                                yield _subagent_event
+                            _subagent_messages = subagents.take_snapshot_messages(
+                                result_tool_id
+                            )
+                            if emit_snapshots and not (
+                                behavior and behavior.skip_messages_snapshot
+                            ):
+                                snapshot_messages.extend(_subagent_messages)
+                            # A native resume re-emits the entire parked batch,
+                            # including backend results completed before the
+                            # interrupt. Keep the client's existing message (and
+                            # its position/id) when that result is already there.
+                            prior_result_index = next(
+                                (
+                                    index
+                                    for index, message in enumerate(snapshot_messages)
+                                    if resume_entries
+                                    and getattr(message, "role", None) == "tool"
+                                    and getattr(message, "tool_call_id", None)
+                                    == result_tool_id
+                                ),
+                                None,
+                            )
+                            prior_result = prior_resume_results.get(result_tool_id)
+                            same_result = False
+                            if prior_result is not None:
+                                same_result = (
+                                    prior_result.content == tool_result_content
+                                )
+                                if not same_result:
+                                    try:
+                                        same_result = json.dumps(
+                                            json.loads(prior_result.content),
+                                            sort_keys=True,
+                                        ) == json.dumps(
+                                            json.loads(tool_result_content),
+                                            sort_keys=True,
+                                        )
+                                    except (TypeError, ValueError):
+                                        pass  # Plain-text results use exact equality.
+                            # Suppress only replayed message events: result hooks
+                            # and streaming controls must still run for this batch.
+                            if not same_result:
+                                tool_result_message_id = (
+                                    prior_result.id
+                                    if prior_result is not None
+                                    else str(uuid.uuid4())
+                                )
+                                yield ToolCallResultEvent(
+                                    type=EventType.TOOL_CALL_RESULT,
+                                    tool_call_id=result_tool_id,
+                                    message_id=tool_result_message_id,
+                                    content=tool_result_content,
+                                )
+
+                                # Splice point 3 of 4: append the ToolMessage
+                                # carrying the backend tool result to the
+                                # running snapshot so the frontend can pair
+                                # call + result in the message tree.
+                                if (
+                                    emit_snapshots
+                                    and not (
+                                        behavior
+                                        and behavior.skip_messages_snapshot
+                                    )
+                                ):
+                                    result_message = ToolMessage(
                                         id=tool_result_message_id,
                                         role="tool",
                                         content=tool_result_content,
                                         tool_call_id=result_tool_id,
                                     )
-                                )
-                                yield MessagesSnapshotEvent(
-                                    type=EventType.MESSAGES_SNAPSHOT,
-                                    messages=list(snapshot_messages),
-                                )
+                                    if prior_result_index is None:
+                                        snapshot_messages.append(result_message)
+                                    else:
+                                        snapshot_messages[prior_result_index] = (
+                                            prior_result.model_copy(
+                                                update={"content": tool_result_content}
+                                            )
+                                        )
+                                    yield MessagesSnapshotEvent(
+                                        type=EventType.MESSAGES_SNAPSHOT,
+                                        messages=list(snapshot_messages),
+                                    )
 
                             result_context = ToolResultContext(
                                 input_data=input_data,
@@ -7335,9 +8605,7 @@ class StrandsAgent:
                         _collect_run_usage(run_usage)
                     )
                     return
-                if not _supports_repository_reconciliation(
-                    session_manager, strands_agent
-                ):
+                if reconciliation_kind is None:
                     yield _interrupt_session_capability_error(
                         _collect_run_usage(run_usage)
                     )
@@ -7380,6 +8648,30 @@ class StrandsAgent:
                     f"Strands interrupt detected: thread_id={input_data.thread_id}, "
                     "interrupt_ids="
                     f"{[i.id for i in pending_interrupt_outcome.interrupts]}"
+                )
+
+            # Every started subagent is closed before RUN_FINISHED. One still
+            # open here was never answered by its spawning call: the run paused
+            # on an interrupt, or the tool gave no result. No result will carry
+            # such a call's messages into the snapshot either, so they go now,
+            # each under its own spawning tool's policy.
+            for _subagent_event in subagents.close_all(
+                suspended=pending_interrupt_outcome is not None
+            ):
+                yield _subagent_event
+            _subagent_messages_published = False
+            for _spawning_tool, _subagent_messages in (
+                subagents.take_remaining_snapshot_messages()
+            ):
+                if self._will_emit_tool_snapshot(
+                    self.config.tool_behaviors.get(_spawning_tool), emit_snapshots
+                ):
+                    snapshot_messages.extend(_subagent_messages)
+                    _subagent_messages_published = True
+            if _subagent_messages_published:
+                yield MessagesSnapshotEvent(
+                    type=EventType.MESSAGES_SNAPSHOT,
+                    messages=list(snapshot_messages),
                 )
 
             # Always finish the run - frontend handles keeping action executing

@@ -1,7 +1,6 @@
 package com.agui.client.state
 
 import com.agui.core.types.*
-import com.reidsync.kxjsonpatch.JsonPatch
 import kotlinx.coroutines.flow.*
 import kotlinx.serialization.json.*
 import co.touchlab.kermit.Logger
@@ -10,9 +9,15 @@ private val logger = Logger.withTag("StateManager")
 
 /**
  * Manages client-side state with JSON Patch support.
- * Uses kotlin-json-patch (io.github.reidsync:kotlin-json-patch).
+ * Deltas are applied with the same RFC 6902 implementation as the agent's
+ * event pipeline, so a failed delta leaves the previous state in place.
  * Provides reactive state management with StateFlow and handles both
  * full state snapshots and incremental JSON Patch deltas.
+ *
+ * The copy operations of all the deltas a StateManager applies may write 1,000,000 values and 16 MiB
+ * of estimated serialized size together; a delta whose copies go past either limit is rejected, and
+ * every later copy is refused too. A StateManager sees only server events, so it cannot
+ * tell where a client run starts: a new StateManager starts a new budget.
  * 
  * @property handler Optional callback handler for state change notifications
  * @param initialState The initial state as a JsonElement (defaults to empty JsonObject)
@@ -23,6 +28,7 @@ class StateManager(
 ) {
     private val _currentState = MutableStateFlow(initialState)
     val currentState: StateFlow<JsonElement> = _currentState.asStateFlow()
+    private val copyBudget = JsonPatchCopyBudget()
 
     /**
      * Processes AG-UI events and updates state.
@@ -49,8 +55,9 @@ class StateManager(
         logger.d { "Applying ${delta.size} state operations" }
 
         try {
-            // Use JsonPatch library
-            val newState = JsonPatch.apply(delta, currentState.value)
+            // Unlike the event pipeline, unknown operations are not filtered out here: they make
+            // applyStateDelta reject the whole delta.
+            val newState = applyStateDelta(delta, currentState.value, copyBudget)
 
             _currentState.value = newState
             handler?.onStateDelta(delta)
@@ -62,8 +69,6 @@ class StateManager(
 
     /**
      * Gets a value by JSON Pointer path.
-     * Note: The 'kotlin-json-patch' library does not provide a public
-     * implementation of JSON Pointer, so we've implemented one.
      * 
      * @param path JSON Pointer path (e.g., "/user/name" or "/items/0")
      * @return JsonElement? the value at the specified path, or null if not found or on error

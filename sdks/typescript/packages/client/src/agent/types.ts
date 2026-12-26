@@ -37,6 +37,13 @@ export interface AgentConfig {
   initialMessages?: Message[];
   initialState?: State;
   debug?: AgentDebugConfig;
+  /**
+   * Most container entries (array elements, object and record keys) the
+   * enforcement stage will walk for one event or one outgoing input before
+   * failing the run with an AGUIEnforcementLimitError. Defaults to
+   * DEFAULT_MAX_ENFORCED_ENTRIES (1,000,000); `Infinity` disables the limit.
+   */
+  maxEnforcedEntries?: number;
 }
 
 export type HttpAgentFetchFn = (url: string, requestInit: RequestInit) => Promise<Response>;
@@ -45,6 +52,16 @@ export interface HttpAgentConfig extends AgentConfig {
   url: string;
   headers?: Record<string, string>;
   fetch?: HttpAgentFetchFn;
+  /**
+   * Declares that `fetch` does not follow redirects itself. On React Native,
+   * and wherever the whatwg-fetch polyfill is installed, fetch ignores
+   * `redirect: "manual"`, so HttpAgent refuses to send a run unless this is
+   * true. Set it only together with a `fetch` that returns the 3xx instead of
+   * following it (for example, one over a native HTTP client with redirects
+   * turned off); with any other fetch, a redirect re-sends the headers and the
+   * body to the redirect target.
+   */
+  fetchHonorsManualRedirect?: boolean;
 }
 
 export interface RunAgentParameters

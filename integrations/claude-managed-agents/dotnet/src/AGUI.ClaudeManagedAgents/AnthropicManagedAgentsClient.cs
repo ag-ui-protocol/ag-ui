@@ -1,7 +1,9 @@
+using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Anthropic;
+using Anthropic.Core;
 using Anthropic.Models.Beta.Agents;
 using Anthropic.Models.Beta.Sessions;
 using Anthropic.Models.Beta.Sessions.Events;
@@ -31,12 +33,31 @@ public sealed class AnthropicManagedAgentsClient : IManagedAgentsClient
 
     /// <summary>
     /// Initializes a new instance of the <see cref="AnthropicManagedAgentsClient"/> class over a
-    /// default <see cref="AnthropicClient"/>, which reads its API key from the environment.
+    /// default <see cref="AnthropicClient"/>, which reads its API key from the environment and
+    /// follows no redirect.
     /// </summary>
     public AnthropicManagedAgentsClient()
-        : this(new AnthropicClient())
+        : this(CreateDefaultClient())
     {
     }
+
+    /// <summary>
+    /// Creates <c>new AnthropicClient()</c>, but following no redirect. Following one would re-send
+    /// the API key (<see cref="HttpClient"/> drops only Authorization) and, for a 307 or 308, the
+    /// run input to the Location URL. The other settings are those of the SDK's own HTTP client:
+    /// GZip, and no timeout, because the SDK applies its own.
+    /// </summary>
+    private static AnthropicClient CreateDefaultClient() => new(new ClientOptions
+    {
+        HttpClient = new HttpClient(new HttpClientHandler
+        {
+            AllowAutoRedirect = false,
+            AutomaticDecompression = DecompressionMethods.GZip,
+        })
+        {
+            Timeout = Timeout.InfiniteTimeSpan,
+        },
+    });
 
     /// <inheritdoc />
     public async Task<string> CreateSessionAsync(ManagedAgentSessionRequest request, CancellationToken cancellationToken)
@@ -131,6 +152,76 @@ public sealed class AnthropicManagedAgentsClient : IManagedAgentsClient
             response.Dispose();
             return default;
         });
+    }
+
+    public async Task<IReadOnlyList<JsonElement>> GetSessionToolsAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        var session = await _client.Beta.Sessions.Retrieve(sessionId, cancellationToken: cancellationToken).ConfigureAwait(false);
+        var json = JsonSerializer.SerializeToElement(session);
+        return json.GetProperty("agent").GetProperty("tools").EnumerateArray().Select(tool => tool.Clone()).ToList();
+    }
+
+    public async Task<string?> GetPrimaryThreadIdAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        var page = await _client.Beta.Sessions.Threads.List(new Anthropic.Models.Beta.Sessions.Threads.ThreadListParams { SessionID = sessionId }, cancellationToken).ConfigureAwait(false);
+        while (true)
+        {
+            foreach (var thread in page.Items)
+                if (thread.ParentThreadID is null) return thread.ID;
+            if (!page.HasNext()) return null;
+            page = await page.Next(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public async Task<IReadOnlyList<JsonElement>> ListSessionEventsAsync(string sessionId, string? sessionThreadId, CancellationToken cancellationToken)
+    {
+        var history = new List<JsonElement>();
+        if (sessionThreadId is null)
+        {
+            var page = await _client.Beta.Sessions.Events.List(new EventListParams { SessionID = sessionId }, cancellationToken).ConfigureAwait(false);
+            while (true)
+            {
+                history.AddRange(page.Items.Select(item => item.Json));
+                if (!page.HasNext()) break;
+                page = await page.Next(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        else
+        {
+            var page = await _client.Beta.Sessions.Threads.Events.List(new Anthropic.Models.Beta.Sessions.Threads.Events.EventListParams { SessionID = sessionId, ThreadID = sessionThreadId }, cancellationToken).ConfigureAwait(false);
+            while (true)
+            {
+                history.AddRange(page.Items.Select(item => item.Json));
+                if (!page.HasNext()) break;
+                page = await page.Next(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        return history;
+    }
+
+    public async Task<ManagedAgentsEventStream> OpenConversationStreamAsync(string sessionId, string? sessionThreadId, bool streamDeltas, CancellationToken cancellationToken)
+    {
+        if (sessionThreadId is null) return await OpenEventStreamAsync(sessionId, streamDeltas, cancellationToken).ConfigureAwait(false);
+        var response = await _client.WithRawResponse.Beta.Sessions.Threads.Events.StreamStreaming(
+            new Anthropic.Models.Beta.Sessions.Threads.Events.EventStreamParams { SessionID = sessionId, ThreadID = sessionThreadId }, cancellationToken).ConfigureAwait(false);
+        return new ManagedAgentsEventStream(Enumerate(response, cancellationToken), () => { response.Dispose(); return default; });
+    }
+
+    private static async IAsyncEnumerable<BetaManagedAgentsStreamSessionEvents> Enumerate(
+        Anthropic.Core.StreamingHttpResponse<Anthropic.Models.Beta.Sessions.Threads.BetaManagedAgentsStreamSessionThreadEvents> response,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        await foreach (var evt in response.Enumerate(cancellationToken).ConfigureAwait(false))
+        {
+            // Thread lifecycle events carry the same stop_reason contract as the session stream.
+            var json = JsonNode.Parse(evt.Json.GetRawText())!.AsObject();
+            var type = json["type"]?.GetValue<string>();
+            if (type?.StartsWith("session.thread_status_", StringComparison.Ordinal) == true)
+                json["type"] = type.Replace("session.thread_status_", "session.status_", StringComparison.Ordinal);
+            // Deserialize the union discriminator; the JsonElement constructor creates
+            // an untyped variant that TryPickSessionStatusIdleEvent cannot consume.
+            yield return JsonSerializer.Deserialize<BetaManagedAgentsStreamSessionEvents>(json.ToJsonString())!;
+        }
     }
 
     private static async IAsyncEnumerable<BetaManagedAgentsStreamSessionEvents> Enumerate(

@@ -1,7 +1,7 @@
 {
   "name": "@ag-ui/a2ui-middleware",
   "author": "Markus Ecker",
-  "version": "0.0.10",
+  "version": "0.0.16",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -28,7 +28,7 @@
     "unlink:global": "pnpm unlink --global"
   },
   "peerDependencies": {
-    "@ag-ui/client": ">=0.0.40",
+    "@ag-ui/client": ">=1.0.0",
     "rxjs": "7.8.1"
   },
   "dependencies": {
@@ -42,6 +42,6 @@
     "rxjs": "7.8.1",
     "tsup": "^8.0.2",
     "typescript": "^5.3.3",
-    "vitest": "^2.0.0"
+    "vitest": "^4.1.0"
   }
 }

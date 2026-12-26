@@ -90,13 +90,13 @@
       "messages": [],
       "sideOnlyMessages": {
         "python": [
-          "Mixed frontend-proxy/native interrupt state requires session_id, a stable agent_id, and a session_repository exposing list_messages() and update_message()"
+          "Mixed frontend-proxy/native interrupt state requires session_id, a stable agent_id, and either a session_repository exposing list_messages() and update_message() or a SnapshotSessionManager"
         ],
         "typescript": [
           "Mixed frontend-proxy/native interrupt state requires a session manager exposing saveSnapshot() and an agent exposing messages"
         ]
       },
-      "note": "Both bridges refuse the same checkpoint, and each sentence names the capability its own SDK's session API actually has. Python's reconciliation rewrites persisted messages one at a time, so its probe reads session_id, a stable agent_id and a session_repository exposing list_messages() and update_message(); TypeScript's writes a whole-agent snapshot, so its probe reads a session manager exposing saveSnapshot() and an agent exposing messages. Sharing one sentence would name an API the reader's SDK does not have, which is the reasoning SESSION_MANAGER_INVALID_TYPE already carries. The TypeScript gate asks for one thing its sentence does not name, a readable and writable agent app state, so the two texts are not a summary of the same check either."
+      "note": "Both bridges refuse the same checkpoint, and each sentence names the capability its own SDK's session API actually has. Python's reconciliation rewrites persisted messages one at a time through a repository, or saves a whole-agent snapshot through a SnapshotSessionManager, so its probe reads session_id, a stable agent_id and either a session_repository exposing list_messages() and update_message() or a SnapshotSessionManager; TypeScript's writes a whole-agent snapshot, so its probe reads a session manager exposing saveSnapshot() and an agent exposing messages. Sharing one sentence would name an API the reader's SDK does not have, which is the reasoning SESSION_MANAGER_INVALID_TYPE already carries. The TypeScript gate asks for one thing its sentence does not name, a readable and writable agent app state, so the two texts are not a summary of the same check either."
     },
     {
       "code": "INTERRUPT_SESSION_REQUIRED",
@@ -161,6 +161,12 @@
       "note": "The message names the configuration option that returned the wrong value, and that option is spelled session_manager_provider in Python and sessionManagerProvider in TypeScript. Sharing one spelling would point a developer at an option their SDK does not have."
     },
     {
+      "code": "SHUTTING_DOWN",
+      "sides": ["python"],
+      "messages": ["This agent is shutting down and is not taking new runs."],
+      "note": "Reported for a run that arrives while StrandsHarnessAgent.shutdown() is waiting for the runs in flight and closing each thread's harness. Python only because only Python has that bridge. Letting the run in would build a harness behind the shutdown that nothing then closes. A run sent after shutdown() returns is served, and its thread is built again."
+    },
+    {
       "code": "STRANDS_ERROR",
       "sides": ["python", "typescript"],
       "messages": ["{}"]
@@ -175,6 +181,12 @@
       "sides": ["python", "typescript"],
       "messages": ["Failed to resolve the template tools for this request: {}"],
       "note": "Reported when the per-request template-tools hook throws. Unlike the per-thread agent hook beside it, the option carries one name on both sides (template_tools_provider / templateToolsProvider) and returns the same thing, a selection of the template's tools, so there is one code and one sentence. Terminal rather than degrading to an unfiltered run: the hook exists to withhold tools from a caller, and failing open would hand the model exactly what the caller meant to keep back."
+    },
+    {
+      "code": "THREAD_AGENT_BUILD_ERROR",
+      "sides": ["python"],
+      "messages": ["Failed to build per-thread agent: {}"],
+      "note": "Reported when building a thread's agent itself fails, as opposed to the caller's options for it (THREAD_AGENT_KWARGS_ERROR). Python only because only Python has a bridge that builds each thread's agent with a factory: StrandsHarnessAgent calls strands-harness's create_harness per thread, and what that raises (an option it refuses, an MCP server marked fatal) arrives here. StrandsAgent clones a template with the SDK constructor and does not report under this code."
     },
     {
       "code": "THREAD_AGENT_CONFIG_ERROR",

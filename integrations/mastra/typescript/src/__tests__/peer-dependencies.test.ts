@@ -1,3 +1,5 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import pkg from "../../package.json";
 
 /**
@@ -9,11 +11,13 @@ import pkg from "../../package.json";
  * that floor instead — if it is lower than the version that actually exports
  * the symbols `src/` imports, the package fails to load at require time.
  *
- * `tokenUsageFromAiSdkUsage` (imported by src/mastra.ts) first ships in
- * `@ag-ui/core@0.0.58`, so the declared floors must not admit anything older.
+ * The adapter speaks AG-UI 1.0: `PROTOCOL_VERSION` and `contentToText` first
+ * ship in `@ag-ui/core@1.0.0`, and it relies on the 1.0 client's compatibility
+ * boundary to upgrade retired input shapes (the `binary` part) before `run()`,
+ * so the declared floors must not admit anything older.
  */
-const MIN_CORE = "0.0.58";
-const MIN_CLIENT = "0.0.58";
+const MIN_CORE = "1.0.0";
+const MIN_CLIENT = "1.0.0";
 
 /** Minimum version admitted by a `>=x.y.z` range. */
 function floorOf(range: string): string {
@@ -57,5 +61,58 @@ describe("peer dependency floors (#2418)", () => {
     expect(
       compare(floorOf(pkg.peerDependencies["@ag-ui/client"]), clientVersion),
     ).toBeLessThanOrEqual(0);
+  });
+
+  it("uses the AG-UI 1.0 CopilotKit baseline for the integration and its tests", () => {
+    // `@ag-ui/mastra/copilotkit` is for CopilotKit 1.x and
+    // `@ag-ui/mastra/copilotkit-2` for CopilotKit 2.x, so the peer takes both.
+    expect(pkg.peerDependencies["@copilotkit/runtime"]).toBe(
+      "^1.76.0 || >=2.0.0-rc.0 <3.0.0-0",
+    );
+    expect(pkg.devDependencies["@copilotkit/runtime"]).toBe("1.76.0");
+    expect(pkg.devDependencies["@copilotkit/runtime-2"]).toBe(
+      "npm:@copilotkit/runtime@2.0.0-rc.46",
+    );
+    expect(pkg.devDependencies["@copilotkit/shared"]).toBe("1.76.0");
+  });
+
+  it("declares CopilotKit as an optional peer for the dedicated integration", () => {
+    expect(pkg.peerDependenciesMeta["@copilotkit/runtime"]).toEqual({
+      optional: true,
+    });
+  });
+
+  it("declares @mastra/client-js as an optional peer for remote agents", () => {
+    expect(pkg.peerDependenciesMeta["@mastra/client-js"]).toEqual({
+      optional: true,
+    });
+  });
+
+  it("imports @mastra/client-js for types only, except on demand in mastra.ts, so local agents load without it", () => {
+    const srcDir = join(__dirname, "..");
+    const sourceFiles = (dir: string): string[] =>
+      readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+        const path = join(dir, entry.name);
+        if (entry.isDirectory())
+          return entry.name === "__tests__" ? [] : sourceFiles(path);
+        return entry.name.endsWith(".ts") ? [path] : [];
+      });
+    // Value imports and re-exports, bare side-effect imports and require().
+    const valueImport =
+      /(?:import|export)\s+(?!type\s)[^;]*?from\s+["']@mastra\/client-js["']|import\s*["']@mastra\/client-js["']|require\(\s*["']@mastra\/client-js["']\s*\)/;
+    // The remote capability probe in mastra.ts loads MastraClient on demand. It
+    // only runs for remote agents, which already need @mastra/client-js.
+    const dynamicImport = /import\(\s*["']@mastra\/client-js["']\s*\)/;
+    const probeFile = join(srcDir, "mastra.ts");
+
+    const offenders = sourceFiles(srcDir).filter((file) => {
+      const source = readFileSync(file, "utf8");
+      return (
+        valueImport.test(source) ||
+        (file !== probeFile && dynamicImport.test(source))
+      );
+    });
+
+    expect(offenders).toEqual([]);
   });
 });

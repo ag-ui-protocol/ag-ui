@@ -15,11 +15,14 @@ on:
         type: choice
         options:
           - integration-a2a
+          - integration-adk-js
           - integration-adk-py
           - integration-adk-ts
           - integration-ag2
           - integration-agent-spec
           - integration-agno
+          - integration-antigravity-py
+          - integration-antigravity-ts
           - integration-aws-strands-py
           - integration-aws-strands-ts
           - integration-claude-agent-sdk-py
@@ -36,8 +39,13 @@ on:
           - integration-langroid
           - integration-llama-index
           - integration-mastra
+          - integration-omnara
+          - integration-openai-agents-py
+          - integration-openai-agents-ts
           - integration-pydantic-ai
           - integration-spring-ai
+          - integration-spring-ai-java
+          - integration-spring-boot-java
           - integration-watsonx-py
           - integration-watsonx-ts
           - middleware-a2a
@@ -48,6 +56,7 @@ on:
           - sdk-py-a2ui-toolkit
           - sdk-dotnet
           - sdk-java
+          - sdk-kotlin
           - sdk-ts
           - sdk-ts-a2ui-toolkit
           - create-ag-ui-app
@@ -88,7 +97,11 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    environment: npm
+    # DEVOPS_BOT_PRIVATE_KEY lives in this environment, not in repo secrets,
+    # so only jobs bound to it can read the key. Its branch rules allow main only.
+    # SLACK_WEBHOOK_ENGR and ANTHROPIC_API_KEY, read below, are still repo
+    # secrets; the binding does not protect them.
+    environment: devops-bot-release
     permissions:
       contents: write
       pull-requests: write
@@ -138,7 +151,7 @@ jobs:
           version: "10.33.4"
 
       - name: Setup Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: ".node-version"
 
@@ -152,10 +165,13 @@ jobs:
       # The exact version matters here more than anywhere: this is the uv whose
       # output lands in a committed lockfile.
       - name: Install uv
-        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           version: ${{ env.UV_VERSION }}
           python-version: ${{ env.PYTHON_VERSION }}
+          # No cache — the lockfiles written here are committed, so uv resolves
+          # them from the registry, not from a cache shared with the test jobs.
+          enable-cache: false
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -229,9 +245,9 @@ jobs:
       - name: Mint devops-bot token
         id: app-token
         if: inputs.dry_run != true && steps.bump.outputs.changed_count != '0'
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
-          app-id: "3877599"
+          client-id: "Iv23liBNyieHVFKABrJ3"
           private-key: ${{ secrets.DEVOPS_BOT_PRIVATE_KEY }}
           # Scope the app token to only what this workflow uses, instead of
           # inheriting the app installation's blanket permissions (zizmor
@@ -422,6 +438,13 @@ jobs:
           # Recovery is hand-writing entries, or letting the next scope added
           # to this PR regenerate the missing ones (generation covers all
           # accumulated bumps and skips versions that already have entries).
+          #
+          # A workflow command ends at a newline, and the reason carries outside
+          # text: escape it as GitHub documents, or the advice is cut off and a
+          # later line is read as a command of its own.
+          REASON="${REASON//\%/%25}"
+          REASON="${REASON//$'\r'/%0D}"
+          REASON="${REASON//$'\n'/%0A}"
           echo "::warning title=Changelog generation failed::${REASON} — entries for some or all packages in this release are missing (any committed by an earlier scope are unaffected). Write the missing ones by hand on release/next; they are also regenerated automatically when the next scope is added to this release PR."
 
       # Fires for a failed GENERATION or an abandoned PUSH: entries that were
