@@ -204,11 +204,19 @@ class SessionWorker:
         """Signal the worker to shut down and wait for it to finish."""
         if self._task is None:
             return
-        await self._input_queue.put(_SHUTDOWN)
-        try:
-            await asyncio.wait_for(self._task, timeout=15.0)
-        except asyncio.TimeoutError:
+        if self._inflight_queues:
+            # A query is still blocked inside receive_response(), so _run()
+            # cannot dequeue _SHUTDOWN; cancel immediately so disconnect() and
+            # prompt-file cleanup run without stalling 15s.
             self._task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._task
+        else:
+            await self._input_queue.put(_SHUTDOWN)
+            try:
+                await asyncio.wait_for(self._task, timeout=15.0)
+            except asyncio.TimeoutError:
+                self._task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self._task
         self._task = None
