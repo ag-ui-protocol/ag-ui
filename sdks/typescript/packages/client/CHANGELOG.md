@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Added an opt-in SSE-only stream parser so browser consumers can omit the protobuf decoder. `HttpAgent` accepts `streamParser`; `sseStreamParser` and the `@ag-ui/client/sse` entry never import `@ag-ui/proto`. Default `HttpAgent` behaviour remains auto-detect SSE vs protobuf.
+- `sseStreamParser` now errors on protobuf `Content-Type` instead of completing with no events. Parser setup is deferred until subscription so a throwing `streamParser` still runs failure and finalization. Unsubscribing cancels the HTTP reader, and a synchronous source is no longer dropped.
+
+### Breaking changes
+
+None.
+
 ## 1.0.8 — 2026-12-24
 
 - `fast-json-patch` 3.2.0 or later is now required (was 3.1.1).

@@ -1,4 +1,4 @@
-import { AbstractAgent } from "@/agent";
+import { AbstractAgent } from "@/agent/agent";
 import { RunAgentInput, BaseEvent, Message } from "@ag-ui/core";
 import { Observable, ReplaySubject } from "rxjs";
 import { concatMap } from "rxjs/operators";
