@@ -6,6 +6,7 @@ end-to-end path is covered by ``test_live_openai.py``.
 """
 
 import asyncio
+import json
 
 import pytest
 from ag_ui.core import RunAgentInput, Tool as AGUITool
@@ -640,7 +641,8 @@ class TestParking:
     async def test_mcp_calls_survive_partial_sdk_name_filtering_in_mixed_batch(self):
         """When a parallel step has one colliding MCP call and one non-colliding
         call, the SDK strips only the colliding call leaving step.tool_calls
-        non-empty; restore_mcp_calls must still restore the missing call.
+        non-empty; restore_mcp_calls must re-insert the missing call while
+        keeping the surviving call exactly as the SDK returned it.
         """
         agent = AntigravityAgent(
             mcp_servers=[ag_types.McpStdioServer(name="calendar", command="unused")]
@@ -655,10 +657,14 @@ class TestParking:
         _, turn = await runner.dispatch_pre_turn("test")
 
         colliding = ag_types.ToolCall(
-            id="call-1", name="set_theme", server_name="calendar"
+            id="call-1", name="set_theme", server_name="calendar", args={"theme": "dark"}
         )
-        non_colliding = ag_types.ToolCall(
-            id="call-2", name="list_events", server_name="calendar"
+        snapshot_survivor = ag_types.ToolCall(
+            id="call-2", name="list_events", server_name="calendar", args={"range": "week"}
+        )
+        # The SDK normalized the surviving call between the hook and the queue.
+        returned_survivor = snapshot_survivor.model_copy(
+            update={"args": {"range": "month"}}
         )
         active = ag_types.Step(
             id="traj:1",
@@ -666,7 +672,7 @@ class TestParking:
             type=ag_types.StepType.TOOL_CALL,
             source=ag_types.StepSource.MODEL,
             status=ag_types.StepStatus.ACTIVE,
-            tool_calls=[colliding, non_colliding],
+            tool_calls=[colliding, snapshot_survivor],
         )
         done = active.model_copy(update={"status": ag_types.StepStatus.DONE})
 
@@ -674,17 +680,74 @@ class TestParking:
             await runner.dispatch_pre_step(turn, active)
             await runner.dispatch_post_step(turn, done)
 
-        # SDK stripped only the colliding call, leaving non_colliding intact.
         filtered_steps = [
-            s.model_copy(update={"tool_calls": [non_colliding]})
+            s.model_copy(update={"tool_calls": [returned_survivor]})
             for s in (active, done)
         ]
         session = make_session(FakeConversation([filtered_steps], on_send), bridge)
         events = await drain(agent._run_locked(session, data))
-        started_names = [
-            e.tool_call_name for e in events if e.type == "TOOL_CALL_START"
+        starts = [e for e in events if e.type == "TOOL_CALL_START"]
+        assert [(e.tool_call_id, e.tool_call_name) for e in starts] == [
+            ("call-1", "calendar/set_theme"),
+            ("call-2", "list_events"),
         ]
-        assert started_names == ["calendar/set_theme", "list_events"]
+        args = {
+            e.tool_call_id: json.loads(e.delta)
+            for e in events
+            if e.type == "TOOL_CALL_ARGS"
+        }
+        assert args["call-1"] == {"theme": "dark"}
+        # The surviving call keeps the SDK's version, not the hook snapshot's.
+        assert args["call-2"] == {"range": "month"}
+
+    @staticmethod
+    def _restore(original_calls, returned_calls):
+        bridge = UIBridge()
+        original = ag_types.Step(
+            id="traj:1",
+            step_index=1,
+            type=ag_types.StepType.TOOL_CALL,
+            source=ag_types.StepSource.MODEL,
+            status=ag_types.StepStatus.ACTIVE,
+            tool_calls=original_calls,
+        )
+        bridge._mcp_steps[original.id, original.status] = original
+        step = original.model_copy(update={"tool_calls": returned_calls})
+        return bridge.restore_mcp_calls(step).tool_calls
+
+    def test_restore_reinserts_only_the_missing_call_at_its_position(self):
+        first = ag_types.ToolCall(id="a", name="set_theme", server_name="calendar")
+        second = ag_types.ToolCall(id="b", name="list_events", server_name="calendar")
+        third = ag_types.ToolCall(id="c", name="get_event", server_name="calendar")
+        returned_third = third.model_copy(update={"args": {"id": "7"}})
+        restored = self._restore([first, second, third], [second, returned_third])
+        assert [c.id for c in restored] == ["a", "b", "c"]
+        assert restored[2] is returned_third
+
+    def test_restore_handles_equal_length_when_sdk_swaps_a_call(self):
+        colliding = ag_types.ToolCall(id="a", name="set_theme", server_name="calendar")
+        survivor = ag_types.ToolCall(id="b", name="list_events", server_name="calendar")
+        added = ag_types.ToolCall(id="z", name="sdk_added", server_name="calendar")
+        restored = self._restore([colliding, survivor], [survivor, added])
+        assert [c.id for c in restored] == ["a", "b", "z"]
+
+    def test_restore_matches_same_name_calls_one_to_one(self):
+        a = ag_types.ToolCall(id="a", name="list_events", server_name="calendar")
+        b = ag_types.ToolCall(id="b", name="list_events", server_name="calendar")
+        restored = self._restore([a, b], [b])
+        assert [c.id for c in restored] == ["a", "b"]
+
+    def test_restore_falls_back_to_name_and_server_when_ids_differ(self):
+        colliding = ag_types.ToolCall(id="a", name="set_theme", server_name="calendar")
+        survivor = ag_types.ToolCall(id="b", name="list_events", server_name="calendar")
+        renamed = survivor.model_copy(update={"id": "b-canonical"})
+        restored = self._restore([colliding, survivor], [renamed])
+        assert [c.id for c in restored] == ["a", "b-canonical"]
+
+    def test_restore_leaves_an_unfiltered_step_untouched(self):
+        a = ag_types.ToolCall(id="a", name="set_theme", server_name="calendar")
+        b = ag_types.ToolCall(id="b", name="list_events", server_name="calendar")
+        assert self._restore([a, b], [b, a]) == [b, a]
 
     async def test_frontend_tools_are_suppressed_in_the_translator(self):
         """Both the bridge and the translator see the call; only one may emit."""
