@@ -194,9 +194,12 @@ export async function prepareRunInput(
 ): Promise<PreparedRunInput> {
   const seen = seenMessageIds(session.events);
   const persisted = persistedAdkIdentifiers(session.events);
+  // Ignore UI activity when checking for new input and selecting the current turn.
   const unseen = input.messages.filter(
     (message) =>
-      !seen.has(message.id) && !isPersistedAdkMessage(message, persisted),
+      message.role !== "activity" &&
+      !seen.has(message.id) &&
+      !isPersistedAdkMessage(message, persisted),
   );
   const resumed = prepareResume(session, input);
   if (resumed && unseen.length > 0) {

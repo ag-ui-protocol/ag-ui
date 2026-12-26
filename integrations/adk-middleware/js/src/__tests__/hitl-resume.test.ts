@@ -499,7 +499,20 @@ describe("ADKJSAgent interrupts and resume", () => {
     await collect(bridge.clone(), runInput({ state: { count: 0 } }));
     const completed = await collect(
       bridge.clone(),
-      runInput({ runId: "run-2", state: { count: 0 }, resume }),
+      runInput({
+        runId: "run-2",
+        state: { count: 0 },
+        messages: [
+          { id: "user-1", role: "user", content: "Hello" },
+          {
+            id: "act-1",
+            role: "activity",
+            activityType: "PLAN",
+            content: { step: "waiting" },
+          },
+        ],
+        resume,
+      }),
     );
     // Entry metadata is transport data: a retry that changes it still replays.
     const replayed = await collect(
@@ -560,6 +573,68 @@ describe("ADKJSAgent interrupts and resume", () => {
     expect(replayWithNewInput.at(-1)).toMatchObject({
       type: EventType.RUN_ERROR,
       code: "RESUME_WITH_NEW_INPUT",
+    });
+    expect(executions).toBe(2);
+  });
+
+  it("excludes caller-supplied activity from the snapshot when a resume leads to another interrupt", async () => {
+    let executions = 0;
+    const bridge = new ADKJSAgent({
+      runner: new Runner({
+        appName: "test-app",
+        sessionService: new InMemorySessionService(),
+        agent: new ScriptedAgent((context) => {
+          executions += 1;
+          if (context.userContent?.parts?.[0]?.functionResponse) {
+            return [
+              requestInputEvent({ id: "interrupt-2", message: "Confirm" }),
+            ];
+          }
+          return [requestInputEvent({ id: "interrupt-1", message: "Choose" })];
+        }),
+      }),
+      userId: "user-1",
+    });
+
+    await collect(bridge.clone(), runInput());
+    const chained = await collect(
+      bridge.clone(),
+      runInput({
+        runId: "run-2",
+        messages: [
+          { id: "user-1", role: "user", content: "Hello" },
+          {
+            id: "act-1",
+            role: "activity",
+            activityType: "PLAN",
+            content: { step: "waiting" },
+          },
+        ],
+        resume: [
+          {
+            interruptId: "interrupt-1",
+            status: "resolved",
+            payload: { choice: "yes" },
+          },
+        ],
+      }),
+    );
+
+    const snapshot = chained.find(
+      (event) => event.type === EventType.MESSAGES_SNAPSHOT,
+    );
+    expect(snapshot).toBeDefined();
+    if (snapshot?.type === EventType.MESSAGES_SNAPSHOT) {
+      expect(snapshot.messages).toEqual([
+        { id: "user-1", role: "user", content: "Hello" },
+      ]);
+    }
+    expect(chained.at(-1)).toMatchObject({
+      type: EventType.RUN_FINISHED,
+      outcome: {
+        type: "interrupt",
+        interrupts: [{ id: "interrupt-2" }],
+      },
     });
     expect(executions).toBe(2);
   });
