@@ -261,6 +261,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A thread keeps its history after its session expires or is evicted when the
+  backend session ID differs from the thread ID (the default,
+  `use_thread_id_as_session_id=False`). The thread's processed-message IDs
+  outlived the deleted session, so the next run created a new session without
+  the earlier user messages. The IDs are now cleared with the session.
 - A client tool result now resumes the agent on ADK 2.12 when the client's
   history does not include the assistant message with the tool call (#3103).
   The `FunctionResponse` was named `"unknown"`, and ADK 2.12 re-dispatches a
