@@ -188,4 +188,121 @@ describe("async onRunFinalized", () => {
       process.off("unhandledRejection", unhandled);
     }
   });
+  it.each(methods)(
+    "%s still resolves with its result when a subscriber throws on the finalizer's mutation",
+    async (method) => {
+      const agent = new SnapshotAgent({ threadId: "t" });
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const result = await agent[method](
+          { runId: "r" },
+          {
+            async onRunFinalized() {
+              await Promise.resolve();
+              return { state: { value: "finalized" } };
+            },
+            onStateChanged({ state }) {
+              if ((state as { value: string }).value === "finalized")
+                throw new Error("notify boom");
+            },
+          },
+        );
+        expect(result.newMessages).toEqual([]);
+        expect(agent.state).toEqual({ value: "finalized" });
+      } finally {
+        errorSpy.mockRestore();
+      }
+    },
+  );
+
+  it.each(methods)(
+    "%s: detachActiveRun after the stream ended still waits for a pending finalizer",
+    async (method) => {
+      const agent = new SnapshotAgent({ threadId: "t" });
+      const release = deferred();
+      const entered = deferred();
+      const run = agent[method](
+        { runId: "first" },
+        {
+          async onRunFinalized() {
+            entered.resolve();
+            await release.promise;
+            return { state: { value: "finalized" } };
+          },
+        },
+      );
+      await entered.promise;
+      // The stream is over: its active-run handles are gone, the finalizer is not.
+      let detached = false;
+      const detach = agent.detachActiveRun().then(() => {
+        detached = true;
+      });
+      await new Promise((r) => setTimeout(r, 5));
+      expect(detached).toBe(false);
+      release.resolve();
+      await detach;
+      expect(agent.state).toEqual({ value: "finalized" });
+      await run;
+    },
+  );
+
+  it.each(methods)(
+    "%s: a detachActiveRun call made synchronously inside onRunFinalized does not deadlock",
+    async (method) => {
+      const agent = new SnapshotAgent({ threadId: "t" });
+      let reentrant: Promise<void> | undefined;
+      const run = agent[method](
+        { runId: "r" },
+        {
+          onRunFinalized() {
+            reentrant = agent.detachActiveRun();
+          },
+        },
+      );
+      await expect(run).resolves.toBeDefined();
+      await expect(reentrant).resolves.toBeUndefined();
+    },
+  );
+
+  it.each(methods)(
+    "%s: an older run's late completion does not clear a newer run's isRunning",
+    async (method) => {
+      const agent = new SnapshotAgent({ threadId: "t" });
+      const release = deferred();
+      const entered = deferred();
+      const first = agent[method](
+        { runId: "first" },
+        {
+          async onRunFinalized() {
+            entered.resolve();
+            await release.promise;
+          },
+        },
+      );
+      await entered.promise;
+      // Second run starts while the first run's finalizer is still pending.
+      const gate = deferred();
+      class Slow extends SnapshotAgent {
+        run(input: RunAgentInput): Observable<BaseEvent> {
+          return new Observable<BaseEvent>((s) => {
+            s.next({ type: EventType.RUN_STARTED, threadId: "t", runId: input.runId } as BaseEvent);
+            void gate.promise.then(() => s.complete());
+          });
+        }
+      }
+      // Reuse the same instance: swap in the slow stream for the second run.
+      const original = agent.run.bind(agent);
+      agent.run = Slow.prototype.run.bind(agent) as typeof agent.run;
+      const second = agent[method]({ runId: "second" });
+      await new Promise((r) => setTimeout(r, 5));
+      expect(agent.isRunning).toBe(true);
+      release.resolve();
+      await first;
+      expect(agent.isRunning).toBe(true);
+      gate.resolve();
+      await second.catch(() => undefined);
+      expect(agent.isRunning).toBe(false);
+      agent.run = original;
+    },
+  );
 });

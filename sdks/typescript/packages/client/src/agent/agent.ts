@@ -139,6 +139,16 @@ export abstract class AbstractAgent {
   // Emits to immediately detach from the active run (stop processing its stream)
   private activeRunDetach$?: Subject<void>;
   private activeRunCompletionPromise?: Promise<void>;
+  // Finalizers (onRunFinalized + its mutation) still in flight. Tracked apart
+  // from the active-stream handles, which are released as soon as the stream
+  // ends, so detachActiveRun() can still wait for a finalizer that outlives it.
+  private pendingFinalizations = new Set<Promise<void>>();
+  // Depth of onRunFinalized callbacks currently executing synchronously. A
+  // detachActiveRun() issued from inside one must not wait on its own finalizer.
+  private finalizerCallbackDepth = 0;
+  // Identifies the run that currently owns `isRunning`; a finishing run only
+  // clears the flag while it is still the owner.
+  private runOwner?: object;
 
   /** Stops a legacy override that forwards to this.maxProtocolVersion. */
   private resolvingPeerCeiling = false;
@@ -332,8 +342,8 @@ export abstract class AbstractAgent {
     parameters?: RunAgentParameters,
     subscriber?: AgentSubscriber,
   ): Promise<RunAgentResult> {
+    const owner = this.claimRun();
     try {
-      this.isRunning = true;
       this.agentId = this.agentId ?? uuidv4();
       const input = this.prepareRunAgentInput(parameters);
 
@@ -413,7 +423,7 @@ export abstract class AbstractAgent {
             agentId: this.agentId,
             error: error instanceof Error ? error.message : String(error),
           });
-          this.isRunning = false;
+          this.releaseRun(owner);
           return this.onError(input, error, subscribers);
         }),
         finalize(() => {
@@ -421,11 +431,11 @@ export abstract class AbstractAgent {
             agentId: this.agentId,
             threadId: this.threadId,
           });
-          this.isRunning = false;
+          this.releaseRun(owner);
           // rxjs `finalize` cannot await, so the finalizer's promise is kept:
           // the run (and a pending detachActiveRun) settles only after every
           // onRunFinalized subscriber has returned and its mutation is applied.
-          finalization = this.onFinalize(input, subscribers);
+          finalization = this.trackFinalization(input, subscribers);
           const settleCompletion = resolveActiveRunCompletion;
           resolveActiveRunCompletion = undefined;
           void finalization.then(settleCompletion, settleCompletion);
@@ -447,7 +457,7 @@ export abstract class AbstractAgent {
       );
       return { result, newMessages };
     } finally {
-      this.isRunning = false;
+      this.releaseRun(owner);
     }
   }
 
@@ -461,8 +471,8 @@ export abstract class AbstractAgent {
     parameters?: RunAgentParameters,
     subscriber?: AgentSubscriber,
   ): Promise<RunAgentResult> {
+    const owner = this.claimRun();
     try {
-      this.isRunning = true;
       this.agentId = this.agentId ?? uuidv4();
       const input = this.prepareRunAgentInput(parameters);
       let result: unknown = undefined;
@@ -507,18 +517,18 @@ export abstract class AbstractAgent {
         (source$) => source$.pipe(takeUntil(this.activeRunDetach$!)),
         (source$) => this.applyBeforeSourceError(input, source$, subscribers),
         catchError((error) => {
-          this.isRunning = false;
+          this.releaseRun(owner);
           if (!(error instanceof AGUIConnectNotImplementedError)) {
             return this.onError(input, error, subscribers);
           }
           return EMPTY;
         }),
         finalize(() => {
-          this.isRunning = false;
+          this.releaseRun(owner);
           // rxjs `finalize` cannot await, so the finalizer's promise is kept:
           // the run (and a pending detachActiveRun) settles only after every
           // onRunFinalized subscriber has returned and its mutation is applied.
-          finalization = this.onFinalize(input, subscribers);
+          finalization = this.trackFinalization(input, subscribers);
           const settleCompletion = resolveActiveRunCompletion;
           resolveActiveRunCompletion = undefined;
           void finalization.then(settleCompletion, settleCompletion);
@@ -541,14 +551,27 @@ export abstract class AbstractAgent {
       );
       return { result, newMessages };
     } finally {
-      this.isRunning = false;
+      this.releaseRun(owner);
     }
   }
 
   public abortRun() {}
 
+  /**
+   * Detaches from the active run and resolves once its finalizer
+   * (`onRunFinalized` and the mutation it returned) has been applied. It also
+   * waits for a finalizer still pending after the stream has already ended.
+   *
+   * Contract: an `onRunFinalized` subscriber must not `await detachActiveRun()`
+   * — the finalizer would be waiting on itself. A call made synchronously from
+   * inside the callback is detected and returns without waiting; awaiting it
+   * after an async boundary inside the callback deadlocks and is unsupported.
+   */
   public async detachActiveRun(): Promise<void> {
     if (!this.activeRunDetach$) {
+      if (this.finalizerCallbackDepth === 0 && this.pendingFinalizations.size > 0) {
+        await Promise.all([...this.pendingFinalizations]);
+      }
       return;
     }
     const completion = this.activeRunCompletionPromise ?? Promise.resolve();
@@ -825,13 +848,48 @@ export abstract class AbstractAgent {
     );
   }
 
+  private claimRun(): object {
+    const owner = {};
+    this.runOwner = owner;
+    this.isRunning = true;
+    return owner;
+  }
+
+  private releaseRun(owner: object) {
+    if (this.runOwner === owner) {
+      this.runOwner = undefined;
+      this.isRunning = false;
+    }
+  }
+
+  // Runs the finalizer, registers it for detachActiveRun(), and contains its
+  // failure: a finalizer error (e.g. a throwing onStateChanged) is reported but
+  // never rejects an otherwise successful run or masks the run's own error.
+  private trackFinalization(input: RunAgentInput, subscribers: AgentSubscriber[]): Promise<void> {
+    const finalization: Promise<void> = this.onFinalize(input, subscribers)
+      .catch((error) => {
+        console.error("Subscriber onRunFinalized finalization failed:", error);
+      })
+      .finally(() => {
+        this.pendingFinalizations.delete(finalization);
+      });
+    this.pendingFinalizations.add(finalization);
+    return finalization;
+  }
+
   protected async onFinalize(input: RunAgentInput, subscribers: AgentSubscriber[]) {
     const onRunFinalizedMutation = await runSubscribersWithMutation(
       subscribers,
       this.messages,
       this.state,
-      (subscriber, messages, state) =>
-        subscriber.onRunFinalized?.({ messages, state, agent: this, input }),
+      (subscriber, messages, state) => {
+        this.finalizerCallbackDepth++;
+        try {
+          return subscriber.onRunFinalized?.({ messages, state, agent: this, input });
+        } finally {
+          this.finalizerCallbackDepth--;
+        }
+      },
     );
 
     if (
@@ -880,6 +938,10 @@ export abstract class AbstractAgent {
     cloned.pendingInterrupts = structuredClone_(this.pendingInterrupts);
     // A fresh guard, not the source's: the clone is not mid-resolution.
     cloned.resolvingPeerCeiling = false;
+    // Likewise fresh: in-flight finalizers and run ownership belong to the source.
+    cloned.pendingFinalizations = new Set();
+    cloned.finalizerCallbackDepth = 0;
+    cloned.runOwner = undefined;
 
     return cloned;
   }
