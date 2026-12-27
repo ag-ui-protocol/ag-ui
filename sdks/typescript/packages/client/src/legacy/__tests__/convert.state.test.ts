@@ -8,6 +8,9 @@ import {
   ToolCallArgsEvent,
   ToolCallEndEvent,
   CustomEvent,
+  StateSnapshotEvent,
+  MessagesSnapshotEvent,
+  RunFinishedEvent,
 } from "@ag-ui/core";
 import { LegacyRuntimeProtocolEvent } from "../types";
 
@@ -418,6 +421,55 @@ describe("convertToLegacyEvents - State Management", () => {
     if (stateEvents[1]?.type === "AgentStateMessage") {
       expect(JSON.parse(stateEvents[1].state)).toEqual({
         counter: 0, // The value is directly assigned
+      });
+    }
+  });
+
+  it("does not mutate the caller's STATE_SNAPSHOT event", async () => {
+    const snapshotEvent = {
+      type: EventType.STATE_SNAPSHOT,
+      timestamp: Date.now(),
+      snapshot: {
+        count: 1,
+        nested: { label: "original" },
+        messages: [{ id: "from-snapshot", role: "assistant", content: "hi" }],
+      },
+    } as unknown as StateSnapshotEvent;
+    const before = JSON.parse(JSON.stringify(snapshotEvent));
+
+    const mockEvents: BaseEvent[] = [
+      snapshotEvent,
+      {
+        type: EventType.MESSAGES_SNAPSHOT,
+        timestamp: Date.now(),
+        messages: [{ id: "synced", role: "assistant", content: "synced" }],
+      } as unknown as MessagesSnapshotEvent,
+      {
+        type: EventType.RUN_FINISHED,
+        timestamp: Date.now(),
+        threadId: "test-thread",
+        runId: "test-run",
+      } as RunFinishedEvent,
+    ];
+
+    const events = (await convertToLegacyEvents(
+      "test-thread",
+      "test-run",
+      "test-agent",
+    )(of(...mockEvents))
+      .pipe(toArray())
+      .toPromise()) as LegacyRuntimeProtocolEvent[];
+
+    // The bridge strips `messages` from its own copy of the state and writes
+    // the synced messages back at RUN_FINISHED; neither may touch the
+    // caller's event, which history/replay/other consumers may reuse.
+    expect(snapshotEvent).toEqual(before);
+    const stateEvents = events.filter((e) => e.type === "AgentStateMessage");
+    expect(stateEvents.length).toBeGreaterThan(0);
+    if (stateEvents[0]?.type === "AgentStateMessage") {
+      expect(JSON.parse(stateEvents[0].state)).toEqual({
+        count: 1,
+        nested: { label: "original" },
       });
     }
   });

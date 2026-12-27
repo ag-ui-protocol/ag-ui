@@ -1,5 +1,6 @@
 import { mergeMap } from "rxjs/operators";
 import { applyPatchWithinCopyBudget, createCopyBudget } from "../json-patch";
+import { structuredClone_ } from "../utils";
 
 import {
   BaseEvent,
@@ -130,10 +131,14 @@ export const convertToLegacyEvents =
     const updateCurrentState = (newState: Record<string, unknown>) => {
       // the legacy protocol will only support object state
       if (typeof newState === "object" && newState !== null) {
-        if ("messages" in newState) {
-          delete newState.messages;
+        // Copy on intake: STATE_SNAPSHOT hands us the caller's own snapshot
+        // object, and stripping `messages` here (and writing the synced
+        // messages back at RUN_FINISHED) must not mutate an event that
+        // history, replay or another consumer may still hold.
+        currentState = structuredClone_(newState);
+        if ("messages" in currentState) {
+          delete currentState.messages;
         }
-        currentState = newState;
       }
     };
 
