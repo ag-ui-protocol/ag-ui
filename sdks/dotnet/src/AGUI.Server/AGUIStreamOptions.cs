@@ -8,9 +8,12 @@ namespace AGUI.Server;
 /// Options for configuring how <see cref="ChatResponseUpdate"/> streams are converted to AG-UI event streams.
 /// </summary>
 /// <remarks>
-/// Configuration is entirely method-based and fluent — there are no public setters. Construct an
-/// instance and call the <c>Map*</c> helpers to register mappings for tool calls, tool results,
-/// custom interrupts, and otherwise-unmapped <see cref="AIContent"/> instances.
+/// Most configuration is method-based and fluent: the <c>Map*</c> helpers register mappings for
+/// tool calls, tool results, streaming tool-call arguments, custom interrupts, and otherwise-unmapped
+/// <see cref="AIContent"/> instances, and <see cref="WithUsageProvider"/> labels reported token usage.
+/// Each returns the same instance so calls can be chained. <see cref="IncludeRawEvents"/> is the one
+/// init-only property, so set it in an object initializer before chaining:
+/// <c>new AGUIStreamOptions { IncludeRawEvents = false }.MapResultAsStateSnapshot("x")</c>.
 /// </remarks>
 public sealed class AGUIStreamOptions
 {
@@ -40,6 +43,32 @@ public sealed class AGUIStreamOptions
         UsageProvider = provider;
         return this;
     }
+
+    /// <summary>
+    /// Gets a value indicating whether the originating <see cref="ChatResponseUpdate"/> is serialized
+    /// and attached as <see cref="BaseEvent.RawEvent"/> to the events derived from it. Defaults to
+    /// <see langword="true"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The attachment applies to the <c>TEXT_MESSAGE_*</c>, <c>TOOL_CALL_*</c> (including
+    /// <c>TOOL_CALL_RESULT</c> and approval requests), and <c>REASONING_ENCRYPTED_VALUE</c> events
+    /// produced from an update; events the SDK synthesizes on
+    /// its own (<c>RUN_STARTED</c>, <c>RUN_FINISHED</c>) and events supplied by a caller — whether via
+    /// <see cref="ChatResponseUpdate.RawRepresentation"/> or a registered mapping — are never touched.
+    /// </para>
+    /// <para>
+    /// Setting this to <see langword="false"/> skips the serialization entirely, which removes both the
+    /// wire cost (the payload is typically several times the size of a small text delta) and the
+    /// per-update serialization work. Turn it off unless a client actually reads <c>rawEvent</c>.
+    /// </para>
+    /// <para>
+    /// <c>rawEvent</c> carries the full serialized update, including tool-call arguments and tool
+    /// results. A host that filters or trims what the client sees must account for this field too,
+    /// or turn it off.
+    /// </para>
+    /// </remarks>
+    public bool IncludeRawEvents { get; init; } = true;
 
     /// <summary>
     /// Registers a fallback that maps an <see cref="AIContent"/> to an <see cref="AGUIInterrupt"/>.

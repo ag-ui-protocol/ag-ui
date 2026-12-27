@@ -16,6 +16,8 @@ AGUI.Server.AGUIToolCallArgumentFragment.ArgumentsDelta.init -> void
 AGUI.Server.AGUIStreamOptions
 AGUI.Server.AGUIStreamOptions.AGUIStreamOptions() -> void
 AGUI.Server.AGUIStreamOptions.MapStreamingToolCallArguments(System.Func<Microsoft.Extensions.AI.ChatResponseUpdate!, System.Collections.Generic.IEnumerable<AGUI.Server.AGUIToolCallArgumentFragment!>?>! extractor) -> AGUI.Server.AGUIStreamOptions!
+AGUI.Server.AGUIStreamOptions.IncludeRawEvents.get -> bool
+AGUI.Server.AGUIStreamOptions.IncludeRawEvents.init -> void
 AGUI.Server.AGUIStreamOptions.MapInterrupt(System.Func<Microsoft.Extensions.AI.AIContent!, AGUI.Abstractions.AGUIInterrupt?>! mapper) -> AGUI.Server.AGUIStreamOptions!
 AGUI.Server.AGUIStreamOptions.MapContent(System.Func<Microsoft.Extensions.AI.AIContent!, System.Collections.Generic.IEnumerable<AGUI.Abstractions.BaseEvent!>?>! mapper) -> AGUI.Server.AGUIStreamOptions!
 AGUI.Server.AGUIStreamOptions.MapCall(string! toolName, System.Func<Microsoft.Extensions.AI.FunctionCallContent!, System.Collections.Generic.IEnumerable<AGUI.Abstractions.BaseEvent!>!>! mapper) -> AGUI.Server.AGUIStreamOptions!
