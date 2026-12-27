@@ -7,9 +7,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
 	"github.com/sirupsen/logrus"
@@ -231,7 +233,7 @@ func TestStream(t *testing.T) {
 				statusCode:   http.StatusNotFound,
 				contentType:  "text/plain",
 				responseBody: "Not Found",
-				expectedErr:  "unexpected status code 404",
+				expectedErr:  "unexpected status code 404: Not Found",
 			},
 			{
 				name:         "500 internal server error",
@@ -272,6 +274,31 @@ func TestStream(t *testing.T) {
 				assert.Contains(t, err.Error(), tt.expectedErr)
 			})
 		}
+	})
+
+	t.Run("large error body is truncated", func(t *testing.T) {
+		// About 1 MiB, with a two-byte rune straddling the cutoff.
+		body := "a" + strings.Repeat("é", 1<<19)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusInternalServerError)
+			w.Write([]byte(body))
+		}))
+		defer server.Close()
+
+		client := NewClient(Config{
+			Endpoint: server.URL,
+		})
+
+		_, _, err := client.Stream(StreamOptions{
+			Payload: newTestRunAgentInput(),
+		})
+		require.Error(t, err)
+		msg := err.Error()
+		assert.True(t, strings.HasPrefix(msg, "unexpected status code 500: aé"))
+		assert.True(t, strings.HasSuffix(msg, " [truncated]"))
+		assert.Less(t, len(msg), 8*1024)
+		assert.True(t, utf8.ValidString(msg))
 	})
 
 	t.Run("context cancellation", func(t *testing.T) {

@@ -10,10 +10,16 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
 	"github.com/sirupsen/logrus"
 )
+
+// maxErrorBodyBytes is how much of a non-200 response body is read into the
+// returned error. The rest is never read, so a large or endless body cannot
+// make the client buffer it.
+const maxErrorBodyBytes = 4096
 
 type Config struct {
 	// Endpoint is the agent URL. Redirects are not followed, so configure the final URL.
@@ -169,9 +175,18 @@ func (c *Client) stream(opts StreamOptions) (<-chan Frame, <-chan error, error) 
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes+1))
 		_ = resp.Body.Close()
-		return nil, nil, fmt.Errorf("unexpected status code %d: %s", resp.StatusCode, string(body))
+		detail := string(body)
+		if len(body) > maxErrorBodyBytes {
+			// Cut on a rune boundary so the message stays valid UTF-8.
+			cut := maxErrorBodyBytes
+			for cut > 0 && !utf8.RuneStart(body[cut]) {
+				cut--
+			}
+			detail = string(body[:cut]) + " [truncated]"
+		}
+		return nil, nil, fmt.Errorf("unexpected status code %d: %s", resp.StatusCode, detail)
 	}
 
 	contentType := resp.Header.Get("Content-Type")
