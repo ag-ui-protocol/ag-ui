@@ -12,4 +12,10 @@ export class HttpAgent extends SseHttpAgent {
   protected defaultStreamParser(): HttpStreamParser {
     return transformHttpEventStream;
   }
+
+  // The inherited signature names the SSE base class, which is not assignable
+  // to this one.
+  public clone(): HttpAgent {
+    return super.clone() as HttpAgent;
+  }
 }
