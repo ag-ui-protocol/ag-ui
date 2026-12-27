@@ -41,7 +41,7 @@ vi.mock("@modelcontextprotocol/sdk/client/streamableHttp.js", () => ({
   },
 }));
 
-import { MCPMiddleware } from "../src/index";
+import { MAX_TOOL_LIST_PAGES, MCPMiddleware } from "../src/index";
 
 // --- Event builders (real streaming events; no MESSAGES_SNAPSHOT) -------------
 const THREAD = "t";
@@ -292,6 +292,20 @@ describe("MCPMiddleware — tool injection", () => {
     );
     expect(names).toEqual([]);
     expect(mockListTools).toHaveBeenCalledTimes(2);
+  });
+
+  it("skips a server whose tools/list keeps returning new cursors", async () => {
+    let page = 0;
+    mockListTools.mockImplementation(async () => ({
+      tools: [{ name: `t${page}`, inputSchema: {} }],
+      nextCursor: `page${++page}`,
+    }));
+    const names = await injectedNames(
+      new MCPMiddleware([weatherServer()]),
+      createRunAgentInput(),
+    );
+    expect(names).toEqual([]);
+    expect(mockListTools).toHaveBeenCalledTimes(MAX_TOOL_LIST_PAGES);
   });
 });
 
