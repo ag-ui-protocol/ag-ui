@@ -627,6 +627,38 @@ func TestReadStream(t *testing.T) {
 			require.FailNow(t, "timeout waiting for frame")
 		}
 	})
+
+	t.Run("space after data colon is optional", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		resp := &http.Response{
+			Body: pr,
+		}
+
+		client := NewClient(Config{})
+		frames := make(chan Frame, 10)
+		errors := make(chan error, 1)
+
+		go client.readStream(context.Background(), resp, frames, errors)
+
+		go func() {
+			// Spring 5 SseEmitter, among others, writes "data:" with no space.
+			pw.Write([]byte("data:{\"type\":\"RUN_STARTED\"}\n\n"))
+			pw.Write([]byte("data:line1\ndata: line2\n\n"))
+			// Only the first space is part of the field separator.
+			pw.Write([]byte("data:  indented\n\n"))
+			pw.Close()
+		}()
+
+		var got []string
+		for frame := range frames {
+			got = append(got, string(frame.Data))
+		}
+		assert.Equal(t, []string{
+			"{\"type\":\"RUN_STARTED\"}",
+			"line1\nline2",
+			" indented",
+		}, got)
+	})
 }
 
 // Mock reader that returns an error after some data
