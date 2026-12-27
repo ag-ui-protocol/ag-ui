@@ -265,6 +265,35 @@ describe("async onRunFinalized", () => {
   );
 
   it.each(methods)(
+    "%s: a synchronous detachActiveRun inside onRunFinalized is not blocked by its own pending finalizer",
+    async (method) => {
+      const agent = new SnapshotAgent({ threadId: "t" });
+      // Reach the guarded branch: the callback only runs once the stream's
+      // active-run handles are gone (an earlier subscriber's await has passed),
+      // so detachActiveRun() consults pendingFinalizations, which holds the
+      // very finalizer that is calling it.
+      let settledWhileInsideCallback: boolean | undefined;
+      const run = agent[method](
+        { runId: "r" },
+        {
+          async onRunFinalized() {
+            let settled = false;
+            const detach = agent.detachActiveRun().then(() => {
+              settled = true;
+            });
+            await Promise.race([detach, new Promise((r) => setTimeout(r, 20))]);
+            // Sampled while this callback is still running: a detach that waits
+            // for its own finalizer cannot have settled yet.
+            settledWhileInsideCallback = settled;
+          },
+        },
+      );
+      await expect(run).resolves.toBeDefined();
+      expect(settledWhileInsideCallback).toBe(true);
+    },
+  );
+
+  it.each(methods)(
     "%s: an older run's late completion does not clear a newer run's isRunning",
     async (method) => {
       const agent = new SnapshotAgent({ threadId: "t" });
