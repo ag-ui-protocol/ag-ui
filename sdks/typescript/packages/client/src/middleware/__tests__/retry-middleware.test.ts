@@ -168,6 +168,39 @@ describe("isRetryableError", () => {
     );
   });
 
+  it.each([
+    [
+      "a network code with an abort cause",
+      () => Object.assign(new Error("connect"), { code: "ECONNRESET", cause: abortError() }),
+    ],
+    [
+      "a 503 with an abort cause",
+      () => Object.assign(httpError(503), { cause: abortError() }),
+    ],
+    [
+      "a fetch-failed wrapper whose 503 cause has an abort cause",
+      () =>
+        Object.assign(new TypeError("fetch failed"), {
+          cause: Object.assign(httpError(503), { cause: abortError() }),
+        }),
+    ],
+  ])("does not retry %s", (_name, makeError) => {
+    expect(isRetryableError(makeError())).toBe(false);
+  });
+
+  it.each([
+    [
+      "a network code with a plain cause",
+      () => Object.assign(new Error("connect"), { code: "ECONNRESET", cause: new Error("inner") }),
+    ],
+    [
+      "a fetch-failed wrapper with a 503 cause",
+      () => Object.assign(new TypeError("fetch failed"), { cause: httpError(503) }),
+    ],
+  ])("still retries %s", (_name, makeError) => {
+    expect(isRetryableError(makeError())).toBe(true);
+  });
+
   it("classifies a fetch-failed wrapper whose cause chain is cyclic", () => {
     const inner: Error & { cause?: unknown } = new Error("inner");
     const outer = Object.assign(new TypeError("fetch failed"), { cause: inner });

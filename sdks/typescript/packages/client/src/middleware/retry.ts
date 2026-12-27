@@ -93,12 +93,13 @@ const RETRYABLE_NETWORK_CODES = new Set([
 /**
  * Default retry predicate: transient network failures, HTTP 5xx, 408, and 429.
  * Never retries `AbortError` / `ABORT_ERR`, and never retries other 4xx client
- * errors (400, 401, 403, 404, …). Explicit `cause` abort and HTTP status values
- * take precedence over network-message heuristics on the wrapping error.
+ * errors (400, 401, 403, 404, …). An abort anywhere in the `cause` chain is never
+ * retried, and an explicit `cause` HTTP status takes precedence over
+ * network-message heuristics on the wrapping error.
  */
 export function isRetryableError(error: unknown, _attempt?: number): boolean {
   if (error == null) return false;
-  if (isAbortError(error)) return false;
+  if (isAbortError(error) || hasAbortCause(error)) return false;
 
   const status = getHttpStatus(error);
   if (status !== undefined) {
@@ -123,7 +124,8 @@ function isAbortError(error: unknown): boolean {
 }
 
 /** True when any error below `error` in its `cause` chain is an abort. */
-function hasAbortCause(error: object): boolean {
+function hasAbortCause(error: unknown): boolean {
+  if (error == null || typeof error !== "object") return false;
   const seen = new Set<unknown>([error]);
   let cause = (error as { cause?: unknown }).cause;
   while (cause != null && typeof cause === "object" && !seen.has(cause)) {
@@ -183,9 +185,8 @@ function isNetworkError(error: unknown, depth: number): boolean {
 
   // Classify an explicit cause before treating this error's message as a
   // transient network failure. A wrapper such as `fetch failed` must not retry
-  // when the cause is an AbortError or a non-retryable HTTP status.
+  // when the cause is a non-retryable HTTP status.
   if (e.cause && e.cause !== error) {
-    if (isAbortError(e.cause)) return false;
     const causeStatus = getHttpStatus(e.cause);
     if (causeStatus !== undefined) {
       if (RETRYABLE_CLIENT_STATUS.has(causeStatus) || causeStatus === 0) return true;
@@ -194,10 +195,6 @@ function isNetworkError(error: unknown, depth: number): boolean {
     }
     if (isNetworkError(e.cause, depth + 1)) return true;
   }
-
-  // An abort can sit below an intermediate wrapper, so check the whole chain
-  // before trusting this error's message.
-  if (hasAbortCause(error)) return false;
 
   if (typeof e.message === "string" && isNetworkMessage(e.message)) return true;
   if (
