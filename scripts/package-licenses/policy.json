@@ -42,6 +42,12 @@
     "notice": "integrations/aws-strands/typescript/LICENSE"
   },
   {
+    "directory": "integrations/byteplus-managed-agents/typescript",
+    "names": ["@ag-ui/byteplus-managed-agents"],
+    "license": "MIT",
+    "notice": "integrations/byteplus-managed-agents/typescript/LICENSE"
+  },
+  {
     "directory": "integrations/claude-agent-sdk/typescript",
     "names": ["@ag-ui/claude-agent-sdk"],
     "license": "MIT",

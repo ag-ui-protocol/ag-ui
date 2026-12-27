@@ -181,6 +181,8 @@ Don't see your framework? [Build an integration →](https://docs.ag-ui.com/quic
 
 Source for every integration lives in [`integrations/`](integrations) and [`middlewares/`](middlewares), and the demos in [`apps/dojo`](apps/dojo).
 
+**Proposed integration:** [BytePlus Managed Agents](integrations/byteplus-managed-agents/typescript/README.md), a server-side TypeScript bridge for ModelArk hosted sessions. See its validation scope and limitations; upstream acceptance, npm publication, and public Dojo availability are not claimed.
+
 </details>
 
 ## SDKs

@@ -86,12 +86,17 @@ function resolveFeatureDir(featureId: string): string {
   return path.join(FEATURE_BASE, "(v2)", featureId);
 }
 
-async function getFeatureFrontendFiles(featureId: string) {
+async function getFeatureFrontendFiles(integrationId: string, featureId: string) {
   const featurePath = resolveFeatureDir(featureId);
+  const readme = featureReadmes[`${integrationId}::${featureId}`];
   const retrievedFiles = [];
 
   for (const fileName of featureFiles) {
-    retrievedFiles.push(await getFile(featurePath, fileName));
+    retrievedFiles.push(
+      fileName === "README.mdx" && readme
+        ? await getFile(readme)
+        : await getFile(featurePath, fileName),
+    );
   }
 
   return retrievedFiles;
@@ -100,6 +105,18 @@ async function getFeatureFrontendFiles(featureId: string) {
 const integrationsFolderPath = "../../../integrations";
 const middlewaresFolderPath = "../../../middlewares";
 const sdksFolderPath = "../../../sdks";
+const featureReadmes: Record<string, string> = Object.fromEntries(
+  ["backend_tool_rendering", "human_in_the_loop"].map((featureId) => [
+    `byteplus-managed-agents-typescript::${featureId}`,
+    path.join(
+      __dirname,
+      integrationsFolderPath,
+      "byteplus-managed-agents/typescript/examples",
+      `${featureId}.mdx`,
+    ),
+  ]),
+);
+
 function getLangGraphPythonAgentFiles(agentId: string) {
   const agentDir = path.join(
     __dirname,
@@ -754,6 +771,21 @@ const agentFilesMapper: Record<
       {},
     );
   },
+  "byteplus-managed-agents-typescript": (agentKeys: string[]) =>
+    Object.fromEntries(agentKeys.map((agentId) => [
+      agentId,
+      [
+        ...["agents.ts", "auth.ts", "server.ts", "README.md"].map((file) => path.join(
+          __dirname, integrationsFolderPath, "byteplus-managed-agents/typescript/examples", file,
+        )),
+        path.join(__dirname, "../src/components/byteplus-chat.tsx"),
+        path.join(__dirname, "../src/lib/byteplus-stop.ts"),
+        ...(agentId === "human_in_the_loop" ? [
+          path.join(__dirname, "../src/components/byteplus-approval.tsx"),
+          path.join(__dirname, "../src/lib/byteplus-approval.ts"),
+        ] : []),
+      ],
+    ])),
   // langchain runs one in-process LangChainAgent (defined in src/agents.ts) for
   // every feature — no per-feature server files
   langchain: () => ({
@@ -853,7 +885,7 @@ async function runGenerateContent() {
       const agentFilePathsForFeature = agentFilePaths[featureId] ?? [];
       const allFiles = [
         // Get all frontend files for the feature
-        ...(await getFeatureFrontendFiles(featureId)),
+        ...(await getFeatureFrontendFiles(agentConfig.id, featureId)),
         // Get the agent (python/TS) file
         ...(await Promise.all(
           agentFilePathsForFeature.map(async (f) => await getFile(f)),
@@ -911,6 +943,12 @@ function validateAgentFilesMapper(): boolean {
  * Returns true if valid, false otherwise.
  */
 function validateFeatureReadmes(): boolean {
+  for (const [feature, readme] of Object.entries(featureReadmes)) {
+    if (!fs.existsSync(readme)) {
+      console.error(`Missing integration README for ${feature}: ${readme}`);
+      return false;
+    }
+  }
   // Get all unique features across all integrations
   const allFeatures = new Set<string>();
   for (const integration of menuIntegrations) {

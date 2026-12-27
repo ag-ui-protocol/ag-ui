@@ -183,6 +183,11 @@ const ALL_TARGETS = {
     name: "Claude Managed Agents (TypeScript)",
     cwd: path.join(integrationsRoot, "claude-managed-agents/typescript"),
   },
+  "byteplus-managed-agents-typescript": {
+    command: `pnpm --dir "${gitRoot}" exec nx run @ag-ui/byteplus-managed-agents:build`,
+    name: "BytePlus Managed Agents (TypeScript)",
+    cwd: path.join(integrationsRoot, "byteplus-managed-agents/typescript"),
+  },
   "cloudflare-agents": {
     // Standalone install (own lockfile, keeps wrangler/workerd out of the root
     // lockfile); the linked @ag-ui packages are then built from the repo root.

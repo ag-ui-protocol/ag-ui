@@ -1,0 +1,26 @@
+# BytePlus Backend Tool Rendering
+
+## What This Demo Shows
+
+**The Managed Agent calls `get_weather` on the application server, and the browser renders the result.** The weather values are deterministic example data, not a live forecast.
+
+## How To Interact
+
+1. In local fake mode, ask "What is the weather in San Francisco?"
+2. Watch the weather card appear while the tool runs.
+3. Read the populated card and the agent's reply.
+4. In hosted mode, try "What is the weather in Tokyo?" and then ask about another location to exercise another server-side call.
+
+**Local fake mode always calls `get_weather` with San Francisco**, regardless of the city in your prompt. Asking about Tokyo in fake mode still displays a San Francisco card. Hosted mode lets the Managed Agent select the requested location, but the weather values remain deterministic application example data in both modes.
+
+## How It Works
+
+The authenticated example server registers `get_weather` as a backend custom tool. The adapter validates the arguments, invokes the server handler and returns its result to the native session. AG-UI tool events let the frontend render the same call without executing the backend handler in the browser.
+
+**Provider credentials stay on the server.** The browser supplies only the conversation and permitted frontend configuration. This feature does not demonstrate changing the page background; that frontend action belongs to Agentic Chat.
+
+## Stop And Recovery
+
+Use **Stop** to request cancellation of an active run. The UI waits for native acknowledgement; an accepted HTTP request alone is not confirmed cancellation. If submission fails, **Retry Stop** targets the same run without resending your prompt.
+
+The local fake exercises this demo without provider calls. Hosted mode requires explicitly configured existing BytePlus resources and authorization for potentially billable inference.

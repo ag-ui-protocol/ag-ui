@@ -11,6 +11,7 @@ import { CopilotKit,
 useLangGraphInterrupt } from "@copilotkit/react-core";
 import { z } from "zod";
 import { useTheme } from "next-themes";
+import { BytePlusApproval } from "@/components/byteplus-approval";
 
 interface HumanInTheLoopProps {
   params: Promise<{
@@ -27,7 +28,9 @@ const HumanInTheLoop: React.FC<HumanInTheLoopProps> = ({ params }) => {
       showDevConsole={false}
       agent="human_in_the_loop"
     >
-      <Chat integrationId={integrationId} />
+      {integrationId === "byteplus-managed-agents-typescript"
+        ? <BytePlusApproval />
+        : <Chat integrationId={integrationId} />}
     </CopilotKit>
   );
 };

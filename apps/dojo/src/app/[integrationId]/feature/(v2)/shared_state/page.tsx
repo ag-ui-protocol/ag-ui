@@ -4,8 +4,6 @@ import {
   UseAgentUpdate,
   useCopilotKit,
   useConfigureSuggestions,
-  CopilotChat,
-  CopilotSidebar,
 } from "@copilotkit/react-core/v2";
 import React, { useState, useEffect, useRef } from "react";
 import "@copilotkit/react-core/v2/styles.css";
@@ -14,6 +12,7 @@ import { useMobileView } from "@/utils/use-mobile-view";
 import { useMobileChat } from "@/utils/use-mobile-chat";
 import { useURLParams } from "@/contexts/url-params-context";
 import { CopilotKit } from "@copilotkit/react-core";
+import { DojoCopilotChat, DojoCopilotSidebar } from "@/components/byteplus-chat";
 
 interface SharedStateProps {
   params: Promise<{
@@ -45,7 +44,7 @@ export default function SharedState({ params }: SharedStateProps) {
       agent="shared_state"
     >
       <div className="min-h-screen w-full flex items-center justify-center">
-        <Recipe />
+        <Recipe integrationId={integrationId} />
         {isMobile ? (
           <>
             {/* Chat Toggle Button */}
@@ -135,7 +134,8 @@ export default function SharedState({ params }: SharedStateProps) {
 
               {/* Chat Content - Flexible container for messages and input */}
               <div className="flex-1 flex flex-col min-h-0 overflow-hidden pb-16">
-                <CopilotChat
+                <DojoCopilotChat
+                  integrationId={integrationId}
                   agentId="shared_state"
                   className="h-full flex flex-col"
                 />
@@ -151,7 +151,8 @@ export default function SharedState({ params }: SharedStateProps) {
             )}
           </>
         ) : (
-          <CopilotSidebar
+          <DojoCopilotSidebar
+            integrationId={integrationId}
             agentId="shared_state"
             defaultOpen={chatDefaultOpen}
             labels={{
@@ -229,7 +230,7 @@ const INITIAL_STATE: RecipeAgentState = {
   },
 };
 
-function Recipe() {
+function Recipe({ integrationId }: { integrationId: string }) {
   const { isMobile } = useMobileView();
   const { agent } = useAgent({
     agentId: "shared_state",
@@ -259,10 +260,19 @@ function Recipe() {
   const setAgentState = (s: RecipeAgentState) => agent.setState(s);
   const isLoading = agent.isRunning;
   const isAgentReady = Boolean(copilotkit.getAgent("shared_state"));
+  const [recipe, setRecipe] = useState(INITIAL_STATE.recipe);
+  const localRecipeRef = useRef(recipe);
+
+  useEffect(() => {
+    localRecipeRef.current = recipe;
+  }, [recipe]);
 
   // Set initial state on mount
   useEffect(() => {
-    if (!agentState?.recipe) {
+    if (
+      integrationId !== "byteplus-managed-agents-typescript" &&
+      !agentState?.recipe
+    ) {
       setAgentState(INITIAL_STATE);
     }
     // DEFERRED (PNI-307): mount-only by design — this seeds the agent state
@@ -271,7 +281,17 @@ function Recipe() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const [recipe, setRecipe] = useState(INITIAL_STATE.recipe);
+  useEffect(() => {
+    // Runtime discovery replaces the placeholder agent used during first render.
+    // Only seed an empty replacement; local edits may predate discovery.
+    if (
+      integrationId === "byteplus-managed-agents-typescript" &&
+      !(agent.state as RecipeAgentState | undefined)?.recipe
+    ) {
+      agent.setState({ ...agent.state, recipe: localRecipeRef.current });
+    }
+  }, [agent, integrationId]);
+
   const [editingInstructionIndex, setEditingInstructionIndex] = useState<
     number | null
   >(null);
@@ -699,7 +719,11 @@ function Recipe() {
               copilotkit.runAgent({ agent });
             }
           }}
-          disabled={isLoading}
+          disabled={
+            isLoading ||
+            (integrationId === "byteplus-managed-agents-typescript" &&
+              !isAgentReady)
+          }
         >
           {isLoading ? "Please Wait..." : "Improve with AI"}
         </button>

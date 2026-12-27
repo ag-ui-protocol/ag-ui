@@ -33,7 +33,8 @@
  *   node apps/dojo/scripts/published-mode.js verify-sources --lane aws-strands
  *   node apps/dojo/scripts/published-mode.js list
  *
- * Lane ids are the `suite` names of the dojo-e2e.yml matrix.
+ * Lane ids are the `suite` names of the dojo-e2e.yml matrix, plus explicitly
+ * registered lanes with publishedCI: false that do not run in published CI.
  */
 
 const fs = require("fs");
@@ -213,6 +214,13 @@ const LANES = {
     // always runs from source; only its @ag-ui/* deps are published.
     npmRoots: ["integrations/claude-managed-agents/typescript"],
     note: "adapter runs from source (examples import ../src); @ag-ui/* deps are published",
+  },
+  "byteplus-managed-agents-typescript": {
+    npm: ["@ag-ui/byteplus-managed-agents"],
+    npmRoots: ["integrations/byteplus-managed-agents/typescript"],
+    note: "adapter runs from source (examples import ../src); @ag-ui/* deps are published",
+    // Registered for explicit use, but the standalone fake job stays source-only.
+    publishedCI: false,
   },
   "spring-ai": {
     npm: ["@ag-ui/spring-ai"],
@@ -987,7 +995,8 @@ function summarize(args) {
     }
   };
   if (fs.existsSync(dir)) walk(dir);
-  const { results: all, failed } = withMissingLanes(results, Object.keys(LANES));
+  const expectedLanes = Object.keys(LANES).filter((lane) => LANES[lane].publishedCI !== false);
+  const { results: all, failed } = withMissingLanes(results, expectedLanes);
   const count = (status) => all.filter((r) => laneStatus(r) === status).length;
   const header =
     `Dojo published-release compatibility (${all.length} lanes: ${count("adopted")} adopted AG-UI 1.0, ` +

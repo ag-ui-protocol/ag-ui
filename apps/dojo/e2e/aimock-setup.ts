@@ -55,6 +55,7 @@ import {
   registerA2AMiddlewareFixtures,
 } from "./a2a-middleware-fixtures";
 import { registerManagedAgentsFake } from "./managed-agents-fake";
+import { registerBytePlusManagedAgentsFake } from "./byteplus-managed-agents-fake";
 
 // Configurable so parallel worktrees / runs don't collide on one aimock port.
 const configuredPort = process.env.AIMOCK_PORT;
@@ -86,6 +87,7 @@ export async function setupLLMock(): Promise<void> {
   // three Managed Agents lanes are served by a scripted fake mounted on the
   // same server rather than by fixtures. See managed-agents-fake.ts.
   registerManagedAgentsFake(mockServer);
+  registerBytePlusManagedAgentsFake(mockServer);
 
   const url = await mockServer.start();
   console.log(`✅ aimock server running at ${url}`);

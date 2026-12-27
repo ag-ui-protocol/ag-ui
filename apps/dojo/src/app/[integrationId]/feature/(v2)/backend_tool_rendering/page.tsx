@@ -5,10 +5,10 @@ import "./style.css";
 import {
   useRenderTool,
   useConfigureSuggestions,
-  CopilotChat,
 } from "@copilotkit/react-core/v2";
 import { z } from "zod";
 import { CopilotKit } from "@copilotkit/react-core";
+import { DojoCopilotChat } from "@/components/byteplus-chat";
 
 /** Shape of the `get_weather` tool result once parsed out of its JSON string. */
 type WeatherResult = {
@@ -118,7 +118,8 @@ const Chat = ({ integrationId }: { integrationId: string }) => {
   return (
     <div className="flex justify-center items-center h-full w-full">
       <div className="h-full w-full md:w-8/10 md:h-8/10 rounded-lg">
-        <CopilotChat
+        <DojoCopilotChat
+          integrationId={integrationId}
           agentId="backend_tool_rendering"
           className="h-full rounded-2xl max-w-6xl mx-auto"
         />

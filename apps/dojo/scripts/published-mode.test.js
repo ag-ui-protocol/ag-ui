@@ -4,6 +4,8 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");
 const path = require("path");
+const { tmpdir } = require("node:os");
+const { spawnSync } = require("node:child_process");
 
 const {
   parseRequirement,
@@ -85,11 +87,44 @@ test("poetry: swaps the path dependency for the PyPI release and floats toolkit"
   assert.doesNotMatch(out, /develop/);
 });
 
-test("lane table matches the dojo-e2e.yml matrix", () => {
+test("published CI lane table matches the dojo-e2e.yml matrix", () => {
   const workflow = fs.readFileSync(path.join(__dirname, "../../../.github/workflows/dojo-e2e.yml"), "utf8");
   const suites = [...workflow.matchAll(/^\s*- suite: ([\w-]+)\s*$/gm)].map((m) => m[1]);
   assert.ok(suites.length > 0);
-  assert.deepEqual([...suites].sort(), Object.keys(LANES).sort());
+  const publishedLanes = Object.keys(LANES).filter((lane) => LANES[lane].publishedCI !== false);
+  assert.deepEqual([...suites].sort(), publishedLanes.sort());
+});
+
+test("BytePlus maps its source adapter without enrolling published CI", () => {
+  const lane = "byteplus-managed-agents-typescript";
+  const def = LANES[lane];
+  assert.deepEqual(def.npm, ["@ag-ui/byteplus-managed-agents"]);
+  assert.deepEqual(def.npmRoots, ["integrations/byteplus-managed-agents/typescript"]);
+  assert.equal(def.publishedCI, false);
+  assert.match(def.note, /adapter runs from source/);
+  const publish = npmPackagesToPublish([lane]);
+  for (const name of ["@ag-ui/core", "@ag-ui/client", "@ag-ui/byteplus-managed-agents"]) {
+    assert.ok(publish.has(name), name);
+  }
+  assert.ok(!publish.has("@ag-ui/claude-managed-agents"));
+});
+
+test("summarize does not require a report from source-only BytePlus CI", () => {
+  const dir = fs.mkdtempSync(path.join(tmpdir(), "published-mode-"));
+  try {
+    const run = spawnSync(process.execPath, [
+      path.join(__dirname, "published-mode.js"),
+      "summarize", "--dir", dir, "--fail-on-failure",
+    ], {
+      encoding: "utf8",
+      env: { ...process.env, GITHUB_STEP_SUMMARY: "" },
+    });
+    assert.equal(run.status, 1, run.stderr);
+    assert.match(run.stdout, /agno.*MISSING/);
+    assert.doesNotMatch(run.stdout + run.stderr, /byteplus-managed-agents-typescript/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("summarize counts an expected lane with no report as failed", () => {

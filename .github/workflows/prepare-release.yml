@@ -25,6 +25,7 @@ on:
           - integration-antigravity-ts
           - integration-aws-strands-py
           - integration-aws-strands-ts
+          - integration-byteplus-managed-agents-ts
           - integration-claude-agent-sdk-py
           - integration-claude-agent-sdk-ts
           - integration-claude-managed-agents-dotnet
