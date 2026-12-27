@@ -3763,8 +3763,30 @@ class LangGraphAgent:
             if _is_internal_model_call(event):
                 return
 
+            # A chunk carrying ``finish_reason`` is usually bookkeeping only
+            # (usage, recorded above), and returning here leaves the open
+            # message for OnChatModelEnd to close. But some providers put
+            # trailing text, the last tool-call fragment, or reasoning on
+            # that same final chunk (#3428); returning unconditionally
+            # dropped that content from the streamed events. Only the
+            # bookkeeping-only shape returns — a final chunk with anything
+            # streamable falls through and is handled like any other chunk.
             if response_metadata.get('finish_reason', None):
-                return
+                final_content = _chunk_get(chunk_raw, "content", None)
+                carries_tool_call = any(
+                    isinstance(tcc, dict) and (tcc.get("name") or tcc.get("args"))
+                    for tcc in tool_call_chunks_list
+                )
+                carries_text = bool(resolve_message_content(final_content))
+                carries_reasoning = (
+                    resolve_reasoning_content(chunk_raw) is not None
+                    or (
+                        resolve_encrypted_reasoning_content(chunk_raw) is not None
+                        and self._get_reasoning_process() is not None
+                    )
+                )
+                if not (carries_tool_call or carries_text or carries_reasoning):
+                    return
 
             current_stream = self.get_message_in_progress(self.active_run["id"])
             has_current_stream = bool(current_stream and current_stream.get("id"))
