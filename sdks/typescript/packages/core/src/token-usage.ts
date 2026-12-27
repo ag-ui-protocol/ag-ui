@@ -181,7 +181,10 @@ export function aggregateTokenUsage(entries: TokenUsage[]): TokenUsage[] {
   const grouped = new Map<string, TokenUsage>();
 
   for (const entry of entries) {
-    const key = `${entry.provider ?? ""} ${entry.model ?? ""}`;
+    // JSON-encode the pair: a space-joined key loses the provider/model
+    // boundary ("a b"/"c" collides with "a"/"b c"), and `?? ""` would merge
+    // a missing label with an empty-string one.
+    const key = JSON.stringify([entry.provider ?? null, entry.model ?? null]);
     let target = grouped.get(key);
     if (!target) {
       target = { provider: entry.provider, model: entry.model };
