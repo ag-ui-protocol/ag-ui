@@ -267,6 +267,32 @@ describe("MCPMiddleware — tool injection", () => {
     );
     expect(names).toEqual(["mcp__good__ok"]);
   });
+
+  it("lists every page of a paginated tools/list", async () => {
+    mockListTools
+      .mockResolvedValueOnce({ tools: [{ name: "first", inputSchema: {} }], nextCursor: "page2" })
+      .mockResolvedValueOnce({ tools: [{ name: "second", inputSchema: {} }] });
+    const names = await injectedNames(
+      new MCPMiddleware([weatherServer()]),
+      createRunAgentInput(),
+    );
+    expect(names).toEqual(["mcp__s__first", "mcp__s__second"]);
+    expect(mockListTools).toHaveBeenCalledTimes(2);
+    expect(mockListTools).toHaveBeenNthCalledWith(2, { cursor: "page2" });
+  });
+
+  it("skips a server that returns the same tools/list cursor twice", async () => {
+    mockListTools.mockResolvedValue({
+      tools: [{ name: "loop", inputSchema: {} }],
+      nextCursor: "again",
+    });
+    const names = await injectedNames(
+      new MCPMiddleware([weatherServer()]),
+      createRunAgentInput(),
+    );
+    expect(names).toEqual([]);
+    expect(mockListTools).toHaveBeenCalledTimes(2);
+  });
 });
 
 // --- Execution loop -----------------------------------------------------------
