@@ -153,6 +153,65 @@ async def test_worker_that_ignores_the_interrupt_is_retired(make_input, monkeypa
 
 
 @pytest.mark.asyncio
+async def test_retired_disconnect_does_not_block_successor(make_input, monkeypatch):
+    instances = _install(monkeypatch, honors_interrupt=False)
+    disconnecting = asyncio.Event()
+    release = asyncio.Event()
+    original = _Client.disconnect
+
+    async def slow_disconnect(client):
+        if client is instances[0]:
+            disconnecting.set()
+            await release.wait()
+        await original(client)
+
+    monkeypatch.setattr(_Client, "disconnect", slow_disconnect)
+    adapter = ClaudeAgentAdapter(name="t")
+    monkeypatch.setattr(adapter, "_ABANDON_TIMEOUT_SECONDS", 0.05)
+    try:
+        await asyncio.wait_for(_leave_early(adapter, _input(make_input, "r1", "quiet")), 3)
+        await asyncio.wait_for(disconnecting.wait(), 2)
+        events = await asyncio.wait_for(_run(adapter, _input(make_input, "r2", "hello")), 2)
+        assert events[-1].type == EventType.RUN_FINISHED
+        assert len(instances) == 2
+        assert not instances[0].disconnected
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*list(adapter._pending_tasks)), 3)
+        await adapter.shutdown()
+    assert instances[0].disconnected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heartbeat", [0, 30])
+async def test_deadline_interrupts_while_reader_is_paused(make_input, monkeypatch, heartbeat):
+    instances = _install(monkeypatch)
+    interrupted = asyncio.Event()
+    original = _Client.interrupt
+
+    async def observe_interrupt(client):
+        await original(client)
+        interrupted.set()
+
+    monkeypatch.setattr(_Client, "interrupt", observe_interrupt)
+    adapter = ClaudeAgentAdapter(name="t", query_timeout_seconds=0.2, heartbeat_interval=heartbeat)
+    stream = adapter.run(_input(make_input, "r1", "quiet"))
+    try:
+        async for event in stream:
+            if event.type == EventType.TEXT_MESSAGE_CONTENT:
+                break
+        await asyncio.wait_for(interrupted.wait(), 2)
+        rest = [event async for event in stream]
+        assert [e.type for e in rest if e.type in (EventType.RUN_ERROR, EventType.RUN_FINISHED)] == [
+            EventType.RUN_ERROR
+        ]
+        assert instances[0].interrupts == 1
+    finally:
+        await stream.aclose()
+        await adapter.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_completed_runs_reuse_the_same_worker(make_input, monkeypatch):
     instances = _install(monkeypatch)
     adapter = ClaudeAgentAdapter(name="t")

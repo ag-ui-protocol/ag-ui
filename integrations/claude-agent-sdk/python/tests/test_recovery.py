@@ -1306,6 +1306,42 @@ async def test_child_call_streams_live_before_its_result(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["streamed", "complete"])
+@pytest.mark.parametrize("answer", ["none", "late", "live"])
+async def test_default_worker_child_results(monkeypatch, path, answer):
+    import claude_agent_sdk
+    from ag_ui_claude_sdk import ABANDONED_CHILD_TOOL_RESULT, ClaudeAgentAdapter
+
+    class Client:
+        def __init__(self, options):
+            pass
+
+        async def connect(self):
+            pass
+
+        async def query(self, prompt, session_id):
+            pass
+
+        def receive_response(self):
+            return _child_turn(path, child_result=answer)
+
+        async def disconnect(self):
+            pass
+
+    monkeypatch.setattr(claude_agent_sdk, "ClaudeSDKClient", Client)
+    adapter = ClaudeAgentAdapter("test")
+    try:
+        request = _child_input().model_copy(update={"tools": []})
+        events = [event async for event in adapter.run(request)]
+    finally:
+        await adapter.shutdown()
+
+    results = [e.content for e in _tool_events(events, CHILD["id"]) if e.type == "TOOL_CALL_RESULT"]
+    assert results == ["child done" if answer == "live" else ABANDONED_CHILD_TOOL_RESULT]
+    assert _client_pending_tool_calls(events) == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('path', ['streamed', 'complete'])
 async def test_abandoned_child_is_closed_once_as_not_finished(monkeypatch, path):
     from ag_ui_claude_sdk import ABANDONED_CHILD_TOOL_RESULT

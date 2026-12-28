@@ -424,11 +424,43 @@ class ClaudeAgentAdapter:
         # path, whose process ends with the run) are released in ``finally``.
         built_options = None
         worker_options = None
-        # The SessionWorker this run queried, if any, and whether its query
-        # ran to the end. A query cut short may still be running in the
-        # worker; ``finally`` stops it.
         worker = None
         query_finished = False
+        drain_task = None
+
+        def retire_worker(*, drained=False):
+            nonlocal loopback
+            if worker is None or self._workers.get(thread_id, {}).get("worker") is not worker:
+                return
+            self._workers.pop(thread_id)
+            endpoint, loopback = loopback, None
+
+            async def retire():
+                try:
+                    if drained:
+                        await worker.stop()
+                    else:
+                        await worker.stop(timeout=0)
+                finally:
+                    if endpoint is not None:
+                        await endpoint.close()
+
+            self._spawn_cleanup_task(retire())
+
+        async def drain():
+            if self._workers.get(thread_id, {}).get("worker") is not worker:
+                return
+            drained = await worker.abandon_inflight(self._ABANDON_TIMEOUT_SECONDS)
+            if not drained:
+                logger.warning("Retiring unresponsive worker for thread=%s", thread_id)
+            if not drained or loopback is not None:
+                retire_worker(drained=drained)
+
+        def start_drain():
+            nonlocal drain_task
+            if (drain_task is None and worker is not None
+                    and self._workers.get(thread_id, {}).get("worker") is worker):
+                drain_task = self._spawn_cleanup_task(drain())
 
         # Task tool calls with an AG-UI activity still open. ``_stream_claude_sdk``
         # fills this and drains it on every path it survives, but a timeout or an
@@ -701,16 +733,27 @@ class ClaudeAgentAdapter:
                     snapshot=input_data.state
                 )
             
-            # Translate Claude SDK messages into AG-UI events. The deadline
-            # wraps the SDK stream, not this loop: see _QueryDeadline.
             message_stream = _with_query_deadline(message_stream, self._query_timeout_seconds)
-            async for event in self._stream_claude_sdk(
-                message_stream, thread_id, run_id, input_data,
-                frontend_tool_names, open_task_activities,
-                abandoned_children=recovery.abandoned_children if recovery else None,
-            ):
-                yield event
-            query_finished = True
+            timer = None
+            if isinstance(message_stream, _QueryDeadline):
+                timer = asyncio.get_running_loop().call_at(message_stream._deadline, start_drain)
+            try:
+                async for event in self._stream_claude_sdk(
+                    message_stream, thread_id, run_id, input_data,
+                    frontend_tool_names, open_task_activities,
+                    abandoned_children=recovery.abandoned_children if recovery else None,
+                ):
+                    yield event
+                    if drain_task is not None:
+                        raise TimeoutError()
+            except TimeoutError:
+                start_drain()
+                raise
+            else:
+                query_finished = True
+            finally:
+                if timer is not None:
+                    timer.cancel()
             
             # Terminal event — owned by run(), one per run. On a turn whose
             # ResultMessage carried is_error (API failure, #2145) RUN_ERROR
@@ -809,20 +852,14 @@ class ClaudeAgentAdapter:
                 entry["last_used"] = datetime.now()
 
             try:
-                # The run ended before its query did: the consumer left, or the
-                # run was cancelled or timed out. If the thread keeps this
-                # worker, stop that query so the next run does not queue behind
-                # work nobody reads; a worker that will not stop is retired.
-                # (The error path has already stopped and dropped its worker.)
-                cached = self._workers.get(thread_id)
-                if (worker is not None and not query_finished
-                        and cached is not None and cached["worker"] is worker):
-                    if not await worker.abandon_inflight(self._ABANDON_TIMEOUT_SECONDS):
-                        logger.warning(
-                            f"Worker for thread={thread_id} did not stop its abandoned query; retiring it"
-                        )
-                        self._workers.pop(thread_id, None)
-                        await worker.stop(timeout=0)
+                if worker is not None and not query_finished:
+                    start_drain()
+                    if drain_task is not None:
+                        try:
+                            await asyncio.shield(drain_task)
+                        except BaseException:
+                            retire_worker()
+                            raise
                 if loopback is not None:
                     # Disconnect the SDK before stopping its tool transport.
                     owned_entry = self._workers.pop(thread_id, None)
@@ -1134,10 +1171,33 @@ class ClaudeAgentAdapter:
         # Track which tools we've already emitted START for (to avoid duplicates)
         processed_tool_ids: set = set()
 
-        # Abandoned subagent child calls closed as not finished (see docstring).
         started_tool_calls: set[str] = set()
         answered_tool_calls: set[str] = set()
         closed_child_calls: set[str] = set()
+
+        if abandoned_children is None and self._native_child_recovery is None:
+            local_children: set[str] = set()
+            abandoned_children = local_children
+
+            async def observe_children(source):
+                async for item in source:
+                    if isinstance(item, AssistantMessage) and getattr(item, "parent_tool_use_id", None):
+                        local_children.update(
+                            block.id for block in item.content if isinstance(block, ToolUseBlock)
+                        )
+                    elif isinstance(item, StreamEvent) and getattr(item, "parent_tool_use_id", None):
+                        block = item.event.get("content_block") or {}
+                        if block.get("type") == "tool_use" and block.get("id"):
+                            local_children.add(block["id"])
+                    elif isinstance(item, ResultMessage):
+                        pending = getattr(item, "deferred_tool_use", None)
+                        pending_id = (pending.get("id") if isinstance(pending, dict)
+                                      else getattr(pending, "id", None))
+                        if pending_id:
+                            local_children.discard(pending_id)
+                    yield item
+
+            message_stream = observe_children(message_stream)
 
         def close_abandoned_child_calls():
             events = []
