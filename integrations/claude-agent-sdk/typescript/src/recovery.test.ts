@@ -922,6 +922,121 @@ it("never promotes an unresolved child deferral into a parent approval", async (
   ).toThrow("child deferral recovery is unsupported");
 });
 
+it("retains only host-deferred child calls on parent completion", () => {
+  const ordinary = {
+    id: "child-ordinary",
+    name: "Read",
+    input: { file_path: "/ordinary" },
+  };
+  const deferred = {
+    id: "child-deferred",
+    name: "Read",
+    input: { file_path: "/deferred" },
+  };
+  const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
+  expect(run.observeChildTool(ordinary, "parent-agent")).toBe(false);
+  run.observeHostDeferral(deferred, true);
+  expect(run.observeChildTool(deferred, "parent-agent")).toBe(true);
+  run.observe("native", "profile", {});
+  expect(run.binding?.unsupportedPendingTools).toEqual([
+    { ...deferred, parentToolUseId: "parent-agent", deferred: true },
+  ]);
+  expect(run.binding?.pending).toBeUndefined();
+  expect(() => run.assertSupported()).toThrow(
+    "child deferral recovery is unsupported",
+  );
+});
+
+it("records a host-deferred child from hook identity before its assistant record", () => {
+  const deferred = {
+    id: "child-deferred",
+    name: "Read",
+    input: { file_path: "/deferred" },
+  };
+  const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
+  run.observeHostDeferral(deferred, true);
+  run.observe("native", "profile", {});
+  expect(run.binding?.unsupportedPendingTools).toEqual([
+    { ...deferred, parentToolUseId: "", deferred: true },
+  ]);
+  expect(run.binding?.pending).toBeUndefined();
+  expect(() => run.assertSupported()).toThrow(
+    "child deferral recovery is unsupported",
+  );
+});
+
+it("promotes a hook-first host-deferred child when its assistant record arrives", () => {
+  const deferred = {
+    id: "child-deferred",
+    name: "Read",
+    input: { file_path: "/deferred" },
+  };
+  const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
+  run.observeHostDeferral(deferred, true);
+  run.observe("native", "profile");
+  expect(run.observeChildTool(deferred, "parent-agent")).toBe(true);
+  run.observe("native", "profile");
+  expect(run.binding?.unsupportedPendingTools).toEqual([
+    { ...deferred, parentToolUseId: "parent-agent", deferred: true },
+  ]);
+});
+
+it("does not record a top-level host deferral as a child diagnostic", () => {
+  const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
+  run.observeHostDeferral(pending, false);
+  run.observe("native", "profile");
+  expect(run.binding?.unsupportedPendingTools).toBeUndefined();
+  expect(() => run.assertSupported()).not.toThrow();
+});
+
+it("keeps a host-deferred child diagnostic across a later batch checkpoint", async () => {
+  const child = {
+    id: "child-deferred",
+    name: "Read",
+    input: { file_path: "/deferred" },
+  };
+  const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
+  expect(run.observeChildTool(child, "parent-agent")).toBe(false);
+  run.observeHostDeferral(child, true);
+  for (const id of ["first", "second"])
+    await run.hook(
+      {
+        ...hookInput,
+        tool_use_id: id,
+        tool_name: "AskUserQuestion",
+        tool_input: { question: id },
+      },
+      id,
+      { signal: new AbortController().signal },
+    );
+  expect(run.checkpointDeferred("native", "profile")).toBe(true);
+  expect(run.binding?.unsupportedPendingTools).toEqual([
+    { id: "first", name: "AskUserQuestion", input: { question: "first" } },
+    { id: "second", name: "AskUserQuestion", input: { question: "second" } },
+    { ...child, parentToolUseId: "parent-agent", deferred: true },
+  ]);
+});
+
+it("preserves stored child diagnostics when current deferTools differ", () => {
+  const binding = {
+    sessionId: "native",
+    profile: "profile",
+    unsupportedPendingTools: [
+      {
+        id: "legacy-child-read",
+        name: "Read",
+        input: { file_path: "/fixture" },
+        parentToolUseId: "parent-agent",
+      },
+    ],
+  };
+  const saved = structuredClone(binding);
+  expect(() => new RecoveryRun(binding, input(), ["AskUserQuestion"])).toThrow(
+    "child deferral recovery is unsupported",
+  );
+  expect(binding).toEqual(saved);
+});
+
 describe("guards on the saved call: each fails closed instead of losing the call", () => {
   const frontend = {
     id: "frontend-call",

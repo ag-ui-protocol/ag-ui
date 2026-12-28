@@ -149,25 +149,51 @@ export class RecoveryRun {
   readonly abandonedChildren = new Set<string>();
   private childTools = new Map<
     string,
-    SDKDeferredToolUse & { parentToolUseId: string }
+    SDKDeferredToolUse & { parentToolUseId: string; deferred?: true }
   >();
-  observeChildTool(tool: SDKDeferredToolUse, parentToolUseId: string) {
-    this.childTools.set(tool.id, structuredClone({ ...tool, parentToolUseId }));
+  /** Child tool IDs a host PreToolUse hook deferred. */
+  private hostDeferredTools = new Set<string>();
+  observeChildTool(tool: SDKDeferredToolUse, parentToolUseId: string): boolean {
+    const deferred =
+      this.hostDeferredTools.has(tool.id) ||
+      this.deferredTools.has(tool.id) ||
+      this.childTools.get(tool.id)?.deferred === true;
+    this.childTools.set(
+      tool.id,
+      structuredClone({
+        ...tool,
+        parentToolUseId,
+        ...(deferred ? { deferred: true as const } : {}),
+      }),
+    );
+    return deferred;
+  }
+  observeHostDeferral(tool: SDKDeferredToolUse, childContext = false) {
+    this.hostDeferredTools.add(tool.id);
+    if (this.childTools.has(tool.id) || !childContext) return;
+    // The hook can arrive before its assistant record. Retain the identity from
+    // the hook so cancellation cannot lose the child diagnostic.
+    this.childTools.set(
+      tool.id,
+      structuredClone({
+        ...tool,
+        parentToolUseId: "",
+        deferred: true as const,
+      }),
+    );
   }
   checkpointDeferred(sessionId: string, profile: string): boolean {
     if (this.deferredTools.size < 2) return false;
     if (!sessionId)
       throw new Error("Deferred batch is missing its original session UUID.");
     this.observe(sessionId, profile);
-    this.binding!.unsupportedPendingTools = structuredClone([
-      ...this.deferredTools.values(),
-    ]);
+    this.recordUnsupportedPendingTools();
     return true;
   }
   assertSupported() {
     if (
       this.binding?.unsupportedPendingTools?.some(
-        (tool) => tool.parentToolUseId,
+        (tool) => tool.parentToolUseId || tool.deferred,
       )
     )
       throw new Error(
@@ -422,7 +448,9 @@ export class RecoveryRun {
     parentToolUseId?: string | null,
   ): boolean {
     const child = this.childTools.get(toolUseId);
-    if (child && child.parentToolUseId !== parentToolUseId) return false;
+    if (child?.parentToolUseId && child.parentToolUseId !== parentToolUseId)
+      return false;
+    this.hostDeferredTools.delete(toolUseId);
     this.childTools.delete(toolUseId);
     // A correlated child result can complete the last outstanding call in a batch.
     const observed =
@@ -450,6 +478,35 @@ export class RecoveryRun {
     delete this.binding.pending;
     return true;
   }
+  private deferredChildEntries() {
+    const pendingId = this.binding?.pending?.id;
+    const children = new Map<
+      string,
+      SDKDeferredToolUse & { parentToolUseId: string; deferred: true }
+    >();
+    for (const [id, child] of this.childTools) {
+      if (
+        this.deferredTools.has(id) ||
+        this.hostDeferredTools.has(id) ||
+        id === pendingId ||
+        child.deferred
+      )
+        children.set(id, { ...child, deferred: true });
+    }
+    return children;
+  }
+  private recordUnsupportedPendingTools() {
+    const children = this.deferredChildEntries();
+    this.binding!.unsupportedPendingTools = [
+      ...new Map<
+        string,
+        SDKDeferredToolUse & { parentToolUseId?: string; deferred?: boolean }
+      >([...this.deferredTools, ...children]).values(),
+    ];
+    // Child identities are diagnostic, never parent-session resume targets.
+    if (this.binding!.pending && children.has(this.binding!.pending.id))
+      delete this.binding!.pending;
+  }
   observe(
     sessionId: string,
     profile: string,
@@ -465,7 +522,11 @@ export class RecoveryRun {
     this.binding ??= { sessionId, profile };
     if (this.tools.length || this.binding.frontendTools)
       this.binding.frontendTools = structuredClone(this.tools);
-    if (!result) return;
+    if (!result) {
+      if (this.deferredChildEntries().size)
+        this.recordUnsupportedPendingTools();
+      return;
+    }
     if (result.stop_reason === "tool_deferred_unavailable")
       throw new Error(
         "Deferred tool is unavailable. Restore the original tool/MCP configuration before resuming.",
@@ -502,7 +563,12 @@ export class RecoveryRun {
     >();
     const abandoned: string[] = [];
     for (const [id, child] of this.childTools) {
-      if (this.deferredTools.has(id) || id === pendingId)
+      if (
+        this.deferredTools.has(id) ||
+        this.hostDeferredTools.has(id) ||
+        id === pendingId ||
+        child.deferred
+      )
         deferredChildren.set(id, { ...child, deferred: true });
       else abandoned.push(id);
     }
@@ -517,15 +583,7 @@ export class RecoveryRun {
       }
     }
     if (this.deferredTools.size > 1 || deferredChildren.size) {
-      this.binding.unsupportedPendingTools = [
-        ...new Map<string, SDKDeferredToolUse>([
-          ...this.deferredTools,
-          ...deferredChildren,
-        ]).values(),
-      ];
-      // Child identities are diagnostic, never parent-session resume targets.
-      if (pendingId && deferredChildren.has(pendingId))
-        delete this.binding.pending;
+      this.recordUnsupportedPendingTools();
     } else if (!result.is_error || this.deferredTools.size === 0)
       delete this.binding.unsupportedPendingTools;
   }
