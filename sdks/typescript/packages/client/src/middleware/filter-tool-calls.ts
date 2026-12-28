@@ -175,9 +175,10 @@ export class FilterToolCallsMiddleware extends Middleware {
           }
 
           // Handle TOOL_CALL_RESULT events. An exact result-message-ID
-          // match wins first. Otherwise the result answers the earliest
+          // match wins first. Otherwise the result answers the most recent
           // streamed occurrence still awaiting one: an older unanswered
-          // call that only a snapshot has mentioned must not claim the new
+          // call — whether it only a snapshot has mentioned, or it streamed
+          // in an earlier turn and never returned — must not claim the new
           // call's result (which would expose a blocked result, or drop an
           // allowed one, depending on the tool order — and would make the
           // filtered history depend on whether the result or the next
@@ -192,7 +193,9 @@ export class FilterToolCallsMiddleware extends Middleware {
               occurrences.find(
                 (candidate) => candidate.resultMessageId === toolCallResultEvent.messageId,
               ) ??
-              occurrences.find((candidate) => candidate.streamed && !candidate.resultSeen) ??
+              [...occurrences]
+                .reverse()
+                .find((candidate) => candidate.streamed && !candidate.resultSeen) ??
               occurrences.find((candidate) => !candidate.resultSeen) ??
               occurrences[occurrences.length - 1];
             if (occurrence) {

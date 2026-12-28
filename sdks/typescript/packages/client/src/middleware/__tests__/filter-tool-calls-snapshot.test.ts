@@ -753,4 +753,44 @@ describe("FilterToolCallsMiddleware - MESSAGES_SNAPSHOT", () => {
     expect(echoed.forwardedProps).toBe(input.forwardedProps);
     expect(input.messages).toHaveLength(4);
   });
+  it.each([
+    { older: "weather", newer: "secret_tool", keepResult: false },
+    { older: "secret_tool", newer: "weather", keepResult: true },
+  ])(
+    "filters the live result for $newer when $older also streamed without a result",
+    async ({ older, newer, keepResult }) => {
+      const middleware = new FilterToolCallsMiddleware({ disallowedToolCalls: ["secret_tool"] });
+      const streamCall = (name: string, parentMessageId: string): BaseEvent[] => [
+        {
+          type: EventType.TOOL_CALL_START,
+          toolCallId: "call_0",
+          toolCallName: name,
+          parentMessageId,
+        } as BaseEvent,
+        { type: EventType.TOOL_CALL_END, toolCallId: "call_0" } as BaseEvent,
+      ];
+      const result = {
+        type: EventType.TOOL_CALL_RESULT,
+        toolCallId: "call_0",
+        messageId: "tool-2",
+        content: "second result",
+      } as BaseEvent;
+
+      const events = (await middleware
+        .run(
+          makeInput(),
+          new SnapshotAgent([
+            ...streamCall(older, "assistant-1"),
+            ...streamCall(newer, "assistant-2"),
+            result,
+          ]),
+        )
+        .pipe(toArray())
+        .toPromise()) as BaseEvent[];
+
+      expect(events.filter((event) => event.type === EventType.TOOL_CALL_RESULT)).toEqual(
+        keepResult ? [result] : [],
+      );
+    },
+  );
 });
