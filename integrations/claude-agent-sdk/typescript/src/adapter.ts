@@ -674,7 +674,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
                             unknown
                           >,
                         },
-                        Boolean(hookInput.agent_id),
+                        hookInput.agent_id,
                       );
                       recovery.observe(hookInput.session_id, profile);
                       await saveRecoveryBinding();
@@ -842,6 +842,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
                   input: block.input as Record<string, unknown>,
                 },
                 message.parent_tool_use_id,
+                message.agent_id,
               ) || promoted;
         }
         if (promoted) {
@@ -859,6 +860,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
             recovery.observeToolResult(
               block.tool_use_id,
               message.parent_tool_use_id,
+              "agent_id" in message ? message.agent_id : undefined,
             ) &&
             recovery.binding
           ) {

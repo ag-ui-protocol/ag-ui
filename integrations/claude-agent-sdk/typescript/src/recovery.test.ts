@@ -935,8 +935,10 @@ it("retains only host-deferred child calls on parent completion", () => {
   };
   const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
   expect(run.observeChildTool(ordinary, "parent-agent")).toBe(false);
-  run.observeHostDeferral(deferred, true);
-  expect(run.observeChildTool(deferred, "parent-agent")).toBe(true);
+  run.observeHostDeferral(deferred, "child-agent");
+  expect(run.observeChildTool(deferred, "parent-agent", "child-agent")).toBe(
+    true,
+  );
   run.observe("native", "profile", {});
   expect(run.binding?.unsupportedPendingTools).toEqual([
     { ...deferred, parentToolUseId: "parent-agent", deferred: true },
@@ -954,7 +956,7 @@ it("records a host-deferred child from hook identity before its assistant record
     input: { file_path: "/deferred" },
   };
   const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
-  run.observeHostDeferral(deferred, true);
+  run.observeHostDeferral(deferred, "child-agent");
   run.observe("native", "profile", {});
   expect(run.binding?.unsupportedPendingTools).toEqual([
     { ...deferred, parentToolUseId: "", deferred: true },
@@ -972,18 +974,106 @@ it("promotes a hook-first host-deferred child when its assistant record arrives"
     input: { file_path: "/deferred" },
   };
   const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
-  run.observeHostDeferral(deferred, true);
+  run.observeHostDeferral(deferred, "child-agent");
   run.observe("native", "profile");
-  expect(run.observeChildTool(deferred, "parent-agent")).toBe(true);
+  expect(run.observeChildTool(deferred, "parent-agent", "child-agent")).toBe(
+    true,
+  );
   run.observe("native", "profile");
   expect(run.binding?.unsupportedPendingTools).toEqual([
     { ...deferred, parentToolUseId: "parent-agent", deferred: true },
   ]);
 });
 
+it.each([
+  { resultParent: null, clears: false },
+  { resultParent: "other-parent", clears: false },
+  { resultParent: "parent-agent", clears: true },
+])(
+  "reconciles an early child result only when its parent binds ($resultParent)",
+  ({ resultParent, clears }) => {
+    const child = {
+      id: "shared-read",
+      name: "Read",
+      input: { file_path: "/shared" },
+    };
+    const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
+    run.observeHostDeferral(child, "child-agent");
+    run.observe("native", "profile");
+    expect(run.observeToolResult(child.id, resultParent, "child-agent")).toBe(
+      false,
+    );
+    expect(run.binding?.unsupportedPendingTools).toEqual([
+      { ...child, parentToolUseId: "", deferred: true },
+    ]);
+    expect(run.observeChildTool(child, "parent-agent", "child-agent")).toBe(
+      true,
+    );
+    run.observe("native", "profile");
+    if (clears) {
+      expect(run.binding?.unsupportedPendingTools).toBeUndefined();
+      expect(() => run.assertSupported()).not.toThrow();
+      return;
+    }
+    expect(run.binding?.unsupportedPendingTools).toEqual([
+      { ...child, parentToolUseId: "parent-agent", deferred: true },
+    ]);
+    expect(run.binding?.pending).toBeUndefined();
+    expect(() => run.assertSupported()).toThrow(
+      "child deferral recovery is unsupported",
+    );
+  },
+);
+
+it("keeps sibling host-deferred child diagnostics separate by agent", () => {
+  const child = {
+    id: "shared-read",
+    name: "Read",
+    input: { file_path: "/shared" },
+  };
+  const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
+  run.observeHostDeferral(child, "agent-b");
+  run.observe("native", "profile");
+  expect(run.observeChildTool(child, "parent-a", "agent-a")).toBe(false);
+  run.observe("native", "profile");
+  expect(run.binding?.unsupportedPendingTools).toEqual([
+    { ...child, parentToolUseId: "", deferred: true },
+  ]);
+  // A result without an agent identity cannot choose between two siblings.
+  expect(run.observeToolResult(child.id, "parent-a")).toBe(false);
+  expect(run.binding?.unsupportedPendingTools).toEqual([
+    { ...child, parentToolUseId: "", deferred: true },
+  ]);
+  expect(run.observeToolResult(child.id, "parent-a", "agent-a")).toBe(false);
+  expect(run.binding?.unsupportedPendingTools).toEqual([
+    { ...child, parentToolUseId: "", deferred: true },
+  ]);
+  expect(run.observeChildTool(child, "parent-b", "agent-b")).toBe(true);
+  run.observe("native", "profile");
+  expect(run.binding?.unsupportedPendingTools).toEqual([
+    { ...child, parentToolUseId: "parent-b", deferred: true },
+  ]);
+  expect(run.binding?.pending).toBeUndefined();
+});
+
+it("does not let a buffered top-level result erase a host-deferred child", () => {
+  const child = {
+    id: "shared-read",
+    name: "Read",
+    input: { file_path: "/shared" },
+  };
+  const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
+  run.observeHostDeferral(child, "child-agent");
+  run.observe("native", "profile");
+  expect(run.observeToolResult(child.id, null)).toBe(false);
+  expect(run.binding?.unsupportedPendingTools).toEqual([
+    { ...child, parentToolUseId: "", deferred: true },
+  ]);
+});
+
 it("does not record a top-level host deferral as a child diagnostic", () => {
   const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
-  run.observeHostDeferral(pending, false);
+  run.observeHostDeferral(pending);
   run.observe("native", "profile");
   expect(run.binding?.unsupportedPendingTools).toBeUndefined();
   expect(() => run.assertSupported()).not.toThrow();
@@ -996,8 +1086,10 @@ it("keeps a host-deferred child diagnostic across a later batch checkpoint", asy
     input: { file_path: "/deferred" },
   };
   const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
-  expect(run.observeChildTool(child, "parent-agent")).toBe(false);
-  run.observeHostDeferral(child, true);
+  expect(run.observeChildTool(child, "parent-agent", "child-agent")).toBe(
+    false,
+  );
+  run.observeHostDeferral(child, "child-agent");
   for (const id of ["first", "second"])
     await run.hook(
       {

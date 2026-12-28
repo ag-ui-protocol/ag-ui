@@ -275,7 +275,9 @@ deferral hook, a host `PreToolUse` hook, or as the turn's pending deferral) is
 kept. It is saved in `unsupportedPendingTools` with its original ID, name, input
 and `parentToolUseId`, and marked `deferred: true`. A host-deferred child is
 checkpointed as soon as its hook returns `defer`, so a cancelled run keeps the
-diagnostic even before the child's assistant record arrives. Persist this field
+diagnostic even before the child's assistant record arrives. Child diagnostics
+are correlated by the SDK's agent and tool IDs when present, so a reused tool
+ID from another subagent or the parent cannot claim them. Persist this field
 unchanged. Cold continuation of such a thread is rejected before starting the
 SDK, even when only one deferred child call is open. Child identities are never
 exposed as actionable parent-session approvals.
