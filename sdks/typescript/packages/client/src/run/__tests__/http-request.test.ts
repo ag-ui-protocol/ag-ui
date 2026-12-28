@@ -189,6 +189,21 @@ describe("bounded HTTP error bodies", () => {
     expect(response.body?.locked).toBe(false);
   });
 
+  it("keeps only the first KiB of a 2 KiB chunk after reading 63 KiB", async () => {
+    const first = "a".repeat(63 * 1024);
+    const remaining = "b".repeat(1024);
+    const { response, pull, cancel } = streamingError([
+      encoder.encode(first),
+      encoder.encode(remaining + "c".repeat(1024)),
+    ]);
+
+    const error = await errorFrom(response);
+    expect(error.payload).toBe(first + remaining + " [truncated]");
+    expect(pull).toHaveBeenCalledTimes(2);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(response.body?.locked).toBe(false);
+  });
+
   it("keeps the HTTP status and parsed payload if JSON serialization fails", async () => {
     const text = '{ "message": "failed" }' + " ".repeat(4096);
     const { response } = streamingError([encoder.encode(text)], "application/json");
