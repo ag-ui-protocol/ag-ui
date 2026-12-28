@@ -12,6 +12,11 @@ extension AsyncSequence where Element == any AGUIEvent {
     /// triggering event. Callers should accumulate values from successive emissions
     /// to build the complete agent state.
     ///
+    /// Each call is one run: the copy operations of all its `STATE_DELTA` events
+    /// share one `PatchApplicator.CopyBudget`, and a delta whose copies do not fit
+    /// ends the stream with `PatchApplicator.PatchError.copyBudgetExceeded` or
+    /// `PatchApplicator.PatchError.copySizeBudgetExceeded`.
+    ///
     /// ## Example
     ///
     /// ```swift
@@ -41,6 +46,10 @@ extension AsyncSequence where Element == any AGUIEvent {
                 // Mutable state — all access is serialized within this single Task
                 var messages: [any Message] = input.messages
                 var currentState: State = input.state
+                // The copy budget of this run. It starts with this call, which is
+                // the client starting a run, and never with RUN_STARTED, which the
+                // server can send at will.
+                var copyBudget = PatchApplicator.CopyBudget()
                 var rawEvents: [RawEvent] = []
                 var customEvents: [CustomEvent] = []
                 var initialMessagesEmitted: Bool = false
@@ -138,7 +147,11 @@ extension AsyncSequence where Element == any AGUIEvent {
 
                         case let e as StateDeltaEvent:
                             let applicator = PatchApplicator()
-                            currentState = try applicator.apply(patch: e.delta, to: currentState)
+                            currentState = try applicator.apply(
+                                patch: e.delta,
+                                to: currentState,
+                                copyBudget: &copyBudget
+                            )
                             continuation.yield(AgentState(state: currentState))
 
                         case let e as RawEvent:

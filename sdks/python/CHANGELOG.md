@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.1 — 2026-12-28
+
+- Pydantic now stops at the first invalid item in each `RunAgentInput` list, including nested tool calls and content parts.
+- Valid inputs still serialize as before. Errors retain the index of the first invalid item in each list.
+
+### Breaking changes
+
+- If you use `ValidationError.errors()` to highlight invalid items, validate again after each correction to surface the next error in that list.
+
 ## 1.0.0 — 2026-09-17
 
 - Froze the draft schema as 1.0; `PROTOCOL_VERSION` now reads "1.0", and the schema `$id` moved to `/spec/1.0/schema.json`.

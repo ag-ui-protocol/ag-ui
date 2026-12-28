@@ -1,6 +1,6 @@
 {
   "name": "@ag-ui/langgraph",
-  "version": "0.0.50",
+  "version": "0.0.51",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -39,7 +39,7 @@
     "rxjs": "7.8.1"
   },
   "peerDependencies": {
-    "@ag-ui/client": ">=1.0.0",
+    "@ag-ui/client": ">=1.0.7",
     "@ag-ui/core": ">=1.0.0"
   },
   "devDependencies": {

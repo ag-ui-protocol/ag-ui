@@ -581,6 +581,22 @@ export function referencesOf(definition: Definition): string[] {
   return [...refs];
 }
 
+/** The named definition and every definition it is made of, at any depth. */
+export function reachableFrom(model: ProtocolModel, root: string): Set<string> {
+  const byName = new Map(
+    model.definitions.map((definition) => [definition.name, definition]),
+  );
+  const reached = new Set<string>();
+  const visit = (name: string): void => {
+    const definition = byName.get(name);
+    if (definition === undefined || reached.has(name)) return;
+    reached.add(name);
+    referencesOf(definition).forEach(visit);
+  };
+  visit(root);
+  return reached;
+}
+
 /**
  * Walks every subschema position in the document and asserts its keywords are
  * modelled. The readers below assert too, but only where they look — this
