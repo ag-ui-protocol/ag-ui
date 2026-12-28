@@ -26,8 +26,10 @@ class _Client:
     ignores interrupts). Any other prompt answers at once.
     """
 
-    def __init__(self, instances, *, honors_interrupt, options=None):
+    def __init__(self, instances, *, honors_interrupt, options=None, session_id=None):
         self.honors_interrupt = honors_interrupt
+        self.options = options
+        self.session_id = session_id
         self.prompts = []
         self.interrupts = 0
         self.disconnected = False
@@ -41,8 +43,10 @@ class _Client:
         self.prompts.append(prompt)
 
     async def receive_response(self):
-        from claude_agent_sdk import ResultMessage
+        from claude_agent_sdk import ResultMessage, SystemMessage
 
+        if self.session_id:
+            yield SystemMessage(subtype="init", data={"session_id": self.session_id})
         yield stream_event({"type": "message_start"})
         yield stream_event({
             "type": "content_block_delta",
@@ -68,13 +72,14 @@ class _Client:
         self.disconnected = True
 
 
-def _install(monkeypatch, *, honors_interrupt=True):
+def _install(monkeypatch, *, honors_interrupt=True, session_id=None):
     import claude_agent_sdk
 
     instances = []
     monkeypatch.setattr(
         claude_agent_sdk, "ClaudeSDKClient",
-        lambda options=None: _Client(instances, honors_interrupt=honors_interrupt, options=options),
+        lambda options=None: _Client(instances, honors_interrupt=honors_interrupt, options=options,
+                                     session_id=session_id),
     )
     return instances
 
@@ -360,3 +365,82 @@ async def test_shutdown_bounds_its_wait_for_retired_workers(make_input, monkeypa
         release.set()
         await asyncio.wait_for(asyncio.gather(*list(adapter._pending_tasks), return_exceptions=True), 3)
     assert instances[0].disconnected
+
+
+def _transcripts(monkeypatch, *, exists=True):
+    """Stand in for the SDK's transcript lookup used before a resume."""
+    from types import SimpleNamespace
+    import claude_agent_sdk
+
+    looked_up = []
+
+    def get_session_info(session_id, *args, **kwargs):
+        looked_up.append(session_id)
+        return SimpleNamespace(session_id=session_id) if exists else None
+
+    monkeypatch.setattr(claude_agent_sdk, "get_session_info", get_session_info)
+    return looked_up
+
+
+@pytest.mark.asyncio
+async def test_successor_resumes_a_retired_workers_session(make_input, monkeypatch):
+    # The worker ignores the interrupt and is retired. Its Claude session is
+    # handed off, so the thread's next run resumes it on a fresh client rather
+    # than starting a new conversation (or reusing the wedged client).
+    instances = _install(monkeypatch, honors_interrupt=False, session_id="sess")
+    _transcripts(monkeypatch)
+    adapter = ClaudeAgentAdapter(name="t")
+    monkeypatch.setattr(adapter, "_ABANDON_TIMEOUT_SECONDS", 0.05)
+    try:
+        await asyncio.wait_for(_leave_early(adapter, _input(make_input, "r1", "quiet please")), 3)
+        events = await asyncio.wait_for(_run(adapter, _input(make_input, "r2", "hello")), 2)
+    finally:
+        await adapter.shutdown()
+    assert events[-1].type == EventType.RUN_FINISHED
+    assert len(instances) == 2
+    assert instances[0].options.resume is None
+    assert instances[1].options.resume == "sess"
+    assert "hello" in str(instances[1].prompts[-1])
+
+
+@pytest.mark.asyncio
+async def test_retired_session_without_a_transcript_is_not_handed_off(make_input, monkeypatch):
+    # Nothing to resume: the next run starts fresh instead of failing on a
+    # session the SDK cannot find.
+    instances = _install(monkeypatch, honors_interrupt=False, session_id="sess")
+    _transcripts(monkeypatch, exists=False)
+    adapter = ClaudeAgentAdapter(name="t")
+    monkeypatch.setattr(adapter, "_ABANDON_TIMEOUT_SECONDS", 0.05)
+    try:
+        await asyncio.wait_for(_leave_early(adapter, _input(make_input, "r1", "quiet please")), 3)
+        events = await asyncio.wait_for(_run(adapter, _input(make_input, "r2", "hello")), 2)
+    finally:
+        await adapter.shutdown()
+    assert events[-1].type == EventType.RUN_FINISHED
+    assert len(instances) == 2
+    assert instances[1].options.resume is None
+    assert "same-thread" not in adapter._memory_bindings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["completed", "drained"])
+async def test_kept_worker_records_no_handoff(make_input, monkeypatch, first):
+    # A worker that is kept (the run completed, or its query stopped when
+    # asked) keeps serving the thread; nothing is handed off.
+    instances = _install(monkeypatch, session_id="sess")
+    looked_up = _transcripts(monkeypatch)
+    adapter = ClaudeAgentAdapter(name="t")
+    try:
+        if first == "completed":
+            await asyncio.wait_for(_run(adapter, _input(make_input, "r1", "hello")), 2)
+        else:
+            await asyncio.wait_for(_leave_early(adapter, _input(make_input, "r1", "quiet please")), 3)
+        events = await asyncio.wait_for(_run(adapter, _input(make_input, "r2", "again")), 2)
+        assert "same-thread" not in adapter._memory_bindings
+    finally:
+        await adapter.shutdown()
+    assert events[-1].type == EventType.RUN_FINISHED
+    assert len(instances) == 1
+    assert instances[0].options.resume is None
+    assert looked_up == []
+
