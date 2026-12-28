@@ -143,3 +143,60 @@ async def test_heartbeats_do_not_extend_the_deadline(make_input, monkeypatch):
 
 async def _collect(stream):
     return [event async for event in stream]
+
+
+class _HangingNative:
+    """Stand-in for ``NativeChildRecovery``: streams one text delta, then
+    runs (here: sleeps) until ``stop()`` kills it, as the CLI process would."""
+
+    instances = []
+
+    def __init__(self, config, automatic=None):
+        self.outcome = None
+        self.session_id = None
+        self.stopped = asyncio.Event()
+        self.stop_calls = 0
+        _HangingNative.instances.append(self)
+
+    async def run(self, input_data, options, prompt):
+        yield stream_event({"type": "message_start"})
+        yield stream_event({
+            "type": "content_block_delta",
+            "delta": {"type": "text_delta", "text": "working"},
+        })
+        await self.stopped.wait()
+        raise RuntimeError("native process killed")
+
+    def stop(self):
+        self.stop_calls += 1
+        self.stopped.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heartbeat", [30, 0], ids=["heartbeat-on", "heartbeat-off"])
+async def test_native_deadline_stops_execution_while_reader_is_paused(make_input, monkeypatch, heartbeat):
+    # Native child recovery: the consumer stops reading after a streamed event
+    # and stays away past the deadline. The native execution must be stopped at
+    # the deadline, not only when reading resumes, and the run still ends in
+    # exactly one RUN_ERROR once the consumer reads again.
+    _HangingNative.instances = []
+    monkeypatch.setattr("ag_ui_claude_sdk.native_recovery.NativeChildRecovery", _HangingNative)
+    adapter = ClaudeAgentAdapter(name="t", query_timeout_seconds=0.2, heartbeat_interval=heartbeat,
+                                 native_child_recovery=object())
+    stream = adapter.run(_input(make_input))
+    try:
+        async for event in stream:
+            if event.type == EventType.TEXT_MESSAGE_CONTENT:
+                break
+        native = _HangingNative.instances[0]
+        try:
+            await asyncio.wait_for(native.stopped.wait(), 2.0)
+        except asyncio.TimeoutError:
+            pytest.fail("native execution ran past query_timeout_seconds while the reader was paused")
+        rest = await asyncio.wait_for(_collect(stream), 5.0)
+    finally:
+        await stream.aclose()
+        await adapter.shutdown()
+    terminals = [e for e in rest if e.type in (EventType.RUN_ERROR, EventType.RUN_FINISHED)]
+    assert [(e.type, e.message) for e in terminals] == [(EventType.RUN_ERROR, "Query timed out after 0.2s")]
+    assert rest[-1].type == EventType.RUN_ERROR

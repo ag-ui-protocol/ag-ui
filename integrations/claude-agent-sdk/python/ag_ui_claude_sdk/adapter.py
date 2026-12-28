@@ -98,11 +98,24 @@ class _QueryDeadline:
     the next pull, or the consumer itself), where the cancellation would end
     the run as a bare cancellation instead of a ``RUN_ERROR``. A deadline that
     passed while nobody was pulling is reported at the next pull.
+
+    Work that must stop at the deadline itself, even while nobody is pulling,
+    is registered with ``call_at_deadline``.
     """
 
     def __init__(self, stream, seconds: float):
         self._stream = stream.__aiter__()
         self._deadline = asyncio.get_running_loop().time() + seconds
+        self._timer = None
+
+    def call_at_deadline(self, callback) -> None:
+        """Run ``callback`` when the deadline passes, unless ``disarm()`` was
+        called first."""
+        self._timer = asyncio.get_running_loop().call_at(self._deadline, callback)
+
+    def disarm(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
 
     def __aiter__(self):
         return self
@@ -494,11 +507,17 @@ class ClaudeAgentAdapter:
                     return dict(content='\n'.join(b['text'] for b in result['content']), is_error=bool(result.get('isError')))
                 native = NativeChildRecovery(self._native_child_recovery, {STATE_MANAGEMENT_TOOL_FULL_NAME: execute_state})
                 yield RunStartedEvent(type=EventType.RUN_STARTED, thread_id=thread_id, run_id=run_id)
+                native_stream = _with_query_deadline(native.run(input_data, options, prompt), self._query_timeout_seconds)
+                if isinstance(native_stream, _QueryDeadline):
+                    # Stop native execution at the deadline even while the
+                    # reader is paused; the next pull reports the RUN_ERROR.
+                    native_stream.call_at_deadline(native.stop)
                 try:
-                    native_stream = _with_query_deadline(native.run(input_data, options, prompt), self._query_timeout_seconds)
                     async for event in self._stream_claude_sdk(native_stream, thread_id, run_id, input_data, {t.name for t in input_data.tools}, open_task_activities):
                         yield event
                 finally:
+                    if isinstance(native_stream, _QueryDeadline):
+                        native_stream.disarm()
                     native.stop()
                 if native.session_id:
                     await self._save_binding(thread_id, SessionBinding(native.session_id, profile))
