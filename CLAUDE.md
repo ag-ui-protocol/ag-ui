@@ -7,7 +7,11 @@ that change anything visible also need before and after screenshots. Follow
 "Pull requests" in `AGENTS.md`.
 
 For requests to add A2UI rendering to AG-UI applications or to scaffold an
-AG-UI + A2UI quickstart, use `skills/ag-ui-a2ui-integration/SKILL.md`.
+AG-UI + A2UI quickstart, use `plugins/ag-ui/skills/ag-ui-a2ui-integration/SKILL.md`.
+For protocol events and SDK types, use `plugins/ag-ui/skills/ag-ui-protocol/SKILL.md`.
+For scaffolding agent servers/clients, use `plugins/ag-ui/skills/ag-ui-build-agent/SKILL.md`.
+For new framework integrations and Dojo wiring, use
+`plugins/ag-ui/skills/ag-ui-add-integration/SKILL.md`.
 
 ## Common Development Commands
 
