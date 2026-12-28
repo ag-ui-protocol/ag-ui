@@ -299,3 +299,64 @@ async def test_completed_query_paused_at_final_snapshot_still_finishes(make_inpu
     # The completed query was not interrupted.
     assert instances[0].interrupts == 0
 
+
+@pytest.mark.asyncio
+async def test_shutdown_waits_for_retired_worker_disconnect(make_input, monkeypatch):
+    # A worker retired after an early close disconnects in the background.
+    # shutdown() must not return while that disconnect is still running.
+    instances = _install(monkeypatch, honors_interrupt=False)
+    disconnecting = asyncio.Event()
+    release = asyncio.Event()
+    original = _Client.disconnect
+
+    async def slow_disconnect(client):
+        if client is instances[0]:
+            disconnecting.set()
+            await release.wait()
+        await original(client)
+
+    monkeypatch.setattr(_Client, "disconnect", slow_disconnect)
+    adapter = ClaudeAgentAdapter(name="t")
+    monkeypatch.setattr(adapter, "_ABANDON_TIMEOUT_SECONDS", 0.05)
+    try:
+        await asyncio.wait_for(_leave_early(adapter, _input(make_input, "r1", "quiet")), 3)
+        await asyncio.wait_for(disconnecting.wait(), 2)
+        asyncio.get_running_loop().call_later(0.1, release.set)
+        await asyncio.wait_for(adapter.shutdown(), 3)
+        assert instances[0].disconnected
+        assert not adapter._pending_tasks
+    finally:
+        release.set()
+        await asyncio.gather(*list(adapter._pending_tasks), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_bounds_its_wait_for_retired_workers(make_input, monkeypatch, caplog):
+    # A retired worker whose disconnect never returns does not hang shutdown:
+    # it waits up to _SHUTDOWN_TIMEOUT_SECONDS and logs what did not finish.
+    instances = _install(monkeypatch, honors_interrupt=False)
+    disconnecting = asyncio.Event()
+    release = asyncio.Event()
+    original = _Client.disconnect
+
+    async def stuck_disconnect(client):
+        if client is instances[0]:
+            disconnecting.set()
+            await release.wait()
+        await original(client)
+
+    monkeypatch.setattr(_Client, "disconnect", stuck_disconnect)
+    monkeypatch.setattr(ClaudeAgentAdapter, "_SHUTDOWN_TIMEOUT_SECONDS", 0.2, raising=False)
+    adapter = ClaudeAgentAdapter(name="t")
+    monkeypatch.setattr(adapter, "_ABANDON_TIMEOUT_SECONDS", 0.05)
+    try:
+        await asyncio.wait_for(_leave_early(adapter, _input(make_input, "r1", "quiet")), 3)
+        await asyncio.wait_for(disconnecting.wait(), 2)
+        with caplog.at_level("WARNING", logger="ag_ui_claude_sdk.adapter"):
+            await asyncio.wait_for(adapter.shutdown(), 2)
+        assert not instances[0].disconnected
+        assert any("did not finish" in r.getMessage() for r in caplog.records)
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*list(adapter._pending_tasks), return_exceptions=True), 3)
+    assert instances[0].disconnected

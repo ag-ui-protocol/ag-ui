@@ -216,6 +216,11 @@ class ClaudeAgentAdapter:
     # worker is retired instead.
     _ABANDON_TIMEOUT_SECONDS = 5.0
 
+    # Seconds ``shutdown`` waits for background cleanup (a retired worker's
+    # disconnect and loopback endpoint close, an evicted worker's stop) before
+    # it returns anyway and logs what is still running.
+    _SHUTDOWN_TIMEOUT_SECONDS = 20.0
+
     def _spawn_cleanup_task(self, coro) -> "asyncio.Task":
         """Schedule a fire-and-forget cleanup coroutine, retaining a strong
         reference until it completes so it cannot be GC'd mid-flight."""
@@ -251,6 +256,7 @@ class ClaudeAgentAdapter:
         """Gracefully stop all session workers. Call on server shutdown."""
         for entry in list(self._workers.values()):
             await entry["worker"].stop()
+        await self._await_cleanup_tasks()
         self._workers.clear()
         self._memory_bindings.clear()
         self._binding_last_used.clear()
@@ -260,6 +266,28 @@ class ClaudeAgentAdapter:
         # evicted per-thread — see ``_evict_workers`` for the rationale.
         self._run_locks.clear()
         self._per_run_result.clear()
+
+    async def _await_cleanup_tasks(self) -> None:
+        """Wait, up to ``_SHUTDOWN_TIMEOUT_SECONDS``, for the cleanup tasks
+        this adapter spawned, including any they spawn in turn (a drain that
+        retires its worker). Tasks still running at the limit are logged and
+        left to finish on their own."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._SHUTDOWN_TIMEOUT_SECONDS
+        while self._pending_tasks:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            await asyncio.wait(set(self._pending_tasks), timeout=remaining)
+        # Let done callbacks discard the tasks that just finished.
+        await asyncio.sleep(0)
+        unfinished = [t for t in self._pending_tasks if not t.done()]
+        if unfinished:
+            logger.warning(
+                "shutdown: %d cleanup task(s) did not finish within %ss: %s",
+                len(unfinished), self._SHUTDOWN_TIMEOUT_SECONDS,
+                ", ".join(t.get_coro().__qualname__ for t in unfinished),
+            )
 
     def _evict_workers(self) -> None:
         """Evict idle workers by TTL and LRU cap.
