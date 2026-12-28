@@ -66,7 +66,7 @@ function evaluate(
       `return (${js(expression)});`,
     )(
       needs,
-      { event_name: "workflow_dispatch" },
+      { event_name: "workflow_dispatch", ref: "refs/heads/main" },
       { mode, dry_run: dry },
       () => true,
       { "release-next-token": { outcome: "success" } },
@@ -126,7 +126,7 @@ for (const lane of [
     assert.equal(
       stepCondition(parseYaml(workflow).jobs[lane].if, {
         needs: skipped,
-        github: { event_name: "push" },
+        github: { event_name: "push", ref: "refs/heads/main" },
         inputs: {},
         status: "failure",
       }),
@@ -139,6 +139,30 @@ for (const lane of [
     }
   });
 }
+test("Maven Central jobs require the main branch even after a successful stable build", () => {
+  for (const lane of ["publish-maven", "publish-kotlin"]) {
+    const job = publishWorkflow.jobs[lane];
+    assert.equal(job.environment, "maven");
+    for (const event_name of ["push", "workflow_dispatch"]) {
+      for (const ref of [
+        "refs/heads/main",
+        "refs/heads/feature",
+        "refs/tags/main",
+      ]) {
+        assert.equal(
+          stepCondition(job.if, {
+            github: { event_name, ref },
+            inputs: { dry_run: false },
+            needs: state(),
+          }),
+          ref === "refs/heads/main",
+          `${lane} on ${event_name} at ${ref}`,
+        );
+      }
+    }
+  }
+});
+
 test("canary npm/PyPI and Windows NuGet survive skipped Kotlin jobs", () => {
   for (const lane of ["publish", "publish-dotnet"])
     assert.equal(
@@ -519,9 +543,15 @@ const jobStatus = (needs: any) =>
 function releaseRuns(): { needs: any; github: any; inputs: any }[] {
   const runs: { needs: any; github: any; inputs: any }[] = [];
   const triggers = [
-    { github: { event_name: "push" }, inputs: {} },
-    { github: { event_name: "workflow_dispatch" }, inputs: { dry_run: false } },
-    { github: { event_name: "workflow_dispatch" }, inputs: { dry_run: true } },
+    { github: { event_name: "push", ref: "refs/heads/main" }, inputs: {} },
+    {
+      github: { event_name: "workflow_dispatch", ref: "refs/heads/main" },
+      inputs: { dry_run: false },
+    },
+    {
+      github: { event_name: "workflow_dispatch", ref: "refs/heads/main" },
+      inputs: { dry_run: true },
+    },
   ];
   const bits = (n: number) =>
     Array.from({ length: 1 << n }, (_, i) =>

@@ -545,7 +545,7 @@ test("a failed NuGet build stops the later lanes and is reported as a NuGet fail
     py_count: "0",
   };
   const ctx = (nugetBuild: string, nuget: string) => ({
-    github: { event_name: "push" },
+    github: { event_name: "push", ref: "refs/heads/main" },
     inputs: {},
     needs: {
       build: { result: "success", outputs },
