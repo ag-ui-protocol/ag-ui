@@ -1,6 +1,12 @@
 import { AbstractAgent } from "@/agent";
 import { FilterToolCallsMiddleware } from "@/middleware/filter-tool-calls";
-import { BaseEvent, EventType, MessagesSnapshotEvent, RunAgentInput } from "@ag-ui/core";
+import {
+  BaseEvent,
+  EventType,
+  MessagesSnapshotEvent,
+  RunAgentInput,
+  RunStartedEvent,
+} from "@ag-ui/core";
 import { Observable } from "rxjs";
 import { toArray } from "rxjs/operators";
 
@@ -725,7 +731,7 @@ describe("FilterToolCallsMiddleware - MESSAGES_SNAPSHOT", () => {
       .toPromise()) as BaseEvent[];
 
     expect(events).toHaveLength(1);
-    const echoed = (events[0] as { input: RunAgentInput }).input;
+    const echoed = (events[0] as RunStartedEvent).input as RunAgentInput;
     const serialized = JSON.stringify(echoed.messages);
     expect(serialized).not.toContain("secret_tool");
     expect(serialized).not.toContain("hunter2");
