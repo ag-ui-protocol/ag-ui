@@ -192,6 +192,45 @@ describe("addStrandsExpressEndpoint request validation", () => {
     }
   });
 
+  it("lists one issue for many invalid messages, and at most ten in all", async () => {
+    const { port, agent, close } = await startApp();
+    const issuesFor = async (body: unknown) => {
+      const res = await fetch(`http://127.0.0.1:${port}/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(400);
+      return ((await res.json()) as { issues: { path: unknown[] }[] }).issues;
+    };
+    try {
+      const many = await issuesFor({
+        threadId: "t",
+        runId: "r",
+        messages: Array(1000).fill(0),
+      });
+      expect(many.map((i) => i.path)).toEqual([["messages", 0]]);
+
+      // Every field wrong: more than ten separate issues.
+      const everything = await issuesFor({
+        threadId: 0,
+        runId: 0,
+        protocolVersion: 0,
+        parentRunId: 0,
+        messages: [
+          { role: "user", id: 0, name: 0, encryptedValue: 0, content: 0 },
+        ],
+        tools: [{}],
+        context: [{}],
+        resume: [{}],
+      });
+      expect(everything).toHaveLength(10);
+      expect(agent.seen).toHaveLength(0);
+    } finally {
+      await close();
+    }
+  });
+
   it("accepts a Content-Type with +json subtype", async () => {
     const { port, agent, close } = await startApp();
     try {

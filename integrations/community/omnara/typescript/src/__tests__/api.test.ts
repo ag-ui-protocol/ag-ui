@@ -189,7 +189,7 @@ describe("redirect protection", () => {
 
     await api.getProfile("missing").catch(() => undefined);
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0][1]?.redirect).toBe("error");
+    expect(fetchMock.mock.calls[0][1]?.redirect).toBe("manual");
 
     const stream = api.stream(id("agt"), 0, controller.signal, () => undefined);
     const iterator = stream[Symbol.asyncIterator]();

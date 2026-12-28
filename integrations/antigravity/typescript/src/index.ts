@@ -1,4 +1,4 @@
-import { HttpAgent } from "@ag-ui/client";
+import { HttpAgent, fetchWithoutRedirects } from "@ag-ui/client";
 import type { AgentCapabilities } from "@ag-ui/core";
 import { AgentCapabilitiesSchema } from "@ag-ui/core/schemas";
 
@@ -54,17 +54,22 @@ export class AntigravityAgent extends HttpAgent {
 
   async getCapabilities(): Promise<AgentCapabilities> {
     const url = this.capabilitiesUrl();
-    // `this.fetch` — not the global — so an injected fetch (auth, proxy, retry,
-    // a Node polyfill) applies to capability discovery as well as to run().
-    // Enforce redirect: "error" after capabilitiesRequestInit() so a subclass
-    // override supplying custom auth headers cannot re-enable redirects.
+    // `headers` and `credentials` are read by name, so an override that returns
+    // an object with inherited getters keeps them. "manual" is set last, so an
+    // override cannot re-enable redirects, and "error", which Cloudflare Workers
+    // rejects by default, is never sent: fetchWithoutRedirects refuses the 3xx.
     const { headers, credentials, ...rest } = this.capabilitiesRequestInit();
-    const response = await this.fetch(url, {
-      ...rest,
-      headers,
-      credentials,
-      redirect: "error",
-    });
+    const init: RequestInit = { ...rest, headers, credentials, redirect: "manual" };
+    // Through `this.fetch` — not the global — so an injected fetch (auth,
+    // proxy, retry, a Node polyfill) applies to capability discovery as well as
+    // to run(). Like run(), it follows no redirect, and it takes run()'s
+    // fetchHonorsManualRedirect opt-in (needed on React Native).
+    const response = await fetchWithoutRedirects(
+      (input: string, init: RequestInit) => this.fetch(input, init),
+      url,
+      init,
+      { fetchHonorsManualRedirect: this.fetchHonorsManualRedirect },
+    );
 
     if (!response.ok) {
       let body: string;

@@ -203,7 +203,7 @@ describe("AntigravityAgent fetch and URL resolution", () => {
     );
   });
 
-  it("pins redirect mode to error on capabilities requests", async () => {
+  it("pins redirect mode to manual on capabilities requests", async () => {
     const fetchMock = stubFetch({ ok: true, json: async () => ({}) });
     const agent = new AntigravityAgent({
       url: "https://api.example.com/agentic_chat",
@@ -213,7 +213,7 @@ describe("AntigravityAgent fetch and URL resolution", () => {
     await agent.getCapabilities();
 
     expect(fetchMock).toHaveBeenCalledOnce();
-    expect(fetchMock.mock.calls[0][1]?.redirect).toBe("error");
+    expect(fetchMock.mock.calls[0][1]?.redirect).toBe("manual");
   });
 
   it("enforces redirect policy with custom capabilities headers", async () => {
@@ -231,7 +231,7 @@ describe("AntigravityAgent fetch and URL resolution", () => {
     expect(fetchMock.mock.calls[0][1]).toMatchObject({
       headers: { "X-Tenant": "acme" },
       credentials: "omit",
-      redirect: "error",
+      redirect: "manual",
     });
   });
 });

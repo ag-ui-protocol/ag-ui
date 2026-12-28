@@ -66,6 +66,8 @@ agent.run(RunAgentInput(prompt = "Hello, agent!")).collect { event ->
 }
 ```
 
+Redirects are not followed; configure the final URL.
+
 ### Stateful Agent (Maintains Conversation History)
 
 ```kotlin
