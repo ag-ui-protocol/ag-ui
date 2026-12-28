@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.1 — 2026-12-18
+
+- Requires the bundled Claude Code CLI 2.1.350 at runtime; upgrades Python and TypeScript Agent SDKs together.
+- Reads both verified history formats and marks newly appended records with the current version; session upgrade is one-way.
+- Rejects unverified history records before rewriting them.
+- Large file/dict system prompts with appended context or run guidance are now written to adapter-owned temp files, avoiding the Linux 128 KiB single-argument limit that could stop the CLI.
+- Dict system prompts (preset, custom, file) are preserved when appending state/context instead of being stringified.
+- Prompts for a CLI launched as another user are staged in a reachable 0711 directory, using the child's inherited groups and a resolved staging root.
+
+### Breaking changes
+
+- Runtime now requires the bundled CLI 2.1.350; prior opt-in native recovery requiring CLI 2.1.306 is incompatible with these pins.
+- Session history upgrade is one-way; newly appended records are marked with the current version.
+- Unverified history records are rejected before rewriting.
+
 ## 0.3.0 — 2026-12-01
 
 - Added an opt-in preview of trusted OpenBot run guidance. Authorized callers can send a standing role and tool guidance in AG-UI context or through legacy leading system messages. The preview leaves `openbot.runGuidance` v1 unadvertised.

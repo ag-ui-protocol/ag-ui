@@ -169,6 +169,9 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           python-version: ${{ env.PYTHON_VERSION }}
+          # No cache — the lockfiles written here are committed, so uv resolves
+          # them from the registry, not from a cache shared with the test jobs.
+          enable-cache: false
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -435,6 +438,13 @@ jobs:
           # Recovery is hand-writing entries, or letting the next scope added
           # to this PR regenerate the missing ones (generation covers all
           # accumulated bumps and skips versions that already have entries).
+          #
+          # A workflow command ends at a newline, and the reason carries outside
+          # text: escape it as GitHub documents, or the advice is cut off and a
+          # later line is read as a command of its own.
+          REASON="${REASON//\%/%25}"
+          REASON="${REASON//$'\r'/%0D}"
+          REASON="${REASON//$'\n'/%0A}"
           echo "::warning title=Changelog generation failed::${REASON} — entries for some or all packages in this release are missing (any committed by an earlier scope are unaffected). Write the missing ones by hand on release/next; they are also regenerated automatically when the next scope is added to this release PR."
 
       # Fires for a failed GENERATION or an abandoned PUSH: entries that were

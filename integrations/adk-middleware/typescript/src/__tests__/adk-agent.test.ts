@@ -214,4 +214,63 @@ describe("ADKAgent.getCapabilities", () => {
       custom: { predictiveChips: true },
     });
   });
+
+  it("pins redirect mode to manual on capabilities requests", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({}),
+    });
+    globalThis.fetch = fetchMock;
+    const agent = new ADKAgent({
+      url: "https://api.example.com/v1/chat",
+      headers: { Authorization: "Bearer secret-token" },
+    });
+
+    await agent.getCapabilities();
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0][1]?.redirect).toBe("manual");
+  });
+
+  it("still enforces redirect manual when a subclass overrides capabilitiesRequestInit", async () => {
+    class CustomAuthADKAgent extends ADKAgent {
+      protected override capabilitiesRequestInit(): RequestInit {
+        return { method: "GET", headers: { "X-API-Key": "secret" } };
+      }
+    }
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({}),
+    });
+    globalThis.fetch = fetchMock;
+    const agent = new CustomAuthADKAgent({ url: "https://api.example.com/v1/chat" });
+
+    await agent.getCapabilities();
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0][1]?.headers).toEqual({ "X-API-Key": "secret" });
+    expect(fetchMock.mock.calls[0][1]?.redirect).toBe("manual");
+  });
+
+  it("preserves inherited credentials while enforcing redirect policy", async () => {
+    class Options {
+      get credentials(): RequestCredentials {
+        return "omit";
+      }
+    }
+    class CustomAgent extends ADKAgent {
+      protected override capabilitiesRequestInit(): RequestInit {
+        return new Options();
+      }
+    }
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) });
+    globalThis.fetch = fetchMock;
+    const agent = new CustomAgent({ url: "https://api.example.com/v1/chat" });
+
+    await agent.getCapabilities();
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0][1]?.credentials).toBe("omit");
+    expect(fetchMock.mock.calls[0][1]?.redirect).toBe("manual");
+  });
 });

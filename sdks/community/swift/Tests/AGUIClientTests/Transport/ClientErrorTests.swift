@@ -48,6 +48,15 @@ final class ClientErrorTests: XCTestCase {
         XCTAssertEqual(error.errorDescription, "Request was cancelled")
     }
 
+    func testRedirectRefusedErrorDescription() {
+        let error = ClientError.redirectRefused(statusCode: 307, origin: "https://agent.example.com")
+        XCTAssertEqual(
+            error.errorDescription,
+            "Refused a 307 redirect from https://agent.example.com: "
+                + "redirects are not followed; configure the final URL instead"
+        )
+    }
+
     // MARK: - Equatable Tests
 
     func testInvalidURLEquality() {
@@ -61,6 +70,14 @@ final class ClientErrorTests: XCTestCase {
     func testHttpErrorEquality() {
         XCTAssertEqual(ClientError.httpError(statusCode: 404), ClientError.httpError(statusCode: 404))
         XCTAssertNotEqual(ClientError.httpError(statusCode: 404), ClientError.httpError(statusCode: 500))
+    }
+
+    func testRedirectRefusedEquality() {
+        let refused = ClientError.redirectRefused(statusCode: 307, origin: "https://agent.example.com")
+        XCTAssertEqual(refused, ClientError.redirectRefused(statusCode: 307, origin: "https://agent.example.com"))
+        XCTAssertNotEqual(refused, ClientError.redirectRefused(statusCode: 308, origin: "https://agent.example.com"))
+        XCTAssertNotEqual(refused, ClientError.redirectRefused(statusCode: 307, origin: "https://other.example.com"))
+        XCTAssertNotEqual(refused, ClientError.httpError(statusCode: 307))
     }
 
     func testStreamErrorEquality() {

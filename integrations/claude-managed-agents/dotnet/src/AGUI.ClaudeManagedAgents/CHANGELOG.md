@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.5 — 2026-12-21
+
+- The default Anthropic client follows no redirect, so the API key and the run input are not re-sent to a redirect target. A redirected request fails the run at once, and `OnError` gets the SDK's error for the 3xx status. An `AnthropicClient` you pass is used as it is.
+
+### Breaking changes
+
+- With the default client, an `ANTHROPIC_BASE_URL` that is reached through a redirect no longer works. Configure the final URL.
+
 ## 0.0.4 — 2026-10-21
 
 - Child result delivery now persists across initial runs and reloads.

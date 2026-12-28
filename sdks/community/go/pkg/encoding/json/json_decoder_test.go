@@ -119,10 +119,14 @@ func registeredEventTypes(t *testing.T) map[string]bool {
 		}
 		return true
 	})
+	file, err = parser.ParseFile(token.NewFileSet(), "../../core/events/factory.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	registry := make(map[string]bool)
 	ast.Inspect(file, func(node ast.Node) bool {
 		spec, ok := node.(*ast.ValueSpec)
-		if !ok || len(spec.Names) != 1 || spec.Names[0].Name != "validEventTypes" {
+		if !ok || len(spec.Names) != 1 || spec.Names[0].Name != "eventConstructors" {
 			return true
 		}
 		literal, ok := spec.Values[0].(*ast.CompositeLit)
