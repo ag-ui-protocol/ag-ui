@@ -458,11 +458,12 @@ class RunLifecycle implements EventSink {
         if (parentMessageId !== undefined) {
           this.toolCallParents.set(toolCallId, parentMessageId);
         }
-        if (
-          subagentRunId === undefined &&
-          !this.startedToolCalls.has(toolCallId)
-        ) {
-          this.startedToolCalls.set(toolCallId, toolCallName);
+        if (subagentRunId === undefined) {
+          // Providers can reuse an answered ID for a different tool in the next step.
+          const reused = this.answeredToolCalls.delete(toolCallId);
+          if (reused || !this.startedToolCalls.has(toolCallId)) {
+            this.startedToolCalls.set(toolCallId, toolCallName);
+          }
         }
         break;
       }
@@ -2918,6 +2919,12 @@ export class MastraAgent extends AbstractAgent {
       }
     };
 
+    // Keep deduplicating chunks until the result, even after TOOL_CALL_END.
+    const forgetAnsweredToolCall = (toolCallId: string) => {
+      streamedStarted.delete(toolCallId);
+      streamedEnded.delete(toolCallId);
+    };
+
     // Whether this stream has announced the native message id yet. Until it
     // has, the current id is the run's own fallback.
     let messageIdAnnounced = false;
@@ -2976,6 +2983,7 @@ export class MastraAgent extends AbstractAgent {
       deferredReplay = null;
       emitReplayedToolCall(toolCallId, toolName, args);
       callbacks.onToolResultPart?.({ toolCallId, result, modelOutput });
+      forgetAnsweredToolCall(toolCallId);
       const chunks = deferredChunks;
       deferredChunks = [];
       return chunks.some((chunk) => processChunk(chunk));
@@ -3707,6 +3715,7 @@ export class MastraAgent extends AbstractAgent {
             result: chunk.payload.result,
             modelOutput: readModelOutput(chunk.payload.providerMetadata),
           });
+          forgetAnsweredToolCall(chunk.payload.toolCallId);
           break;
         }
         case "tool-error": {

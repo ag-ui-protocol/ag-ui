@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A tool call that reuses an answered ID now gets its own start and end events. If the new call is a frontend tool, it stays in `pendingToolCallIds` until its own result arrives (#3599).
 - `getCapabilities()` now declares the adapter package version as `identity.metadata.adapterVersion`, so a host can tell which bridge release an app runs.
 
 ## 2.1.1 — 2026-12-08
