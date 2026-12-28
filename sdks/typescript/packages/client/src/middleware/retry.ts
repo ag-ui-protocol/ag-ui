@@ -1,4 +1,5 @@
 import { AbstractAgent } from "@/agent";
+import { abortControllerOf } from "@/agent/abort-controller";
 import { RunAgentInput, BaseEvent, EventType } from "@ag-ui/core";
 import { defer, Observable, Subscription, isObservable, timer, type SchedulerLike } from "rxjs";
 import { take } from "rxjs/operators";
@@ -236,11 +237,6 @@ function clampUnitInterval(value: number): number {
   return value;
 }
 
-function abortSignalOf(agent: AbstractAgent): AbortSignal | undefined {
-  const controller = agent.abortController;
-  return controller instanceof AbortController ? controller.signal : undefined;
-}
-
 function createAbortError(): Error {
   if (typeof DOMException !== "undefined") {
     return new DOMException("The operation was aborted.", "AbortError");
@@ -329,7 +325,7 @@ export class RetryMiddleware extends Middleware {
       let attemptSub: Subscription | undefined;
       let delaySub: Subscription | undefined;
       let delayAbort: AbortController | undefined;
-      const abortSignal = abortSignalOf(next);
+      const abortSignal = abortControllerOf(next)?.signal;
 
       const teardownDelay = () => {
         delaySub?.unsubscribe();

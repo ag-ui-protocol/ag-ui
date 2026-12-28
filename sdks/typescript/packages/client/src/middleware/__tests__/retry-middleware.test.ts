@@ -8,11 +8,13 @@ import {
 import { BaseEvent, EventType, RunAgentInput } from "@ag-ui/core";
 import {
   EMPTY,
+  NEVER,
   Observable,
   Subject,
   Subscription,
   of,
   queueScheduler,
+  throwError,
   type SchedulerLike,
 } from "rxjs";
 import { take } from "rxjs/operators";
@@ -173,10 +175,7 @@ describe("isRetryableError", () => {
       "a network code with an abort cause",
       () => Object.assign(new Error("connect"), { code: "ECONNRESET", cause: abortError() }),
     ],
-    [
-      "a 503 with an abort cause",
-      () => Object.assign(httpError(503), { cause: abortError() }),
-    ],
+    ["a 503 with an abort cause", () => Object.assign(httpError(503), { cause: abortError() })],
     [
       "a fetch-failed wrapper whose 503 cause has an abort cause",
       () =>
@@ -1000,5 +999,35 @@ describe("RetryMiddleware", () => {
     expect(onError).toHaveBeenCalledTimes(1);
     expect(onError.mock.calls[0][0]).toMatchObject({ name: "AbortError" });
     runA.unsubscribe();
+  });
+
+  it("lets a subclass keep its own private abortController", async () => {
+    // LangChainAgent declares this field privately. A public member with the
+    // same name on AbstractAgent would stop such a subclass from compiling.
+    class PrivateControllerAgent extends AbstractAgent {
+      private abortController?: AbortController = new AbortController();
+      attempts = 0;
+
+      override abortRun() {
+        this.abortController?.abort();
+      }
+
+      run(): Observable<BaseEvent> {
+        this.attempts++;
+        return throwError(() => new TypeError("fetch failed"));
+      }
+    }
+
+    const onRetry = vi.fn();
+    const agent = new PrivateControllerAgent();
+    agent.use(new RetryMiddleware({ jitter: false, sleep: () => NEVER, onRetry }));
+    const onError = vi.fn();
+    const run = agent.runAgent({}, { onRunFailed: onError }).catch(() => {});
+    await vi.waitFor(() => expect(onRetry).toHaveBeenCalledTimes(1));
+
+    agent.abortRun();
+    await run;
+
+    expect(agent.attempts).toBe(1);
   });
 });
