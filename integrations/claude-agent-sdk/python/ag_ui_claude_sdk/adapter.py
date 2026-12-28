@@ -148,6 +148,11 @@ class ClaudeAgentAdapter:
         # We discard each task from the set when it completes. (Item 7)
         self._pending_tasks: set = set()
 
+    @property
+    def run_guidance_enabled(self) -> bool:
+        """Whether this adapter consumes per-run guidance."""
+        return self._run_guidance
+
     def _spawn_cleanup_task(self, coro) -> "asyncio.Task":
         """Schedule a fire-and-forget cleanup coroutine, retaining a strong
         reference until it completes so it cannot be GC'd mid-flight."""
