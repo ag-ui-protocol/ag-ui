@@ -1,14 +1,13 @@
 # Changelog
 
-## 1.0.9 — 2026-12-26
+## 1.0.9 — 2026-12-28
 
-- Zod validation of `RunAgentInput` lists now stops at the first invalid item instead of reporting one issue per item.
-- The Strands endpoint now lists at most ten issues in its 400 reply.
-- Accepted input and exported types are unchanged.
+- `RunAgentInputSchema` now stops at the first invalid item in each array, including nested tool calls and content parts.
+- Zod still reports the failing index in the issue path. Valid inputs and exported types are unchanged.
 
 ### Breaking changes
 
-- Validation error output changed: fewer issues are reported for invalid input lists. Re-verify any code that parses or counts validation issues.
+- If you display Zod issues by array index, revalidate after each correction. One item can produce several issues, and later items in that array are skipped.
 
 ## 1.0.8 — 2026-12-24
 

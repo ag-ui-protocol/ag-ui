@@ -1,14 +1,13 @@
 # Changelog
 
-## 1.0.1 — 2026-12-26
+## 1.0.1 — 2026-12-28
 
-- Validation of lists inside `RunAgentInput` (messages, tools, context, resume, tool calls, content parts) now reports the first invalid item instead of one error per item.
-- Valid input, serialized output, and the JSON schema are unchanged.
-- Lists added to the schema later inherit the same validation behavior.
+- Pydantic now stops at the first invalid item in each `RunAgentInput` list, including nested tool calls and content parts.
+- Valid inputs still serialize as before. Errors retain the index of the first invalid item in each list.
 
 ### Breaking changes
 
-- Error output for invalid lists changed: a single first-item error is reported instead of per-item errors. Re-verify code that parses validation error details.
+- If you use `ValidationError.errors()` to highlight invalid items, validate again after each correction to surface the next error in that list.
 
 ## 1.0.0 — 2026-09-17
 

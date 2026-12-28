@@ -1,8 +1,8 @@
 # Changelog
 
-## 1.0.9 — 2026-12-26
+## 1.0.9 — 2026-12-28
 
-- Maintenance release; no consumer-facing changes identified.
+- Updates `@ag-ui/core` and `@ag-ui/proto` to 1.0.9. The encoder implementation is unchanged.
 
 ### Breaking changes
 
