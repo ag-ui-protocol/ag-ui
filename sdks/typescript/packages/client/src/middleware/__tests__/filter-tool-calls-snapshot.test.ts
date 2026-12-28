@@ -489,6 +489,34 @@ describe("FilterToolCallsMiddleware - MESSAGES_SNAPSHOT", () => {
     expect(snapshot.messages.map((message) => message.id)).toEqual(["assistant-1", "user-2"]);
   });
 
+  it.each([
+    ["weather", "secret_tool"],
+    ["secret_tool", "weather"],
+  ])("omits an ambiguous same-turn result for %s then %s", async (first, second) => {
+    const middleware = new FilterToolCallsMiddleware({ disallowedToolCalls: ["secret_tool"] });
+    const call = (name: string) => ({
+      id: "call_0",
+      type: "function" as const,
+      function: { name, arguments: "{}" },
+    });
+    const snapshot: MessagesSnapshotEvent = {
+      type: EventType.MESSAGES_SNAPSHOT,
+      messages: [
+        { id: "a1", role: "assistant", toolCalls: [call(first)] },
+        { id: "a2", role: "assistant", toolCalls: [call(second)] },
+        { id: "r", role: "tool", toolCallId: "call_0", content: "unassigned" },
+      ],
+    };
+    const events = (await middleware
+      .run(makeInput(), new SnapshotAgent([snapshot]))
+      .pipe(toArray())
+      .toPromise()) as BaseEvent[];
+
+    expect((events[0] as MessagesSnapshotEvent).messages).toEqual([
+      { id: first === "weather" ? "a1" : "a2", role: "assistant", toolCalls: [call("weather")] },
+    ]);
+  });
+
   it("prefers an exact result-message-ID match over the call immediately before the result", async () => {
     const middleware = new FilterToolCallsMiddleware({
       disallowedToolCalls: ["secret_tool"],
@@ -553,6 +581,62 @@ describe("FilterToolCallsMiddleware - MESSAGES_SNAPSHOT", () => {
     expect(serialized).toContain("weather");
     expect(serialized).toContain("sunny");
   });
+
+  it.each([
+    ["weather", "secret_tool"],
+    ["secret_tool", "weather"],
+  ])(
+    "keeps known results and filters an unmatched replay after %s then %s",
+    async (older, newer) => {
+      const middleware = new FilterToolCallsMiddleware({ disallowedToolCalls: ["secret_tool"] });
+      const pair = (id: string, name: string) => [
+        {
+          id,
+          role: "assistant" as const,
+          toolCalls: [
+            { id: "call_0", type: "function" as const, function: { name, arguments: "{}" } },
+          ],
+        },
+        { id: "r-" + id, role: "tool" as const, toolCallId: "call_0", content: name + " result" },
+      ];
+      const snapshot: MessagesSnapshotEvent = {
+        type: EventType.MESSAGES_SNAPSHOT,
+        messages: [
+          ...pair("a1", older),
+          { id: "u", role: "user", content: "next" },
+          ...pair("a2", newer),
+        ],
+      };
+      const result = (messageId: string, content: string) =>
+        ({
+          type: EventType.TOOL_CALL_RESULT,
+          toolCallId: "call_0",
+          messageId,
+          content,
+        }) as BaseEvent;
+      const known = result(older === "weather" ? "r-a1" : "r-a2", "weather result");
+      const events = (await middleware
+        .run(
+          makeInput(),
+          new SnapshotAgent([
+            {
+              type: EventType.TOOL_CALL_START,
+              toolCallId: "call_0",
+              parentMessageId: "a2",
+              toolCallName: newer,
+            } as BaseEvent,
+            { type: EventType.TOOL_CALL_END, toolCallId: "call_0" } as BaseEvent,
+            snapshot,
+            result("fresh-id", "secret_tool result"),
+            known,
+          ]),
+        )
+        .pipe(toArray())
+        .toPromise()) as BaseEvent[];
+
+      expect(events.filter((event) => event.type === EventType.TOOL_CALL_RESULT)).toEqual([known]);
+    },
+  );
 
   it("keeps an occurrence blocked after a snapshot renames it to a disallowed tool and back", async () => {
     const middleware = new FilterToolCallsMiddleware({
@@ -793,4 +877,31 @@ describe("FilterToolCallsMiddleware - MESSAGES_SNAPSHOT", () => {
       );
     },
   );
+
+  it.each([
+    ["weather", "secret_tool"],
+    ["secret_tool", "weather"],
+  ])("matches ordered results for %s then %s under one parent", async (first, second) => {
+    const middleware = new FilterToolCallsMiddleware({ disallowedToolCalls: ["secret_tool"] });
+    const call = (toolCallName: string): BaseEvent[] => [
+      {
+        type: EventType.TOOL_CALL_START,
+        toolCallId: "call_0",
+        parentMessageId: "assistant-1",
+        toolCallName,
+      } as BaseEvent,
+      { type: EventType.TOOL_CALL_END, toolCallId: "call_0" } as BaseEvent,
+    ];
+    const result = (messageId: string, content: string) =>
+      ({ type: EventType.TOOL_CALL_RESULT, toolCallId: "call_0", messageId, content }) as BaseEvent;
+    const results = [result("r1", "first"), result("r2", "second")];
+    const events = (await middleware
+      .run(makeInput(), new SnapshotAgent([...call(first), ...call(second), ...results]))
+      .pipe(toArray())
+      .toPromise()) as BaseEvent[];
+
+    expect(events.filter((event) => event.type === EventType.TOOL_CALL_RESULT)).toEqual([
+      first === "weather" ? results[0] : results[1],
+    ]);
+  });
 });

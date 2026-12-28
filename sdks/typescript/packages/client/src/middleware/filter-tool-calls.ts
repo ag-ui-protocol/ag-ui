@@ -175,29 +175,55 @@ export class FilterToolCallsMiddleware extends Middleware {
           }
 
           // Handle TOOL_CALL_RESULT events. An exact result-message-ID
-          // match wins first. Otherwise the result answers the most recent
-          // streamed occurrence still awaiting one: an older unanswered
-          // call — whether it only a snapshot has mentioned, or it streamed
-          // in an earlier turn and never returned — must not claim the new
-          // call's result (which would expose a blocked result, or drop an
-          // allowed one, depending on the tool order — and would make the
-          // filtered history depend on whether the result or the next
-          // snapshot arrives first). Only when no streamed call is awaiting
-          // a result does the earliest unanswered occurrence take it. The
-          // occurrence is kept, not forgotten: a later snapshot in the same
-          // run must still recognise the blocked call even if it renames it.
+          // match wins first. Otherwise the result answers a streamed
+          // occurrence still awaiting one: an older unanswered call —
+          // whether it only a snapshot has mentioned, or it streamed in an
+          // earlier turn and never returned — must not claim the new call's
+          // result (which would expose a blocked result, or drop an allowed
+          // one, depending on the tool order — and would make the filtered
+          // history depend on whether the result or the next snapshot
+          // arrives first). Among streamed calls awaiting a result, the
+          // most recent call's parent batch goes first, but within one
+          // known parent the calls are answered in call order: two calls
+          // under one assistant message both end before their results
+          // arrive in order, so newest-first would hand the first result
+          // to the second call. Only when no streamed call is awaiting a
+          // result does the earliest unanswered occurrence take it. If
+          // every occurrence is already answered and their filter
+          // decisions conflict, an unmatched result is a replay whose
+          // owner cannot be told from insertion order (a snapshot may
+          // have appended an older call after the streamed one), so it is
+          // dropped rather than assigned; an exact match above still
+          // passes. The occurrence is kept, not forgotten: a later
+          // snapshot in the same run must still recognise the blocked
+          // call even if it renames it.
           if (event.type === EventType.TOOL_CALL_RESULT) {
             const toolCallResultEvent = event as ToolCallResultEvent;
             const occurrences = occurrencesById.get(toolCallResultEvent.toolCallId) ?? [];
-            const occurrence =
-              occurrences.find(
-                (candidate) => candidate.resultMessageId === toolCallResultEvent.messageId,
-              ) ??
-              [...occurrences]
-                .reverse()
-                .find((candidate) => candidate.streamed && !candidate.resultSeen) ??
-              occurrences.find((candidate) => !candidate.resultSeen) ??
-              occurrences[occurrences.length - 1];
+            const exact = occurrences.find(
+              (candidate) => candidate.resultMessageId === toolCallResultEvent.messageId,
+            );
+            const pendingStreamed = occurrences.filter(
+              (candidate) => candidate.streamed && !candidate.resultSeen,
+            );
+            const newestStreamed = pendingStreamed[pendingStreamed.length - 1];
+            const streamed =
+              newestStreamed?.parentMessageId !== undefined
+                ? pendingStreamed.find(
+                    (candidate) => candidate.parentMessageId === newestStreamed.parentMessageId,
+                  )
+                : newestStreamed;
+            const pending = occurrences.find((candidate) => !candidate.resultSeen);
+            if (
+              !exact &&
+              !streamed &&
+              !pending &&
+              occurrences.some((candidate) => candidate.blocked) &&
+              occurrences.some((candidate) => !candidate.blocked)
+            ) {
+              return null;
+            }
+            const occurrence = exact ?? streamed ?? pending ?? occurrences[occurrences.length - 1];
             if (occurrence) {
               occurrence.resultSeen = true;
               occurrence.resultMessageId ??= toolCallResultEvent.messageId;
@@ -227,10 +253,15 @@ export class FilterToolCallsMiddleware extends Middleware {
    * replaying the snapshot, or a TOOL_CALL_RESULT streamed after it, keeps
    * the same decision; a snapshot that renames an occurrence to a filtered
    * tool blocks that occurrence from then on. Tool-result messages are
-   * matched by result message ID first, then — when the current turn holds
-   * exactly one unanswered same-ID call before the result — to that call
-   * (an earlier turn's unanswered call must not claim a later turn's
-   * result), else in order to the same-ID calls in the snapshot.
+   * matched by result message ID first, then to the current turn's
+   * unanswered same-ID calls before the result (an earlier turn's
+   * unanswered call must not claim a later turn's result), else in order
+   * to the same-ID calls in the snapshot. When the current turn holds
+   * several unanswered same-ID calls whose filter decisions conflict and
+   * the unmatched results do not cover them one-for-one, a result's owner
+   * is ambiguous: the allowed call is kept but the result is omitted,
+   * since assigning it in order would expose it whenever the allowed
+   * call happens to come first.
    * Stripping an earlier blocked occurrence never re-blocks a later allowed
    * occurrence of the same ID that is still streaming. A snapshot with
    * nothing to strip is returned as-is, by reference.
@@ -360,20 +391,27 @@ export class FilterToolCallsMiddleware extends Middleware {
     }
 
     const strippedResults = new Set<Message>();
+    // Turns (by user-boundary index and tool call ID) where an unmatched
+    // result was already omitted as ambiguous: later unmatched results in
+    // the same turn stay omitted instead of becoming assignable once the
+    // remaining count happens to line up.
+    const ambiguousTurns = new Set<string>();
     event.messages.forEach((message, messageIndex) => {
       if (message.role !== "tool") {
         return;
       }
       const ledger = occurrencesById.get(message.toolCallId) ?? [];
       const calls = callsById.get(message.toolCallId) ?? [];
-      // Exact result-message-ID match first. Otherwise, if the current
-      // turn (since the last user message) holds exactly one unanswered
-      // same-ID call before this result, the result is that call's: an
-      // earlier turn's unanswered call must not claim it, which would keep
-      // a blocked call's result or strip an allowed one. Anything more
-      // ambiguous falls back to in-order matching rather than guessing
-      // about out-of-order results, and then to the earliest occurrence
-      // still awaiting a result.
+      // Exact result-message-ID match first. Otherwise the result belongs
+      // to the current turn's unanswered same-ID calls before it, in
+      // order: an earlier turn's unanswered call must not claim it, which
+      // would keep a blocked call's result or strip an allowed one. But
+      // when those calls disagree on filtering and the unmatched results
+      // in the snapshot do not cover them one-for-one, the owner is
+      // ambiguous and the result is omitted (an allowed result can be
+      // omitted too — the accepted trade-off). Anything else falls back
+      // to in-order matching, then to the earliest occurrence still
+      // awaiting a result.
       const byMessageId = ledger.find((candidate) => candidate.resultMessageId === message.id);
       let call: SnapshotCall | undefined;
       if (byMessageId) {
@@ -392,10 +430,50 @@ export class FilterToolCallsMiddleware extends Middleware {
             candidate.messageIndex > turnStart &&
             candidate.messageIndex < messageIndex,
         );
+        // Calls already claimed by an exact result ID are not candidates
+        // for an unmatched result, and exact-matched results do not count
+        // towards covering the candidates one-for-one.
+        const candidates = unansweredInTurn.filter(
+          (candidate) => candidate.occurrence.resultMessageId === undefined,
+        );
+        const knownResultIds = new Set(
+          ledger
+            .map((candidate) => candidate.resultMessageId)
+            .filter((resultId) => resultId !== undefined),
+        );
+        let turnEnd = event.messages.length;
+        for (let index = messageIndex + 1; index < event.messages.length; index++) {
+          if (event.messages[index].role === "user") {
+            turnEnd = index;
+            break;
+          }
+        }
+        const unmatchedResults = event.messages.filter(
+          (candidate, index) =>
+            index >= messageIndex &&
+            index < turnEnd &&
+            candidate.role === "tool" &&
+            candidate.toolCallId === message.toolCallId &&
+            !knownResultIds.has(candidate.id),
+        ).length;
+        const decisionPool = candidates.length > 0 ? candidates : unansweredInTurn;
+        const conflicting =
+          decisionPool.some((candidate) => candidate.blocked) &&
+          decisionPool.some((candidate) => !candidate.blocked);
+        const turnKey = `${turnStart}:${message.toolCallId}`;
+        if (
+          unansweredInTurn.length > 0 &&
+          conflicting &&
+          (ambiguousTurns.has(turnKey) || unmatchedResults !== candidates.length)
+        ) {
+          ambiguousTurns.add(turnKey);
+          strippedResults.add(message);
+          return;
+        }
         call =
-          unansweredInTurn.length === 1
-            ? unansweredInTurn[0]
-            : calls.find((candidate) => !candidate.resultAssigned);
+          candidates[0] ??
+          unansweredInTurn[0] ??
+          calls.find((candidate) => !candidate.resultAssigned);
       }
       const occurrence =
         byMessageId ??
