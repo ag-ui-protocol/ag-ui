@@ -10,6 +10,7 @@ import {
   ToolCallArgsEvent,
   ToolCallEndEvent,
   ToolCallResultEvent,
+  ToolCall,
 } from "@ag-ui/core";
 import { defer, Observable } from "rxjs";
 import { filter, map } from "rxjs/operators";
@@ -17,6 +18,22 @@ import { filter, map } from "rxjs/operators";
 type FilterToolCallsConfig =
   | { allowedToolCalls: string[]; disallowedToolCalls?: never }
   | { disallowedToolCalls: string[]; allowedToolCalls?: never };
+
+/**
+ * One occurrence of a tool call ID. Providers may reuse an ID across turns
+ * (e.g. `call_0` for every call), so the filter decision cannot be keyed by
+ * ID alone: an earlier blocked `call_0` and a later allowed `call_0` are two
+ * occurrences, and each keeps its own decision through completion and
+ * through any snapshot that restates the history.
+ */
+interface ToolCallOccurrence {
+  blocked: boolean;
+  /** Assistant message that issued the call, when known. */
+  parentMessageId?: string;
+  /** Tool-result message that answered the call, when known. */
+  resultMessageId?: string;
+  resultSeen: boolean;
+}
 
 export class FilterToolCallsMiddleware extends Middleware {
   private readonly allowedTools?: Set<string>;
@@ -42,29 +59,38 @@ export class FilterToolCallsMiddleware extends Middleware {
   }
 
   /**
-   * One middleware instance serves every run, so the set of blocked IDs cannot live on it.
+   * One middleware instance serves every run, so the occurrence ledger cannot live on it.
    *
    * A stalled run whose subscription is still open is the case that makes this concrete: with the
-   * set on the instance, the next run starting wipes the IDs that were still filtering the stalled
-   * run's events, and its `TOOL_CALL_ARGS`, `TOOL_CALL_END` and `TOOL_CALL_RESULT` start coming
-   * through for a tool the caller disallowed. Clearing at the end of a run has the same problem
-   * from the other direction.
+   * ledger on the instance, the next run starting wipes the occurrences that were still filtering
+   * the stalled run's events, and its `TOOL_CALL_ARGS`, `TOOL_CALL_END` and `TOOL_CALL_RESULT`
+   * start coming through for a tool the caller disallowed. Clearing at the end of a run has the
+   * same problem from the other direction.
    *
-   * `defer` gives each subscription its own set, and `RUN_STARTED` resets it, which is what covers
-   * two runs arriving down one subscription: `run()` is called once there, so anything keyed to the
-   * call rather than to the event never fires for the second run.
+   * `defer` gives each subscription its own ledger, and `RUN_STARTED` resets it, which is what
+   * covers two runs arriving down one subscription: `run()` is called once there, so anything
+   * keyed to the call rather than to the event never fires for the second run.
    */
   run(input: RunAgentInput, next: AbstractAgent): Observable<BaseEvent> {
     return defer(() => {
-      const blockedToolCallIds = new Set<string>();
+      const occurrencesById = new Map<string, ToolCallOccurrence[]>();
+      const occurrencesFor = (toolCallId: string): ToolCallOccurrence[] => {
+        let occurrences = occurrencesById.get(toolCallId);
+        if (!occurrences) {
+          occurrences = [];
+          occurrencesById.set(toolCallId, occurrences);
+        }
+        return occurrences;
+      };
 
       // Use runNext which already includes transformChunks
       return this.runNext(input, next).pipe(
         map((event): BaseEvent | null => {
-          // A run boundary invalidates any IDs left over from a run that was interrupted before
-          // its TOOL_CALL_RESULT arrived, and stops a reused tool call ID being shadowed by one.
+          // A run boundary invalidates any occurrences left over from a run that was interrupted
+          // before its TOOL_CALL_RESULT arrived, and stops a reused tool call ID being shadowed
+          // by one.
           if (event.type === EventType.RUN_STARTED) {
-            blockedToolCallIds.clear();
+            occurrencesById.clear();
             return event;
           }
 
@@ -73,50 +99,58 @@ export class FilterToolCallsMiddleware extends Middleware {
           // arguments and tool-result message included — unless the snapshot
           // is rewritten the same way.
           if (event.type === EventType.MESSAGES_SNAPSHOT) {
-            return this.filterSnapshot(event as MessagesSnapshotEvent, blockedToolCallIds);
+            return this.filterSnapshot(event as MessagesSnapshotEvent, occurrencesById);
           }
 
-          // Handle TOOL_CALL_START events
+          // Handle TOOL_CALL_START events. A fresh START is a new occurrence
+          // of the ID: an allowed call reusing an ID blocked earlier in the
+          // run must not lose its ARGS/END/RESULT, and the earlier blocked
+          // occurrence stays blocked for snapshots that restate it.
           if (event.type === EventType.TOOL_CALL_START) {
             const toolCallStartEvent = event as ToolCallStartEvent;
-            const shouldFilter = this.shouldFilterTool(toolCallStartEvent.toolCallName);
-
-            if (shouldFilter) {
-              // Track this tool call ID as blocked
-              blockedToolCallIds.add(toolCallStartEvent.toolCallId);
-              return null; // Filter out this event
-            }
-
-            // A fresh START redefines the ID: an allowed call reusing an ID
-            // blocked earlier in the run must not lose its ARGS/END/RESULT.
-            blockedToolCallIds.delete(toolCallStartEvent.toolCallId);
-            return event; // Allow this event
+            const blocked = this.shouldFilterTool(toolCallStartEvent.toolCallName);
+            occurrencesFor(toolCallStartEvent.toolCallId).push({
+              blocked,
+              parentMessageId: toolCallStartEvent.parentMessageId,
+              resultSeen: false,
+            });
+            return blocked ? null : event;
           }
 
-          // Handle TOOL_CALL_ARGS events
+          // ARGS/END belong to the most recent occurrence of the ID.
           if (event.type === EventType.TOOL_CALL_ARGS) {
             const toolCallArgsEvent = event as ToolCallArgsEvent;
-            return blockedToolCallIds.has(toolCallArgsEvent.toolCallId) ? null : event;
+            const occurrences = occurrencesById.get(toolCallArgsEvent.toolCallId);
+            const current = occurrences?.[occurrences.length - 1];
+            return current?.blocked ? null : event;
           }
 
-          // Handle TOOL_CALL_END events
           if (event.type === EventType.TOOL_CALL_END) {
             const toolCallEndEvent = event as ToolCallEndEvent;
-            return blockedToolCallIds.has(toolCallEndEvent.toolCallId) ? null : event;
+            const occurrences = occurrencesById.get(toolCallEndEvent.toolCallId);
+            const current = occurrences?.[occurrences.length - 1];
+            return current?.blocked ? null : event;
           }
 
-          // Handle TOOL_CALL_RESULT events
+          // Handle TOOL_CALL_RESULT events. The result answers the earliest
+          // occurrence still awaiting one (or the occurrence whose result
+          // message this is). The occurrence is kept, not forgotten: a later
+          // snapshot in the same run must still recognise the blocked call
+          // even if it renames it.
           if (event.type === EventType.TOOL_CALL_RESULT) {
             const toolCallResultEvent = event as ToolCallResultEvent;
-            const isBlocked = blockedToolCallIds.has(toolCallResultEvent.toolCallId);
-
-            if (isBlocked) {
-              // Clean up the blocked ID after the last event
-              blockedToolCallIds.delete(toolCallResultEvent.toolCallId);
-              return null;
+            const occurrences = occurrencesById.get(toolCallResultEvent.toolCallId) ?? [];
+            const occurrence =
+              occurrences.find(
+                (candidate) => candidate.resultMessageId === toolCallResultEvent.messageId,
+              ) ??
+              occurrences.find((candidate) => !candidate.resultSeen) ??
+              occurrences[occurrences.length - 1];
+            if (occurrence) {
+              occurrence.resultSeen = true;
+              occurrence.resultMessageId ??= toolCallResultEvent.messageId;
             }
-
-            return event;
+            return occurrence?.blocked ? null : event;
           }
 
           // Allow all other events through
@@ -128,59 +162,172 @@ export class FilterToolCallsMiddleware extends Middleware {
   }
 
   /**
-   * Rewrite a snapshot without the tool calls this middleware filters: calls
-   * whose name is filtered, calls already blocked earlier in the run (by ID,
-   * whatever name the snapshot spells), and the tool-result messages that
-   * answer them. Stripped IDs join the blocked set, so a TOOL_CALL_RESULT
-   * streamed after the snapshot stays filtered. A snapshot with nothing to
-   * strip is returned as-is, by reference.
+   * Rewrite a snapshot without the tool calls this middleware filters.
+   *
+   * Each call in the snapshot is one occurrence of its ID, matched to the
+   * occurrence ledger by, in order: the assistant message that issued it
+   * (`parentMessageId` from its streamed START, or the message ID recorded
+   * from an earlier snapshot), its position among same-ID calls when the
+   * snapshot restates several of them, and finally its name — an allowed
+   * name with only a blocked occurrence on record is that blocked call
+   * renamed, while an allowed name with an allowed occurrence on record is
+   * the allowed reuse. Calls first seen in a snapshot join the ledger, so
+   * replaying the snapshot, or a TOOL_CALL_RESULT streamed after it, keeps
+   * the same decision. Tool-result messages are matched the same way: by
+   * result message ID, else in order to the same-ID calls in the snapshot.
+   * Stripping an earlier blocked occurrence never re-blocks a later allowed
+   * occurrence of the same ID that is still streaming. A snapshot with
+   * nothing to strip is returned as-is, by reference.
    */
   private filterSnapshot(
     event: MessagesSnapshotEvent,
-    blockedToolCallIds: Set<string>,
+    occurrencesById: Map<string, ToolCallOccurrence[]>,
   ): MessagesSnapshotEvent {
     if (!Array.isArray(event.messages)) {
       return event;
     }
 
+    interface SnapshotCall {
+      message: Message;
+      toolCall: ToolCall;
+      blocked: boolean;
+      occurrence: ToolCallOccurrence;
+      resultAssigned: boolean;
+    }
+
     // Collect first, rewrite second: a tool-result message can precede the
     // assistant message that issued its call, and it must still be dropped.
-    const strippedIds = new Set<string>();
+    const callsById = new Map<string, SnapshotCall[]>();
     for (const message of event.messages) {
       if (message.role !== "assistant" || !Array.isArray(message.toolCalls)) {
         continue;
       }
       for (const toolCall of message.toolCalls) {
-        const name = toolCall?.function?.name;
-        if (
-          toolCall &&
-          (blockedToolCallIds.has(toolCall.id) ||
-            (typeof name === "string" && this.shouldFilterTool(name)))
-        ) {
-          strippedIds.add(toolCall.id);
+        if (!toolCall) {
+          continue;
+        }
+        const calls = callsById.get(toolCall.id) ?? [];
+        calls.push({
+          message,
+          toolCall,
+          blocked: false,
+          // Placeholder, replaced by classification below.
+          occurrence: { blocked: false, resultSeen: false },
+          resultAssigned: false,
+        });
+        callsById.set(toolCall.id, calls);
+      }
+    }
+
+    const strippedToolCalls = new Set<SnapshotCall["toolCall"]>();
+    for (const [toolCallId, calls] of callsById) {
+      const ledger = occurrencesById.get(toolCallId) ?? [];
+      occurrencesById.set(toolCallId, ledger);
+      const matched = new Set<ToolCallOccurrence>();
+      const nameFiltered = (call: SnapshotCall) => {
+        const name = call.toolCall.function?.name;
+        return typeof name === "string" && this.shouldFilterTool(name);
+      };
+      const assign = (call: SnapshotCall, occurrence: ToolCallOccurrence) => {
+        matched.add(occurrence);
+        call.occurrence = occurrence;
+        call.blocked = occurrence.blocked || nameFiltered(call);
+        occurrence.parentMessageId ??= call.message.id;
+      };
+
+      // 1. The assistant message that issued the call.
+      for (const call of calls) {
+        const occurrence = ledger.find(
+          (candidate) => !matched.has(candidate) && candidate.parentMessageId === call.message.id,
+        );
+        if (occurrence) {
+          assign(call, occurrence);
+        }
+      }
+      // 2. Position among same-ID calls, when the snapshot restates several:
+      //    history order is the only signal left if a blocked call was
+      //    renamed to an allowed name.
+      if (calls.length >= 2) {
+        calls.forEach((call, index) => {
+          const occurrence = ledger[index];
+          if (!matched.has(call.occurrence) && occurrence && !matched.has(occurrence)) {
+            assign(call, occurrence);
+          }
+        });
+      }
+      // 3. Name, against whatever occurrences remain unmatched.
+      for (const call of calls) {
+        if (matched.has(call.occurrence)) {
+          continue;
+        }
+        const unmatched = ledger.filter((candidate) => !matched.has(candidate));
+        const occurrence = nameFiltered(call)
+          ? unmatched.find((candidate) => candidate.blocked)
+          : (unmatched.find((candidate) => !candidate.blocked) ??
+            unmatched.find((candidate) => candidate.blocked));
+        if (occurrence) {
+          assign(call, occurrence);
+        } else {
+          // First seen in this snapshot: record it so replays and a later
+          // streamed result keep the same decision.
+          const fresh: ToolCallOccurrence = {
+            blocked: nameFiltered(call),
+            parentMessageId: call.message.id,
+            resultSeen: false,
+          };
+          ledger.push(fresh);
+          assign(call, fresh);
+        }
+      }
+
+      for (const call of calls) {
+        if (call.blocked) {
+          strippedToolCalls.add(call.toolCall);
         }
       }
     }
 
-    const isStrippedResult = (message: Message) =>
-      message.role === "tool" &&
-      (blockedToolCallIds.has(message.toolCallId) || strippedIds.has(message.toolCallId));
-
-    if (strippedIds.size === 0 && !event.messages.some(isStrippedResult)) {
-      return event;
+    const strippedResults = new Set<Message>();
+    for (const message of event.messages) {
+      if (message.role !== "tool") {
+        continue;
+      }
+      const ledger = occurrencesById.get(message.toolCallId) ?? [];
+      const calls = callsById.get(message.toolCallId) ?? [];
+      // By result message ID, else in order to the same-ID snapshot calls,
+      // else to the earliest occurrence still awaiting a result.
+      const byMessageId = ledger.find((candidate) => candidate.resultMessageId === message.id);
+      const call = byMessageId
+        ? calls.find((candidate) => candidate.occurrence === byMessageId)
+        : calls.find((candidate) => !candidate.resultAssigned);
+      const occurrence =
+        byMessageId ??
+        call?.occurrence ??
+        ledger.find((candidate) => !candidate.resultSeen) ??
+        ledger[ledger.length - 1];
+      if (call) {
+        call.resultAssigned = true;
+      }
+      if (occurrence) {
+        occurrence.resultSeen = true;
+        occurrence.resultMessageId ??= message.id;
+        if (occurrence.blocked || call?.blocked) {
+          strippedResults.add(message);
+        }
+      }
     }
 
-    for (const id of strippedIds) {
-      blockedToolCallIds.add(id);
+    if (strippedToolCalls.size === 0 && strippedResults.size === 0) {
+      return event;
     }
 
     const messages: Message[] = [];
     for (const message of event.messages) {
-      if (isStrippedResult(message)) {
+      if (strippedResults.has(message)) {
         continue;
       }
       if (message.role === "assistant" && Array.isArray(message.toolCalls)) {
-        const toolCalls = message.toolCalls.filter((toolCall) => !strippedIds.has(toolCall?.id));
+        const toolCalls = message.toolCalls.filter((toolCall) => !strippedToolCalls.has(toolCall));
         if (toolCalls.length !== message.toolCalls.length) {
           // An assistant message that only carried filtered calls (and no
           // content of its own) would render as an empty shell; the streamed
