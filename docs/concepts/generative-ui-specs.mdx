@@ -7,16 +7,16 @@ description: "Understanding AG-UI's relationship with generative UI specificatio
 
 Several recently released specs have enabled agents to return generative UI, increasing the power and flexibility of the Agent&lt;-&gt;User conversation.
 
-A2UI, MCP-UI, and Open-JSON-UI are all **generative UI specifications.** Generative UIs allow agents to respond to users not only with text but also with dynamic UI components.
+A2UI, MCP-UI, Open-JSON-UI, and MDMA are all **generative UI specifications.** Generative UIs allow agents to respond to users not only with text but also with dynamic UI components.
 
 | **Specification** | **Origin / Maintainer** | **Purpose** |
 | --- | --- | --- |
 | **A2UI** | Google | A declarative, LLM-friendly Generative UI spec. JSONL-based and streaming, designed for platform-agnostic rendering. |
 | **Open-JSON-UI** | OpenAI | An open standardization of OpenAI's internal declarative Generative UI schema. |
 | **MCP-UI** | Microsoft + Shopify | A fully open, iframe-based Generative UI standard extending MCP for user-facing experiences. |
-| **[MDMA](https://github.com/MobileReality/mdma)** | Mobile Reality | A Markdown-based, LLM-friendly Generative UI format where interactive components are declared in fenced `mdma` code blocks. Integrates with AG-UI via the community `@mobile-reality/mdma-agui` adapter. |
+| **[MDMA](https://github.com/MobileReality/mdma)** | Mobile Reality | A Markdown-based, LLM-friendly Generative UI format where interactive components are declared in fenced `mdma` code blocks. Connects to AG-UI through the community [`@mobile-reality/mdma-agui`](https://github.com/MobileReality/mdma/tree/main/packages/agui) adapter. |
 
 Despite the naming similarities, **AG-UI is not a generative UI specification** — it's a **User Interaction protocol** that provides the **bi-directional runtime connection** between the agent and the application.
 
-AG-UI natively supports all of the above generative UI specs and allows developers to define **their own custom generative UI standards** as well.
+AG-UI natively supports A2UI, MCP-UI, and Open-JSON-UI, and allows developers to define **their own custom generative UI standards** as well. MDMA connects through its community-maintained adapter.
 
