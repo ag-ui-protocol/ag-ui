@@ -607,4 +607,144 @@ describe("FilterToolCallsMiddleware - MESSAGES_SNAPSHOT", () => {
 
     expect(events[0]).toBe(original);
   });
+
+  it.each([
+    { older: "weather", newer: "secret_tool", resultContent: "secret result", resultKept: false },
+    { older: "secret_tool", newer: "weather", resultContent: "sunny", resultKept: true },
+  ])(
+    "gives the same filtered history whether the live result for $newer arrives before or after the snapshot (older unanswered $older)",
+    async ({ older, newer, resultContent, resultKept }) => {
+      const olderCall = {
+        id: "assistant-1",
+        role: "assistant",
+        toolCalls: [
+          {
+            id: "call_0",
+            type: "function",
+            function: { name: older, arguments: '{"token":"hunter2"}' },
+          },
+        ],
+      };
+      const userTurn = { id: "user-2", role: "user", content: "next" };
+      const newerCall = {
+        id: "assistant-2",
+        role: "assistant",
+        toolCalls: [
+          {
+            id: "call_0",
+            type: "function",
+            function: { name: newer, arguments: '{"token":"hunter2"}' },
+          },
+        ],
+      };
+      const resultMessage = {
+        id: "tool-2",
+        role: "tool",
+        toolCallId: "call_0",
+        content: resultContent,
+      };
+      const runScenario = async (resultBeforeSnapshot: boolean) => {
+        const middleware = new FilterToolCallsMiddleware({
+          disallowedToolCalls: ["secret_tool"],
+        });
+        const resultEvent = {
+          type: EventType.TOOL_CALL_RESULT,
+          messageId: "tool-2",
+          toolCallId: "call_0",
+          content: resultContent,
+        } as BaseEvent;
+        const finalSnapshot = {
+          type: EventType.MESSAGES_SNAPSHOT,
+          messages: [olderCall, userTurn, newerCall, resultMessage],
+        } as MessagesSnapshotEvent;
+        return (await middleware
+          .run(
+            makeInput(),
+            new SnapshotAgent([
+              {
+                type: EventType.MESSAGES_SNAPSHOT,
+                messages: [olderCall, userTurn],
+              } as MessagesSnapshotEvent,
+              {
+                type: EventType.TOOL_CALL_START,
+                toolCallId: "call_0",
+                toolCallName: newer,
+                parentMessageId: "assistant-2",
+              } as BaseEvent,
+              { type: EventType.TOOL_CALL_END, toolCallId: "call_0" } as BaseEvent,
+              ...(resultBeforeSnapshot
+                ? [resultEvent, finalSnapshot]
+                : [finalSnapshot, resultEvent]),
+            ]),
+          )
+          .pipe(toArray())
+          .toPromise()) as BaseEvent[];
+      };
+
+      const before = await runScenario(true);
+      const after = await runScenario(false);
+      for (const events of [before, after]) {
+        const liveResults = events.filter((event) => event.type === EventType.TOOL_CALL_RESULT);
+        expect(liveResults).toHaveLength(resultKept ? 1 : 0);
+      }
+      const finalMessages = (events: BaseEvent[]) =>
+        (
+          events.filter((event) => event.type === EventType.MESSAGES_SNAPSHOT).at(-1) as
+            | MessagesSnapshotEvent
+            | undefined
+        )?.messages;
+      expect(finalMessages(before)).toEqual(finalMessages(after));
+      const serialized = JSON.stringify(finalMessages(before));
+      expect(serialized).not.toContain("secret_tool");
+      expect(serialized).not.toContain("secret result");
+      expect(serialized).toContain("weather");
+      if (resultKept) {
+        expect(serialized).toContain("sunny");
+      }
+    },
+  );
+
+  it("filters blocked calls out of the history echoed in RUN_STARTED input", async () => {
+    const middleware = new FilterToolCallsMiddleware({
+      disallowedToolCalls: ["secret_tool"],
+    });
+    const input = {
+      ...makeInput(),
+      messages: snapshotWithBlockedAndAllowed().messages,
+    };
+    const runStarted = {
+      type: EventType.RUN_STARTED,
+      threadId: "thread-1",
+      runId: "run-1",
+      input,
+    } as BaseEvent;
+
+    const events = (await middleware
+      .run(makeInput(), new SnapshotAgent([runStarted]))
+      .pipe(toArray())
+      .toPromise()) as BaseEvent[];
+
+    expect(events).toHaveLength(1);
+    const echoed = (events[0] as { input: RunAgentInput }).input;
+    const serialized = JSON.stringify(echoed.messages);
+    expect(serialized).not.toContain("secret_tool");
+    expect(serialized).not.toContain("hunter2");
+    expect(serialized).not.toContain("secret result");
+    expect(serialized).toContain("weather");
+    expect(serialized).toContain("sunny");
+    expect(echoed.messages.map((message) => message.id)).toEqual([
+      "user-1",
+      "assistant-1",
+      "tool-2",
+    ]);
+    // The rest of the echoed input is unchanged, and the original event
+    // object is not mutated.
+    expect(echoed.threadId).toBe(input.threadId);
+    expect(echoed.runId).toBe(input.runId);
+    expect(echoed.tools).toBe(input.tools);
+    expect(echoed.context).toBe(input.context);
+    expect(echoed.state).toBe(input.state);
+    expect(echoed.forwardedProps).toBe(input.forwardedProps);
+    expect(input.messages).toHaveLength(4);
+  });
 });

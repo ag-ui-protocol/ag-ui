@@ -6,6 +6,7 @@ import {
   EventType,
   Message,
   MessagesSnapshotEvent,
+  RunStartedEvent,
   ToolCallStartEvent,
   ToolCallArgsEvent,
   ToolCallEndEvent,
@@ -33,6 +34,13 @@ interface ToolCallOccurrence {
   /** Tool-result message that answered the call, when known. */
   resultMessageId?: string;
   resultSeen: boolean;
+  /**
+   * The call was seen streaming (its TOOL_CALL_START came through here),
+   * rather than first appearing in a snapshot or echoed history. A live
+   * TOOL_CALL_RESULT belongs to a streamed call in preference to an older
+   * unanswered call that only a snapshot has mentioned.
+   */
+  streamed?: boolean;
 }
 
 export class FilterToolCallsMiddleware extends Middleware {
@@ -98,6 +106,18 @@ export class FilterToolCallsMiddleware extends Middleware {
           if (event.type === EventType.RUN_STARTED) {
             occurrencesById.clear();
             openStreamDecisions.clear();
+            // RUN_STARTED can echo the request history in `input.messages`;
+            // a filtered call would reappear through it when the client
+            // restores that history, so run the echoed messages through the
+            // same filter (after the reset) and leave the rest of the
+            // input untouched.
+            const runStarted = event as RunStartedEvent;
+            if (runStarted.input && Array.isArray(runStarted.input.messages)) {
+              const messages = this.filterMessages(runStarted.input.messages, occurrencesById);
+              if (messages !== runStarted.input.messages) {
+                return { ...runStarted, input: { ...runStarted.input, messages } };
+              }
+            }
             return event;
           }
 
@@ -120,6 +140,7 @@ export class FilterToolCallsMiddleware extends Middleware {
               blocked,
               parentMessageId: toolCallStartEvent.parentMessageId,
               resultSeen: false,
+              streamed: true,
             });
             const open = openStreamDecisions.get(toolCallStartEvent.toolCallId) ?? [];
             open.push(blocked);
@@ -153,11 +174,17 @@ export class FilterToolCallsMiddleware extends Middleware {
             return current?.blocked ? null : event;
           }
 
-          // Handle TOOL_CALL_RESULT events. The result answers the earliest
-          // occurrence still awaiting one (or the occurrence whose result
-          // message this is). The occurrence is kept, not forgotten: a later
-          // snapshot in the same run must still recognise the blocked call
-          // even if it renames it.
+          // Handle TOOL_CALL_RESULT events. An exact result-message-ID
+          // match wins first. Otherwise the result answers the earliest
+          // streamed occurrence still awaiting one: an older unanswered
+          // call that only a snapshot has mentioned must not claim the new
+          // call's result (which would expose a blocked result, or drop an
+          // allowed one, depending on the tool order — and would make the
+          // filtered history depend on whether the result or the next
+          // snapshot arrives first). Only when no streamed call is awaiting
+          // a result does the earliest unanswered occurrence take it. The
+          // occurrence is kept, not forgotten: a later snapshot in the same
+          // run must still recognise the blocked call even if it renames it.
           if (event.type === EventType.TOOL_CALL_RESULT) {
             const toolCallResultEvent = event as ToolCallResultEvent;
             const occurrences = occurrencesById.get(toolCallResultEvent.toolCallId) ?? [];
@@ -165,6 +192,7 @@ export class FilterToolCallsMiddleware extends Middleware {
               occurrences.find(
                 (candidate) => candidate.resultMessageId === toolCallResultEvent.messageId,
               ) ??
+              occurrences.find((candidate) => candidate.streamed && !candidate.resultSeen) ??
               occurrences.find((candidate) => !candidate.resultSeen) ??
               occurrences[occurrences.length - 1];
             if (occurrence) {
@@ -211,6 +239,15 @@ export class FilterToolCallsMiddleware extends Middleware {
     if (!Array.isArray(event.messages)) {
       return event;
     }
+    const messages = this.filterMessages(event.messages, occurrencesById);
+    return messages === event.messages ? event : { ...event, messages };
+  }
+
+  private filterMessages(
+    inputMessages: Message[],
+    occurrencesById: Map<string, ToolCallOccurrence[]>,
+  ): Message[] {
+    const event = { messages: inputMessages };
 
     interface SnapshotCall {
       message: Message;
@@ -375,7 +412,7 @@ export class FilterToolCallsMiddleware extends Middleware {
     });
 
     if (strippedToolCalls.size === 0 && strippedResults.size === 0) {
-      return event;
+      return inputMessages;
     }
 
     const messages: Message[] = [];
@@ -402,7 +439,7 @@ export class FilterToolCallsMiddleware extends Middleware {
       messages.push(message);
     }
 
-    return { ...event, messages };
+    return messages;
   }
 
   private shouldFilterTool(toolName: string): boolean {
