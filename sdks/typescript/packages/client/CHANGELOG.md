@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- When a later step reuses a tool-call ID after its result arrives, the client now keeps both calls and their results in message history (#3599).
+
 ## 1.0.8 — 2026-12-24
 
 - `fast-json-patch` 3.2.0 or later is now required (was 3.1.1).

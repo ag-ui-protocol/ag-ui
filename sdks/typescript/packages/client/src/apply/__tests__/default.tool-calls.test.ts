@@ -880,6 +880,53 @@ describe("defaultApplyEvents with tool calls", () => {
       ],
     });
 
+    it.each([undefined, "msg-1", "msg-2"])(
+      "keeps an answered call when a later step reuses its ID with parent %s",
+      async (parentMessageId) => {
+        const events$ = new Subject<BaseEvent>();
+        const agent = createAgent([]);
+        const updates = firstValueFrom(
+          defaultApplyEvents(runInput, events$, agent, []).pipe(toArray()),
+        );
+        const toolCallId = "call_0";
+        for (const step of ["first", "second", "third"]) {
+          events$.next({
+            type: EventType.TOOL_CALL_START,
+            toolCallId,
+            toolCallName: step,
+            parentMessageId: step === "first" ? "msg-1" : parentMessageId,
+          } as ToolCallStartEvent);
+          events$.next({
+            type: EventType.TOOL_CALL_ARGS,
+            toolCallId,
+            delta: JSON.stringify({ step }),
+          } as ToolCallArgsEvent);
+          events$.next({ type: EventType.TOOL_CALL_END, toolCallId } as ToolCallEndEvent);
+          events$.next({
+            type: EventType.TOOL_CALL_RESULT,
+            toolCallId,
+            messageId: "result-" + step,
+            content: step,
+          } as ToolCallResultEvent);
+        }
+        events$.complete();
+        const messages = (await updates).at(-1)?.messages;
+        expect(messages).toMatchObject(
+          ["first", "second", "third"].flatMap((step) => [
+            {
+              role: "assistant",
+              toolCalls: [
+                { id: toolCallId, function: { name: step, arguments: JSON.stringify({ step }) } },
+              ],
+            },
+            { role: "tool", toolCallId, content: step },
+          ]),
+        );
+        expect(new Set(messages?.map((m) => m.id)).size).toBe(6);
+        if (parentMessageId === "msg-2") expect(messages?.[2].id).toBe("msg-2");
+      },
+    );
+
     it("preserves replay state across stopped run starts and args, and exposes only the new stream buffer", async () => {
       const events$ = new Subject<BaseEvent>();
       const agent = createAgent([carriedOverAssistant()]);

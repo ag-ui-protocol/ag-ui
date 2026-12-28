@@ -349,8 +349,8 @@ export class LaneSink implements EventSink {
           ...tag,
         } as BaseEvent;
       case EventType.TOOL_CALL_RESULT: {
-        const omit =
-          this.omitToolResults && !this.lane.failedCalls.has(source.toolCallId);
+        const failed = this.lane.failedCalls.delete(source.toolCallId);
+        const omit = this.omitToolResults && !failed;
         return {
           ...source,
           toolCallId: this.namespaced(source.toolCallId),
@@ -389,6 +389,7 @@ export class LaneSink implements EventSink {
       case EventType.TOOL_CALL_START:
         this.openToolCalls.add(toolCallId);
         this.startedCalls.add(toolCallId);
+        this.answeredCalls.delete(toolCallId);
         break;
       case EventType.TOOL_CALL_END:
         this.openToolCalls.delete(toolCallId);

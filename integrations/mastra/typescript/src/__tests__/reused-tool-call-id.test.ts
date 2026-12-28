@@ -10,8 +10,16 @@ import {
   makeInput,
   makeLocalMastraAgent,
   makeRemoteMastraAgent,
+  runThroughClient,
 } from "./helpers";
-import { verified } from "./subagent-helpers";
+import {
+  FIRST_TURN,
+  PATHS,
+  attributed,
+  capture,
+  ofType,
+  verified,
+} from "./subagent-helpers";
 
 const MASTRA_RUN_ID = "mastra-run-1";
 const TURN_ID = "mastra-turn-1";
@@ -151,6 +159,48 @@ describe.each([
       ]);
       await expect(verified(events)).resolves.toBeDefined();
     });
+
+    it("keeps both calls and their results in client history", async () => {
+      const agent = makeAgent({ resumeChunks, streamServerToolCalls: enabled });
+      const messages = await runThroughClient(agent, historyWithCall, {
+        runId: "resume",
+        resume,
+      });
+      expect(messages.slice(1)).toMatchObject([
+        {
+          role: "assistant",
+          toolCalls: [
+            {
+              id: CALL_ID,
+              function: { name: "send_email", arguments: JSON.stringify(ARGS) },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          toolCallId: CALL_ID,
+          content: JSON.stringify({ sent: true }),
+        },
+        {
+          role: "assistant",
+          toolCalls: [
+            {
+              id: CALL_ID,
+              function: {
+                name: "get_weather",
+                arguments: JSON.stringify({ city: "Paris" }),
+              },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          toolCallId: CALL_ID,
+          content: JSON.stringify({ city: "Paris", tempC: 21 }),
+        },
+      ]);
+    });
+
     it("opens the new call when the client already holds the resumed one", async () => {
       const agent = makeAgent({ resumeChunks, streamServerToolCalls: enabled });
 
@@ -251,5 +301,76 @@ describe.each([
         await expect(verified(events)).resolves.toBeDefined();
       },
     );
+  });
+});
+
+describe.each(PATHS)("an attributed delegation (%s)", (_kind, make) => {
+  it("omits a successful result even if an earlier call with the same ID failed", async () => {
+    const chunks = capture("a-single");
+    const call = chunks.find((c) => c.payload?.output?.type === "tool-call");
+    const index = chunks.findIndex(
+      (c) => c.payload?.output?.type === "tool-result",
+    );
+    const failure = structuredClone(chunks[index]);
+    failure.payload.output.type = "tool-error";
+    failure.payload.output.payload.error = { message: "lookup failed" };
+    chunks.splice(index, 0, failure, call);
+    const { agent } = make(chunks, {
+      ...attributed,
+      subagentToolResults: "omit",
+    });
+    const events = await collectEvents(agent, FIRST_TURN);
+    const [failed, retried] = ofType(events, EventType.TOOL_CALL_RESULT);
+    expect(failed.content).toContain("lookup failed");
+    expect(retried).toMatchObject({
+      toolCallId: failed.toolCallId,
+      content: "",
+    });
+    await verified(events);
+  });
+
+  it("answers a backgrounded call that reused a completed call's ID", async () => {
+    const chunks = capture("a-single");
+    const index = chunks.findIndex(
+      (c) => c.payload?.output?.type === "tool-result",
+    );
+    const wrapper = chunks[index];
+    const toolCallId = wrapper.payload.output.payload.toolCallId;
+    const toolName = "deep_research";
+    const delegated = (type: string, fields: Record<string, unknown>) => ({
+      ...wrapper,
+      payload: {
+        ...wrapper.payload,
+        output: {
+          ...wrapper.payload.output,
+          type,
+          payload: { toolCallId, ...fields },
+        },
+      },
+    });
+    chunks.splice(
+      index + 1,
+      0,
+      delegated("tool-call-input-streaming-start", { toolName }),
+      delegated("tool-call-delta", { argsTextDelta: "{}" }),
+      delegated("tool-call-input-streaming-end", {}),
+      delegated("tool-call", { toolName, args: {} }),
+      delegated("background-task-started", { toolName, taskId: "task-1" }),
+      delegated("tool-result", { toolName, result: "Running in background" }),
+    );
+    const { agent } = make(chunks, {
+      ...attributed,
+      streamServerToolCalls: true,
+    });
+    const events = await collectEvents(agent, FIRST_TURN);
+    const results = ofType(events, EventType.TOOL_CALL_RESULT).filter(
+      (e) => e.subagentRunId,
+    );
+    expect(results).toHaveLength(2);
+    expect(results[1]).toMatchObject({
+      toolCallId: results[0].toolCallId,
+      content: "The tool call ended without a result.",
+    });
+    await verified(events);
   });
 });
