@@ -147,6 +147,29 @@ class TestFinalChunkPayload(unittest.IsolatedAsyncioTestCase):
                     _streamed(events), [*expected_text, *CALL, EventType.TOOL_CALL_RESULT, *TEXT])
                 self.assertEqual(_delta(events, EventType.TOOL_CALL_ARGS), ARGS)
 
+    async def test_final_args_of_a_parallel_call_stay_off_the_open_call(self):
+        """The adapter streams only the first call of a chunk that opens two.
+        The second one is emitted whole when its tool ends."""
+        rome = '{"city": "Rome"}'
+        events = await _run(
+            [
+                _chunk(tool_call_chunks=[
+                    tool_call_chunk(name="get_weather", args="", id="call_1", index=0),
+                    tool_call_chunk(name="get_weather", args="", id="call_2", index=1),
+                ]),
+                _tool_chunk(args=ARGS),
+                _chunk(finish="tool_calls", tool_call_chunks=[
+                    tool_call_chunk(name=None, args=rome, id=None, index=1)]),
+            ],
+            [_chunk("Sunny."), _chunk(finish="stop")],
+        )
+
+        args = {"call_1": "", "call_2": ""}
+        for event in events:
+            if event.type == EventType.TOOL_CALL_ARGS:
+                args[event.tool_call_id] += event.delta
+        self.assertEqual(args, {"call_1": ARGS, "call_2": rome})
+
     async def test_reasoning_on_the_final_chunk_is_streamed_and_closed(self):
         thinking = {"type": "thinking", "thinking": "Hmm", "index": 0}
         for content, kwargs, expected in (

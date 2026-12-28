@@ -91,7 +91,8 @@ ThinkingProcess = TypedDict("ThinkingProcess", {
 MessageInProgress = TypedDict("MessageInProgress", {
     "id": str,
     "tool_call_id": NotRequired[Optional[str]],
-    "tool_call_name": NotRequired[Optional[str]]
+    "tool_call_name": NotRequired[Optional[str]],
+    "tool_call_index": NotRequired[Optional[int]],
 })
 
 RunMetadata = TypedDict("RunMetadata", {

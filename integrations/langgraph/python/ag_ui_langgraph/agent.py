@@ -3768,7 +3768,17 @@ class LangGraphAgent:
                 # A call that opens here is not streamed: its args would be
                 # lost, and marking it as streamed would stop OnToolEnd from
                 # emitting the call in full.
-                if tool_call_chunks_list and tool_call_chunks_list[0].get("name"):
+                # Args of a parallel call must not be added to the open one.
+                open_index = (
+                    self.get_message_in_progress(self.active_run["id"]) or {}
+                ).get("tool_call_index")
+                if tool_call_chunks_list and (
+                    tool_call_chunks_list[0].get("name")
+                    or (
+                        open_index is not None
+                        and tool_call_chunks_list[0].get("index") not in (None, open_index)
+                    )
+                ):
                     tool_call_chunks_list = []
                 final_reasoning = resolve_reasoning_content(chunk_raw)
                 if not (
@@ -4052,7 +4062,12 @@ class LangGraphAgent:
                     )
                     self.set_message_in_progress(
                         self.active_run["id"],
-                        MessageInProgress(id=public_parent_id, tool_call_id=public_call_id, tool_call_name=tool_call_data["name"])
+                        MessageInProgress(
+                            id=public_parent_id,
+                            tool_call_id=public_call_id,
+                            tool_call_name=tool_call_data["name"],
+                            tool_call_index=tool_call_data.get("index"),
+                        )
                     )
                 return
 
