@@ -480,6 +480,12 @@ class ClaudeAgentAdapter:
             nonlocal loopback
             if worker is None or self._workers.get(thread_id, {}).get("worker") is not worker:
                 return
+            # A plain worker may hold the thread's only native session ID.
+            session_id = getattr(worker, "session_id", None)
+            if (recovery is None and self._session_binding_store is None
+                    and thread_id not in self._memory_bindings and session_id):
+                self._memory_bindings[thread_id] = SessionBinding(session_id, self._execution_profile)
+                self._binding_last_used[thread_id] = datetime.now()
             self._workers.pop(thread_id)
             endpoint, loopback = loopback, None
 

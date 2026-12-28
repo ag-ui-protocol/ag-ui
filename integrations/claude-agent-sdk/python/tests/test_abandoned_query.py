@@ -136,13 +136,26 @@ async def test_next_run_on_thread_starts_promptly_after_stopped_quiet_query(make
 
 @pytest.mark.asyncio
 async def test_worker_that_ignores_the_interrupt_is_retired(make_input, monkeypatch):
+    import claude_agent_sdk
+
     instances = _install(monkeypatch, honors_interrupt=False)
+    original = _Client.receive_response
+
+    async def with_session_id(client):
+        yield claude_agent_sdk.SystemMessage(subtype="init", data={"session_id": "sess"})
+        async for message in original(client):
+            yield message
+
+    monkeypatch.setattr(_Client, "receive_response", with_session_id)
+    monkeypatch.setattr(claude_agent_sdk, "get_session_info", lambda *args, **kwargs: object())
     monkeypatch.setattr(ClaudeAgentAdapter, "_ABANDON_TIMEOUT_SECONDS", 0.2, raising=False)
     adapter = ClaudeAgentAdapter(name="t")
     try:
         await asyncio.wait_for(_leave_early(adapter, _input(make_input, "r1", "quiet please")), timeout=5.0)
         events = await asyncio.wait_for(_run(adapter, _input(make_input, "r2", "hello")), timeout=2.0)
+        assert adapter._workers["same-thread"]["worker"]._options.resume == "sess"
     finally:
+        await adapter.shutdown()
         await adapter.shutdown()
     assert [e.type for e in events][-1] == EventType.RUN_FINISHED
     # The stuck worker was stopped and a fresh one served the next run.
