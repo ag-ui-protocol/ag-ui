@@ -364,35 +364,6 @@ class ClaudeAgentAdapter:
             self._memory_bindings[thread_id] = deepcopy(binding)
             self._binding_last_used[thread_id] = datetime.now()
 
-    async def _hand_off_session(self, thread_id, worker, options) -> None:
-        """Record a retired worker's Claude session for the thread's next run.
-
-        Without a binding the next run would start a new conversation. With
-        one it takes the recovery path: a fresh client resumes the session, so
-        the retired (possibly wedged) client is never reused. Skipped when the
-        thread already has a binding (recovery runs keep theirs current) or the
-        SDK has no transcript to resume.
-        """
-        session_id = getattr(worker, "session_id", None)
-        if not session_id:
-            return
-        store = self._session_binding_store
-        current = await store.load(thread_id) if store is not None else self._memory_bindings.get(thread_id)
-        if current is not None:
-            return
-        from claude_agent_sdk import get_session_info, get_session_info_from_store
-        cwd = getattr(options, "cwd", None)
-        directory = str(cwd) if cwd else None
-        session_store = getattr(options, "session_store", None)
-        if session_store:
-            info = await get_session_info_from_store(session_store, session_id, directory)
-        else:
-            info = get_session_info(session_id, directory=directory)
-        if info is None:
-            logger.warning("Retired worker for thread=%s has no transcript to resume; the next run starts fresh", thread_id)
-            return
-        await self._save_binding(thread_id, SessionBinding(session_id, self._execution_profile))
-
     async def clear_session(self, thread_id: str) -> None:
         """Stop and remove the session worker for a thread."""
         self._memory_bindings.pop(thread_id, None)
@@ -530,10 +501,6 @@ class ClaudeAgentAdapter:
             drained = await worker.abandon_inflight(self._ABANDON_TIMEOUT_SECONDS)
             if not drained:
                 logger.warning("Retiring unresponsive worker for thread=%s", thread_id)
-                try:
-                    await self._hand_off_session(thread_id, worker, worker_options)
-                except Exception as exc:
-                    logger.warning("Could not hand off the session of thread=%s: %s", thread_id, exc)
             if not drained or loopback is not None:
                 retire_worker(drained=drained)
 
