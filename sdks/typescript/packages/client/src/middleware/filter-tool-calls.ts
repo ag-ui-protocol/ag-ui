@@ -74,6 +74,12 @@ export class FilterToolCallsMiddleware extends Middleware {
   run(input: RunAgentInput, next: AbstractAgent): Observable<BaseEvent> {
     return defer(() => {
       const occurrencesById = new Map<string, ToolCallOccurrence[]>();
+      // Decisions of tool-call streams currently open, by ID (a stack, in
+      // case same-ID streams overlap). ARGS/END follow the decision made at
+      // their START until END closes the stream: a snapshot can append an
+      // older occurrence of the same ID to the ledger mid-stream, and that
+      // older call's decision must not take over the open stream.
+      const openStreamDecisions = new Map<string, boolean[]>();
       const occurrencesFor = (toolCallId: string): ToolCallOccurrence[] => {
         let occurrences = occurrencesById.get(toolCallId);
         if (!occurrences) {
@@ -91,6 +97,7 @@ export class FilterToolCallsMiddleware extends Middleware {
           // by one.
           if (event.type === EventType.RUN_STARTED) {
             occurrencesById.clear();
+            openStreamDecisions.clear();
             return event;
           }
 
@@ -114,12 +121,22 @@ export class FilterToolCallsMiddleware extends Middleware {
               parentMessageId: toolCallStartEvent.parentMessageId,
               resultSeen: false,
             });
+            const open = openStreamDecisions.get(toolCallStartEvent.toolCallId) ?? [];
+            open.push(blocked);
+            openStreamDecisions.set(toolCallStartEvent.toolCallId, open);
             return blocked ? null : event;
           }
 
-          // ARGS/END belong to the most recent occurrence of the ID.
+          // ARGS/END belong to the open stream for the ID, so they keep the
+          // decision made at its START even if a snapshot has since appended
+          // an older occurrence of the same ID to the ledger. Without an
+          // open stream, fall back to the most recent occurrence.
           if (event.type === EventType.TOOL_CALL_ARGS) {
             const toolCallArgsEvent = event as ToolCallArgsEvent;
+            const open = openStreamDecisions.get(toolCallArgsEvent.toolCallId);
+            if (open && open.length > 0) {
+              return open[open.length - 1] ? null : event;
+            }
             const occurrences = occurrencesById.get(toolCallArgsEvent.toolCallId);
             const current = occurrences?.[occurrences.length - 1];
             return current?.blocked ? null : event;
@@ -127,6 +144,10 @@ export class FilterToolCallsMiddleware extends Middleware {
 
           if (event.type === EventType.TOOL_CALL_END) {
             const toolCallEndEvent = event as ToolCallEndEvent;
+            const open = openStreamDecisions.get(toolCallEndEvent.toolCallId);
+            if (open && open.length > 0) {
+              return open.pop() ? null : event;
+            }
             const occurrences = occurrencesById.get(toolCallEndEvent.toolCallId);
             const current = occurrences?.[occurrences.length - 1];
             return current?.blocked ? null : event;
@@ -173,8 +194,12 @@ export class FilterToolCallsMiddleware extends Middleware {
    * renamed, while an allowed name with an allowed occurrence on record is
    * the allowed reuse. Calls first seen in a snapshot join the ledger, so
    * replaying the snapshot, or a TOOL_CALL_RESULT streamed after it, keeps
-   * the same decision. Tool-result messages are matched the same way: by
-   * result message ID, else in order to the same-ID calls in the snapshot.
+   * the same decision; a snapshot that renames an occurrence to a filtered
+   * tool blocks that occurrence from then on. Tool-result messages are
+   * matched by result message ID first, then — when the current turn holds
+   * exactly one unanswered same-ID call before the result — to that call
+   * (an earlier turn's unanswered call must not claim a later turn's
+   * result), else in order to the same-ID calls in the snapshot.
    * Stripping an earlier blocked occurrence never re-blocks a later allowed
    * occurrence of the same ID that is still streaming. A snapshot with
    * nothing to strip is returned as-is, by reference.
@@ -189,6 +214,7 @@ export class FilterToolCallsMiddleware extends Middleware {
 
     interface SnapshotCall {
       message: Message;
+      messageIndex: number;
       toolCall: ToolCall;
       blocked: boolean;
       occurrence: ToolCallOccurrence;
@@ -198,9 +224,9 @@ export class FilterToolCallsMiddleware extends Middleware {
     // Collect first, rewrite second: a tool-result message can precede the
     // assistant message that issued its call, and it must still be dropped.
     const callsById = new Map<string, SnapshotCall[]>();
-    for (const message of event.messages) {
+    event.messages.forEach((message, messageIndex) => {
       if (message.role !== "assistant" || !Array.isArray(message.toolCalls)) {
-        continue;
+        return;
       }
       for (const toolCall of message.toolCalls) {
         if (!toolCall) {
@@ -209,6 +235,7 @@ export class FilterToolCallsMiddleware extends Middleware {
         const calls = callsById.get(toolCall.id) ?? [];
         calls.push({
           message,
+          messageIndex,
           toolCall,
           blocked: false,
           // Placeholder, replaced by classification below.
@@ -217,7 +244,7 @@ export class FilterToolCallsMiddleware extends Middleware {
         });
         callsById.set(toolCall.id, calls);
       }
-    }
+    });
 
     const strippedToolCalls = new Set<SnapshotCall["toolCall"]>();
     for (const [toolCallId, calls] of callsById) {
@@ -231,7 +258,12 @@ export class FilterToolCallsMiddleware extends Middleware {
       const assign = (call: SnapshotCall, occurrence: ToolCallOccurrence) => {
         matched.add(occurrence);
         call.occurrence = occurrence;
-        call.blocked = occurrence.blocked || nameFiltered(call);
+        // Persist the decision on the occurrence itself: a snapshot that
+        // renames this call to a filtered tool blocks it for later
+        // snapshots and results too, not just for this rewrite. Other
+        // occurrences of the same ID keep their own decision.
+        occurrence.blocked = occurrence.blocked || nameFiltered(call);
+        call.blocked = occurrence.blocked;
         occurrence.parentMessageId ??= call.message.id;
       };
 
@@ -288,18 +320,43 @@ export class FilterToolCallsMiddleware extends Middleware {
     }
 
     const strippedResults = new Set<Message>();
-    for (const message of event.messages) {
+    event.messages.forEach((message, messageIndex) => {
       if (message.role !== "tool") {
-        continue;
+        return;
       }
       const ledger = occurrencesById.get(message.toolCallId) ?? [];
       const calls = callsById.get(message.toolCallId) ?? [];
-      // By result message ID, else in order to the same-ID snapshot calls,
-      // else to the earliest occurrence still awaiting a result.
+      // Exact result-message-ID match first. Otherwise, if the current
+      // turn (since the last user message) holds exactly one unanswered
+      // same-ID call before this result, the result is that call's: an
+      // earlier turn's unanswered call must not claim it, which would keep
+      // a blocked call's result or strip an allowed one. Anything more
+      // ambiguous falls back to in-order matching rather than guessing
+      // about out-of-order results, and then to the earliest occurrence
+      // still awaiting a result.
       const byMessageId = ledger.find((candidate) => candidate.resultMessageId === message.id);
-      const call = byMessageId
-        ? calls.find((candidate) => candidate.occurrence === byMessageId)
-        : calls.find((candidate) => !candidate.resultAssigned);
+      let call: SnapshotCall | undefined;
+      if (byMessageId) {
+        call = calls.find((candidate) => candidate.occurrence === byMessageId);
+      } else {
+        let turnStart = -1;
+        for (let index = messageIndex - 1; index >= 0; index--) {
+          if (event.messages[index].role === "user") {
+            turnStart = index;
+            break;
+          }
+        }
+        const unansweredInTurn = calls.filter(
+          (candidate) =>
+            !candidate.resultAssigned &&
+            candidate.messageIndex > turnStart &&
+            candidate.messageIndex < messageIndex,
+        );
+        call =
+          unansweredInTurn.length === 1
+            ? unansweredInTurn[0]
+            : calls.find((candidate) => !candidate.resultAssigned);
+      }
       const occurrence =
         byMessageId ??
         call?.occurrence ??
@@ -315,7 +372,7 @@ export class FilterToolCallsMiddleware extends Middleware {
           strippedResults.add(message);
         }
       }
-    }
+    });
 
     if (strippedToolCalls.size === 0 && strippedResults.size === 0) {
       return event;

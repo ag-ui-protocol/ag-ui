@@ -283,6 +283,314 @@ describe("FilterToolCallsMiddleware - MESSAGES_SNAPSHOT", () => {
     expect(finalSnapshot.messages.map((message) => message.id)).toEqual(["assistant-2", "tool-2"]);
   });
 
+  it("keeps the START decision for ARGS/END when a snapshot first introduces an older blocked call", async () => {
+    const middleware = new FilterToolCallsMiddleware({
+      disallowedToolCalls: ["secret_tool"],
+    });
+
+    // The older secret_tool turn was never streamed; it only appears in the
+    // snapshot, so it is appended to the ledger after the streaming weather
+    // call. That must not swallow weather's ARGS/END.
+    const events = (await middleware
+      .run(
+        makeInput(),
+        new SnapshotAgent([
+          {
+            type: EventType.TOOL_CALL_START,
+            toolCallId: "call_0",
+            toolCallName: "weather",
+            parentMessageId: "assistant-2",
+          } as BaseEvent,
+          {
+            type: EventType.MESSAGES_SNAPSHOT,
+            messages: [
+              {
+                id: "assistant-1",
+                role: "assistant",
+                toolCalls: [
+                  {
+                    id: "call_0",
+                    type: "function",
+                    function: { name: "secret_tool", arguments: '{"token":"hunter2"}' },
+                  },
+                ],
+              },
+              { id: "tool-1", role: "tool", toolCallId: "call_0", content: "secret result" },
+              { id: "user-2", role: "user", content: "and the weather?" },
+              {
+                id: "assistant-2",
+                role: "assistant",
+                toolCalls: [
+                  {
+                    id: "call_0",
+                    type: "function",
+                    function: { name: "weather", arguments: '{"city":"SF"}' },
+                  },
+                ],
+              },
+            ],
+          } as MessagesSnapshotEvent,
+          {
+            type: EventType.TOOL_CALL_ARGS,
+            toolCallId: "call_0",
+            delta: '{"city":"SF"}',
+          } as BaseEvent,
+          { type: EventType.TOOL_CALL_END, toolCallId: "call_0" } as BaseEvent,
+          { type: EventType.RUN_FINISHED } as BaseEvent,
+        ]),
+      )
+      .pipe(toArray())
+      .toPromise()) as BaseEvent[];
+
+    expect(events.map((event) => event.type)).toEqual([
+      EventType.TOOL_CALL_START,
+      EventType.MESSAGES_SNAPSHOT,
+      EventType.TOOL_CALL_ARGS,
+      EventType.TOOL_CALL_END,
+      EventType.RUN_FINISHED,
+    ]);
+    const snapshot = events[1] as MessagesSnapshotEvent;
+    const serialized = JSON.stringify(snapshot.messages);
+    expect(serialized).not.toContain("secret_tool");
+    expect(serialized).not.toContain("hunter2");
+    expect(serialized).not.toContain("secret result");
+    expect(serialized).toContain("weather");
+  });
+
+  it("keeps the START decision for ARGS/END when a snapshot first introduces an older allowed call", async () => {
+    const middleware = new FilterToolCallsMiddleware({
+      disallowedToolCalls: ["secret_tool"],
+    });
+
+    // Swapped tools: the streaming call is blocked, and the older allowed
+    // turn only appears in the snapshot. Its ledger entry must not let the
+    // blocked call's arguments through.
+    const events = (await middleware
+      .run(
+        makeInput(),
+        new SnapshotAgent([
+          {
+            type: EventType.TOOL_CALL_START,
+            toolCallId: "call_0",
+            toolCallName: "secret_tool",
+            parentMessageId: "assistant-2",
+          } as BaseEvent,
+          {
+            type: EventType.MESSAGES_SNAPSHOT,
+            messages: [
+              {
+                id: "assistant-1",
+                role: "assistant",
+                toolCalls: [
+                  {
+                    id: "call_0",
+                    type: "function",
+                    function: { name: "weather", arguments: '{"city":"SF"}' },
+                  },
+                ],
+              },
+              { id: "tool-1", role: "tool", toolCallId: "call_0", content: "sunny" },
+              { id: "user-2", role: "user", content: "now the secret" },
+              {
+                id: "assistant-2",
+                role: "assistant",
+                toolCalls: [
+                  {
+                    id: "call_0",
+                    type: "function",
+                    function: { name: "secret_tool", arguments: '{"token":"hunter2"}' },
+                  },
+                ],
+              },
+            ],
+          } as MessagesSnapshotEvent,
+          {
+            type: EventType.TOOL_CALL_ARGS,
+            toolCallId: "call_0",
+            delta: '{"token":"hunter2"}',
+          } as BaseEvent,
+          { type: EventType.TOOL_CALL_END, toolCallId: "call_0" } as BaseEvent,
+          { type: EventType.RUN_FINISHED } as BaseEvent,
+        ]),
+      )
+      .pipe(toArray())
+      .toPromise()) as BaseEvent[];
+
+    expect(events.map((event) => event.type)).toEqual([
+      EventType.MESSAGES_SNAPSHOT,
+      EventType.RUN_FINISHED,
+    ]);
+    const snapshot = events[0] as MessagesSnapshotEvent;
+    const serialized = JSON.stringify(snapshot.messages);
+    expect(serialized).not.toContain("secret_tool");
+    expect(serialized).not.toContain("hunter2");
+    expect(serialized).toContain("weather");
+    expect(serialized).toContain("sunny");
+  });
+
+  it("strips a blocked call's result in a single snapshot after an unanswered allowed call", async () => {
+    const middleware = new FilterToolCallsMiddleware({
+      disallowedToolCalls: ["secret_tool"],
+    });
+
+    // No streamed events: weather(call_0) was never answered, a new user
+    // turn follows, then secret_tool(call_0) and its result. The result
+    // belongs to the call immediately before it, not to weather.
+    const events = (await middleware
+      .run(
+        makeInput(),
+        new SnapshotAgent([
+          {
+            type: EventType.MESSAGES_SNAPSHOT,
+            messages: [
+              {
+                id: "assistant-1",
+                role: "assistant",
+                toolCalls: [
+                  {
+                    id: "call_0",
+                    type: "function",
+                    function: { name: "weather", arguments: '{"city":"SF"}' },
+                  },
+                ],
+              },
+              { id: "user-2", role: "user", content: "now the secret" },
+              {
+                id: "assistant-2",
+                role: "assistant",
+                toolCalls: [
+                  {
+                    id: "call_0",
+                    type: "function",
+                    function: { name: "secret_tool", arguments: '{"token":"hunter2"}' },
+                  },
+                ],
+              },
+              { id: "tool-2", role: "tool", toolCallId: "call_0", content: "secret result" },
+            ],
+          } as MessagesSnapshotEvent,
+        ]),
+      )
+      .pipe(toArray())
+      .toPromise()) as BaseEvent[];
+
+    const snapshot = events[0] as MessagesSnapshotEvent;
+    const serialized = JSON.stringify(snapshot.messages);
+    expect(serialized).not.toContain("secret_tool");
+    expect(serialized).not.toContain("hunter2");
+    expect(serialized).not.toContain("secret result");
+    expect(serialized).toContain("weather");
+    expect(snapshot.messages.map((message) => message.id)).toEqual(["assistant-1", "user-2"]);
+  });
+
+  it("prefers an exact result-message-ID match over the call immediately before the result", async () => {
+    const middleware = new FilterToolCallsMiddleware({
+      disallowedToolCalls: ["secret_tool"],
+    });
+    const weatherCall = {
+      id: "assistant-1",
+      role: "assistant",
+      toolCalls: [
+        {
+          id: "call_0",
+          type: "function",
+          function: { name: "weather", arguments: '{"city":"SF"}' },
+        },
+      ],
+    };
+    const weatherResult = {
+      id: "tool-1",
+      role: "tool",
+      toolCallId: "call_0",
+      content: "sunny",
+    };
+
+    const events = (await middleware
+      .run(
+        makeInput(),
+        new SnapshotAgent([
+          {
+            type: EventType.MESSAGES_SNAPSHOT,
+            messages: [weatherCall, weatherResult],
+          } as MessagesSnapshotEvent,
+          // The same result message restated after a blocked call reusing
+          // the ID: the exact message-ID match says it is weather's result,
+          // even though secret_tool immediately precedes it here.
+          {
+            type: EventType.MESSAGES_SNAPSHOT,
+            messages: [
+              weatherCall,
+              { id: "user-2", role: "user", content: "now the secret" },
+              {
+                id: "assistant-2",
+                role: "assistant",
+                toolCalls: [
+                  {
+                    id: "call_0",
+                    type: "function",
+                    function: { name: "secret_tool", arguments: '{"token":"hunter2"}' },
+                  },
+                ],
+              },
+              weatherResult,
+            ],
+          } as MessagesSnapshotEvent,
+        ]),
+      )
+      .pipe(toArray())
+      .toPromise()) as BaseEvent[];
+
+    const snapshot = events[1] as MessagesSnapshotEvent;
+    const serialized = JSON.stringify(snapshot.messages);
+    expect(serialized).not.toContain("secret_tool");
+    expect(serialized).not.toContain("hunter2");
+    expect(serialized).toContain("weather");
+    expect(serialized).toContain("sunny");
+  });
+
+  it("keeps an occurrence blocked after a snapshot renames it to a disallowed tool and back", async () => {
+    const middleware = new FilterToolCallsMiddleware({
+      disallowedToolCalls: ["secret_tool"],
+    });
+    const snapshotWithName = (name: string): MessagesSnapshotEvent =>
+      ({
+        type: EventType.MESSAGES_SNAPSHOT,
+        messages: [
+          {
+            id: "assistant-1",
+            role: "assistant",
+            toolCalls: [
+              {
+                id: "call_0",
+                type: "function",
+                function: { name, arguments: '{"token":"hunter2"}' },
+              },
+            ],
+          },
+          { id: "tool-1", role: "tool", toolCallId: "call_0", content: "secret result" },
+        ],
+      }) as MessagesSnapshotEvent;
+
+    const events = (await middleware
+      .run(
+        makeInput(),
+        new SnapshotAgent([
+          snapshotWithName("weather"),
+          snapshotWithName("secret_tool"),
+          snapshotWithName("weather"),
+        ]),
+      )
+      .pipe(toArray())
+      .toPromise()) as BaseEvent[];
+
+    for (const event of events.slice(1)) {
+      const serialized = JSON.stringify((event as MessagesSnapshotEvent).messages);
+      expect(serialized).not.toContain("call_0");
+      expect(serialized).not.toContain("hunter2");
+      expect(serialized).not.toContain("secret result");
+    }
+  });
+
   it("keeps a snapshot with no filtered tool calls untouched", async () => {
     const middleware = new FilterToolCallsMiddleware({
       disallowedToolCalls: ["secret_tool"],
