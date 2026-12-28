@@ -271,3 +271,31 @@ async def test_abandoned_query_not_yet_started_is_never_sent(monkeypatch):
     finally:
         await worker.stop()
         await running.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heartbeat", [0, 30])
+async def test_completed_query_paused_at_final_snapshot_still_finishes(make_input, monkeypatch, heartbeat):
+    # The SDK stream has ended and the run yields its final MESSAGES_SNAPSHOT.
+    # A consumer that pauses there past the deadline must still get
+    # RUN_FINISHED: the query completed, so the deadline no longer applies.
+    instances = _install(monkeypatch)
+    adapter = ClaudeAgentAdapter(name="t", query_timeout_seconds=0.2, heartbeat_interval=heartbeat)
+    events = []
+    try:
+        async def consume():
+            async for event in adapter.run(_input(make_input, "r1", "hello")):
+                events.append(event)
+                if event.type == EventType.MESSAGES_SNAPSHOT:
+                    await asyncio.sleep(0.4)  # well past the deadline
+
+        await asyncio.wait_for(consume(), 5)
+    finally:
+        await adapter.shutdown()
+    types = [e.type for e in events]
+    assert EventType.MESSAGES_SNAPSHOT in types
+    assert EventType.RUN_ERROR not in types
+    assert types[-1] == EventType.RUN_FINISHED
+    # The completed query was not interrupted.
+    assert instances[0].interrupts == 0
+

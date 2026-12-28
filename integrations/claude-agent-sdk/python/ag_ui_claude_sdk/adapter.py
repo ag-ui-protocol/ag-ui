@@ -100,17 +100,19 @@ class _QueryDeadline:
     passed while nobody was pulling is reported at the next pull.
 
     Work that must stop at the deadline itself, even while nobody is pulling,
-    is registered with ``call_at_deadline``.
+    is registered with ``call_at_deadline``. Once the SDK stream is exhausted
+    the query has finished: ``exhausted`` is set and that callback disarmed.
     """
 
     def __init__(self, stream, seconds: float):
         self._stream = stream.__aiter__()
         self._deadline = asyncio.get_running_loop().time() + seconds
         self._timer = None
+        self.exhausted = False
 
     def call_at_deadline(self, callback) -> None:
-        """Run ``callback`` when the deadline passes, unless ``disarm()`` was
-        called first."""
+        """Run ``callback`` when the deadline passes, unless the stream has
+        ended or ``disarm()`` was called first."""
         self._timer = asyncio.get_running_loop().call_at(self._deadline, callback)
 
     def disarm(self) -> None:
@@ -123,8 +125,13 @@ class _QueryDeadline:
     async def __anext__(self):
         if asyncio.get_running_loop().time() >= self._deadline:
             raise TimeoutError()
-        async with asyncio.timeout_at(self._deadline):
-            return await self._stream.__anext__()
+        try:
+            async with asyncio.timeout_at(self._deadline):
+                return await self._stream.__anext__()
+        except StopAsyncIteration:
+            self.exhausted = True
+            self.disarm()
+            raise
 
 
 def _with_query_deadline(stream, seconds: Optional[float]):
@@ -753,9 +760,9 @@ class ClaudeAgentAdapter:
                 )
             
             message_stream = _with_query_deadline(message_stream, self._query_timeout_seconds)
-            timer = None
-            if isinstance(message_stream, _QueryDeadline):
-                timer = asyncio.get_running_loop().call_at(message_stream._deadline, start_drain)
+            deadline = message_stream if isinstance(message_stream, _QueryDeadline) else None
+            if deadline is not None:
+                deadline.call_at_deadline(start_drain)
             try:
                 async for event in self._stream_claude_sdk(
                     message_stream, thread_id, run_id, input_data,
@@ -763,7 +770,9 @@ class ClaudeAgentAdapter:
                     abandoned_children=recovery.abandoned_children if recovery else None,
                 ):
                     yield event
-                    if drain_task is not None:
+                    # Once the SDK stream has ended the query is complete; a
+                    # pause at the final snapshot is not a timeout.
+                    if drain_task is not None and not (deadline is not None and deadline.exhausted):
                         raise TimeoutError()
             except TimeoutError:
                 start_drain()
@@ -771,8 +780,8 @@ class ClaudeAgentAdapter:
             else:
                 query_finished = True
             finally:
-                if timer is not None:
-                    timer.cancel()
+                if deadline is not None:
+                    deadline.disarm()
             
             # Terminal event — owned by run(), one per run. On a turn whose
             # ResultMessage carried is_error (API failure, #2145) RUN_ERROR
