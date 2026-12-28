@@ -1,3 +1,4 @@
+import { convertAGUIMessagesToMastra } from "../utils";
 import { describe, expect, it } from "vitest";
 import {
   EventType,
@@ -86,7 +87,7 @@ const toolCallEvents = (events: BaseEvent[]) =>
 const ARGS = { to: "a@example.com" };
 const resume = [
   {
-    interruptId: `${MASTRA_RUN_ID}::${CALL_ID}`,
+    interruptId: `mastra-approval::${MASTRA_RUN_ID}::${CALL_ID}`,
     status: "resolved" as const,
     payload: { approved: true },
   },
@@ -122,11 +123,18 @@ const resumeChunks = [
   ...weatherCall("Paris"),
   ...finish,
 ];
-const weather = [
-  `TOOL_CALL_START ${CALL_ID} get_weather`,
-  `TOOL_CALL_ARGS ${CALL_ID} ${JSON.stringify({ city: "Paris" })}`,
-  `TOOL_CALL_END ${CALL_ID}`,
-  `TOOL_CALL_RESULT ${CALL_ID}`,
+function freshId(events: BaseEvent[]): string {
+  const id = ofType(events, EventType.TOOL_CALL_START).at(-1).toolCallId;
+  expect(id).toEqual(expect.any(String));
+  expect(id).not.toBe(CALL_ID);
+  return id;
+}
+
+const weather = (id: string) => [
+  `TOOL_CALL_START ${id} get_weather`,
+  `TOOL_CALL_ARGS ${id} ${JSON.stringify({ city: "Paris" })}`,
+  `TOOL_CALL_END ${id}`,
+  `TOOL_CALL_RESULT ${id}`,
 ];
 
 describe.each([
@@ -147,15 +155,15 @@ describe.each([
 
       const events = await collectEvents(agent, makeInput());
 
-      const call = (city: string) => [
-        `TOOL_CALL_START ${CALL_ID} get_weather`,
-        `TOOL_CALL_ARGS ${CALL_ID} ${JSON.stringify({ city })}`,
-        `TOOL_CALL_END ${CALL_ID}`,
-        `TOOL_CALL_RESULT ${CALL_ID}`,
+      const call = (city: string, id: string) => [
+        `TOOL_CALL_START ${id} get_weather`,
+        `TOOL_CALL_ARGS ${id} ${JSON.stringify({ city })}`,
+        `TOOL_CALL_END ${id}`,
+        `TOOL_CALL_RESULT ${id}`,
       ];
       expect(toolCallEvents(events)).toEqual([
-        ...call("Paris"),
-        ...call("Rome"),
+        ...call("Paris", CALL_ID),
+        ...call("Rome", freshId(events)),
       ]);
       await expect(verified(events)).resolves.toBeDefined();
     });
@@ -166,6 +174,15 @@ describe.each([
         runId: "resume",
         resume,
       });
+      const result = messages.at(-1);
+      if (result?.role !== "tool") throw new Error("Missing weather result");
+      const id = result.toolCallId;
+      expect(id).not.toBe(CALL_ID);
+      const results = messages.filter((m) => m.role === "tool");
+      expect(convertAGUIMessagesToMastra(results, messages)).toMatchObject([
+        { content: [{ toolCallId: CALL_ID, toolName: "send_email" }] },
+        { content: [{ toolCallId: id, toolName: "get_weather" }] },
+      ]);
       expect(messages.slice(1)).toMatchObject([
         {
           role: "assistant",
@@ -174,18 +191,8 @@ describe.each([
               id: CALL_ID,
               function: { name: "send_email", arguments: JSON.stringify(ARGS) },
             },
-          ],
-        },
-        {
-          role: "tool",
-          toolCallId: CALL_ID,
-          content: JSON.stringify({ sent: true }),
-        },
-        {
-          role: "assistant",
-          toolCalls: [
             {
-              id: CALL_ID,
+              id,
               function: {
                 name: "get_weather",
                 arguments: JSON.stringify({ city: "Paris" }),
@@ -196,6 +203,11 @@ describe.each([
         {
           role: "tool",
           toolCallId: CALL_ID,
+          content: JSON.stringify({ sent: true }),
+        },
+        {
+          role: "tool",
+          toolCallId: id,
           content: JSON.stringify({ city: "Paris", tempC: 21 }),
         },
       ]);
@@ -211,7 +223,7 @@ describe.each([
 
       expect(toolCallEvents(events)).toEqual([
         `TOOL_CALL_RESULT ${CALL_ID}`,
-        ...weather,
+        ...weather(freshId(events)),
       ]);
       await expect(verified(events)).resolves.toBeDefined();
     });
@@ -229,9 +241,77 @@ describe.each([
         `TOOL_CALL_ARGS ${CALL_ID} ${JSON.stringify(ARGS)}`,
         `TOOL_CALL_END ${CALL_ID}`,
         `TOOL_CALL_RESULT ${CALL_ID}`,
-        ...weather,
+        ...weather(freshId(events)),
       ]);
       await expect(verified(events)).resolves.toBeDefined();
+    });
+
+    it("resumes a reused approval under the same public ID", async () => {
+      const call = { toolCallId: CALL_ID, toolName: "send_email", args: ARGS };
+      const agent = makeAgent({
+        streamServerToolCalls: enabled,
+        streamChunks: [
+          ...weatherCall("Paris"),
+          ...stepBoundary,
+          chunk("tool-call-input-streaming-start", call),
+          chunk("tool-call", call),
+          chunk("tool-call-approval", call),
+        ],
+        resumeChunks: [resumeChunks[0], ...finish],
+      });
+      const events = await collectEvents(agent, makeInput());
+      await verified(events);
+      const [interrupt] = ofType(events, EventType.RUN_FINISHED)[0].outcome
+        .interrupts;
+      const id = interrupt.toolCallId;
+      expect(id).not.toBe(CALL_ID);
+      if (enabled) expect(freshId(events)).toBe(id);
+      const approval = [
+        {
+          interruptId: interrupt.id,
+          status: "resolved" as const,
+          payload: { approved: true },
+        },
+      ];
+      const resumed = await collectEvents(
+        agent,
+        makeInput({ messages: [userTurn], resume: approval }),
+      );
+      await verified(resumed);
+      expect(toolCallEvents(resumed)).toEqual([
+        `TOOL_CALL_START ${id} send_email`,
+        `TOOL_CALL_ARGS ${id} ${JSON.stringify(ARGS)}`,
+        `TOOL_CALL_END ${id}`,
+        `TOOL_CALL_RESULT ${id}`,
+      ]);
+      const carried = await collectEvents(
+        makeAgent({
+          resumeChunks: [resumeChunks[0], ...finish],
+          streamServerToolCalls: enabled,
+        }),
+        makeInput({
+          messages: [
+            userTurn,
+            {
+              id: TURN_ID,
+              role: "assistant",
+              toolCalls: [
+                {
+                  id,
+                  type: "function",
+                  function: {
+                    name: "send_email",
+                    arguments: JSON.stringify(ARGS),
+                  },
+                },
+              ],
+            },
+          ],
+          resume: approval,
+        }),
+      );
+      expect(toolCallEvents(carried)).toEqual([`TOOL_CALL_RESULT ${id}`]);
+      await verified(carried);
     });
 
     it.each([false, true])(
@@ -267,38 +347,50 @@ describe.each([
           ],
         });
 
-        const events = await collectEvents(
-          agent,
-          makeInput({
-            tools: [
-              {
-                name: toolName,
-                description: "Render a chart",
-                parameters: { type: "object", properties: {} },
-              },
-            ],
-          }),
-        );
+        const tools = [
+          {
+            name: toolName,
+            description: "Render a chart",
+            parameters: { type: "object", properties: {} },
+          },
+        ];
+        const events = await collectEvents(agent, makeInput({ tools }));
 
+        const id = freshId(events);
         expect(toolCallEvents(events)).toEqual([
           `TOOL_CALL_START ${CALL_ID} get_weather`,
           `TOOL_CALL_ARGS ${CALL_ID} ${JSON.stringify({ city: "Paris" })}`,
           `TOOL_CALL_END ${CALL_ID}`,
           `TOOL_CALL_RESULT ${CALL_ID}`,
-          `TOOL_CALL_START ${CALL_ID} ${toolName}`,
-          `TOOL_CALL_ARGS ${CALL_ID} {}`,
-          `TOOL_CALL_END ${CALL_ID}`,
-          ...(answered ? [`TOOL_CALL_RESULT ${CALL_ID}`] : []),
+          `TOOL_CALL_START ${id} ${toolName}`,
+          `TOOL_CALL_ARGS ${id} {}`,
+          `TOOL_CALL_END ${id}`,
+          ...(answered ? [`TOOL_CALL_RESULT ${id}`] : []),
         ]);
 
         const last = events.at(-1) as RunFinishedEvent;
         expect(last.type).toBe(EventType.RUN_FINISHED);
         expect(last.outcome).toEqual(
-          answered
-            ? undefined
-            : { type: "success", pendingToolCallIds: [CALL_ID] },
+          answered ? undefined : { type: "success", pendingToolCallIds: [id] },
         );
         await expect(verified(events)).resolves.toBeDefined();
+        let pending: string[] | undefined;
+        let chartId: string | undefined;
+        await agent.runAgent(
+          { tools },
+          {
+            onToolCallStartEvent: ({ event }) => {
+              if (event.toolCallName === toolName) chartId = event.toolCallId;
+            },
+            onRunFinishedEvent: (params) => {
+              if (params.outcome === "success")
+                pending = params.pendingToolCallIds;
+            },
+          },
+        );
+        expect(chartId).toEqual(expect.any(String));
+        expect(chartId).not.toBe(CALL_ID);
+        expect(pending).toEqual(answered ? [] : [chartId]);
       },
     );
   });
@@ -322,10 +414,8 @@ describe.each(PATHS)("an attributed delegation (%s)", (_kind, make) => {
     const events = await collectEvents(agent, FIRST_TURN);
     const [failed, retried] = ofType(events, EventType.TOOL_CALL_RESULT);
     expect(failed.content).toContain("lookup failed");
-    expect(retried).toMatchObject({
-      toolCallId: failed.toolCallId,
-      content: "",
-    });
+    expect(retried.toolCallId).not.toBe(failed.toolCallId);
+    expect(retried.content).toBe("");
     await verified(events);
   });
 
@@ -367,8 +457,11 @@ describe.each(PATHS)("an attributed delegation (%s)", (_kind, make) => {
       (e) => e.subagentRunId,
     );
     expect(results).toHaveLength(2);
+    expect(results[1].toolCallId).not.toBe(results[0].toolCallId);
     expect(results[1]).toMatchObject({
-      toolCallId: results[0].toolCallId,
+      toolCallId: ofType(events, EventType.TOOL_CALL_START)
+        .filter((e) => e.subagentRunId)
+        .at(-1).toolCallId,
       content: "The tool call ended without a result.",
     });
     await verified(events);

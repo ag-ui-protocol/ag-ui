@@ -59,17 +59,6 @@ describe("RUN_FINISHED pendingToolCallIds", () => {
     expect(params.pendingToolCallIds).toEqual([]);
   });
 
-  it("counts an ID as pending again when a later call reuses it", async () => {
-    const params = await finishedParams([
-      runStarted,
-      ...toolCall("tc-1"),
-      toolResult("tc-1"),
-      ...toolCall("tc-1"),
-      { type: EventType.RUN_FINISHED, threadId: "t", runId: "r" } as BaseEvent,
-    ]);
-    expect(params.pendingToolCallIds).toEqual(["tc-1"]);
-  });
-
   it("derives the unanswered tool calls from the stream when the producer names none", async () => {
     const params = await finishedParams([
       runStarted,

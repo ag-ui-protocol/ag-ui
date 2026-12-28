@@ -51,7 +51,7 @@ import type { Observable } from "rxjs";
 import { catchError, defaultIfEmpty } from "rxjs/operators";
 import untruncateJson from "untruncate-json";
 import { applyPatchWithinCopyBudget, createCopyBudget } from "../json-patch";
-import { randomUUID, structuredClone_ } from "../utils";
+import { structuredClone_ } from "../utils";
 import { applyInOrder, type Backlog } from "./apply-in-order";
 import { MessageLookup } from "./message-lookup";
 import { type DebugLoggerInput, resolveDebugLogger } from "@/debug-logger";
@@ -736,14 +736,6 @@ const applyEvents = (
   // a new run) begins a new argument stream, including for a call in history.
   const activeToolCallIds = new Set<string>();
   const replaceToolCallArgs = new Set<string>();
-  // The lookup indexes the first holder. After ID reuse, deltas belong to the new one.
-  const reusedCallParents = new Map<string, string>();
-  const toolCallOwner = (id: string) => {
-    const parent = reusedCallParents.get(id);
-    return parent === undefined
-      ? lookup.toolCallOwner(messages, id)
-      : lookup.find(messages, parent);
-  };
   let runToolCallIds: string[] = [];
   let answeredToolCallIds = new Set<string>();
   const pendingToolCallIdsOf = (e: RunFinishedEvent): string[] => {
@@ -1064,11 +1056,10 @@ const applyEvents = (
             // turn. Resolve the existing entry the same way TOOL_CALL_ARGS
             // does, and do it before resolveOrCreateAssistantMessage so a
             // replay can't append a stray empty assistant message either.
-            const ownerMessage = toolCallOwner(toolCallId) as AssistantMessage | undefined;
-            const reused = answeredToolCallIds.delete(toolCallId);
-            const existingToolCall = reused
-              ? undefined
-              : ownerMessage?.toolCalls?.find((tc) => tc.id === toolCallId);
+            const ownerMessage = lookup.toolCallOwner(messages, toolCallId) as
+              | AssistantMessage
+              | undefined;
+            const existingToolCall = ownerMessage?.toolCalls?.find((tc) => tc.id === toolCallId);
 
             if (!activeToolCallIds.has(toolCallId)) {
               activeToolCallIds.add(toolCallId);
@@ -1095,21 +1086,10 @@ const applyEvents = (
               return emitUpdates();
             }
 
-            let parent = parentMessageId;
-            if (reused) {
-              // Two calls with the same ID in one message cannot be paired with their results.
-              const holder = parent ? lookup.find(messages, parent) : undefined;
-              const needsParent =
-                !parent ||
-                (holder &&
-                  (holder.role !== "assistant" ||
-                    holder.toolCalls?.some((tc) => tc.id === toolCallId)));
-              if (needsParent) parent = randomUUID();
-            }
             const lengthBefore = messages.length;
             const targetMessage = resolveOrCreateAssistantMessage(
               messages,
-              parent,
+              parentMessageId,
               toolCallId,
               lookup,
             );
@@ -1136,7 +1116,6 @@ const applyEvents = (
             };
             targetMessage.toolCalls.push(newToolCall);
             lookup.addedToolCall(messages, targetMessage, toolCallId);
-            if (reused) reusedCallParents.set(toolCallId, targetMessage.id);
 
             applyEventMetadata(newToolCall, event);
 
@@ -1150,7 +1129,7 @@ const applyEvents = (
           const { toolCallId, delta } = event as ToolCallArgsEvent;
 
           // Find the message containing this tool call
-          const targetMessage = toolCallOwner(toolCallId) as AssistantMessage;
+          const targetMessage = lookup.toolCallOwner(messages, toolCallId) as AssistantMessage;
 
           if (!targetMessage) {
             console.warn(
@@ -1217,7 +1196,7 @@ const applyEvents = (
           const { toolCallId } = event as ToolCallEndEvent;
 
           // Find the message containing this tool call
-          const targetMessage = toolCallOwner(toolCallId) as AssistantMessage;
+          const targetMessage = lookup.toolCallOwner(messages, toolCallId) as AssistantMessage;
 
           if (!targetMessage) {
             console.warn(
@@ -1814,7 +1793,6 @@ const applyEvents = (
           // Handle input.messages if present and stopPropagation is not set
           if (mutation.stopPropagation !== true) {
             activeToolCallIds.clear();
-            reusedCallParents.clear();
             replaceToolCallArgs.clear();
             const runStartedEvent = event as RunStartedEvent;
 
