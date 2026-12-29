@@ -5,9 +5,10 @@ The adapter manages the SDK lifecycle internally — the server just
 calls adapter.run(input_data) and streams the resulting AG-UI events.
 """
 
+import hmac
 import os
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from ag_ui_claude_sdk import add_claude_fastapi_endpoint
@@ -35,6 +36,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Claude SDK workers inherit the process environment. Keep this server-only
+# credential out of every worker's environment.
+guidance_token = os.environ.pop("AG_UI_GUIDANCE_TOKEN", "").strip()
+
 adapters = {
     "agentic_chat": create_agentic_chat_adapter(),
     "backend_tool_rendering": create_backend_tool_adapter(),
@@ -43,8 +48,21 @@ adapters = {
     "tool_based_generative_ui": create_tool_based_generative_ui_adapter(),
 }
 
+def authorize_guidance(request: Request) -> bool:
+    scheme, _, credential = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(
+        credential.lstrip(" ").encode(), guidance_token.encode()
+    ):
+        raise HTTPException(status_code=401, detail="Invalid agent credential")
+    return True
+
+
 for name, adapter in adapters.items():
-    add_claude_fastapi_endpoint(app=app, adapter=adapter, path=f"/{name}")
+    add_claude_fastapi_endpoint(
+        app, adapter, path=f"/{name}",
+        authorize_guidance=authorize_guidance if guidance_token else None,
+        trusted_ingress=os.environ.get("AG_UI_TRUSTED_INGRESS") == "true",
+    )
 
 
 @app.get("/health")

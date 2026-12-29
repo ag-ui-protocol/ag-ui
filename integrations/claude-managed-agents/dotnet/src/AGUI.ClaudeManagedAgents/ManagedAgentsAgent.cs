@@ -72,7 +72,9 @@ public sealed partial class ManagedAgentsAgent
         }
 
         _options = options;
-        _client = options.Client ?? new AnthropicManagedAgentsClient(options.AnthropicClient ?? new Anthropic.AnthropicClient());
+        _client = options.Client ?? (options.AnthropicClient is { } anthropic
+            ? new AnthropicManagedAgentsClient(anthropic)
+            : new AnthropicManagedAgentsClient());
         _store = options.SessionStore ?? new InMemorySessionStore();
 
         // Normalized names may collide (e.g. "search.web" and "search_web"); last write wins,

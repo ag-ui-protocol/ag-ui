@@ -3,8 +3,46 @@
 // Regenerate: pnpm --filter @ag-ui/spec generate
 /* eslint-disable */
 
-import { z } from "zod/v4";
+import * as z from "zod/v4";
+import { en as zodEnglish } from "zod/v4/locales";
 import { EventType } from "./types";
+
+// Some Zod releases mark their modules side-effect free, so bundlers can
+// drop the classic entry's English registration (colinhacks/zod#5953).
+// Register English only when no locale is set, as newer Zod releases do.
+if (!z.config().localeError) z.config(zodEnglish());
+
+/**
+ * z.array, but validation stops at the first invalid item. Refinements such as
+ * .min() build a new schema and lose this.
+ */
+function firstIssueArray<T extends z.ZodType>(element: T): z.ZodArray<T> {
+  const schema = z.array(element);
+  const parseAll = schema._zod.parse;
+  const parse: typeof parseAll = (payload, ctx) => {
+    const input: unknown = payload.value;
+    if (!Array.isArray(input)) return parseAll(payload, ctx);
+    const output = Array(input.length);
+    for (let i = 0; i < input.length; i++) {
+      const item = element._zod.run({ value: input[i], issues: [] }, ctx);
+      // Only a custom async check gets here, and none is generated.
+      if (item instanceof Promise) return parseAll(payload, ctx);
+      if (item.issues.length > 0) {
+        // Not z.core.util.prefixIssues: naming z.core bundles every Zod locale.
+        for (const issue of item.issues) {
+          payload.issues.push({ ...issue, path: [i, ...(issue.path ?? [])] });
+        }
+        return payload;
+      }
+      output[i] = item.value;
+    }
+    payload.value = output;
+    return payload;
+  };
+  schema._zod.parse = parse;
+  schema._zod.run = parse;
+  return schema;
+}
 
 /**
  * The discriminator carried by every event.
@@ -515,7 +553,7 @@ export const AssistantMessageSchema = z.looseObject({
   encryptedValue: z.string().optional(),
   metadata: MetadataSchema.optional(),
   content: z.string().optional(),
-  toolCalls: z.array(ToolCallSchema).optional(),
+  toolCalls: firstIssueArray(ToolCallSchema).optional(),
 });
 
 /**
@@ -528,7 +566,7 @@ export const UserMessageSchema = z.looseObject({
   name: z.string().optional(),
   encryptedValue: z.string().optional(),
   metadata: MetadataSchema.optional(),
-  content: z.union([z.string(), z.array(ContentPartSchema)]),
+  content: z.union([z.string(), firstIssueArray(ContentPartSchema)]),
 });
 
 /**
@@ -539,7 +577,7 @@ export const ToolMessageSchema = z.looseObject({
   subagentRunId: SubagentRunIdSchema.optional(),
   id: z.string(),
   role: z.literal("tool"),
-  content: z.union([z.string(), z.array(ContentPartSchema)]),
+  content: z.union([z.string(), firstIssueArray(ContentPartSchema)]),
   toolCallId: z.string(),
   error: z.string().optional(),
   encryptedValue: z.string().optional(),
@@ -732,14 +770,14 @@ export const RunAgentInputSchema = z.looseObject({
     .nullable()
     .transform((value) => value ?? undefined)
     .optional(),
-  messages: z.array(MessageSchema),
-  tools: z.array(ToolSchema).default(() => []),
-  context: z.array(ContextSchema).default(() => []),
+  messages: firstIssueArray(MessageSchema),
+  tools: firstIssueArray(ToolSchema).default(() => []),
+  context: firstIssueArray(ContextSchema).default(() => []),
   forwardedProps: z
     .any()
     .refine((value) => value !== null)
     .optional(),
-  resume: z.array(ResumeEntrySchema).optional(),
+  resume: firstIssueArray(ResumeEntrySchema).optional(),
 });
 
 /**

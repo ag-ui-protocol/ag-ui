@@ -8,6 +8,12 @@ import Foundation
 /// and testability. Implementations can use URLSession, mock responses,
 /// or custom networking stacks.
 ///
+/// Implementations must not follow redirects: return the 3xx response as it
+/// is. Following one re-sends the request, with its credential headers and,
+/// for 307 and 308, its body, to the host the `Location` header names, before
+/// `HttpTransport` can see it. `HttpTransport` fails any 3xx it receives with
+/// `ClientError.redirectRefused`.
+///
 /// ## Example Implementation
 ///
 /// ```swift
@@ -19,7 +25,9 @@ import Foundation
 ///     }
 ///
 ///     func execute(_ request: URLRequest) async throws -> HTTPResponse {
-///         let (bytes, urlResponse) = try await session.bytes(for: request)
+///         // redirectRefusal: a URLSessionTaskDelegate whose
+///         // willPerformHTTPRedirection handler passes nil.
+///         let (bytes, urlResponse) = try await session.bytes(for: request, delegate: redirectRefusal)
 ///         guard let httpResponse = urlResponse as? HTTPURLResponse else {
 ///             throw ClientError.invalidResponse
 ///         }

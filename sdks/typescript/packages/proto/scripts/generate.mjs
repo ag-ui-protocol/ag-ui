@@ -9,16 +9,14 @@ const packageDir = dirname(dirname(fileURLToPath(import.meta.url)));
 // given; joining it under the package would mint a junk directory on unix
 // and an invalid drive-mixed path on Windows.
 const generatedDir = process.env.PROTO_GENERATED_DIR ?? "src/generated";
-const outDir = isAbsolute(generatedDir)
-  ? generatedDir
-  : join(packageDir, generatedDir);
+const outDir = isAbsolute(generatedDir) ? generatedDir : join(packageDir, generatedDir);
 const protoDir = "src/proto";
 const binDir = join(packageDir, "node_modules", ".bin");
 const plugin = join(
   binDir,
   process.platform === "win32" ? "protoc-gen-ts_proto.CMD" : "protoc-gen-ts_proto",
 );
-const protoc = join(packageDir, "node_modules", "@protobuf-ts", "protoc", "protoc.js");
+const protoc = join(packageDir, "node_modules", "protoc", "protoc.cjs");
 
 mkdirSync(outDir, { recursive: true });
 

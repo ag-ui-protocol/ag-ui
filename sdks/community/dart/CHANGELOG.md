@@ -5,6 +5,47 @@ All notable changes to the AG-UI Dart SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-21
+
+### Added
+- Add `SubagentStartedEvent`, `SubagentFinishedEvent`, and `SubagentErrorEvent`
+  with canonical linkage fields, metadata, and success or suspended outcomes.
+  Child terminal events leave the parent run's HTTP stream open. The HTTP client
+  rejects unknown terminals, repeated announcements, unfinished children, and
+  conflicting entity ownership while accepting attribution without announcements.
+  Receivers drop extra protocol properties and unknown optional outcome variants;
+  malformed known fields still fail validation.
+- Preserve decoder redaction through indexed batch errors, honor canonical tool
+  aliases when seeding ownership, and validate encrypted-value target ownership.
+  A second run cannot start while the earlier root or its children remain active.
+  A mismatched root finish fails before changing lifecycle or response cleanup.
+- Bind injected client adapters to one wire object at a time, requiring exactly
+  one returned event and preserving batch order with indexed, redacted failures.
+- Compact chunks currently pass through without lane expansion. Subagent lane
+  closure before a child terminal is tracked in ag-ui-protocol/ag-ui#3563.
+- Add `EventType.subagentStarted`, `EventType.subagentFinished`, and
+  `EventType.subagentError`. Existing enum values retain their indexes.
+  Exhaustive switches over `EventType` or `BaseEvent` must handle the new cases.
+  Existing constructors and legacy thinking events remain available.
+
+### Changed
+
+- **Breaking:** the minimum Dart SDK is now 3.4.0 (was 3.3.0), and the
+  minimum `package:http` is now 1.3.0 (`http: ^1.3.0`, was `^1.1.0`).
+  http 1.3.0 is the first release whose browser client can turn redirects
+  off, and it requires Dart 3.4.0. Projects on Dart 3.3, or on Flutter
+  releases that ship Dart 3.3, must upgrade.
+
+### Fixed
+
+- Bound incremental SSE byte-to-line framing before a terminator or end of
+  stream. `SseParser` and `SseClient` now accept `maxLineCodeUnits`, derived
+  from `maxDataCodeUnits + 7` when omitted. Oversized lines and malformed
+  UTF-8 cancel the input once, discard partial fields, and report a
+  content-free `FormatException` without flushing a partial message.
+- Forward synchronous SSE source subscription failures through the returned
+  stream with their original stack, then close without an uncaught zone error.
+
 ## [0.3.0]
 
 ### Breaking Changes (review-fix pass)
@@ -608,6 +649,7 @@ matching the existing scrub in `MessagesSnapshotEvent.fromJson`.
 - Advanced retry strategies planned for future release
 - Event caching and offline support planned for future release
 
+[0.4.0]: https://github.com/ag-ui-protocol/ag-ui/releases/tag/dart-v0.4.0
 [0.3.0]: https://github.com/ag-ui-protocol/ag-ui/releases/tag/dart-v0.3.0
 [0.2.0]: https://github.com/ag-ui-protocol/ag-ui/releases/tag/dart-v0.2.0
 [0.1.0]: https://github.com/ag-ui-protocol/ag-ui/releases/tag/dart-v0.1.0
