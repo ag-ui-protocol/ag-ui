@@ -12,6 +12,7 @@ import { RunAgentInput, BaseEvent } from "@ag-ui/core";
 import { structuredClone_ } from "@/utils";
 import { transformHttpEventStream } from "@/transform/http";
 import { Observable } from "rxjs";
+import { finalize } from "rxjs/operators";
 import { AgentSubscriber } from "./subscriber";
 
 interface RunHttpAgentConfig extends RunAgentParameters {
@@ -52,24 +53,35 @@ function isRedirectRefusalError(error: unknown): boolean {
   return pattern.test(error.message) || (cause instanceof Error && pattern.test(cause.message));
 }
 
-/** A signal that aborts, with the same reason, as soon as either input does. */
-function anySignal(first: AbortSignal, second: AbortSignal): AbortSignal {
+/**
+ * A signal that aborts, with the same reason, as soon as either input does.
+ * `dispose` removes the listeners the manual fallback adds to the inputs.
+ */
+function anySignal(
+  first: AbortSignal,
+  second: AbortSignal,
+): { signal: AbortSignal; dispose?: () => void } {
   // Older browsers and Node before 20.3 have no AbortSignal.any.
   if (typeof AbortSignal.any === "function") {
-    return AbortSignal.any([first, second]);
+    return { signal: AbortSignal.any([first, second]) };
   }
   const combined = new AbortController();
-  for (const signal of [first, second]) {
-    if (signal.aborted) {
-      combined.abort(signal.reason);
-      break;
-    }
-    signal.addEventListener("abort", () => combined.abort(signal.reason), {
-      once: true,
-      signal: combined.signal,
-    });
+  const dispose = () => {
+    first.removeEventListener("abort", forwardAbort);
+    second.removeEventListener("abort", forwardAbort);
+  };
+  function forwardAbort() {
+    dispose();
+    combined.abort(first.aborted ? first.reason : second.reason);
   }
-  return combined.signal;
+
+  if (first.aborted || second.aborted) {
+    forwardAbort();
+  } else {
+    first.addEventListener("abort", forwardAbort);
+    second.addEventListener("abort", forwardAbort);
+  }
+  return { signal: combined.signal, dispose };
 }
 
 export class HttpAgent extends AbstractAgent {
@@ -145,6 +157,7 @@ export class HttpAgent extends AbstractAgent {
     // Capture this run's controller so a later reassignment of the public
     // field cannot redirect the idle-timeout abort to a different run.
     const abortController = this.abortController;
+    let disposeSignal: (() => void) | undefined;
     // No redirect is followed: a 3xx fails the run, and on a runtime whose
     // fetch follows redirects itself nothing is sent (see fetchWithoutRedirects).
     const fetchResponse = async () => {
@@ -155,12 +168,11 @@ export class HttpAgent extends AbstractAgent {
         // A requestInit override can return its own signal. The idle timeout
         // aborts this run's controller, so fetch has to listen to both.
         if (idleTimeoutMs !== undefined && requestInit.signal !== abortController.signal) {
-          requestInit = {
-            ...requestInit,
-            signal: requestInit.signal
-              ? anySignal(abortController.signal, requestInit.signal)
-              : abortController.signal,
-          };
+          const linked = requestInit.signal
+            ? anySignal(abortController.signal, requestInit.signal)
+            : undefined;
+          disposeSignal = linked?.dispose;
+          requestInit = { ...requestInit, signal: linked?.signal ?? abortController.signal };
         }
         return await fetchWithoutRedirects(
           (url: string, init: RequestInit) => this.fetch(url, init),
@@ -194,7 +206,12 @@ export class HttpAgent extends AbstractAgent {
                 abortController.abort(error);
               }
             },
-          });
+          }).pipe(
+            finalize(() => {
+              // Let the synchronous timeout abort reach fetch after subscriber.error().
+              if (disposeSignal) queueMicrotask(disposeSignal);
+            }),
+          );
     return transformHttpEventStream(httpEvents, this.debugLogger);
   }
 
