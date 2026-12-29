@@ -43,6 +43,10 @@ interface ToolCallOccurrence {
   streamed?: boolean;
 }
 
+/** Key for a tool result, by the call it answers and its own message ID. */
+const resultKey = (toolCallId: string, messageId: string): string =>
+  JSON.stringify([toolCallId, messageId]);
+
 export class FilterToolCallsMiddleware extends Middleware {
   private readonly allowedTools?: Set<string>;
   private readonly disallowedTools?: Set<string>;
@@ -88,6 +92,16 @@ export class FilterToolCallsMiddleware extends Middleware {
       // older occurrence of the same ID to the ledger mid-stream, and that
       // older call's decision must not take over the open stream.
       const openStreamDecisions = new Map<string, boolean[]>();
+      // Results a snapshot omitted because their owner was ambiguous (see
+      // filterMessages). The omission has to stick for the rest of the
+      // run: the same result arriving as a live TOOL_CALL_RESULT would
+      // otherwise be handed to the earliest unanswered call — the allowed
+      // one, whenever it came first — forwarded, and then kept by every
+      // later snapshot through the exact message-ID match that forwarding
+      // recorded. Remembering the result itself, rather than assigning it
+      // to a blocked occurrence, leaves the calls' own accounting (who is
+      // still awaiting a result) exactly as it was.
+      const ambiguousResultIds = new Set<string>();
       const occurrencesFor = (toolCallId: string): ToolCallOccurrence[] => {
         let occurrences = occurrencesById.get(toolCallId);
         if (!occurrences) {
@@ -106,6 +120,7 @@ export class FilterToolCallsMiddleware extends Middleware {
           if (event.type === EventType.RUN_STARTED) {
             occurrencesById.clear();
             openStreamDecisions.clear();
+            ambiguousResultIds.clear();
             // RUN_STARTED can echo the request history in `input.messages`;
             // a filtered call would reappear through it when the client
             // restores that history, so run the echoed messages through the
@@ -113,7 +128,11 @@ export class FilterToolCallsMiddleware extends Middleware {
             // input untouched.
             const runStarted = event as RunStartedEvent;
             if (runStarted.input && Array.isArray(runStarted.input.messages)) {
-              const messages = this.filterMessages(runStarted.input.messages, occurrencesById);
+              const messages = this.filterMessages(
+                runStarted.input.messages,
+                occurrencesById,
+                ambiguousResultIds,
+              );
               if (messages !== runStarted.input.messages) {
                 return { ...runStarted, input: { ...runStarted.input, messages } };
               }
@@ -126,7 +145,11 @@ export class FilterToolCallsMiddleware extends Middleware {
           // arguments and tool-result message included — unless the snapshot
           // is rewritten the same way.
           if (event.type === EventType.MESSAGES_SNAPSHOT) {
-            return this.filterSnapshot(event as MessagesSnapshotEvent, occurrencesById);
+            return this.filterSnapshot(
+              event as MessagesSnapshotEvent,
+              occurrencesById,
+              ambiguousResultIds,
+            );
           }
 
           // Handle TOOL_CALL_START events. A fresh START is a new occurrence
@@ -199,6 +222,18 @@ export class FilterToolCallsMiddleware extends Middleware {
           // call even if it renames it.
           if (event.type === EventType.TOOL_CALL_RESULT) {
             const toolCallResultEvent = event as ToolCallResultEvent;
+            // A result already omitted from a snapshot as ambiguous stays
+            // filtered when it arrives live, and is not recorded against
+            // any occurrence: recording it would let later snapshots keep
+            // it through the exact message-ID match. It had no exact owner
+            // when it was omitted, so this does not override one.
+            if (
+              ambiguousResultIds.has(
+                resultKey(toolCallResultEvent.toolCallId, toolCallResultEvent.messageId),
+              )
+            ) {
+              return null;
+            }
             const occurrences = occurrencesById.get(toolCallResultEvent.toolCallId) ?? [];
             const exact = occurrences.find(
               (candidate) => candidate.resultMessageId === toolCallResultEvent.messageId,
@@ -261,7 +296,10 @@ export class FilterToolCallsMiddleware extends Middleware {
    * the unmatched results do not cover them one-for-one, a result's owner
    * is ambiguous: the allowed call is kept but the result is omitted,
    * since assigning it in order would expose it whenever the allowed
-   * call happens to come first.
+   * call happens to come first. An omitted result is remembered for the
+   * rest of the run (`ambiguousResultIds`), so neither a live
+   * TOOL_CALL_RESULT with the same message ID nor a later snapshot
+   * restating it brings it back.
    * Stripping an earlier blocked occurrence never re-blocks a later allowed
    * occurrence of the same ID that is still streaming. A snapshot with
    * nothing to strip is returned as-is, by reference.
@@ -269,17 +307,19 @@ export class FilterToolCallsMiddleware extends Middleware {
   private filterSnapshot(
     event: MessagesSnapshotEvent,
     occurrencesById: Map<string, ToolCallOccurrence[]>,
+    ambiguousResultIds: Set<string>,
   ): MessagesSnapshotEvent {
     if (!Array.isArray(event.messages)) {
       return event;
     }
-    const messages = this.filterMessages(event.messages, occurrencesById);
+    const messages = this.filterMessages(event.messages, occurrencesById, ambiguousResultIds);
     return messages === event.messages ? event : { ...event, messages };
   }
 
   private filterMessages(
     inputMessages: Message[],
     occurrencesById: Map<string, ToolCallOccurrence[]>,
+    ambiguousResultIds: Set<string>,
   ): Message[] {
     const event = { messages: inputMessages };
 
@@ -400,6 +440,12 @@ export class FilterToolCallsMiddleware extends Middleware {
       if (message.role !== "tool") {
         return;
       }
+      // Omitted as ambiguous earlier in this run: stays omitted however
+      // often the snapshot restates it.
+      if (ambiguousResultIds.has(resultKey(message.toolCallId, message.id))) {
+        strippedResults.add(message);
+        return;
+      }
       const ledger = occurrencesById.get(message.toolCallId) ?? [];
       const calls = callsById.get(message.toolCallId) ?? [];
       // Exact result-message-ID match first. Otherwise the result belongs
@@ -467,6 +513,7 @@ export class FilterToolCallsMiddleware extends Middleware {
           (ambiguousTurns.has(turnKey) || unmatchedResults !== candidates.length)
         ) {
           ambiguousTurns.add(turnKey);
+          ambiguousResultIds.add(resultKey(message.toolCallId, message.id));
           strippedResults.add(message);
           return;
         }

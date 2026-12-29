@@ -507,14 +507,24 @@ describe("FilterToolCallsMiddleware - MESSAGES_SNAPSHOT", () => {
         { id: "r", role: "tool", toolCallId: "call_0", content: "unassigned" },
       ],
     };
+    const replay = {
+      type: EventType.TOOL_CALL_RESULT,
+      toolCallId: "call_0",
+      messageId: "r",
+      content: "unassigned",
+    } as BaseEvent;
     const events = (await middleware
-      .run(makeInput(), new SnapshotAgent([snapshot]))
+      .run(makeInput(), new SnapshotAgent([snapshot, replay, snapshot]))
       .pipe(toArray())
       .toPromise()) as BaseEvent[];
 
-    expect((events[0] as MessagesSnapshotEvent).messages).toEqual([
-      { id: first === "weather" ? "a1" : "a2", role: "assistant", toolCalls: [call("weather")] },
-    ]);
+    const expected = {
+      ...snapshot,
+      messages: [
+        { id: first === "weather" ? "a1" : "a2", role: "assistant", toolCalls: [call("weather")] },
+      ],
+    };
+    expect(events).toEqual([expected, expected]);
   });
 
   it("prefers an exact result-message-ID match over the call immediately before the result", async () => {
