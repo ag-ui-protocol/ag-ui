@@ -1115,6 +1115,32 @@ it.each([
   },
 );
 
+it("persists both resolutions before the ordinary child finishes", async () => {
+  const run = new RecoveryRun(undefined, input(), [pending.name]);
+  const a = { id: "a", name: "Read", input: { file_path: "/a" } };
+  const b = { id: "b", name: "Read", input: { file_path: "/b" } };
+  run.observeHostDeferral(a, "agent-a");
+  run.observeChildTool(a, "parent-a", "agent-a");
+  run.observe("native", "profile");
+  run.observeChildTool(b, "parent-b", "agent-b");
+  await run.hook(hookInput, pending.id, {
+    signal: new AbortController().signal,
+  });
+
+  // Mirror the adapter's save-on-change behavior.
+  let saved = structuredClone(run.binding);
+  if (run.observeToolResult(a.id, "parent-a", "agent-a"))
+    saved = structuredClone(run.binding);
+  const afterA = saved;
+  if (run.observeToolResult(pending.id, null))
+    saved = structuredClone(run.binding);
+
+  // Stop before the parent result can repair a stale checkpoint.
+  expect(saved?.unsupportedPendingTools).toBeUndefined();
+  expect(() => new RecoveryRun(saved, newUserTurn())).not.toThrow();
+  expect(afterA?.unsupportedPendingTools).toEqual([pending]);
+});
+
 it("does not record a top-level host deferral as a child diagnostic", () => {
   const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
   run.observeHostDeferral(pending);

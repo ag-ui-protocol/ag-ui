@@ -165,6 +165,8 @@ export class RecoveryRun {
    * parent. Cleared once the assistant record reconciles the placeholder.
    */
   private earlyParents = new Map<string, Set<string>>();
+  /** A retained multi-call batch keeps its diagnostic until open children finish. */
+  private retainedBatch = false;
   private childEntriesFor(toolUseId: string): [string, ChildTool][] {
     return [...this.childTools.entries()].filter(
       ([, child]) => child.id === toolUseId,
@@ -547,13 +549,15 @@ export class RecoveryRun {
       this.hostDeferredTools.delete(scopedToolKey(toolUseId, agentId));
     }
     // A correlated child result can complete the last outstanding call in a batch.
-    const observed =
-      this.deferredTools.delete(toolUseId) || childEntry !== undefined;
+    const deferredToolResolved = this.deferredTools.delete(toolUseId);
+    const observed = deferredToolResolved || childEntry !== undefined;
     const changed = this.observePendingToolResult(toolUseId);
-    // An ordinary child can outlive the last deferred one.
+    // Refresh the saved diagnostic when a deferred call resolves; an ordinary
+    // child can outlive the last deferred one. Retained batches keep the
+    // existing completion checks below.
     if (
-      childEntry?.[1].deferred &&
-      this.deferredTools.size === 0 &&
+      !this.retainedBatch &&
+      (childEntry?.[1].deferred || deferredToolResolved) &&
       this.binding?.unsupportedPendingTools
     ) {
       this.recordUnsupportedPendingTools();
@@ -568,6 +572,7 @@ export class RecoveryRun {
       this.binding?.unsupportedPendingTools
     ) {
       delete this.binding.unsupportedPendingTools;
+      this.retainedBatch = false;
       return true;
     }
     return changed;
@@ -609,6 +614,7 @@ export class RecoveryRun {
         .map(([, tool]) => tool),
       ...children,
     ];
+    this.retainedBatch = this.deferredTools.size > 1;
     // Child identities are diagnostic, never parent-session resume targets.
     if (this.binding!.pending && childIds.has(this.binding!.pending.id))
       delete this.binding!.pending;
@@ -692,8 +698,10 @@ export class RecoveryRun {
     }
     if (this.deferredTools.size > 1 || deferredChildren.size) {
       this.recordUnsupportedPendingTools();
-    } else if (!result.is_error || this.deferredTools.size === 0)
+    } else if (!result.is_error || this.deferredTools.size === 0) {
       delete this.binding.unsupportedPendingTools;
+      this.retainedBatch = false;
+    }
   }
 }
 function sameJson(a: unknown, b: unknown): boolean {
