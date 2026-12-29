@@ -334,4 +334,39 @@ describe("async onRunFinalized", () => {
       agent.run = original;
     },
   );
+  it.each(methods)(
+    "%s applies both messages and state when an onMessagesChanged observer throws",
+    async (method) => {
+      const agent = new SnapshotAgent({ threadId: "t" });
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const stateSeen = vi.fn();
+      try {
+        await agent[method](
+          { runId: "r" },
+          {
+            async onRunFinalized() {
+              await Promise.resolve();
+              return {
+                messages: [{ id: "m", role: "user", content: "hi" }],
+                state: { value: "finalized" },
+              };
+            },
+            onMessagesChanged() {
+              throw new Error("observer boom");
+            },
+            onStateChanged({ state }) {
+              stateSeen(state);
+            },
+          },
+        );
+        // The finalizer's mutation is applied as a unit, whatever the observers do.
+        expect(agent.messages).toEqual([{ id: "m", role: "user", content: "hi" }]);
+        expect(agent.state).toEqual({ value: "finalized" });
+        // The remaining observers are still told.
+        expect(stateSeen).toHaveBeenCalledWith({ value: "finalized" });
+      } finally {
+        errorSpy.mockRestore();
+      }
+    },
+  );
 });

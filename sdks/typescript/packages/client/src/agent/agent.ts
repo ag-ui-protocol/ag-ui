@@ -896,27 +896,42 @@ export abstract class AbstractAgent {
       onRunFinalizedMutation.messages !== undefined ||
       onRunFinalizedMutation.state !== undefined
     ) {
-      if (onRunFinalizedMutation.messages !== undefined) {
-        this.messages = onRunFinalizedMutation.messages;
+      // Apply the whole mutation before telling anyone: detaching callers are told
+      // it has been applied, so a throwing observer must not leave messages and state
+      // half-written. Each observer is isolated so the others still run.
+      const messagesChanged = onRunFinalizedMutation.messages !== undefined;
+      const stateChanged = onRunFinalizedMutation.state !== undefined;
+      if (messagesChanged) this.messages = onRunFinalizedMutation.messages!;
+      if (stateChanged) this.state = onRunFinalizedMutation.state!;
+      const notify = (call: (subscriber: AgentSubscriber) => unknown) =>
         subscribers.forEach((subscriber) => {
+          try {
+            void Promise.resolve(call(subscriber)).catch((error) =>
+              console.error("Subscriber notification after onRunFinalized failed:", error),
+            );
+          } catch (error) {
+            console.error("Subscriber notification after onRunFinalized failed:", error);
+          }
+        });
+      if (messagesChanged) {
+        notify((subscriber) =>
           subscriber.onMessagesChanged?.({
             messages: this.messages,
             state: this.state,
             agent: this,
             input,
-          });
-        });
+          }),
+        );
       }
-      if (onRunFinalizedMutation.state !== undefined) {
-        this.state = onRunFinalizedMutation.state;
-        subscribers.forEach((subscriber) => {
+      if (stateChanged) {
+        notify((subscriber) =>
           subscriber.onStateChanged?.({
             state: this.state,
             messages: this.messages,
             agent: this,
             input,
-          });
-        });
+          }),
+        );
       }
     }
   }
