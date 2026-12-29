@@ -1,10 +1,11 @@
 import { A2UIMiddleware } from "../../../../middlewares/a2ui-middleware/src";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { beforeEach, expect, it, vi } from "vitest";
-import { lastValueFrom, toArray, Subscriber } from "rxjs";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { from, lastValueFrom, toArray, Subscriber } from "rxjs";
+import { defaultApplyEvents, type AbstractAgent } from "@ag-ui/client";
 import { buildAguiToolMessage } from "./utils";
-import type { RunAgentInput, BaseEvent } from "@ag-ui/core";
+import type { RunAgentInput, BaseEvent, Message } from "@ag-ui/core";
 const sdk = vi.hoisted(() => ({
   query: vi.fn(),
   getSessionInfo: vi.fn(),
@@ -15,6 +16,7 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async (original) => ({
   ...sdk,
 }));
 import { ClaudeAgentAdapter } from "./adapter";
+import { ABANDONED_CHILD_TOOL_RESULT } from "./recovery";
 import type { SessionBinding } from "./recovery";
 const pending = {
   id: "original-call",
@@ -54,6 +56,9 @@ for (const behavior of ["allow", "deny"])
   it(`restores original session/profile after restart and ${behavior}s original call`, async () => {
     let saved: SessionBinding | undefined;
     const decisions: string[] = [];
+    // Recorded here and asserted after the run: an expect() inside the mocked
+    // SDK stream would surface only as a RUN_ERROR, hiding the real diff.
+    const resumed: unknown[] = [];
     const store = {
       load: async () => structuredClone(saved),
       save: async (_id: string, value: SessionBinding) => {
@@ -68,10 +73,12 @@ for (const behavior of ["allow", "deny"])
           session_id: "original-session",
         };
         if (options.resume) {
-          expect(options.resume).toBe("original-session");
-          expect(options.forkSession).toBe(false);
-          expect(options.cwd).toBe("/original");
-          expect(typeof prompt[Symbol.asyncIterator]).toBe("function");
+          resumed.push({
+            resume: options.resume,
+            forkSession: options.forkSession,
+            cwd: options.cwd,
+            promptIsStream: typeof prompt[Symbol.asyncIterator] === "function",
+          });
           const result = await options.hooks.PreToolUse[
             options.hooks.PreToolUse.length - 1
           ].hooks[0]({
@@ -110,6 +117,14 @@ for (const behavior of ["allow", "deny"])
       request(behavior),
     );
     expect(second[second.length - 1]).toMatchObject({ type: "RUN_FINISHED" });
+    expect(resumed).toEqual([
+      {
+        resume: "original-session",
+        forkSession: false,
+        cwd: "/original",
+        promptIsStream: true,
+      },
+    ]);
     expect(decisions).toEqual([behavior]);
     expect(saved).toEqual({
       sessionId: "original-session",
@@ -153,7 +168,7 @@ it("keeps pending recovery actionable without re-running the SDK", async () => {
     outcome: { type: "interrupt" },
   });
 });
-it("keeps frontend deferral pending with a ready HTTP proxy", async () => {
+it("keeps a frontend deferral pending without re-running the SDK", async () => {
   const deferred = {
     id: "frontend-original",
     name: "mcp__ag_ui__confirm",
@@ -319,6 +334,9 @@ for (const isError of [false, true])
         ],
       };
       const events: BaseEvent[] = [];
+      // Captured, not rethrown: RxJS reports a throw from an observer
+      // callback asynchronously, so it would land in some later test.
+      const errors: unknown[] = [];
       const adapter = new ClaudeAgentAdapter();
       const stream = (async function* () {
         yield {
@@ -347,12 +365,13 @@ for (const isError of [false, true])
             events.push(e);
           },
           error: (error: unknown) => {
-            throw error;
+            errors.push(error);
           },
           complete: () => {},
         }),
         { currentState: null },
       );
+      expect(errors).toEqual([]);
       const snapshot = events.find((e) => e.type === "MESSAGES_SNAPSHOT");
       expect(snapshot).toMatchObject({
         messages: [
@@ -371,6 +390,7 @@ for (const isError of [false, true])
 for (const newInput of [false, true])
   it(`retains new user input after durable recovery, newInput=${newInput}`, async () => {
     const received: unknown[] = [];
+    let receivedBeforeResult: unknown[] | undefined;
     sdk.query.mockImplementation(({ options, prompt }) =>
       (async function* () {
         const incoming = (async () => {
@@ -383,7 +403,7 @@ for (const newInput of [false, true])
           tool_name: pending.name,
           tool_input: pending.input,
         });
-        expect(received).toEqual([]);
+        receivedBeforeResult = [...received];
         yield {
           type: "result",
           subtype: "success",
@@ -438,6 +458,8 @@ for (const newInput of [false, true])
       ],
     });
     expect(events.at(-1)?.type).toBe("RUN_FINISHED");
+    // New input waits until the resumed call's turn has finished.
+    expect(receivedBeforeResult).toEqual([]);
     expect(received).toEqual(newInput ? ["New instruction"] : []);
     expect(sdk.query).toHaveBeenCalledTimes(1);
   });
@@ -452,6 +474,8 @@ it("completes an A2UI call through the actual SDK loopback tool with its native 
     },
   };
   const delivered: unknown[] = [];
+  const decisions: unknown[] = [];
+  let extraPrompts: unknown[] | undefined;
   let runs = 0;
   sdk.query.mockImplementation(({ options, prompt }) =>
     (async function* () {
@@ -463,9 +487,7 @@ it("completes an A2UI call through the actual SDK loopback tool with its native 
         tool_name: original.name,
         tool_input: original.input,
       });
-      expect(decision.hookSpecificOutput.permissionDecision).toBe(
-        resumed ? "allow" : "defer",
-      );
+      decisions.push(decision.hookSpecificOutput.permissionDecision);
       if (!resumed) {
         yield {
           type: "assistant",
@@ -527,7 +549,7 @@ it("completes an A2UI call through the actual SDK loopback tool with its native 
       };
       const extra = [];
       for await (const message of prompt) extra.push(message);
-      expect(extra).toEqual([]);
+      extraPrompts = extra;
     })(),
   );
   const adapter = new ClaudeAgentAdapter();
@@ -548,6 +570,9 @@ it("completes an A2UI call through the actual SDK loopback tool with its native 
   );
   expect(events.filter((event) => event.type === "RUN_ERROR")).toEqual([]);
   expect(runs).toBe(2);
+  expect(decisions).toEqual(["defer", "allow"]);
+  // The resumed run's prompt stream ends with no queued user turn.
+  expect(extraPrompts).toEqual([]);
   expect(delivered).toEqual([
     { content: [{ type: "text", text: '{"status":"rendered"}' }] },
   ]);
@@ -566,7 +591,7 @@ it("completes an A2UI call through the actual SDK loopback tool with its native 
   );
 });
 
-it("closes the SDK query when a middleware consumer cancels", async () => {
+it("closes the SDK query when the consumer unsubscribes", async () => {
   let started!: () => void;
   const ready = new Promise<void>((resolve) => {
     started = resolve;
@@ -721,7 +746,13 @@ for (const cancelled of [false, true])
         .subscribe();
       await deferred;
       subscription.unsubscribe();
-    } else await collect(new ClaudeAgentAdapter(config), initial);
+    } else {
+      const first = await collect(new ClaudeAgentAdapter(config), initial);
+      expect(first.at(-1)).toMatchObject({
+        type: "RUN_ERROR",
+        message: expect.stringContaining("transport disconnected"),
+      });
+    }
     expect(saved?.unsupportedPendingTools).toEqual(calls);
     const before = structuredClone(saved);
     const events = await collect(new ClaudeAgentAdapter(config), {
@@ -838,6 +869,7 @@ for (const childOrder of ["none", "first", "last"] as const)
       expect(saved).toBeDefined();
       const restored = JSON.parse(saved!) as SessionBinding;
       expect(restored.pending).toBeUndefined();
+      expect(restored.unsupportedPendingTools).toBeUndefined();
       const events = await collect(new ClaudeAgentAdapter(config), {
         ...input,
         runId: "fresh",
@@ -845,7 +877,9 @@ for (const childOrder of ["none", "first", "last"] as const)
       });
       expect(events.at(-1)?.type).toBe("RUN_FINISHED");
       expect(sdk.query).toHaveBeenCalledTimes(2);
-      expect(restored.unsupportedPendingTools).toBeUndefined();
+      const after = JSON.parse(saved!) as SessionBinding;
+      expect(after.pending).toBeUndefined();
+      expect(after.unsupportedPendingTools).toBeUndefined();
     });
 
 it.each([false, true])(
@@ -924,7 +958,7 @@ it.each([false, true])(
 );
 
 it.each([false, true])(
-  "persists child diagnostics before rejecting parent completion (resolved=%s)",
+  "completes the parent turn whether or not a background child resolved (resolved=%s)",
   async (resolved) => {
     let saved: SessionBinding | undefined;
     const child = {
@@ -1001,24 +1035,235 @@ it.each([false, true])(
       },
     };
     const events = await collect(new ClaudeAgentAdapter(config), request());
-    expect(events.at(-1)?.type).toBe(resolved ? "RUN_FINISHED" : "RUN_ERROR");
-    if (!resolved) {
-      expect(saved?.unsupportedPendingTools).toEqual([
-        { ...child, parentToolUseId: "parent-agent" },
-      ]);
-      const restarted = await collect(
-        new ClaudeAgentAdapter(config),
-        request(),
-      );
-      expect(restarted.at(-1)?.type).toBe("RUN_ERROR");
-      expect(sdk.query).toHaveBeenCalledTimes(1);
-    }
+    expect(events.at(-1)?.type).toBe("RUN_FINISHED");
+    expect(saved).toBeDefined();
+    expect(saved!.sessionId).toBe("original-session");
+    expect(saved!.unsupportedPendingTools).toBeUndefined();
+    const restarted = await collect(new ClaudeAgentAdapter(config), {
+      ...request(),
+      runId: "fresh",
+      messages: [{ id: "next", role: "user", content: "new user turn" }],
+    });
+    expect(restarted.at(-1)?.type).toBe("RUN_FINISHED");
+    expect(sdk.query).toHaveBeenCalledTimes(2);
   },
 );
 
-it.each([[], ["FINAL"], ["OTHER"], ["FINAL", "FINAL"]])(
-  "reuses only the latest matching unstreamed assistant for result fallback: %j",
-  async (...texts: string[]) => {
+const subagentStore = (initial?: SessionBinding) => {
+  const state = { saved: initial ? JSON.stringify(initial) : undefined };
+  return {
+    state,
+    config: {
+      sessionRecovery: {
+        profile: "test",
+        resolveProfile: async () => ({}),
+        store: {
+          load: async () =>
+            state.saved
+              ? (JSON.parse(state.saved) as SessionBinding)
+              : undefined,
+          save: async (_id: string, binding: SessionBinding) => {
+            state.saved = JSON.stringify(binding);
+          },
+        },
+      },
+    },
+  };
+};
+const newUserTurn = (id: string): RunAgentInput => ({
+  ...request(),
+  runId: id,
+  messages: [{ id, role: "user", content: `turn ${id}` }],
+});
+
+it("lets the next message run after an error result ends the turn mid-subagent", async () => {
+  sdk.query.mockImplementation(() =>
+    (async function* () {
+      yield { type: "system", subtype: "init", session_id: "original-session" };
+      if (sdk.query.mock.calls.length === 1) {
+        yield {
+          type: "assistant",
+          parent_tool_use_id: null,
+          message: {
+            id: "parent-message",
+            content: [
+              {
+                type: "tool_use",
+                id: "parent-agent",
+                name: "Agent",
+                input: { prompt: "work" },
+              },
+            ],
+          },
+        };
+        yield {
+          type: "assistant",
+          parent_tool_use_id: "parent-agent",
+          message: {
+            id: "child-message",
+            content: [{ type: "tool_use", ...pending, id: "child-read" }],
+          },
+        };
+      }
+      yield {
+        type: "result",
+        subtype:
+          sdk.query.mock.calls.length === 1
+            ? "error_during_execution"
+            : "success",
+        session_id: "original-session",
+        is_error: sdk.query.mock.calls.length === 1,
+      };
+    })(),
+  );
+  const { state, config } = subagentStore();
+  const failed = await collect(
+    new ClaudeAgentAdapter(config),
+    newUserTurn("first"),
+  );
+  expect(failed.at(-1)?.type).toBe("RUN_ERROR");
+  expect(
+    (JSON.parse(state.saved!) as SessionBinding).unsupportedPendingTools,
+  ).toBeUndefined();
+  const next = await collect(
+    new ClaudeAgentAdapter(config),
+    newUserTurn("next"),
+  );
+  expect(next.at(-1)?.type).toBe("RUN_FINISHED");
+  expect(sdk.query).toHaveBeenCalledTimes(2);
+});
+
+it("still checks pending siblings after clearing a legacy child binding", async () => {
+  // Older releases could save a parent pending call next to child-only
+  // entries. Clearing the children leaves a single pending call, which must
+  // still get the native-history sibling check.
+  const calls = ["call-original", "sibling"].map((id) => ({
+    ...pending,
+    id,
+    name: "mcp__ag_ui__confirm",
+  }));
+  let saved: SessionBinding = {
+    sessionId: "original-session",
+    profile: "original",
+    pending: calls[0],
+    unsupportedPendingTools: [
+      { ...pending, id: "legacy-child", parentToolUseId: "parent-agent" },
+    ],
+  };
+  sdk.getSessionMessages.mockResolvedValue([
+    {
+      message: {
+        content: calls.map((call) => ({ type: "tool_use", ...call })),
+      },
+    },
+  ]);
+  const adapter = new ClaudeAgentAdapter({
+    sessionRecovery: {
+      profile: "original",
+      resolveProfile: async () => ({ cwd: "/original" }),
+      store: {
+        load: async () => structuredClone(saved),
+        save: async (_id, value) => {
+          saved = structuredClone(value);
+        },
+      },
+    },
+  });
+  const events = await collect(adapter, {
+    ...request(),
+    messages: [
+      {
+        id: "answer",
+        role: "tool",
+        toolCallId: calls[0].id,
+        content: "actual result",
+      },
+      { id: "next-user", role: "user", content: "Keep this next message" },
+    ],
+  });
+  expect(events.at(-1)).toMatchObject({
+    type: "RUN_ERROR",
+    message: expect.stringContaining("multiple pending tool calls"),
+  });
+  expect(saved.unsupportedPendingTools).toEqual(calls);
+  expect(saved.pending).toEqual(calls[0]);
+  expect(sdk.query).not.toHaveBeenCalled();
+});
+
+it("clears a legacy child-only binding when a new user message arrives", async () => {
+  let atSdkStart: string | undefined;
+  sdk.query.mockImplementation(() =>
+    (async function* () {
+      atSdkStart = state.saved;
+      yield { type: "system", subtype: "init", session_id: "original-session" };
+      yield {
+        type: "result",
+        subtype: "success",
+        session_id: "original-session",
+        is_error: false,
+      };
+    })(),
+  );
+  const { state, config } = subagentStore({
+    sessionId: "original-session",
+    profile: "test",
+    unsupportedPendingTools: [
+      { ...pending, id: "legacy-child", parentToolUseId: "parent-agent" },
+    ],
+  });
+  const events = await collect(
+    new ClaudeAgentAdapter(config),
+    newUserTurn("next"),
+  );
+  expect(events.at(-1)?.type).toBe("RUN_FINISHED");
+  expect(sdk.query).toHaveBeenCalledOnce();
+  // Cleared and persisted before the SDK starts.
+  expect(
+    (JSON.parse(atSdkStart!) as SessionBinding).unsupportedPendingTools,
+  ).toBeUndefined();
+  expect(
+    (JSON.parse(state.saved!) as SessionBinding).unsupportedPendingTools,
+  ).toBeUndefined();
+});
+
+it.each(["empty", "assistant-last"] as const)(
+  "keeps a legacy child-only binding without a new user turn (%s)",
+  async (history) => {
+    const { state, config } = subagentStore({
+      sessionId: "original-session",
+      profile: "test",
+      unsupportedPendingTools: [
+        { ...pending, id: "legacy-child", parentToolUseId: "parent-agent" },
+      ],
+    });
+    const before = state.saved;
+    const events = await collect(new ClaudeAgentAdapter(config), {
+      ...request(),
+      messages:
+        history === "empty"
+          ? []
+          : [
+              { id: "start", role: "user", content: "start" },
+              { id: "reply", role: "assistant", content: "no new user turn" },
+            ],
+    });
+    expect(events.at(-1)).toMatchObject({
+      type: "RUN_ERROR",
+      message: expect.stringContaining("child tool calls remain unresolved"),
+    });
+    expect(sdk.query).not.toHaveBeenCalled();
+    expect(state.saved).toBe(before);
+  },
+);
+
+it.each([
+  { texts: [] as string[], label: "no assistant" },
+  { texts: ["FINAL"], label: "one matching assistant" },
+  { texts: ["OTHER"], label: "one non-matching assistant" },
+  { texts: ["FINAL", "FINAL"], label: "two matching assistants" },
+])(
+  "reuses only the latest matching unstreamed assistant for result fallback: $label",
+  async ({ texts }) => {
     sdk.query.mockImplementation(() =>
       (async function* () {
         for (const [i, text] of texts.entries())
@@ -1051,3 +1296,296 @@ it.each([[], ["FINAL"], ["OTHER"], ["FINAL", "FINAL"]])(
     if (matches) expect(start.messageId).toBe(`canonical-${texts.length - 1}`);
   },
 );
+
+/** Pending tool calls as the real AG-UI client reducer computes them. */
+const clientPendingToolCalls = async (
+  input: RunAgentInput,
+  events: BaseEvent[],
+): Promise<string[] | undefined> => {
+  let pendingIds: string[] | undefined;
+  const agent = { messages: [], state: {} } as unknown as AbstractAgent;
+  await lastValueFrom(
+    defaultApplyEvents(input, from(events), agent, [
+      {
+        onRunFinishedEvent: (params) => {
+          if (params.outcome === "success")
+            pendingIds = params.pendingToolCallIds;
+        },
+      },
+    ]).pipe(toArray()),
+  );
+  return pendingIds;
+};
+
+describe("SDK-only subagent child calls in the client's tool-call stream", () => {
+  const frontend = {
+    id: "frontend-call",
+    name: "mcp__ag_ui__confirm",
+    input: { ok: true },
+  };
+  const child = {
+    id: "child-read",
+    name: "Read",
+    input: { file_path: "/fixture" },
+  };
+  const parentLaunch = {
+    type: "assistant",
+    parent_tool_use_id: null,
+    message: {
+      id: "parent-message",
+      content: [
+        {
+          type: "tool_use",
+          id: "parent-agent",
+          name: "Agent",
+          input: { prompt: "work", run_in_background: true },
+        },
+      ],
+    },
+  };
+  const childCall = (call: typeof child = child) => ({
+    type: "assistant",
+    parent_tool_use_id: "parent-agent",
+    message: {
+      id: `${call.id}-message`,
+      content: [{ type: "tool_use", ...call }],
+    },
+  });
+  const childStream = (call: typeof child = child) =>
+    [
+      { type: "message_start", message: { id: `${call.id}-message` } },
+      {
+        type: "content_block_start",
+        content_block: { type: "tool_use", ...call, input: {} },
+      },
+      {
+        type: "content_block_delta",
+        delta: {
+          type: "input_json_delta",
+          partial_json: JSON.stringify(call.input),
+        },
+      },
+      { type: "content_block_stop" },
+      { type: "message_stop" },
+    ].map((event) => ({
+      type: "stream_event",
+      parent_tool_use_id: "parent-agent",
+      event,
+    }));
+  const childResult = {
+    type: "user",
+    parent_tool_use_id: "parent-agent",
+    message: {
+      content: [
+        { type: "tool_result", tool_use_id: child.id, content: "child done" },
+      ],
+    },
+  };
+  const parentResult = {
+    type: "user",
+    parent_tool_use_id: null,
+    message: {
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: "parent-agent",
+          content: "Agent launched",
+        },
+      ],
+    },
+  };
+  const turn = (): RunAgentInput => ({
+    ...request(),
+    tools: [
+      { name: "confirm", description: "", parameters: { type: "object" } },
+    ],
+    messages: [{ id: "start", role: "user", content: "start" }],
+  });
+  const toolEventsFor = (events: BaseEvent[], id: string) =>
+    events.filter(
+      (event) =>
+        (event as { toolCallId?: string }).toolCallId === id &&
+        event.type.startsWith("TOOL_CALL"),
+    );
+  const indexOf = (events: BaseEvent[], type: string, id: string) =>
+    events.findIndex(
+      (event) =>
+        event.type === type &&
+        (event as { toolCallId?: string }).toolCallId === id,
+    );
+
+  it("streams a child call live, before its result arrives", async () => {
+    sdk.query.mockImplementation(() =>
+      (async function* () {
+        yield { type: "system", subtype: "init", session_id: "s" };
+        yield parentLaunch;
+        yield childCall();
+        yield parentResult;
+        yield childResult;
+        yield { type: "result", session_id: "s", is_error: false };
+      })(),
+    );
+    const { config } = subagentStore();
+    const input = turn();
+    const events = await collect(new ClaudeAgentAdapter(config), input);
+    expect(toolEventsFor(events, child.id).map((e) => e.type)).toEqual([
+      "TOOL_CALL_START",
+      "TOOL_CALL_ARGS",
+      "TOOL_CALL_END",
+      "TOOL_CALL_RESULT",
+    ]);
+    // Visible before the parent's own result, not held until the child's.
+    expect(indexOf(events, "TOOL_CALL_START", child.id)).toBeLessThan(
+      indexOf(events, "TOOL_CALL_RESULT", "parent-agent"),
+    );
+    expect(toolEventsFor(events, child.id).at(-1)).toMatchObject({
+      content: "child done",
+    });
+    expect(await clientPendingToolCalls(input, events)).toEqual([]);
+  });
+
+  it.each(["streamed", "complete"] as const)(
+    "closes an abandoned child once as not finished (%s)",
+    async (path) => {
+      sdk.query.mockImplementation(() =>
+        (async function* () {
+          yield { type: "system", subtype: "init", session_id: "s" };
+          yield parentLaunch;
+          if (path === "streamed") yield* childStream();
+          yield childCall();
+          yield parentResult;
+          yield { type: "result", session_id: "s", is_error: false };
+          // A late answer for the closed call is not sent a second time.
+          yield childResult;
+        })(),
+      );
+      const { config } = subagentStore();
+      const input = turn();
+      const events = await collect(new ClaudeAgentAdapter(config), input);
+      expect(events.at(-1)).toMatchObject({ type: "RUN_FINISHED" });
+      expect(toolEventsFor(events, child.id).map((e) => e.type)).toEqual([
+        "TOOL_CALL_START",
+        "TOOL_CALL_ARGS",
+        "TOOL_CALL_END",
+        "TOOL_CALL_RESULT",
+      ]);
+      expect(indexOf(events, "TOOL_CALL_START", child.id)).toBeLessThan(
+        indexOf(events, "TOOL_CALL_RESULT", "parent-agent"),
+      );
+      const closing = toolEventsFor(events, child.id).at(-1);
+      expect(closing).toMatchObject({
+        role: "tool",
+        content: ABANDONED_CHILD_TOOL_RESULT,
+      });
+      expect(ABANDONED_CHILD_TOOL_RESULT).toBe(
+        "The subagent ended before this call returned a result.",
+      );
+      const snapshot = [...events]
+        .reverse()
+        .find((event) => event.type === "MESSAGES_SNAPSHOT") as unknown as {
+        messages: Message[];
+      };
+      expect(
+        snapshot.messages.filter(
+          (m) => m.role === "tool" && m.toolCallId === child.id,
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          content: ABANDONED_CHILD_TOOL_RESULT,
+          error: ABANDONED_CHILD_TOOL_RESULT,
+        }),
+      ]);
+      expect(await clientPendingToolCalls(input, events)).toEqual([]);
+    },
+  );
+
+  it("leaves a deferred frontend call pending next to an abandoned child", async () => {
+    sdk.query.mockImplementation(({ options }) =>
+      (async function* () {
+        yield { type: "system", subtype: "init", session_id: "s" };
+        yield parentLaunch;
+        yield childCall();
+        yield parentResult;
+        yield {
+          type: "assistant",
+          parent_tool_use_id: null,
+          message: {
+            id: "frontend-message",
+            content: [{ type: "tool_use", ...frontend }],
+          },
+        };
+        await options.hooks.PreToolUse.at(-1).hooks[0]({
+          hook_event_name: "PreToolUse",
+          session_id: "s",
+          tool_use_id: frontend.id,
+          tool_name: frontend.name,
+          tool_input: frontend.input,
+        });
+        yield {
+          type: "result",
+          session_id: "s",
+          is_error: false,
+          stop_reason: "tool_deferred",
+          deferred_tool_use: frontend,
+        };
+      })(),
+    );
+    const { state, config } = subagentStore();
+    const input = turn();
+    const events = await collect(new ClaudeAgentAdapter(config), input);
+    expect(events.at(-1)).toMatchObject({
+      type: "RUN_FINISHED",
+      outcome: { type: "success", pendingToolCallIds: [frontend.id] },
+    });
+    expect(toolEventsFor(events, frontend.id).map((e) => e.type)).toEqual([
+      "TOOL_CALL_START",
+      "TOOL_CALL_ARGS",
+      "TOOL_CALL_END",
+    ]);
+    expect(toolEventsFor(events, child.id).at(-1)).toMatchObject({
+      type: "TOOL_CALL_RESULT",
+      content: ABANDONED_CHILD_TOOL_RESULT,
+    });
+    expect(await clientPendingToolCalls(input, events)).toEqual([frontend.id]);
+    expect((JSON.parse(state.saved!) as SessionBinding).pending).toEqual(
+      frontend,
+    );
+  });
+
+  it("gives a deferred child no closing result", async () => {
+    const deferredChild = { ...frontend, id: "deferred-child" };
+    sdk.query.mockImplementation(({ options }) =>
+      (async function* () {
+        yield { type: "system", subtype: "init", session_id: "s" };
+        yield parentLaunch;
+        yield childCall(deferredChild as unknown as typeof child);
+        await options.hooks.PreToolUse.at(-1).hooks[0]({
+          hook_event_name: "PreToolUse",
+          session_id: "s",
+          tool_use_id: deferredChild.id,
+          tool_name: deferredChild.name,
+          tool_input: deferredChild.input,
+        });
+        yield {
+          type: "result",
+          session_id: "s",
+          is_error: false,
+          stop_reason: "tool_deferred",
+          deferred_tool_use: deferredChild,
+        };
+      })(),
+    );
+    const { state, config } = subagentStore();
+    const events = await collect(new ClaudeAgentAdapter(config), turn());
+    expect(toolEventsFor(events, deferredChild.id).map((e) => e.type)).toEqual([
+      "TOOL_CALL_START",
+      "TOOL_CALL_ARGS",
+      "TOOL_CALL_END",
+    ]);
+    expect(
+      (JSON.parse(state.saved!) as SessionBinding).unsupportedPendingTools,
+    ).toEqual([
+      { ...deferredChild, parentToolUseId: "parent-agent", deferred: true },
+    ]);
+  });
+});

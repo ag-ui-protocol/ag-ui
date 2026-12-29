@@ -45,6 +45,14 @@ class SessionWorker:
         # On fatal worker death we fan out a terminal signal to ALL of these so a
         # peer/queued query whose item never got serviced cannot hang forever.
         self._inflight_queues: set[asyncio.Queue] = set()
+        # Output queues whose consumer has left (see ``abandon_inflight``). One
+        # not yet started is skipped; the one running is interrupted.
+        self._abandoned: set[asyncio.Queue] = set()
+        # Set while no query is in flight (``_inflight_queues`` is empty).
+        self._idle = asyncio.Event()
+        self._idle.set()
+        # Output queue of the query being serviced right now, if any.
+        self._current: Optional[asyncio.Queue] = None
 
     async def start(self) -> None:
         """Spawn the background task that owns the SDK client."""
@@ -66,6 +74,8 @@ class SessionWorker:
         this never double-signals a queue that already terminated normally."""
         queues = list(self._inflight_queues)
         self._inflight_queues.clear()
+        self._abandoned.clear()
+        self._idle.set()
         for q in queues:
             # ``put_nowait`` is safe: these are unbounded queues, and we are
             # off the consumer's await path.
@@ -125,6 +135,11 @@ class SessionWorker:
                 # so it is never None on the ``.put`` calls below. Narrow it for
                 # the type checker (no runtime behavior change).
                 assert output_queue is not None
+                if output_queue in self._abandoned:
+                    # Its consumer left before it started: never send it.
+                    self._finish(output_queue)
+                    continue
+                self._current = output_queue
                 try:
                     if prompt is not None:
                         await client.query(prompt, session_id=session_id)
@@ -140,10 +155,11 @@ class SessionWorker:
                     logger.error(f"Session worker query error for thread={self.thread_id}: {exc}")
                     await output_queue.put(WorkerError(exc))
                 finally:
-                    await output_queue.put(None)
-                    # This query terminated normally; drop it from the in-flight
-                    # registry so a later fatal-death fan-out won't double-signal.
-                    self._inflight_queues.discard(output_queue)
+                    self._current = None
+                    # Push the terminal None and drop the query from the
+                    # in-flight registry so a later fatal-death fan-out won't
+                    # double-signal it.
+                    self._finish(output_queue)
 
         except Exception as exc:
             logger.error(f"Session worker fatal error for thread={self.thread_id}: {exc}")
@@ -164,6 +180,35 @@ class SessionWorker:
                 prompt_files.release(self._options)
             logger.debug(f"Session worker disconnected for thread={self.thread_id}")
 
+    def _finish(self, output_queue: asyncio.Queue) -> None:
+        """Signal ``output_queue``'s end and mark the worker idle if it was the last."""
+        output_queue.put_nowait(None)
+        self._inflight_queues.discard(output_queue)
+        self._abandoned.discard(output_queue)
+        if not self._inflight_queues:
+            self._idle.set()
+
+    async def abandon_inflight(self, timeout: float) -> bool:
+        """Stop every query in flight; their consumers have left.
+
+        A query not yet started is skipped. The one running is interrupted
+        and its remaining messages are drained and dropped, so the next query
+        does not queue behind it. Returns True once the worker is idle, False
+        if it is still busy after ``timeout`` seconds (a client that does not
+        answer the interrupt); the caller should then retire the worker.
+        """
+        if not self._inflight_queues:
+            return True
+        self._abandoned.update(self._inflight_queues)
+        try:
+            async with asyncio.timeout(timeout):
+                if self._current is not None:
+                    await self.interrupt()
+                await self._idle.wait()
+            return True
+        except TimeoutError:
+            return False
+
     @staticmethod
     async def _graceful_disconnect(client: Any) -> None:
         try:
@@ -183,6 +228,7 @@ class SessionWorker:
         # (never dequeued), the fatal-death fan-out still terminates it. The
         # worker's per-query ``finally`` (or the fan-out itself) deregisters it.
         self._inflight_queues.add(output_queue)
+        self._idle.clear()
         await self._input_queue.put((prompt, session_id, output_queue))
         while True:
             item = await output_queue.get()
@@ -200,13 +246,20 @@ class SessionWorker:
             except Exception as exc:
                 logger.warning(f"Session worker interrupt failed: {exc}")
 
-    async def stop(self) -> None:
-        """Signal the worker to shut down and wait for it to finish."""
+    async def stop(self, timeout: float = 15.0) -> None:
+        """Stop any query in flight, shut the worker down and wait for it.
+
+        After ``timeout`` seconds in all the background task is cancelled.
+        """
         if self._task is None:
             return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        # Shutdown waits behind a running query; stop it first.
+        await self.abandon_inflight(timeout)
         await self._input_queue.put(_SHUTDOWN)
         try:
-            await asyncio.wait_for(self._task, timeout=15.0)
+            await asyncio.wait_for(self._task, timeout=max(deadline - loop.time(), 0))
         except asyncio.TimeoutError:
             self._task.cancel()
             with suppress(asyncio.CancelledError):
