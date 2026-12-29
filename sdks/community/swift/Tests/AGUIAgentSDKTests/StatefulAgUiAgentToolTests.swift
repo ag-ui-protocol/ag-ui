@@ -168,6 +168,14 @@ private actor HeldChartTool: ToolExecutor {
     }
 }
 
+private struct QuickTableTool: ToolExecutor {
+    let tool = Tool(name: "table", description: "Shows a table", parameters: Data("{}".utf8))
+
+    func execute(context _: ToolExecutionContext) async throws -> ToolExecutionResult {
+        .success(content: "listed")
+    }
+}
+
 // MARK: - StatefulAgUiAgentToolTests
 
 final class StatefulAgUiAgentToolTests: XCTestCase {
@@ -1020,6 +1028,60 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual(history.map(\.id).dropFirst(), ["a2"])
     }
 
+    func test_cancelAfterToolStarts_keepsResultWithoutFollowingUp() async throws {
+        actor GatedChart: ToolExecutor {
+            let tool = Tool(name: "barChart", description: "", parameters: Data("{}".utf8))
+            let started = XCTestExpectation(description: "Tool started")
+            private var gate: CheckedContinuation<Void, Never>?
+
+            func execute(context _: ToolExecutionContext) async throws -> ToolExecutionResult {
+                await withCheckedContinuation {
+                    gate = $0
+                    started.fulfill()
+                }
+                return .success(content: "done")
+            }
+
+            func release() {
+                gate?.resume()
+                gate = nil
+            }
+        }
+
+        let chart = GatedChart()
+        let registry = DefaultToolRegistry()
+        try await registry.register(executor: chart)
+        let (agent, transport) = try await makeAgent(
+            scripts: [run("r1", toolCall("c1", "barChart", args: chartArgs)), run("r2", [])],
+            configure: { $0.toolRegistry = registry }
+        )
+        let stream = try await agent.chat(message: "Chart", threadId: "t1")
+        let reader = Task { for try await _ in stream {} }
+        await fulfillment(of: [chart.started], timeout: 2)
+        reader.cancel()
+        _ = await reader.result
+        // Give cancellation a chance to drain the collector before the tool returns.
+        // A fixed implementation can keep it open, so bound the wait.
+        for _ in 0 ..< 50 {
+            if await agent.toolResultCollector?.isEmpty == true { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        await chart.release()
+
+        for _ in 0 ..< 100 {
+            if await agent.history(for: "t1").last?.role == .tool { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let initial = await transport.inputs
+        XCTAssertEqual(initial.count, 1)
+        try await drain(agent.chat(message: "Next", threadId: "t1"))
+        let inputs = await transport.inputs
+        let messages = try XCTUnwrap(inputs.last).messages
+        XCTAssertEqual(messages.map(\.role), [.user, .assistant, .tool, .user])
+        XCTAssertEqual(messages.compactMap { ($0 as? ToolMessage)?.toolCallId }, ["c1"])
+        XCTAssertEqual(messages.compactMap { ($0 as? ToolMessage)?.content }, ["done"])
+    }
+
     func test_cancelBeforeTheRunCloses_leavesNoUnansweredCall() async throws {
         // Given: a closed call, already recorded, in a run that stays open
         let tool = RecordingChartTool()
@@ -1055,6 +1117,54 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual(history.map(\.id).dropFirst(), ["a2"])
         let executed = await tool.receivedArguments
         XCTAssertEqual(executed, [])
+    }
+
+    func test_cancelWhileToolsRun_recordsEachResult_andDropsCallsThatNeverStarted() async throws {
+        for clearsThread in [false, true] {
+            let chart = HeldChartTool()
+            let table = QuickTableTool()
+            let registry = DefaultToolRegistry()
+            try await registry.register(executor: chart)
+            try await registry.register(executor: table)
+            var config = try StatefulAgUiAgentConfig(baseURL: XCTUnwrap(URL(string: "https://placeholder.local")))
+            config.toolRegistry = registry
+            let transport = FailingTransport(
+                events: run("r1", toolCall("c1", "barChart", args: chartArgs, parent: "a1")
+                    + toolCall("c2", "table", args: "{}", parent: "a1"))
+                    + [RunStartedEvent(threadId: "t1", runId: "r2")]
+                    + toolCall("c3", "barChart", args: chartArgs, parent: "a3") + text("a4", "One moment."),
+                error: StreamFailure(),
+                beforeFailing: { _ in try? await Task.sleep(nanoseconds: 60_000_000_000) }
+            )
+            let agent = StatefulAgUiAgent(transport: transport, config: config)
+            func waitForHistory(_ isReached: ([any Message]) -> Bool) async throws {
+                for _ in 0 ..< 1000 {
+                    if await isReached(agent.history(for: "t1")) { return }
+                    try await Task.sleep(nanoseconds: 1_000_000)
+                }
+            }
+            let stream = try await agent.chat(message: "Chart", threadId: "t1")
+            let reading = Task { for try await _ in stream {} }
+            try await waitForHistory { $0.last?.id == "a4" }
+
+            reading.cancel()
+            try await waitForHistory { $0.contains { $0.role == .tool } && !$0.contains { $0.id == "a3" } }
+
+            let whileRunning = await agent.history(for: "t1")
+            XCTAssertEqual(whileRunning.map(\.id).filter { $0.hasPrefix("a") }, ["a1", "a4"])
+            XCTAssertEqual(whileRunning.compactMap { ($0 as? ToolMessage)?.toolCallId }, ["c2"])
+
+            if clearsThread {
+                await agent.clearHistory(threadId: "t1")
+            }
+            await chart.release()
+            for _ in 0 ..< 1000 where await agent.toolResultCollector?.isEmpty == false {
+                try await Task.sleep(nanoseconds: 1_000_000)
+            }
+
+            let results = await agent.history(for: "t1").compactMap { $0 as? ToolMessage }
+            XCTAssertEqual(Set(results.map(\.content)), clearsThread ? [] : ["drawn", "listed"])
+        }
     }
 
     func test_interleavedCallsWithDifferentParents_keepTheirArguments() async throws {

@@ -36,8 +36,12 @@ actor ToolResultCollector: ToolResponseHandler {
     }
 
     /// Returns the results collected for `runId`, in the order they arrived, and stops
-    /// collecting that run.
-    func takeResults(runId: String) -> [ToolMessage] {
-        resultsByRun.removeValue(forKey: runId) ?? []
+    /// collecting that run unless `keepsCollecting` is set.
+    func takeResults(runId: String, keepsCollecting: Bool = false) -> [ToolMessage] {
+        guard let results = resultsByRun.removeValue(forKey: runId) else { return [] }
+        if keepsCollecting {
+            resultsByRun[runId] = []
+        }
+        return results
     }
 }

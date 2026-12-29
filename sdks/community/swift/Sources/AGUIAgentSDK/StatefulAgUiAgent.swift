@@ -399,18 +399,15 @@ public final class StatefulAgUiAgent: Sendable {
                             throw error
                         }
                         state = outcome.state
+                        if Task.isCancelled {
+                            await self.settleCancelledRun(
+                                runId: input.runId, callIds: outcome.callIds, threadId: threadId, generation: generation
+                            )
+                            break
+                        }
                         let answeredCalls = await self.recordToolResults(
                             runId: input.runId, threadId: threadId, generation: generation
                         )
-                        if Task.isCancelled {
-                            // The tools of a cancelled run may never have run: don't keep calls
-                            // without an answer, which the next message would send.
-                            for id in outcome.callIds {
-                                await self.historyManager.removeUnansweredToolCall(
-                                    id, in: threadId, generation: generation
-                                )
-                            }
-                        }
                         // Only a run that finished successfully, in a thread not cleared since, is continued.
                         guard !answeredCalls.isEmpty,
                               outcome.canFollowUp,
@@ -663,16 +660,39 @@ public final class StatefulAgUiAgent: Sendable {
         }
     }
 
+    private func settleCancelledRun(runId: String, callIds: [String], threadId: String, generation: Int) async {
+        let executing = await toolExecutionManager?.executingCallIds(runId: runId) ?? []
+        await recordToolResults(runId: runId, threadId: threadId, generation: generation, keepsCollecting: true)
+        // Calls that never ran don't stay without an answer, which the next message would send.
+        for id in callIds where !executing.contains(id) {
+            await historyManager.removeUnansweredToolCall(id, in: threadId, generation: generation)
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for id in executing {
+                group.addTask {
+                    await self.toolExecutionManager?.waitForExecution(toolCallId: id, runId: runId)
+                    await self.recordToolResults(
+                        runId: runId, threadId: threadId, generation: generation, keepsCollecting: true
+                    )
+                }
+            }
+        }
+        await recordToolResults(runId: runId, threadId: threadId, generation: generation)
+    }
+
     /// Records the results of client-side tools executed during run `runId`, each right after
     /// the assistant message that made the call.
     ///
     /// A result whose call is no longer in the history is dropped.
     ///
     /// - Returns: The IDs of the calls whose results were recorded.
-    private func recordToolResults(runId: String, threadId: String, generation: Int) async -> Set<String> {
+    @discardableResult
+    private func recordToolResults(
+        runId: String, threadId: String, generation: Int, keepsCollecting: Bool = false
+    ) async -> Set<String> {
         guard let collector = toolResultCollector else { return [] }
         var recorded: Set<String> = []
-        for result in await collector.takeResults(runId: runId) {
+        for result in await collector.takeResults(runId: runId, keepsCollecting: keepsCollecting) {
             if await historyManager.insertToolResult(result, to: threadId, generation: generation) {
                 recorded.insert(result.toolCallId)
             }

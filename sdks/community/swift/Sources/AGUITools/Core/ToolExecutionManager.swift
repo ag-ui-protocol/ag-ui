@@ -148,6 +148,16 @@ public actor ToolExecutionManager {
         activeExecutions.values.contains { $0.toolCallId == toolCallId }
     }
 
+    package func executingCallIds(runId: String) -> Set<String> {
+        Set(activeExecutions.values.filter { $0.runId == runId }.map(\.toolCallId))
+    }
+
+    package func waitForExecution(toolCallId: String, runId: String) async {
+        for execution in activeExecutions.values where execution.runId == runId && execution.toolCallId == toolCallId {
+            await execution.task.value
+        }
+    }
+
     // MARK: - Private helpers
 
     private func handleEvent(_ event: any AGUIEvent, streamId: UUID, threadId: String?, runId: String?) async {
@@ -298,7 +308,9 @@ public actor ToolExecutionManager {
                     builder.build(), executionId: executionId, threadId: threadId, runId: runId
                 )
             }
-            activeExecutions[executionId] = ActiveExecution(streamId: streamId, toolCallId: builder.id, task: task)
+            activeExecutions[executionId] = ActiveExecution(
+                streamId: streamId, runId: runId, toolCallId: builder.id, task: task
+            )
         }
     }
 
@@ -316,9 +328,10 @@ public actor ToolExecutionManager {
     }
 }
 
-/// A tool execution in progress, and the stream and call it belongs to.
+/// A tool execution in progress, and the stream, run and call it belongs to.
 private struct ActiveExecution {
     let streamId: UUID
+    let runId: String?
     let toolCallId: String
     let task: Task<Void, Never>
 }
