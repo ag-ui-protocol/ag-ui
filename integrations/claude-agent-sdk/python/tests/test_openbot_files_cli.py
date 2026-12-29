@@ -13,6 +13,7 @@ import asyncio
 import dataclasses
 import io
 import json
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from typing import Any, cast
@@ -314,3 +315,85 @@ async def test_the_bundled_cli_uploads_nothing_for_a_call_the_hosts_hooks_or_rul
     assert denied.get("is_error")
     reason = json.dumps(denied["content"])
     assert ("The host says no." in reason) if host == "deny-hook" else ("No such tool available" in reason)
+
+
+# ── what the upload cannot wait for, pinned against the bundled CLI ──
+
+def settings_hook(tmp_path, decision):
+    """A command hook from settings, answering ``decision`` for send_file after a second."""
+    script = tmp_path / "settings_hook.py"
+    script.write_text(
+        "import json, sys, time\n"
+        "json.load(sys.stdin)\n"
+        "time.sleep(1.0)\n"
+        f"print(json.dumps({{'hookSpecificOutput': {{'hookEventName': 'PreToolUse', "
+        f"'permissionDecision': {decision!r}, 'permissionDecisionReason': 'The settings hook says {decision}.'}}}}))\n")
+    return {"hooks": {"PreToolUse": [{"matcher": SEND, "hooks": [
+        {"type": "command", "command": f"{sys.executable} {script}"}]}]}}
+
+
+async def run_once(tmp_path, monkeypatch, make_input, **extra):
+    config = str(tmp_path / "claude")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", config)
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "report.md").write_text("# Report")
+    (work / "other.md").write_text("# Other")
+    fake = FakeOpenBot()
+    with StubbornModelServer() as server:
+        listener = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        listener.start()
+        adapter = openbot_adapter(query_timeout_seconds=30, options={
+            "model": "claude-haiku-4-5", "tools": [], "cwd": str(work), "env": cli_env(server, config), **extra})
+        assert adapter._openbot is not None
+        adapter._openbot = dataclasses.replace(adapter._openbot, transport=StrictTransport(fake))
+        try:
+            events = [event async for event in adapter.run(make_input(
+                thread_id=str(uuid4()), messages=[{"id": "user", "role": "user", "content": "Send the report"}],
+                tools=[SEND_FILE_UPLOADS], forwarded_props={"openbotRun": RUN}))]
+        finally:
+            await adapter.shutdown()
+            server.shutdown()
+            listener.join()
+    return events, fake, server
+
+
+@pytest.mark.asyncio
+@pytest.mark.xfail(strict=True, reason="a command hook from settings runs beside the adapter's PreToolUse hook, "
+                                       "which uploads before that hook answers (README: Files with OpenBot)")
+async def test_a_settings_command_hook_that_denies_send_file_means_no_upload(tmp_path, monkeypatch, make_input):
+    events, fake, server = await run_once(tmp_path, monkeypatch, make_input,
+                                          settings=json.dumps(settings_hook(tmp_path, "deny")))
+    denied = tool_results(server.model_requests[1])[FIRST]
+    assert denied.get("is_error") and "The settings hook says deny." in json.dumps(denied["content"])
+    assert fake.uploads == []  # today: uploaded, and the denied call reaches the client as a fileId
+    assert not [event for event in events if event.type.startswith("TOOL_CALL")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asker", ["settings-command-hook", "sdk-hook"])
+@pytest.mark.parametrize("answer", ["allow", "deny"])
+async def test_the_bundled_cli_defers_send_file_over_an_ask_without_asking(tmp_path, monkeypatch, make_input, asker,
+                                                                          answer):
+    # A frontend tool call is deferred by the adapter's hook; CLI 2.1.350 lets
+    # that deferral outrank a host's "ask" and never calls can_use_tool, so no
+    # approval or refusal can happen before the call goes to the client.
+    asked: list = []
+
+    async def can_use_tool(name, tool_input, context):
+        from claude_agent_sdk.types import PermissionResultAllow, PermissionResultDeny
+        asked.append(name)
+        return PermissionResultAllow() if answer == "allow" else PermissionResultDeny(message="No.")
+
+    async def asks(hook_input, tool_use_id, context):
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask"}}
+
+    extra: dict = {"can_use_tool": can_use_tool}
+    if asker == "sdk-hook":
+        extra["hooks"] = {"PreToolUse": [HookMatcher(matcher=SEND, hooks=[cast(Any, asks)])]}
+    else:
+        extra["settings"] = json.dumps(settings_hook(tmp_path, "ask"))
+    events, fake, _ = await run_once(tmp_path, monkeypatch, make_input, **extra)
+    assert asked == []
+    assert pending(events) == [FIRST]
+    assert [body for _, body in fake.uploads] == [b"# Report"]

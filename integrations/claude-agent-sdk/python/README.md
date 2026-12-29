@@ -267,8 +267,13 @@ host hook that denies the call, returns `continue: false` or `decision: "block"`
 out of time under `on_failure: "block"`, stops the call with nothing uploaded, and the client never
 sees it. A host hook that fails otherwise counts as no decision, as the CLI counts it. What a host
 hook adds beside its decision (`systemMessage`, `additionalContext`) is passed on, and an
-`updatedInput` decides what is uploaded. Command hooks from settings files (when `setting_sources`
-loads them) still run beside the adapter's hook, so the upload does not wait for them. The CLI's
+`updatedInput` decides what is uploaded. Command hooks from settings (files `setting_sources`
+loads, or the `settings` option) run beside the adapter's hook, and the adapter cannot ask them
+first or see their answers: the upload does not wait for them, and a call one of them denies has
+still been uploaded and is shown to the client as a `fileId`, though Claude gets the denial. A
+host's `ask` (from a hook or a rule) does not stop the call: the bundled CLI (2.1.350) lets the
+deferral of a frontend tool call outrank an `ask` and never calls `can_use_tool` for it, so the
+call goes to the client, and its file is uploaded, without approval. The CLI's
 own hook timeout for the adapter's hook covers the host hooks it asks. A `send_file` call the CLI
 goes on from without asking the hook is refused, nothing uploaded.
 
