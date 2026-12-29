@@ -32,7 +32,7 @@ import jsonschema
 import pytest
 from jsonschema.validators import validator_for
 
-from ag_ui.core import EventType, RunFinishedEvent, RunFinishedSuccessOutcome, Tool, ToolCallStartEvent
+from ag_ui.core import CustomEvent, EventType, RunFinishedEvent, RunFinishedSuccessOutcome, Tool, ToolCallStartEvent
 from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage, ToolResultBlock, ToolUseBlock, UserMessage
 
 import ag_ui_claude_sdk.adapter as adapter_module
@@ -1306,13 +1306,13 @@ async def _mcp_client(server):
     import anyio
     from mcp import ClientSession
     from mcp.shared.memory import create_client_server_memory_streams
-    async with create_client_server_memory_streams() as (client_streams, server_streams):
-        async with anyio.create_task_group() as tasks:
-            tasks.start_soon(server.run, *server_streams, server.create_initialization_options())
-            async with ClientSession(*client_streams) as client:
-                await client.initialize()
-                yield client
-            tasks.cancel_scope.cancel()
+    async with create_client_server_memory_streams() as (client_streams, server_streams), \
+            anyio.create_task_group() as tasks:
+        tasks.start_soon(server.run, *server_streams, server.create_initialization_options())
+        async with ClientSession(*client_streams) as client:
+            await client.initialize()
+            yield client
+        tasks.cancel_scope.cancel()
 
 
 def _wire_fields(model) -> types.SimpleNamespace:
@@ -2799,9 +2799,9 @@ async def test_encoding_and_empty_extras_beside_a_path_still_send(workdir, args)
 
 def test_the_tool_url_fallback_warning_shows_no_password_or_query(monkeypatch, caplog):
     monkeypatch.setenv("OPENBOT_TOOL_URL", "https://bot:hunter2@host.example/somewhere/else?sig=s3cret")
-    with caplog.at_level(logging.WARNING, logger="ag_ui_claude_sdk.openbot_files"):
-        with pytest.raises(ValueError):  # the base URL refuses credentials, after the warning
-            OpenBotConnection.from_settings(None, TOKEN)
+    # The base URL refuses credentials, after the warning.
+    with caplog.at_level(logging.WARNING, logger="ag_ui_claude_sdk.openbot_files"), pytest.raises(ValueError):
+        OpenBotConnection.from_settings(None, TOKEN)
     assert "OPENBOT_TOOL_URL" in caplog.text and "host.example/api/agent-tools/files" in caplog.text
     assert "hunter2" not in caplog.text and "s3cret" not in caplog.text
 
@@ -4075,9 +4075,8 @@ async def test_a_tool_that_fails_to_convert_is_reported_on_the_native_recovery_p
         events = [e async for e in adapter.run(inp)]
     finally:
         await adapter.shutdown()
-    notices = [(i, getattr(e, "value")) for i, e in enumerate(events)
-               if e.type == EventType.CUSTOM and getattr(e, "name") == "claude:unsupported_tool"]
-    assert [value for _, value in notices] == [{"toolName": "odd_tool", "reason": "the converter refuses this definition"}]
+    notices = [e.value for e in events if isinstance(e, CustomEvent) and e.name == "claude:unsupported_tool"]
+    assert notices == [{"toolName": "odd_tool", "reason": "the converter refuses this definition"}]
     assert events[0].type == EventType.RUN_STARTED and events[-1].type == EventType.RUN_FINISHED
 
 
