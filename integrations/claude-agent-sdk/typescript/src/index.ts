@@ -17,11 +17,20 @@ export { ClaudeAgentAdapter } from "./adapter";
 export type { ClaudeAgentAdapterConfig, ProcessedEvent } from "./types";
 export {
   ALLOWED_FORWARDED_PROPS,
+  HOST_METADATA_FORWARDED_PROP_PREFIX,
   STATE_MANAGEMENT_TOOL_NAME,
   AG_UI_MCP_SERVER_NAME,
 } from "./config";
 export { extractToolNames } from "./utils";
+export {
+  HEARTBEAT_EVENT_NAME,
+  HEARTBEAT_ENV_VAR,
+  DEFAULT_HEARTBEAT_INTERVAL_MS,
+  MIN_HEARTBEAT_INTERVAL_MS,
+  MAX_HEARTBEAT_INTERVAL_MS,
+} from "./heartbeat";
 
+export { ABANDONED_CHILD_TOOL_RESULT } from "./recovery";
 export type {
   SessionBinding,
   SessionBindingStore,

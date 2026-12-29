@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.9 — 2026-12-28
+
+- Updates `@ag-ui/core` to 1.0.9. The Protobuf wire format is unchanged.
+
+### Breaking changes
+
+None.
+
 ## 1.0.8 — 2026-12-24
 
 - Maintenance release; no consumer-facing changes. Released together with `@ag-ui/client` 1.0.8.
