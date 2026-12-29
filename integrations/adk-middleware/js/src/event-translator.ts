@@ -271,9 +271,7 @@ export class ADKEventTranslator {
     if (!event.partial) {
       output.push(...this.closeStream(stream));
       resetStream(stream);
-      // Only carry lastTextId across split non-partial aggregates when a
-      // non-empty invocationId proves the next event belongs to the same turn;
-      // invocation-less streams clear at every non-partial boundary.
+      // A split aggregate may still deliver calls under the same invocation.
       if (
         !event.invocationId ||
         event.finishReason !== undefined ||
@@ -281,6 +279,9 @@ export class ADKEventTranslator {
       ) {
         clearTurnParent(stream);
       }
+    } else if (!stream.streamedText) {
+      // A fresh partial has no assistant text from this streaming turn yet.
+      clearTurnParent(stream);
     }
 
     if (this.emitRawEvents || !mapped) {

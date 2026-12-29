@@ -814,4 +814,50 @@ describe("ADKEventTranslator usage accounting", () => {
       ["fc-2", "m2"],
     ]);
   });
+
+  it("gives a tool call its own parent when a new iteration streams only reasoning", () => {
+    const translator = new ADKEventTranslator({});
+    const scope = { author: "agent", invocationId: "inv-1" };
+    const thought = { text: "Plan", thought: true };
+
+    // A completed answer can omit both finishReason and turnComplete.
+    translator.translate(
+      createEvent({
+        ...scope,
+        id: "old",
+        content: { role: "model", parts: [{ text: "Answer" }] },
+      }),
+    );
+    translator.translate(
+      createEvent({
+        ...scope,
+        id: "thinking",
+        partial: true,
+        content: { role: "model", parts: [thought] },
+      }),
+    );
+    const events = translator.translate(
+      createEvent({
+        ...scope,
+        id: "new",
+        finishReason: "STOP" as never,
+        content: {
+          role: "model",
+          parts: [
+            thought,
+            { functionCall: { id: "c", name: "lookup", args: {} } },
+          ],
+        },
+      }),
+    );
+
+    expect(
+      events
+        .filter((e) => e.type === EventType.TEXT_MESSAGE_START)
+        .map((e) => e.messageId),
+    ).toEqual(["new"]);
+    expect(
+      events.find((e) => e.type === EventType.TOOL_CALL_START),
+    ).toMatchObject({ toolCallId: "c", parentMessageId: "new" });
+  });
 });
