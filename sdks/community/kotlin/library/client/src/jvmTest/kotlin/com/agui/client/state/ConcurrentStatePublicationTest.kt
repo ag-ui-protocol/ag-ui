@@ -19,7 +19,8 @@ import kotlin.test.assertFalse
 class ConcurrentStatePublicationTest {
     @Test
     fun concurrentEqualSnapshotsDoNotEmitDuplicates() = runBlocking {
-        fun state(n: Int) = JsonObject(mapOf("a" to JsonPrimitive(n)))
+        fun wrap(child: JsonObject) = JsonObject(mapOf("inner" to child))
+        fun state(n: Int) = wrap(JsonObject(mapOf("a" to JsonPrimitive(n))))
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         // Immutable content; delay get() only to control the comparison interleaving.
@@ -42,7 +43,7 @@ class ConcurrentStatePublicationTest {
             try { runBlocking { manager.processEvent(StateSnapshotEvent(value)) } }
             catch (t: Throwable) { failure.set(t) }
         }
-        val delayed = publisher(JsonObject(gated))
+        val delayed = publisher(wrap(JsonObject(gated)))
         val normal = publisher(state(1))
         delayed.start()
         try {
