@@ -240,21 +240,27 @@ actor ConversationHistoryManager {
     func insertToolResult(_ toolMessage: ToolMessage, to threadId: String, generation: Int? = nil) -> Bool {
         guard isCurrent(generation, threadId) else { return false }
         var messages = threadHistories[threadId] ?? []
-        guard let callIndex = messages.lastIndex(where: { message in
-            (message as? AssistantMessage)?.toolCalls?.contains { $0.id == toolMessage.toolCallId } ?? false
-        }) else {
+        guard let callIndex = lastIndex(ofCall: toolMessage.toolCallId, in: messages) else {
             return false
         }
-        var insertAt = callIndex + 1
-        while insertAt < messages.count, messages[insertAt].role == .tool {
-            if (messages[insertAt] as? ToolMessage)?.toolCallId == toolMessage.toolCallId {
-                return false
-            }
-            insertAt += 1
+        guard firstIndex(ofAnswerTo: toolMessage.toolCallId, after: callIndex, in: messages) == nil else {
+            return false
         }
-        messages.insert(toolMessage, at: insertAt)
+        messages.insert(toolMessage, at: endOfResults(after: callIndex, in: messages))
         threadHistories[threadId] = messages
         return true
+    }
+
+    private func lastIndex(ofCall callId: String, in messages: [any Message]) -> Int? {
+        messages.lastIndex { ($0 as? AssistantMessage)?.toolCalls?.contains { $0.id == callId } ?? false }
+    }
+
+    private func firstIndex(ofAnswerTo callId: String, after index: Int, in messages: [any Message]) -> Int? {
+        messages[(index + 1)...].firstIndex { ($0 as? ToolMessage)?.toolCallId == callId }
+    }
+
+    private func endOfResults(after index: Int, in messages: [any Message]) -> Int {
+        messages[(index + 1)...].firstIndex { $0.role != .tool } ?? messages.endIndex
     }
 
     /// Retrieves the conversation history for a thread.

@@ -1240,4 +1240,29 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual((history[2] as? ToolMessage)?.toolCallId, "c1")
         XCTAssertEqual((history[3] as? AssistantMessage)?.content, "Done.")
     }
+
+    // MARK: - Calls the server answered
+
+    func test_registeredCallTheServerAnswered_isNotExecuted_andKeepsOneResult() async throws {
+        let answer = ToolCallResultEvent(messageId: "m1", toolCallId: "c1", content: "server")
+        for between in [[], text("a2", "Working.")] {
+            let tool = RecordingChartTool()
+            let (agent, transport) = try await makeAgent(
+                scripts: [
+                    run("r1", toolCall("c1", "barChart", args: chartArgs) + between + [answer]),
+                    run("r2", text("a3", "Done.")),
+                ],
+                tool: tool
+            )
+
+            try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+            let executed = await tool.receivedArguments
+            XCTAssertEqual(executed, [])
+            let results = await agent.history(for: "t1").compactMap { $0 as? ToolMessage }
+            XCTAssertEqual(results.map(\.content), ["server"])
+            let inputs = await transport.inputs
+            XCTAssertEqual(inputs.count, 1)
+        }
+    }
 }

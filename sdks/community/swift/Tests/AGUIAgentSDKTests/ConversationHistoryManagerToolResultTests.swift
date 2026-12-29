@@ -45,6 +45,19 @@ final class ConversationHistoryManagerToolResultTests: XCTestCase {
         XCTAssertEqual(contents, ["server"])
     }
 
+    func test_insertToolResult_whenTheAnswerComesAfterText_isDropped() async {
+        let manager = ConversationHistoryManager()
+        await manager.append(message: AssistantMessage(id: "a1", toolCalls: [call]), to: "t1")
+        await manager.append(message: AssistantMessage(id: "a2", content: "Working."), to: "t1")
+        await manager.append(message: ToolMessage(id: "m0", content: "server", toolCallId: "c1"), to: "t1")
+
+        let recorded = await manager.insertToolResult(ToolMessage(id: "m1", content: "", toolCallId: "c1"), to: "t1")
+
+        XCTAssertFalse(recorded)
+        let results = await manager.history(for: "t1").compactMap { ($0 as? ToolMessage)?.id }
+        XCTAssertEqual(results, ["m0"])
+    }
+
     // MARK: - Trimming
 
     func test_trim_neverSplitsACallFromItsResults_andKeepsTheSystemPrompt() async {

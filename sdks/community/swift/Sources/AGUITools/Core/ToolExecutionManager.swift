@@ -172,6 +172,9 @@ public actor ToolExecutionManager {
         case let e as ToolCallEndEvent:
             updateCall(e.toolCallId, of: streamId) { $0.isClosed = true }
 
+        case let e as ToolCallResultEvent:
+            updateCall(e.toolCallId, of: streamId) { $0.isAnswered = true }
+
         case is RunStartedEvent, is RunFinishedEvent, is RunErrorEvent:
             // The run closed (or a new one starts): its calls can't be reopened any more. The
             // executions are awaited in processEventStream after the loop.
@@ -281,9 +284,10 @@ public actor ToolExecutionManager {
     }
 
     /// Starts the stream's closed calls, once each. A call left open is discarded: its
-    /// arguments were cut off.
+    /// arguments were cut off. So is a call the server answered.
     private func startClosedCalls(of streamId: UUID, threadId: String?, runId: String?) {
-        for builder in toolCallBuffer.removeValue(forKey: streamId) ?? [] where builder.isClosed {
+        for builder in toolCallBuffer.removeValue(forKey: streamId) ?? []
+            where builder.isClosed && !builder.isAnswered {
             let executionId = UUID()
             let task = Task {
                 await self.executeToolCall(
@@ -326,6 +330,7 @@ private struct ToolCallBuilder {
     private(set) var arguments: String = ""
     /// Whether `TOOL_CALL_END` arrived, and no later start reopened the call.
     var isClosed = false
+    var isAnswered = false
 
     init(id: String, name: String) {
         self.id = id

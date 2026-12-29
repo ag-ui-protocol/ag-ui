@@ -1034,4 +1034,27 @@ final class ToolExecutionManagerTests: XCTestCase {
         XCTAssertEqual(healthyMsg?.content, "ok",
                        "Healthy tool was blocked by fragile tool's circuit breaker (shared state)")
     }
+
+    // MARK: - Feature: Calls the server answered
+
+    func test_callAnsweredByTheServer_isNotExecuted_evenWhenReopened() async throws {
+        let answer = ToolCallResultEvent(messageId: "m1", toolCallId: "c1", content: "server")
+        let call = toolCallEvents(id: "c1", name: "tool")
+        for events in [call + [answer], call + [answer] + call] {
+            let registry = DefaultToolRegistry()
+            let executor = CapturingToolExecutor(name: "tool")
+            try await registry.register(executor: executor)
+            let handler = CapturingResponseHandler()
+            let manager = makeManager(registry: registry, responseHandler: handler)
+
+            try await drain(
+                await manager.processEventStream(
+                    makeStream(events + toolCallEvents(id: "c2", name: "tool")), threadId: nil, runId: nil
+                )
+            )
+
+            let answered = await handler.sentMessages.map(\.toolCallId)
+            XCTAssertEqual(answered, ["c2"])
+        }
+    }
 }
