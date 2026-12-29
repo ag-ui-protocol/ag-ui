@@ -1141,6 +1141,40 @@ it("persists both resolutions before the ordinary child finishes", async () => {
   expect(afterA?.unsupportedPendingTools).toEqual([pending]);
 });
 
+it("keeps a partial batch blocked across a later child checkpoint", async () => {
+  const run = new RecoveryRun(undefined, input(), [pending.name]);
+  for (const id of ["first", "second"])
+    await run.hook({ ...hookInput, tool_use_id: id }, id, {
+      signal: new AbortController().signal,
+    });
+  expect(run.checkpointDeferred("native", "profile")).toBe(true);
+  run.observeToolResult("first", null);
+
+  const child = { id: "child", name: "Read", input: { file_path: "/a" } };
+  run.observeChildTool(child, "parent", "agent");
+  run.observeHostDeferral(child, "agent");
+  run.observe("native", "profile");
+  let saved = structuredClone(run.binding);
+  if (run.observeToolResult(child.id, "parent", "agent"))
+    saved = structuredClone(run.binding);
+
+  // Interrupt before the terminal result, with "second" still unresolved.
+  expect(saved?.pending).toBeUndefined();
+  expect(saved?.unsupportedPendingTools).toContainEqual({
+    ...pending,
+    id: "second",
+  });
+  expect(() => new RecoveryRun(saved, newUserTurn())).toThrow(
+    /child tool calls remain unresolved|multiple pending tool calls/,
+  );
+
+  expect(run.observeToolResult("second", null)).toBe(true);
+  expect(run.binding?.unsupportedPendingTools).toBeUndefined();
+  expect(
+    () => new RecoveryRun(structuredClone(run.binding), newUserTurn()),
+  ).not.toThrow();
+});
+
 it("does not record a top-level host deferral as a child diagnostic", () => {
   const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
   run.observeHostDeferral(pending);

@@ -614,7 +614,7 @@ export class RecoveryRun {
         .map(([, tool]) => tool),
       ...children,
     ];
-    this.retainedBatch = this.deferredTools.size > 1;
+    this.retainedBatch ||= this.deferredTools.size > 1;
     // Child identities are diagnostic, never parent-session resume targets.
     if (this.binding!.pending && childIds.has(this.binding!.pending.id))
       delete this.binding!.pending;
