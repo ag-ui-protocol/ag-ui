@@ -200,7 +200,7 @@ export class ADKEventTranslator {
     return [...this.emittedMessageIds];
   }
 
-  translate(event: AdkEvent): AGUIEvent[] {
+  translate(event: AdkEvent, allowSplitAggregates = true): AGUIEvent[] {
     this.collectUsage(event);
     if (event.errorCode) {
       this.tracker.onError(event);
@@ -273,6 +273,7 @@ export class ADKEventTranslator {
       resetStream(stream);
       // A split aggregate may still deliver calls under the same invocation.
       if (
+        !allowSplitAggregates ||
         !event.invocationId ||
         event.finishReason !== undefined ||
         event.turnComplete === true

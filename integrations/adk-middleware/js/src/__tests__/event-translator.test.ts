@@ -861,3 +861,59 @@ describe("ADKEventTranslator usage accounting", () => {
     ).toMatchObject({ toolCallId: "c", parentMessageId: "new" });
   });
 });
+
+describe("ADK tool parents by streaming mode", () => {
+  it("only reuses a completed text event for a split SSE response", async () => {
+    const { InMemorySessionService, StreamingMode } = await import(
+      "@google/adk"
+    );
+    const { ADKJSAgent } = await import("../index");
+    const { ScriptedAgent, collect, runInput } = await import("./helpers");
+
+    for (const [streamingMode, parentMessageId] of [
+      [StreamingMode.NONE, "call-event"],
+      [StreamingMode.SSE, "answer"],
+    ] as const) {
+      const agent = new ScriptedAgent(({ invocationId }) => {
+        const scope = { author: "scripted_agent", invocationId };
+        return [
+          createEvent({
+            ...scope,
+            id: "answer",
+            content: { role: "model", parts: [{ text: "Answer" }] },
+          }),
+          createEvent({
+            ...scope,
+            id: "call-event",
+            content: {
+              role: "model",
+              parts: [
+                { functionCall: { id: "c", name: "lookup", args: {} } },
+              ],
+            },
+          }),
+        ];
+      });
+      const bridge = new ADKJSAgent({
+        agent,
+        appName: "test-app",
+        userId: "user-1",
+        sessionService: new InMemorySessionService(),
+        runConfig: { streamingMode },
+      });
+      const events = await collect(bridge, runInput());
+      expect(
+        events.find((e) => e.type === EventType.TOOL_CALL_START),
+      ).toMatchObject({ toolCallId: "c", parentMessageId });
+      expect(
+        events
+          .filter((e) => e.type === EventType.TEXT_MESSAGE_START)
+          .map((e) => e.messageId),
+      ).toEqual(
+        streamingMode === StreamingMode.NONE
+          ? ["answer", "call-event"]
+          : ["answer"],
+      );
+    }
+  });
+});
