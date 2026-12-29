@@ -9,6 +9,7 @@ registered and derives deferral and denial from what they return.
 """
 
 import asyncio
+import contextlib
 import dataclasses
 import errno
 import gzip
@@ -21,6 +22,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import time
+import types
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import quote, unquote
@@ -1293,13 +1295,45 @@ def test_a_file_id_taking_a_string_is_offered_a_path(file_id_schema):
         "type": "object", "properties": {"name": {}, "fileId": file_id_schema}}}) is True
 
 
+@contextlib.asynccontextmanager
+async def _mcp_client(server):
+    """A client session on an in-process MCP server, connected as claude_agent_sdk connects it.
+
+    Only MCP's public client API, so it works across the MCP versions the
+    package allows (MCP 2 has no ``Server.request_handlers``).
+    """
+    import anyio
+    from mcp import ClientSession
+    from mcp.shared.memory import create_client_server_memory_streams
+    async with create_client_server_memory_streams() as (client_streams, server_streams):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(server.run, *server_streams, server.create_initialization_options())
+            async with ClientSession(*client_streams) as client:
+                await client.initialize()
+                yield client
+            tasks.cancel_scope.cancel()
+
+
+def _wire_fields(model) -> types.SimpleNamespace:
+    """An MCP result's fields under their wire names (``inputSchema``, ``isError``), which MCP 1 and 2
+    share; MCP 2 names the attributes themselves in snake case."""
+    return types.SimpleNamespace(**{key: getattr(model, attribute) for attribute, key in (
+        (attribute, field.alias or attribute) for attribute, field in type(model).model_fields.items())})
+
+
+async def _call_tool(server, name, arguments):
+    """``server``'s answer to a call of tool ``name``: ``isError`` and ``content``, as MCP sends them."""
+    async with _mcp_client(server) as client:
+        return _wire_fields(await client.call_tool(name, arguments))
+
+
 async def _tools_of(options):
-    """The tools of the ``ag_ui`` MCP server in ``options`` (or in a dict of MCP servers)."""
-    from mcp.types import ListToolsRequest
+    """The tools of the ``ag_ui`` MCP server in ``options`` (or in a dict of MCP servers), their fields
+    under their wire names (``inputSchema``)."""
     servers = options if isinstance(options, dict) else options.mcp_servers
-    server = servers["ag_ui"]["instance"]
-    result = await server.request_handlers[ListToolsRequest](ListToolsRequest(method="tools/list"))
-    return {tool.name: tool for tool in result.root.tools}
+    async with _mcp_client(servers["ag_ui"]["instance"]) as client:
+        result = await client.list_tools()
+    return {tool.name: _wire_fields(tool) for tool in result.tools}
 
 
 def openbot_adapter(**kwargs):
@@ -1428,12 +1462,8 @@ async def test_each_run_gets_a_client_bound_to_its_own_run_assertion(monkeypatch
     finally:
         await adapter.shutdown()
     assert len(created) == 2
-    from mcp.types import CallToolRequest, CallToolRequestParams
     for servers in built:
-        server = servers["ag_ui"]["instance"]
-        await server.request_handlers[CallToolRequest](CallToolRequest(
-            method="tools/call", params=CallToolRequestParams(name="openbot_download_attachment",
-                                                              arguments={"attachment_id": "att-1"})))
+        await _call_tool(servers["ag_ui"]["instance"], "openbot_download_attachment", {"attachment_id": "att-1"})
     assert [headers[HEADERS["run"]] for headers in fake.downloads] == ["run-one", "run-two"]
 
 
@@ -2365,8 +2395,6 @@ def resuming_cli(seen, first_call, later_calls=()):
     checks the input against the schema it offers. Then the resumed run makes
     ``later_calls`` (each ``(tool_use_id, input)``), as ``fake_cli`` does.
     """
-    from mcp.types import CallToolRequest, CallToolRequestParams
-
     first = fake_cli([(*first_call, False)], seen)
 
     class Worker:
@@ -2390,8 +2418,7 @@ def resuming_cli(seen, first_call, later_calls=()):
             decision, reason = await run_pre_tool_use_hooks(self.options, tool_use_id, tool_input)
             seen.setdefault("replay", []).append((decision, reason))
             server = seen["servers"][-1]["ag_ui"]["instance"]
-            answer = (await server.request_handlers[CallToolRequest](CallToolRequest(
-                method="tools/call", params=CallToolRequestParams(name="send_file", arguments=tool_input)))).root
+            answer = await _call_tool(server, "send_file", tool_input)
             text = "".join(getattr(block, "text", "") for block in answer.content)
             seen["replay"].append((answer.isError, text))
             yield UserMessage(content=[ToolResultBlock(tool_use_id=tool_use_id, content=text, is_error=answer.isError or None)])
