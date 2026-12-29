@@ -304,12 +304,14 @@ file is saved. A `save_as` with any part under the working directory that starts
 or once symbolic links are followed (`.env`, `.claude/settings.json`, `.git/config`, `..`), is
 refused. Only paths inside the working directory are accepted. Directories are made one part
 at a time, never through a symbolic link (on Windows each part is checked once made), and the
-directory written into is checked again once opened. A file where a directory should be is
-reported as such. A failed or cancelled download removes its temporary file and the empty
+directory written into is checked again once opened. On Windows, which has no directory handles
+to make files relative to, those checks are made by path, so a local process that writes in the
+working directory could swap a folder (for a link or junction elsewhere) during a download. A file
+where a directory should be is reported as such. A failed or cancelled download removes its temporary file and the empty
 directories it made (a cancel waits for a file-system call already running before it cleans up).
-A cancel that arrives while the finished file is being renamed into place waits for the rename; the
+A cancel that arrives while the finished file is being given its name waits for that; the
 file is then saved, so it is kept (with its directories), and a
-warning names it; a rename that fails after such a cancel is logged. Directories that could not be
+warning names it; if naming it fails after such a cancel, that is logged. Directories that could not be
 removed for another reason than not being empty are logged. The path reported is under the working
 directory as the file system spells it. A failed download is logged with the attachment id. Saved files get the usual permissions (0666 less the umask), so a CLI running as
 another user can read them.
