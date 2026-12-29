@@ -298,10 +298,11 @@ public actor ToolExecutionManager {
     }
 
     /// Starts the stream's closed calls, once each. A call left open is discarded: its
-    /// arguments were cut off. So is a call the server answered.
+    /// arguments were cut off. So is a call the server answered. A cancelled stream starts nothing.
     private func startClosedCalls(of streamId: UUID, threadId: String?, runId: String?) {
-        for builder in toolCallBuffer.removeValue(forKey: streamId) ?? []
-            where builder.isClosed && !builder.isAnswered {
+        let calls = toolCallBuffer.removeValue(forKey: streamId) ?? []
+        guard !Task.isCancelled else { return }
+        for builder in calls where builder.isClosed && !builder.isAnswered {
             let executionId = UUID()
             let task = Task {
                 await self.executeToolCall(

@@ -1191,6 +1191,52 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         }
     }
 
+    func test_cancelBeforeAToolStarts_neverRunsIt() async throws {
+        actor WaitingRegistry: ToolRegistry {
+            let chart = RecordingChartTool()
+            let lookupStarted = XCTestExpectation(description: "Lookup started")
+
+            func isToolRegistered(toolName _: String) async -> Bool {
+                lookupStarted.fulfill()
+                while !Task.isCancelled {
+                    await Task.yield()
+                }
+                return true
+            }
+
+            func execute(context: ToolExecutionContext) async throws -> ToolExecutionResult {
+                try await chart.execute(context: context)
+            }
+
+            func allTools() async -> [Tool] { [chart.tool] }
+            func register(executor _: any ToolExecutor) async throws {}
+            func unregister(toolName _: String) async -> Bool { false }
+            func executor(for _: String) async -> (any ToolExecutor)? { nil }
+            func stats(for _: String) async -> ToolExecutionStats? { nil }
+            func getAllStats() async -> [String: ToolExecutionStats] { [:] }
+            func clearStats() async {}
+            func getAllExecutors() async -> [String: any ToolExecutor] { [:] }
+        }
+
+        let registry = WaitingRegistry()
+        let (agent, _) = try await makeAgent(
+            scripts: [run("r1", toolCall("c1", "barChart", args: chartArgs))],
+            configure: { $0.toolRegistry = registry }
+        )
+        let stream = try await agent.chat(message: "Chart", threadId: "t1")
+        let reading = Task { for try await _ in stream {} }
+        await fulfillment(of: [registry.lookupStarted], timeout: 2)
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        reading.cancel()
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        let executed = await registry.chart.receivedArguments
+        XCTAssertEqual(executed, [])
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.role), [.user])
+    }
+
     func test_interleavedCallsWithDifferentParents_keepTheirArguments() async throws {
         // Given: c1 (parent a1) and c2 (parent a2) both start before either gets its arguments
         let secondArgs = #"{"title":"Second"}"#
