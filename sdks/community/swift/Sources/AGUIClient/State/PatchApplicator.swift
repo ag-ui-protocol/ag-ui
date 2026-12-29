@@ -28,7 +28,8 @@ import Foundation
 /// - `remove`: Removes a value from an object or array
 /// - `replace`: Replaces a value
 /// - `move`: Moves a value from one location to another
-/// - `copy`: Copies a value from one location to another
+/// - `copy`: Copies a value from one location to another, within a
+///   ``CopyBudget`` of JSON values and serialized bytes per run
 /// - `test`: Tests that a value equals the specified value
 ///
 /// ## Path Format (RFC 6901)
@@ -51,6 +52,13 @@ public struct PatchApplicator: Sendable {
         case invalidOperation(String)
         case pathNotFound(String)
         case testFailed(String)
+        /// A copy operation would take the copies of the run past `limit`
+        /// JSON values. See ``CopyBudget``.
+        case copyBudgetExceeded(limit: Int)
+        /// A copy operation would take the copies of the run past
+        /// ``CopyBudget/maxCopyBytes`` estimated serialized bytes. See
+        /// ``CopyBudget``.
+        case copySizeBudgetExceeded
 
         public var errorDescription: String? {
             switch self {
@@ -64,7 +72,146 @@ public struct PatchApplicator: Sendable {
                 return "Path not found: \(path)"
             case .testFailed(let message):
                 return "Test operation failed: \(message)"
+            case .copyBudgetExceeded(let limit):
+                return "Copy budget exceeded: the copy operations of this run would write more than "
+                    + "\(limit) JSON values"
+            case .copySizeBudgetExceeded:
+                return "JSON Patch copy size budget exceeded"
             }
+        }
+    }
+
+    /// The JSON values that the copy operations of one run may write.
+    ///
+    /// A copy writes a duplicate of its source. A value copied into itself,
+    /// or two values copied into each other in turn, doubles with every copy
+    /// while the patch grows by about 40 bytes, so 30 copies describe a
+    /// document of billions of values. Swift collections share storage when
+    /// copied, so memory does not grow at once, but serializing (which
+    /// `apply` does to every result), comparing or walking the document then
+    /// takes time and memory exponential in the number of copies.
+    ///
+    /// Each copy is charged the values it writes (objects, arrays and scalars,
+    /// the copied value itself included, counted as written rather than as
+    /// stored) before it is made. A copy that does not fit fails its patch
+    /// with ``PatchError/copyBudgetExceeded(limit:)`` and uses up the budget,
+    /// so every later copy of the run fails too.
+    ///
+    /// A value counts as 1 whatever its size, so each copy is also charged
+    /// the estimated serialized size of the value it writes, against
+    /// ``maxCopyBytes``. A copy that does not fit fails its patch with
+    /// ``PatchError/copySizeBudgetExceeded`` and uses up the budget in the
+    /// same way.
+    ///
+    /// Share one budget across every patch of a run. Start a new one only when
+    /// the client starts a run, never on an event from the server, which can
+    /// send RUN_STARTED at will.
+    public struct CopyBudget: Sendable {
+        /// The JSON values that the copies of one run may write in all.
+        public static let limit = 1_000_000
+
+        /// The estimated serialized bytes that the copies of one run may write
+        /// in all (16 MiB). See ``copyCost(of:stoppingAfter:)`` for the
+        /// estimate. It resets with the value limit, only when the client
+        /// starts a run.
+        public static let maxCopyBytes = 16_777_216
+
+        /// The JSON values that the copies of this run may still write.
+        private(set) var remaining = CopyBudget.limit
+
+        /// The estimated serialized bytes that the copies of this run may
+        /// still write.
+        private(set) var remainingBytes = CopyBudget.maxCopyBytes
+
+        /// Creates the budget of a new run.
+        public init() {}
+
+        /// Charges a copy of `value`, or throws when the copy does not fit.
+        /// Call it before the copy is made.
+        mutating func charge(forCopyOf value: Any) throws {
+            let written = Self.valueCount(of: value, stoppingAfter: remaining)
+            guard written <= remaining else {
+                useUp()
+                throw PatchError.copyBudgetExceeded(limit: Self.limit)
+            }
+            let bytes = Self.copyCost(of: value, stoppingAfter: remainingBytes)
+            guard bytes <= remainingBytes else {
+                useUp()
+                throw PatchError.copySizeBudgetExceeded
+            }
+            remaining -= written
+            remainingBytes -= bytes
+        }
+
+        /// Leaves nothing for the later copies of the run.
+        private mutating func useUp() {
+            remaining = 0
+            remainingBytes = 0
+        }
+
+        /// The estimated serialized size of `value` in bytes, with shared
+        /// storage counted each time it occurs:
+        /// - a string: its UTF-8 length + 2;
+        /// - a number: 8;
+        /// - true, false and null: 4;
+        /// - an array: 2 + the cost of each element + 1 per element;
+        /// - an object: 2 + the UTF-8 length of each key + 3 + the cost of
+        ///   its value, per member.
+        ///
+        /// The walk stops once the cost passes `limit` and then returns a
+        /// number past it, so it never walks a huge value fully. It keeps its
+        /// own stack, so any depth is safe.
+        static func copyCost(of value: Any, stoppingAfter limit: Int) -> Int {
+            var cost = 0
+            var pending: [Any] = [value]
+            while cost <= limit, let node = pending.popLast() {
+                if let object = node as? [String: Any] {
+                    cost += 2
+                    for (key, member) in object {
+                        cost += key.utf8.count + 3
+                        if cost > limit {
+                            return cost
+                        }
+                        pending.append(member)
+                    }
+                } else if let array = node as? [Any] {
+                    cost += 2 + array.count
+                    if cost <= limit {
+                        pending.append(contentsOf: array)
+                    }
+                } else if let string = node as? String {
+                    cost += string.utf8.count + 2
+                } else if node is NSNull || isJSONBoolean(node) {
+                    cost += 4
+                } else {
+                    cost += 8
+                }
+            }
+            return cost
+        }
+
+        /// The number of JSON values in `value`, itself included, with shared
+        /// storage counted each time it occurs. The walk stops once the count
+        /// passes `limit` and then returns a number past it, so it visits at
+        /// most `limit + 1` values however large the value is. It keeps its
+        /// own stack, so any depth is safe.
+        static func valueCount(of value: Any, stoppingAfter limit: Int) -> Int {
+            var count = 1
+            var pending: [Any] = [value]
+            while count <= limit, let node = pending.popLast() {
+                if let object = node as? [String: Any] {
+                    count += object.count
+                    if count <= limit {
+                        pending.append(contentsOf: object.values)
+                    }
+                } else if let array = node as? [Any] {
+                    count += array.count
+                    if count <= limit {
+                        pending.append(contentsOf: array)
+                    }
+                }
+            }
+            return count
         }
     }
 
@@ -99,12 +246,35 @@ public struct PatchApplicator: Sendable {
 
     /// Applies JSON Patch operations to a JSON document.
     ///
+    /// The copy operations of the patch get a ``CopyBudget`` of their own. To
+    /// bound the copies of all the patches of a run, pass one budget to
+    /// ``apply(patch:to:copyBudget:)`` instead.
+    ///
     /// - Parameters:
     ///   - patch: JSON Patch document (array of operations)
     ///   - state: Current JSON document
     /// - Returns: Updated JSON document
     /// - Throws: `PatchError` if patch is invalid or cannot be applied
     public func apply(patch: Data, to state: Data) throws -> Data {
+        var copyBudget = CopyBudget()
+        return try apply(patch: patch, to: state, copyBudget: &copyBudget)
+    }
+
+    /// Applies JSON Patch operations to a JSON document, charging its copy
+    /// operations to the budget of the current run.
+    ///
+    /// Pass the same budget for every patch of a run. When the patch fails,
+    /// what its copies were charged before the failure stays charged.
+    ///
+    /// - Parameters:
+    ///   - patch: JSON Patch document (array of operations)
+    ///   - state: Current JSON document
+    ///   - copyBudget: The copy budget of the current run
+    /// - Returns: Updated JSON document
+    /// - Throws: `PatchError` if patch is invalid or cannot be applied, and
+    ///   `PatchError.copyBudgetExceeded` or `PatchError.copySizeBudgetExceeded`
+    ///   if a copy does not fit in `copyBudget`
+    public func apply(patch: Data, to state: Data, copyBudget: inout CopyBudget) throws -> Data {
         // Parse state JSON
         guard let stateObject = try? JSONSerialization.jsonObject(with: state) else {
             throw PatchError.invalidJSON("Unable to parse state JSON")
@@ -122,7 +292,7 @@ public struct PatchApplicator: Sendable {
         var mutableState = stateObject
 
         for operation in operations {
-            mutableState = try applyOperation(operation, to: mutableState)
+            mutableState = try applyOperation(operation, to: mutableState, copyBudget: &copyBudget)
         }
 
         // Serialize back to JSON
@@ -135,7 +305,11 @@ public struct PatchApplicator: Sendable {
 
     // MARK: - Operation Application
 
-    private func applyOperation(_ operation: PatchOperation, to state: Any) throws -> Any {
+    private func applyOperation(
+        _ operation: PatchOperation,
+        to state: Any,
+        copyBudget: inout CopyBudget
+    ) throws -> Any {
         switch operation.op {
         case "add":
             guard let wrapper = operation.value else {
@@ -162,7 +336,7 @@ public struct PatchApplicator: Sendable {
             guard let from = operation.from else {
                 throw PatchError.invalidOperation("copy operation missing from")
             }
-            return try applyCopy(from: from, to: operation.path, in: state)
+            return try applyCopy(from: from, to: operation.path, in: state, copyBudget: &copyBudget)
 
         case "test":
             guard let wrapper = operation.value else {
@@ -292,9 +466,13 @@ public struct PatchApplicator: Sendable {
         return try applyAdd(path: to, value: value, to: intermediate)
     }
 
-    private func applyCopy(from: String, to: String, in state: Any) throws -> Any {
+    private func applyCopy(from: String, to: String, in state: Any, copyBudget: inout CopyBudget) throws -> Any {
         // Get value at 'from' path
         let value = try getValue(at: from, in: state)
+
+        // Charged before the copy is made, so that copies cannot double the
+        // document without bound (see CopyBudget).
+        try copyBudget.charge(forCopyOf: value)
 
         // Add to 'to' path
         return try applyAdd(path: to, value: value, to: state)

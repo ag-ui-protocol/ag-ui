@@ -2,8 +2,21 @@
 
 ## Unreleased
 
-- Streamed `STATE_SNAPSHOT` events apply the graph's channel reducers to node output (#2628). A fan-out into an `Annotated[list, operator.add]` channel now streams the accumulated list instead of the last worker's write. Each write is counted once: nested runnables and the inner nodes of a compiled subgraph are not reduced again at the parent. `messages` keeps the node's new messages as before. A reducer that raises logs a warning and the node output overwrites the value.
-- A streamed `STATE_SNAPSHOT` is a copy, so later node writes no longer change a snapshot that was already emitted.
+## 0.2.0 — 2026-12-19
+
+- Streamed `STATE_SNAPSHOT` events apply channel reducers once per graph node write (#2628). Fan-out into an `Annotated[list, operator.add]` channel now streams the accumulated list.
+- Nested runnables and compiled subgraphs no longer double-count writes. If a reducer raises, the adapter logs a warning and uses the node output.
+- Snapshot reducers work on copies so they cannot mutate graph input. Later writes leave previously emitted snapshots unchanged.
+- Messages preserve all visible text blocks. Streams and snapshots join summary parts of one OpenAI reasoning item into a single message with newlines.
+- Schema lookup resolves top-level `$ref` references and retains input keys when output or config lookup fails. The input filter accepts declared aliases and their snake_case forms.
+- Tool results and message snapshots now send non-null `ToolMessage.artifact` values to clients as `metadata.langgraph.artifact`. Review artifacts for private data before upgrading.
+- Artifact serialization preserves `config` and `runtime` keys, encodes bytes as URL-safe base64, and uses `repr` for unknown values.
+
+### Breaking changes
+
+- On start runs, the adapter drops undeclared application keys from `forwardedProps`. Declare client-writable fields in the graph's input schema and keep internal state server-side.
+- If the adapter cannot read the input schema, a start run with non-reserved `forwardedProps` ends in `RUN_ERROR`. Expose a readable schema or omit those props.
+- Reserved options (`nodeName`, `command`, `streamSubgraphs`, `injectA2UITool`) still work. Continue runs skip this check unless changed inputs start a new run.
 
 ## 0.1.0 — 2026-11-27
 

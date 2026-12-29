@@ -8,6 +8,7 @@ import 'package:meta/meta.dart';
 import '../encoder/client_codec.dart' as codec;
 import '../encoder/stream_adapter.dart' show EventStreamAdapter;
 import '../events/events.dart';
+import '../internal/redirects.dart';
 import '../sse/sse_client.dart';
 import '../sse/sse_message.dart';
 import '../types/types.dart';
@@ -76,7 +77,8 @@ class AgUiClient {
   /// Throws:
   /// - [ValidationError] if the input is invalid (URL, message shape, etc.)
   /// - [TransportError] if the HTTP/SSE connection fails or the server
-  ///   returns a non-success status
+  ///   returns a non-success status. A redirect (any 3xx) is never followed:
+  ///   it fails the run, so configure the final URL.
   /// - [DecodingError] if an SSE payload cannot be decoded into a
   ///   [BaseEvent]
   /// - [CancellationError] if the request is cancelled via [cancelToken]
@@ -238,9 +240,13 @@ class AgUiClient {
       final encodedRunId = body['runId'];
       final expectedRunId = encodedRunId is String ? encodedRunId : runId;
       final uri = Uri.parse(endpoint);
+      // No redirect is followed: a 3xx fails the run. In a browser,
+      // followRedirects only takes effect with package:http 1.3.0 or later
+      // (see refuseRedirect).
       final request = http.Request('POST', uri)
         ..headers.addAll(headers)
-        ..body = json.encode(body);
+        ..body = json.encode(body)
+        ..followRedirects = false;
 
       // Send with timeout and cancellation support
       final streamedResponse = await _sendWithCancellation(
@@ -248,6 +254,7 @@ class AgUiClient {
         cancelToken,
         config.requestTimeout,
       );
+      await refuseRedirect(streamedResponse, uri);
 
       // Validate response status
       if (streamedResponse.statusCode >= 400) {
@@ -563,7 +570,11 @@ class AgUiClient {
         }
 
         final uri = Uri.parse(endpoint);
-        final request = http.Request(method, uri)..headers.addAll(headers);
+        // No redirect is followed: a 3xx fails without a retry (see
+        // refuseRedirect).
+        final request = http.Request(method, uri)
+          ..headers.addAll(headers)
+          ..followRedirects = false;
 
         if (body != null) {
           request.body = json.encode(body);
@@ -571,6 +582,7 @@ class AgUiClient {
 
         final streamedResponse =
             await _httpClient.send(request).timeout(config.requestTimeout);
+        await refuseRedirect(streamedResponse, uri);
 
         final response = await http.Response.fromStream(streamedResponse);
 

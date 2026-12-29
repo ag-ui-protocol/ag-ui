@@ -160,7 +160,9 @@ export class ADKRunCoordinator {
     }
     this.activeThreads.add(threadKey);
 
-    const messageSnapshot = new MessageSnapshot(input.messages);
+    const messageSnapshot = new MessageSnapshot(
+      input.messages.filter((message) => message.role !== "activity"),
+    );
     const emitAndTrack = (event: AGUIEvent): void => {
       messageSnapshot.apply(event);
       emit(event);
