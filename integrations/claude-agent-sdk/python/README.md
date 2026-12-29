@@ -277,16 +277,22 @@ replaced by `_`, without control characters, reordering marks, Unicode noncharac
 the like, which macOS refuses in a file name) or leading dots and padding (never a hidden file, even from `. .env`), and cut to 255
 bytes before its extension, or the attachment id when no usable name is served. When that name is taken it is numbered
 (`report (2).pdf`, up to `(10000)`), keeping both the number and the extension within 255 bytes;
-the name is claimed before it is used, so downloads that run at once never share one. `save_as`
-names the file instead, replacing one already there, or a directory to save into when it ends with
+the file is given a name only where none is taken (a hard link, which never replaces a file; where
+the file system makes none, a name claimed first with `O_EXCL`), so downloads that run at once
+never share one. `save_as` names the file instead, or a directory to save into when it ends with
 `/` or is one; it is trimmed at both ends and loses control characters, reordering marks and
-noncharacters, as a served name does (a `save_as` left with nothing is refused). Only paths inside the working directory are accepted. Directories are made one part
+noncharacters, as a served name does (a `save_as` left with nothing is refused). A download never
+replaces a file: a `save_as` naming a file (or a symbolic link, even a dangling one) that already
+exists is refused before anything is downloaded, and so is one whose name is taken by the time the
+file is saved. A `save_as` with any part under the working directory that starts with a dot, as given
+or once symbolic links are followed (`.env`, `.claude/settings.json`, `.git/config`, `..`), is
+refused. Only paths inside the working directory are accepted. Directories are made one part
 at a time, never through a symbolic link (on Windows each part is checked once made), and the
 directory written into is checked again once opened. A file where a directory should be is
 reported as such. A failed or cancelled download removes its temporary file and the empty
 directories it made (a cancel waits for a file-system call already running before it cleans up).
 A cancel that arrives while the finished file is being renamed into place waits for the rename; the
-file is then saved, so it is kept (with its directories, and replacing any file at `save_as`), and a
+file is then saved, so it is kept (with its directories), and a
 warning names it; a rename that fails after such a cancel is logged. Directories that could not be
 removed for another reason than not being empty are logged. The path reported is under the working
 directory as the file system spells it. A failed download is logged with the attachment id. Saved files get the usual permissions (0666 less the umask), so a CLI running as

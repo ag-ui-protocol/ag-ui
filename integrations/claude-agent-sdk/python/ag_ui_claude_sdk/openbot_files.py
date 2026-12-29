@@ -1184,22 +1184,48 @@ def _safe_name(name: str) -> str:
     return plain.lstrip(_NAME_PADDING + ".").rstrip(_NAME_PADDING)
 
 
+def _dot_part(parts: tuple[str, ...]) -> Optional[str]:
+    """The first of ``parts`` that starts with a dot (``.env``, ``.git``, ``..``), if any."""
+    return next((part for part in parts if part.startswith(".")), None)
+
+
 def _save_target(root: Path, given: str) -> tuple[Path, bool]:
     """Where to save, required to stay under ``root`` (symlinks followed).
 
     Returns the path and whether it is a directory to save into under the
     attachment's own name (``given`` ends with ``/`` or names a directory).
+    No part of the path under ``root``, as given or with symlinks followed,
+    may start with a dot (``.env``, ``.git/config``, ``..``), and a file
+    ``given`` names must not exist yet (a symlink counts, even a dangling one):
+    a download never replaces a file.
     """
     candidate = Path(given).expanduser()
-    resolved = (candidate if candidate.is_absolute() else root / candidate).resolve()
+    absolute = candidate if candidate.is_absolute() else root / candidate
+    resolved = absolute.resolve()
     if not _inside(resolved, root):
         raise FileRefused(
             f"{given} is outside the working directory ({root}). Attachments can only be saved "
             "inside it. Nothing was downloaded."
         )
+    as_given = absolute.parts[len(root.parts):] if absolute.is_relative_to(root) else ()
+    hidden = _dot_part(as_given) or _dot_part(resolved.parts[len(root.parts):])
+    if hidden is not None:
+        raise FileRefused(
+            f"{given} has a part that starts with a dot ({hidden}). Attachments are never saved as or "
+            "under a hidden file or directory, nor through `..`. Give `save_as` another path. "
+            "Nothing was downloaded."
+        )
     if resolved == root or given.endswith(("/", os.sep)) or resolved.is_dir():
         return resolved, True
+    if os.path.lexists(absolute) or os.path.lexists(resolved):
+        raise FileRefused(_taken(given))
     return resolved, False
+
+
+def _taken(given: Any) -> str:
+    return (f"{given} already exists, and a download never replaces a file. Give `save_as` a name that is "
+            "not taken, or leave it out to save under attachments/ (numbered when taken). "
+            "Nothing was downloaded.")
 
 
 def _uses_dir_fd() -> bool:
@@ -1310,25 +1336,54 @@ def _numbered(name: str, number: int) -> str:
     return _fit_with(name, f" ({number})")
 
 
-def _claim_name(directory: Path, dir_fd: Optional[int], name: str) -> str:
-    """``name``, or ``name (2)``, ``name (3)``... whichever is free in ``directory``, claimed with an empty file.
+#: errno values of a file system that makes no hard links (FAT, exFAT, some network shares).
+_NO_HARD_LINKS = frozenset(
+    getattr(errno, name) for name in ("EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EMLINK", "ENOSYS", "EACCES")
+    if hasattr(errno, name))
 
-    The empty file is made with ``O_EXCL``, so two downloads saving at once
-    never pick the same name; the download then replaces it.
+
+def _give_name(directory: Path, dir_fd: Optional[int], temp: str, name: str) -> None:
+    """Give ``temp`` the name ``name``, which must be free: FileExistsError when it is taken.
+
+    A hard link is made under ``name`` (link(2) never replaces a file), then
+    ``temp`` goes. Where the file system makes no hard links, ``name`` is
+    claimed with an empty file made with ``O_EXCL`` and ``temp`` is renamed
+    over that claim, its own.
     """
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    for number in range(1, _MAX_NUMBERED_NAMES + 1):
-        candidate = name if number == 1 else _numbered(name, number)
+    try:
+        if dir_fd is not None:
+            os.link(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        else:
+            os.link(directory / temp, directory / name)
+    except FileExistsError:
+        raise
+    except OSError as error:
+        if error.errno not in _NO_HARD_LINKS:
+            raise
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        if dir_fd is not None:
+            os.close(os.open(name, flags, 0o666, dir_fd=dir_fd))
+        else:
+            os.close(os.open(directory / name, flags, 0o666))
         try:
             if dir_fd is not None:
-                os.close(os.open(candidate, flags, 0o666, dir_fd=dir_fd))
+                os.rename(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             else:
-                os.close(os.open(directory / candidate, flags, 0o666))
-        except FileExistsError:
-            continue
-        return candidate
-    raise FileRefused(
-        f"{directory} already holds {_MAX_NUMBERED_NAMES} files named like {name}. Nothing was downloaded.")
+                os.replace(directory / temp, directory / name)
+        except BaseException:
+            _unlink(directory, dir_fd, name)
+            raise
+        return
+    # Saved under its name; only the temporary name is left to go. Failing
+    # that is logged: the file is saved and must not be reported otherwise.
+    try:
+        if dir_fd is not None:
+            os.unlink(temp, dir_fd=dir_fd)
+        else:
+            (directory / temp).unlink()
+    except OSError as error:
+        logger.warning("%s: saved %s, but could not remove its temporary file %s: %s", DOWNLOAD_TOOL_NAME,
+                       directory / name, directory / temp, _error_text(error))
 
 
 def _unlink(directory: Path, dir_fd: Optional[int], name: str) -> None:
@@ -1345,23 +1400,23 @@ def _unlink(directory: Path, dir_fd: Optional[int], name: str) -> None:
 
 
 def _place(directory: Path, dir_fd: Optional[int], temp: str, name: str, numbered: bool) -> str:
-    """Give the downloaded ``temp`` its name; returns that name.
+    """Give the downloaded ``temp`` its name; returns that name. A file already there is never replaced.
 
-    ``numbered``: the first free one of ``name``, ``name (2)``...; otherwise
-    ``name`` itself, replacing a file already named so (rename(2) is atomic).
+    ``numbered``: the first free one of ``name``, ``name (2)``... (two
+    downloads saving at once never pick the same one); otherwise ``name``
+    itself, refused (FileRefused) when it is taken.
     """
-    if numbered:
-        name = _claim_name(directory, dir_fd, name)
-    try:
-        if dir_fd is not None:
-            os.rename(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        else:
-            os.replace(directory / temp, directory / name)
-    except BaseException:
-        if numbered:
-            _unlink(directory, dir_fd, name)
-        raise
-    return name
+    for number in range(1, (_MAX_NUMBERED_NAMES if numbered else 1) + 1):
+        candidate = name if number == 1 else _numbered(name, number)
+        try:
+            _give_name(directory, dir_fd, temp, candidate)
+        except FileExistsError:
+            if numbered:
+                continue
+            raise FileRefused(_taken(directory / name)) from None
+        return candidate
+    raise FileRefused(
+        f"{directory} already holds {_MAX_NUMBERED_NAMES} files named like {name}. Nothing was downloaded.")
 
 
 async def _waited_through_cancels(future: asyncio.Future) -> None:
@@ -1473,13 +1528,14 @@ async def download_attachment(
 
     By default it is saved as ``attachments/<its name>`` (the served name made
     safe, else the attachment id), numbered when that name is taken.
-    ``save_as`` names the file instead (replacing one already there), or a
-    directory to save into when it ends with ``/`` or is one; it is trimmed and
-    cleaned of control characters and reordering marks first, and refused when
-    nothing is left. A failure or a
-    cancel removes the temporary file and the directories made, except a
-    cancel during the final rename: the file is saved by then, so it is kept
-    and a warning names it.
+    ``save_as`` names the file instead, refused when a file (or a symlink) is
+    already there, or a directory to save into when it ends with ``/`` or is
+    one; it is trimmed and cleaned of control characters and reordering marks
+    first, and refused when nothing is left or when a part of it under the
+    working directory starts with a dot. A download never replaces a file.
+    A failure or a cancel removes the temporary file and the directories
+    made, except a cancel while the finished file is given its name: the file
+    is saved by then, so it is kept and a warning names it.
     """
     if not attachment_id or not isinstance(attachment_id, str):
         raise FileRefused("Give the attachment's id. Nothing was downloaded.")
@@ -1564,9 +1620,8 @@ async def download_attachment(
                 try:
                     name = await asyncio.shield(placing)
                 except asyncio.CancelledError:
-                    # The rename runs to its end. Once it has, the file is
-                    # saved and kept: removing it could not bring back a
-                    # file it replaced (``save_as``).
+                    # Naming the file runs to its end. Once it has, the file
+                    # is saved and kept.
                     await _waited_through_cancels(placing)
                     if not placing.cancelled() and (failed := placing.exception()) is not None:
                         logger.warning("%s: the download was cancelled while its file was put in place, and "
@@ -1614,7 +1669,9 @@ def create_download_tool(connection: OpenBotConnection, run_assertion: str, cwd:
                     "type": ["string", "null"],
                     "description": (
                         "Where to save it, relative to the working directory or an absolute path inside "
-                        "it: a file name, or a directory ending with /. Defaults to attachments/<its name>."
+                        "it: a file name not taken yet (a file is never replaced), or a directory ending "
+                        "with /. No part may start with a dot. Defaults to attachments/<its name>, "
+                        "numbered when taken."
                     ),
                 },
             },

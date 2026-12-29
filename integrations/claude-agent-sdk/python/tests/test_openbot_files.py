@@ -1662,14 +1662,15 @@ async def test_download_tool_reports_saved_path(workdir):
     assert by_default["content"][0]["text"] == f"Saved to {Path('attachments', 'sheet.xlsx')} (4 bytes)."
 
 
-async def test_a_taken_default_name_is_numbered_and_an_explicit_one_replaced(workdir):
+async def test_a_taken_default_name_is_numbered_and_an_explicit_one_refused(workdir):
     fake = FakeOpenBot({"att-1": ("a.txt", b"new")})
     (workdir / "attachments").mkdir()
     (workdir / "attachments" / "a.txt").write_bytes(b"old")
     saved, _ = await download_attachment(connection(fake), RUN, workdir, "att-1")
     assert saved.name == "a (2).txt" and (workdir / "attachments" / "a.txt").read_bytes() == b"old"
-    saved, _ = await download_attachment(connection(fake), RUN, workdir, "att-1", "attachments/a.txt")
-    assert saved.name == "a.txt" and saved.read_bytes() == b"new"
+    with pytest.raises(FileRefused, match="already exists"):
+        await download_attachment(connection(fake), RUN, workdir, "att-1", "attachments/a.txt")
+    assert (workdir / "attachments" / "a.txt").read_bytes() == b"old"
 
 
 @pytest.mark.parametrize("save_as", ["in/", "existing", "."])
@@ -2934,11 +2935,9 @@ async def test_a_large_upload_dropped_after_the_whole_file_was_sent_is_not_blame
     assert "after the whole file was sent" in reason and "size limit" not in reason
 
 
-@pytest.mark.parametrize("save_as, existing", [(None, None), ("kept.txt", b"old")], ids=["numbered", "save_as"])
+@pytest.mark.parametrize("save_as", [None, "kept.txt"], ids=["numbered", "save_as"])
 async def test_a_download_cancelled_during_its_final_rename_keeps_the_saved_file_and_says_so(
-        monkeypatch, workdir, caplog, save_as, existing):
-    if existing is not None:
-        (workdir / save_as).write_bytes(existing)
+        monkeypatch, workdir, caplog, save_as):
     entered, gate = threading.Event(), threading.Event()
     real_place = openbot_files._place
     removed_dirs = []
@@ -4174,3 +4173,200 @@ def test_the_fixtures_send_file_definitions_are_openbots_own():
     built = subprocess.run(["bun", "--eval", script], cwd=os.environ["OPENBOT_SERVER_DIR"], capture_output=True,
                            text=True, timeout=120, check=True)
     assert json.loads(built.stdout.strip().splitlines()[-1]) == CONTRACT["sendFileTool"]
+
+
+# ── saving never replaces a file, and never under a name that starts with a dot ──
+
+def _tree(root):
+    """Every path under ``root`` with its bytes (None for a directory, the target for a symlink)."""
+    found = {}
+    for path in sorted(root.rglob("*")):
+        key = str(path.relative_to(root))
+        if path.is_symlink():
+            found[key] = ("link", os.readlink(path))
+        elif path.is_dir():
+            found[key] = None
+        else:
+            found[key] = path.read_bytes()
+    return found
+
+
+def _folds_case(directory):
+    probe = directory / "CaseProbe"
+    probe.write_text("")
+    try:
+        return (directory / "caseprobe").exists()
+    finally:
+        probe.unlink()
+
+
+async def test_an_explicit_save_as_that_exists_is_refused_before_anything_is_downloaded(workdir):
+    (workdir / "notes.txt").write_bytes(b"old")
+    fake = FakeOpenBot({"att-1": ("a.txt", b"new")})
+    result = await download_tool(fake, workdir).handler({"attachment_id": "att-1", "save_as": "notes.txt"})
+    text = result["content"][0]["text"]
+    assert result["is_error"] is True
+    assert "notes.txt already exists" in text and "Nothing was downloaded." in text
+    assert (workdir / "notes.txt").read_bytes() == b"old"
+    assert fake.downloads == []
+    assert _tree(workdir) == {"notes.txt": b"old"}
+
+
+async def test_a_taken_default_name_is_still_numbered(workdir):
+    (workdir / "attachments").mkdir()
+    (workdir / "attachments" / "report.pdf").write_bytes(b"old")
+    fake = FakeOpenBot({"att-1": ("report.pdf", b"new")})
+    saved, _ = await download_attachment(connection(fake), RUN, workdir, "att-1")
+    assert saved == workdir.resolve() / "attachments" / "report (2).pdf" and saved.read_bytes() == b"new"
+    assert (workdir / "attachments" / "report.pdf").read_bytes() == b"old"
+    saved, _ = await download_attachment(connection(fake), RUN, workdir, "att-1", "attachments/")
+    assert saved.name == "report (3).pdf"
+    assert not any(path.name.startswith(".download-") for path in workdir.rglob("*"))
+
+
+async def test_an_explicit_save_as_spelled_in_another_case_is_refused_where_case_is_folded(workdir):
+    if not _folds_case(workdir):
+        pytest.skip("this file system tells letter case apart")
+    (workdir / "notes.txt").write_bytes(b"old")
+    fake = FakeOpenBot({"att-1": ("a.txt", b"new")})
+    with pytest.raises(FileRefused, match="already exists"):
+        await download_attachment(connection(fake), RUN, workdir, "att-1", "NOTES.TXT")
+    assert _tree(workdir) == {"notes.txt": b"old"} and fake.downloads == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+@pytest.mark.parametrize("target_exists", [True, False], ids=["to-a-file", "dangling"])
+async def test_an_explicit_save_as_naming_a_symlink_is_refused(workdir, target_exists):
+    if target_exists:
+        (workdir / "target.txt").write_bytes(b"old")
+    (workdir / "link.txt").symlink_to("target.txt")
+    before = _tree(workdir)
+    fake = FakeOpenBot({"att-1": ("a.txt", b"new")})
+    with pytest.raises(FileRefused, match="already exists"):
+        await download_attachment(connection(fake), RUN, workdir, "att-1", "link.txt")
+    assert _tree(workdir) == before and fake.downloads == []
+
+
+async def test_a_file_that_appears_at_save_as_during_the_download_is_not_replaced(workdir):
+    async def serve_while_another_saves(request):
+        (workdir / "notes.txt").write_bytes(b"theirs")
+        return httpx.Response(200, content=b"new", headers={"content-disposition": 'attachment; filename="a.txt"'})
+
+    with pytest.raises(FileRefused, match="notes.txt already exists"):
+        await download_attachment(connection(serve_while_another_saves), RUN, workdir, "att-1", "notes.txt")
+    assert _tree(workdir) == {"notes.txt": b"theirs"}
+
+
+async def test_a_file_that_appears_at_save_as_in_a_new_directory_leaves_nothing_behind(workdir):
+    async def serve_while_another_saves(request):
+        return httpx.Response(200, content=b"new")
+
+    real_open_temp = openbot_files._open_temp
+
+    def open_temp_then_someone_saves(directory, dir_fd):
+        opened = real_open_temp(directory, dir_fd)
+        (directory / "notes.txt").write_bytes(b"theirs")
+        return opened
+
+    import unittest.mock
+    with unittest.mock.patch.object(openbot_files, "_open_temp", open_temp_then_someone_saves):
+        with pytest.raises(FileRefused, match="already exists"):
+            await download_attachment(connection(serve_while_another_saves), RUN, workdir, "att-1", "new/notes.txt")
+    assert _tree(workdir) == {"new": None, "new/notes.txt": b"theirs"}
+
+
+@pytest.mark.parametrize("save_as", [
+    ".env", ".claude/settings.json", ".git/config", ".git/hooks/pre-commit", "sub/.hidden", ".GIT/config",
+    ".Env", "a/../.git/config", ".git/", "docs/..", "./.env", "..hidden",
+])
+async def test_a_save_as_with_a_part_that_starts_with_a_dot_is_refused(workdir, save_as):
+    (workdir / ".git" / "hooks").mkdir(parents=True)
+    (workdir / ".git" / "config").write_bytes(b"[core]")
+    (workdir / "a").mkdir()
+    (workdir / "docs").mkdir()
+    before = _tree(workdir)
+    fake = FakeOpenBot({"att-1": ("a.txt", b"new")})
+    result = await download_tool(fake, workdir).handler({"attachment_id": "att-1", "save_as": save_as})
+    text = result["content"][0]["text"]
+    assert result["is_error"] is True and "starts with a dot" in text and "Nothing was downloaded." in text
+    assert _tree(workdir) == before and fake.downloads == []
+
+
+async def test_an_absolute_save_as_with_a_dot_part_inside_the_working_directory_is_refused(workdir):
+    fake = FakeOpenBot({"att-1": ("a.txt", b"new")})
+    with pytest.raises(FileRefused, match="starts with a dot"):
+        await download_attachment(connection(fake), RUN, workdir, "att-1", str(workdir.resolve() / ".env"))
+    assert _tree(workdir) == {} and fake.downloads == []
+
+
+async def test_a_working_directory_under_a_dot_directory_still_saves(tmp_path):
+    root = tmp_path / ".local" / "work"
+    root.mkdir(parents=True)
+    fake = FakeOpenBot({"att-1": ("a.txt", b"new")})
+    saved, _ = await download_attachment(connection(fake), RUN, root, "att-1", str(root.resolve() / "out.txt"))
+    assert saved.read_bytes() == b"new"
+    saved, _ = await download_attachment(connection(fake), RUN, root, "att-1")
+    assert saved == root.resolve() / "attachments" / "a.txt"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+@pytest.mark.parametrize("link, to, save_as", [
+    ("docs", ".git", "docs/config"),
+    ("docs", ".git", "docs/hooks/pre-commit"),
+    ("docs", ".git", "docs/"),
+    ("cfg", ".env", "cfg"),
+    ("cfg", ".env-new", "cfg"),
+    ("attachments", ".git/hooks", None),
+], ids=["dir-to-git-config", "dir-to-git-hooks", "into-dir-to-git", "file-to-env", "dangling-to-dot", "default-dir"])
+async def test_a_save_as_reaching_a_dot_path_through_a_symlink_is_refused(workdir, link, to, save_as):
+    (workdir / ".git" / "hooks").mkdir(parents=True)
+    (workdir / ".git" / "config").write_bytes(b"[core]")
+    (workdir / ".env").write_bytes(b"SECRET=1")
+    (workdir / link).symlink_to(to)
+    before = _tree(workdir)
+    fake = FakeOpenBot({"att-1": ("a.txt", b"new")})
+    with pytest.raises(FileRefused, match="starts with a dot|already exists"):
+        await download_attachment(connection(fake), RUN, workdir, "att-1", save_as)
+    assert _tree(workdir) == before and fake.downloads == []
+
+
+@pytest.mark.parametrize("dir_fd_branch", [True, False], ids=["dir-fd", "by-path"])
+async def test_where_no_hard_link_can_be_made_a_taken_name_is_still_never_replaced(monkeypatch, workdir, dir_fd_branch):
+    def no_links(*args, **kwargs):
+        raise OSError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(openbot_files.os, "link", no_links)
+    monkeypatch.setattr(openbot_files, "_uses_dir_fd", lambda: dir_fd_branch and openbot_files.os.name != "nt")
+    (workdir / "attachments").mkdir()
+    (workdir / "attachments" / "a.txt").write_bytes(b"old")
+    fake = FakeOpenBot({"att-1": ("a.txt", b"new")})
+    saved, _ = await download_attachment(connection(fake), RUN, workdir, "att-1")
+    assert saved.name == "a (2).txt" and saved.read_bytes() == b"new"
+    saved, _ = await download_attachment(connection(fake), RUN, workdir, "att-1", "b.txt")
+    assert saved.read_bytes() == b"new"
+
+    async def serve_while_another_saves(request):
+        (workdir / "c.txt").write_bytes(b"theirs")
+        return httpx.Response(200, content=b"new")
+
+    with pytest.raises(FileRefused, match="already exists"):
+        await download_attachment(connection(serve_while_another_saves), RUN, workdir, "att-1", "c.txt")
+    assert (workdir / "attachments" / "a.txt").read_bytes() == b"old" and (workdir / "c.txt").read_bytes() == b"theirs"
+    assert not any(path.name.startswith(".download-") for path in workdir.rglob("*"))
+
+
+async def test_a_saved_file_whose_temporary_name_cannot_be_removed_is_still_reported_saved(
+        monkeypatch, workdir, caplog):
+    real_unlink = openbot_files.os.unlink
+
+    def unlink(path, *args, **kwargs):
+        if str(path).startswith(".download-") or Path(path).name.startswith(".download-"):
+            raise OSError(errno.EIO, "I/O error")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(openbot_files.os, "unlink", unlink)
+    monkeypatch.setattr(Path, "unlink", lambda self, missing_ok=False: unlink(self))
+    with caplog.at_level(logging.WARNING, logger="ag_ui_claude_sdk.openbot_files"):
+        result = await download_tool(FakeOpenBot({"att-1": ("a.txt", b"hi")}), workdir).handler({"attachment_id": "att-1"})
+    assert "is_error" not in result and (workdir / "attachments" / "a.txt").read_bytes() == b"hi"
+    assert "could not remove its temporary file" in caplog.text
