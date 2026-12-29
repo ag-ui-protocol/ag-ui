@@ -715,7 +715,17 @@ class ClaudeAgentAdapter:
                                              unsupported_tools=unsupported_tools,
                                              resolve_frontend_result=lambda name, args: recovery.resolve_frontend_result(name, args))
                 built_options = options
-                file_sender = self._file_sender(restored_input, options, binding)
+                # The schema is the saved one (the deferred call replays against
+                # it); a new upload follows the current request's tools.
+                if (getattr(options, _SEND_FILE_PATH_OFFERED, False)
+                        and not any(offers_file_id(tool) for tool in input_data.tools)):
+                    file_sender = _PathRefuser(
+                        getattr(options, "cwd", None),
+                        wait_seconds=self._send_file_wait_seconds(),
+                        reason=self._unsendable_path_reason(input_data),
+                    )
+                else:
+                    file_sender = self._file_sender(restored_input, options, binding)
                 if self._run_guidance:
                     self._apply_run_guidance(options, guidance)
                 native_history = None
@@ -1215,10 +1225,15 @@ class ClaudeAgentAdapter:
 
     @staticmethod
     def _replays_send_file_path(binding: Any) -> bool:
-        """Whether the deferred call a resumed run replays is a send_file naming a path."""
+        """Whether the deferred call a resumed run replays is a send_file naming a path the adapter added.
+
+        A host's own send_file declaring ``path`` is not OpenBot's
+        (``offers_file_id`` excludes it), so its calls are left alone.
+        """
         pending = binding.pending if binding else None
         return bool(pending and pending.get('name') == SEND_FILE_FULL_NAME
-                    and isinstance(pending.get('input'), dict) and 'path' in pending['input'])
+                    and isinstance(pending.get('input'), dict) and 'path' in pending['input']
+                    and any(offers_file_id(tool) for tool in (binding.frontend_tools or ())))
 
     def _resumed_tools(self, binding: Any, tools: list, input_data: RunAgentInput) -> list:
         """The frontend tools a resumed run offers, from their saved or requested definitions.

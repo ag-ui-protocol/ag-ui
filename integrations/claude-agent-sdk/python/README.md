@@ -247,12 +247,14 @@ never drops it. A held call the stream ends before deciding is never shown, and 
 warning with its id.
 
 A resumed run replays a `send_file` call that was deferred with a path even when the resuming
-request carries no `openbotRun` or OpenBot is no longer configured: `send_file` keeps `path` for
+request carries no `openbotRun`, no longer offers `send_file` with a `fileId` (dropped, or contents
+only), or OpenBot is no longer configured: `send_file` keeps `path` for
 that run so the replay fits, and any new `send_file` call naming a path in it is refused, telling
 Claude why (the run carries no `openbotRun`, or one that is malformed, or OpenBot is not
 configured) and to give the contents instead. A refused call is held back from the client like any other
 refused call, and never deferred. An empty or null `path` is dropped there too, and the call goes
-ahead with what else it carries.
+ahead with what else it carries. A host's own `send_file` that declares `path` itself is not
+OpenBot's, so its calls are left alone on resume.
 
 The run's PreToolUse hook waits up to 30 minutes for the upload, or `query_timeout_seconds` when
 that is shorter, and then refuses the call and cancels the upload. The upload runs inside the run,

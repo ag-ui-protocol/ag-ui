@@ -2442,7 +2442,7 @@ def resuming_cli(seen, first_call, later_calls=()):
 
 
 async def resume_after_path_deferral(monkeypatch, make_input, workdir, *, resumed_props, configured_on_resume=True,
-                                     later_calls=()):
+                                     later_calls=(), resumed_tools=(SEND_FILE_UPLOADS,)):
     """Run 1 sends report.md by path and is deferred; run 2 resumes it with the client's result."""
     import claude_agent_sdk
     (workdir / "report.md").write_text("# Report")
@@ -2469,7 +2469,7 @@ async def resume_after_path_deferral(monkeypatch, make_input, workdir, *, resume
         second = [e async for e in adapter.run(make_input(run_id="run-2", messages=[
             user, {"id": "a", "role": "assistant", "toolCalls": [call]},
             {"id": "r", "role": "tool", "toolCallId": "tc1", "content": "Sent report.md."}],
-            tools=[SEND_FILE_UPLOADS], forwarded_props=resumed_props))]
+            tools=list(resumed_tools), forwarded_props=resumed_props))]
         binding = adapter._memory_bindings.get("thread-1")
         seen["pending after"] = binding.pending if binding else None
     finally:
@@ -2517,6 +2517,54 @@ async def test_a_resumed_run_that_cannot_upload_refuses_a_new_send_by_path(monke
     finished = events[-1]
     assert isinstance(finished, RunFinishedEvent) and isinstance(finished.outcome, RunFinishedSuccessOutcome)
     assert finished.outcome.pending_tool_call_ids == ["tc3"]
+
+
+@pytest.mark.parametrize("resumed_tools", [(), (SEND_FILE_CONTENTS,)], ids=["send-file-dropped", "contents-only"])
+async def test_a_resumed_run_whose_request_no_longer_offers_file_ids_uploads_nothing_new(
+        monkeypatch, make_input, workdir, resumed_tools):
+    # The deferred call replays against the saved schema, but a new upload follows the current request:
+    # with a fresh openbotRun and send_file dropped or contents only, nothing more is uploaded.
+    (workdir / "other.md").write_text("other")
+    events, seen, fake = await resume_after_path_deferral(
+        monkeypatch, make_input, workdir, resumed_props={"openbotRun": "signed.run-2"}, resumed_tools=resumed_tools,
+        later_calls=[("tc2", {"name": "other.md", "path": "other.md"})])
+
+    assert seen["replay"] == [("allow", None), (False, "Sent report.md.")], events[-1]
+    [(decision, reason)] = seen["later"]
+    assert decision == "deny" and "takes no path" in reason and "Nothing was sent" in reason
+    assert len(fake.uploads) == 1
+    assert tool_events(events, "tc2") == []
+
+
+HOST_SEND_FILE = {"name": "send_file", "description": "The host's own: sends a file it reads by path.",
+                  "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}
+
+
+async def test_a_hosts_own_send_file_by_path_is_left_alone_on_resume(monkeypatch, make_input, workdir):
+    # A host that defines send_file(path) itself, with no OpenBot configured: after its deferred
+    # call replays, its next call by path is the host's as usual, never refused.
+    import claude_agent_sdk
+    seen = {}
+    monkeypatch.setattr(adapter_module, "SessionWorker",
+                        resuming_cli(seen, ("tc1", {"path": "a.md"}), [("tc2", {"path": "b.md"})]))
+    monkeypatch.setattr(claude_agent_sdk, "get_session_info", lambda *args, **kwargs: object())
+    monkeypatch.setattr(claude_agent_sdk, "get_session_messages", lambda *args, **kwargs: [])
+    adapter = ClaudeAgentAdapter("t", options={"cwd": str(workdir)})
+    seen["servers"] = capture_servers(adapter)
+    user = {"id": "u", "role": "user", "content": "Send a.md"}
+    try:
+        first = [e async for e in adapter.run(make_input(messages=[user], tools=[HOST_SEND_FILE]))]
+        assert first[-1].type == EventType.RUN_FINISHED
+        assert streamed_args(first) == {"path": "a.md"}
+        call = {"id": "tc1", "type": "function", "function": {"name": "send_file", "arguments": '{"path": "a.md"}'}}
+        second = [e async for e in adapter.run(make_input(run_id="run-2", messages=[
+            user, {"id": "a", "role": "assistant", "toolCalls": [call]},
+            {"id": "r", "role": "tool", "toolCallId": "tc1", "content": "Sent a.md."}], tools=[HOST_SEND_FILE]))]
+    finally:
+        await adapter.shutdown()
+    assert seen["replay"] == [("allow", None), (False, "Sent a.md.")], second[-1]
+    assert seen["later"] == [("defer", None)]
+    assert streamed_args(second) == {"path": "b.md"}
 
 
 # ── the other stream order: content_block_stop before the AssistantMessage ──
