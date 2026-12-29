@@ -550,6 +550,17 @@ export class RecoveryRun {
     const observed =
       this.deferredTools.delete(toolUseId) || childEntry !== undefined;
     const changed = this.observePendingToolResult(toolUseId);
+    // An ordinary child can outlive the last deferred one.
+    if (
+      childEntry?.[1].deferred &&
+      this.deferredTools.size === 0 &&
+      this.binding?.unsupportedPendingTools
+    ) {
+      this.recordUnsupportedPendingTools();
+      if (!this.binding.unsupportedPendingTools.length)
+        delete this.binding.unsupportedPendingTools;
+      return true;
+    }
     if (
       observed &&
       this.deferredTools.size === 0 &&

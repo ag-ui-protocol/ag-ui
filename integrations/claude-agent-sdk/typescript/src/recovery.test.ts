@@ -1071,6 +1071,50 @@ it("does not let a buffered top-level result erase a host-deferred child", () =>
   ]);
 });
 
+it.each([
+  { bDeferred: false, blocks: false },
+  { bDeferred: true, blocks: true },
+])(
+  "saves a resolved deferred child while an ordinary sibling is open (B deferred=$bDeferred)",
+  ({ bDeferred, blocks }) => {
+    const a = {
+      id: "child-a",
+      name: "Read",
+      input: { file_path: "/a" },
+    };
+    const b = {
+      id: "child-b",
+      name: "Read",
+      input: { file_path: "/b" },
+    };
+    const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
+    run.observeHostDeferral(a, "agent-a");
+    run.observe("native", "profile");
+    expect(run.observeChildTool(a, "parent-a", "agent-a")).toBe(true);
+    run.observe("native", "profile");
+    expect(run.observeChildTool(b, "parent-b", "agent-b")).toBe(false);
+    if (bDeferred) run.observeHostDeferral(b, "agent-b");
+    expect(run.observeToolResult(a.id, "parent-a", "agent-a")).toBe(true);
+    if (blocks) {
+      expect(run.binding?.unsupportedPendingTools).toEqual([
+        { ...b, parentToolUseId: "parent-b", deferred: true },
+      ]);
+      expect(() => run.assertSupported()).toThrow(
+        "child deferral recovery is unsupported",
+      );
+      expect(
+        () => new RecoveryRun(structuredClone(run.binding), newUserTurn()),
+      ).toThrow("child deferral recovery is unsupported");
+      return;
+    }
+    expect(run.binding?.unsupportedPendingTools).toBeUndefined();
+    expect(() => run.assertSupported()).not.toThrow();
+    expect(
+      () => new RecoveryRun(structuredClone(run.binding), newUserTurn()),
+    ).not.toThrow();
+  },
+);
+
 it("does not record a top-level host deferral as a child diagnostic", () => {
   const run = new RecoveryRun(undefined, input(), ["AskUserQuestion"]);
   run.observeHostDeferral(pending);
