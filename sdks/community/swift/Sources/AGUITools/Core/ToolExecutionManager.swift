@@ -12,7 +12,8 @@ import Foundation
 ///   intercepted and used to drive tool execution — but only for tools registered in the
 ///   ``ToolRegistry``. Calls to any other tool are the agent's own (server-side) tools and
 ///   are left alone: they are forwarded like every other event and never executed here.
-/// - Tool execution happens concurrently with event forwarding.
+/// - A call runs once, when its run closes (`RUN_FINISHED`, `RUN_ERROR` or the end of the
+///   stream): until then a new `TOOL_CALL_START` can reopen it and add arguments.
 /// - Execution lifecycle notifications are published via `executionEvents`.
 ///
 /// ## Usage
@@ -44,10 +45,11 @@ public actor ToolExecutionManager {
     /// Per-tool error handlers, keyed by tool name.
     /// Each tool gets its own circuit breaker so one tool's failures don't block others.
     private var errorHandlers: [String: ToolErrorHandler] = [:]
-    // Calls being received and executions in progress, keyed by the stream that started them,
-    // so two streams (for example two threads) that reuse a tool call ID don't mix.
-    private var activeExecutions: [StreamCallKey: Task<Void, Never>] = [:]
-    private var toolCallBuffer: [StreamCallKey: ToolCallBuilder] = [:]
+    /// Calls being received, in start order, keyed by the stream that started them, so two
+    /// streams (for example two threads) that reuse a tool call ID don't mix.
+    private var toolCallBuffer: [UUID: [ToolCallBuilder]] = [:]
+    /// Executions in progress, each under its own ID, so one that ends removes only itself.
+    private var activeExecutions: [UUID: ActiveExecution] = [:]
 
     // Continuation for the execution events stream
     private var eventsContinuation: AsyncStream<ToolExecutionEvent>.Continuation?
@@ -117,17 +119,10 @@ public actor ToolExecutionManager {
                         continuation.yield(event)
                         await self.handleEvent(event, streamId: streamId, threadId: threadId, runId: runId)
                     }
-                    await self.awaitExecutions(of: streamId)
-                    await self.discardUnfinishedCalls(of: streamId)
+                    await self.settleCalls(of: streamId, threadId: threadId, runId: runId)
                     continuation.finish()
                 } catch {
-                    // A call that never got TOOL_CALL_END is not executed, also on failure or
-                    // cancellation.
-                    await self.discardUnfinishedCalls(of: streamId)
-                    // Let the started tools deliver their results before the error is reported.
-                    if !Task.isCancelled {
-                        await self.awaitExecutions(of: streamId)
-                    }
+                    await self.settleCalls(of: streamId, threadId: threadId, runId: runId)
                     continuation.finish(throwing: error)
                 }
             }
@@ -137,8 +132,10 @@ public actor ToolExecutionManager {
 
     /// Cancels all active tool execution tasks.
     public func cancelAllExecutions() {
-        activeExecutions.values.forEach { $0.cancel() }
+        activeExecutions.values.forEach { $0.task.cancel() }
         activeExecutions.removeAll()
+        // Closed calls waiting for their run to close are not started either.
+        toolCallBuffer = toolCallBuffer.mapValues { $0.filter { !$0.isClosed } }
     }
 
     /// Returns the count of currently executing tool calls.
@@ -148,7 +145,7 @@ public actor ToolExecutionManager {
 
     /// Returns true if a specific tool call is still executing.
     public func isExecuting(toolCallId: String) -> Bool {
-        activeExecutions.keys.contains { $0.toolCallId == toolCallId }
+        activeExecutions.values.contains { $0.toolCallId == toolCallId }
     }
 
     // MARK: - Private helpers
@@ -161,37 +158,35 @@ public actor ToolExecutionManager {
             // result arrives as TOOL_CALL_RESULT): ignore it entirely — no buffering, no
             // execution, no lifecycle event and no response sent back to the agent.
             // Its ARGS/END events are then ignored too, because nothing is buffered for its id.
+            // A start for a call this run already made reopens it: its arguments continue.
+            if updateCall(e.toolCallId, of: streamId, { $0.isClosed = false }) {
+                return
+            }
             guard await toolRegistry.isToolRegistered(toolName: e.toolCallName) else { return }
-            let key = StreamCallKey(streamId: streamId, toolCallId: e.toolCallId)
-            toolCallBuffer[key] = ToolCallBuilder(id: e.toolCallId, name: e.toolCallName)
+            toolCallBuffer[streamId, default: []].append(ToolCallBuilder(id: e.toolCallId, name: e.toolCallName))
             eventsContinuation?.yield(.started(toolCallId: e.toolCallId, toolName: e.toolCallName))
 
         case let e as ToolCallArgsEvent:
-            toolCallBuffer[StreamCallKey(streamId: streamId, toolCallId: e.toolCallId)]?.appendArguments(e.delta)
+            updateCall(e.toolCallId, of: streamId) { $0.appendArguments(e.delta) }
 
         case let e as ToolCallEndEvent:
-            let key = StreamCallKey(streamId: streamId, toolCallId: e.toolCallId)
-            guard let builder = toolCallBuffer.removeValue(forKey: key) else { return }
-            let toolCall = builder.build()
-            let execTask = Task {
-                await self.executeToolCall(toolCall, key: key, threadId: threadId, runId: runId)
-            }
-            activeExecutions[key] = execTask
+            updateCall(e.toolCallId, of: streamId) { $0.isClosed = true }
 
-        case is RunFinishedEvent, is RunErrorEvent:
-            // Tool execution tasks will be awaited in processEventStream after the loop
-            break
+        case is RunStartedEvent, is RunFinishedEvent, is RunErrorEvent:
+            // The run closed (or a new one starts): its calls can't be reopened any more. The
+            // executions are awaited in processEventStream after the loop.
+            startClosedCalls(of: streamId, threadId: threadId, runId: runId)
 
         default:
             break
         }
     }
 
-    private func executeToolCall(_ toolCall: ToolCall, key: StreamCallKey, threadId: String?, runId: String?) async {
+    private func executeToolCall(_ toolCall: ToolCall, executionId: UUID, threadId: String?, runId: String?) async {
         let toolCallId = toolCall.id
         let toolName = toolCall.function.name
 
-        defer { activeExecutions.removeValue(forKey: key) }
+        defer { activeExecutions.removeValue(forKey: executionId) }
 
         eventsContinuation?.yield(.executing(toolCallId: toolCallId, toolName: toolName))
 
@@ -272,35 +267,65 @@ public actor ToolExecutionManager {
         }
     }
 
-    /// Waits for the executions started by one stream.
-    private func awaitExecutions(of streamId: UUID) async {
-        let tasks = activeExecutions.filter { $0.key.streamId == streamId }.map(\.value)
-        for task in tasks {
-            await task.value
+    /// Changes a call `streamId` is receiving. Returns `false` when it has no such call.
+    @discardableResult
+    private func updateCall(
+        _ toolCallId: String, of streamId: UUID, _ change: (inout ToolCallBuilder) -> Void
+    ) -> Bool {
+        guard var calls = toolCallBuffer[streamId],
+              let index = calls.firstIndex(where: { $0.id == toolCallId })
+        else { return false }
+        change(&calls[index])
+        toolCallBuffer[streamId] = calls
+        return true
+    }
+
+    /// Starts the stream's closed calls, once each. A call left open is discarded: its
+    /// arguments were cut off.
+    private func startClosedCalls(of streamId: UUID, threadId: String?, runId: String?) {
+        for builder in toolCallBuffer.removeValue(forKey: streamId) ?? [] where builder.isClosed {
+            let executionId = UUID()
+            let task = Task {
+                await self.executeToolCall(
+                    builder.build(), executionId: executionId, threadId: threadId, runId: runId
+                )
+            }
+            activeExecutions[executionId] = ActiveExecution(streamId: streamId, toolCallId: builder.id, task: task)
         }
     }
 
-    /// Forgets the calls a stream started but never finished.
-    private func discardUnfinishedCalls(of streamId: UUID) {
-        toolCallBuffer = toolCallBuffer.filter { $0.key.streamId != streamId }
+    /// Runs what a stream that ended or failed left to run, and waits for it, so every started
+    /// tool has delivered its result. A cancelled stream starts nothing and doesn't wait.
+    private func settleCalls(of streamId: UUID, threadId: String?, runId: String?) async {
+        guard !Task.isCancelled else {
+            toolCallBuffer.removeValue(forKey: streamId)
+            return
+        }
+        startClosedCalls(of: streamId, threadId: threadId, runId: runId)
+        for execution in activeExecutions.values.filter({ $0.streamId == streamId }) {
+            await execution.task.value
+        }
     }
 }
 
-/// Identifies a tool call within the stream that started it.
-private struct StreamCallKey: Hashable {
+/// A tool execution in progress, and the stream and call it belongs to.
+private struct ActiveExecution {
     let streamId: UUID
     let toolCallId: String
+    let task: Task<Void, Never>
 }
 
 // MARK: - ToolCallBuilder
 
 /// Builds a `ToolCall` from streaming events by accumulating argument deltas.
 ///
-/// Value type: all mutation happens inside the `ToolExecutionManager` actor,
+/// Value type: all mutation happens inside the `ToolExecutionManager` actor.
 private struct ToolCallBuilder {
     let id: String
     let name: String
     private(set) var arguments: String = ""
+    /// Whether `TOOL_CALL_END` arrived, and no later start reopened the call.
+    var isClosed = false
 
     init(id: String, name: String) {
         self.id = id
@@ -308,6 +333,7 @@ private struct ToolCallBuilder {
     }
 
     mutating func appendArguments(_ delta: String) {
+        guard !isClosed else { return }
         arguments += delta
     }
 

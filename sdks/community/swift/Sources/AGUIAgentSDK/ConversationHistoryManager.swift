@@ -198,6 +198,31 @@ actor ConversationHistoryManager {
         return false
     }
 
+    /// Removes a recorded tool call that has no result, and its message when nothing else is
+    /// left in it. Used for a call that was reopened and then cut off: it never ran.
+    func removeUnansweredToolCall(_ callId: String, in threadId: String, generation: Int? = nil) {
+        guard isCurrent(generation, threadId), var messages = threadHistories[threadId],
+              !messages.contains(where: { ($0 as? ToolMessage)?.toolCallId == callId }),
+              let index = messages.lastIndex(where: { message in
+                  (message as? AssistantMessage)?.toolCalls?.contains { $0.id == callId } ?? false
+              }),
+              let message = messages[index] as? AssistantMessage
+        else { return }
+        let calls = (message.toolCalls ?? []).filter { $0.id != callId }
+        if calls.isEmpty, (message.content ?? "").isEmpty {
+            messages.remove(at: index)
+        } else {
+            messages[index] = AssistantMessage(
+                id: message.id,
+                content: message.content,
+                name: message.name,
+                toolCalls: calls.isEmpty ? nil : calls,
+                encryptedValue: message.encryptedValue
+            )
+        }
+        threadHistories[threadId] = messages
+    }
+
     /// Records a tool result directly after the assistant message that made the call
     /// (and after any results already recorded for that message), so every call is
     /// immediately followed by its results — the order LLM providers expect.

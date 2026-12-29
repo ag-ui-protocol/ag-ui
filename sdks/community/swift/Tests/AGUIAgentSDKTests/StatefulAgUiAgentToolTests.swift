@@ -941,6 +941,69 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual(history[1].id, "m1")
     }
 
+    func test_reopenedCall_executesOnceWithCombinedArguments() async throws {
+        let tool = RecordingChartTool()
+        let events = toolCall("c1", "barChart", args: "{", parent: "a1")
+            + toolCall("c1", "barChart", args: "}", parent: "a1")
+        let (agent, transport) = try await makeAgent(
+            scripts: [run("r1", events), run("r2", [])],
+            tool: tool
+        )
+
+        try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+        let executed = await tool.receivedArguments
+        XCTAssertEqual(executed, ["{}"])
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 2)
+        let messages = try XCTUnwrap(inputs.last).messages
+        let calls = messages.flatMap { ($0 as? AssistantMessage)?.toolCalls ?? [] }
+        XCTAssertEqual(calls.map(\.function.arguments), ["{}"])
+        XCTAssertEqual(messages.compactMap { ($0 as? ToolMessage)?.toolCallId }, ["c1"])
+    }
+
+    func test_callReopenedAfterText_updatesTheRecordedCall_andExecutesOnce() async throws {
+        // Given: the call is recorded when text starts, then reopened with the rest of its arguments
+        let tool = RecordingChartTool()
+        let events = toolCall("c1", "barChart", args: "{", parent: "a1")
+            + text("a2", "One moment.")
+            + toolCall("c1", "barChart", args: "}", parent: "a1")
+        let (agent, transport) = try await makeAgent(scripts: [run("r1", events), run("r2", [])], tool: tool)
+
+        // When
+        try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+        // Then: one execution, and one recorded call, both with the whole arguments
+        let executed = await tool.receivedArguments
+        XCTAssertEqual(executed, ["{}"])
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 2)
+        let messages = try XCTUnwrap(inputs.last).messages
+        XCTAssertEqual(messages.map(\.role), [.user, .assistant, .tool, .assistant])
+        let calls = messages.flatMap { ($0 as? AssistantMessage)?.toolCalls ?? [] }
+        XCTAssertEqual(calls.map(\.function.arguments), ["{}"])
+    }
+
+    func test_reopenedCallThatNeverCloses_isNeitherExecutedNorRecorded() async throws {
+        // Given: the call is recorded when text starts, then reopened and cut off
+        let tool = RecordingChartTool()
+        let events = toolCall("c1", "barChart", args: "{", parent: "a1")
+            + text("a2", "One moment.")
+            + [ToolCallStartEvent(toolCallId: "c1", toolCallName: "barChart", parentMessageId: "a1")]
+        let (agent, transport) = try await makeAgent(scripts: [run("r1", events), run("r2", [])], tool: tool)
+
+        // When
+        try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+        // Then: no unanswered call is left in the history
+        let executed = await tool.receivedArguments
+        XCTAssertEqual(executed, [])
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 1)
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.id).dropFirst(), ["a2"])
+    }
+
     func test_interleavedCallsWithDifferentParents_keepTheirArguments() async throws {
         // Given: c1 (parent a1) and c2 (parent a2) both start before either gets its arguments
         let secondArgs = #"{"title":"Second"}"#

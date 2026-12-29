@@ -473,7 +473,7 @@ public final class StatefulAgUiAgent: Sendable {
                 if let text = textMessage {
                     await historyManager.record(text, to: threadId, generation: generation)
                 }
-                await recordCalls(calls.takeComplete(), threadId: threadId, generation: generation)
+                await closeCalls(&calls, threadId: threadId, generation: generation)
                 throw error
             }
             guard let event = next else { break }
@@ -512,6 +512,10 @@ public final class StatefulAgUiAgent: Sendable {
             // MARK: Tool calls
 
             case let start as ToolCallStartEvent:
+                // A start for a call this run already made reopens it: its arguments continue.
+                if calls.reopen(start.toolCallId) {
+                    break
+                }
                 // The call belongs to the message the server names; without one, to the text
                 // message being streamed, else to the message the previous calls joined.
                 let messageId = start.parentMessageId ?? textMessage?.id ?? callsMessageId
@@ -562,7 +566,12 @@ public final class StatefulAgUiAgent: Sendable {
                     runState = newRunState
                 }
 
-            case is RunStartedEvent, is RunErrorEvent:
+            case is RunStartedEvent:
+                canFollowUp = false
+                // A new run's calls are its own, also when it reuses an ID.
+                await closeCalls(&calls, threadId: threadId, generation: generation)
+
+            case is RunErrorEvent:
                 canFollowUp = false
 
             case let finished as RunFinishedEvent:
@@ -596,8 +605,18 @@ public final class StatefulAgUiAgent: Sendable {
         if let text = textMessage {
             await historyManager.record(text, to: threadId, generation: generation)
         }
-        await recordCalls(calls.takeComplete(), threadId: threadId, generation: generation)
+        await closeCalls(&calls, threadId: threadId, generation: generation)
         return RunOutcome(state: runState, canFollowUp: canFollowUp)
+    }
+
+    /// Records a run's remaining complete calls and forgets its drafts. A call that was recorded,
+    /// then reopened and cut off, is removed again: it never ran.
+    private func closeCalls(_ calls: inout ToolCallDrafts, threadId: String, generation: Int) async {
+        await recordCalls(calls.takeComplete(), threadId: threadId, generation: generation)
+        for id in calls.cutOffReopenedIds {
+            await historyManager.removeUnansweredToolCall(id, in: threadId, generation: generation)
+        }
+        calls = ToolCallDrafts()
     }
 
     /// Records tool calls in their assistant messages, in the order the calls started. A call
@@ -649,9 +668,13 @@ private struct ToolCallDraft {
     /// The assistant message the call belongs to.
     let messageId: String
     var arguments = ""
-    /// Whether `TOOL_CALL_END` arrived.
+    /// Whether `TOOL_CALL_END` arrived, and no later start reopened the call.
     var isComplete = false
-    /// Whether the history already holds the call (a messages snapshot recorded it).
+    /// Whether a later start reopened the call.
+    var isReopened = false
+    /// Whether the call was handed out for recording and not reopened since.
+    var isTaken = false
+    /// Whether the history already holds the call (recorded earlier, or by a messages snapshot).
     var isInHistory = false
 
     var call: ToolCall {
@@ -659,7 +682,8 @@ private struct ToolCallDraft {
     }
 }
 
-/// The tool calls of one run that are not recorded yet, keyed by call ID, in start order.
+/// The tool calls of one run, one draft per call ID, in start order. A recorded call keeps its
+/// draft, because a later start with the same ID reopens it.
 private struct ToolCallDrafts {
     private var drafts: [ToolCallDraft] = []
 
@@ -667,8 +691,17 @@ private struct ToolCallDrafts {
         drafts.append(ToolCallDraft(id: id, name: name, messageId: messageId))
     }
 
+    /// Reopens a call for more arguments. Returns `false` when there is no such call.
+    mutating func reopen(_ id: String) -> Bool {
+        guard let index = drafts.firstIndex(where: { $0.id == id }) else { return false }
+        drafts[index].isComplete = false
+        drafts[index].isReopened = true
+        drafts[index].isTaken = false
+        return true
+    }
+
     mutating func append(_ delta: String, to id: String) {
-        guard let index = drafts.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = drafts.firstIndex(where: { $0.id == id }), !drafts[index].isComplete else { return }
         drafts[index].arguments += delta
     }
 
@@ -684,11 +717,20 @@ private struct ToolCallDrafts {
         }
     }
 
-    /// Returns and forgets the complete calls; calls still receiving arguments stay.
+    /// Returns the complete calls not returned before; calls still receiving arguments stay.
     mutating func takeComplete() -> [ToolCallDraft] {
-        let complete = drafts.filter(\.isComplete)
-        drafts.removeAll(where: \.isComplete)
+        var complete: [ToolCallDraft] = []
+        for index in drafts.indices where drafts[index].isComplete && !drafts[index].isTaken {
+            complete.append(drafts[index])
+            drafts[index].isTaken = true
+            drafts[index].isInHistory = true
+        }
         return complete
+    }
+
+    /// The calls in the history that were reopened and never closed again.
+    var cutOffReopenedIds: [String] {
+        drafts.filter { $0.isInHistory && $0.isReopened && !$0.isComplete }.map(\.id)
     }
 }
 
