@@ -2228,6 +2228,21 @@ async def test_a_name_openbot_cannot_keep_falls_back_or_is_cleaned(workdir, capl
     assert not any(record.levelno >= logging.WARNING for record in caplog.records)
 
 
+def test_names_are_trimmed_of_every_python_whitespace_and_the_byte_order_mark():
+    every = {chr(point) for point in range(sys.maxunicode + 1) if chr(point).isspace()}
+    assert set(openbot_files._NAME_PADDING) == every | {"\ufeff"}
+
+
+@pytest.mark.parametrize("make", [lambda name: upload_name(name, "x"), _safe_name], ids=["upload", "served"])
+def test_trimming_a_long_padded_name_takes_linear_time(make):
+    # Padding followed by another character once took time quadratic in its length (a regex retrying
+    # from every space): seconds for this name, on the event loop.
+    name = "x" + " " * 50_000 + "y"
+    started = time.perf_counter()
+    assert make(name) == "x"  # cut to 255 bytes, then trimmed
+    assert time.perf_counter() - started < 1.0
+
+
 def test_a_cut_name_never_ends_in_a_byte_order_mark():
     cut = upload_name("n" * 245 + "\ufeff" * 3 + ".txt", "x")  # the cut falls after two of the marks
     assert cut == "n" * 245 + ".txt"
@@ -3586,7 +3601,8 @@ async def test_a_save_as_with_noncharacters_is_saved_without_them(workdir):
     assert saved.read_bytes() == b"hi"
 
 
-@pytest.mark.parametrize("served, expected", [(".hidden", "hidden"), ("..env.txt", "env.txt"), ("...", "att-1")])
+@pytest.mark.parametrize("served, expected", [(".hidden", "hidden"), ("..env.txt", "env.txt"), ("...", "att-1"),
+                                               (". .env", "env"), (".\u3000.\ufeff.env", "env"), (". .", "att-1")])
 async def test_a_served_dot_name_is_not_saved_as_a_hidden_file(workdir, served, expected):
     fake = FakeOpenBot({"att-1": (served, b"data")})
     saved, _ = await download_attachment(connection(fake), RUN, workdir, "att-1")

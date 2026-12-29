@@ -127,9 +127,10 @@ _NAME_CONTROLS = re.compile(
 # holding one (EILSEQ), so a name saved here drops them.
 _NONCHARACTERS = re.compile(
     "[\ufdd0-\ufdef" + "".join(f"{chr(plane << 16 | 0xFFFE)}{chr(plane << 16 | 0xFFFF)}" for plane in range(17)) + "]")
-# What a name is trimmed of at either end: Python's whitespace and the byte
-# order mark, which OpenBot's JavaScript trim() also drops.
-_NAME_PADDING = re.compile(r"^[\s\ufeff]+|[\s\ufeff]+$")
+# What a name is trimmed of at either end (str.strip, linear time): Python's
+# whitespace (str.isspace; none is above U+3000) and the byte order mark,
+# which OpenBot's JavaScript trim() also drops.
+_NAME_PADDING = "".join(char for char in map(chr, range(0x3001)) if char.isspace()) + "\ufeff"
 #: OpenBot's attachment ids: anything else could name another endpoint (``..``, ``a/b``, ``a?x``).
 _ATTACHMENT_ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
 #: Content-Disposition parameters: ``; key = token`` or ``; key = "quoted \\" string"``.
@@ -741,7 +742,7 @@ async def _open_in_thread(call, *args):
 
 def _cut(text: str, room: int) -> str:
     """``text`` cut to at most ``room`` UTF-8 bytes, never inside a character, trimmed at its end."""
-    return _NAME_PADDING.sub("", text.encode("utf-8")[:room].decode("utf-8", errors="ignore"))
+    return text.encode("utf-8")[:room].decode("utf-8", errors="ignore").strip(_NAME_PADDING)
 
 
 def _fit_with(name: str, suffix: str = "") -> str:
@@ -775,7 +776,7 @@ def _plain_name(name: str, *, separators: str) -> str:
     """The last part of ``name`` after any of ``separators``, without control characters or reordering marks;
     "" when nothing usable is left."""
     last = re.split(f"[{re.escape(separators)}]", name)[-1]
-    last = _NAME_PADDING.sub("", _without_controls(last))
+    last = _without_controls(last).strip(_NAME_PADDING)
     return _fit_name(last) if last not in ("", ".", "..") else ""
 
 
@@ -1178,7 +1179,8 @@ def _safe_name(name: str) -> str:
     most 255 bytes; "" when nothing usable is left."""
     # On Windows ``C:x`` joined to a directory on another drive leaves it, and ``a:b`` names a stream of ``a``.
     plain = _plain_name(_NONCHARACTERS.sub("", name).replace("\\", "_").replace(":", "_"), separators="/")
-    return _NAME_PADDING.sub("", plain.lstrip("."))
+    # Dots and padding together: trimming ". .env" of its dot alone would leave ".env".
+    return plain.lstrip(_NAME_PADDING + ".").rstrip(_NAME_PADDING)
 
 
 def _save_target(root: Path, given: str) -> tuple[Path, bool]:
@@ -1489,7 +1491,7 @@ async def download_attachment(
     # A name the model gives is cleaned as a served one is: no control
     # characters or reordering marks, no padding at either end.
     if save_as:
-        cleaned = _NAME_PADDING.sub("", _NONCHARACTERS.sub("", _without_controls(save_as)))
+        cleaned = _NONCHARACTERS.sub("", _without_controls(save_as)).strip(_NAME_PADDING)
         if not cleaned:
             raise FileRefused("`save_as` has no usable characters. Give a path, or leave it out to save under "
                               "attachments/. Nothing was downloaded.")

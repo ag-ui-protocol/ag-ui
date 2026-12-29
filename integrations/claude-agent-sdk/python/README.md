@@ -266,7 +266,7 @@ with its `fileId`, and OpenBot lets it expire.
 lists in the files note on a message. By default the file is saved as `attachments/<its name>`:
 the name OpenBot serves (`Content-Disposition`), cut to its last part after `/`, with `\` and `:`
 replaced by `_`, without control characters, reordering marks, Unicode noncharacters (U+FFFE and
-the like, which macOS refuses in a file name) or leading dots (never a hidden file), and cut to 255
+the like, which macOS refuses in a file name) or leading dots and padding (never a hidden file, even from `. .env`), and cut to 255
 bytes before its extension, or the attachment id when no usable name is served. When that name is taken it is numbered
 (`report (2).pdf`, up to `(10000)`), keeping both the number and the extension within 255 bytes;
 the name is claimed before it is used, so downloads that run at once never share one. `save_as`
