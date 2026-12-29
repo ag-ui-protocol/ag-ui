@@ -138,6 +138,16 @@ def _with_query_deadline(stream, seconds: Optional[float]):
     return _QueryDeadline(stream, seconds) if seconds else stream
 
 
+def _forwarded_props(input_data: RunAgentInput) -> dict:
+    """The request's forwarded props when they are an object; ``{}`` otherwise.
+
+    AG-UI allows any JSON value there. Only an object can carry the keys the
+    adapter reads (``resume``), so an array or string is read as none.
+    """
+    props = input_data.forwarded_props
+    return props if isinstance(props, dict) else {}
+
+
 class ClaudeAgentAdapter:
     """
     AG-UI adapter for the Anthropic Claude Agent SDK.
@@ -528,7 +538,7 @@ class ClaudeAgentAdapter:
             if self._native_child_recovery is not None:
                 from .native_recovery import NativeChildRecovery
                 binding = await self._session_binding_store.load(thread_id) if self._session_binding_store else self._memory_bindings.get(thread_id)
-                requested = (input_data.forwarded_props or {}).get("resume")
+                requested = _forwarded_props(input_data).get("resume")
                 if binding and requested and requested != binding.session_id:
                     raise ValueError("Requested session conflicts with the durable thread binding")
                 profile = binding.profile if binding else self._execution_profile
@@ -582,7 +592,7 @@ class ClaudeAgentAdapter:
                     previous_session = getattr(previous_worker, "session_id", None)
                     if previous_session:
                         binding = SessionBinding(previous_session, self._execution_profile)
-                requested = (input_data.forwarded_props or {}).get("resume")
+                requested = _forwarded_props(input_data).get("resume")
                 if requested and not isinstance(requested, str):
                     raise ValueError("resume must be the original session UUID")
                 if binding and requested and requested != binding.session_id:
