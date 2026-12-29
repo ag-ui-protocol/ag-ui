@@ -3912,6 +3912,33 @@ async def test_a_tool_that_fails_to_convert_is_reported_to_the_client(monkeypatc
     assert events[-1].type == EventType.RUN_FINISHED
 
 
+async def test_a_tool_that_fails_to_convert_is_reported_on_the_native_recovery_path_too(monkeypatch, make_input):
+    class Native:
+        def __init__(self, config, automatic=None):
+            self.outcome = self.session_id = None
+
+        async def run(self, input_data, options, prompt):
+            return
+            yield
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr("ag_ui_claude_sdk.native_recovery.NativeChildRecovery", Native)
+    _converter_refusing(monkeypatch, lambda tool_def: getattr(tool_def, "name", None) == "odd_tool")
+    odd = {"name": "odd_tool", "description": "d", "parameters": {"type": "object", "properties": {}}}
+    adapter = ClaudeAgentAdapter("t", native_child_recovery=object(), heartbeat_interval=0)
+    inp = make_input(tools=[odd], messages=[{"id": "u", "role": "user", "content": "hi"}])
+    try:
+        events = [e async for e in adapter.run(inp)]
+    finally:
+        await adapter.shutdown()
+    notices = [(i, getattr(e, "value")) for i, e in enumerate(events)
+               if e.type == EventType.CUSTOM and getattr(e, "name") == "claude:unsupported_tool"]
+    assert [value for _, value in notices] == [{"toolName": "odd_tool", "reason": "the converter refuses this definition"}]
+    assert events[0].type == EventType.RUN_STARTED and events[-1].type == EventType.RUN_FINISHED
+
+
 @pytest.mark.parametrize("extra", [{}, {"name": "renamed.md"}, {"name": "renamed.md", "encoding": "base64"}],
                          ids=["path", "with-name", "with-name-and-encoding"])
 async def test_a_send_by_path_is_forwarded_as_the_file_id_alone(workdir, extra):

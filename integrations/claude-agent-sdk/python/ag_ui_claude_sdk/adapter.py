@@ -658,6 +658,8 @@ class ClaudeAgentAdapter:
                     return dict(content='\n'.join(b['text'] for b in result['content']), is_error=bool(result.get('isError')))
                 native = NativeChildRecovery(self._native_child_recovery, {STATE_MANAGEMENT_TOOL_FULL_NAME: execute_state})
                 yield RunStartedEvent(type=EventType.RUN_STARTED, thread_id=thread_id, run_id=run_id)
+                for notice in unsupported_tools:
+                    yield CustomEvent(type=EventType.CUSTOM, name="claude:unsupported_tool", value=notice)
                 native_stream = _with_query_deadline(native.run(input_data, options, prompt), self._query_timeout_seconds)
                 if isinstance(native_stream, _QueryDeadline):
                     # Stop native execution at the deadline even while the
@@ -665,6 +667,10 @@ class ClaudeAgentAdapter:
                     native_stream.call_at_deadline(native.stop)
                 try:
                     async for event in self._stream_claude_sdk(native_stream, thread_id, run_id, input_data, {t.name for t in input_data.tools}, open_task_activities):
+                        if isinstance(event, ToolCallStartEvent):
+                            open_tool_calls[event.tool_call_id] = None
+                        elif isinstance(event, ToolCallEndEvent):
+                            open_tool_calls.pop(event.tool_call_id, None)
                         yield event
                 finally:
                     if isinstance(native_stream, _QueryDeadline):
