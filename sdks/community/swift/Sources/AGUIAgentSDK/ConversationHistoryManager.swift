@@ -75,6 +75,45 @@ actor ConversationHistoryManager {
         allClears + threadClears[threadId, default: 0]
     }
 
+    /// Starts a turn: adds the user message (after `systemMessage` when the thread is empty) and
+    /// trims to `maxLength` when it is above zero.
+    ///
+    /// All of it happens in one step with reading the generation, so a clear comes either
+    /// before the whole turn or after it, and then the returned generation is out of date.
+    ///
+    /// - Returns: The messages to send and the thread's clear generation.
+    func beginTurn(
+        _ userMessage: UserMessage,
+        systemMessage: SystemMessage?,
+        in threadId: String,
+        maxLength: Int
+    ) -> (messages: [any Message], generation: Int) {
+        if history(for: threadId).isEmpty, let systemMessage {
+            append(message: systemMessage, to: threadId)
+        }
+        append(message: userMessage, to: threadId)
+        if maxLength > 0 {
+            trim(threadId: threadId, maxLength: maxLength)
+        }
+        return (history(for: threadId), generation(of: threadId))
+    }
+
+    /// Prepares the messages of a follow-up run: checks the generation, trims to `maxLength`
+    /// when it is above zero, and reads the history, in one step.
+    ///
+    /// - Returns: The messages to send, or `nil` when the thread was cleared since.
+    func followUpMessages(
+        in threadId: String,
+        maxLength: Int,
+        generation: Int
+    ) -> [any Message]? {
+        guard isCurrent(generation, threadId) else { return nil }
+        if maxLength > 0 {
+            trim(threadId: threadId, maxLength: maxLength)
+        }
+        return history(for: threadId)
+    }
+
     /// Replaces a thread's messages (for example with a messages snapshot). Unlike
     /// ``clear(threadId:)``, this does not change the thread's generation.
     ///

@@ -199,7 +199,8 @@ public final class StatefulAgUiAgent: Sendable {
     ///   - state: Custom state to send (defaults to current state)
     ///   - includeSystemPrompt: Whether to add system prompt for new threads (default: true)
     /// - Returns: Event stream from the agent
-    /// - Throws: `ClientError` if the request fails
+    /// - Throws: `ClientError` if the request fails, or `CancellationError` if the thread is
+    ///   cleared or the task cancelled before the request is sent
     ///
     /// ## Example
     ///
@@ -218,32 +219,16 @@ public final class StatefulAgUiAgent: Sendable {
         state: State?,
         includeSystemPrompt: Bool
     ) async throws -> AsyncThrowingStream<any AGUIEvent, Error> {
-        // Get conversation history for this thread
-        var history = await historyManager.history(for: threadId)
-
-        // Add system prompt if it's the first message and includeSystemPrompt is true
-        if history.isEmpty && includeSystemPrompt, let systemPrompt = config.systemPrompt {
-            let systemMessage = SystemMessage(
-                id: "sys_\(UUID().uuidString)",
-                content: systemPrompt
-            )
-            await historyManager.append(message: systemMessage, to: threadId)
-            history.append(systemMessage)
-        }
-
-        // Create and add the user message
-        let userMessage = UserMessage(
-            id: "usr_\(UUID().uuidString)",
-            content: message
+        // Record the user message, with the system prompt first in a new thread, and apply the
+        // history limit. Writes from this conversation stop once the thread is cleared, so the
+        // generation is read in the same step.
+        let systemPrompt = includeSystemPrompt ? config.systemPrompt : nil
+        let (history, generation) = await historyManager.beginTurn(
+            UserMessage(id: "usr_\(UUID().uuidString)", content: message),
+            systemMessage: systemPrompt.map { SystemMessage(id: "sys_\(UUID().uuidString)", content: $0) },
+            in: threadId,
+            maxLength: config.maxHistoryLength
         )
-        await historyManager.append(message: userMessage, to: threadId)
-        history.append(userMessage)
-
-        // Apply history length limit if configured
-        if config.maxHistoryLength > 0 {
-            await historyManager.trim(threadId: threadId, maxLength: config.maxHistoryLength)
-            history = await historyManager.history(for: threadId)
-        }
 
         // Use the provided state or the current state
         let stateToUse: State
@@ -261,8 +246,11 @@ public final class StatefulAgUiAgent: Sendable {
             state: stateToUse
         )
 
-        // Writes from this conversation stop once the thread is cleared.
-        let generation = await historyManager.generation(of: threadId)
+        // The thread may have been cleared while the tools were looked up: don't send it then.
+        guard await historyManager.generation(of: threadId) == generation else {
+            throw CancellationError()
+        }
+        try Task.checkCancellation()
 
         // Start the request now, so connection errors are still thrown from this call.
         let stream = try await startRun(input)
@@ -402,29 +390,33 @@ public final class StatefulAgUiAgent: Sendable {
                         let hasToolResults = await self.recordToolResults(
                             runId: input.runId, threadId: threadId, generation: generation
                         )
-                        let isCleared = await self.historyManager.generation(of: threadId) != generation
                         // Only a run that finished successfully, in a thread not cleared since, is continued.
                         guard hasToolResults,
-                              !isCleared,
                               outcome.canFollowUp,
                               self.config.toolResultMode == .followUpRun,
                               followUpRuns < Self.maxToolFollowUpRuns,
-                              !Task.isCancelled
+                              !Task.isCancelled,
+                              let messages = await self.historyManager.followUpMessages(
+                                  in: threadId,
+                                  maxLength: self.config.maxHistoryLength,
+                                  generation: generation
+                              )
                         else { break }
 
                         // Send the results back with the whole conversation and the tools,
                         // so the agent can continue where it left off.
                         followUpRuns += 1
-                        if self.config.maxHistoryLength > 0 {
-                            await self.historyManager.trim(threadId: threadId, maxLength: self.config.maxHistoryLength)
-                        }
                         input = try await self.makeRunInput(
                             threadId: threadId,
                             runId: "run_\(UUID().uuidString)",
                             parentRunId: input.runId,
-                            messages: await self.historyManager.history(for: threadId),
+                            messages: messages,
                             state: state
                         )
+                        // The thread may have been cleared while the tools were looked up.
+                        guard await self.historyManager.generation(of: threadId) == generation,
+                              !Task.isCancelled
+                        else { break }
                         stream = try await self.startRun(input)
                     }
                     continuation.finish()

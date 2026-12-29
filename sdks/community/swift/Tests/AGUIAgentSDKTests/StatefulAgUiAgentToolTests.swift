@@ -545,6 +545,59 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         }
     }
 
+    func test_clearDuringToolLookup_discardsPreparedRequest() async throws {
+        actor ClearingRegistry: ToolRegistry {
+            let box: AgentBox
+            let clearOn: Int
+            let chart = RecordingChartTool()
+            var lookups = 0
+
+            init(box: AgentBox, clearOn: Int) {
+                self.box = box
+                self.clearOn = clearOn
+            }
+
+            func allTools() async -> [Tool] {
+                lookups += 1
+                if lookups == clearOn {
+                    await box.agent?.clearHistory(threadId: "t1")
+                }
+                return [chart.tool]
+            }
+
+            func isToolRegistered(toolName: String) async -> Bool { toolName == chart.tool.name }
+            func execute(context: ToolExecutionContext) async throws -> ToolExecutionResult {
+                try await chart.execute(context: context)
+            }
+
+            func register(executor _: any ToolExecutor) async throws {}
+            func unregister(toolName _: String) async -> Bool { false }
+            func executor(for _: String) async -> (any ToolExecutor)? { nil }
+            func stats(for _: String) async -> ToolExecutionStats? { nil }
+            func getAllStats() async -> [String: ToolExecutionStats] { [:] }
+            func clearStats() async {}
+            func getAllExecutors() async -> [String: any ToolExecutor] { [:] }
+        }
+
+        for lookup in [1, 2] {
+            let box = AgentBox()
+            let registry = ClearingRegistry(box: box, clearOn: lookup)
+            let (agent, transport) = try await makeAgent(
+                scripts: [run("r1", toolCall("c1", "barChart", args: chartArgs)), run("r2", [])],
+                configure: { $0.toolRegistry = registry }
+            )
+            await box.set(agent)
+            do {
+                try await drain(agent.chat(message: "Chart", threadId: "t1"))
+            } catch is CancellationError {}
+
+            let inputs = await transport.inputs
+            let history = await agent.history(for: "t1")
+            XCTAssertEqual(inputs.count, lookup - 1, "Cleared during lookup \(lookup)")
+            XCTAssertTrue(history.isEmpty)
+        }
+    }
+
     func test_clearWhileCallIsPending_recordsNothing_andSendsNoFollowUp() async throws {
         // Given: the thread is cleared while the call is still pending, with no text after it
         let registry = DefaultToolRegistry()
