@@ -3277,7 +3277,6 @@ class ADKAgent:
                         logger.debug(f"Execution complete for thread {execution.thread_id} after {event_count} events")
                         break
 
-                    execution.touch()
                     logger.debug(f"Streaming event #{event_count}: {type(event).__name__} (thread {execution.thread_id})")
                     yield event
                 
@@ -5000,7 +4999,14 @@ class ADKAgent:
                 stale_keys.append(exec_key)
 
         for exec_key in stale_keys:
-            execution = self._active_executions.pop(exec_key)
+            execution = self._active_executions.get(exec_key)
+            if execution is None:
+                continue
+            if execution.is_complete and not execution.task.done():
+                continue
+            if not execution.is_stale(self._execution_timeout):
+                continue
+            self._active_executions.pop(exec_key)
             await execution.cancel()
             thread_id, _uid, _app = exec_key
             logger.info(f"Cleaned up stale execution for thread {thread_id}")

@@ -70,47 +70,163 @@ class TestExecutionState:
         assert execution_state.is_stale(600) is True
 
     @pytest.mark.asyncio
-    async def test_stream_events_resets_idle_timeout_and_times_out_when_silent(self):
-        """Test _stream_events keeps active streams alive and still times out silent ones."""
+    async def test_queue_put_records_activity_for_non_sentinel_events_only(self, monkeypatch):
+        """Successful non-sentinel queue.put() refreshes idle timer; None and failed puts do not."""
+        now = [1000.0]
+        monkeypatch.setattr("ag_ui_adk.execution_state.time.time", lambda: now[0])
+
+        queue: asyncio.Queue = asyncio.Queue(maxsize=1)
+        task = asyncio.create_task(asyncio.sleep(10))
+        try:
+            state = ExecutionState(task=task, thread_id="q_track", event_queue=queue)
+            assert state.last_activity_time is None
+
+            # Sentinel None does not count as activity
+            await queue.put(None)
+            assert state.last_activity_time is None
+            await queue.get()
+
+            # Non-sentinel write refreshes last_activity_time and prevents staleness
+            now[0] = 1700.0
+            assert state.is_stale(600) is True
+            await queue.put("event-1")
+            assert state.last_activity_time == 1700.0
+            assert state.is_stale(600) is False
+
+            # Cancelled/failed put does not refresh last_activity_time (queue is full)
+            now[0] = 2000.0
+            put_task = asyncio.create_task(queue.put("event-2"))
+            await asyncio.sleep(0)
+            put_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await put_task
+            assert state.last_activity_time == 1700.0
+
+            # Reading an old event does not refresh last_activity_time
+            now[0] = 2400.0
+            assert await queue.get() == "event-1"
+            assert state.last_activity_time == 1700.0
+            assert state.is_stale(600) is True
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    def test_completed_and_done_execution_uses_start_time_for_slot_release(self, execution_state):
+        """Completed pause slots with finished producers still expire from start_time."""
+        execution_state.start_time = time.time() - 700
+        execution_state.touch()
+        execution_state.is_complete = True
+        execution_state.task.done.return_value = True
+
+        assert execution_state.is_stale(600) is True
+
+    @pytest.mark.asyncio
+    async def test_stream_events_single_run_active_then_idle_timeout(self, monkeypatch):
+        """Single run survives an empty poll while writes are recent, then times out once idle."""
         from ag_ui.core import EventType, RunStartedEvent
         from ag_ui_adk.adk_agent import ADKAgent
 
+        now = [1000.0]
+        monkeypatch.setattr("ag_ui_adk.execution_state.time.time", lambda: now[0])
+
         agent = ADKAgent.__new__(ADKAgent)
-        agent._execution_timeout = 0.25
+        agent._execution_timeout = 600
 
-        # 1. Active stream lasting longer than execution_timeout_seconds stays alive
         queue: asyncio.Queue = asyncio.Queue()
-        task = asyncio.create_task(asyncio.sleep(5))
-        state = ExecutionState(task=task, thread_id="stream_ok", event_queue=queue)
-        state.start_time = time.time() - 10  # already older than timeout before first event
+        task = asyncio.create_task(asyncio.sleep(10))
+        state = ExecutionState(task=task, thread_id="single_run", event_queue=queue)
 
-        async def produce():
-            for i in range(3):
-                await queue.put(
-                    RunStartedEvent(type=EventType.RUN_STARTED, thread_id="stream_ok", run_id=f"r{i}")
-                )
-                await asyncio.sleep(0.15)
-            await queue.put(None)
+        # Age start beyond timeout, then queue a fresh event
+        now[0] = 1700.0
+        await queue.put(RunStartedEvent(type=EventType.RUN_STARTED, thread_id="single_run", run_id="r0"))
 
-        producer = asyncio.create_task(produce())
+        orig_wait_for = asyncio.wait_for
+        poll_count = [0]
+
+        async def scripted_wait_for(coro, timeout):
+            poll_count[0] += 1
+            if poll_count[0] == 1:
+                return await orig_wait_for(coro, timeout=1.0)
+            if poll_count[0] == 2:
+                # First empty poll while activity is still recent (t=1800 vs last_activity=1700)
+                coro.close()
+                now[0] = 1800.0
+                await queue.put(RunStartedEvent(type=EventType.RUN_STARTED, thread_id="single_run", run_id="r1"))
+                raise asyncio.TimeoutError
+            if poll_count[0] == 3:
+                return await orig_wait_for(coro, timeout=1.0)
+            # Final empty poll after idle limit passes (t=2500 vs last_activity=1800)
+            coro.close()
+            now[0] = 2500.0
+            raise asyncio.TimeoutError
+
+        monkeypatch.setattr(asyncio, "wait_for", scripted_wait_for)
+        events = [event async for event in agent._stream_events(state)]
+
+        assert [e.type for e in events] == [
+            EventType.RUN_STARTED,
+            EventType.RUN_STARTED,
+            EventType.RUN_ERROR,
+        ]
+        assert [e.run_id for e in events[:2]] == ["r0", "r1"]
+        assert events[2].code == "EXECUTION_TIMEOUT"
+        assert task.cancelled() is True
+
+    @pytest.mark.asyncio
+    async def test_cleanup_stale_executions_rechecks_freshness_before_cancel(self, monkeypatch):
+        """An execution refreshed while an earlier entry is cancelling stays registered and running."""
+        from ag_ui_adk.adk_agent import ADKAgent
+
+        now = [1000.0]
+        monkeypatch.setattr("ag_ui_adk.execution_state.time.time", lambda: now[0])
+
+        agent = ADKAgent.__new__(ADKAgent)
+        agent._execution_timeout = 600
+        agent._active_executions = {}
+
+        a_cancel_entered = asyncio.Event()
+        a_cancel_release = asyncio.Event()
+
+        queue_a: asyncio.Queue = asyncio.Queue()
+        task_a = asyncio.create_task(asyncio.sleep(10))
+        state_a = ExecutionState(task=task_a, thread_id="a", event_queue=queue_a)
+
+        async def paused_cancel():
+            a_cancel_entered.set()
+            await a_cancel_release.wait()
+            task_a.cancel()
+            state_a.is_complete = True
+
+        state_a.cancel = paused_cancel  # type: ignore[method-assign]
+
+        queue_b: asyncio.Queue = asyncio.Queue()
+        task_b = asyncio.create_task(asyncio.sleep(10))
+        state_b = ExecutionState(task=task_b, thread_id="b", event_queue=queue_b)
+
+        agent._active_executions[("a", "u", "app")] = state_a
+        agent._active_executions[("b", "u", "app")] = state_b
+
+        # Advance past timeout so both A and B are initially collected as stale
+        now[0] = 1700.0
+        sweep = asyncio.create_task(agent._cleanup_stale_executions())
+        await a_cancel_entered.wait()
+
+        # Refresh B while A's cancellation is suspended
+        await queue_b.put("keep-alive")
+        assert state_b.is_stale(600) is False
+
+        a_cancel_release.set()
+        await sweep
+
         try:
-            events = [event async for event in agent._stream_events(state)]
-            await producer
-            assert [e.run_id for e in events] == ["r0", "r1", "r2"]
-            assert state.last_activity_time is not None
+            assert ("a", "u", "app") not in agent._active_executions
+            assert ("b", "u", "app") in agent._active_executions
+            assert not task_b.done()
         finally:
-            if not task.done():
-                task.cancel()
-
-        # 2. Silent execution past timeout still emits EXECUTION_TIMEOUT
-        silent_queue: asyncio.Queue = asyncio.Queue()
-        silent_task = asyncio.create_task(asyncio.sleep(5))
-        silent_state = ExecutionState(task=silent_task, thread_id="stream_hung", event_queue=silent_queue)
-        silent_state.start_time = time.time() - 10
-        silent_events = [event async for event in agent._stream_events(silent_state)]
-        assert len(silent_events) == 1
-        assert silent_events[0].type == EventType.RUN_ERROR
-        assert silent_events[0].code == "EXECUTION_TIMEOUT"
+            task_b.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task_b
 
     @pytest.mark.asyncio
     async def test_cancel_with_pending_task(self, mock_queue):

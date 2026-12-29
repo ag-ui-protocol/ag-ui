@@ -55,6 +55,16 @@ class ExecutionState:
         )
         self.interrupts: List[Any] = interrupts if interrupts is not None else []
 
+        if isinstance(event_queue, asyncio.Queue):
+            orig_put = event_queue.put
+
+            async def _tracked_put(item: Any) -> None:
+                await orig_put(item)
+                if item is not None:
+                    self.touch()
+
+            event_queue.put = _tracked_put  # type: ignore[method-assign]
+
         logger.debug(f"Created execution state for thread {thread_id}")
 
     def touch(self) -> None:
@@ -64,8 +74,11 @@ class ExecutionState:
     def is_stale(self, timeout_seconds: int) -> bool:
         """Check if this execution has been idle too long.
 
-        Measures from the most recent event recorded via ``touch()``, falling
-        back to ``start_time`` before any event activity has been recorded.
+        Active runs measure from the most recent non-sentinel event recorded
+        via ``touch()`` (or queued via ``event_queue.put()``), falling back to
+        ``start_time`` before any event activity has been recorded. Completed
+        runs whose producer task has finished measure from ``start_time`` so
+        finished pause slots release capacity on the existing schedule.
 
         Args:
             timeout_seconds: Maximum idle time in seconds
@@ -73,6 +86,8 @@ class ExecutionState:
         Returns:
             True if execution has exceeded timeout
         """
+        if self.is_complete and self.task.done():
+            return time.time() - self.start_time > timeout_seconds
         reference_time = (
             self.last_activity_time
             if self.last_activity_time is not None

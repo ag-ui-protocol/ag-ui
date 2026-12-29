@@ -56,8 +56,6 @@ async def _expire_pause(agent):
     (paused,) = agent._active_executions.values()
     assert paused.is_complete
     paused.start_time -= agent._execution_timeout + 1
-    if paused.last_activity_time is not None:
-        paused.last_activity_time -= agent._execution_timeout + 1
     await agent._cleanup_stale_executions()
     assert not agent._active_executions
 
