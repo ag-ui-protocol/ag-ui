@@ -291,6 +291,9 @@ class ClaudeAgentAdapter:
         # No path may hold ``_state_locks`` then wait on ``_run_locks``.
         self._run_locks: Dict[str, asyncio.Lock] = {}
         self._per_thread_state: Dict[str, Any] = {}  # thread_id -> current state
+        # thread_id -> the running run's send_file handler; interrupt() closes it,
+        # since the run's own cleanup cannot run while its stream awaits an upload.
+        self._file_senders: Dict[str, FileSender] = {}
         # Per-RUN result keyed by (thread_id, run_id). ``RUN_FINISHED.result`` is
         # per-run by definition, so it must not share a per-thread slot that a
         # concurrent/serialized peer run could clobber.
@@ -327,7 +330,18 @@ class ClaudeAgentAdapter:
         return task
 
     async def interrupt(self, thread_id: Optional[str] = None) -> None:
-        """Interrupt the active query for a thread, or all workers if no thread specified."""
+        """Interrupt the active query for a thread, or all workers if no thread specified.
+
+        A file still uploading for an interrupted run is cancelled, and its
+        send_file call refused: nothing is sent after the interrupt.
+        """
+        reason = "The run was interrupted before the file was sent. Nothing was sent."
+        if thread_id:
+            if (sender := self._file_senders.get(thread_id)) is not None:
+                sender.close(reason)
+        else:
+            for sender in list(self._file_senders.values()):
+                sender.close(reason)
         if thread_id and thread_id in self._workers:
             await self._workers[thread_id]["worker"].interrupt()
         else:
@@ -726,6 +740,8 @@ class ClaudeAgentAdapter:
                     )
                 else:
                     file_sender = self._file_sender(restored_input, options, binding)
+                if file_sender is not None:
+                    self._file_senders[thread_id] = file_sender
                 if self._run_guidance:
                     self._apply_run_guidance(options, guidance)
                 native_history = None
@@ -1050,6 +1066,8 @@ class ClaudeAgentAdapter:
                 # Nothing is uploaded or forwarded after the run; a hook still
                 # waiting on a call is answered now.
                 file_sender.close("The run ended before the file was sent. Nothing was sent.")
+                if self._file_senders.get(thread_id) is file_sender:
+                    del self._file_senders[thread_id]
             # Only decrement if THIS run was counted into the refcount. The
             # fail-loud dead-worker-with-live-peer path returns early without
             # counting itself in (``counted_in`` stays False), so it must not

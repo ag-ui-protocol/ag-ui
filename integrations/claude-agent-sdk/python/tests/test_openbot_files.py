@@ -263,6 +263,7 @@ def fake_cli(calls, seen):
 
         async def start(self): pass
         async def stop(self, timeout=None): pass
+        async def interrupt(self): seen["interrupted"] = True
         def is_alive(self): return True
         async def abandon_inflight(self, timeout): return True
 
@@ -2565,6 +2566,45 @@ async def test_a_hosts_own_send_file_by_path_is_left_alone_on_resume(monkeypatch
     assert seen["replay"] == [("allow", None), (False, "Sent a.md.")], second[-1]
     assert seen["later"] == [("defer", None)]
     assert streamed_args(second) == {"path": "b.md"}
+
+
+@pytest.mark.parametrize("thread", ["thread-1", None], ids=["its-thread", "every-thread"])
+async def test_interrupting_a_run_stops_its_pending_upload(monkeypatch, make_input, workdir, thread):
+    # adapter.interrupt() with the reader still attached, while the stream awaits the upload:
+    # the upload is cancelled, and the call never reaches the client with a fileId.
+    (workdir / "report.md").write_text("# Report")
+    fake = FakeOpenBot(hang=True)
+    seen = {}
+    monkeypatch.setattr(adapter_module, "SessionWorker",
+                        fake_cli([("tc1", {"name": "report.md", "path": "report.md"}, True)], seen))
+    adapter = openbot_adapter(options={"cwd": str(workdir)})
+    assert adapter._openbot is not None
+    adapter._openbot = dataclasses.replace(adapter._openbot, transport=StrictTransport(fake))
+    inp = run_input(make_input, SEND_FILE_UPLOADS)
+    inp = inp.model_copy(update={"messages": make_input(messages=[{"id": "u", "role": "user", "content": "Send"}]).messages})
+    events = []
+
+    async def read():
+        async for event in adapter.run(inp):
+            events.append(event)
+
+    reading = asyncio.ensure_future(read())
+    try:
+        for _ in range(200):
+            if fake.requests:
+                break
+            await asyncio.sleep(0.005)
+        assert fake.requests, "the upload never started"
+        await adapter.interrupt(thread)
+        await asyncio.wait_for(reading, 5)
+    finally:
+        reading.cancel()
+        await adapter.shutdown()
+    assert seen.get("interrupted") is True
+    assert fake.cancelled and fake.uploads == []
+    assert tool_events(events, "tc1") == []
+    [(decision, reason)] = seen["decisions"]
+    assert decision == "deny" and "interrupted" in reason and reason.endswith("Nothing was sent.")
 
 
 # ── the other stream order: content_block_stop before the AssistantMessage ──

@@ -262,7 +262,9 @@ so it counts toward `query_timeout_seconds` (300 s by default): raise it for lar
 limit is counted from the start of the query, not from the call; an upload still running when it
 is reached is cancelled, and Claude is told "The run reached its N-second limit before the file was
 sent. Nothing was sent." When the run ends or is cancelled, a call still uploading is refused at
-once ("The run ended before the file was sent. Nothing was sent."). A file OpenBot stored but the
+once ("The run ended before the file was sent. Nothing was sent."), and so is one on a thread
+`adapter.interrupt()` interrupts, with the reader still attached ("The run was interrupted before
+the file was sent. Nothing was sent."). A file OpenBot stored but the
 adapter never sent is not reused: an upload that finishes after its call was refused is logged
 with its `fileId`, and OpenBot lets it expire.
 
