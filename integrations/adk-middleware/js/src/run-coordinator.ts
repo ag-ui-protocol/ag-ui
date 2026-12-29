@@ -258,7 +258,10 @@ export class ADKRunCoordinator {
         if (signal.aborted && event.errorCode === "INVOCATION_ABORTED") {
           continue;
         }
-        for (const translated of translator.translate(event)) {
+        for (const translated of translator.translate(
+          event,
+          runConfig.streamingMode === StreamingMode.SSE,
+        )) {
           emit(translated);
         }
       }
