@@ -1104,7 +1104,7 @@ export class MastraAgent extends AbstractAgent {
   }
 
   public clone() {
-    const cloned = new MastraAgent({
+    const cloned = this.constructClone({
       ...this.config,
       agentId: this.nativeAgentId,
     });
@@ -1119,6 +1119,22 @@ export class MastraAgent extends AbstractAgent {
     // registered agent never runs at all.
     cloned.middlewares = [...this.middlewares];
     return cloned;
+  }
+
+  /**
+   * Build the fresh instance returned by {@link clone}.
+   *
+   * Constructing through `this.constructor` keeps the prototype of a subclass
+   * that inherits this adapter's constructor, so its `run()` override applies
+   * to clones too. A subclass whose constructor takes extra arguments can
+   * override this hook; {@link clone} still copies the alias, headers and
+   * middlewares afterwards.
+   */
+  protected constructClone(config: MastraAgentConfig): this {
+    const AgentClass = this.constructor as new (
+      config: MastraAgentConfig,
+    ) => this;
+    return new AgentClass(config);
   }
 
   private async runGuidanceInputProcessors(
