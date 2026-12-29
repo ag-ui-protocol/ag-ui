@@ -338,6 +338,13 @@ export abstract class AbstractAgent {
     return this;
   }
 
+  /**
+   * Settles once the run has finished and its `onRunFinalized` finalizer has been applied.
+   *
+   * An `onRunFinalized` subscriber must not `await detachActiveRun()` after an
+   * async boundary: the run waits for the finalizer, which would be waiting on
+   * the run, so this method never settles. See {@link detachActiveRun}.
+   */
   public async runAgent(
     parameters?: RunAgentParameters,
     subscriber?: AgentSubscriber,
@@ -467,6 +474,13 @@ export abstract class AbstractAgent {
   protected connect(input: RunAgentInput): Observable<BaseEvent> {
     throw new AGUIConnectNotImplementedError();
   }
+  /**
+   * Settles once the run has finished and its `onRunFinalized` finalizer has been applied.
+   *
+   * An `onRunFinalized` subscriber must not `await detachActiveRun()` after an
+   * async boundary: the run waits for the finalizer, which would be waiting on
+   * the run, so this method never settles. See {@link detachActiveRun}.
+   */
   public async connectAgent(
     parameters?: RunAgentParameters,
     subscriber?: AgentSubscriber,
@@ -947,7 +961,9 @@ export abstract class AbstractAgent {
     cloned._debug = this._debug;
     cloned._debugLogger = this._debugLogger;
     cloned._maxEnforcedEntries = this._maxEnforcedEntries;
-    cloned.isRunning = this.isRunning;
+    // Not the source's: a run in flight belongs to the source (see runOwner below),
+    // and nothing on the clone could ever clear the flag.
+    cloned.isRunning = false;
     cloned.subscribers = [...this.subscribers];
     cloned.middlewares = [...this.middlewares];
     cloned.pendingInterrupts = structuredClone_(this.pendingInterrupts);

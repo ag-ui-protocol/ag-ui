@@ -265,6 +265,29 @@ describe("async onRunFinalized", () => {
   );
 
   it.each(methods)(
+    "%s: documented limitation: awaiting detachActiveRun after an async boundary inside onRunFinalized never settles the run",
+    async (method) => {
+      const agent = new SnapshotAgent({ threadId: "t" });
+      let runSettled = false;
+      const run = agent[method](
+        { runId: "r" },
+        {
+          async onRunFinalized() {
+            await Promise.resolve();
+            await agent.detachActiveRun();
+          },
+        },
+      ).finally(() => {
+        runSettled = true;
+      });
+      run.catch(() => {});
+      await new Promise((r) => setTimeout(r, 50));
+      // The finalizer waits on itself; the run is intentionally left pending.
+      expect(runSettled).toBe(false);
+    },
+  );
+
+  it.each(methods)(
     "%s: a synchronous detachActiveRun inside onRunFinalized is not blocked by its own pending finalizer",
     async (method) => {
       const agent = new SnapshotAgent({ threadId: "t" });

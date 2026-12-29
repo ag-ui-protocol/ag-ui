@@ -1,7 +1,7 @@
 import { AbstractAgent } from "../agent";
 import { HttpAgent } from "../http";
 import { BaseEvent, Message, RunAgentInput } from "@ag-ui/core";
-import { EMPTY, Observable, Subscriber } from "rxjs";
+import { EMPTY, Observable, Subject, Subscriber } from "rxjs";
 import { EventType, RunStartedEvent } from "@ag-ui/core";
 
 class CloneableTestAgent extends AbstractAgent {
@@ -41,6 +41,31 @@ describe("AbstractAgent cloning", () => {
     expect(cloned.messages).not.toBe(agent.messages);
     expect(cloned.state).toEqual(agent.state);
     expect(cloned.state).not.toBe(agent.state);
+  });
+});
+
+describe("AbstractAgent cloning during a run", () => {
+  class HangingAgent extends AbstractAgent {
+    readonly events = new Subject<BaseEvent>();
+    run(_: RunAgentInput): Observable<BaseEvent> {
+      return this.events;
+    }
+  }
+
+  it("does not report a run the clone does not own as running", async () => {
+    const agent = new HangingAgent({ threadId: "t" });
+    const running = agent.runAgent();
+    expect(agent.isRunning).toBe(true);
+
+    const cloned = agent.clone();
+
+    // The run belongs to the source; nothing on the clone can ever clear it.
+    expect(cloned.isRunning).toBe(false);
+    expect(agent.isRunning).toBe(true);
+
+    agent.events.complete();
+    await running.catch(() => {});
+    expect(agent.isRunning).toBe(false);
   });
 });
 
