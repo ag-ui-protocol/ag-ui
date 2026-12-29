@@ -47,6 +47,7 @@ class ExecutionState:
         self.thread_id = thread_id
         self.event_queue = event_queue
         self.start_time = time.time()
+        self.last_activity_time: Optional[float] = None
         self.is_complete = False
         self.pending_tool_calls: Set[str] = set()  # Track outstanding tool call IDs for HITL
         self.long_running_tool_ids: Set[str] = (
@@ -56,16 +57,28 @@ class ExecutionState:
 
         logger.debug(f"Created execution state for thread {thread_id}")
 
+    def touch(self) -> None:
+        """Record recent event activity so active streaming runs do not go stale."""
+        self.last_activity_time = time.time()
+
     def is_stale(self, timeout_seconds: int) -> bool:
-        """Check if this execution has been running too long.
+        """Check if this execution has been idle too long.
+
+        Measures from the most recent event recorded via ``touch()``, falling
+        back to ``start_time`` before any event activity has been recorded.
 
         Args:
-            timeout_seconds: Maximum execution time in seconds
+            timeout_seconds: Maximum idle time in seconds
 
         Returns:
             True if execution has exceeded timeout
         """
-        return time.time() - self.start_time > timeout_seconds
+        reference_time = (
+            self.last_activity_time
+            if self.last_activity_time is not None
+            else self.start_time
+        )
+        return time.time() - reference_time > timeout_seconds
 
     async def cancel(self):
         """Cancel the execution and clean up resources."""

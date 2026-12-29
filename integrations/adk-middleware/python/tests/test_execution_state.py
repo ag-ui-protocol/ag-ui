@@ -57,6 +57,61 @@ class TestExecutionState:
         assert execution_state.is_stale(600) is True  # 10 minute timeout
         assert execution_state.is_stale(800) is False  # 13+ minute timeout
 
+    def test_is_stale_uses_last_activity_after_touch(self, execution_state):
+        """Test touch() keeps a long-running streaming execution from going stale."""
+        execution_state.start_time = time.time() - 700
+        assert execution_state.is_stale(600) is True
+
+        execution_state.touch()
+        assert execution_state.last_activity_time is not None
+        assert execution_state.is_stale(600) is False
+
+        execution_state.last_activity_time = time.time() - 700
+        assert execution_state.is_stale(600) is True
+
+    @pytest.mark.asyncio
+    async def test_stream_events_resets_idle_timeout_and_times_out_when_silent(self):
+        """Test _stream_events keeps active streams alive and still times out silent ones."""
+        from ag_ui.core import EventType, RunStartedEvent
+        from ag_ui_adk.adk_agent import ADKAgent
+
+        agent = ADKAgent.__new__(ADKAgent)
+        agent._execution_timeout = 0.25
+
+        # 1. Active stream lasting longer than execution_timeout_seconds stays alive
+        queue: asyncio.Queue = asyncio.Queue()
+        task = asyncio.create_task(asyncio.sleep(5))
+        state = ExecutionState(task=task, thread_id="stream_ok", event_queue=queue)
+        state.start_time = time.time() - 10  # already older than timeout before first event
+
+        async def produce():
+            for i in range(3):
+                await queue.put(
+                    RunStartedEvent(type=EventType.RUN_STARTED, thread_id="stream_ok", run_id=f"r{i}")
+                )
+                await asyncio.sleep(0.15)
+            await queue.put(None)
+
+        producer = asyncio.create_task(produce())
+        try:
+            events = [event async for event in agent._stream_events(state)]
+            await producer
+            assert [e.run_id for e in events] == ["r0", "r1", "r2"]
+            assert state.last_activity_time is not None
+        finally:
+            if not task.done():
+                task.cancel()
+
+        # 2. Silent execution past timeout still emits EXECUTION_TIMEOUT
+        silent_queue: asyncio.Queue = asyncio.Queue()
+        silent_task = asyncio.create_task(asyncio.sleep(5))
+        silent_state = ExecutionState(task=silent_task, thread_id="stream_hung", event_queue=silent_queue)
+        silent_state.start_time = time.time() - 10
+        silent_events = [event async for event in agent._stream_events(silent_state)]
+        assert len(silent_events) == 1
+        assert silent_events[0].type == EventType.RUN_ERROR
+        assert silent_events[0].code == "EXECUTION_TIMEOUT"
+
     @pytest.mark.asyncio
     async def test_cancel_with_pending_task(self, mock_queue):
         """Test cancelling execution with pending task."""
