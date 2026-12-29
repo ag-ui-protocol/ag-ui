@@ -116,6 +116,187 @@ can take longer than that should pass a larger value, or `None` or `0` for no ca
 or infinite value, a `bool`, a non-number, or a value above 2147483.647 (the TypeScript adapter's
 maximum) raises `ValueError` when the adapter is built.
 
+## Files with OpenBot
+
+When OpenBot runs the agent as a connected Bot, the adapter can move files between the agent's
+working directory and the conversation over OpenBot's file route:
+
+- **Sending a file it has on disk.** OpenBot's `send_file` frontend tool takes a file's contents,
+  or the `fileId` of a file the Bot's harness uploaded to OpenBot. The model cannot upload (it
+  holds neither the token nor the run's signed statement), so the adapter does: Claude is offered
+  `send_file` with a `path` as well, the adapter streams that file to OpenBot, and OpenBot's
+  `send_file` is sent `{"fileId": "…"}`. Large and binary files go this way without being put in
+  the model's arguments. OpenBot still decides what it takes: it refuses a file over the size limit
+  for its kind (413), and a picture it cannot show or a misnamed Office file (415).
+- **Reading a file the person attached.** Claude is offered `openbot_download_attachment`, which
+  saves the bytes of a file on a message of the conversation under the working directory, so
+  Claude can open it with its other tools.
+
+### What the adapter needs
+
+| Setting                                           | Meaning                                                                                                                                                |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `OPENBOT_URL` (or `openbot_url=`)                 | The OpenBot server, such as `https://openbot.example` (the same server as `POST /api/agent-tools/call`).                                               |
+| `OPENBOT_TOOL_URL`                                | Fallback when `OPENBOT_URL` is not set: OpenBot is that `/call` URL without `/api/agent-tools/call` (or its origin, with a warning, for another path). |
+| `OPENBOT_AGENT_TOKEN` (or `openbot_agent_token=`) | The Bot's own callback token, the one OpenBot shows when the Bot is connected. Sent as `x-openbot-agent-token`.                                        |
+
+Use the Bot's own callback token. With it OpenBot's signed statement of a run
+(`forwardedProps.openbotRun`, sent as `x-openbot-run`) lasts 12 hours, and OpenBot offers the Bot
+`fileId` in `send_file`. With a deployment-wide `AGENT_TOOL_TOKEN` the statement lasts at most 10
+minutes and OpenBot offers no `fileId`, so the adapter never offers `path` (downloads still work
+within those 10 minutes).
+
+`path` is offered only when OpenBot lists `send_file` among the run's tools with a `fileId`. OpenBot
+does that, on every request, for a Bot using its own callback token on a release that includes the
+connected-Bot file routes (`POST` and `GET /api/agent-tools/files`); no capability declaration is
+needed. For any other Bot, Claude sends the file's contents as before.
+
+Each setting is read from its argument, else from the environment. An argument that is empty or
+only whitespace means no value, and the environment is not read for it. Surrounding whitespace, a
+trailing newline included, is ignored. A malformed `openbot_url` or `OPENBOT_URL` (no `http(s)`
+scheme or host, a user name or password, a query or fragment, an invalid port), or a token that
+is not printable ASCII without spaces, makes the constructor raise `ValueError` naming the
+setting it came from. `OPENBOT_TOOL_URL` is set for OpenBot's `/call` route as well, so it is used,
+and checked, only once a token is set: its query and fragment are dropped, and without a token it is
+ignored, so a malformed one does not fail construction. A malformed `OPENBOT_TOOL_URL` (with a token
+set) raises naming the value as configured. Any password in a URL setting is shown as `***` in the
+error. With only one of URL and token set, file transfer is off and a warning is logged. A run whose `openbotRun` is missing, or is not a string of printable ASCII without
+spaces, logs a warning for that run and gets neither `path` nor the download tool.
+
+When OpenBot is configured and a run carries `openbotRun`, that run starts a new Claude client,
+as a run with frontend tools does, so its tools are bound to that request's `openbotRun`, never an
+earlier one's.
+
+### `send_file` with `path`
+
+Claude is offered `path` only when all of these hold; otherwise `send_file` is offered exactly as
+OpenBot declares it, and Claude sends the contents:
+
+- OpenBot is configured, and the run carries `openbotRun`;
+- this run's `send_file` declares a `fileId` that surely takes OpenBot's id (OpenBot offers it only
+  to a Bot holding its own callback token): `true`, or a schema using only a `type` that allows
+  strings, a `minLength`/`maxLength` a 36-character id fits, `format: uuid` and descriptive
+  keywords. Anything else, such as `enum`, `const`, `not`, `anyOf` or `pattern`, leaves
+  `send_file` unchanged (a client's `pattern` is never run: one that backtracks without end would
+  hold the event loop);
+- `send_file` is in a shape `path` can be added to: no `anyOf`, `oneOf`, `allOf`, `not`, `if`,
+  `$ref`, `dependentRequired`, `propertyNames`, `enum`, `const` and the like. When the definition
+  with `path` added still fails to become a tool, the failure is logged and `send_file` is offered
+  as OpenBot declares it;
+- the adapter does not use opt-in native child recovery. Its child run installs hooks of its own,
+  but not the PreToolUse hook that reports a refused file back to Claude.
+
+A call with `path` names a file relative to the working directory, or an absolute path inside it.
+The file is opened once, without following a symbolic link in its last part, and the opened file's
+own location is checked to be inside the working directory. On macOS, which may name a hard-linked
+file by any of its links, a file checked inside the working directory is accepted even when the
+link the kernel names is outside. The file is uploaded under `name` if given, else its own name,
+made what OpenBot keeps: the last part after `/` or `\`, without control characters, lone
+surrogates, or the marks, embeddings, overrides and isolates that reorder how text reads (U+061C,
+U+200E, U+200F, U+202A–U+202E, U+2066–U+2069, the set OpenBot keeps out of a Bot's file name;
+a joiner such as U+200D, which emoji are made of, stays), trimmed at both ends as OpenBot trims it
+(a byte order mark too), and cut to 255 bytes before its extension. A given name left empty falls
+back to the file's own name (logged); a `name` that is not a string is refused. The upload is sent as `application/octet-stream`: OpenBot decides the
+type from the name and the bytes. An empty file, a directory, anything but a regular file, a file
+deleted as it was opened, and a call with `content` or `fileId` beside `path` are refused (an
+empty or null one counts as not given, and so does a `fileId` of only whitespace, which OpenBot
+trims to nothing). Beside `path`, a call may carry only `name` and `encoding` (which is not used:
+the file goes as it is on disk); a call giving any other argument a value (not null or empty) is
+refused, and the refusal names those arguments. A call without `path` (or with an empty or null `path`, which is dropped) is
+forwarded as the model made it, and OpenBot decides it. The offered `path` is typed as a string or null, so a CLI that checks
+tool input against the schema lets a null `path` through to be dropped.
+
+A call that cannot be sent comes back to Claude as a tool error in the same run, with the reason:
+
+- OpenBot's own words (the `detail` of its refusal) when it refused the upload, such as a 413 for
+  a file over the size limit for its kind or a 415 for a picture it cannot show. A body that is
+  neither a problem nor JSON or plain text (a proxy's HTML error page) is reported by its status
+  alone, and a 502, 503 or 504 is said to be worth trying again;
+- why the connection ended without an answer: OpenBot could not be reached (or not in time), no
+  connection to OpenBot came free in time, the upload stalled while the file was being sent,
+  OpenBot did not answer in time, or the connection ended while or after the file was being sent.
+  OpenBot reads a file too large for it to the end before its 413, so that refusal arrives with its
+  `detail`. It answers unread, closing the connection, only an upload over 128 MB and a file larger
+  than any it takes from a caller whose token or run it could not prove; httpx, still sending, then
+  sees only the connection end. So when the connection ends before the whole of a file of 2 MiB or
+  more was sent, Claude is told the file is over OpenBot's size limit if it is over 128 MB, and
+  otherwise that OpenBot may have refused it unread for an unproved token or run. A smaller file,
+  or one sent in full, is blamed on neither;
+- the adapter's own reason otherwise: outside the working directory, empty, not a file, the run's
+  limit reached or the run ended (see below), or proxy settings httpx cannot read (for example
+  `NO_PROXY=http://[::1`), with a message naming `NO_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`.
+  A bracketed IPv6 address in `NO_PROXY` (`[::1]`), which httpx cannot read, is taken as the address;
+- a redirect, which is not followed (the credentials stay with OpenBot): Claude is told where it
+  pointed, and a warning suggests checking `OPENBOT_URL`.
+
+The AG-UI client never sees a refused call: no tool call events, no entry in `MESSAGES_SNAPSHOT`,
+no block in `claude:assistant_content`, and no tool result. An assistant message that held only
+refused calls sends no `claude:assistant_content` at all. A call that was sent shows the forwarded
+`{"fileId": …}` in all of those, never the path. In a run where `path` is offered, every
+`send_file` call, with a path or not, is held back until it is decided: its `TOOL_CALL_START` and
+`TOOL_CALL_ARGS` reach the client in one piece afterwards, never streamed as Claude writes them. The
+`claude:assistant_content` of a message with a `send_file` call is sent once the call is decided,
+after its upload. The model's own `tool_use` stays as it wrote it in the Claude transcript, so a
+resumed run replays the call it made. Held calls are tracked by tool call id: another tool call
+that starts before a held call's block ends (parallel Task subagents stream at the same time)
+never drops it. A held call the stream ends before deciding is never shown, and is logged as a
+warning with its id.
+
+A resumed run replays a `send_file` call that was deferred with a path even when the resuming
+request carries no `openbotRun` or OpenBot is no longer configured: `send_file` keeps `path` for
+that run so the replay fits, and any new `send_file` call naming a path in it is refused, telling
+Claude why (the run carries no `openbotRun`, or one that is malformed, or OpenBot is not
+configured) and to give the contents instead. A refused call is held back from the client like any other
+refused call, and never deferred. An empty or null `path` is dropped there too, and the call goes
+ahead with what else it carries.
+
+The run's PreToolUse hook waits up to 30 minutes for the upload, or `query_timeout_seconds` when
+that is shorter, and then refuses the call and cancels the upload. The upload runs inside the run,
+so it counts toward `query_timeout_seconds` (300 s by default): raise it for large files. That
+limit is counted from the start of the query, not from the call; an upload still running when it
+is reached is cancelled, and Claude is told "The run reached its N-second limit before the file was
+sent. Nothing was sent." When the run ends or is cancelled, a call still uploading is refused at
+once ("The run ended before the file was sent. Nothing was sent."). A file OpenBot stored but the
+adapter never sent is not reused: an upload that finishes after its call was refused is logged
+with its `fileId`, and OpenBot lets it expire.
+
+### `openbot_download_attachment`
+
+`openbot_download_attachment(attachment_id, save_as=None)` takes the `attachment_id` OpenBot
+lists in the files note on a message. By default the file is saved as `attachments/<its name>`:
+the name OpenBot serves (`Content-Disposition`), cut to its last part after `/`, with `\` and `:`
+replaced by `_`, without control characters, reordering marks, Unicode noncharacters (U+FFFE and
+the like, which macOS refuses in a file name) or leading dots (never a hidden file), and cut to 255
+bytes before its extension, or the attachment id when no usable name is served. When that name is taken it is numbered
+(`report (2).pdf`, up to `(10000)`), keeping both the number and the extension within 255 bytes;
+the name is claimed before it is used, so downloads that run at once never share one. `save_as`
+names the file instead, replacing one already there, or a directory to save into when it ends with
+`/` or is one; it is trimmed at both ends and loses control characters, reordering marks and
+noncharacters, as a served name does (a `save_as` left with nothing is refused). Only paths inside the working directory are accepted. Directories are made one part
+at a time, never through a symbolic link (on Windows each part is checked once made), and the
+directory written into is checked again once opened. A file where a directory should be is
+reported as such. A failed or cancelled download removes its temporary file and the empty
+directories it made (a cancel waits for a file-system call already running before it cleans up).
+A cancel that arrives while the finished file is being renamed into place waits for the rename; the
+file is then saved, so it is kept (with its directories, and replacing any file at `save_as`), and a
+warning names it; a rename that fails after such a cancel is logged. Directories that could not be
+removed for another reason than not being empty are logged. The path reported is under the working
+directory as the file system spells it. A failed download is logged with the attachment id. Saved files get the usual permissions (0666 less the umask), so a CLI running as
+another user can read them.
+
+OpenBot sends a file over 8 MB without `Content-Length`; it is read to the end. A download cut off
+before its end, or shorter than its `Content-Length`, is removed and reported. A
+`Content-Encoding` is undone, so what is saved is the attachment itself. The largest file saved is
+1 GiB. When OpenBot cannot be reached or does not answer, Claude is told so, that nothing was
+downloaded, and, for a timeout, that it may work if tried again. Redirects are refused, so the credentials are never sent to another address. A refusal
+comes back to Claude with OpenBot's `detail` ("Ask the person to attach it again." when the stored
+contents are gone). Proxy settings httpx cannot read refuse the download with the same message as
+an upload.
+
+The HTTP contract the adapter follows is pinned by
+`tests/fixtures/openbot_files_contract.json`; with `OPENBOT_SERVER_DIR` set to an OpenBot checkout's
+`server/` directory (and bun installed), a test checks its `send_file` definitions against what OpenBot's code builds. The TypeScript adapter has no OpenBot file transfer.
+
 ## Session Persistence
 
 Claude SDK maintains conversation state in the `.claude/` directory. For production deployments:
@@ -138,7 +319,7 @@ The adapter emits AG-UI 1.0 content parts for supported tool-result media. It pr
 
 The `claude:assistant_content` custom event retains complete assistant blocks received from the SDK, including reasoning/signatures and richer blocks that the text transcript cannot represent. Its value contains `messageId`, the SDK record `uuid` when available, `parentToolUseId`, and `content`. Streamed message IDs use the native message ID when supplied. Only `mcp__ag_ui__` tool names map to frontend names; external MCP names remain qualified to avoid collisions.
 
-Input uploads remain in `RUN_STARTED.input` with their original metadata. Image and PDF data/URLs are forwarded to Claude; inline UTF-8 `text/plain` documents are decoded from base64, and document `metadata.filename` is forwarded as the document title. Audio/video inputs and unresolved provider file handles emit `claude:unsupported_input` diagnostics and are omitted from the model prompt. Recording those uploads is separate from model comprehension. Native SDK transcripts do not necessarily retain every AG-UI metadata field.
+Input uploads remain in `RUN_STARTED.input` with their original metadata. Image and PDF data/URLs are forwarded to Claude; inline UTF-8 `text/plain` documents are decoded from base64, and document `metadata.filename` is forwarded as the document title. Audio/video inputs and unresolved provider file handles emit `claude:unsupported_input` diagnostics and are omitted from the model prompt. A frontend tool that cannot be converted into a tool Claude is offered is left out and reported with a `claude:unsupported_tool` event (`{"toolName", "reason"}`). Recording those uploads is separate from model comprehension. Native SDK transcripts do not necessarily retain every AG-UI metadata field.
 
 `input.state` is the complete state at the start of a run. The `ag_ui_update_state` tool shallow-merges `state_updates` object keys; nested objects and arrays replace the previous value at that key. The adapter emits the full merged `STATE_SNAPSHOT`, and invalid updates leave the prior state intact. The native state tool result is an acknowledgement, not a saved complete state snapshot. A native transcript with only partial updates cannot establish the missing initial state.
 
