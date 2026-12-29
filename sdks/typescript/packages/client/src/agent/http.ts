@@ -52,6 +52,26 @@ function isRedirectRefusalError(error: unknown): boolean {
   return pattern.test(error.message) || (cause instanceof Error && pattern.test(cause.message));
 }
 
+/** A signal that aborts, with the same reason, as soon as either input does. */
+function anySignal(first: AbortSignal, second: AbortSignal): AbortSignal {
+  // Older browsers and Node before 20.3 have no AbortSignal.any.
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any([first, second]);
+  }
+  const combined = new AbortController();
+  for (const signal of [first, second]) {
+    if (signal.aborted) {
+      combined.abort(signal.reason);
+      break;
+    }
+    signal.addEventListener("abort", () => combined.abort(signal.reason), {
+      once: true,
+      signal: combined.signal,
+    });
+  }
+  return combined.signal;
+}
+
 export class HttpAgent extends AbstractAgent {
   public url: string;
   public headers: Record<string, string>;
@@ -129,10 +149,23 @@ export class HttpAgent extends AbstractAgent {
     // fetch follows redirects itself nothing is sent (see fetchWithoutRedirects).
     const fetchResponse = async () => {
       try {
+        let requestInit = this.requestInit(
+          enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries }),
+        );
+        // A requestInit override can return its own signal. The idle timeout
+        // aborts this run's controller, so fetch has to listen to both.
+        if (idleTimeoutMs !== undefined && requestInit.signal !== abortController.signal) {
+          requestInit = {
+            ...requestInit,
+            signal: requestInit.signal
+              ? anySignal(abortController.signal, requestInit.signal)
+              : abortController.signal,
+          };
+        }
         return await fetchWithoutRedirects(
           (url: string, init: RequestInit) => this.fetch(url, init),
           this.url,
-          this.requestInit(enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries })),
+          requestInit,
           { fetchHonorsManualRedirect: this.fetchHonorsManualRedirect },
         );
       } catch (error) {
