@@ -178,6 +178,7 @@ actor ConversationHistoryManager {
 
     /// Replaces a recorded tool call with `call` (same ID), for example to complete the
     /// arguments of a call that a messages snapshot recorded while they were still streaming.
+    /// The recorded `encryptedValue` is kept unless `call` has its own.
     ///
     /// - Returns: `true` when the thread holds the call and it was updated.
     @discardableResult
@@ -188,7 +189,11 @@ actor ConversationHistoryManager {
                   var calls = message.toolCalls,
                   let callIndex = calls.firstIndex(where: { $0.id == call.id })
             else { continue }
-            calls[callIndex] = call
+            calls[callIndex] = ToolCall(
+                id: call.id,
+                function: call.function,
+                encryptedValue: call.encryptedValue ?? calls[callIndex].encryptedValue
+            )
             messages[index] = AssistantMessage(
                 id: message.id,
                 content: message.content,

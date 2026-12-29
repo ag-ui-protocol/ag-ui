@@ -1383,4 +1383,26 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual((history[2] as? ToolMessage)?.content, "drawn")
         XCTAssertNil((history[2] as? ToolMessage)?.error)
     }
+
+    // MARK: - Encrypted values
+
+    func test_snapshotsEncryptedCallValue_isKeptAndSentBack() async throws {
+        let call = ToolCall(
+            id: "c1", function: FunctionCall(name: "barChart", arguments: chartArgs), encryptedValue: "sealed"
+        )
+        let snapshot = MessagesSnapshotEvent(messages: [
+            UserMessage(id: "u1", content: "Chart"),
+            AssistantMessage(id: "a1", toolCalls: [call]),
+        ])
+        let (agent, transport) = try await makeAgent(
+            scripts: [run("r1", toolCall("c1", "barChart", args: chartArgs) + [snapshot]), run("r2", [])]
+        )
+
+        try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 2)
+        let calls = try XCTUnwrap(inputs.last).messages.flatMap { ($0 as? AssistantMessage)?.toolCalls ?? [] }
+        XCTAssertEqual(calls, [call])
+    }
 }
