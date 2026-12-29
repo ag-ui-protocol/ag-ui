@@ -1,0 +1,200 @@
+"""A send_file deferred with a path, resumed through the bundled Claude CLI.
+
+The real CLI runs both runs of the thread against a local stand-in for the
+Anthropic Messages API. OpenBot's file route is the in-process ``FakeOpenBot``
+of ``test_openbot_files``. Run 1 sends report.md by path: the adapter uploads
+it and the call is deferred to the client as ``{"fileId": ...}``. Run 2 resumes
+with the client's result: the CLI replays the model's own call, with its path,
+against the schema run 2 offers. The model then sends other.md by path, which
+a run that cannot upload refuses, naming why.
+"""
+
+import dataclasses
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+from typing import cast
+from uuid import uuid4
+
+import pytest
+from ag_ui.core import RunFinishedEvent, ToolCallArgsEvent
+
+from .test_openbot_files import (
+    RUN,
+    SEND,
+    SEND_FILE_UPLOADS,
+    FakeOpenBot,
+    StrictTransport,
+    file_id,
+    openbot_adapter,
+)
+
+FIRST, SECOND = "toolu_01ResumedSendByPath", "toolu_02NewSendByPath"
+CLIENT_RESULT = "Sent report.md to the conversation."
+
+
+def pending(events):
+    """The tool calls a run's RUN_FINISHED leaves pending."""
+    finished = events[-1]
+    assert isinstance(finished, RunFinishedEvent), finished
+    return getattr(finished.outcome, "pending_tool_call_ids", None)
+
+
+def tool_results(request):
+    """The tool_result blocks of the request's last message, by tool_use id."""
+    content = request["messages"][-1].get("content")
+    blocks = content if isinstance(content, list) else []
+    return {block["tool_use_id"]: block for block in blocks if block.get("type") == "tool_result"}
+
+
+class ModelServer(ThreadingHTTPServer):
+    """The local Messages API, keeping the model requests it answered."""
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), MessagesAPI)
+        self.model_requests: list = []
+
+
+class MessagesAPI(BaseHTTPRequestHandler):
+    """The model: send report.md by path; once that has a result, send other.md by path; then answer."""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        requests = cast(ModelServer, self.server).model_requests
+        path = self.path.split("?", 1)[0]
+        if path == "/v1/messages/count_tokens":
+            self.send_body("application/json", b'{"input_tokens":100}')
+            return
+        if path != "/v1/messages":
+            self.send_error(404)
+            return
+        if SEND not in [tool.get("name") for tool in request.get("tools", [])]:
+            block, delta, stop_reason = self.text("ok")  # side traffic, if any
+        else:
+            requests.append(request)
+            results = tool_results(request)
+            if SECOND in results:
+                block, delta, stop_reason = self.text("Done")
+            elif FIRST in results:
+                block, delta, stop_reason = self.tool_use(SECOND, {"name": "other.md", "path": "other.md"})
+            else:
+                block, delta, stop_reason = self.tool_use(FIRST, {"name": "report.md", "path": "report.md"})
+        events = [
+            {"type": "message_start", "message": {
+                "id": f"msg_send_by_path_{len(requests)}", "type": "message", "role": "assistant",
+                "model": request["model"], "content": [], "stop_reason": None, "stop_sequence": None,
+                "usage": {"input_tokens": 100, "output_tokens": 1},
+            }},
+            {"type": "content_block_start", "index": 0, "content_block": block},
+            {"type": "content_block_delta", "index": 0, "delta": delta},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+             "usage": {"output_tokens": 10}},
+            {"type": "message_stop"},
+        ]
+        stream = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+        self.send_body("text/event-stream", stream.encode())
+
+    @staticmethod
+    def text(text):
+        return {"type": "text", "text": ""}, {"type": "text_delta", "text": text}, "end_turn"
+
+    @staticmethod
+    def tool_use(tool_use_id, tool_input):
+        return ({"type": "tool_use", "id": tool_use_id, "name": SEND, "input": {}},
+                {"type": "input_json_delta", "partial_json": json.dumps(tool_input)}, "tool_use")
+
+    def send_body(self, content_type, body):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resumed_props, configured, says", [
+    ({"openbotRun": "signed.run-2"}, True, None),
+    ({}, True, "this run carries no forwardedProps.openbotRun"),
+    ({"openbotRun": "signed.run-2"}, False, "OpenBot is not configured"),
+], ids=["with-run-assertion", "without-run-assertion", "openbot-off-on-resume"])
+async def test_bundled_cli_replays_a_send_deferred_with_a_path(tmp_path, monkeypatch, make_input,
+                                                                resumed_props, configured, says):
+    config = str(tmp_path / "claude")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", config)
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "report.md").write_text("# Report")
+    (work / "other.md").write_text("# Other")
+    fake = FakeOpenBot()
+    thread_id = str(uuid4())
+    user = {"id": "user", "role": "user", "content": "Send the report"}
+
+    with ModelServer() as server:
+        listener = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        listener.start()
+        adapter = openbot_adapter(query_timeout_seconds=30, options={
+            "model": "claude-haiku-4-5",
+            "tools": [],
+            "cwd": str(work),
+            "env": {
+                "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}",
+                "ANTHROPIC_API_KEY": "local-provider-test-placeholder",
+                "ANTHROPIC_AUTH_TOKEN": "",
+                "ANTHROPIC_CUSTOM_HEADERS": "",
+                "CLAUDE_CONFIG_DIR": config,
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL": "1",
+                "CLAUDE_CODE_USE_BEDROCK": "",
+                "CLAUDE_CODE_USE_FOUNDRY": "",
+                "CLAUDE_CODE_USE_MANTLE": "",
+                "CLAUDE_CODE_USE_VERTEX": "",
+                "MAX_THINKING_TOKENS": "0",
+                "NO_PROXY": "127.0.0.1,localhost",
+            },
+        })
+        assert adapter._openbot is not None
+        adapter._openbot = dataclasses.replace(adapter._openbot, transport=StrictTransport(fake))
+        try:
+            first = [event async for event in adapter.run(make_input(
+                thread_id=thread_id, messages=[user], tools=[SEND_FILE_UPLOADS], forwarded_props={"openbotRun": RUN}))]
+            assert pending(first) == [FIRST]
+            forwarded = "".join(e.delta for e in first if isinstance(e, ToolCallArgsEvent))
+            assert json.loads(forwarded) == {"fileId": file_id(1)}
+            if not configured:
+                adapter._openbot = None
+            call = {"id": FIRST, "type": "function", "function": {"name": "send_file", "arguments": forwarded}}
+            second = [event async for event in adapter.run(make_input(
+                thread_id=thread_id, run_id="run-2", tools=[SEND_FILE_UPLOADS], forwarded_props=resumed_props,
+                messages=[user, {"id": "assistant", "role": "assistant", "toolCalls": [call]},
+                          {"id": "result", "role": "tool", "toolCallId": FIRST, "content": CLIENT_RESULT}]))]
+        finally:
+            await adapter.shutdown()
+            server.shutdown()
+            listener.join()
+
+    assert isinstance(second[-1], RunFinishedEvent), second[-1]
+    # The CLI hands the model the schema as served, with a null path allowed.
+    [served] = [tool for tool in server.model_requests[0]["tools"] if tool["name"] == SEND]
+    assert served["input_schema"]["properties"]["path"]["type"] == ["string", "null"]
+    # The CLI ran the replayed call, path and all, and the model got the client's result.
+    replayed = tool_results(server.model_requests[1])[FIRST]
+    assert CLIENT_RESULT in json.dumps(replayed["content"]) and not replayed.get("is_error")
+    # No tool call, snapshot or assistant content of run 2 shows the client a path.
+    shown = [e for e in second if e.type.startswith("TOOL_CALL") or e.type == "MESSAGES_SNAPSHOT"
+             or getattr(e, "name", None) == "claude:assistant_content"]
+    assert '"path' not in json.dumps([e.model_dump() for e in shown], default=str)
+    if says is None:
+        # A run that can upload sends other.md and defers it like the first.
+        assert [body for _, body in fake.uploads] == [b"# Report", b"# Other"]
+        assert pending(second) == [SECOND]
+    else:
+        # A run that cannot upload uploads nothing more and tells the model why.
+        assert [body for _, body in fake.uploads] == [b"# Report"]
+        refused = tool_results(server.model_requests[2])[SECOND]
+        reason = json.dumps(refused["content"])
+        assert refused.get("is_error") and says in reason and "Nothing was sent" in reason
+        assert not pending(second)

@@ -1,13 +1,15 @@
 """Claude Agent SDK adapter for AG-UI protocol."""
 
 import asyncio
+import dataclasses
+import math
 import os
 import logging
 import json
 import uuid
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
-from typing import AsyncIterator, Optional, List, Dict, Any, Union, TYPE_CHECKING
+from typing import AsyncIterator, Optional, List, Dict, Any, Union, TYPE_CHECKING, cast
 
 from ag_ui.core import (
     EventType,
@@ -77,6 +79,22 @@ from .utils import recovery_user_messages
 from .recovery import unresolved_tool_uses, historical_tool_results, SessionBinding, RecoveryRun, clear_stale_children, ABANDONED_CHILD_TOOL_RESULT
 from .run_guidance import append_prompt, prepare_run_guidance
 from . import prompt_files
+from .openbot_files import (
+    DOWNLOAD_FULL_NAME,
+    SEND_FILE_FULL_NAME,
+    SEND_FILE_HOOK_MARGIN_SECONDS,
+    SEND_FILE_TOOL_NAME,
+    SEND_FILE_WAIT_SECONDS,
+    UNREADABLE_ARGUMENTS,
+    FileRefused,
+    FileSender,
+    OpenBotConnection,
+    create_download_tool,
+    offers_file_id,
+    run_assertion_of,
+    run_assertion_problem,
+    send_file_tool_def,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +166,61 @@ def _forwarded_props(input_data: RunAgentInput) -> dict:
     return props if isinstance(props, dict) else {}
 
 
+def _unsendable_path_reason(cause: str) -> str:
+    """What Claude is told when a send_file naming a path can't be sent in this run, for ``cause``."""
+    return (f"A file can't be sent by path in this run: {cause}. "
+            "Leave out path and give the file's contents instead. Nothing was sent.")
+
+
+#: The attribute build_options sets on the options it builds: whether Claude
+#: was offered send_file with ``path`` in them. _file_sender reads it, so a run
+#: holds send_file calls back only when the path it handles was offered.
+_SEND_FILE_PATH_OFFERED = "_ag_ui_send_file_path_offered"
+
+
+@dataclasses.dataclass
+class _HeldSendFile:
+    """A streamed send_file call held back from the client until its file is sent."""
+
+    #: The message it belongs to.
+    parent: str | None
+    display_name: str
+    #: ``parent_tool_use_id`` of its stream events: None for the main agent, the
+    #: Task call's id for a subagent's. Another source's events may come between
+    #: its own.
+    source: str | None
+    #: Its arguments as streamed, kept while another call is streaming.
+    json: str = ""
+    #: Set aside by another source's tool call, so its own deltas and
+    #: content_block_stop may still come. A call set aside by its own source's
+    #: next call gets no more events: only its whole message decides it.
+    open: bool = False
+
+
+def _names_a_path(tool_input: Any) -> bool:
+    """Whether send_file arguments name a file by path; a null or empty ``path`` names none."""
+    return isinstance(tool_input, dict) and tool_input.get('path') not in (None, "")
+
+
+class _PathRefuser(FileSender):
+    """send_file handling for a resumed run that offers ``path`` only so its deferred call replays.
+
+    The run cannot upload (no run assertion, or OpenBot off), so a new call
+    naming a path is refused, and held back from the client like any refused
+    call. Any other call goes ahead as the model made it, an empty or null
+    ``path`` dropped. Nothing is ever uploaded.
+    """
+
+    def __init__(self, cwd: Any, *, wait_seconds: float, reason: str):
+        super().__init__(cwd, cast(OpenBotConnection, None), "", wait_seconds=wait_seconds)
+        self._reason = reason
+
+    async def _forward(self, args: Any) -> Any:
+        if _names_a_path(args):
+            raise FileRefused(self._reason)
+        return await super()._forward(args)
+
+
 class ClaudeAgentAdapter:
     """
     AG-UI adapter for the Anthropic Claude Agent SDK.
@@ -172,8 +245,16 @@ class ClaudeAgentAdapter:
         native_child_recovery=None,
         run_guidance: bool = False,
         heartbeat_interval: Optional[float] = None,
+        openbot_url: Optional[str] = None,
+        openbot_agent_token: Optional[str] = None,
     ):
         self.name = name
+        # OpenBot's file route (README "Files with OpenBot"); None when not
+        # configured. Read from OPENBOT_URL (or OPENBOT_TOOL_URL) and
+        # OPENBOT_AGENT_TOKEN when not given (an empty argument is no value).
+        # A malformed value raises here; OPENBOT_TOOL_URL is checked only
+        # once a token is set.
+        self._openbot = OpenBotConnection.from_settings(openbot_url, openbot_agent_token)
         # Seconds of quiet in an open run before a keepalive CUSTOM event is
         # sent (heartbeat.py). None: AG_UI_HEARTBEAT_SECONDS, else 30. 0: off.
         self._heartbeat_interval = resolve_heartbeat_interval(heartbeat_interval)
@@ -424,7 +505,7 @@ class ClaudeAgentAdapter:
             else:
                 prompt, _ = process_messages(input_data)
         except Exception as e:
-            logger.error(f"Invalid input for thread={thread_id}: {e}")
+            logger.exception("Invalid input for run %s on thread=%s", run_id, thread_id)
             yield RunErrorEvent(
                 type=EventType.RUN_ERROR,
                 thread_id=thread_id,
@@ -474,6 +555,13 @@ class ClaudeAgentAdapter:
         # to avoid decrementing the peer's refcount. (Item 7a)
         counted_in = False
         recovery = None
+        # This run's send_file-by-path handler, when Claude is offered `path`.
+        file_sender = None
+        if self._openbot is not None:
+            problem = run_assertion_problem(input_data)
+            if problem:
+                logger.warning("OpenBot is configured, but %s: files cannot be uploaded or downloaded "
+                               "in run %s, and send_file takes contents only.", problem, run_id)
         recovery_prompts = []
         loopback = None
         # Options this run built, and the ones it handed to a SessionWorker. A
@@ -481,6 +569,8 @@ class ClaudeAgentAdapter:
         # reached one (an early return, an error, a cancellation, or the native
         # path, whose process ends with the run) are released in ``finally``.
         built_options = None
+        # Frontend tools that could not become tools Claude is offered, told to the client.
+        unsupported_tools: list[dict] = []
         worker_options = None
         worker = None
         query_finished = False
@@ -533,6 +623,15 @@ class ClaudeAgentAdapter:
         # before RUN_ERROR. Otherwise an aborted run leaves the subagent widget
         # at "running" with no terminal delta behind it.
         open_task_activities: dict = {}
+        # Tool calls the client saw start and not end, in order; ended before
+        # RUN_ERROR when a timeout or an error cuts the stream off mid-call.
+        open_tool_calls: dict[str, None] = {}
+
+        def end_open_tool_calls():
+            events = [ToolCallEndEvent(type=EventType.TOOL_CALL_END, tool_call_id=call_id)
+                      for call_id in open_tool_calls]
+            open_tool_calls.clear()
+            return events
 
         try:
             if self._native_child_recovery is not None:
@@ -543,7 +642,8 @@ class ClaudeAgentAdapter:
                     raise ValueError("Requested session conflicts with the durable thread binding")
                 profile = binding.profile if binding else self._execution_profile
                 profile_options = await self._resolve_profile(profile) if self._resolve_profile else {}
-                options = self.build_options(input_data, thread_id=thread_id, profile_options=profile_options)
+                options = self.build_options(input_data, thread_id=thread_id, profile_options=profile_options,
+                                             unsupported_tools=unsupported_tools)
                 built_options = options
                 if self._run_guidance:
                     self._apply_run_guidance(options, guidance)
@@ -579,8 +679,10 @@ class ClaudeAgentAdapter:
                 return
             # A live ClaudeSDKClient cannot change its startup prompt. Use the
             # existing fresh-worker resume path even for runs without tools.
+            # So does a run offered OpenBot's download tool: it is bound to this
+            # request's run assertion, which a reused client would keep.
             if (self._run_guidance or self._session_binding_store is not None
-                    or input_data.tools or self._defer_tools
+                    or input_data.tools or self._defer_tools or self._offers_download(input_data)
                     or thread_id in self._memory_bindings or getattr(input_data, 'resume', None)
                     or (input_data.messages and input_data.messages[-1].role == 'tool')):
                 from copy import deepcopy
@@ -601,12 +703,13 @@ class ClaudeAgentAdapter:
                     binding = SessionBinding(requested, self._execution_profile)
                 profile = binding.profile if binding else self._execution_profile
                 profile_options = await self._resolve_profile(profile) if self._resolve_profile else {}
-                from ag_ui.core import Tool
                 tools = binding.frontend_tools if binding and binding.pending and binding.frontend_tools is not None else [tool.model_dump() for tool in input_data.tools]
-                restored_input = input_data.model_copy(update={'tools': [Tool.model_validate(tool) for tool in tools]})
+                restored_input = input_data.model_copy(update={'tools': self._resumed_tools(binding, tools, input_data)})
                 options = self.build_options(restored_input, thread_id=thread_id, profile_options=profile_options,
+                                             unsupported_tools=unsupported_tools,
                                              resolve_frontend_result=lambda name, args: recovery.resolve_frontend_result(name, args))
                 built_options = options
+                file_sender = self._file_sender(restored_input, options, binding)
                 if self._run_guidance:
                     self._apply_run_guidance(options, guidance)
                 native_history = None
@@ -663,12 +766,18 @@ class ClaudeAgentAdapter:
                 # Save before acknowledging deferral; cancellation may never
                 # deliver a terminal result. Serialize concurrent hook saves.
                 async def durable_hook(hook_input, tool_use_id, context):
+                    # A send_file whose file could not be sent is denied
+                    # before it can be deferred (and saved) as pending.
+                    refused = await self._send_file_refusal(file_sender, recovery, hook_input, tool_use_id=tool_use_id)
+                    if refused is not None:
+                        return refused
                     async with recovery.save_lock:
                         output = await recovery.hook(hook_input, tool_use_id, context)
                         if recovery.checkpoint_deferred(hook_input.get('session_id'), profile):
                             await self._save_binding(thread_id, recovery.binding)
                         return output
-                options.hooks = {**(options.hooks or {}), "PreToolUse": [*(options.hooks or {}).get("PreToolUse", []), HookMatcher(hooks=[durable_hook])]}
+                matcher_timeout = self._file_hook_timeout(file_sender) if file_sender else None
+                options.hooks = {**(options.hooks or {}), "PreToolUse": [*(options.hooks or {}).get("PreToolUse", []), HookMatcher(hooks=[durable_hook], timeout=matcher_timeout)]}
                 if recovery.decision:
                     # Resume replays the deferred call automatically. Sending an
                     # empty user message would enqueue an extra model turn.
@@ -735,7 +844,7 @@ class ClaudeAgentAdapter:
 
             if entry is None:
                 if recovery is None:
-                    options = self.build_options(input_data, thread_id=thread_id)
+                    options = self.build_options(input_data, thread_id=thread_id, unsupported_tools=unsupported_tools)
                     built_options = options
                 worker = SessionWorker(thread_id, options)
                 worker_options = options
@@ -790,6 +899,8 @@ class ClaudeAgentAdapter:
             
             for notice in unsupported_input_parts(input_data):
                 yield CustomEvent(type=EventType.CUSTOM, name="claude:unsupported_input", value=notice)
+            for notice in unsupported_tools:
+                yield CustomEvent(type=EventType.CUSTOM, name="claude:unsupported_tool", value=notice)
 
             # Extract frontend tool names for halt detection
             frontend_tool_names = set(extract_tool_names(input_data.tools)) if input_data.tools else set()
@@ -806,13 +917,24 @@ class ClaudeAgentAdapter:
             message_stream = _with_query_deadline(message_stream, self._query_timeout_seconds)
             deadline = message_stream if isinstance(message_stream, _QueryDeadline) else None
             if deadline is not None:
-                deadline.call_at_deadline(start_drain)
+                def at_deadline(sender=file_sender):
+                    start_drain()
+                    if sender is not None:
+                        # An upload still running stops at the deadline too.
+                        sender.close(f"The run reached its {self._query_timeout_seconds:g}-second limit "
+                                     "before the file was sent. Nothing was sent.")
+                deadline.call_at_deadline(at_deadline)
             try:
                 async for event in self._stream_claude_sdk(
                     message_stream, thread_id, run_id, input_data,
                     frontend_tool_names, open_task_activities,
                     abandoned_children=recovery.abandoned_children if recovery else None,
+                    file_sender=file_sender,
                 ):
+                    if isinstance(event, ToolCallStartEvent):
+                        open_tool_calls[event.tool_call_id] = None
+                    elif isinstance(event, ToolCallEndEvent):
+                        open_tool_calls.pop(event.tool_call_id, None)
                     yield event
                     # Once the SDK stream has ended the query is complete; a
                     # pause at the final snapshot is not a timeout.
@@ -862,6 +984,8 @@ class ClaudeAgentAdapter:
             
         except asyncio.TimeoutError as e:
             logger.error(f"Query timeout in run for thread={thread_id}: {e}")
+            for end_event in end_open_tool_calls():
+                yield end_event
             for activity_event in close_open_task_activities(open_task_activities):
                 yield activity_event
             yield RunErrorEvent(
@@ -871,7 +995,7 @@ class ClaudeAgentAdapter:
                 message=f"Query timed out after {self._query_timeout_seconds}s",
             )
         except Exception as e:
-            logger.error(f"Error in run: {e}")
+            logger.exception("Error in run %s on thread=%s", run_id, thread_id)
             # Evict the broken worker — but ONLY if this is the last in-flight run
             # sharing it. The ``active_runs > 1`` guard below is DEFENSE-IN-DEPTH /
             # UNREACHABLE under run-admission serialization (Fix 1): the per-thread
@@ -895,6 +1019,8 @@ class ClaudeAgentAdapter:
                 self._state_locks.pop(thread_id, None)
                 self._per_thread_state.pop(thread_id, None)
                 self._drop_thread_results(thread_id)
+            for end_event in end_open_tool_calls():
+                yield end_event
             for activity_event in close_open_task_activities(open_task_activities):
                 yield activity_event
             yield RunErrorEvent(
@@ -904,6 +1030,10 @@ class ClaudeAgentAdapter:
                 message=str(e),
             )
         finally:
+            if file_sender is not None:
+                # Nothing is uploaded or forwarded after the run; a hook still
+                # waiting on a call is answered now.
+                file_sender.close("The run ended before the file was sent. Nothing was sent.")
             # Only decrement if THIS run was counted into the refcount. The
             # fail-loud dead-worker-with-live-peer path returns early without
             # counting itself in (``counted_in`` stays False), so it must not
@@ -994,6 +1124,154 @@ class ClaudeAgentAdapter:
                 recovery.assert_supported()
             yield message
 
+    def _openbot_run(self, input_data: Optional[RunAgentInput]) -> Optional[tuple[OpenBotConnection, str]]:
+        """OpenBot's connection and this request's run assertion, when there are both."""
+        if self._openbot is None or input_data is None:
+            return None
+        run_assertion = run_assertion_of(input_data)
+        return (self._openbot, run_assertion) if run_assertion is not None else None
+
+    def _offers_download(self, input_data: Optional[RunAgentInput]) -> bool:
+        """Whether Claude is offered ``openbot_download_attachment`` in this run."""
+        return self._openbot_run(input_data) is not None
+
+    def _offers_send_file_path(self, tool_def: Any, input_data: Optional[RunAgentInput]) -> bool:
+        """Whether Claude is offered this tool as OpenBot's send_file with a ``path``.
+
+        Only when the adapter can upload the file: OpenBot is configured, the
+        run carries its run assertion, and OpenBot offers ``fileId`` in this
+        send_file (it does only to a Bot holding its own callback token).
+        Otherwise Claude is offered send_file exactly as OpenBot declares it.
+        Never under native child recovery: its child run installs PreToolUse
+        and PostToolUse hooks of its own but not the send_file refusal hook,
+        so a refused file could not be reported back to Claude.
+        """
+        return (self._native_child_recovery is None and self._offers_download(input_data)
+                and offers_file_id(tool_def))
+
+    def _send_file_with_path(self, tool_def: Any, input_data: Optional[RunAgentInput], *, log: bool = True) -> Optional[Any]:
+        """The send_file definition with ``path`` Claude is offered for ``tool_def``; None when it is offered as it is.
+
+        build_options offers what this returns when it converts, and records
+        on the options whether it did; _file_sender exists only then, so the
+        two never disagree.
+        """
+        if not self._offers_send_file_path(tool_def, input_data):
+            return None
+        try:
+            return send_file_tool_def(tool_def)
+        except Exception:
+            if log:
+                logger.exception("Could not add `path` to send_file; offering it unchanged")
+            return None
+
+    def _file_sender(self, input_data: RunAgentInput, options: Any, binding: Any = None) -> Optional[FileSender]:
+        """This run's handler for ``send_file`` with a ``path``, when that is what Claude is offered.
+
+        A resumed run that offers ``path`` only so its deferred call replays
+        gets a handler that uploads nothing and refuses every new call naming
+        a path (``_PathRefuser``).
+        """
+        openbot_run = self._openbot_run(input_data)
+        if openbot_run is None or not getattr(options, _SEND_FILE_PATH_OFFERED, False):
+            if self._replays_send_file_path(binding):
+                return _PathRefuser(getattr(options, "cwd", None), wait_seconds=self._send_file_wait_seconds(),
+                                    reason=self._unsendable_path_reason(input_data))
+            return None
+        connection, run_assertion = openbot_run
+        return FileSender(getattr(options, "cwd", None), connection, run_assertion,
+                          wait_seconds=self._send_file_wait_seconds())
+
+    def _unsendable_path_reason(self, input_data: RunAgentInput) -> str:
+        """Why send_file can't send a file by path in this run, as Claude is told it."""
+        if self._openbot is None:
+            return _unsendable_path_reason("OpenBot is not configured in this agent")
+        problem = run_assertion_problem(input_data)
+        if problem:
+            return _unsendable_path_reason(problem)
+        return _unsendable_path_reason("send_file here takes no path")
+
+    def _send_file_wait_seconds(self) -> float:
+        """How long a send_file call may take to read and upload its file.
+
+        The upload runs inside the run, so a set ``query_timeout_seconds``
+        bounds it as well.
+        """
+        cap = self._query_timeout_seconds
+        return min(SEND_FILE_WAIT_SECONDS, cap) if cap else SEND_FILE_WAIT_SECONDS
+
+    @staticmethod
+    def _file_hook_timeout(file_sender: FileSender) -> int:
+        # The hook waits while a file is read and uploaded (FileSender.refusal),
+        # far longer than the CLI's default hook timeout. The CLI's own timeout
+        # is longer still, so the CLI never drops the hook's answer.
+        return math.ceil(file_sender.wait_seconds) + SEND_FILE_HOOK_MARGIN_SECONDS
+
+    @staticmethod
+    def _replays_send_file_path(binding: Any) -> bool:
+        """Whether the deferred call a resumed run replays is a send_file naming a path."""
+        pending = binding.pending if binding else None
+        return bool(pending and pending.get('name') == SEND_FILE_FULL_NAME
+                    and isinstance(pending.get('input'), dict) and 'path' in pending['input'])
+
+    def _resumed_tools(self, binding: Any, tools: list, input_data: RunAgentInput) -> list:
+        """The frontend tools a resumed run offers, from their saved or requested definitions.
+
+        The deferred send_file call the run replays still names its path, so
+        send_file keeps ``path`` even where this run cannot upload.
+        """
+        from ag_ui.core import Tool
+        restored = [Tool.model_validate(tool) for tool in tools]
+        if not self._replays_send_file_path(binding):
+            return restored
+        return [self._keep_send_file_path(tool, input_data) for tool in restored]
+
+    def _keep_send_file_path(self, tool: Any, input_data: RunAgentInput) -> Any:
+        """``tool`` with ``path`` kept, where it is OpenBot's send_file and this run would offer it without one.
+
+        The CLI checks a replayed call against the schema the run offers, so a
+        send_file deferred with a path must still accept one, even in a run that
+        carries no run assertion or has OpenBot off.
+        """
+        if (getattr(tool, 'name', None) != SEND_FILE_TOOL_NAME or not offers_file_id(tool)
+                or self._send_file_with_path(tool, input_data, log=False) is not None):
+            return tool
+        try:
+            return send_file_tool_def(tool)
+        except Exception:
+            logger.exception("Could not keep `path` in send_file for the replayed call")
+            return tool
+
+    @staticmethod
+    async def _send_file_refusal(file_sender: Optional[FileSender], recovery: Any, hook_input: dict,
+                                 *, tool_use_id: Optional[str] = None) -> Optional[dict]:
+        """A PreToolUse denial for a send_file call whose file could not be sent.
+
+        A resumed run replays the call that was deferred, which was prepared in
+        the run that made it, so the hook neither waits for nor refuses it
+        again. ``tool_use_id`` is the id the CLI passed beside the input, used
+        when the input carries none. A call naming a path that comes without
+        any id cannot be matched to its upload, so it is denied.
+        """
+        if file_sender is None or hook_input.get('hook_event_name') != 'PreToolUse' or hook_input.get('tool_name') != SEND_FILE_FULL_NAME:
+            return None
+        tool_use_id = hook_input.get('tool_use_id') or tool_use_id
+        pending = recovery.binding.pending if recovery is not None and recovery.binding else None
+        if tool_use_id and pending and pending.get('id') == tool_use_id:
+            return None
+        if not tool_use_id:
+            if not _names_a_path(hook_input.get('tool_input')):
+                return None
+            logger.warning("A send_file call naming a path came to the PreToolUse hook without a tool_use_id; "
+                           "it cannot be matched to its upload, so it is denied")
+            reason: Optional[str] = ("This send_file call came without a tool call id, so its file could not be "
+                                     "matched to an upload. Nothing was sent.")
+        else:
+            reason = await file_sender.refusal(tool_use_id)
+        if reason is None:
+            return None
+        return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny', 'permissionDecisionReason': reason}}
+
     @staticmethod
     def _apply_run_guidance(options: Any, guidance: str) -> None:
         """Add this run's guidance to the system prompt, rebuilt on every request.
@@ -1017,8 +1295,13 @@ class ClaudeAgentAdapter:
             options.system_prompt = written
         options.extra_args = {**(options.extra_args or {}), "system-prompt-snapshot": "off"}
 
-    def build_options(self, input_data: Optional[RunAgentInput] = None, thread_id: Optional[str] = None, profile_options=None, resolve_frontend_result=None) -> "ClaudeAgentOptions":
-        """Build ClaudeAgentOptions from base config + RunAgentInput."""
+    def build_options(self, input_data: Optional[RunAgentInput] = None, thread_id: Optional[str] = None, profile_options=None, resolve_frontend_result=None,
+                      unsupported_tools: list | None = None) -> "ClaudeAgentOptions":
+        """Build ClaudeAgentOptions from base config + RunAgentInput.
+
+        ``unsupported_tools``, when given, gets ``{"toolName", "reason"}`` for
+        each frontend tool that could not be offered to Claude.
+        """
         from claude_agent_sdk import ClaudeAgentOptions, create_sdk_mcp_server
         
         # Start with sensible defaults
@@ -1062,6 +1345,8 @@ class ClaudeAgentAdapter:
 
         # Text for a prompt file of the adapter's own, written at the end.
         prompt_file_text: Optional[str] = None
+        # Whether Claude is offered send_file with a path (set on the options).
+        send_file_path_offered = False
         # Append state and context to the system prompt (not the user message).
         if input_data:
             addendum = build_state_context_addendum(input_data)
@@ -1082,7 +1367,13 @@ class ClaudeAgentAdapter:
                 else:
                     merged_kwargs["system_prompt"] = f"{base}\n\n{addendum}" if base else addendum
                 logger.debug(f"Appended state/context ({len(addendum)} chars) to system_prompt")
-        
+
+        # OpenBot's attachment download, offered only when OpenBot is configured
+        # and this run carries its signed statement of the run.
+        openbot_run = self._openbot_run(input_data)
+        if openbot_run is not None and DOWNLOAD_FULL_NAME not in merged_kwargs.get("allowed_tools", []):
+            merged_kwargs["allowed_tools"] = [*merged_kwargs.get("allowed_tools", []), DOWNLOAD_FULL_NAME]
+
         # Ensure ag_ui tools are always allowed (frontend tools + state management)
         if input_data and (input_data.state is not None or input_data.tools):
             allowed_tools = merged_kwargs.get("allowed_tools", [])
@@ -1126,11 +1417,14 @@ class ClaudeAgentAdapter:
                 logger.debug(f"Building dynamic MCP server with {len(input_data.tools)} frontend tools")
                 
                 for tool_def in input_data.tools:
-                    try:
-                        claude_tool = convert_agui_tool_to_claude_sdk(tool_def, resolve_frontend_result)
+                    claude_tool, offers_path = self._convert_frontend_tool(tool_def, input_data, resolve_frontend_result,
+                                                                           unsupported_tools)
+                    if claude_tool is not None:
                         ag_ui_tools.append(claude_tool)
-                    except Exception as e:
-                        logger.warning(f"Failed to convert tool: {e}")
+                        send_file_path_offered = send_file_path_offered or offers_path
+
+            if openbot_run is not None:
+                ag_ui_tools.append(create_download_tool(*openbot_run, merged_kwargs.get("cwd")))
             
             # Add state management tool if state is provided
             if input_data.state is not None:
@@ -1191,10 +1485,35 @@ class ClaudeAgentAdapter:
             merged_kwargs["system_prompt"] = prompt_file
         logger.debug(f"Creating ClaudeAgentOptions with merged kwargs: {merged_kwargs}")
         try:
-            return ClaudeAgentOptions(**merged_kwargs)
+            options = ClaudeAgentOptions(**merged_kwargs)
         except BaseException:
             prompt_files.release_prompt(prompt_file)
             raise
+        setattr(options, _SEND_FILE_PATH_OFFERED, send_file_path_offered)
+        return options
+
+    def _convert_frontend_tool(self, tool_def: Any, input_data: RunAgentInput,
+                               resolve_frontend_result: Any, unsupported: list | None = None) -> tuple[Any, bool]:
+        """The tool Claude is offered for ``tool_def`` (None when it can't be), and whether it is send_file with a path.
+
+        OpenBot's send_file is offered a path too where the adapter can upload
+        the file (openbot_files). When that definition can't be converted,
+        send_file is offered exactly as OpenBot declares it.
+        """
+        name = getattr(tool_def, "name", None) if not isinstance(tool_def, dict) else tool_def.get("name")
+        with_path = self._send_file_with_path(tool_def, input_data)
+        if with_path is not None:
+            try:
+                return convert_agui_tool_to_claude_sdk(with_path, resolve_frontend_result), True
+            except Exception:
+                logger.exception("Could not offer %s with `path`; offering it unchanged", name)
+        try:
+            return convert_agui_tool_to_claude_sdk(tool_def, resolve_frontend_result), False
+        except Exception as error:
+            logger.exception("Failed to convert tool %s; Claude is not offered it", name)
+            if unsupported is not None:
+                unsupported.append({"toolName": name, "reason": str(error) or type(error).__name__})
+            return None, False
 
     async def _stream_claude_sdk(
         self,
@@ -1205,8 +1524,19 @@ class ClaudeAgentAdapter:
         frontend_tool_names: set[str],
         open_task_activities: Optional[dict] = None,
         abandoned_children: Optional[set[str]] = None,
+        file_sender: Optional[FileSender] = None,
     ) -> AsyncIterator[BaseEvent]:
         """Translate a Claude SDK message stream into AG-UI events.
+
+        ``file_sender`` is set when Claude is offered ``send_file`` with a
+        ``path``. Then every ``send_file`` call, with a path or not, is held
+        back, start and arguments (no live ``TOOL_CALL_ARGS``), until it is
+        whole and decided. A call naming a path is forwarded once its file is
+        uploaded, as OpenBot accepts it (``{"fileId": ...}``); any other call
+        is forwarded as Claude made it (an empty or null ``path`` dropped).
+        A refused call never reaches the client: no tool call events, no
+        snapshot entry, no ``claude:assistant_content`` block, and its denial
+        result is not shown (see ``openbot_files``).
 
         ``abandoned_children`` is the recovery run's live set of subagent child
         calls dropped at a turn end without a result. Child calls stream live;
@@ -1238,8 +1568,25 @@ class ClaudeAgentAdapter:
         current_tool_call_id: Optional[str] = None
         current_tool_call_name: Optional[str] = None
         current_tool_display_name: Optional[str] = None
+        # parent_tool_use_id of the current tool call's stream events.
+        current_tool_source: str | None = None
         accumulated_tool_json: str = ""
-        
+        # Whether the current tool call is a send_file call held back, start
+        # and arguments, until it is whole and its file is sent.
+        holding_send_file: bool = False
+        # Every send_file call held back and not yet shown or refused, by
+        # tool_use id. Another tool call can start before a held call's block
+        # stops (parallel Task subagents stream at once): the held call is set
+        # aside here, never dropped.
+        held_send_files: dict[str, _HeldSendFile] = {}
+        # A set-aside call already shown or refused whose own block has not
+        # stopped, by source: its remaining events are dropped, not taken as
+        # the current call's.
+        draining_send_files: dict[str | None, str] = {}
+        # What file_sender decided for each send_file call of a whole
+        # AssistantMessage: its forwarded arguments, or None when refused.
+        decided_send_files: Dict[str, Any] = {}
+
         # Track which tools we've already emitted START for (to avoid duplicates)
         processed_tool_ids: set = set()
 
@@ -1314,6 +1661,80 @@ class ClaudeAgentAdapter:
                         return
             run_messages.append(msg)
 
+        def upsert_assistant_message(msg):
+            """Upsert an assistant message as the client may see it: send_file
+            calls carry their forwarded arguments, refused ones are left out
+            (and a message left with nothing is removed)."""
+            shown = file_sender.rewrite_message(msg) if file_sender is not None else msg
+            if shown is not None:
+                upsert_message(shown)
+                return
+            msg_id = _get_msg_id(msg)
+            run_messages[:] = [m for m in run_messages if msg_id is None or _get_msg_id(m) != msg_id]
+
+        def send_file_args(call_id: str | None, raw: str) -> Any:
+            """A held send_file call's arguments as streamed."""
+            try:
+                return json.loads(fix_surrogates(raw or "{}"))
+            except (json.JSONDecodeError, ValueError) as error:
+                logger.warning("send_file %s arguments are not valid JSON: %s", call_id, error)
+                return UNREADABLE_ARGUMENTS
+
+        def held_send_file_args() -> Any:
+            """The current held send_file call's arguments as streamed."""
+            return send_file_args(current_tool_call_id, accumulated_tool_json)
+
+        def set_aside_for(source: str | None) -> str | None:
+            """The held send_file call set aside by another source's tool call that an event of ``source`` belongs to.
+
+            None when the event belongs to the current tool call (or to no tool call).
+            """
+            if current_tool_call_id is not None and current_tool_source == source:
+                return None
+            return next((call_id for call_id, held in reversed(held_send_files.items())
+                         if call_id != current_tool_call_id and held.open and held.source == source), None)
+
+        def drains(source: str | None) -> bool:
+            """Whether an event of ``source`` belongs to a set-aside call already let go of."""
+            return source in draining_send_files and not (
+                current_tool_call_id is not None and current_tool_source == source)
+
+        def release_held_send_file(call_id: str, forwarded: Any, *, stopped: bool = False) -> list:
+            """Let go of a held send_file call decided other than at its own content_block_stop.
+
+            Announced whole (start, arguments, end) when it was forwarded;
+            nothing is shown for a refused or undecided call.
+            """
+            nonlocal holding_send_file, current_tool_call_id, current_tool_call_name, current_tool_display_name, accumulated_tool_json
+            held, events = held_send_files.pop(call_id, None), []
+            if held is not None and held.open and not stopped:
+                draining_send_files[held.source] = call_id
+            if held is not None and forwarded is not None:
+                arguments = json.dumps(forwarded)
+                started_tool_calls.add(call_id)
+                events = [
+                    ToolCallStartEvent(type=EventType.TOOL_CALL_START, tool_call_id=call_id,
+                                       tool_call_name=held.display_name, parent_message_id=held.parent),
+                    ToolCallArgsEvent(type=EventType.TOOL_CALL_ARGS, tool_call_id=call_id, delta=fix_surrogates(arguments)),
+                    ToolCallEndEvent(type=EventType.TOOL_CALL_END, tool_call_id=call_id),
+                ]
+                if pending_msg is not None and pending_msg.get("id") == held.parent:
+                    pending_msg["tool_calls"].append(AguiToolCall(
+                        id=call_id, type="function",
+                        function=AguiFunctionCall(name=held.display_name, arguments=arguments)))
+            if call_id == current_tool_call_id:
+                holding_send_file = False
+                current_tool_call_id = current_tool_call_name = current_tool_display_name = None
+                accumulated_tool_json = ""
+            return events
+
+        async def release_set_aside(call_id: str) -> list:
+            """Decide a set-aside held call from its streamed arguments, now whole, and let go of it."""
+            if file_sender is None:
+                return release_held_send_file(call_id, None, stopped=True)
+            forwarded = await file_sender.prepare(call_id, send_file_args(call_id, held_send_files[call_id].json))
+            return release_held_send_file(call_id, forwarded, stopped=True)
+
         def flush_pending_msg():
             """Flush pendingMsg -> run_messages."""
             nonlocal pending_msg
@@ -1358,6 +1779,8 @@ class ClaudeAgentAdapter:
             if isinstance(message, StreamEvent):
                 event_data = message.event
                 event_type = event_data.get('type')
+                # None for the main agent; a subagent's events carry its Task call's id.
+                source = getattr(message, 'parent_tool_use_id', None)
                 
                 if event_type == 'message_start':
                     current_message_id = (event_data.get("message") or {}).get("id") or str(uuid.uuid4())
@@ -1401,8 +1824,18 @@ class ClaudeAgentAdapter:
                             accumulated_signature += sig
                     elif delta_type == 'input_json_delta':
                         partial_json = delta_data.get('partial_json', '')
-                        if partial_json and current_tool_call_id:
+                        set_aside = set_aside_for(source) if partial_json else None
+                        if set_aside is not None:
+                            held_send_files[set_aside].json += partial_json
+                        elif partial_json and drains(source):
+                            pass
+                        elif partial_json and current_tool_call_id and current_tool_source == source:
+                            # Another source's arguments (its own call already
+                            # replaced as current) are dropped, never taken as
+                            # the current call's.
                             accumulated_tool_json += partial_json
+                            if holding_send_file:
+                                continue
                             # Fix surrogates before Pydantic serialization.
                             # JS String.slice() splits emoji into surrogate
                             # pairs across chunks. Lone surrogates in a
@@ -1433,15 +1866,35 @@ class ClaudeAgentAdapter:
                             role="reasoning",
                         )
                     elif block_type == 'tool_use':
+                        if holding_send_file and current_tool_call_id:
+                            # A tool call starts before the held call's block
+                            # stops: set it aside. Its own later events still
+                            # reach it when they come from another source.
+                            held = held_send_files[current_tool_call_id]
+                            held.json, held.open = accumulated_tool_json, held.source != source
+                            set_aside_id = current_tool_call_id
+                            holding_send_file = False
+                            current_tool_call_id = current_tool_call_name = current_tool_display_name = None
+                            accumulated_tool_json = ""
+                            if set_aside_id in decided_send_files:
+                                for event in release_held_send_file(set_aside_id, decided_send_files[set_aside_id]):
+                                    yield event
                         current_tool_call_id = block_data.get('id')
                         current_tool_call_name = block_data.get('name', 'unknown')
+                        current_tool_source = source
                         accumulated_tool_json = ""
-                        
+                        holding_send_file = file_sender is not None and current_tool_call_name == SEND_FILE_FULL_NAME
+
                         if current_tool_call_id:
                             current_tool_display_name = strip_mcp_prefix(current_tool_call_name)
                             processed_tool_ids.add(current_tool_call_id)
+                            if holding_send_file:
+                                # Announced once its file is sent; a refused call never is.
+                                held_send_files[current_tool_call_id] = _HeldSendFile(
+                                    parent=current_message_id, display_name=current_tool_display_name, source=source)
+                                continue
                             started_tool_calls.add(current_tool_call_id)
-                            
+
                             yield ToolCallStartEvent(
                                 type=EventType.TOOL_CALL_START,
                                 tool_call_id=current_tool_call_id,
@@ -1450,6 +1903,15 @@ class ClaudeAgentAdapter:
                             )
                 
                 elif event_type == 'content_block_stop':
+                    set_aside = set_aside_for(source) if file_sender is not None else None
+                    if set_aside is not None:
+                        # The set-aside call's own block stopped: it is whole.
+                        for event in await release_set_aside(set_aside):
+                            yield event
+                        continue
+                    if drains(source):
+                        draining_send_files.pop(source)
+                        continue
                     if in_reasoning_block and reasoning_message_id:
                         in_reasoning_block = False
                         yield ReasoningMessageEndEvent(
@@ -1484,8 +1946,41 @@ class ClaudeAgentAdapter:
                         accumulated_signature = ""
                         reasoning_message_id = None
                     
+                    # Only the current tool call's own source can stop it:
+                    # another source's text or thinking block stopping says
+                    # nothing about it (parallel Task subagents stream at once).
+                    stops_current_tool = current_tool_call_id is not None and current_tool_source == source
+                    if stops_current_tool and current_tool_call_id and holding_send_file and file_sender is not None:
+                        holding_send_file = False
+                        held = held_send_files.pop(current_tool_call_id)
+                        model_args = held_send_file_args()
+                        forwarded = await file_sender.prepare(current_tool_call_id, model_args)
+                        if forwarded is None:
+                            # Refused: the run's hook answers Claude with the
+                            # reason, and the client never sees the call.
+                            current_tool_call_id = None
+                            current_tool_call_name = None
+                            current_tool_display_name = None
+                            accumulated_tool_json = ""
+                            continue
+                        if forwarded != model_args:
+                            accumulated_tool_json = json.dumps(forwarded)
+                        started_tool_calls.add(current_tool_call_id)
+                        yield ToolCallStartEvent(
+                            type=EventType.TOOL_CALL_START,
+                            tool_call_id=current_tool_call_id,
+                            tool_call_name=held.display_name,
+                            parent_message_id=held.parent,
+                        )
+                        if accumulated_tool_json:
+                            yield ToolCallArgsEvent(
+                                type=EventType.TOOL_CALL_ARGS,
+                                tool_call_id=current_tool_call_id,
+                                delta=fix_surrogates(accumulated_tool_json),
+                            )
+
                     # Close tool call if we were streaming one
-                    if current_tool_call_id:
+                    if stops_current_tool and current_tool_call_id:
                         # Check if this is the state management tool
                         if _is_state_management_tool(current_tool_call_name):
                             try:
@@ -1569,6 +2064,18 @@ class ClaudeAgentAdapter:
                         accumulated_tool_json = ""
                 
                 elif event_type == 'message_stop':
+                    draining_send_files.pop(source, None)
+                    if file_sender is not None:
+                        # A held call of this message whose content_block_stop
+                        # never came: the message is whole, so the call is too.
+                        for call_id in [call_id for call_id, held in held_send_files.items()
+                                        if held.source == source and call_id != current_tool_call_id]:
+                            for event in await release_set_aside(call_id):
+                                yield event
+                        if current_tool_call_id and holding_send_file and current_tool_source == source:
+                            for event in release_held_send_file(current_tool_call_id, await file_sender.prepare(
+                                    current_tool_call_id, held_send_file_args())):
+                                yield event
                     flush_pending_msg()
 
                     if current_message_id and has_streamed_text:
@@ -1593,19 +2100,38 @@ class ClaudeAgentAdapter:
                 # streaming loop and is already None here.
                 msg_id = getattr(message, "id", None) or current_message_id or last_streamed_message_id or getattr(message, "uuid", None) or str(uuid.uuid4())
                 if isinstance(message, AssistantMessage):
-                    yield CustomEvent(
-                        type=EventType.CUSTOM,
-                        name="claude:assistant_content",
-                        value=fix_surrogates_deep({"messageId": msg_id, "uuid": getattr(message, "uuid", None),
-                               "parentToolUseId": getattr(message, "parent_tool_use_id", None),
-                               "content": [{"type": {"TextBlock": "text", "ThinkingBlock": "thinking", "ToolUseBlock": "tool_use", "ToolResultBlock": "tool_result"}.get(type(b).__name__, type(b).__name__), **asdict(b)} if is_dataclass(b) else b for b in message.content]}),
-                    )
+                    if file_sender is not None:
+                        # Every send_file call in the message is decided here,
+                        # before anything of it reaches the client. The CLI may
+                        # send the whole message before the call's
+                        # content_block_stop (2.1.350 does; a turn with several
+                        # calls gets one AssistantMessage per block), so a
+                        # streamed call held back may still be undecided at
+                        # this point; deciding it twice answers the same.
+                        for block in message.content:
+                            if isinstance(block, ToolUseBlock) and block.name == SEND_FILE_FULL_NAME and block.id:
+                                decided_send_files[block.id] = await file_sender.prepare(block.id, block.input)
+                                if block.id in held_send_files and block.id != current_tool_call_id:
+                                    # Set aside by another tool call: shown now it is decided.
+                                    for event in release_held_send_file(block.id, decided_send_files[block.id]):
+                                        yield event
+                    content = [{"type": {"TextBlock": "text", "ThinkingBlock": "thinking", "ToolUseBlock": "tool_use", "ToolResultBlock": "tool_result"}.get(type(b).__name__, type(b).__name__), **asdict(b)} if is_dataclass(b) else b for b in message.content]
+                    shown_content = file_sender.rewrite_blocks(content) if file_sender is not None else content
+                    # A message that held only refused calls is not shown at all.
+                    if shown_content or not content:
+                        yield CustomEvent(
+                            type=EventType.CUSTOM,
+                            name="claude:assistant_content",
+                            value=fix_surrogates_deep({"messageId": msg_id, "uuid": getattr(message, "uuid", None),
+                                   "parentToolUseId": getattr(message, "parent_tool_use_id", None),
+                                   "content": shown_content}),
+                        )
                     if current_message_id is None and last_streamed_message_id is None:
                         unstreamed_fallback_ids.add(msg_id)
                     last_streamed_message_id = None
                     agui_msg = build_agui_assistant_message(message, msg_id)
                     if agui_msg:
-                        upsert_message(agui_msg)
+                        upsert_assistant_message(agui_msg)
 
                 # Process non-streamed blocks (fallback for tools not seen via stream events)
                 for block in getattr(message, 'content', []) or []:
@@ -1613,6 +2139,15 @@ class ClaudeAgentAdapter:
                         tool_id = getattr(block, 'id', None)
                         if tool_id and tool_id in processed_tool_ids:
                             continue
+                        if file_sender is not None and tool_id and getattr(block, 'name', None) == SEND_FILE_FULL_NAME:
+                            # Decided above; asked again, it answers the same.
+                            forwarded = await file_sender.prepare(tool_id, block.input)
+                            if forwarded is None:
+                                # Refused: the client never sees the call.
+                                processed_tool_ids.add(tool_id)
+                                continue
+                            if forwarded is not block.input:
+                                block = dataclasses.replace(block, input=forwarded)
                         updated_state, tool_events = await handle_tool_use_block(
                             block, message, thread_id, run_id, self._per_thread_state.get(thread_id),
                             open_task_activities,
@@ -1631,6 +2166,9 @@ class ClaudeAgentAdapter:
                     elif isinstance(block, ToolResultBlock):
                         tool_use_id = getattr(block, 'tool_use_id', None)
                         block_content = getattr(block, 'content', None)
+                        if file_sender is not None and file_sender.is_refused(tool_use_id):
+                            # The refusal of a send_file call the client never saw.
+                            continue
                         if tool_use_id in closed_child_calls:
                             logger.info('Ignoring a late result for subagent child tool call %s, already closed as not finished', tool_use_id)
                             continue
@@ -1707,7 +2245,19 @@ class ClaudeAgentAdapter:
         # Close any hanging events so the frontend doesn't get stuck
         # waiting for END events that will never arrive.
         # Handles: normal stream completion and halt/break cases.
-        if current_tool_call_id:
+        # A send_file call still held back was never announced. Its whole
+        # AssistantMessage came, but not its content_block_stop: once forwarded
+        # (its file uploaded), the client gets it whole. Otherwise there is
+        # nothing to close.
+        for call_id in list(held_send_files):
+            if call_id in decided_send_files:
+                logger.info("send_file %s: the stream ended before its content_block_stop", call_id)
+            else:
+                logger.warning("send_file %s: the stream ended before the call was whole; its file was neither "
+                               "sent nor shown to the client", call_id)
+            for event in release_held_send_file(call_id, decided_send_files.get(call_id)):
+                yield event
+        if current_tool_call_id and not holding_send_file:
             logger.debug(f"Cleanup: closing hanging TOOL_CALL_START for {current_tool_call_id}")
             yield ToolCallEndEvent(
                 type=EventType.TOOL_CALL_END,

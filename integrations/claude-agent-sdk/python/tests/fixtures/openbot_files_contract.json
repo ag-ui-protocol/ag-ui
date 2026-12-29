@@ -1,0 +1,338 @@
+{
+  "about": [
+    "OpenBot's file contract for a connected Bot's harness, as the Claude Agent SDK adapter uses it.",
+    "Mirrors OpenBot's agent file routes (POST and GET /api/agent-tools/files) and its send_file tool.",
+    "The sendFileTool schemas are the ones OpenBot builds: 'uploads' for a Bot holding its own callback token, 'contents' for every other Bot.",
+    "Status codes, codes, header names, body shapes and the problem fields are the contract; titles and detail texts are examples (the adapter shows whatever detail says).",
+    "problemCategories lists every category a problem may carry, as OpenBot's ProblemCategory type does; the titles and details here are the ones OpenBot answered when this file was last synced.",
+    "Change this file when OpenBot's contract changes; tests/test_openbot_files.py reads it."
+  ],
+  "baseUrl": {
+    "setting": "OPENBOT_URL",
+    "fallback": "OPENBOT_TOOL_URL",
+    "toolCallPath": "/api/agent-tools/call"
+  },
+  "headers": {
+    "agentToken": "x-openbot-agent-token",
+    "run": "x-openbot-run",
+    "fileName": "x-openbot-file-name"
+  },
+  "runAssertionProp": "openbotRun",
+  "problemCategories": [
+    "validation",
+    "auth",
+    "permission",
+    "not_found",
+    "conflict",
+    "rate_limit",
+    "internal",
+    "dependency"
+  ],
+  "upload": {
+    "method": "POST",
+    "path": "/api/agent-tools/files",
+    "fileNameEncoding": "percent-encoded, as encodeURIComponent or quote(name, safe='')",
+    "maxNameBytes": 255,
+    "contentTypeClaimsNothing": "application/octet-stream",
+    "idempotencyKey": false,
+    "success": {
+      "status": 201,
+      "headers": {
+        "content-type": "application/json",
+        "cache-control": "private, no-store"
+      },
+      "body": {
+        "fileId": "0b7c6a52-3f7e-4a52-9d0e-6a1f2b3c4d5e",
+        "name": "report.md",
+        "mimeType": "text/markdown",
+        "sizeBytes": 8
+      }
+    },
+    "problemContentType": "application/problem+json",
+    "refusals": [
+      {
+        "type": "https://open.bot/errors/validation-error",
+        "title": "Request validation failed.",
+        "status": 400,
+        "detail": "empty.txt is empty. Nothing was stored.",
+        "code": "VALIDATION_ERROR",
+        "category": "validation",
+        "retryable": false,
+        "requestId": "req_contract",
+        "traceId": "trace_contract"
+      },
+      {
+        "type": "https://open.bot/errors/agent-not-proved",
+        "title": "The Bot's callback token or its run could not be proved.",
+        "status": 401,
+        "detail": "Not authorised.",
+        "code": "AGENT_NOT_PROVED",
+        "category": "auth",
+        "retryable": false,
+        "requestId": "req_contract",
+        "traceId": "trace_contract"
+      },
+      {
+        "type": "https://open.bot/errors/permission-denied",
+        "title": "Permission denied.",
+        "status": 403,
+        "detail": "That token is not for this Bot.",
+        "code": "PERMISSION_DENIED",
+        "category": "permission",
+        "retryable": false,
+        "requestId": "req_contract",
+        "traceId": "trace_contract"
+      },
+      {
+        "type": "https://open.bot/errors/not-found",
+        "title": "Not found.",
+        "status": 404,
+        "detail": "Files can only be uploaded for a run in a conversation. Nothing was stored.",
+        "code": "NOT_FOUND",
+        "category": "not_found",
+        "retryable": false,
+        "requestId": "req_contract",
+        "traceId": "trace_contract"
+      },
+      {
+        "type": "https://open.bot/errors/conflict",
+        "title": "The request conflicts with the current state.",
+        "status": 409,
+        "detail": "You hold 32 uploaded files you haven't sent. Send them with send_file; one not sent is deleted after a day. Nothing was stored.",
+        "code": "CONFLICT",
+        "category": "conflict",
+        "retryable": false,
+        "requestId": "req_contract",
+        "traceId": "trace_contract"
+      },
+      {
+        "type": "https://open.bot/errors/payload-too-large",
+        "title": "The request is too large.",
+        "status": 413,
+        "detail": "big.txt is larger than the 1MB limit for files. Nothing was stored.",
+        "code": "PAYLOAD_TOO_LARGE",
+        "category": "validation",
+        "retryable": false,
+        "requestId": "req_contract",
+        "traceId": "trace_contract"
+      },
+      {
+        "type": "https://open.bot/errors/unsupported-media-type",
+        "title": "Unsupported media type.",
+        "status": 415,
+        "detail": "'logo.svg' can't be uploaded. A picture has to be PNG, JPEG, GIF or WebP. Nothing was stored.",
+        "code": "UNSUPPORTED_MEDIA_TYPE",
+        "category": "validation",
+        "retryable": false,
+        "requestId": "req_contract",
+        "traceId": "trace_contract"
+      },
+      {
+        "type": "https://open.bot/errors/service-unavailable",
+        "title": "A service OpenBot depends on is unavailable.",
+        "status": 503,
+        "detail": "Couldn't store that file. Try again in a moment.",
+        "code": "SERVICE_UNAVAILABLE",
+        "category": "dependency",
+        "retryable": true,
+        "requestId": "req_contract",
+        "traceId": "trace_contract"
+      }
+    ],
+    "tooLargeForAny": {
+      "why": "A declared Content-Length over the largest file the install takes. A caller that proved its token and run has its body read to the end first, up to readsUpToBytes, so a client that writes the whole body before it reads still gets this answer. A larger body, or any such body from a caller that proved nothing, is answered unread and the connection is closed.",
+      "readsUpToBytes": 134217728,
+      "problem": {
+        "type": "https://open.bot/errors/payload-too-large",
+        "title": "The request is too large.",
+        "status": 413,
+        "detail": "The file is larger than 8MB, the largest file OpenBot takes here. Nothing was stored.",
+        "code": "PAYLOAD_TOO_LARGE",
+        "category": "validation",
+        "retryable": false,
+        "requestId": "req_contract",
+        "traceId": "trace_contract"
+      }
+    }
+  },
+  "send": {
+    "tool": "send_file",
+    "arguments": {
+      "fileId": "0b7c6a52-3f7e-4a52-9d0e-6a1f2b3c4d5e"
+    },
+    "nameIgnoredWithFileId": true,
+    "unknownArgumentWithFileIdRefused": true,
+    "unknownArgumentWithContentDropped": true,
+    "contentWithFileIdRefused": "Give either the file's contents or the fileId of an uploaded file, not both. Nothing was sent.",
+    "nullIsAbsent": true,
+    "sent": {
+      "ok": true,
+      "file": {
+        "attachmentId": "0b7c6a52-3f7e-4a52-9d0e-6a1f2b3c4d5e",
+        "name": "report.md",
+        "mimeType": "text/markdown",
+        "sizeBytes": 8,
+        "url": "/api/attachments/0b7c6a52-3f7e-4a52-9d0e-6a1f2b3c4d5e"
+      }
+    },
+    "refused": {
+      "ok": false,
+      "refused": true,
+      "reason": "No uploaded file that hasn't been sent has that fileId in this conversation. Have it uploaded again. Nothing was sent."
+    }
+  },
+  "download": {
+    "method": "GET",
+    "path": "/api/agent-tools/files/{attachmentId}",
+    "attachmentId": "0b7c6a52-3f7e-4a52-9d0e-6a1f2b3c4d5e",
+    "contentLengthUpToBytes": 8388608,
+    "largerFiles": "chunked, without Content-Length; read to the end",
+    "success": {
+      "status": 200,
+      "headers": {
+        "content-type": "text/markdown",
+        "content-disposition": "attachment; filename=\"résumé \\\"v2\\\".md\"; filename*=UTF-8''r%C3%A9sum%C3%A9%20%22v2%22.md",
+        "x-content-type-options": "nosniff",
+        "cache-control": "private, no-store"
+      }
+    },
+    "head": {
+      "status": 405,
+      "allow": "GET"
+    },
+    "redirects": false,
+    "refusals": [
+      {
+        "type": "https://open.bot/errors/not-found",
+        "title": "Not found.",
+        "status": 404,
+        "detail": "No such file in this conversation.",
+        "code": "NOT_FOUND",
+        "category": "not_found",
+        "retryable": false,
+        "requestId": "req_contract",
+        "traceId": "trace_contract"
+      },
+      {
+        "type": "https://open.bot/errors/not-found",
+        "title": "Not found.",
+        "status": 404,
+        "detail": "That file is in the conversation, but OpenBot couldn't find its contents. Ask the person to attach it again.",
+        "code": "NOT_FOUND",
+        "category": "not_found",
+        "retryable": false,
+        "requestId": "req_contract",
+        "traceId": "trace_contract"
+      },
+      {
+        "type": "https://open.bot/errors/agent-not-proved",
+        "title": "The Bot's callback token or its run could not be proved.",
+        "status": 401,
+        "detail": "Not authorised.",
+        "code": "AGENT_NOT_PROVED",
+        "category": "auth",
+        "retryable": false,
+        "requestId": "req_contract",
+        "traceId": "trace_contract"
+      },
+      {
+        "type": "https://open.bot/errors/permission-denied",
+        "title": "Permission denied.",
+        "status": 403,
+        "detail": "Reading a conversation's files is not available during a check-in, which can only read what the person connected.",
+        "code": "PERMISSION_DENIED",
+        "category": "permission",
+        "retryable": false,
+        "requestId": "req_contract",
+        "traceId": "trace_contract"
+      },
+      {
+        "type": "https://open.bot/errors/service-unavailable",
+        "title": "A service OpenBot depends on is unavailable.",
+        "status": 503,
+        "detail": "Couldn't read that file. Try again in a moment.",
+        "code": "SERVICE_UNAVAILABLE",
+        "category": "dependency",
+        "retryable": true,
+        "requestId": "req_contract",
+        "traceId": "trace_contract"
+      }
+    ]
+  },
+  "sendFileTool": {
+    "uploads": {
+      "name": "send_file",
+      "description": "Send a file you made to the person, into this conversation, where they and everyone in it can open and download it. Give its name with its extension, such as report.md or chart.png, and its whole contents: the text itself for a text file (Markdown, plain text, CSV, JSON, HTML), or the bytes in base64 with encoding \"base64\" for anything else (a PDF, a picture, a spreadsheet, a slide deck). `content` is the file itself, never a path or file name: OpenBot can't read your machine. A file on your own machine that your harness uploaded to OpenBot goes by the fileId it was given: pass that fileId instead of its contents. It is sent under the name it was uploaded under, so a name given with it isn't used. The upload is your harness's to make, with a credential you don't hold, so never make the upload yourself. Contents written as text (encoding \"text\", the default) are refused under the name of a file that is never text, such as a picture OpenBot shows (PNG, JPEG, GIF or WebP), a PDF, an Office file (.docx, .xlsx or .pptx), a sound or video file, or a zip, and, under a name of no type OpenBot reads, when they are the base64 of such a file: send those with encoding \"base64\". A file uploaded as text is held to the same rule: text uploaded under such a name, or the base64 of such a file uploaded as text, is refused; have the file itself uploaded. Use this whenever you made a file for them anywhere OpenBot can't reach, such as on your own machine, or wrote one out yourself: the person can't open any path on your machine, so never tell them to pick a file up from one. For a file in your OpenBot computer's workspace, use computer_send_file with its path instead. You can send any file but these: an empty file; one over the size limit for its kind; a picture OpenBot can't show (AVIF, BMP, HEIC, HEIF, ICO, JPEG 2000, SVG or TIFF); a file named as a picture OpenBot shows (PNG, JPEG, GIF or WebP) or as a PDF that isn't one; and a file named .docx, .xlsx or .pptx that isn't really that Office file (an older .doc, .xls or .ppt renamed, which you send under its own extension instead) or that OpenBot can't open (one saved with a password or with macros, a template or a slide show, or one too large once unpacked). Any other image format, such as a Photoshop file or a JPEG XL picture, is sent as any other file is. OpenBot reads images (PNG, JPEG, GIF, WebP), PDFs, Word documents, Excel workbooks, PowerPoint presentations, and text, Markdown, CSV, JSON, HTML, diff, TSV, YAML, TOML, XML, SQL, Python, JavaScript, TypeScript, Go, Rust, Java, Ruby, C, C++, C#, PHP, shell script or CSS files, and any other file whose contents are text; any other file is delivered as a download for the person, and isn't read. You are told whether it arrived. It shows in the conversation as a card with its own Download button; to link it in your words, link the url the answer gives.",
+      "parameters": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "name": {
+            "description": "The file's name with its extension, such as report.md, notes.txt or chart.png.",
+            "type": "string"
+          },
+          "content": {
+            "description": "The whole file: the text itself, or for anything that isn't text, its bytes in base64 with encoding \"base64\". It is the file itself, never a path or file name. Leave out when you give fileId.",
+            "type": "string"
+          },
+          "encoding": {
+            "description": "\"text\" (the default) or \"base64\".",
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "text",
+                  "base64"
+                ]
+              },
+              {
+                "type": "string",
+                "maxLength": 0
+              }
+            ]
+          },
+          "fileId": {
+            "description": "Instead of content: the fileId of a file your harness uploaded to OpenBot. Its name is kept: a name given with it isn't used.",
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "contents": {
+      "name": "send_file",
+      "description": "Send a file you made to the person, into this conversation, where they and everyone in it can open and download it. Give its name with its extension, such as report.md or chart.png, and its whole contents: the text itself for a text file (Markdown, plain text, CSV, JSON, HTML), or the bytes in base64 with encoding \"base64\" for anything else (a PDF, a picture, a spreadsheet, a slide deck). `content` is the file itself, never a path or file name: OpenBot can't read your machine. Contents written as text (encoding \"text\", the default) are refused under the name of a file that is never text, such as a picture OpenBot shows (PNG, JPEG, GIF or WebP), a PDF, an Office file (.docx, .xlsx or .pptx), a sound or video file, or a zip, and, under a name of no type OpenBot reads, when they are the base64 of such a file: send those with encoding \"base64\". Use this whenever you made a file for them anywhere OpenBot can't reach, such as on your own machine, or wrote one out yourself: the person can't open any path on your machine, so never tell them to pick a file up from one. For a file in your OpenBot computer's workspace, use computer_send_file with its path instead. You can send any file but these: an empty file; one over the size limit for its kind; a picture OpenBot can't show (AVIF, BMP, HEIC, HEIF, ICO, JPEG 2000, SVG or TIFF); a file named as a picture OpenBot shows (PNG, JPEG, GIF or WebP) or as a PDF that isn't one; and a file named .docx, .xlsx or .pptx that isn't really that Office file (an older .doc, .xls or .ppt renamed, which you send under its own extension instead) or that OpenBot can't open (one saved with a password or with macros, a template or a slide show, or one too large once unpacked). Any other image format, such as a Photoshop file or a JPEG XL picture, is sent as any other file is. OpenBot reads images (PNG, JPEG, GIF, WebP), PDFs, Word documents, Excel workbooks, PowerPoint presentations, and text, Markdown, CSV, JSON, HTML, diff, TSV, YAML, TOML, XML, SQL, Python, JavaScript, TypeScript, Go, Rust, Java, Ruby, C, C++, C#, PHP, shell script or CSS files, and any other file whose contents are text; any other file is delivered as a download for the person, and isn't read. You are told whether it arrived. It shows in the conversation as a card with its own Download button; to link it in your words, link the url the answer gives.",
+      "parameters": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "name": {
+            "description": "The file's name with its extension, such as report.md, notes.txt or chart.png.",
+            "type": "string"
+          },
+          "content": {
+            "description": "The whole file: the text itself, or for anything that isn't text, its bytes in base64 with encoding \"base64\". It is the file itself, never a path or file name.",
+            "type": "string"
+          },
+          "encoding": {
+            "description": "\"text\" (the default) or \"base64\".",
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "text",
+                  "base64"
+                ]
+              },
+              {
+                "type": "string",
+                "maxLength": 0
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+}
