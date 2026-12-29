@@ -536,7 +536,7 @@ export class MCPMiddleware extends Middleware {
           cursor = page.nextCursor;
           if (cursor !== undefined) {
             if (seenCursors.has(cursor)) {
-              throw new Error(`tools/list returned the cursor ${JSON.stringify(cursor)} twice`);
+              throw new Error("tools/list returned a repeated cursor");
             }
             seenCursors.add(cursor);
           }

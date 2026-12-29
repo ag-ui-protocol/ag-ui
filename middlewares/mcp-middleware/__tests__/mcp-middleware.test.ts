@@ -286,12 +286,16 @@ describe("MCPMiddleware — tool injection", () => {
       tools: [{ name: "loop", inputSchema: {} }],
       nextCursor: "again",
     });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const names = await injectedNames(
       new MCPMiddleware([weatherServer()]),
       createRunAgentInput(),
     );
     expect(names).toEqual([]);
     expect(mockListTools).toHaveBeenCalledTimes(2);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect((error.mock.calls[0][1] as Error).message).not.toContain("again");
+    error.mockRestore();
   });
 
   it("skips a server whose tools/list keeps returning new cursors", async () => {
