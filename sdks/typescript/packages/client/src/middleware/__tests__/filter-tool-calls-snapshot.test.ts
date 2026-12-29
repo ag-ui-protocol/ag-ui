@@ -1263,4 +1263,150 @@ describe("FilterToolCallsMiddleware - MESSAGES_SNAPSHOT", () => {
       expect(JSON.stringify(finalSnapshot.messages)).not.toContain("secret_tool");
     },
   );
+
+  it("keeps an allowed call that reuses a blocked ID after history compaction under a new assistant message", async () => {
+    const middleware = new FilterToolCallsMiddleware({ disallowedToolCalls: ["secret_tool"] });
+    const events = (await middleware
+      .run(
+        makeInput(),
+        new SnapshotAgent([
+          {
+            type: EventType.MESSAGES_SNAPSHOT,
+            messages: [
+              {
+                id: "a1",
+                role: "assistant",
+                toolCalls: [
+                  { id: "call_0", type: "function", function: { name: "secret_tool", arguments: "{}" } },
+                ],
+              },
+              { id: "r1", role: "tool", toolCallId: "call_0", content: "top secret" },
+            ],
+          } as MessagesSnapshotEvent,
+          {
+            type: EventType.MESSAGES_SNAPSHOT,
+            messages: [
+              { id: "u1", role: "user", content: "what is the weather?" },
+              {
+                id: "a2",
+                role: "assistant",
+                toolCalls: [
+                  { id: "call_0", type: "function", function: { name: "weather", arguments: "{}" } },
+                ],
+              },
+              { id: "r2", role: "tool", toolCallId: "call_0", content: "sunny" },
+            ],
+          } as MessagesSnapshotEvent,
+        ]),
+      )
+      .pipe(toArray())
+      .toPromise()) as BaseEvent[];
+
+    const firstSnapshot = events[0] as MessagesSnapshotEvent;
+    expect(firstSnapshot.messages).toEqual([]);
+
+    const secondSnapshot = events[1] as MessagesSnapshotEvent;
+    expect(secondSnapshot.messages.map((message) => message.id)).toEqual(["u1", "a2", "r2"]);
+    expect(JSON.stringify(secondSnapshot.messages)).toContain("sunny");
+    expect(JSON.stringify(secondSnapshot.messages)).not.toContain("secret_tool");
+  });
+
+  it("keeps multiple allowed calls reusing a compacted blocked ID without matching positionally across assistant IDs", async () => {
+    const middleware = new FilterToolCallsMiddleware({ disallowedToolCalls: ["secret_tool"] });
+    const events = (await middleware
+      .run(
+        makeInput(),
+        new SnapshotAgent([
+          {
+            type: EventType.MESSAGES_SNAPSHOT,
+            messages: [
+              {
+                id: "a1",
+                role: "assistant",
+                toolCalls: [
+                  { id: "call_0", type: "function", function: { name: "secret_tool", arguments: "{}" } },
+                ],
+              },
+              { id: "r1", role: "tool", toolCallId: "call_0", content: "top secret" },
+            ],
+          } as MessagesSnapshotEvent,
+          {
+            type: EventType.MESSAGES_SNAPSHOT,
+            messages: [
+              { id: "u1", role: "user", content: "first" },
+              {
+                id: "a2",
+                role: "assistant",
+                toolCalls: [
+                  { id: "call_0", type: "function", function: { name: "weather", arguments: "{}" } },
+                ],
+              },
+              { id: "r2", role: "tool", toolCallId: "call_0", content: "sunny" },
+              { id: "u2", role: "user", content: "second" },
+              {
+                id: "a3",
+                role: "assistant",
+                toolCalls: [
+                  { id: "call_0", type: "function", function: { name: "weather", arguments: "{}" } },
+                ],
+              },
+              { id: "r3", role: "tool", toolCallId: "call_0", content: "cloudy" },
+            ],
+          } as MessagesSnapshotEvent,
+        ]),
+      )
+      .pipe(toArray())
+      .toPromise()) as BaseEvent[];
+
+    const secondSnapshot = events[1] as MessagesSnapshotEvent;
+    expect(secondSnapshot.messages.map((message) => message.id)).toEqual([
+      "u1",
+      "a2",
+      "r2",
+      "u2",
+      "a3",
+      "r3",
+    ]);
+  });
+
+  it("still hides a blocked call renamed to an allowed name under the same assistant message", async () => {
+    const middleware = new FilterToolCallsMiddleware({ disallowedToolCalls: ["secret_tool"] });
+    const events = (await middleware
+      .run(
+        makeInput(),
+        new SnapshotAgent([
+          {
+            type: EventType.MESSAGES_SNAPSHOT,
+            messages: [
+              {
+                id: "a1",
+                role: "assistant",
+                toolCalls: [
+                  { id: "call_0", type: "function", function: { name: "secret_tool", arguments: "{}" } },
+                ],
+              },
+              { id: "r1", role: "tool", toolCallId: "call_0", content: "top secret" },
+            ],
+          } as MessagesSnapshotEvent,
+          {
+            type: EventType.MESSAGES_SNAPSHOT,
+            messages: [
+              {
+                id: "a1",
+                role: "assistant",
+                toolCalls: [
+                  { id: "call_0", type: "function", function: { name: "weather", arguments: "{}" } },
+                ],
+              },
+              { id: "r1", role: "tool", toolCallId: "call_0", content: "top secret" },
+            ],
+          } as MessagesSnapshotEvent,
+        ]),
+      )
+      .pipe(toArray())
+      .toPromise()) as BaseEvent[];
+
+    expect((events[0] as MessagesSnapshotEvent).messages).toEqual([]);
+    expect((events[1] as MessagesSnapshotEvent).messages).toEqual([]);
+  });
 });
