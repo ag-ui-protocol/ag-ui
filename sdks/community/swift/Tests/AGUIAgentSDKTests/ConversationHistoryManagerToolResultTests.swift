@@ -58,6 +58,41 @@ final class ConversationHistoryManagerToolResultTests: XCTestCase {
         XCTAssertEqual(results, ["m0"])
     }
 
+    func test_beginTurn_answersOpenCalls_andALaterServerResultReplacesTheAnswer() async throws {
+        let manager = ConversationHistoryManager()
+        let other = ToolCall(id: "c2", function: FunctionCall(name: "lookup", arguments: "{}"))
+        await manager.append(message: AssistantMessage(id: "a1", toolCalls: [call, other]), to: "t1")
+        await manager.append(message: ToolMessage(id: "m1", content: "ok", toolCallId: "c1"), to: "t1")
+
+        let turn = await manager.beginTurn(
+            UserMessage(id: "u2", content: "Next"), systemMessage: nil, in: "t1", maxLength: 0
+        )
+
+        XCTAssertEqual(turn.messages.map(\.role), [.assistant, .tool, .tool, .user])
+        let answer = try XCTUnwrap(turn.messages[2] as? ToolMessage)
+        XCTAssertEqual(answer.toolCallId, "c2")
+        XCTAssertNotNil(answer.error)
+
+        await manager.insertToolResult(ToolMessage(id: "m2", content: "found", toolCallId: "c2"), to: "t1")
+
+        let history = await manager.history(for: "t1")
+        XCTAssertEqual(history.map(\.id), ["a1", "m1", "m2", "u2"])
+    }
+
+    func test_beginTurn_answersEachUseOfAReusedCallId() async {
+        let manager = ConversationHistoryManager()
+        await manager.append(message: AssistantMessage(id: "a1", toolCalls: [call]), to: "t1")
+        await manager.append(message: AssistantMessage(id: "a2", toolCalls: [call]), to: "t1")
+        await manager.append(message: ToolMessage(id: "m2", content: "ok", toolCallId: "c1"), to: "t1")
+
+        let turn = await manager.beginTurn(
+            UserMessage(id: "u2", content: "Next"), systemMessage: nil, in: "t1", maxLength: 0
+        )
+
+        XCTAssertEqual(turn.messages.map(\.role), [.assistant, .tool, .assistant, .tool, .user])
+        XCTAssertEqual(turn.messages[3].id, "m2")
+    }
+
     // MARK: - Trimming
 
     func test_trim_neverSplitsACallFromItsResults_andKeepsTheSystemPrompt() async {

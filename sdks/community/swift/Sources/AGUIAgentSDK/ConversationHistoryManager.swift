@@ -48,6 +48,8 @@ actor ConversationHistoryManager {
     private var threadClears: [String: Int] = [:]
     private var allClears = 0
 
+    private static let unansweredError = "The conversation continued before this call got a result."
+
     /// Creates a new conversation history manager.
     public init() {}
 
@@ -75,8 +77,8 @@ actor ConversationHistoryManager {
         allClears + threadClears[threadId, default: 0]
     }
 
-    /// Starts a turn: adds the user message (after `systemMessage` when the thread is empty) and
-    /// trims to `maxLength` when it is above zero.
+    /// Starts a turn: answers open calls with an error, adds the user message (after
+    /// `systemMessage` when the thread is empty) and trims to `maxLength` when it is above zero.
     ///
     /// All of it happens in one step with reading the generation, so a clear comes either
     /// before the whole turn or after it, and then the returned generation is out of date.
@@ -88,6 +90,7 @@ actor ConversationHistoryManager {
         in threadId: String,
         maxLength: Int
     ) -> (messages: [any Message], generation: Int) {
+        answerOpenCalls(in: threadId)
         if history(for: threadId).isEmpty, let systemMessage {
             append(message: systemMessage, to: threadId)
         }
@@ -99,8 +102,8 @@ actor ConversationHistoryManager {
     }
 
     /// Prepares the messages of a follow-up run that answers the calls `callIds`: checks the
-    /// generation, trims to `maxLength` when it is above zero (keeping those exchanges), and
-    /// reads the history, in one step.
+    /// generation, answers the other open calls with an error, trims to `maxLength` when it is
+    /// above zero (keeping those exchanges), and reads the history, in one step.
     ///
     /// - Returns: The messages to send, or `nil` when the thread was cleared since or no longer
     ///   holds each of the calls with its result.
@@ -111,6 +114,7 @@ actor ConversationHistoryManager {
         generation: Int
     ) -> [any Message]? {
         guard isCurrent(generation, threadId) else { return nil }
+        answerOpenCalls(in: threadId)
         if maxLength > 0 {
             trim(threadId: threadId, maxLength: maxLength, keeping: callIds)
         }
@@ -229,7 +233,8 @@ actor ConversationHistoryManager {
     /// immediately followed by its results — the order LLM providers expect.
     /// Drops the result when no message in the thread made the call (for example, the
     /// thread was cleared while the tool ran): a result without its call is invalid history.
-    /// Also drops it when the call already has a result (for example, from a messages snapshot).
+    /// Also drops it when the call already has a result (for example, from a messages snapshot),
+    /// unless that result is the error an open call was answered with: it takes its place then.
     ///
     /// - Parameters:
     ///   - toolMessage: The tool result to record
@@ -243,12 +248,40 @@ actor ConversationHistoryManager {
         guard let callIndex = lastIndex(ofCall: toolMessage.toolCallId, in: messages) else {
             return false
         }
-        guard firstIndex(ofAnswerTo: toolMessage.toolCallId, after: callIndex, in: messages) == nil else {
-            return false
+        if let answerIndex = firstIndex(ofAnswerTo: toolMessage.toolCallId, after: callIndex, in: messages) {
+            guard isUnansweredError(messages[answerIndex]) else { return false }
+            messages[answerIndex] = toolMessage
+        } else {
+            messages.insert(toolMessage, at: endOfResults(after: callIndex, in: messages))
         }
-        messages.insert(toolMessage, at: endOfResults(after: callIndex, in: messages))
         threadHistories[threadId] = messages
         return true
+    }
+
+    private func answerOpenCalls(in threadId: String) {
+        guard var messages = threadHistories[threadId] else { return }
+        var answered: Set<String> = []
+        for index in messages.indices.reversed() {
+            if let result = messages[index] as? ToolMessage {
+                answered.insert(result.toolCallId)
+            }
+            guard let calls = (messages[index] as? AssistantMessage)?.toolCalls else { continue }
+            let open = calls.filter { answered.remove($0.id) == nil }
+            let answers = open.map {
+                ToolMessage(
+                    id: "msg_\(UUID().uuidString)",
+                    content: Self.unansweredError,
+                    toolCallId: $0.id,
+                    error: Self.unansweredError
+                )
+            }
+            messages.insert(contentsOf: answers, at: endOfResults(after: index, in: messages))
+        }
+        threadHistories[threadId] = messages
+    }
+
+    private func isUnansweredError(_ message: any Message) -> Bool {
+        (message as? ToolMessage)?.error == Self.unansweredError
     }
 
     private func lastIndex(ofCall callId: String, in messages: [any Message]) -> Int? {

@@ -152,6 +152,22 @@ private actor RecordingChartTool: ToolExecutor {
     }
 }
 
+private actor HeldChartTool: ToolExecutor {
+    let tool = Tool(name: "barChart", description: "Shows a bar chart", parameters: Data("{}".utf8))
+    private var isReleased = false
+
+    func release() {
+        isReleased = true
+    }
+
+    func execute(context _: ToolExecutionContext) async throws -> ToolExecutionResult {
+        for _ in 0 ..< 5000 where !isReleased {
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        return .success(content: "drawn")
+    }
+}
+
 // MARK: - StatefulAgUiAgentToolTests
 
 final class StatefulAgUiAgentToolTests: XCTestCase {
@@ -1264,5 +1280,91 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
             let inputs = await transport.inputs
             XCTAssertEqual(inputs.count, 1)
         }
+    }
+
+    // MARK: - Failed and unanswered calls
+
+    func test_nextMessage_answersACallWithNoLocalTool_withAnError() async throws {
+        for hasRegistry in [true, false] {
+            let (agent, transport) = try await makeAgent(
+                scripts: [
+                    run("r1", toolCall("s1", "lookup", args: "{}", parent: "a1") + text("a2", "Hm.")),
+                    run("r2", []),
+                ],
+                configure: { if !hasRegistry { $0.toolRegistry = nil } }
+            )
+
+            try await drain(agent.chat(message: "Look", threadId: "t1"))
+            try await drain(agent.chat(message: "Next", threadId: "t1"))
+            try await drain(agent.chat(message: "Again", threadId: "t1"))
+
+            let inputs = await transport.inputs
+            XCTAssertEqual(inputs.count, 3)
+            let messages = inputs[1].messages
+            XCTAssertEqual(messages.map(\.role), [.user, .assistant, .tool, .assistant, .user])
+            let result = try XCTUnwrap(messages[2] as? ToolMessage)
+            XCTAssertEqual(result.toolCallId, "s1")
+            XCTAssertFalse(try XCTUnwrap(result.error).isEmpty)
+            XCTAssertEqual(inputs[2].messages.compactMap { ($0 as? ToolMessage)?.id }, [result.id])
+            let history = await agent.history(for: "t1")
+            XCTAssertEqual(history.compactMap { $0 as? ToolMessage }, [result])
+        }
+    }
+
+    func test_followUpRun_answersACallWithNoLocalTool_withAnError() async throws {
+        let (agent, transport) = try await makeAgent(
+            scripts: [
+                run("r1", toolCall("c1", "barChart", args: chartArgs, parent: "a1")
+                    + toolCall("s1", "lookup", args: "{}", parent: "a1")),
+                run("r2", []),
+            ],
+            configure: { $0.maxHistoryLength = 2 }
+        )
+
+        try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 2)
+        let results = try XCTUnwrap(inputs.last).messages.compactMap { $0 as? ToolMessage }
+        XCTAssertEqual(results.map(\.toolCallId), ["c1", "s1"])
+        XCTAssertNil(results.first?.error)
+        XCTAssertNotNil(results.last?.error)
+    }
+
+    func test_messageSentWhileAToolRuns_answersItsCall_andTheResultReplacesThatAnswer() async throws {
+        let tool = HeldChartTool()
+        let registry = DefaultToolRegistry()
+        try await registry.register(executor: tool)
+        let (agent, transport) = try await makeAgent(
+            scripts: [
+                run("r1", toolCall("c1", "barChart", args: chartArgs, parent: "a1") + text("a2", "Drawing.")),
+                run("r2", []),
+            ],
+            configure: {
+                $0.toolRegistry = registry
+                $0.toolResultMode = .recordOnly
+            }
+        )
+        let first = try await agent.chat(message: "Chart", threadId: "t1")
+        let reading = Task { for try await _ in first {} }
+        for _ in 0 ..< 1000 where await agent.history(for: "t1").count < 3 {
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+
+        try await drain(agent.chat(message: "Next", threadId: "t1"))
+
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 2)
+        let pending = inputs[1].messages.compactMap { $0 as? ToolMessage }
+        XCTAssertEqual(pending.map(\.toolCallId), ["c1"])
+        XCTAssertNotNil(pending.first?.error)
+
+        await tool.release()
+        try await reading.value
+
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool, .assistant, .user])
+        XCTAssertEqual((history[2] as? ToolMessage)?.content, "drawn")
+        XCTAssertNil((history[2] as? ToolMessage)?.error)
     }
 }
