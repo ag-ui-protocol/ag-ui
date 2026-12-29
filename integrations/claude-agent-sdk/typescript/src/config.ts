@@ -35,12 +35,39 @@ export const ALLOWED_FORWARDED_PROPS = new Set<string>([
   "betas", // Beta feature flags
 ]);
 
+/**
+ * forwardedProps keys with this prefix are host metadata (OpenBot sends
+ * openbotRun, openbotBotId, openbotThreadId, ... on every run). They are never
+ * applied to Claude options and are dropped without a warning.
+ */
+export const HOST_METADATA_FORWARDED_PROP_PREFIX = "openbot";
+
+/** The largest `queryTimeoutMs`: the largest delay `setTimeout` honours. */
+const MAX_QUERY_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * Validate `queryTimeoutMs`: `undefined`, `null` or `0` mean no timeout;
+ * anything else must be a finite number of ms from 0 to 2147483647 (a larger
+ * delay would make `setTimeout` fire after 1 ms). Throws on a bad value.
+ */
+export function validateQueryTimeoutMs(ms: unknown): void {
+  if (ms === undefined || ms === null) return;
+  if (
+    typeof ms !== "number" ||
+    !Number.isFinite(ms) ||
+    ms < 0 ||
+    ms > MAX_QUERY_TIMEOUT_MS
+  )
+    throw new Error(
+      `queryTimeoutMs must be undefined, null, 0 (no timeout) or a number of milliseconds up to ${MAX_QUERY_TIMEOUT_MS}; got ${String(ms)}`,
+    );
+}
+
 /** Special tool name for state management */
 export const STATE_MANAGEMENT_TOOL_NAME = "ag_ui_update_state";
 
 /** Full prefixed name as it appears from Claude SDK */
-export const STATE_MANAGEMENT_TOOL_FULL_NAME =
-  "mcp__ag_ui__ag_ui_update_state";
+export const STATE_MANAGEMENT_TOOL_FULL_NAME = "mcp__ag_ui__ag_ui_update_state";
 
 /** MCP server name for dynamic AG-UI tools */
 export const AG_UI_MCP_SERVER_NAME = "ag_ui";

@@ -5,6 +5,7 @@ import {
   type BaseEvent,
   type Message,
   type RunAgentInput,
+  type RunFinishedEvent,
   type Tool,
   type ToolCall,
   type ToolCallResultEvent,
@@ -205,7 +206,7 @@ interface ListedTool {
  * them into the agent run (namespaced as `mcp__{server}__{tool}`), and
  * executes the resulting MCP tool calls server-side.
  *
- * Loop, on each agent `RUN_FINISHED`:
+ * Loop, on each agent `RUN_FINISHED` with a success (or omitted) outcome:
  *   - Find open tool calls (assistant calls without a result message).
  *   - Of those, execute the ones that target our injected MCP tools and emit
  *     a `TOOL_CALL_RESULT` for each.
@@ -335,6 +336,16 @@ export class MCPMiddleware extends Middleware {
         // The run errored — do not execute tools or loop; the RUN_ERROR has
         // already been forwarded. There's no RUN_FINISHED to flush.
         if (errored) {
+          subscriber.complete();
+          return;
+        }
+
+        // Only a run that finished successfully (an omitted outcome means
+        // success) hands its open calls to us. After an interrupt they wait
+        // for the user's answer; a cancelled or cut-off run executes nothing.
+        const outcome = (bufferedRunFinished as RunFinishedEvent | null)?.outcome;
+        if (!bufferedRunFinished || (outcome && outcome.type !== "success")) {
+          if (bufferedRunFinished) subscriber.next(bufferedRunFinished);
           subscriber.complete();
           return;
         }
