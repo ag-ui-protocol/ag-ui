@@ -1035,6 +1035,45 @@ final class ToolExecutionManagerTests: XCTestCase {
                        "Healthy tool was blocked by fragile tool's circuit breaker (shared state)")
     }
 
+    // MARK: - Feature: Failed calls
+
+    func test_failedCalls_areAnsweredWithTheirErrorSet() async throws {
+        let registry = DefaultToolRegistry()
+        let failing = CapturingToolExecutor(name: "failing")
+        await failing.setResult(.failure(message: "No data"))
+        let throwing = CapturingToolExecutor(name: "throwing")
+        await throwing.setError(ToolExecutionError.validationFailed(message: "bad args"))
+        let healthy = CapturingToolExecutor(name: "healthy")
+        await healthy.setResult(.success(message: "ok"))
+        for executor in [failing, throwing, healthy] {
+            try await registry.register(executor: executor)
+        }
+        let handler = CapturingResponseHandler()
+        let manager = ToolExecutionManager(
+            toolRegistry: registry,
+            responseHandler: handler,
+            errorHandlerConfig: ToolErrorConfig(
+                maxRetryAttempts: 0,
+                circuitBreaker: CircuitBreakerConfig(failureThreshold: 1, recoveryTimeoutSeconds: 3600)
+            )
+        )
+
+        for (id, name) in [("c1", "failing"), ("c2", "throwing"), ("c3", "throwing"), ("c4", "healthy")] {
+            try await drain(
+                await manager.processEventStream(
+                    makeStream(toolCallEvents(id: id, name: name)), threadId: nil, runId: nil
+                )
+            )
+        }
+
+        let messages = await handler.sentMessages
+        XCTAssertEqual(messages.map(\.toolCallId), ["c1", "c2", "c3", "c4"])
+        XCTAssertEqual(messages[0].error, "No data")
+        XCTAssertTrue(messages[1].error?.contains("bad args") ?? false, "Got \(messages[1].error ?? "nil")")
+        XCTAssertEqual(messages[2].error, "Tool 'throwing' is temporarily unavailable")
+        XCTAssertNil(messages[3].error)
+    }
+
     // MARK: - Feature: Calls the server answered
 
     func test_callAnsweredByTheServer_isNotExecuted_evenWhenReopened() async throws {

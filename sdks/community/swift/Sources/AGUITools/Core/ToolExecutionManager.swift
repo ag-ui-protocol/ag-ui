@@ -205,7 +205,8 @@ public actor ToolExecutionManager {
                 let toolMessage = ToolMessage(
                     id: "msg_\(UUID().uuidString)",
                     content: result.responseContent,
-                    toolCallId: toolCallId
+                    toolCallId: toolCallId,
+                    error: result.success ? nil : (result.message ?? result.responseContent)
                 )
                 // Issue 26: surface delivery failures instead of silently discarding them.
                 do {
@@ -233,7 +234,8 @@ public actor ToolExecutionManager {
                     let errorMessage = ToolMessage(
                         id: "msg_\(UUID().uuidString)",
                         content: "Error: \(message)",
-                        toolCallId: toolCallId
+                        toolCallId: toolCallId,
+                        error: message
                     )
                     do {
                         try await responseHandler.sendToolResponse(errorMessage, threadId: threadId, runId: runId)
@@ -249,10 +251,12 @@ public actor ToolExecutionManager {
 
                 case .circuitOpen:
                     let circuitError = "Circuit breaker open"
+                    let unavailable = "Tool '\(toolName)' is temporarily unavailable"
                     let errorMessage = ToolMessage(
                         id: "msg_\(UUID().uuidString)",
-                        content: "Error: Tool '\(toolName)' is temporarily unavailable",
-                        toolCallId: toolCallId
+                        content: "Error: \(unavailable)",
+                        toolCallId: toolCallId,
+                        error: unavailable
                     )
                     do {
                         try await responseHandler.sendToolResponse(errorMessage, threadId: threadId, runId: runId)

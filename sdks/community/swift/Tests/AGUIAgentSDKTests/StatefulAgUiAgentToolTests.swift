@@ -1284,6 +1284,22 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
 
     // MARK: - Failed and unanswered calls
 
+    func test_failedTool_isSentBackWithItsError() async throws {
+        let (agent, transport) = try await makeAgent(
+            scripts: [run("r1", toolCall("c1", "barChart", args: chartArgs)), run("r2", [])],
+            tool: RecordingChartTool(result: .failure(message: "No data"))
+        )
+
+        try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 2)
+        let result = try XCTUnwrap(inputs.last?.messages.last as? ToolMessage)
+        XCTAssertEqual(result.toolCallId, "c1")
+        XCTAssertEqual(result.content, "No data")
+        XCTAssertEqual(result.error, "No data")
+    }
+
     func test_nextMessage_answersACallWithNoLocalTool_withAnError() async throws {
         for hasRegistry in [true, false] {
             let (agent, transport) = try await makeAgent(
