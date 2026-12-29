@@ -559,7 +559,7 @@ public final class StatefulAgUiAgent: Sendable {
                     content: result.content,
                     toolCallId: result.toolCallId
                 )
-                await self.historyManager.append(message: toolMessage, to: threadId, generation: generation)
+                await self.historyManager.insertToolResult(toolMessage, to: threadId, generation: generation)
 
             // MARK: State events
 

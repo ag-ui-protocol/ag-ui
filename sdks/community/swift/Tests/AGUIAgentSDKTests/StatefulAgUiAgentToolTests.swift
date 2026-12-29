@@ -264,6 +264,30 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual((history[2] as? ToolMessage)?.content, #"{"total":3}"#)
     }
 
+    func test_mixedCalls_keepServerResultWithItsParent() async throws {
+        let events = toolCall("b", "aggregate", args: "{}", parent: "a1")
+            + toolCall("c", "barChart", args: chartArgs, parent: "a2")
+            + [ToolCallResultEvent(messageId: "m1", toolCallId: "b", content: "3")]
+
+        for limit in [0, 2] {
+            let (agent, transport) = try await makeAgent(
+                scripts: [run("r1", events), run("r2", [])],
+                configure: { $0.maxHistoryLength = limit }
+            )
+            try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+            let inputs = await transport.inputs
+            XCTAssertEqual(inputs.count, 2)
+            let messages = try XCTUnwrap(inputs.last).messages
+            let order = messages.compactMap { message in
+                (message as? AssistantMessage)?.toolCalls?.first.map { "call-\($0.id)" }
+                    ?? (message as? ToolMessage).map { "result-\($0.toolCallId)" }
+            }
+            let expected = limit == 0 ? ["call-b", "result-b", "call-c", "result-c"] : ["call-c", "result-c"]
+            XCTAssertEqual(order, expected, "maxHistoryLength = \(limit)")
+        }
+    }
+
     func test_textStreamingAcrossABackendResult_isRecordedInFull() async throws {
         // Given: text a1 is streaming when the server answers its own tool call
         let events: [any AGUIEvent] = [
