@@ -293,7 +293,7 @@ class ClaudeAgentAdapter:
         self._per_thread_state: Dict[str, Any] = {}  # thread_id -> current state
         # thread_id -> the running run's send_file handler; interrupt() closes it,
         # since the run's own cleanup cannot run while its stream awaits an upload.
-        self._file_senders: Dict[str, FileSender] = {}
+        self._file_senders: dict[str, FileSender] = {}
         # Per-RUN result keyed by (thread_id, run_id). ``RUN_FINISHED.result`` is
         # per-run by definition, so it must not share a per-thread slot that a
         # concurrent/serialized peer run could clobber.
