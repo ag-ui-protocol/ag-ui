@@ -13,13 +13,16 @@ import kotlinx.serialization.json.JsonObject
  * the wrapped collections compare their entries with the iterative
  * [jsonElementsEqual], so no level of the comparison recurses, while reads,
  * iteration and serialization are unchanged. Primitives and JsonNull are
- * returned as-is (their == never recurses). The wrapper delegates to the
- * document itself (a JsonObject is a Map, a JsonArray is a List), so the
- * wrapped document keeps exactly the same entries.
+ * returned as-is (their == never recurses). The wrapper delegates to a
+ * shallow copy of the root entries/elements, so the wrapped document keeps
+ * exactly the same entries while re-wrapping an already published document
+ * (for example restoring a previous state) never stacks another delegate
+ * layer: lookups stay one level deep no matter how often a state is
+ * restored.
  */
 internal fun JsonElement.withIterativeEquality(): JsonElement = when (this) {
-    is JsonObject -> JsonObject(IterativeEqualityMap(this))
-    is JsonArray -> JsonArray(IterativeEqualityList(this))
+    is JsonObject -> JsonObject(IterativeEqualityMap(LinkedHashMap(this)))
+    is JsonArray -> JsonArray(IterativeEqualityList(ArrayList(this)))
     else -> this
 }
 
@@ -37,8 +40,16 @@ private class IterativeEqualityMap(
         if (other.size != delegate.size) return false
         for ((key, value) in delegate) {
             if (!other.containsKey(key)) return false
-            val otherValue = other[key] as? JsonElement ?: return false
-            if (!jsonElementsEqual(value, otherValue)) return false
+            val otherValue = other[key]
+            // JSON pairs compare iteratively; a plain Kotlin collection on
+            // the other side keeps ordinary Map/List equality, so == stays
+            // symmetric with ordinary collections.
+            val equal = if (otherValue is JsonElement) {
+                jsonElementsEqual(value, otherValue)
+            } else {
+                value == otherValue
+            }
+            if (!equal) return false
         }
         return true
     }
@@ -60,8 +71,13 @@ private class IterativeEqualityList(
         if (other !is List<*>) return false
         if (other.size != delegate.size) return false
         for (index in delegate.indices) {
-            val otherValue = other[index] as? JsonElement ?: return false
-            if (!jsonElementsEqual(delegate[index], otherValue)) return false
+            val otherValue = other[index]
+            val equal = if (otherValue is JsonElement) {
+                jsonElementsEqual(delegate[index], otherValue)
+            } else {
+                delegate[index] == otherValue
+            }
+            if (!equal) return false
         }
         return true
     }

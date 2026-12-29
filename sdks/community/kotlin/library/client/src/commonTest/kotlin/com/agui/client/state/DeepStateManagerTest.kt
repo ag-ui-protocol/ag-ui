@@ -231,4 +231,26 @@ class DeepStateManagerTest {
 
         assertEquals(listOf("subscribed", "value"), seen)
     }
+
+    @Test
+    fun storedObjectPreservesNestedCollectionEquality() {
+        val one = JsonPrimitive(1)
+        val initial = JsonObject(mapOf("child" to JsonArray(listOf(one))))
+        val ordinary: Any = mapOf("child" to listOf(one))
+        val stored = StateManager(initialState = initial).currentState.value
+        assertTrue(initial.equals(ordinary))
+        assertTrue(ordinary.equals(stored))
+        assertTrue(stored.equals(ordinary))
+    }
+
+    @Test
+    fun storedArrayPreservesNestedCollectionEquality() {
+        val one = JsonPrimitive(1)
+        val initial = JsonArray(listOf(JsonObject(mapOf("n" to one))))
+        val ordinary: Any = listOf(mapOf("n" to one))
+        val stored = StateManager(initialState = initial).currentState.value
+        assertTrue(initial.equals(ordinary))
+        assertTrue(ordinary.equals(stored))
+        assertTrue(stored.equals(ordinary))
+    }
 }

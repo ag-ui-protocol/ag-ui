@@ -64,3 +64,29 @@ class ConcurrentStatePublicationTest {
         assertEquals(2, synchronized(emitted) { emitted.size })
     }
 }
+
+class RestoredStateTest {
+    @Test
+    fun restoredObjectRemainsReadable() = runBlocking {
+        val one = JsonPrimitive(1)
+        val manager = StateManager(initialState = JsonObject(mapOf("n" to one)))
+        repeat(50_000) {
+            val saved = manager.currentState.value
+            manager.processEvent(StateSnapshotEvent(kotlinx.serialization.json.JsonNull))
+            manager.processEvent(StateSnapshotEvent(saved))
+        }
+        assertEquals(one, (manager.currentState.value as JsonObject)["n"])
+    }
+
+    @Test
+    fun restoredArrayRemainsReadable() = runBlocking {
+        val one = JsonPrimitive(1)
+        val manager = StateManager(initialState = kotlinx.serialization.json.JsonArray(listOf(one)))
+        repeat(50_000) {
+            val saved = manager.currentState.value
+            manager.processEvent(StateSnapshotEvent(kotlinx.serialization.json.JsonNull))
+            manager.processEvent(StateSnapshotEvent(saved))
+        }
+        assertEquals(one, (manager.currentState.value as kotlinx.serialization.json.JsonArray)[0])
+    }
+}
