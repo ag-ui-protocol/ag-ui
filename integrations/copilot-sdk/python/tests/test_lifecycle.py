@@ -45,6 +45,27 @@ RESOLVED_TRANSCRIPT = [
 ]
 
 
+async def test_handoff_drains_an_event_queued_as_the_quiet_timer_expires(monkeypatch):
+    agent = CopilotAgent(FakeClient(FRONTEND_TOOL_TURN))
+    stream = agent.run(make_input(tools=TOOLS))
+    assert (await anext(stream)).type == "RUN_STARTED"
+    queue = agent._threads["t1"].queue
+    get = queue.get
+
+    async def get_with_last_event():
+        try:
+            return await get()
+        except asyncio.CancelledError:
+            # The producer wins the race with cancellation, but get() never consumes its event.
+            queue.put_nowait({"type": "session.error", "data": {"message": "late failure"}})
+            raise
+
+    monkeypatch.setattr(queue, "get", get_with_last_event)
+    events = [event async for event in stream]
+    assert events[-1].type == "RUN_ERROR"
+    assert events[-1].message == "late failure"
+
+
 async def test_l1_resolved_tool_replay_after_timeout_accepts_new_user():
     client = FakeClient(FRONTEND_TOOL_TURN)
     agent = CopilotAgent(client, run_timeout=1)

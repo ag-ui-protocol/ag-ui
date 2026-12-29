@@ -435,8 +435,8 @@ class CopilotAgent:
             try:
                 return await asyncio.wait_for(thread.queue.get(), wait)
             except TimeoutError:
-                # Quiet hands off only once no server tool can still emit into this run.
-                if not thread.running:
+                # A tool can enqueue its final event just as wait_for cancels the queue read.
+                if not thread.running and thread.queue.empty():
                     return None
         return None
 
