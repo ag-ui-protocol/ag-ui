@@ -73,8 +73,9 @@ is a valid `ReplayAgent` constructor argument.
   in-flight abort emits `RUN_ERROR` with `code: "abort"`, the same marker a
   cancelled HTTP run uses.
 - An exception thrown by a `delayMs` function errors the run.
-- Events still go through verify and apply, so a malformed recording fails the
-  same way a malformed server stream does.
+- Each `runAgent()` call verifies and applies one recorded run. A new
+  `RUN_STARTED` begins a separate run even if the previous run ended without
+  `RUN_FINISHED` or `RUN_ERROR`.
 - `clone()` copies the recording, the delay, and the playback cursor. The clone
   has its own `AbortController`.
 
