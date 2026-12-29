@@ -22,6 +22,8 @@ overrides:
   '@omnara/sdk>zod': ^4.4.3
   hono: 4.12.27
 
+packageExtensionsChecksum: sha256-OgNpTsM0tozqGaWhDDju5yIFm/aSES+XxGJ6QeQg1mE=
+
 pnpmfileChecksum: sha256-WWcJIQNfheAErT+vJ0Q+lvKnko5xLX6V4NCBzEPCGH0=
 
 patchedDependencies:
@@ -25454,6 +25456,7 @@ snapshots:
     dependencies:
       chevrotain: 11.0.3
       chevrotain-allstar: 0.3.1(chevrotain@11.0.3)
+      vscode-jsonrpc: 8.2.0
       vscode-languageserver: 9.0.1
       vscode-languageserver-textdocument: 1.0.12
       vscode-uri: 3.0.8
