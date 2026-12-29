@@ -447,6 +447,38 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool])
     }
 
+    func test_streamFailure_waitsForStartedToolAndRethrows() async throws {
+        struct DelayedChart: ToolExecutor {
+            let tool = Tool(name: "barChart", description: "", parameters: Data("{}".utf8))
+
+            func execute(context _: ToolExecutionContext) async throws -> ToolExecutionResult {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                return .success(content: "done")
+            }
+        }
+
+        let registry = DefaultToolRegistry()
+        try await registry.register(executor: DelayedChart())
+        var config = try StatefulAgUiAgentConfig(baseURL: XCTUnwrap(URL(string: "https://placeholder.local")))
+        config.toolRegistry = registry
+        let transport = FailingTransport(
+            events: [RunStartedEvent(threadId: "t1", runId: "r1")] + toolCall("c1", "barChart", args: chartArgs),
+            error: StreamFailure(),
+            beforeFailing: { _ in }
+        )
+        let agent = StatefulAgUiAgent(transport: transport, config: config)
+
+        do {
+            try await drain(agent.chat(message: "Chart", threadId: "t1"))
+            XCTFail("Expected the original stream failure")
+        } catch is StreamFailure {}
+
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool])
+        XCTAssertEqual((history.last as? ToolMessage)?.toolCallId, "c1")
+        XCTAssertEqual((history.last as? ToolMessage)?.content, "done")
+    }
+
     func test_streamError_recordsCompletedResults_andRethrows() async throws {
         // Given: the stream fails after the client-side tool has sent its result
         let registry = DefaultToolRegistry()

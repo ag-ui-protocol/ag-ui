@@ -96,7 +96,8 @@ public actor ToolExecutionManager {
     ///
     /// All events are passed through unchanged. Tool execution happens as a side
     /// effect of consuming the returned stream. The manager awaits any in-flight
-    /// tool executions before the stream terminates.
+    /// tool executions before the stream terminates, also when `events` throws: the
+    /// original error is then rethrown once they are done.
     ///
     /// - Parameters:
     ///   - events: The upstream event sequence to process.
@@ -123,6 +124,10 @@ public actor ToolExecutionManager {
                     // A call that never got TOOL_CALL_END is not executed, also on failure or
                     // cancellation.
                     await self.discardUnfinishedCalls(of: streamId)
+                    // Let the started tools deliver their results before the error is reported.
+                    if !Task.isCancelled {
+                        await self.awaitExecutions(of: streamId)
+                    }
                     continuation.finish(throwing: error)
                 }
             }
