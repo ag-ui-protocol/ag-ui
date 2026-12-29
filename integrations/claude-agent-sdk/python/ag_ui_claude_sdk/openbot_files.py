@@ -904,13 +904,19 @@ _TAKEN_WITH_PATH = frozenset(("path", "name", "content", "fileId", "encoding"))
 class FileSender:
     """One run's handling of OpenBot ``send_file`` calls with ``path``.
 
-    The stream consumer calls :meth:`prepare` when it has a call's whole
-    arguments, and forwards what it returns (nothing, for a refused call). The
-    run's PreToolUse hook calls :meth:`refusal` before the call is deferred to
-    OpenBot, so a file that could not be sent comes back to the model as a tool
-    error in the same run. Once a call is refused it stays refused: a file still
-    uploading when the hook stops waiting, when the run reaches its deadline or
-    when the run ends (:meth:`close`) is cancelled and never forwarded.
+    A call that :meth:`uploads` (it names a path) is decided by the run's
+    PreToolUse hook (:meth:`answer_hook`), which the CLI calls only for a call
+    it will run, and which the adapter calls only once the host's own
+    PreToolUse hooks let the call go ahead: so the file is uploaded only for a
+    call the host's hooks and permission rules allow. Any other call is
+    decided by the stream consumer (:meth:`prepare`), as nothing leaves for it.
+    The stream consumer forwards what was decided (:meth:`forwarded`; nothing,
+    for a refused call), and a call the CLI moved on from without asking the
+    hook is refused (:meth:`not_run`). A file that could not be sent comes back
+    to the model as a tool error in the same run. Once a call is refused it
+    stays refused: a file still uploading when the hook stops waiting, when the
+    run reaches its deadline or when the run ends (:meth:`close`) is cancelled
+    and never forwarded.
     """
 
     def __init__(self, cwd: Any, connection: OpenBotConnection, run_assertion: str,
@@ -925,10 +931,50 @@ class FileSender:
         self._rewritten: dict[str, Any] = {}
         self._refused: set[str] = set()
         self._closed: Optional[str] = None
+        # The hook's prepare() of each call, kept until it ends.
+        self._answering: dict[str, asyncio.Task] = {}
 
     def is_refused(self, tool_use_id: Any) -> bool:
         """Whether this call was refused (its file was not sent)."""
         return tool_use_id in self._refused
+
+    def uploads(self, args: Any) -> bool:
+        """Whether deciding a call with these arguments uploads a file: it names a path.
+
+        Such a call is decided only by the run's PreToolUse hook (:meth:`answer_hook`).
+        """
+        return isinstance(args, dict) and isinstance(args.get("path"), str) and args["path"] != ""
+
+    def decided(self, tool_use_id: str) -> asyncio.Future:
+        """The future that is done once the call is decided (its result: the refusal, or None)."""
+        return self._future(tool_use_id)
+
+    def forwarded(self, tool_use_id: str) -> Optional[Any]:
+        """The arguments forwarded for a decided call, or None when it was refused (or is undecided)."""
+        if tool_use_id in self._refused or not self._future(tool_use_id).done():
+            return None
+        return self._forwarded.get(tool_use_id)
+
+    def not_run(self, tool_use_id: str) -> None:
+        """Refuse a call the CLI went on from without asking the PreToolUse hook (so nothing was uploaded)."""
+        if self._settle(tool_use_id, "The send_file call did not run, so nothing was sent.") is not None:
+            logger.info("send_file %s did not reach the PreToolUse hook; nothing was uploaded", tool_use_id)
+
+    def refuse(self, tool_use_id: str, reason: str) -> None:
+        """Refuse a call before anything is uploaded for it (a host's PreToolUse hook blocked it)."""
+        self._settle(tool_use_id, reason)
+
+    async def answer_hook(self, tool_use_id: str, args: Any, timeout: Optional[float] = None) -> Optional[str]:
+        """The PreToolUse hook's part: decide the call (uploading its file) and say why it was refused, if it was.
+
+        Called once the host's own PreToolUse hooks let the call go ahead.
+        Waits as :meth:`refusal` does.
+        """
+        if not self._future(tool_use_id).done() and tool_use_id not in self._answering:
+            answering = asyncio.ensure_future(self.prepare(tool_use_id, args))
+            self._answering[tool_use_id] = answering
+            answering.add_done_callback(lambda _: self._answering.pop(tool_use_id, None))
+        return await self.refusal(tool_use_id, timeout)
 
     def _future(self, tool_use_id: str) -> asyncio.Future:
         future = self._outcomes.get(tool_use_id)
@@ -965,8 +1011,10 @@ class FileSender:
     async def prepare(self, tool_use_id: str, args: Any) -> Optional[Any]:
         """The arguments to forward to OpenBot, or None when the call is refused.
 
-        Asked again for a call already decided, it answers the same: the
-        forwarded arguments, or None.
+        A call naming a path has its file uploaded here, so for such a call
+        only the PreToolUse hook calls it (through :meth:`answer_hook`). Asked
+        again for a call already decided, it answers the same: the forwarded
+        arguments, or None.
         """
         if self._future(tool_use_id).done():
             return None if tool_use_id in self._refused else self._forwarded.get(tool_use_id, args)

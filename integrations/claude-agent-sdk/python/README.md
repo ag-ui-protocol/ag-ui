@@ -256,6 +256,22 @@ refused call, and never deferred. An empty or null `path` is dropped there too, 
 ahead with what else it carries. A host's own `send_file` that declares `path` itself is not
 OpenBot's, so its calls are left alone on resume.
 
+The file leaves only for a call that is about to run. The upload starts in the run's PreToolUse
+hook, which the Claude CLI asks only about a call its permission rules let through (a tool named in
+`disallowed_tools` or a deny rule is not even offered, and a call to it is answered "No such tool
+available" without asking any hook), and only once the host's own PreToolUse hooks (SDK callbacks
+in `hooks`) have answered: the CLI asks all matching hooks at once, so the adapter takes the host's
+hooks whose matcher may match `send_file` and asks them itself, in order and each under its
+matcher's timeout, before it uploads; the CLI's copies of them answer nothing for `send_file`. A
+host hook that denies the call, returns `continue: false` or `decision: "block"`, or fails or runs
+out of time under `on_failure: "block"`, stops the call with nothing uploaded, and the client never
+sees it. A host hook that fails otherwise counts as no decision, as the CLI counts it. What a host
+hook adds beside its decision (`systemMessage`, `additionalContext`) is passed on, and an
+`updatedInput` decides what is uploaded. Command hooks from settings files (when `setting_sources`
+loads them) still run beside the adapter's hook, so the upload does not wait for them. The CLI's
+own hook timeout for the adapter's hook covers the host hooks it asks. A `send_file` call the CLI
+goes on from without asking the hook is refused, nothing uploaded.
+
 The run's PreToolUse hook waits up to 30 minutes for the upload, or `query_timeout_seconds` when
 that is shorter, and then refuses the call and cancels the upload. The upload runs inside the run,
 so it counts toward `query_timeout_seconds` (300 s by default): raise it for large files. That

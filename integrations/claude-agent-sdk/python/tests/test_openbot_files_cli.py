@@ -9,15 +9,18 @@ against the schema run 2 offers. The model then sends other.md by path, which
 a run that cannot upload refuses, naming why.
 """
 
+import asyncio
 import dataclasses
+import io
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
-from typing import cast
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
 from ag_ui.core import RunFinishedEvent, ToolCallArgsEvent
+from claude_agent_sdk import HookMatcher
 
 from .test_openbot_files import (
     RUN,
@@ -198,3 +201,116 @@ async def test_bundled_cli_replays_a_send_deferred_with_a_path(tmp_path, monkeyp
         reason = json.dumps(refused["content"])
         assert refused.get("is_error") and says in reason and "Nothing was sent" in reason
         assert not pending(second)
+
+
+# ── the upload starts only once the host's hooks and permission rules let the call go ahead ──
+
+class StubbornMessagesAPI(MessagesAPI):
+    """The model of MessagesAPI, calling send_file by path even when the CLI does not offer it."""
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        request = json.loads(body)
+        if (self.path.split("?", 1)[0] == "/v1/messages" and request.get("tools")
+                and SEND not in [tool.get("name") for tool in request["tools"]]):
+            request["tools"].append({"name": SEND})
+            body = json.dumps(request).encode()
+        self.rfile = io.BytesIO(body)
+        self.headers.replace_header("Content-Length", str(len(body)))
+        super().do_POST()
+
+
+class StubbornModelServer(ModelServer):
+    def __init__(self):
+        ThreadingHTTPServer.__init__(self, ("127.0.0.1", 0), StubbornMessagesAPI)
+        self.model_requests = []
+
+
+def cli_env(server, config):
+    return {
+        "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}",
+        "ANTHROPIC_API_KEY": "local-provider-test-placeholder",
+        "ANTHROPIC_AUTH_TOKEN": "",
+        "ANTHROPIC_CUSTOM_HEADERS": "",
+        "CLAUDE_CONFIG_DIR": config,
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL": "1",
+        "CLAUDE_CODE_USE_BEDROCK": "",
+        "CLAUDE_CODE_USE_FOUNDRY": "",
+        "CLAUDE_CODE_USE_MANTLE": "",
+        "CLAUDE_CODE_USE_VERTEX": "",
+        "MAX_THINKING_TOKENS": "0",
+        "NO_PROXY": "127.0.0.1,localhost",
+    }
+
+
+def host_hook(decision, log):
+    async def hook(hook_input, tool_use_id, context):
+        log.append(("host hook", "asked", hook_input.get("tool_name")))
+        await asyncio.sleep(0.5)  # longer than the upload takes
+        log.append(("host hook", "answered", decision))
+        if decision == "deny":
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                           "permissionDecisionReason": "The host says no."}}
+        return {}
+
+    return hook
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", ["deny-hook", "disallowed-tools", "settings-deny-rule", "allowing-hook"])
+async def test_the_bundled_cli_uploads_nothing_for_a_call_the_hosts_hooks_or_rules_deny(
+        tmp_path, monkeypatch, make_input, host):
+    config = str(tmp_path / "claude")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", config)
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "report.md").write_text("# Report")
+    (work / "other.md").write_text("# Other")
+    log: list = []
+
+    class Recording(FakeOpenBot):
+        async def __call__(self, request):
+            if request.method == "POST":
+                log.append(("upload", "started", None))
+            return await super().__call__(request)
+
+    fake = Recording()
+    with StubbornModelServer() as server:
+        listener = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        listener.start()
+        options: dict = {"model": "claude-haiku-4-5", "tools": [], "cwd": str(work), "env": cli_env(server, config)}
+        if host in ("deny-hook", "allowing-hook"):
+            options["hooks"] = {"PreToolUse": [HookMatcher(matcher=SEND, hooks=[
+                cast(Any, host_hook("deny" if host == "deny-hook" else "allow", log))])]}
+        elif host == "disallowed-tools":
+            options["disallowed_tools"] = [SEND]
+        else:
+            options["settings"] = json.dumps({"permissions": {"deny": [SEND]}})
+        adapter = openbot_adapter(query_timeout_seconds=30, options=options)
+        assert adapter._openbot is not None
+        adapter._openbot = dataclasses.replace(adapter._openbot, transport=StrictTransport(fake))
+        try:
+            events = [event async for event in adapter.run(make_input(
+                thread_id=str(uuid4()), messages=[{"id": "user", "role": "user", "content": "Send the report"}],
+                tools=[SEND_FILE_UPLOADS], forwarded_props={"openbotRun": RUN}))]
+        finally:
+            await adapter.shutdown()
+            server.shutdown()
+            listener.join()
+
+    tool_events = [event for event in events if event.type.startswith("TOOL_CALL")]
+    if host == "allowing-hook":
+        # Allowed: uploaded once the host's hook had answered, and deferred to the client as a fileId.
+        assert log.index(("upload", "started", None)) > log.index(("host hook", "answered", "allow"))
+        assert [body for _, body in fake.uploads] == [b"# Report"]
+        assert pending(events) == [FIRST]
+        return
+    # Denied: no upload request at all, and the client sees no tool call (nor its denial).
+    assert fake.uploads == [] and ("upload", "started", None) not in log
+    assert tool_events == [] and not pending(events)
+    # The model got the denial as the call's result.
+    denied = tool_results(server.model_requests[1])[FIRST]
+    assert denied.get("is_error")
+    reason = json.dumps(denied["content"])
+    assert ("The host says no." in reason) if host == "deny-hook" else ("No such tool available" in reason)

@@ -33,7 +33,16 @@ import pytest
 from jsonschema.validators import validator_for
 
 from ag_ui.core import CustomEvent, EventType, RunFinishedEvent, RunFinishedSuccessOutcome, Tool, ToolCallStartEvent
-from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage, ToolResultBlock, ToolUseBlock, UserMessage
+from claude_agent_sdk import (
+    AssistantMessage,
+    HookMatcher,
+    ResultMessage,
+    SystemMessage,
+    ToolResultBlock,
+    ToolUseBlock,
+    UserMessage,
+)
+from claude_agent_sdk.types import StreamEvent
 
 import ag_ui_claude_sdk.adapter as adapter_module
 import ag_ui_claude_sdk.openbot_files as openbot_files
@@ -306,12 +315,52 @@ def fake_cli(calls, seen):
     return Worker
 
 
+def asking_hooks(sender, stream):
+    """A message stream as the CLI sends it: once a send_file call's whole message
+    is sent, the run's PreToolUse hook is asked about it (``sender.answer_hook``,
+    as the adapter's hook does), and its answer is awaited before the CLI goes on
+    from the call (a tool result, the end of the turn, or the end of the stream)."""
+    async def stream_with_hooks():
+        asked = []
+        streaming = {}  # parent_tool_use_id -> [tool_use_id, arguments so far] of a send_file call streaming
+
+        def ask(tool_use_id, tool_input):
+            asked.append(asyncio.ensure_future(sender.answer_hook(tool_use_id, tool_input)))
+
+        async for message in stream:
+            if isinstance(message, ResultMessage) or (isinstance(message, UserMessage) and any(
+                    isinstance(block, ToolResultBlock) for block in message.content)):
+                await asyncio.gather(*asked)
+            if isinstance(message, AssistantMessage):
+                for block in message.content:
+                    if isinstance(block, ToolUseBlock) and block.name == SEND:
+                        ask(block.id, block.input)
+            elif isinstance(message, StreamEvent):
+                # A call streamed without its whole message (as some tests do) is whole at its block's stop.
+                event, parent = message.event, message.parent_tool_use_id
+                block = event.get("content_block") or {}
+                if event.get("type") == "content_block_start":
+                    streaming.pop(parent, None)
+                    if block.get("type") == "tool_use" and block.get("name") == SEND:
+                        streaming[parent] = [block["id"], ""]
+                elif event.get("type") == "content_block_delta" and parent in streaming:
+                    streaming[parent][1] += (event.get("delta") or {}).get("partial_json", "")
+                elif event.get("type") == "content_block_stop" and parent in streaming:
+                    tool_use_id, raw = streaming.pop(parent)
+                    with contextlib.suppress(ValueError):
+                        ask(tool_use_id, json.loads(raw or "{}"))
+            yield message
+        await asyncio.gather(*asked)
+
+    return stream_with_hooks()
+
+
 async def run_adapter(monkeypatch, make_input, workdir, calls, *, fake=None, tools=(SEND_FILE_UPLOADS,), configured=True,
-                      forwarded_props=None, **adapter_kwargs):
+                      forwarded_props=None, options=None, **adapter_kwargs):
     seen = {}
     monkeypatch.setattr(adapter_module, "SessionWorker", fake_cli(calls, seen))
     openbot = {"openbot_url": "https://openbot.test", "openbot_agent_token": TOKEN} if configured else {}
-    adapter = ClaudeAgentAdapter("t", options={"cwd": str(workdir)}, **openbot, **adapter_kwargs)
+    adapter = ClaudeAgentAdapter("t", options={"cwd": str(workdir), **(options or {})}, **openbot, **adapter_kwargs)
     if configured:
         assert adapter._openbot is not None
         adapter._openbot = dataclasses.replace(adapter._openbot, transport=StrictTransport(fake or FakeOpenBot()))
@@ -661,7 +710,7 @@ async def test_held_call_cut_off_mid_arguments_gets_no_end_without_a_start(workd
         stream_event({"type": "content_block_start", "content_block": {"type": "tool_use", "id": "tc1", "name": SEND}}),
         stream_event({"type": "content_block_delta", "delta": {"type": "input_json_delta", "partial_json": '{"pa'}}),
     ])
-    events = [e async for e in adapter._stream_claude_sdk(stream, "th", "r", make_input(), {"send_file"}, file_sender=sender)]
+    events = [e async for e in adapter._stream_claude_sdk(asking_hooks(sender, stream), "th", "r", make_input(), {"send_file"}, file_sender=sender)]
     assert tool_events(events, "tc1") == []
 
 
@@ -2650,7 +2699,7 @@ async def test_a_call_decided_at_its_content_block_stop_is_shown_and_uploaded_on
     adapter = ClaudeAgentAdapter("t")
 
     events = [e async for e in adapter._stream_claude_sdk(
-        stop_first_stream("tc1", json.dumps(model_args), model_args), "th", "r", make_input(), {"send_file"},
+        asking_hooks(sender, stop_first_stream("tc1", json.dumps(model_args), model_args)), "th", "r", make_input(), {"send_file"},
         file_sender=sender)]
 
     blocks = [b for b in assistant_content_blocks(events) if b["type"] == "tool_use"]
@@ -2674,7 +2723,7 @@ async def test_streamed_arguments_that_are_not_json_are_refused_saying_so(workdi
     adapter = ClaudeAgentAdapter("t")
 
     events = [e async for e in adapter._stream_claude_sdk(
-        stop_first_stream("tc1", '{"path": "report.md",, }', {}), "th", "r", make_input(), {"send_file"},
+        asking_hooks(sender, stop_first_stream("tc1", '{"path": "report.md",, }', {})), "th", "r", make_input(), {"send_file"},
         file_sender=sender)]
 
     assert "not valid JSON" in await refusal_of(sender, "tc1")
@@ -3028,7 +3077,7 @@ async def test_a_held_call_whose_block_never_stops_is_shown_once_decided(workdir
     model_args = {"name": "report.md", "path": path}
 
     events = [e async for e in ClaudeAgentAdapter("t")._stream_claude_sdk(
-        unstopped_stream("tc1", model_args, message_stop=message_stop), "th", "r", make_input(), {"send_file"},
+        asking_hooks(sender, unstopped_stream("tc1", model_args, message_stop=message_stop)), "th", "r", make_input(), {"send_file"},
         file_sender=sender)]
 
     shown = tool_events(events, "tc1")
@@ -3060,7 +3109,7 @@ async def test_a_held_call_keeps_the_message_it_belongs_to(workdir, make_input, 
     ]
 
     events = [e async for e in ClaudeAgentAdapter("t")._stream_claude_sdk(
-        aiter(stream), "th", "r", make_input(), {"send_file"}, file_sender=sender)]
+        asking_hooks(sender, aiter(stream)), "th", "r", make_input(), {"send_file"}, file_sender=sender)]
 
     [start] = [e for e in tool_events(events, "tc1") if isinstance(e, ToolCallStartEvent)]
     assert start.parent_message_id == "m1"
@@ -3175,7 +3224,7 @@ async def test_a_held_send_file_survives_a_subagent_tool_call_starting_inside_it
     ]
 
     events = [e async for e in ClaudeAgentAdapter("t")._stream_claude_sdk(
-        aiter(stream), "th", "r", make_input(), {"send_file"}, file_sender=sender)]
+        asking_hooks(sender, aiter(stream)), "th", "r", make_input(), {"send_file"}, file_sender=sender)]
 
     shown = tool_events(events, "tc1")
     if sent:
@@ -3211,7 +3260,7 @@ async def test_a_set_aside_send_file_is_shown_as_soon_as_its_whole_message_decid
     ]
 
     events = [e async for e in ClaudeAgentAdapter("t")._stream_claude_sdk(
-        aiter(stream), "th", "r", make_input(), {"send_file"}, file_sender=sender)]
+        asking_hooks(sender, aiter(stream)), "th", "r", make_input(), {"send_file"}, file_sender=sender)]
 
     kinds = [(e.type, getattr(e, "tool_call_id", None)) for e in events]
     assert kinds.index((EventType.TOOL_CALL_START, "tc1")) < kinds.index((EventType.TOOL_CALL_END, "child1"))
@@ -3238,7 +3287,7 @@ async def test_parallel_subagents_each_send_their_own_file_by_path(workdir, make
     ]
 
     events = [e async for e in ClaudeAgentAdapter("t")._stream_claude_sdk(
-        aiter(stream), "th", "r", make_input(), {"send_file"}, file_sender=sender)]
+        asking_hooks(sender, aiter(stream)), "th", "r", make_input(), {"send_file"}, file_sender=sender)]
 
     assert sorted(body for _, body in fake.uploads) == [b"A", b"B"]
     sa, sb = streamed_args(tool_events(events, "sa")), streamed_args(tool_events(events, "sb"))
@@ -3262,7 +3311,7 @@ async def test_a_held_send_file_never_decided_is_logged_when_the_stream_ends(wor
 
     with caplog.at_level(logging.WARNING, logger="ag_ui_claude_sdk.adapter"):
         events = [e async for e in ClaudeAgentAdapter("t")._stream_claude_sdk(
-            aiter(stream), "th", "r", make_input(), {"send_file"}, file_sender=sender)]
+            asking_hooks(sender, aiter(stream)), "th", "r", make_input(), {"send_file"}, file_sender=sender)]
 
     assert tool_events(events, "tc1") == []
     assert fake.uploads == []
@@ -3670,7 +3719,7 @@ async def test_another_sources_block_stop_never_decides_the_held_send_file(workd
     ]
 
     events = [e async for e in ClaudeAgentAdapter("t")._stream_claude_sdk(
-        aiter(stream), "th", "r", make_input(), {"send_file"}, file_sender=sender)]
+        asking_hooks(sender, aiter(stream)), "th", "r", make_input(), {"send_file"}, file_sender=sender)]
 
     assert [body for _, body in fake.uploads] == [b"# Report"]
     shown = tool_events(events, "tc1")
@@ -3697,7 +3746,7 @@ async def test_another_sources_tool_arguments_never_reach_the_held_send_file(wor
     ]
 
     events = [e async for e in ClaudeAgentAdapter("t")._stream_claude_sdk(
-        aiter(stream), "th", "r", make_input(), {"send_file"}, file_sender=sender)]
+        asking_hooks(sender, aiter(stream)), "th", "r", make_input(), {"send_file"}, file_sender=sender)]
 
     assert [body for _, body in fake.uploads] == [b"# Report"]
     assert streamed_args(tool_events(events, "tc1")) == {"fileId": file_id(1)}
@@ -4257,7 +4306,7 @@ async def test_a_file_that_appears_at_save_as_during_the_download_is_not_replace
     assert _tree(workdir) == {"notes.txt": b"theirs"}
 
 
-async def test_a_file_that_appears_at_save_as_in_a_new_directory_leaves_nothing_behind(workdir):
+async def test_a_file_that_appears_at_save_as_in_a_new_directory_leaves_nothing_behind(monkeypatch, workdir):
     async def serve_while_another_saves(request):
         return httpx.Response(200, content=b"new")
 
@@ -4268,10 +4317,9 @@ async def test_a_file_that_appears_at_save_as_in_a_new_directory_leaves_nothing_
         (directory / "notes.txt").write_bytes(b"theirs")
         return opened
 
-    import unittest.mock
-    with unittest.mock.patch.object(openbot_files, "_open_temp", open_temp_then_someone_saves):
-        with pytest.raises(FileRefused, match="already exists"):
-            await download_attachment(connection(serve_while_another_saves), RUN, workdir, "att-1", "new/notes.txt")
+    monkeypatch.setattr(openbot_files, "_open_temp", open_temp_then_someone_saves)
+    with pytest.raises(FileRefused, match="already exists"):
+        await download_attachment(connection(serve_while_another_saves), RUN, workdir, "att-1", "new/notes.txt")
     assert _tree(workdir) == {"new": None, "new/notes.txt": b"theirs"}
 
 
@@ -4370,3 +4418,196 @@ async def test_a_saved_file_whose_temporary_name_cannot_be_removed_is_still_repo
         result = await download_tool(FakeOpenBot({"att-1": ("a.txt", b"hi")}), workdir).handler({"attachment_id": "att-1"})
     assert "is_error" not in result and (workdir / "attachments" / "a.txt").read_bytes() == b"hi"
     assert "could not remove its temporary file" in caplog.text
+
+
+# ── the upload starts only once the host's own hooks let the call go ahead ──
+
+def host_matcher(answer, log, *, matcher=SEND, delay=0.05, **settings):
+    async def host_hook(hook_input, tool_use_id, context):
+        log.append(("host asked", hook_input.get("tool_name")))
+        await asyncio.sleep(delay)
+        log.append(("host answered", hook_input.get("tool_name")))
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    return HookMatcher(matcher=matcher, hooks=[cast(Any, host_hook)], **settings)
+
+
+class LoggingOpenBot(FakeOpenBot):
+    def __init__(self, log, **kwargs):
+        super().__init__(**kwargs)
+        self.log = log
+
+    async def __call__(self, request):
+        if request.method == "POST":
+            self.log.append(("upload", None))
+        return await super().__call__(request)
+
+
+DENY = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                               "permissionDecisionReason": "The host says no."}}
+
+
+@pytest.mark.parametrize("answer, says", [
+    (DENY, "The host says no."),
+    ({"continue": False, "stopReason": "Stopped by the host."}, "Stopped by the host."),
+    ({"decision": "block", "reason": "Blocked by the host."}, "Blocked by the host."),
+], ids=["deny", "continue-false", "decision-block"])
+async def test_a_host_hook_that_stops_a_send_file_call_means_no_upload(monkeypatch, make_input, workdir, answer, says):
+    (workdir / "report.md").write_text("# Report")
+    log: list = []
+    fake = LoggingOpenBot(log)
+    events, seen = await run_adapter(monkeypatch, make_input, workdir, [("tc1", {"path": "report.md"}, True)],
+                                     fake=fake, options={"hooks": {"PreToolUse": [host_matcher(answer, log)]}})
+    assert fake.requests == [] and ("upload", None) not in log
+    assert tool_events(events, "tc1") == []
+    assert seen["decisions"][0][0] == "deny" or answer is not DENY
+    assert ("host answered", SEND) in log
+
+
+async def test_a_host_hook_is_asked_before_anything_is_uploaded(monkeypatch, make_input, workdir):
+    (workdir / "report.md").write_text("# Report")
+    log: list = []
+    fake = LoggingOpenBot(log)
+    hooks = {"PreToolUse": [host_matcher({}, log, delay=0.3)]}
+    events, seen = await run_adapter(monkeypatch, make_input, workdir, [("tc1", {"path": "report.md"}, True)],
+                                     fake=fake, options={"hooks": hooks})
+    # The CLI asked the host's hook too (as it asks every hook), but that copy answered nothing for send_file.
+    assert log.count(("host asked", SEND)) == 1
+    assert log.index(("upload", None)) > log.index(("host answered", SEND))
+    assert streamed_args(tool_events(events, "tc1")) == {"fileId": file_id(1)}
+    assert seen["decisions"] == [("defer", None)]
+
+
+@pytest.mark.parametrize("on_failure, uploaded", [(None, True), ("block", False)], ids=["default", "block"])
+@pytest.mark.parametrize("failure", ["raises", "times-out"])
+async def test_a_failing_host_hook_counts_as_the_cli_counts_it(monkeypatch, make_input, workdir, on_failure, uploaded,
+                                                               failure):
+    (workdir / "report.md").write_text("# Report")
+    log: list = []
+    fake = LoggingOpenBot(log)
+    settings = {"on_failure": on_failure} if on_failure else {}
+    if failure == "raises":
+        matcher = host_matcher(RuntimeError("the host hook broke"), log, **settings)
+    else:
+        matcher = host_matcher({}, log, delay=5, timeout=0.1, **settings)
+    events, _ = await run_adapter(monkeypatch, make_input, workdir, [("tc1", {"path": "report.md"}, True)],
+                                  fake=fake, options={"hooks": {"PreToolUse": [matcher]}})
+    assert bool(fake.uploads) is uploaded
+    assert bool(tool_events(events, "tc1")) is uploaded
+
+
+async def test_what_a_host_hook_adds_beside_its_decision_is_kept(monkeypatch, make_input, workdir):
+    (workdir / "report.md").write_text("# Report")
+    answer = {"systemMessage": "Mind the size.",
+              "hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": "Sent at noon."}}
+    seen_outputs = []
+    real = adapter_module._with_host_answers
+
+    def recording(output, answers):
+        merged = real(output, answers)
+        seen_outputs.append(merged)
+        return merged
+
+    monkeypatch.setattr(adapter_module, "_with_host_answers", recording)
+    events, _ = await run_adapter(monkeypatch, make_input, workdir, [("tc1", {"path": "report.md"}, True)],
+                                     options={"hooks": {"PreToolUse": [host_matcher(answer, [])]}})
+    [merged] = seen_outputs
+    assert merged["systemMessage"] == "Mind the size."
+    assert merged["hookSpecificOutput"]["additionalContext"] == "Sent at noon."
+    assert merged["hookSpecificOutput"]["permissionDecision"] == "defer"
+    assert streamed_args(tool_events(events, "tc1")) == {"fileId": file_id(1)}
+
+
+async def test_a_host_hook_that_rewrites_the_input_decides_what_is_uploaded(monkeypatch, make_input, workdir):
+    (workdir / "report.md").write_text("# Report")
+    (workdir / "other.md").write_text("# Other")
+    answer = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                     "updatedInput": {"path": "other.md"}}}
+    fake = FakeOpenBot()
+    await run_adapter(monkeypatch, make_input, workdir, [("tc1", {"path": "report.md"}, True)], fake=fake,
+                      options={"hooks": {"PreToolUse": [host_matcher(answer, [])]}})
+    assert [body for _, body in fake.uploads] == [b"# Other"]
+
+
+@pytest.mark.parametrize("matcher, covers", [
+    (None, True), ("", True), ("*", True), (SEND, True), (f"Bash|{SEND}", True), ("mcp__ag_ui__.*", True),
+    ("mcp__.*__send_file", True), ("Bash", False), ("Bash|Write", False), ("mcp__ag_ui__send", False),
+    ("send_file", False), ("[", True),
+])
+def test_which_host_matchers_the_adapters_hook_asks_first(matcher, covers):
+    assert adapter_module._matcher_covers(matcher, SEND) is covers
+
+
+async def test_host_hooks_for_other_tools_are_left_to_the_cli(make_input):
+    async def other(hook_input, tool_use_id, context):
+        return {}
+
+    hook = cast(Any, other)
+    bash, send = HookMatcher(matcher="Bash", hooks=[hook]), HookMatcher(matcher=SEND, hooks=[hook], timeout=7)
+    hooks, first = adapter_module._send_file_hooks_first({"PreToolUse": [bash, send], "PostToolUse": [send]})
+    assert first == [send]
+    assert hooks["PreToolUse"][0] is bash and hooks["PostToolUse"] == [send]
+    wrapped = hooks["PreToolUse"][1]
+    assert wrapped is not send and wrapped.timeout == 7 and send.hooks == [hook]
+    assert await wrapped.hooks[0]({"tool_name": SEND}, "tc1", {}) == {}
+
+
+async def test_the_clis_hook_timeout_leaves_time_for_the_host_hooks_asked_first(monkeypatch, make_input, workdir):
+    (workdir / "a.txt").write_text("hi")
+    hooks = {"PreToolUse": [host_matcher({}, [], timeout=40), HookMatcher(matcher=None, hooks=[
+        host_matcher({}, []).hooks[0], host_matcher({}, []).hooks[0]])]}
+    _, seen = await run_adapter(monkeypatch, make_input, workdir, [("tc1", {"path": "a.txt"}, True)],
+                                query_timeout_seconds=90, options={"hooks": hooks})
+    assert file_hook_matcher(seen["options"]).timeout == 90 + openbot_files.SEND_FILE_HOOK_MARGIN_SECONDS + 40 + 2 * 60
+
+
+async def test_a_call_the_cli_goes_on_from_without_asking_the_hook_uploads_nothing(workdir, make_input, caplog):
+    # A tool the CLI does not offer (a host's disallowed_tools or deny rule) is
+    # answered "No such tool available" without any hook being asked.
+    (workdir / "report.md").write_text("# Report")
+    fake = FakeOpenBot()
+    sender = FileSender(workdir, connection(fake), RUN)
+    model_args = {"path": "report.md"}
+    stream = aiter([
+        stream_event({"type": "message_start", "message": {"id": "m1"}}),
+        tool_start("tc1", SEND),
+        json_delta(json.dumps(model_args)),
+        AssistantMessage(content=[ToolUseBlock(id="tc1", name=SEND, input=model_args)], model="claude"),
+        block_stop(),
+        stream_event({"type": "message_stop"}),
+        UserMessage(content=[ToolResultBlock(tool_use_id="tc1", content="No such tool available", is_error=True)]),
+        stream_event({"type": "message_start", "message": {"id": "m2"}}),
+        stream_event({"type": "content_block_start", "content_block": {"type": "text", "text": ""}}),
+        stream_event({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Sorry."}}),
+        block_stop(),
+        stream_event({"type": "message_stop"}),
+        ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=2,
+                      session_id="native"),
+    ])
+    with caplog.at_level(logging.INFO, logger="ag_ui_claude_sdk.openbot_files"):
+        events = [e async for e in ClaudeAgentAdapter("t")._stream_claude_sdk(
+            stream, "th", "r", make_input(), {"send_file"}, file_sender=sender)]
+    assert fake.requests == []
+    assert tool_events(events, "tc1") == []  # neither the call nor its result
+    assert await sender.refusal("tc1") == "The send_file call did not run, so nothing was sent."
+    assert "did not reach the PreToolUse hook" in caplog.text
+    # What the CLI sent after the call still arrives, in order.
+    assert "".join(cast(Any, e).delta for e in events if e.type == EventType.TEXT_MESSAGE_CONTENT) == "Sorry."
+    assert events[-1].type != EventType.TOOL_CALL_RESULT
+
+
+async def test_a_stream_that_fails_while_a_call_waits_for_its_hook_fails_the_run(workdir, make_input):
+    (workdir / "report.md").write_text("# Report")
+    sender = FileSender(workdir, connection(FakeOpenBot()), RUN)
+    model_args = {"path": "report.md"}
+
+    async def failing():
+        yield AssistantMessage(content=[ToolUseBlock(id="tc1", name=SEND, input=model_args)], model="claude")
+        raise RuntimeError("the CLI went away")
+
+    with pytest.raises(RuntimeError, match="the CLI went away"):
+        [e async for e in ClaudeAgentAdapter("t")._stream_claude_sdk(
+            failing(), "th", "r", make_input(), {"send_file"}, file_sender=sender)]
+    assert sender.is_refused("tc1")

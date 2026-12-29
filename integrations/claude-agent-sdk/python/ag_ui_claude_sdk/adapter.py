@@ -1,9 +1,11 @@
 """Claude Agent SDK adapter for AG-UI protocol."""
 
 import asyncio
+import collections
 import dataclasses
 import math
 import os
+import re
 import logging
 import json
 import uuid
@@ -215,10 +217,223 @@ class _PathRefuser(FileSender):
         super().__init__(cwd, cast(OpenBotConnection, None), "", wait_seconds=wait_seconds)
         self._reason = reason
 
+    def uploads(self, args: Any) -> bool:
+        return False  # a call naming a path is refused as it is read: nothing leaves
+
     async def _forward(self, args: Any) -> Any:
         if _names_a_path(args):
             raise FileRefused(self._reason)
         return await super()._forward(args)
+
+
+class _Lookahead:
+    """The SDK message stream, able to read ahead while the consumer waits for a send_file call's decision.
+
+    A call naming a path is decided by the run's PreToolUse hook, which the CLI
+    calls before it goes on from the call. While the consumer waits for that
+    decision, the messages the CLI sends meanwhile are read and kept, in order,
+    for the consumer to take next; the CLI going on from the call (its tool
+    result, or the end of the turn) without the hook having decided it means
+    the hook was never asked (the tool was not offered, say), and the call is
+    refused, nothing uploaded.
+    """
+
+    def __init__(self, stream: Any):
+        self._stream = stream.__aiter__()
+        self._kept: collections.deque = collections.deque()
+        self._next: Optional[asyncio.Future] = None
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._kept:
+            done = self._kept.popleft()
+            return done.result()  # raises what the stream raised, StopAsyncIteration included
+        if self._next is not None:
+            reading, self._next = self._next, None
+            return await reading
+        return await self._stream.__anext__()
+
+    async def until_decided(self, file_sender: FileSender, call_id: str) -> Optional[Any]:
+        """The arguments forwarded for ``call_id``, or None when it is refused, once it is decided."""
+        decided = file_sender.decided(call_id)
+        while not decided.done():
+            if any(self._goes_on_from(reading, call_id) for reading in self._kept):
+                file_sender.not_run(call_id)
+                break
+            reading = self._next
+            if reading is None:
+                reading = self._next = asyncio.ensure_future(self._stream.__anext__())
+                # Its outcome is read by __anext__; if nobody reads it (the run left), it is not reported.
+                reading.add_done_callback(lambda read: read.cancelled() or read.exception())
+            try:
+                await asyncio.wait({decided, reading}, return_when=asyncio.FIRST_COMPLETED)
+            except BaseException:
+                reading.cancel()
+                self._next = None
+                raise
+            if reading.done():
+                self._kept.append(reading)
+                self._next = None
+        return file_sender.forwarded(call_id)
+
+    @staticmethod
+    def _goes_on_from(reading: asyncio.Future, call_id: str) -> bool:
+        """Whether the CLI is past ``call_id``: the stream ended or failed, the turn ended, or the call has a result."""
+        if reading.cancelled() or reading.exception() is not None:
+            return True
+        from claude_agent_sdk import ResultMessage, ToolResultBlock
+        message = reading.result()
+        if isinstance(message, ResultMessage):
+            return True
+        content = getattr(message, "content", None)
+        return isinstance(content, list) and any(
+            isinstance(block, ToolResultBlock) and block.tool_use_id == call_id for block in content)
+
+
+def _matcher_covers(matcher: Any, tool_name: str) -> bool:
+    """Whether a PreToolUse matcher may match ``tool_name``, read as the CLI reads it.
+
+    No matcher, ``""`` and ``*`` match every tool; names joined by ``|`` match
+    those names; anything else is a regular expression. One that cannot be
+    read is taken to match, so a host hook is never skipped by mistake.
+    """
+    if matcher in (None, "", "*"):
+        return True
+    if not isinstance(matcher, str):
+        return True
+    if re.fullmatch(r"[\w|-]+", matcher):
+        return tool_name in matcher.split("|")
+    try:
+        return re.search(matcher, tool_name) is not None
+    except re.error:
+        return True
+
+
+def _matcher_field(matcher: Any, key: str) -> Any:
+    return matcher.get(key) if isinstance(matcher, dict) else getattr(matcher, key, None)
+
+
+def _skipping_send_file(hook: Any) -> Any:
+    """``hook``, answering nothing when the CLI asks it about a send_file call: the adapter's own hook asks it first."""
+    async def skipping_send_file(hook_input, tool_use_id, context):
+        if isinstance(hook_input, dict) and hook_input.get('tool_name') == SEND_FILE_FULL_NAME:
+            return {}
+        return await hook(hook_input, tool_use_id, context)
+
+    return skipping_send_file
+
+
+def _send_file_hooks_first(hooks: Any) -> tuple[dict, list]:
+    """The options' hooks with the host's PreToolUse hooks that may match send_file left to the adapter's own hook.
+
+    The CLI runs every matching PreToolUse hook at once, so the adapter's hook
+    cannot wait for the host's. Those hooks therefore answer nothing when the
+    CLI asks them about a send_file call, and the adapter's hook asks them
+    itself, in order, before it uploads anything. Returns the hooks to give the
+    CLI and the host matchers the adapter's hook asks.
+    """
+    hooks = dict(hooks or {})
+    first: list = []
+    matchers: list = []
+    for matcher in hooks.get("PreToolUse") or []:
+        if not _matcher_covers(_matcher_field(matcher, "matcher"), SEND_FILE_FULL_NAME):
+            matchers.append(matcher)
+            continue
+        first.append(matcher)
+        wrapped = [_skipping_send_file(hook) for hook in _matcher_field(matcher, "hooks") or []]
+        matchers.append({**matcher, "hooks": wrapped} if isinstance(matcher, dict)
+                        else dataclasses.replace(matcher, hooks=wrapped))
+    if first:
+        hooks["PreToolUse"] = matchers
+    return hooks, first
+
+
+#: How long the CLI gives a hook whose matcher sets no timeout.
+_DEFAULT_HOOK_TIMEOUT_SECONDS = 60
+
+
+def _blocks(output: Any) -> bool:
+    """Whether a PreToolUse hook's output stops the call."""
+    if not isinstance(output, dict):
+        return False
+    specific = output.get('hookSpecificOutput')
+    return (output.get('continue') is False or output.get('decision') == 'block'
+            or (isinstance(specific, dict) and specific.get('permissionDecision') == 'deny'))
+
+
+def _reason_of(output: dict) -> str:
+    specific = output.get('hookSpecificOutput')
+    reason = ((specific.get('permissionDecisionReason') if isinstance(specific, dict) else None)
+              or output.get('reason') or output.get('stopReason'))
+    return reason if isinstance(reason, str) and reason else "A PreToolUse hook stopped the call."
+
+
+async def _ask_host_hooks(matchers: list, hook_input: dict, tool_use_id: Any, context: Any) -> tuple[Optional[dict], list]:
+    """Ask the host's PreToolUse hooks about a send_file call, in order, as the CLI would.
+
+    Returns the output of the first one that stops the call (None if none
+    does) and the outputs of the others. Each runs under its matcher's
+    timeout; one that fails or runs out of time counts as no decision, unless
+    its matcher's ``on_failure`` is ``"block"`` (then it stops the call, as a
+    callback returning nothing does).
+    """
+    answers: list = []
+    for matcher in matchers:
+        timeout = _matcher_field(matcher, "timeout") or _DEFAULT_HOOK_TIMEOUT_SECONDS
+        blocks_on_failure = _matcher_field(matcher, "on_failure") == "block"
+        for hook in _matcher_field(matcher, "hooks") or []:
+            try:
+                output = await asyncio.wait_for(hook(hook_input, tool_use_id, context), timeout)
+            except Exception as error:  # noqa: BLE001 - any failure of a host's hook counts, as in the CLI
+                logger.warning("A host PreToolUse hook failed on send_file %s: %s", tool_use_id,
+                               f"{type(error).__name__}: {error}" if str(error) else type(error).__name__)
+                if blocks_on_failure:
+                    return _denial("A PreToolUse hook failed, so the call was stopped. Nothing was sent."), answers
+                continue
+            if output is None and blocks_on_failure:
+                return _denial("A PreToolUse hook gave no answer, so the call was stopped. Nothing was sent."), answers
+            if _blocks(output):
+                return output, answers
+            if isinstance(output, dict):
+                answers.append(output)
+    return None, answers
+
+
+def _denial(reason: str) -> dict:
+    return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                                   'permissionDecisionReason': reason}}
+
+
+def _with_host_answers(output: Any, answers: list) -> Any:
+    """The adapter hook's ``output`` with what the host's hooks added beside their decision.
+
+    Their ``systemMessage`` and ``additionalContext`` are kept, as the CLI
+    keeps those of every hook, and so is the last ``updatedInput`` (the input
+    the file was uploaded from) unless the adapter's output sets one; their
+    decisions give way to the adapter's.
+    """
+    messages = [answer['systemMessage'] for answer in answers if isinstance(answer.get('systemMessage'), str)]
+    specifics = [answer['hookSpecificOutput'] for answer in answers if isinstance(answer.get('hookSpecificOutput'), dict)]
+    contexts = [specific['additionalContext'] for specific in specifics
+                if isinstance(specific.get('additionalContext'), str)]
+    updated = next((specific['updatedInput'] for specific in reversed(specifics)
+                    if isinstance(specific.get('updatedInput'), dict)), None)
+    if not messages and not contexts and updated is None:
+        return output
+    merged = dict(output or {})
+    if updated is not None:
+        specific = dict(merged.get('hookSpecificOutput') or {'hookEventName': 'PreToolUse'})
+        specific.setdefault('updatedInput', updated)
+        merged['hookSpecificOutput'] = specific
+    if messages:
+        merged['systemMessage'] = "\n".join([*messages, *([merged['systemMessage']] if merged.get('systemMessage') else [])])
+    if contexts:
+        specific = dict(merged.get('hookSpecificOutput') or {'hookEventName': 'PreToolUse'})
+        specific['additionalContext'] = "\n".join([*contexts, *([specific['additionalContext']] if specific.get('additionalContext') else [])])
+        merged['hookSpecificOutput'] = specific
+    return merged
 
 
 class ClaudeAgentAdapter:
@@ -292,7 +507,7 @@ class ClaudeAgentAdapter:
         self._run_locks: Dict[str, asyncio.Lock] = {}
         self._per_thread_state: Dict[str, Any] = {}  # thread_id -> current state
         # thread_id -> the running run's send_file handler; interrupt() closes it,
-        # since the run's own cleanup cannot run while its stream awaits an upload.
+        # since the run's own cleanup cannot run while its stream awaits a decision.
         self._file_senders: dict[str, FileSender] = {}
         # Per-RUN result keyed by (thread_id, run_id). ``RUN_FINISHED.result`` is
         # per-run by definition, so it must not share a per-thread slot that a
@@ -797,18 +1012,47 @@ class ClaudeAgentAdapter:
                     return
                 # Save before acknowledging deferral; cancellation may never
                 # deliver a terminal result. Serialize concurrent hook saves.
+                # The host's PreToolUse hooks that may match send_file are
+                # asked by this hook, before it uploads anything (the CLI asks
+                # all hooks at once, so this one could not wait for theirs).
+                host_send_file_hooks: list = []
+                if file_sender is not None:
+                    options.hooks, host_send_file_hooks = _send_file_hooks_first(options.hooks)
+
                 async def durable_hook(hook_input, tool_use_id, context):
+                    host_answers: list = []
+                    upload_input = hook_input
+                    if (host_send_file_hooks and isinstance(hook_input, dict)
+                            and hook_input.get('hook_event_name') == 'PreToolUse'
+                            and hook_input.get('tool_name') == SEND_FILE_FULL_NAME):
+                        stopped, host_answers = await _ask_host_hooks(host_send_file_hooks, hook_input, tool_use_id, context)
+                        if stopped is not None:
+                            # Nothing is uploaded for it, and the client never sees it.
+                            call_id = hook_input.get('tool_use_id') or tool_use_id
+                            if call_id and file_sender is not None:
+                                file_sender.refuse(call_id, _reason_of(stopped))
+                            return stopped
+                        updated = next((answer['hookSpecificOutput']['updatedInput'] for answer in reversed(host_answers)
+                                        if isinstance(answer.get('hookSpecificOutput'), dict)
+                                        and isinstance(answer['hookSpecificOutput'].get('updatedInput'), dict)), None)
+                        if updated is not None:
+                            upload_input = {**hook_input, 'tool_input': updated}
                     # A send_file whose file could not be sent is denied
                     # before it can be deferred (and saved) as pending.
-                    refused = await self._send_file_refusal(file_sender, recovery, hook_input, tool_use_id=tool_use_id)
+                    refused = await self._send_file_refusal(file_sender, recovery, upload_input, tool_use_id=tool_use_id)
                     if refused is not None:
-                        return refused
+                        return _with_host_answers(refused, host_answers)
                     async with recovery.save_lock:
                         output = await recovery.hook(hook_input, tool_use_id, context)
                         if recovery.checkpoint_deferred(hook_input.get('session_id'), profile):
                             await self._save_binding(thread_id, recovery.binding)
-                        return output
+                        return _with_host_answers(output, host_answers)
                 matcher_timeout = self._file_hook_timeout(file_sender) if file_sender else None
+                if matcher_timeout is not None:
+                    # Time for the host's hooks this hook asks first, each under its matcher's timeout.
+                    matcher_timeout += sum(math.ceil(_matcher_field(matcher, "timeout") or _DEFAULT_HOOK_TIMEOUT_SECONDS)
+                                           * len(_matcher_field(matcher, "hooks") or [])
+                                           for matcher in host_send_file_hooks)
                 options.hooks = {**(options.hooks or {}), "PreToolUse": [*(options.hooks or {}).get("PreToolUse", []), HookMatcher(hooks=[durable_hook], timeout=matcher_timeout)]}
                 if recovery.decision:
                     # Resume replays the deferred call automatically. Sending an
@@ -1236,7 +1480,7 @@ class ClaudeAgentAdapter:
 
     @staticmethod
     def _file_hook_timeout(file_sender: FileSender) -> int:
-        # The hook waits while a file is read and uploaded (FileSender.refusal),
+        # The hook waits while a file is read and uploaded (FileSender.answer_hook),
         # far longer than the CLI's default hook timeout. The CLI's own timeout
         # is longer still, so the CLI never drops the hook's answer.
         return math.ceil(file_sender.wait_seconds) + SEND_FILE_HOOK_MARGIN_SECONDS
@@ -1284,11 +1528,14 @@ class ClaudeAgentAdapter:
     @staticmethod
     async def _send_file_refusal(file_sender: Optional[FileSender], recovery: Any, hook_input: dict,
                                  *, tool_use_id: Optional[str] = None) -> Optional[dict]:
-        """A PreToolUse denial for a send_file call whose file could not be sent.
+        """Decide a send_file call as the CLI is about to run it: a PreToolUse denial when its file could not be sent.
 
-        A resumed run replays the call that was deferred, which was prepared in
-        the run that made it, so the hook neither waits for nor refuses it
-        again. ``tool_use_id`` is the id the CLI passed beside the input, used
+        A call naming a path has its file uploaded here, and only here: the CLI
+        asks the hook only for a call it will run (one the host's permission
+        rules let through), and the run's hook asks the host's own hooks
+        first. A resumed run replays the call that was deferred, which was
+        prepared in the run that made it, so the hook neither uploads for nor
+        refuses it again. ``tool_use_id`` is the id the CLI passed beside the input, used
         when the input carries none. A call naming a path that comes without
         any id cannot be matched to its upload, so it is denied.
         """
@@ -1306,7 +1553,8 @@ class ClaudeAgentAdapter:
             reason: Optional[str] = ("This send_file call came without a tool call id, so its file could not be "
                                      "matched to an upload. Nothing was sent.")
         else:
-            reason = await file_sender.refusal(tool_use_id)
+            # Only now, with the call about to run, is its file uploaded.
+            reason = await file_sender.answer_hook(tool_use_id, hook_input.get('tool_input'))
         if reason is None:
             return None
         return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny', 'permissionDecisionReason': reason}}
@@ -1572,9 +1820,12 @@ class ClaudeAgentAdapter:
         ``file_sender`` is set when Claude is offered ``send_file`` with a
         ``path``. Then every ``send_file`` call, with a path or not, is held
         back, start and arguments (no live ``TOOL_CALL_ARGS``), until it is
-        whole and decided. A call naming a path is forwarded once its file is
-        uploaded, as OpenBot accepts it (``{"fileId": ...}``); any other call
-        is forwarded as Claude made it (an empty or null ``path`` dropped).
+        whole and decided. A call naming a path is decided by the run's
+        PreToolUse hook, which uploads its file only then, and is forwarded
+        once its file is uploaded, as OpenBot accepts it (``{"fileId": ...}``);
+        the stream waits for that, reading ahead, and refuses a call the CLI
+        goes on from without asking the hook. Any other call is forwarded as
+        Claude made it (an empty or null ``path`` dropped).
         A refused call never reaches the client: no tool call events, no
         snapshot entry, no ``claude:assistant_content`` block, and its denial
         result is not shown (see ``openbot_files``).
@@ -1658,6 +1909,22 @@ class ClaudeAgentAdapter:
                     yield item
 
             message_stream = observe_children(message_stream)
+
+        lookahead = _Lookahead(message_stream) if file_sender is not None else None
+        if lookahead is not None:
+            message_stream = lookahead
+
+        async def decide(call_id: str, args: Any) -> Optional[Any]:
+            """What to forward for a send_file call, or None when it is refused.
+
+            A call naming a path is decided by the run's PreToolUse hook, which
+            alone uploads its file: it is waited for, reading the stream ahead
+            meanwhile. Any other call is decided here, as nothing leaves for it.
+            """
+            assert file_sender is not None and lookahead is not None
+            if file_sender.uploads(args):
+                return await lookahead.until_decided(file_sender, call_id)
+            return await file_sender.prepare(call_id, args)
 
         def close_abandoned_child_calls():
             events = []
@@ -1773,7 +2040,7 @@ class ClaudeAgentAdapter:
             """Decide a set-aside held call from its streamed arguments, now whole, and let go of it."""
             if file_sender is None:
                 return release_held_send_file(call_id, None, stopped=True)
-            forwarded = await file_sender.prepare(call_id, send_file_args(call_id, held_send_files[call_id].json))
+            forwarded = await decide(call_id, send_file_args(call_id, held_send_files[call_id].json))
             return release_held_send_file(call_id, forwarded, stopped=True)
 
         def flush_pending_msg():
@@ -1995,7 +2262,7 @@ class ClaudeAgentAdapter:
                         holding_send_file = False
                         held = held_send_files.pop(current_tool_call_id)
                         model_args = held_send_file_args()
-                        forwarded = await file_sender.prepare(current_tool_call_id, model_args)
+                        forwarded = await decide(current_tool_call_id, model_args)
                         if forwarded is None:
                             # Refused: the run's hook answers Claude with the
                             # reason, and the client never sees the call.
@@ -2114,7 +2381,7 @@ class ClaudeAgentAdapter:
                             for event in await release_set_aside(call_id):
                                 yield event
                         if current_tool_call_id and holding_send_file and current_tool_source == source:
-                            for event in release_held_send_file(current_tool_call_id, await file_sender.prepare(
+                            for event in release_held_send_file(current_tool_call_id, await decide(
                                     current_tool_call_id, held_send_file_args())):
                                 yield event
                     flush_pending_msg()
@@ -2151,7 +2418,7 @@ class ClaudeAgentAdapter:
                         # this point; deciding it twice answers the same.
                         for block in message.content:
                             if isinstance(block, ToolUseBlock) and block.name == SEND_FILE_FULL_NAME and block.id:
-                                decided_send_files[block.id] = await file_sender.prepare(block.id, block.input)
+                                decided_send_files[block.id] = await decide(block.id, block.input)
                                 if block.id in held_send_files and block.id != current_tool_call_id:
                                     # Set aside by another tool call: shown now it is decided.
                                     for event in release_held_send_file(block.id, decided_send_files[block.id]):
@@ -2182,7 +2449,7 @@ class ClaudeAgentAdapter:
                             continue
                         if file_sender is not None and tool_id and getattr(block, 'name', None) == SEND_FILE_FULL_NAME:
                             # Decided above; asked again, it answers the same.
-                            forwarded = await file_sender.prepare(tool_id, block.input)
+                            forwarded = await decide(tool_id, block.input)
                             if forwarded is None:
                                 # Refused: the client never sees the call.
                                 processed_tool_ids.add(tool_id)
