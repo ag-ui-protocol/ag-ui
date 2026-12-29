@@ -517,6 +517,29 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual(inputs.count, 1)
     }
 
+    func test_followUpTrim_keepsAllNewResults() async throws {
+        let first = toolCall("c1", "barChart", args: chartArgs, parent: "a1")
+        let second = toolCall("c2", "barChart", args: chartArgs, parent: "a2")
+        let cases = [
+            (first + text("a2", "Done."), ["c1"]),
+            (first + second, ["c1", "c2"]),
+        ]
+        for (events, expected) in cases {
+            let (agent, transport) = try await makeAgent(
+                scripts: [run("r1", events), run("r2", [])],
+                configure: { $0.maxHistoryLength = 2 }
+            )
+            try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+            let inputs = await transport.inputs
+            XCTAssertEqual(inputs.count, 2)
+            let messages = try XCTUnwrap(inputs.last).messages
+            let calls = messages.flatMap { ($0 as? AssistantMessage)?.toolCalls ?? [] }
+            XCTAssertEqual(calls.map(\.id).sorted(), expected)
+            XCTAssertEqual(messages.compactMap { ($0 as? ToolMessage)?.toolCallId }.sorted(), expected)
+        }
+    }
+
     func test_maxHistoryLength_keepsCallsWithTheirResults_inEveryRequest() async throws {
         // Given: a limit of 2, a frontend call, an empty follow-up, then another message
         let (agent, transport) = try await makeAgent(

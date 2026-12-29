@@ -387,16 +387,17 @@ public final class StatefulAgUiAgent: Sendable {
                             throw error
                         }
                         state = outcome.state
-                        let hasToolResults = await self.recordToolResults(
+                        let answeredCalls = await self.recordToolResults(
                             runId: input.runId, threadId: threadId, generation: generation
                         )
                         // Only a run that finished successfully, in a thread not cleared since, is continued.
-                        guard hasToolResults,
+                        guard !answeredCalls.isEmpty,
                               outcome.canFollowUp,
                               self.config.toolResultMode == .followUpRun,
                               followUpRuns < Self.maxToolFollowUpRuns,
                               !Task.isCancelled,
                               let messages = await self.historyManager.followUpMessages(
+                                  answering: answeredCalls,
                                   in: threadId,
                                   maxLength: self.config.maxHistoryLength,
                                   generation: generation
@@ -626,13 +627,13 @@ public final class StatefulAgUiAgent: Sendable {
     ///
     /// A result whose call is no longer in the history is dropped.
     ///
-    /// - Returns: `true` when at least one tool result was recorded.
-    private func recordToolResults(runId: String, threadId: String, generation: Int) async -> Bool {
-        guard let collector = toolResultCollector else { return false }
-        var recorded = false
+    /// - Returns: The IDs of the calls whose results were recorded.
+    private func recordToolResults(runId: String, threadId: String, generation: Int) async -> Set<String> {
+        guard let collector = toolResultCollector else { return [] }
+        var recorded: Set<String> = []
         for result in await collector.takeResults(runId: runId) {
             if await historyManager.insertToolResult(result, to: threadId, generation: generation) {
-                recorded = true
+                recorded.insert(result.toolCallId)
             }
         }
         return recorded

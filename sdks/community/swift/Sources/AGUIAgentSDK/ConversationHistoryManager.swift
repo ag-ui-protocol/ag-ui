@@ -98,20 +98,26 @@ actor ConversationHistoryManager {
         return (history(for: threadId), generation(of: threadId))
     }
 
-    /// Prepares the messages of a follow-up run: checks the generation, trims to `maxLength`
-    /// when it is above zero, and reads the history, in one step.
+    /// Prepares the messages of a follow-up run that answers the calls `callIds`: checks the
+    /// generation, trims to `maxLength` when it is above zero (keeping those exchanges), and
+    /// reads the history, in one step.
     ///
-    /// - Returns: The messages to send, or `nil` when the thread was cleared since.
+    /// - Returns: The messages to send, or `nil` when the thread was cleared since or no longer
+    ///   holds each of the calls with its result.
     func followUpMessages(
+        answering callIds: Set<String>,
         in threadId: String,
         maxLength: Int,
         generation: Int
     ) -> [any Message]? {
         guard isCurrent(generation, threadId) else { return nil }
         if maxLength > 0 {
-            trim(threadId: threadId, maxLength: maxLength)
+            trim(threadId: threadId, maxLength: maxLength, keeping: callIds)
         }
-        return history(for: threadId)
+        let messages = history(for: threadId)
+        let calls = Set(messages.flatMap { ($0 as? AssistantMessage)?.toolCalls?.map(\.id) ?? [] })
+        let answered = Set(messages.compactMap { ($0 as? ToolMessage)?.toolCallId })
+        return callIds.isSubset(of: calls.intersection(answered)) ? messages : nil
     }
 
     /// Replaces a thread's messages (for example with a messages snapshot). Unlike
@@ -246,6 +252,8 @@ actor ConversationHistoryManager {
     /// - Parameters:
     ///   - threadId: The thread identifier
     ///   - maxLength: Maximum number of messages to keep (excluding system message)
+    ///   - callIds: Calls whose exchanges must be kept. Everything from the oldest of them on
+    ///     stays, even when that exceeds `maxLength`; the next trim applies the limit again.
     ///
     /// ## Example
     ///
@@ -254,7 +262,7 @@ actor ConversationHistoryManager {
     /// await manager.trim(threadId: "chat", maxLength: 3)
     /// // Result: [SystemMessage, User2, Assistant2, User3]
     /// ```
-    public func trim(threadId: String, maxLength: Int) {
+    public func trim(threadId: String, maxLength: Int, keeping callIds: Set<String> = []) {
         guard let history = threadHistories[threadId], history.count > maxLength else {
             return
         }
@@ -273,15 +281,16 @@ actor ConversationHistoryManager {
             }
         }
 
-        // Keep the newest groups that fit.
+        // Keep the newest groups that fit, and go on until every call in `callIds` is kept.
+        var missing = callIds.intersection(messages.compactMap { ($0 as? ToolMessage)?.toolCallId })
         var kept: [[any Message]] = []
         var count = 0
         for group in groups.reversed() {
             let fits = count + group.count <= maxLength
-            guard fits || (kept.isEmpty && maxLength > 0) else { break }
+            guard fits || !missing.isEmpty || (kept.isEmpty && maxLength > 0) else { break }
             kept.insert(group, at: 0)
             count += group.count
-            if !fits { break }
+            missing.subtract(group.compactMap { ($0 as? ToolMessage)?.toolCallId })
         }
 
         let trimmed = kept.flatMap { $0 }
