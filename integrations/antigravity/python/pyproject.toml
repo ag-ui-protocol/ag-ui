@@ -1,7 +1,7 @@
 [project]
 name = "ag_ui_antigravity"
 description = "Google Antigravity integration for the AG-UI Protocol"
-version = "0.2.1"
+version = "0.2.2"
 license-files = ["LICENSE"]
 readme = "README.md"
 requires-python = ">=3.10, <3.15"
@@ -10,7 +10,7 @@ dependencies = [
     # The Antigravity SDK ships a platform-specific wheel that bundles the Go
     # "localharness" binary the Python API drives over a WebSocket. Pinned to a
     # minor range: the SDK is young and its surface is still moving.
-    "google-antigravity>=0.1.8,<0.2.0",
+    "google-antigravity>=0.1.9,<0.2.0",
     "fastapi>=0.115.2",
     "pydantic>=2.11.7",
     "sse-starlette>=2.1.0",

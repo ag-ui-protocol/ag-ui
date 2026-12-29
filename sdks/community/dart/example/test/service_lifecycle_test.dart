@@ -72,6 +72,93 @@ final _chatEndpoint = EndpointConfig.availableEndpoints.first;
 
 void main() {
   test(
+    'a delayed second run arrives after the first success without page cancellation',
+    () async {
+      final client = _ControlledClient();
+      final service = AgUiService(httpClient: client);
+      final state = ChatPageState(endpoint: _chatEndpoint, service: service);
+      addTearDown(state.dispose);
+      state.sendMessage('hello');
+      await client.sent.future;
+      client.respond();
+      client.emit(_started);
+      client.emit({'type': 'RUN_FINISHED', 'threadId': 't', 'runId': 'r'});
+      await pumpEventQueue();
+      expect(state.isLoading, isTrue);
+      expect(client.cancelCount, 0);
+      client.emit({'type': 'RUN_STARTED', 'threadId': 't', 'runId': 'second'});
+      client.emit({'type': 'TEXT_MESSAGE_START', 'messageId': 'second'});
+      client.emit({
+        'type': 'TEXT_MESSAGE_CONTENT',
+        'messageId': 'second',
+        'delta': 'delayed reply',
+      });
+      client.emit({'type': 'TEXT_MESSAGE_END', 'messageId': 'second'});
+      client.emit({'type': 'RUN_FINISHED', 'threadId': 't', 'runId': 'second'});
+      await client.bytes.close();
+      await pumpEventQueue();
+      expect(
+        state.messages.any((message) => message.content == 'delayed reply'),
+        isTrue,
+      );
+      expect(state.isLoading, isFalse);
+    },
+  );
+
+  test(
+    'chat waits for actual EOF after a terminal and disconnects the response',
+    () async {
+      final client = _ControlledClient();
+      final service = AgUiService(httpClient: client);
+      final state = ChatPageState(endpoint: _chatEndpoint, service: service);
+      addTearDown(state.dispose);
+      state.sendMessage('hello');
+      await client.sent.future;
+      client.respond();
+      client.emit(_started);
+      client.emit({'type': 'RUN_FINISHED', 'threadId': 't', 'runId': 'r'});
+      await pumpEventQueue();
+      expect(state.isLoading, isTrue);
+      expect(client.cancelCount, 0);
+      await client.bytes.close();
+      await pumpEventQueue();
+      expect(state.isLoading, isFalse);
+      expect(state.connectionStatus, ConnectionStatus.disconnected);
+    },
+  );
+
+  test('canceling one run keeps connected until the last run stops', () async {
+    final first = _ControlledClient();
+    final second = _ControlledClient();
+    final service = AgUiService(httpClient: _MultiplexClient([first, second]));
+    addTearDown(service.close);
+    final statuses = <ConnectionStatus>[];
+    final statusSubscription = service.connectionStatus.listen(statuses.add);
+    final one = service.sendMessage('agentic_chat', 'one').listen((_) {});
+    final two = service.sendMessage('agentic_chat', 'two').listen((_) {});
+    await Future.wait([first.sent.future, second.sent.future]);
+    first.respond();
+    second.respond();
+    first.emit(_started);
+    second.emit(_started);
+    await pumpEventQueue();
+    expect(statuses.last, ConnectionStatus.connected);
+    final beforeCancel = statuses.length;
+    await one.cancel();
+    await pumpEventQueue();
+    expect(
+      statuses.skip(beforeCancel),
+      isNot(contains(ConnectionStatus.disconnected)),
+    );
+    await two.cancel();
+    await pumpEventQueue();
+    expect(statuses.last, ConnectionStatus.disconnected);
+    await first.bytes.close();
+    await second.bytes.close();
+    await statusSubscription.cancel();
+  });
+
+  test(
     'service disposal cancels an idle response and closes HTTP once',
     () async {
       final client = _ControlledClient();

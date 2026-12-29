@@ -453,29 +453,6 @@ describe("HttpAgent idleTimeoutMs", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("falls back to response.text() on a non-2xx response without a body reader", async () => {
-    const mockResponse = {
-      ok: false,
-      status: 502,
-      headers: new Headers({ "content-type": "application/json" }),
-      body: null,
-      text: vi.fn().mockResolvedValue('{"error":"bad gateway"}'),
-    } as unknown as Response;
-
-    const agent = new HttpAgent({
-      url: "https://example.test/agent",
-      fetch: () => Promise.resolve(mockResponse),
-      idleTimeoutMs: 2_000,
-    });
-
-    await expect(agent.runAgent({ runId: "no-reader-502" })).rejects.toMatchObject({
-      status: 502,
-      payload: { error: "bad gateway" },
-    });
-    expect(mockResponse.text).toHaveBeenCalledTimes(1);
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
   it("times out a non-2xx response whose error body stalls after one chunk", async () => {
     let body: BodyHandle | undefined;
     const agent = new HttpAgent({

@@ -15,8 +15,24 @@ enum ChatMessageType {
   card,
 }
 
+enum ChatRowNamespace { message, toolCall, local }
+
 class ChatMessage {
   final String id;
+  final String? threadId;
+  final String? toolCallId;
+
+  (String?, ChatRowNamespace, String) get displayKey => (
+    threadId,
+    switch (type) {
+      ChatMessageType.user ||
+      ChatMessageType.assistant ||
+      ChatMessageType.reasoning => ChatRowNamespace.message,
+      ChatMessageType.tool => ChatRowNamespace.toolCall,
+      _ => ChatRowNamespace.local,
+    },
+    id,
+  );
   final ChatMessageType type;
   final String content;
   final DateTime timestamp;
@@ -33,6 +49,8 @@ class ChatMessage {
 
   ChatMessage({
     required this.id,
+    this.threadId,
+    this.toolCallId,
     required this.type,
     required this.content,
     required this.timestamp,
@@ -47,6 +65,8 @@ class ChatMessage {
 
   ChatMessage copyWith({
     String? id,
+    String? threadId,
+    String? toolCallId,
     ChatMessageType? type,
     String? content,
     DateTime? timestamp,
@@ -60,6 +80,8 @@ class ChatMessage {
   }) {
     return ChatMessage(
       id: id ?? this.id,
+      threadId: threadId ?? this.threadId,
+      toolCallId: toolCallId ?? this.toolCallId,
       type: type ?? this.type,
       content: content ?? this.content,
       timestamp: timestamp ?? this.timestamp,
@@ -97,7 +119,7 @@ class ChatMessage {
       );
     } else if (event is TextMessageEndEvent) {
       return ChatMessage(
-        id: event.messageId ?? 'assistant_${DateTime.now().millisecondsSinceEpoch}',
+        id: event.messageId,
         type: ChatMessageType.assistant,
         content: '',
         timestamp: timestamp,
@@ -113,7 +135,7 @@ class ChatMessage {
       );
     } else if (event is ToolCallResultEvent) {
       return ChatMessage(
-        id: event.toolCallId ?? 'tool_${DateTime.now().millisecondsSinceEpoch}',
+        id: event.toolCallId,
         type: ChatMessageType.tool,
         content: 'Tool Result',
         timestamp: timestamp,

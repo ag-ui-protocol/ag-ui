@@ -49,7 +49,7 @@ jobs:
 
       - name: Install dependencies
         working-directory: sdks/community/dart
-        run: dart pub get
+        run: dart pub get --no-example
 
       # Advisory (non-blocking): reports files that differ from `dart format`
       # but does not fail the build. The repo's own CI does not enforce
@@ -62,10 +62,11 @@ jobs:
       # Fail only on analyzer *errors*, not warnings/infos. The codebase carries
       # pre-existing warnings/infos that the repo's CI never gated on; promoting
       # them to fatal (`--fatal-infos`/default `--fatal-warnings`) would block
-      # every publish. Real errors still abort the build.
+      # every publish. Real errors still abort the build. example/ is left out:
+      # it is a Flutter app, and this job installs only the Dart SDK.
       - name: Analyze
         working-directory: sdks/community/dart
-        run: dart analyze --no-fatal-warnings
+        run: dart analyze --no-fatal-warnings lib test tool
 
       - name: Run tests
         working-directory: sdks/community/dart
@@ -95,7 +96,7 @@ jobs:
 
       - name: Install dependencies
         working-directory: sdks/community/dart
-        run: dart pub get
+        run: dart pub get --no-example
 
       # Pre-publish gate (mirrors the Kotlin job's "abort publish if tests
       # regressed" check): pub.dev rejects re-publishing an existing version,
@@ -116,12 +117,14 @@ jobs:
           fi
           echo "$PKG $VERSION is not yet on pub.dev - OK to publish."
 
+      # `--ignore-warnings` matches the real publish: `--force` uploads despite
+      # warnings, but a dry run exits 65 on them. Errors still fail both.
       - name: Publish to pub.dev (dry-run)
         if: inputs.dry_run == true
         working-directory: sdks/community/dart
         run: |
           echo "🔍 Validating package without publishing..."
-          dart pub publish --dry-run
+          dart pub publish --dry-run --ignore-warnings
 
       - name: Publish to pub.dev
         if: inputs.dry_run == false

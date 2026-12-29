@@ -16,7 +16,7 @@ and never pauses the flow. This one suspends the flow itself.
 """
 
 import json
-from typing import Any
+from typing import Any, ClassVar
 
 from crewai.flow.flow import Flow, listen, start
 from crewai.flow import human_feedback
@@ -25,6 +25,7 @@ from litellm import acompletion
 from ag_ui_crewai._config import resolve_provider_timeout_seconds
 from ag_ui_crewai.sdk import CopilotKitState, copilotkit_stream
 from ag_ui_crewai._hitl import agui_feedback_provider
+from ag_ui_crewai.run_guidance import run_guidance_messages
 
 MODEL = "openai/gpt-5.4"
 
@@ -72,16 +73,15 @@ def _parse_json_object(raw: Any) -> dict:
 class InterruptFlow(Flow[AgentState]):
     """Scheduling assistant that suspends mid-run for the user's time choice."""
 
+    ag_ui_run_guidance: ClassVar[bool] = True
+
     @start()
     async def understand_request(self):
         """Work out the meeting to book from the conversation so far."""
         response = await acompletion(
             timeout=resolve_provider_timeout_seconds(),
             model=MODEL,
-            messages=[
-                {"role": "system", "content": EXTRACT_PROMPT},
-                *self.state.messages,
-            ],
+            messages=run_guidance_messages(EXTRACT_PROMPT, self.state.messages),
         )
         details = _parse_json_object(response.choices[0].message.content)
         self.state.topic = (details.get("topic") or "a call").strip()
@@ -130,8 +130,7 @@ class InterruptFlow(Flow[AgentState]):
                 timeout=resolve_provider_timeout_seconds(),
                 model=MODEL,
                 messages=[
-                    {"role": "system", "content": CONFIRM_PROMPT},
-                    *self.state.messages,
+                    *run_guidance_messages(CONFIRM_PROMPT, self.state.messages),
                     {"role": "system", "content": outcome},
                 ],
                 stream=True,

@@ -1,5 +1,5 @@
 import { Observable, from, defer, throwError } from "rxjs";
-import { mergeMap, switchMap } from "rxjs/operators";
+import { switchMap } from "rxjs/operators";
 import { resolveIdleTimeoutMs } from "../agent/types";
 
 export enum HttpEventType {
@@ -71,67 +71,6 @@ export const runHttpRequest = (
   );
 };
 
-function buildHttpError(status: number, contentType: string, text: string): Error {
-  let payload: unknown = text;
-  if (contentType.includes("application/json")) {
-    try {
-      payload = JSON.parse(text);
-    } catch {
-      /* keep raw text */
-    }
-  }
-  const err: Error & { status?: number; payload?: unknown } = new Error(
-    `HTTP ${status}: ${typeof payload === "string" ? payload : JSON.stringify(payload)}`,
-  );
-  err.status = status;
-  err.payload = payload;
-  return err;
-}
-
-function readErrorBody(
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-  status: number,
-  contentType: string,
-  onActivity: () => void,
-): Observable<never> {
-  return new Observable<never>((subscriber) => {
-    let settled = false;
-    const decoder = new TextDecoder();
-    const chunks: string[] = [];
-
-    (async () => {
-      try {
-        while (!subscriber.closed) {
-          const { done, value } = await reader.read();
-          if (done) {
-            settled = true;
-            break;
-          }
-          if (subscriber.closed) {
-            break;
-          }
-          onActivity();
-          if (value !== undefined) {
-            chunks.push(decoder.decode(value, { stream: true }));
-          }
-        }
-        if (!subscriber.closed) {
-          chunks.push(decoder.decode());
-          subscriber.error(buildHttpError(status, contentType, chunks.join("")));
-        }
-      } catch (error) {
-        settled = true;
-        subscriber.error(error);
-      }
-    })();
-
-    return () => {
-      if (settled) return;
-      void reader.cancel().catch(() => {});
-    };
-  });
-}
-
 function buildHttpRequest(
   fetchResponse: () => Promise<Response>,
   onActivity?: () => void,
@@ -141,17 +80,7 @@ function buildHttpRequest(
     switchMap((response) => {
       onActivity?.();
       if (!response.ok) {
-        const contentType = response.headers.get("content-type") || "";
-        if (onActivity) {
-          const reader = response.body?.getReader?.();
-          if (reader) {
-            return readErrorBody(reader, response.status, contentType, onActivity);
-          }
-        }
-        // Read the (small) error body once, then error the stream
-        return from(response.text()).pipe(
-          mergeMap((text) => throwError(() => buildHttpError(response.status, contentType, text))),
-        );
+        return readHttpError(response, onActivity);
       }
       // Emit headers event first
       const headersEvent: HttpHeadersEvent = {
@@ -210,6 +139,106 @@ function buildHttpRequest(
       });
     }),
   );
+}
+
+// Bound both the decoded payload and the diagnostic copied into the message.
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
+const MAX_ERROR_MESSAGE_CHARS = 4 * 1024;
+const TRUNCATED = " [truncated]";
+
+function errorMessageExcerpt(payload: unknown, text: string): string {
+  let detail: string;
+  try {
+    detail = typeof payload === "string" ? payload : JSON.stringify(payload);
+  } catch {
+    // Deep JSON can parse successfully but exceed the serializer's stack limit.
+    detail = text;
+  }
+  if (detail.length <= MAX_ERROR_MESSAGE_CHARS) return detail;
+
+  // If a surrogate pair straddles the cutoff, omit the entire code point.
+  let end = MAX_ERROR_MESSAGE_CHARS;
+  const last = detail.codePointAt(end - 1);
+  if (last !== undefined && last > 0xffff) end--;
+  return detail.slice(0, end) + TRUNCATED;
+}
+
+function readHttpError(response: Response, onActivity?: () => void): Observable<never> {
+  return new Observable((subscriber) => {
+    const reader = response.body?.getReader();
+    let finished = false;
+    let cancelled = false;
+    const cancel = () => {
+      if (reader && !finished && !cancelled) {
+        cancelled = true;
+        // Cleanup must not replace the HTTP error or produce an unhandled rejection.
+        void reader.cancel().catch((error) => {
+          if ((error as DOMException)?.name === "AbortError") {
+            return;
+          }
+          console.warn("Failed to cancel HTTP response reader:", error);
+        });
+      }
+    };
+
+    void (async () => {
+      let text = "";
+      let truncated = false;
+      const decoder = new TextDecoder();
+      try {
+        let bytes = 0;
+        if (reader) {
+          while (!subscriber.closed) {
+            const { done, value } = await reader.read();
+            if (subscriber.closed) return;
+            if (done) {
+              finished = true;
+              text += decoder.decode();
+              break;
+            }
+            onActivity?.();
+            const accepted = value.subarray(0, MAX_ERROR_BODY_BYTES - bytes);
+            text += decoder.decode(accepted, { stream: true });
+            bytes += accepted.byteLength;
+            if (bytes === MAX_ERROR_BODY_BYTES) {
+              // Do not fetch another chunk to probe for EOF, or flush an
+              // incomplete UTF-8 character at the preview boundary.
+              truncated = true;
+              cancel();
+              break;
+            }
+          }
+        }
+        if (subscriber.closed) return;
+        let payload: unknown = text;
+        if (truncated) {
+          payload = text + TRUNCATED;
+        } else if (response.headers.get("content-type")?.includes("application/json")) {
+          try {
+            payload = JSON.parse(text);
+          } catch {
+            // Preserve the readable text for non-JSON error responses.
+          }
+        }
+        const excerpt = errorMessageExcerpt(payload, text);
+        const error: Error & { status?: number; payload?: unknown } = new Error(
+          `HTTP ${response.status}: ${excerpt}`,
+        );
+        error.status = response.status;
+        error.payload = payload;
+        subscriber.error(error);
+      } catch (error) {
+        // Teardown runs synchronously on error. Cancelling an errored reader
+        // would report the same read failure again as a cleanup warning.
+        finished = true;
+        subscriber.error(error);
+      } finally {
+        cancel();
+        reader?.releaseLock();
+      }
+    })();
+    return cancel;
+  });
 }
 
 /**

@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'package:flutter/material.dart';
 import '../models/chat_message.dart';
 
@@ -12,7 +11,6 @@ class ChatMessageWidget extends StatelessWidget {
     final theme = Theme.of(context);
 
     if (message.type == ChatMessageType.image) {
-      final base64Str = message.content.split(',').last;
       return Padding(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
         child: Row(
@@ -21,18 +19,25 @@ class ChatMessageWidget extends StatelessWidget {
             CircleAvatar(
               radius: 16,
               backgroundColor: theme.colorScheme.primary,
-              child: Icon(Icons.image, size: 20, color: theme.colorScheme.onPrimary),
+              child: Icon(
+                Icons.image,
+                size: 20,
+                color: theme.colorScheme.onPrimary,
+              ),
             ),
             const SizedBox(width: 8),
             Flexible(
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(12),
-                child: Image.memory(
-                  base64Decode(base64Str),
-                  fit: BoxFit.contain,
-                  width: 300,
-                  errorBuilder: (_, __, ___) => const Text('(image failed to load)'),
-                ),
+                child: message.imageBytes == null
+                    ? const Text('(image failed to load)')
+                    : Image.memory(
+                        message.imageBytes!,
+                        fit: BoxFit.contain,
+                        width: 300,
+                        errorBuilder: (_, __, ___) =>
+                            const Text('(image failed to load)'),
+                      ),
               ),
             ),
           ],
@@ -65,8 +70,11 @@ class ChatMessageWidget extends StatelessWidget {
             CircleAvatar(
               radius: 16,
               backgroundColor: theme.colorScheme.primaryContainer,
-              child: Icon(Icons.person, size: 20,
-                          color: theme.colorScheme.onPrimaryContainer),
+              child: Icon(
+                Icons.person,
+                size: 20,
+                color: theme.colorScheme.onPrimaryContainer,
+              ),
             ),
           ],
         ),
@@ -110,8 +118,11 @@ class ChatMessageWidget extends StatelessWidget {
             CircleAvatar(
               radius: 16,
               backgroundColor: theme.colorScheme.primaryContainer,
-              child: Icon(Icons.person, size: 20,
-                          color: theme.colorScheme.onPrimaryContainer),
+              child: Icon(
+                Icons.person,
+                size: 20,
+                color: theme.colorScheme.onPrimaryContainer,
+              ),
             ),
           ],
         ),
@@ -127,8 +138,9 @@ class ChatMessageWidget extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       child: Row(
-        mainAxisAlignment:
-            isUser ? MainAxisAlignment.end : MainAxisAlignment.start,
+        mainAxisAlignment: isUser
+            ? MainAxisAlignment.end
+            : MainAxisAlignment.start,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (!isUser) ...[
@@ -137,18 +149,18 @@ class ChatMessageWidget extends StatelessWidget {
               backgroundColor: isAssistant
                   ? theme.colorScheme.primary
                   : isTool
-                      ? theme.colorScheme.secondary
-                      : (isThinking || isReasoning)
-                          ? theme.colorScheme.tertiary
-                          : theme.colorScheme.surface,
+                  ? theme.colorScheme.secondary
+                  : (isThinking || isReasoning)
+                  ? theme.colorScheme.tertiary
+                  : theme.colorScheme.surface,
               child: Icon(
                 isAssistant
                     ? Icons.smart_toy
                     : isTool
-                        ? Icons.build
-                        : (isThinking || isReasoning)
-                            ? Icons.psychology
-                            : Icons.info,
+                    ? Icons.build
+                    : (isThinking || isReasoning)
+                    ? Icons.psychology
+                    : Icons.info,
                 size: 20,
                 color: theme.colorScheme.onPrimary,
               ),
@@ -162,8 +174,8 @@ class ChatMessageWidget extends StatelessWidget {
                 color: isUser
                     ? theme.colorScheme.primaryContainer
                     : (isThinking || isReasoning)
-                        ? theme.colorScheme.tertiaryContainer.withOpacity(0.5)
-                        : theme.colorScheme.surfaceVariant,
+                    ? theme.colorScheme.tertiaryContainer.withOpacity(0.5)
+                    : theme.colorScheme.surfaceVariant,
                 borderRadius: BorderRadius.only(
                   topLeft: Radius.circular(isUser ? 20 : 4),
                   topRight: Radius.circular(isUser ? 4 : 20),
@@ -200,8 +212,8 @@ class ChatMessageWidget extends StatelessWidget {
                       color: isUser
                           ? theme.colorScheme.onPrimaryContainer
                           : (isThinking || isReasoning)
-                              ? theme.colorScheme.onTertiaryContainer
-                              : theme.colorScheme.onSurfaceVariant,
+                          ? theme.colorScheme.onTertiaryContainer
+                          : theme.colorScheme.onSurfaceVariant,
                     ),
                   ),
                   if (message.isStreaming) ...[

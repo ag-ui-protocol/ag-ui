@@ -1,5 +1,6 @@
 import { HttpAgent } from "@ag-ui/client";
 import type { AgentSubscriber, RunAgentInput } from "@ag-ui/client";
+import type { AgentCapabilities } from "@ag-ui/core";
 import { reconcileLegacyResumeInterrupts } from "./interrupts";
 
 export * from './agent'
@@ -29,6 +30,16 @@ export type {
   A2UIAttemptRecord,
 } from '@ag-ui/a2ui-toolkit'
 export class LangGraphHttpAgent extends HttpAgent {
+  /**
+   * Declares this agent's framework. A host reads `identity.type` to tell
+   * which framework an agent runs on; a bundler can rename the class, so the
+   * class name cannot tell it. Other capabilities stay undeclared, which AG-UI
+   * reads as unknown, not as unsupported.
+   */
+  override async getCapabilities(): Promise<AgentCapabilities> {
+    return { identity: { type: "langgraph" } };
+  }
+
   // Mirror LangGraphAgent: keep legacy forwardedProps.command.resume working
   // when an upstream agent emits RUN_FINISHED.outcome=interrupt (which records
   // pendingInterrupts on the base AbstractAgent). Harmless otherwise — with a

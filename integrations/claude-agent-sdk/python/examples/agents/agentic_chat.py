@@ -14,6 +14,7 @@ def create_agentic_chat_adapter() -> ClaudeAgentAdapter:
     return ClaudeAgentAdapter(
         name="agentic_chat",
         description="General purpose agentic chat assistant",
+        run_guidance=True,
         options={
             "model": "claude-haiku-4-5",
             "system_prompt": "You are a helpful assistant with access to tools.",
