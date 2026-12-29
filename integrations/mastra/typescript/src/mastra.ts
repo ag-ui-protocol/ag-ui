@@ -1129,6 +1129,8 @@ export class MastraAgent extends AbstractAgent {
    * to clones too. The default hook passes only `config`, so a subclass whose
    * constructor takes extra arguments must override this hook to supply them;
    * {@link clone} still copies the alias, headers and middlewares afterwards.
+   * That is all it copies: any other instance state a subclass accumulates
+   * must be re-established in this hook.
    */
   protected constructClone(config: MastraAgentConfig): this {
     const AgentClass = this.constructor as new (

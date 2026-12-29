@@ -37,6 +37,9 @@ class TaggedAgent extends MastraAgent {
   }
 }
 
+/** A grandchild that inherits TaggedAgent's constructor and run() override. */
+class DeepTaggedAgent extends TaggedAgent {}
+
 /** A subclass whose constructor needs an extra argument. */
 class PrefixedAgent extends MastraAgent {
   constructor(
@@ -107,6 +110,20 @@ describe("MastraAgent.clone()", () => {
     expect(textDeltas(await collectEvents(agent, makeInput()))).toEqual([
       "[demo] Hello",
     ]);
+    expect(textDeltas(await collectEvents(cloned, makeInput()))).toEqual([
+      "[demo] Hello",
+    ]);
+  });
+
+  it("keeps a grandchild subclass prototype on the clone", async () => {
+    const agent = new DeepTaggedAgent({
+      agentId: "deep-tagged",
+      agent: new FakeLocalAgent({ streamChunks: STREAM_CHUNKS }) as any,
+    });
+
+    const cloned = agent.clone();
+
+    expect(cloned).toBeInstanceOf(DeepTaggedAgent);
     expect(textDeltas(await collectEvents(cloned, makeInput()))).toEqual([
       "[demo] Hello",
     ]);
