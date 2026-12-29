@@ -92,15 +92,18 @@ export class FilterToolCallsMiddleware extends Middleware {
       // older occurrence of the same ID to the ledger mid-stream, and that
       // older call's decision must not take over the open stream.
       const openStreamDecisions = new Map<string, boolean[]>();
-      // Results a snapshot omitted because their owner was ambiguous (see
-      // filterMessages). The omission has to stick for the rest of the
-      // run: the same result arriving as a live TOOL_CALL_RESULT would
-      // otherwise be handed to the earliest unanswered call — the allowed
-      // one, whenever it came first — forwarded, and then kept by every
-      // later snapshot through the exact message-ID match that forwarding
-      // recorded. Remembering the result itself, rather than assigning it
-      // to a blocked occurrence, leaves the calls' own accounting (who is
-      // still awaiting a result) exactly as it was.
+      // Results omitted because their owner was ambiguous, whether a
+      // snapshot omitted them (see filterMessages) or they arrived live
+      // while conflicting calls were still unanswered. The omission has
+      // to stick for the rest of the run, in both directions: a result a
+      // snapshot omitted would otherwise be handed to the earliest
+      // unanswered call when it arrives live — the allowed one, whenever
+      // it came first — forwarded, and then kept by every later snapshot
+      // through the exact message-ID match that forwarding recorded; and
+      // a result omitted live would otherwise reappear in the next
+      // snapshot that restates it. Remembering the result itself, rather
+      // than assigning it to a blocked occurrence, leaves the calls' own
+      // accounting (who is still awaiting a result) exactly as it was.
       const ambiguousResultIds = new Set<string>();
       const occurrencesFor = (toolCallId: string): ToolCallOccurrence[] => {
         let occurrences = occurrencesById.get(toolCallId);
@@ -211,8 +214,15 @@ export class FilterToolCallsMiddleware extends Middleware {
           // under one assistant message both end before their results
           // arrive in order, so newest-first would hand the first result
           // to the second call. Only when no streamed call is awaiting a
-          // result does the earliest unanswered occurrence take it. If
-          // every occurrence is already answered and their filter
+          // result does the earliest unanswered occurrence take it — and
+          // not even then when several unanswered occurrences disagree on
+          // filtering: with no streamed ordering to go by, the owner is
+          // ambiguous in exactly the snapshot sense, so the result is
+          // omitted (and remembered, so the next snapshot omits it too)
+          // rather than handed to the allowed call whenever it came
+          // first. The calls stay unanswered, so a further unmatched
+          // result is omitted the same way, while an exact match still
+          // passes. If every occurrence is already answered and their filter
           // decisions conflict, an unmatched result is a replay whose
           // owner cannot be told from insertion order (a snapshot may
           // have appended an older call after the streamed one), so it is
@@ -249,6 +259,17 @@ export class FilterToolCallsMiddleware extends Middleware {
                   )
                 : newestStreamed;
             const pending = occurrences.find((candidate) => !candidate.resultSeen);
+            if (
+              !exact &&
+              !streamed &&
+              occurrences.some((candidate) => !candidate.resultSeen && candidate.blocked) &&
+              occurrences.some((candidate) => !candidate.resultSeen && !candidate.blocked)
+            ) {
+              ambiguousResultIds.add(
+                resultKey(toolCallResultEvent.toolCallId, toolCallResultEvent.messageId),
+              );
+              return null;
+            }
             if (
               !exact &&
               !streamed &&
