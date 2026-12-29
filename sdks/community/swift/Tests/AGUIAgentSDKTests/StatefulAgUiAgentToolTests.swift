@@ -1257,6 +1257,51 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual((history[3] as? AssistantMessage)?.content, "Done.")
     }
 
+    // MARK: - Events after a run closed
+
+    func test_afterARunClosed_onlyRunStartedOrALateRunErrorIsAccepted() async throws {
+        let started = RunStartedEvent(threadId: "t1", runId: "r1")
+        let finished = RunFinishedEvent(threadId: "t1", runId: "r1")
+        let failed = RunErrorEvent(message: "Failed")
+        let late = text("late", "Late.")
+        let cases: [(name: String, events: [any AGUIEvent], isRejected: Bool, requests: Int)] = [
+            ("RUN_FINISHED after RUN_ERROR", [failed, finished], true, 1),
+            ("RUN_ERROR after RUN_ERROR", [failed, failed], true, 1),
+            ("text after RUN_ERROR", [failed] + late, true, 1),
+            ("text after RUN_FINISHED", [finished] + late, true, 1),
+            ("RUN_FINISHED twice", [finished, finished], true, 1),
+            ("RUN_ERROR after RUN_FINISHED", [finished, failed], false, 1),
+            ("RUN_STARTED after RUN_ERROR", [failed, started, finished], false, 2),
+            ("RUN_STARTED after RUN_FINISHED", [finished, started, finished], false, 2),
+        ]
+        for (name, events, isRejected, requests) in cases {
+            let tool = RecordingChartTool()
+            let (agent, transport) = try await makeAgent(
+                scripts: [[started] + toolCall("c1", "barChart", args: chartArgs) + events, run("r2", [])],
+                tool: tool
+            )
+
+            var thrown: (any Error)?
+            var received: [any AGUIEvent] = []
+            do {
+                for try await event in try await agent.chat(message: "Chart", threadId: "t1") {
+                    received.append(event)
+                }
+            } catch {
+                thrown = error
+            }
+
+            XCTAssertEqual(thrown is AGUIProtocolError, isRejected, name)
+            XCTAssertFalse(received.contains { $0 is TextMessageStartEvent }, name)
+            let inputs = await transport.inputs
+            XCTAssertEqual(inputs.count, requests, name)
+            let history = await agent.history(for: "t1")
+            XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool], name)
+            let executed = await tool.receivedArguments
+            XCTAssertEqual(executed, [chartArgs], name)
+        }
+    }
+
     // MARK: - Calls the server answered
 
     func test_registeredCallTheServerAnswered_isNotExecuted_andKeepsOneResult() async throws {

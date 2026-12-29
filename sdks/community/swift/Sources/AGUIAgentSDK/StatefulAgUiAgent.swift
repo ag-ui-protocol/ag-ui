@@ -327,23 +327,35 @@ public final class StatefulAgUiAgent: Sendable {
         let rawStream: AsyncThrowingStream<any AGUIEvent, Error>
         if let transport = agentTransport {
             // Test path: transport yields events directly
-            rawStream = transport.run(input: input)
+            rawStream = Self.rejectingEventsAfterClose(transport.run(input: input))
         } else {
             // Production path: httpAgent performs SSE over HTTP
             let events = try await httpAgent.run(input, endpoint: config.endpoint)
-            rawStream = AsyncThrowingStream { continuation in
-                let task = Task {
-                    do {
-                        for try await event in events { continuation.yield(event) }
-                        continuation.finish()
-                    } catch { continuation.finish(throwing: error) }
-                }
-                continuation.onTermination = { _ in task.cancel() }
-            }
+            rawStream = Self.rejectingEventsAfterClose(events)
         }
         guard let manager = toolExecutionManager else { return rawStream }
         await toolResultCollector?.begin(runId: input.runId)
         return await manager.processEventStream(rawStream, threadId: input.threadId, runId: input.runId)
+    }
+
+    private static func rejectingEventsAfterClose<S: AsyncSequence>(
+        _ events: S
+    ) -> AsyncThrowingStream<any AGUIEvent, Error> where S.Element == any AGUIEvent {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                var phase = RunPhase.open
+                do {
+                    for try await event in events {
+                        try phase.advance(with: event)
+                        continuation.yield(event)
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
     }
 
     /// Delivers the events of the first run and, in ``ToolResultMode/followUpRun`` mode, of
@@ -745,6 +757,31 @@ private struct ToolCallDrafts {
     /// The calls in the history that were reopened and never closed again.
     var cutOffReopenedIds: [String] {
         drafts.filter { $0.isInHistory && $0.isReopened && !$0.isComplete }.map(\.id)
+    }
+}
+
+// MARK: - RunPhase
+
+private enum RunPhase {
+    case open
+    case finished
+    case failed
+
+    mutating func advance(with event: any AGUIEvent) throws {
+        switch (self, event) {
+        case (_, is RunStartedEvent):
+            self = .open
+        case (.open, is RunErrorEvent), (.finished, is RunErrorEvent):
+            self = .failed
+        case (.open, is RunFinishedEvent):
+            self = .finished
+        case (.open, _):
+            break
+        case (.finished, _), (.failed, _):
+            throw AGUIProtocolError(
+                message: "Cannot send event type '\(event.eventType.rawValue)': the run has already closed"
+            )
+        }
     }
 }
 
