@@ -1015,6 +1015,8 @@ class EventTranslator:
                         if fc.name not in self.lro_emitted_ids_by_name:
                             self.lro_emitted_ids_by_name[fc.name] = []
                         self.lro_emitted_ids_by_name[fc.name].append(fc.id)
+                        async for event in self._close_reasoning_stream():
+                            yield event
                         yield ToolCallStartEvent(
                             type=EventType.TOOL_CALL_START,
                             tool_call_id=fc.id,
@@ -1455,13 +1457,18 @@ class EventTranslator:
         )
     
     async def force_close_streaming_message(self) -> AsyncGenerator[BaseEvent, None]:
-        """Force close any open streaming message.
+        """Force close any open streaming reasoning or text message.
         
-        This should be called before ending a run to ensure proper message termination.
+        This should be called before starting tool calls or ending a run to
+        ensure proper message termination.
         
         Yields:
-            TEXT_MESSAGE_END event if there was an open streaming message
+            REASONING_MESSAGE_END / REASONING_END and/or TEXT_MESSAGE_END events
+            if there was an open stream
         """
+        async for event in self._close_reasoning_stream():
+            yield event
+
         if self._is_streaming and self._streaming_message_id:
             logger.warning(f"🚨 Force-closing unterminated streaming message: {self._streaming_message_id}")
 

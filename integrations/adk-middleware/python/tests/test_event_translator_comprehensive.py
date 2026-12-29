@@ -1826,3 +1826,73 @@ class TestThoughtHandling:
         duplicate_content = [e for e in second_events if isinstance(e, ReasoningMessageContentEvent)]
         assert len(duplicate_content) == 0, \
             "Final aggregate must not re-emit ReasoningMessageContentEvent (duplicate)"
+
+    @pytest.mark.asyncio
+    async def test_reasoning_closes_before_tool_call_and_reopens_with_new_id(self, translator):
+        """Reasoning opened before a tool call must close before TOOL_CALL_START so
+        reasoning after the tool call opens a new message_id (issue #3796)."""
+        from google.adk.events import Event
+        from google.genai import types as t
+
+        def ev(parts, partial):
+            return Event(
+                author="agent",
+                partial=partial,
+                content=t.Content(role="model", parts=parts),
+            )
+
+        call = t.Part(function_call=t.FunctionCall(id="call-1", name="search", args={}))
+        result = t.Part(
+            function_response=t.FunctionResponse(id="call-1", name="search", response={"r": 1})
+        )
+        adk_events = [
+            ev([t.Part(text="plan A", thought=True)], True),
+            ev([t.Part(text="plan A", thought=True), call], False),
+            Event(author="agent", content=t.Content(role="user", parts=[result])),
+            ev([t.Part(text="plan B", thought=True)], True),
+            ev([t.Part(text="Answer")], True),
+        ]
+
+        out = []
+        for adk_event in adk_events:
+            async for ag_event in translator.translate(adk_event, "thread_1", "run_1"):
+                out.append(ag_event)
+
+        types_order = [e.type for e in out]
+        tool_idx = types_order.index(EventType.TOOL_CALL_START)
+        first_end_idx = types_order.index(EventType.REASONING_END)
+        assert first_end_idx < tool_idx, "First reasoning block must close before TOOL_CALL_START"
+
+        contents = [e for e in out if e.type == EventType.REASONING_MESSAGE_CONTENT]
+        assert [c.delta for c in contents] == ["plan A", "plan B"]
+        assert contents[0].message_id != contents[1].message_id
+
+    @pytest.mark.asyncio
+    async def test_reasoning_closes_before_lro_tool_call(self, translator):
+        """An open reasoning stream must also close before an LRO TOOL_CALL_START."""
+        from google.adk.events import Event
+        from google.genai import types as t
+
+        thought_ev = Event(
+            author="agent",
+            partial=True,
+            content=t.Content(role="model", parts=[t.Part(text="thinking", thought=True)]),
+        )
+        lro_ev = Event(
+            author="agent",
+            partial=False,
+            long_running_tool_ids={"lro-1"},
+            content=t.Content(
+                role="model",
+                parts=[t.Part(function_call=t.FunctionCall(id="lro-1", name="ask", args={"q": "ok"}))],
+            ),
+        )
+
+        out = []
+        async for e in translator.translate(thought_ev, "thread_1", "run_1"):
+            out.append(e)
+        async for e in translator.translate_lro_function_calls(lro_ev):
+            out.append(e)
+
+        types_order = [e.type for e in out]
+        assert types_order.index(EventType.REASONING_END) < types_order.index(EventType.TOOL_CALL_START)
