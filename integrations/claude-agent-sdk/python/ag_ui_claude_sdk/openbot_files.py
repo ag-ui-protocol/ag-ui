@@ -894,7 +894,8 @@ def _connection_failure(error: httpx.TransportError, *, whole_file_sent: bool, s
 UNREADABLE_ARGUMENTS = object()
 #: The send_file arguments a call with ``path`` may carry. ``content`` and
 #: ``fileId`` only when empty; ``encoding`` is not used (OpenBot ignores it
-#: beside a fileId). Any other argument given is refused, never dropped unseen.
+#: beside a fileId). Any other argument given is refused, never dropped unseen:
+#: as OpenBot reads it, only null is absent, so an empty string is given.
 _TAKEN_WITH_PATH = frozenset(("path", "name", "content", "fileId", "encoding"))
 
 
@@ -1042,8 +1043,7 @@ class FileSender:
             # OpenBot trims a fileId, so a blank one is none there; blank content is still contents.
             if value not in (None, "") and not (other == "fileId" and isinstance(value, str) and not value.strip()):
                 raise FileRefused(f"Give either `path` or `{other}`, not both. Nothing was sent.")
-        others = sorted(key for key, value in args.items()
-                        if key not in _TAKEN_WITH_PATH and value not in (None, ""))
+        others = sorted(key for key, value in args.items() if key not in _TAKEN_WITH_PATH and value is not None)
         if others:
             logger.info("send_file by path refused: it was also given %s", ", ".join(others))
             listed = ", ".join(f"`{key}`" for key in others)

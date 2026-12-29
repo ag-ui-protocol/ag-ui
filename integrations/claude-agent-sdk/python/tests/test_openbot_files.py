@@ -2640,7 +2640,10 @@ async def test_a_content_length_of_non_ascii_digits_is_read_as_no_length(workdir
     assert size == 5 and saved.read_bytes() == b"hello"
 
 
-@pytest.mark.parametrize("extra", [{"caption": "Q3"}, {"caption": "Q3", "mimeType": "text/plain"}])
+# An empty string is an argument given, as OpenBot reads it ({"fileId": X, "bogus": ""} is refused there);
+# only null counts as absent.
+@pytest.mark.parametrize("extra", [{"caption": "Q3"}, {"caption": "Q3", "mimeType": "text/plain"},
+                                   {"caption": ""}, {"caption": "", "mimeType": None}])
 async def test_other_arguments_beside_a_path_are_refused_naming_them_not_dropped(workdir, caplog, extra):
     (workdir / "a.txt").write_text("hi")
     fake = FakeOpenBot()
@@ -2648,8 +2651,8 @@ async def test_other_arguments_beside_a_path_are_refused_naming_them_not_dropped
     with caplog.at_level(logging.INFO, logger="ag_ui_claude_sdk.openbot_files"):
         assert await sender.prepare("tc1", {"path": "a.txt", **extra}) is None
     reason = await refusal_of(sender, "tc1")
-    for key in extra:
-        assert f"`{key}`" in reason and key in caplog.text
+    for key, value in extra.items():
+        assert (f"`{key}`" in reason and key in caplog.text) is (value is not None)
     assert reason.endswith("Nothing was sent.") and fake.uploads == []
 
 
@@ -2657,7 +2660,6 @@ async def test_other_arguments_beside_a_path_are_refused_naming_them_not_dropped
     {"path": "a.txt", "encoding": "base64"},
     {"path": "a.txt", "encoding": "text", "name": "b.txt"},
     {"path": "a.txt", "caption": None},
-    {"path": "a.txt", "caption": ""},
 ])
 async def test_encoding_and_empty_extras_beside_a_path_still_send(workdir, args):
     (workdir / "a.txt").write_text("hi")

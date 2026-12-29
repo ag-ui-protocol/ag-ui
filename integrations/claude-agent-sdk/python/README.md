@@ -201,8 +201,8 @@ type from the name and the bytes. An empty file, a directory, anything but a reg
 deleted as it was opened, and a call with `content` or `fileId` beside `path` are refused (an
 empty or null one counts as not given, and so does a `fileId` of only whitespace, which OpenBot
 trims to nothing). Beside `path`, a call may carry only `name` and `encoding` (which is not used:
-the file goes as it is on disk); a call giving any other argument a value (not null or empty) is
-refused, and the refusal names those arguments. A call without `path` (or with an empty or null `path`, which is dropped) is
+the file goes as it is on disk); a call giving any other argument (even an empty string; only
+null counts as not given, as OpenBot reads it) is refused, and the refusal names those arguments. A call without `path` (or with an empty or null `path`, which is dropped) is
 forwarded as the model made it, and OpenBot decides it. The offered `path` is typed as a string or null, so a CLI that checks
 tool input against the schema lets a null `path` through to be dropped.
 
