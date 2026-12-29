@@ -2709,6 +2709,33 @@ async def test_encoding_and_empty_extras_beside_a_path_still_send(workdir, args)
     assert await sender.prepare("tc1", args) == {"fileId": file_id(1)}
 
 
+def test_the_tool_url_fallback_warning_shows_no_password_or_query(monkeypatch, caplog):
+    monkeypatch.setenv("OPENBOT_TOOL_URL", "https://bot:hunter2@host.example/somewhere/else?sig=s3cret")
+    with caplog.at_level(logging.WARNING, logger="ag_ui_claude_sdk.openbot_files"):
+        with pytest.raises(ValueError):  # the base URL refuses credentials, after the warning
+            OpenBotConnection.from_settings(None, TOKEN)
+    assert "OPENBOT_TOOL_URL" in caplog.text and "host.example/api/agent-tools/files" in caplog.text
+    assert "hunter2" not in caplog.text and "s3cret" not in caplog.text
+
+
+@pytest.mark.parametrize("env", [None, {"OTHER": "kept"}, {"OPENBOT_AGENT_TOKEN": "set by hand"}])
+def test_the_callback_token_is_not_passed_on_to_the_claude_cli(monkeypatch, make_input, env):
+    # The SDK copies this process's environment into the CLI, whose tools (Bash) the model drives.
+    monkeypatch.setenv("OPENBOT_URL", "https://openbot.test")
+    monkeypatch.setenv("OPENBOT_AGENT_TOKEN", TOKEN)
+    adapter = ClaudeAgentAdapter(name="t", options={"env": dict(env)} if env else None)
+    options = adapter.build_options(run_input(make_input, SEND_FILE_UPLOADS))
+    assert options.env["OPENBOT_AGENT_TOKEN"] == ""
+    assert {key: value for key, value in options.env.items() if key != "OPENBOT_AGENT_TOKEN"} == {
+        key: value for key, value in (env or {}).items() if key != "OPENBOT_AGENT_TOKEN"}
+    assert adapter._openbot is not None and adapter._openbot.token == TOKEN
+
+
+def test_without_openbot_the_cli_environment_is_left_alone(make_input):
+    adapter = ClaudeAgentAdapter(name="t", options={"env": {"OTHER": "kept"}})
+    assert adapter.build_options(make_input()).env == {"OTHER": "kept"}
+
+
 @pytest.mark.parametrize("tool_url", ["https://host.example/openbot/api/agent-tools/callx",
                                       "https://host.example/somewhere/else"])
 def test_a_tool_call_url_not_ending_in_the_call_route_warns_naming_the_base(monkeypatch, caplog, tool_url):

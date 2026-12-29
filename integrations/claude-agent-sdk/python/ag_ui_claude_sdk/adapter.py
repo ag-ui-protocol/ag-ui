@@ -1377,6 +1377,8 @@ class ClaudeAgentAdapter:
         # OpenBot's attachment download, offered only when OpenBot is configured
         # and this run carries its signed statement of the run.
         openbot_run = self._openbot_run(input_data)
+        if self._openbot is not None:
+            merged_kwargs["env"] = {**(merged_kwargs.get("env") or {}), "OPENBOT_AGENT_TOKEN": ""}
         if openbot_run is not None and DOWNLOAD_FULL_NAME not in merged_kwargs.get("allowed_tools", []):
             merged_kwargs["allowed_tools"] = [*merged_kwargs.get("allowed_tools", []), DOWNLOAD_FULL_NAME]
 

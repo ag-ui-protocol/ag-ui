@@ -227,9 +227,9 @@ def _base_of_tool_url(tool_url: str) -> str:
         base_path = ""
         if path:
             logger.warning(
-                "OPENBOT_TOOL_URL %r does not end in %s, so OpenBot's file route is taken to be at its origin "
+                "OPENBOT_TOOL_URL does not end in %s, so OpenBot's file route is taken to be at its origin "
                 "(%s%s). Set OPENBOT_URL if OpenBot is served under a path.",
-                _shown_setting(tool_url), TOOL_CALL_PATH, urlunsplit((parts.scheme, parts.netloc, "", "", "")),
+                TOOL_CALL_PATH, _shown_setting(urlunsplit((parts.scheme, parts.netloc, "", "", ""))),
                 FILES_PATH,
             )
     return urlunsplit((parts.scheme, parts.netloc, base_path, "", ""))

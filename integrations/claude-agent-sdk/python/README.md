@@ -146,6 +146,10 @@ Use the Bot's own callback token. With it OpenBot's signed statement of a run
 minutes and OpenBot offers no `fileId`, so the adapter never offers `path` (downloads still work
 within those 10 minutes).
 
+With OpenBot configured, the adapter sets `OPENBOT_AGENT_TOKEN` to empty in the Claude CLI's
+environment (`options.env`, overriding any value given there). The SDK otherwise copies this
+process's environment into the CLI, where the model's tools (such as Bash) could read the token.
+
 `path` is offered only when OpenBot lists `send_file` among the run's tools with a `fileId`. OpenBot
 does that, on every request, for a Bot using its own callback token on a release that includes the
 connected-Bot file routes (`POST` and `GET /api/agent-tools/files`); no capability declaration is
