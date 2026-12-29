@@ -173,17 +173,17 @@ def _visible_ascii(value: str) -> bool:
 
 
 def _shown_setting(value: str) -> str:
-    """A URL setting as an error may show it: any password replaced by ``***``."""
+    """A URL setting as an error may show it: whatever stands before an ``@`` in its
+    authority (a user name, a password, a token) replaced by ``***``."""
     try:
         parts = urlsplit(value)
     except ValueError:
-        # Unparseable: hide whatever stands between a user name and an ``@``.
-        return re.sub(r"(//[^/@:]*:)[^/@]*@", r"\1***@", value)
-    if parts.password is None:
+        # Unparseable: hide whatever stands between ``//`` and an ``@``.
+        return re.sub(r"//[^/?#]*@", "//***@", value)
+    if "@" not in parts.netloc:
         return value
-    user = parts.username or ""
     host = parts.netloc.rpartition("@")[2]
-    return urlunsplit((parts.scheme, f"{user}:***@{host}", parts.path, parts.query, parts.fragment))
+    return urlunsplit((parts.scheme, f"***@{host}", parts.path, parts.query, parts.fragment))
 
 
 def _base_url(url: str, setting: str, configured: str | None = None) -> str:
@@ -258,7 +258,8 @@ class OpenBotConnection:
         call. ``OPENBOT_TOOL_URL`` is only a fallback for the URL, and is set
         for OpenBot's ``/call`` route too: it is used, and checked, only once
         a token is set; without one it is ignored. An error names the value
-        as configured, with any password shown as ``***``.
+        as configured, with anything before an ``@`` in its authority (a
+        user name, a password, a token) shown as ``***``.
         """
         url_setting = "openbot_url"
         if url is None:

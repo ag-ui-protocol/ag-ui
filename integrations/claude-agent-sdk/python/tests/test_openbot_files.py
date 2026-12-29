@@ -2352,6 +2352,22 @@ def test_a_url_setting_with_a_password_never_shows_the_password(monkeypatch, set
     assert "s3cret" not in str(raised.value) and "openbot.example" in str(raised.value)
 
 
+@pytest.mark.parametrize("url", [
+    "https://TOKEN-s3cret@openbot.example/api",
+    "https://TOKEN-s3cret:@openbot.example/api",
+    "https://user:TOKEN-s3cret@openbot.example/api",
+    "https://TOKEN-s3cret@[::1",
+    "https://user:TOKEN-s3cret@[::1",
+], ids=["user-only", "user-empty-password", "user-and-password", "unparseable-user-only", "unparseable-password"])
+def test_a_url_setting_shown_in_an_error_drops_everything_before_the_at(url):
+    shown = openbot_files._shown_setting(url)
+    assert "TOKEN" not in shown and "s3cret" not in shown and "user" not in shown
+    assert "openbot.example" in shown or "[::1" in shown
+    with pytest.raises(ValueError) as raised:
+        OpenBotConnection.from_settings(url=url, token=TOKEN)
+    assert "TOKEN" not in str(raised.value) and "s3cret" not in str(raised.value)
+
+
 def test_the_send_file_definition_of_a_dict_keeps_its_extra_keys():
     tool = {**SEND_FILE_UPLOADS, "x-openbot": {"kept": True}}
     offered = send_file_tool_def(tool)
