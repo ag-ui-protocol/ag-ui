@@ -390,6 +390,15 @@ public final class StatefulAgUiAgent: Sendable {
                         let answeredCalls = await self.recordToolResults(
                             runId: input.runId, threadId: threadId, generation: generation
                         )
+                        if Task.isCancelled {
+                            // The tools of a cancelled run may never have run: don't keep calls
+                            // without an answer, which the next message would send.
+                            for id in outcome.callIds {
+                                await self.historyManager.removeUnansweredToolCall(
+                                    id, in: threadId, generation: generation
+                                )
+                            }
+                        }
                         // Only a run that finished successfully, in a thread not cleared since, is continued.
                         guard !answeredCalls.isEmpty,
                               outcome.canFollowUp,
@@ -605,8 +614,9 @@ public final class StatefulAgUiAgent: Sendable {
         if let text = textMessage {
             await historyManager.record(text, to: threadId, generation: generation)
         }
+        let callIds = calls.ids
         await closeCalls(&calls, threadId: threadId, generation: generation)
-        return RunOutcome(state: runState, canFollowUp: canFollowUp)
+        return RunOutcome(state: runState, canFollowUp: canFollowUp, callIds: callIds)
     }
 
     /// Records a run's remaining complete calls and forgets its drafts. A call that was recorded,
@@ -728,6 +738,10 @@ private struct ToolCallDrafts {
         return complete
     }
 
+    var ids: [String] {
+        drafts.map(\.id)
+    }
+
     /// The calls in the history that were reopened and never closed again.
     var cutOffReopenedIds: [String] {
         drafts.filter { $0.isInHistory && $0.isReopened && !$0.isComplete }.map(\.id)
@@ -743,6 +757,8 @@ private struct RunOutcome {
     /// Whether the stream's last run finished successfully, so its tool results can be sent
     /// back in a follow-up run.
     let canFollowUp: Bool
+    /// The calls the run made.
+    let callIds: [String]
 }
 
 // MARK: - CopyBudgets

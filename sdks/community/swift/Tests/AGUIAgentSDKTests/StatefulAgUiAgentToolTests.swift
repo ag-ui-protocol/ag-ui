@@ -1004,6 +1004,43 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual(history.map(\.id).dropFirst(), ["a2"])
     }
 
+    func test_cancelBeforeTheRunCloses_leavesNoUnansweredCall() async throws {
+        // Given: a closed call, already recorded, in a run that stays open
+        let tool = RecordingChartTool()
+        let registry = DefaultToolRegistry()
+        try await registry.register(executor: tool)
+        var config = try StatefulAgUiAgentConfig(baseURL: XCTUnwrap(URL(string: "https://placeholder.local")))
+        config.toolRegistry = registry
+        let transport = FailingTransport(
+            events: [RunStartedEvent(threadId: "t1", runId: "r1")]
+                + toolCall("c1", "barChart", args: chartArgs) + text("a2", "One moment."),
+            error: StreamFailure(),
+            beforeFailing: { _ in try? await Task.sleep(nanoseconds: 60_000_000_000) }
+        )
+        let agent = StatefulAgUiAgent(transport: transport, config: config)
+        func waitForHistory(_ isReached: ([any Message]) -> Bool) async throws -> [any Message] {
+            for _ in 0 ..< 1000 {
+                let history = await agent.history(for: "t1")
+                if isReached(history) { return history }
+                try await Task.sleep(nanoseconds: 1_000_000)
+            }
+            return await agent.history(for: "t1")
+        }
+        let stream = try await agent.chat(message: "Chart", threadId: "t1")
+        let reading = Task { for try await _ in stream {} }
+        let recorded = try await waitForHistory { $0.count == 3 }
+        XCTAssertEqual(recorded.map(\.role), [.user, .assistant, .assistant])
+
+        // When
+        reading.cancel()
+
+        // Then: the call never ran, so it doesn't stay in the history without an answer
+        let history = try await waitForHistory { $0.count == 2 }
+        XCTAssertEqual(history.map(\.id).dropFirst(), ["a2"])
+        let executed = await tool.receivedArguments
+        XCTAssertEqual(executed, [])
+    }
+
     func test_interleavedCallsWithDifferentParents_keepTheirArguments() async throws {
         // Given: c1 (parent a1) and c2 (parent a2) both start before either gets its arguments
         let secondArgs = #"{"title":"Second"}"#

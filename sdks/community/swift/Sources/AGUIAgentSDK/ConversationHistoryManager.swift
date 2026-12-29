@@ -199,7 +199,8 @@ actor ConversationHistoryManager {
     }
 
     /// Removes a recorded tool call that has no result, and its message when nothing else is
-    /// left in it. Used for a call that was reopened and then cut off: it never ran.
+    /// left in it. Used for a call that was reopened and then cut off, or whose
+    /// run was cancelled.
     func removeUnansweredToolCall(_ callId: String, in threadId: String, generation: Int? = nil) {
         guard isCurrent(generation, threadId), var messages = threadHistories[threadId],
               !messages.contains(where: { ($0 as? ToolMessage)?.toolCallId == callId }),
