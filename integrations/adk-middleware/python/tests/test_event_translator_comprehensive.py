@@ -1896,3 +1896,41 @@ class TestThoughtHandling:
 
         types_order = [e.type for e in out]
         assert types_order.index(EventType.REASONING_END) < types_order.index(EventType.TOOL_CALL_START)
+
+    @pytest.mark.asyncio
+    async def test_partial_thought_closed_before_streamed_tool_call_not_duplicated_by_aggregate(self):
+        """Partial thought closed by a streamed tool call must not be re-emitted
+        when the non-partial aggregate repeats it, while later thoughts still open
+        a new reasoning message."""
+        from google.adk.events import Event
+        from google.genai import types as t
+
+        translator = EventTranslator(streaming_function_call_arguments=True)
+        partial_fc = t.Part(
+            function_call=t.FunctionCall(id="fc-p1", name="search", will_continue=True)
+        )
+        end_fc = t.Part(function_call=t.FunctionCall(id="fc-p2", will_continue=False))
+        agg_fc = t.Part(function_call=t.FunctionCall(id="fc-final", name="search", args={}))
+        result = t.Part(
+            function_response=t.FunctionResponse(id="fc-final", name="search", response={"r": 1})
+        )
+
+        adk_events = [
+            Event(author="agent", partial=True, content=t.Content(role="model", parts=[t.Part(text="plan A", thought=True)])),
+            Event(author="agent", partial=True, content=t.Content(role="model", parts=[partial_fc])),
+            Event(author="agent", partial=True, content=t.Content(role="model", parts=[end_fc])),
+            Event(author="agent", partial=False, content=t.Content(role="model", parts=[t.Part(text="plan A", thought=True), agg_fc])),
+            Event(author="agent", content=t.Content(role="user", parts=[result])),
+            Event(author="agent", partial=True, content=t.Content(role="model", parts=[t.Part(text="plan B", thought=True)])),
+        ]
+
+        out = []
+        for adk_event in adk_events:
+            async for ag_event in translator.translate(adk_event, "thread_1", "run_1"):
+                out.append(ag_event)
+
+        types_order = [e.type for e in out]
+        assert types_order.index(EventType.REASONING_END) < types_order.index(EventType.TOOL_CALL_START)
+        contents = [e for e in out if e.type == EventType.REASONING_MESSAGE_CONTENT]
+        assert [c.delta for c in contents] == ["plan A", "plan B"]
+        assert contents[0].message_id != contents[1].message_id

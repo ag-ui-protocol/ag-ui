@@ -350,6 +350,8 @@ class EventTranslator:
         self._is_streaming_reasoning: bool = False  # Whether we're streaming reasoning content
         self._current_reasoning_text: str = ""  # Accumulates reasoning text for the active stream
         self._current_reasoning_message_id: Optional[str] = None  # Current reasoning message ID
+        self._reasoning_streamed_via_partial: bool = False  # True when current reasoning opened via partial=True
+        self._closed_partial_reasoning_text: Optional[str] = None  # Dedup closed partial thought against its aggregate
 
         # Predictive state configuration
         self._predict_state_mappings = normalize_predict_state(predict_state)
@@ -672,9 +674,24 @@ class EventTranslator:
         # yields a single partial=False event that carries the only copy.
         was_already_reasoning = self._is_streaming_reasoning
         is_partial = getattr(adk_event, 'partial', False)
-        if thought_parts and not (was_already_reasoning and not is_partial):
-            async for event in self._translate_reasoning_content(thought_parts, thought_signatures):
-                yield event
+        if thought_parts:
+            combined_thought = "".join(thought_parts)
+            if is_partial:
+                self._closed_partial_reasoning_text = None
+                self._reasoning_streamed_via_partial = True
+                async for event in self._translate_reasoning_content(thought_parts, thought_signatures):
+                    yield event
+            elif was_already_reasoning:
+                pass
+            elif (
+                self._closed_partial_reasoning_text is not None
+                and combined_thought == self._closed_partial_reasoning_text
+            ):
+                self._closed_partial_reasoning_text = None
+            else:
+                self._closed_partial_reasoning_text = None
+                async for event in self._translate_reasoning_content(thought_parts, thought_signatures):
+                    yield event
 
         # Suppress user-visible text from agents with output_schema configured.
         # Their text content is structured output intended for inter-agent data
@@ -923,12 +940,15 @@ class EventTranslator:
             REASONING_MESSAGE_END and REASONING_END events if needed
         """
         if self._is_streaming_reasoning:
+            if self._reasoning_streamed_via_partial and self._current_reasoning_text:
+                self._closed_partial_reasoning_text = self._current_reasoning_text
             yield ReasoningMessageEndEvent(
                 type=EventType.REASONING_MESSAGE_END,
                 message_id=self._current_reasoning_message_id or "",
             )
             self._is_streaming_reasoning = False
             self._current_reasoning_text = ""
+            self._reasoning_streamed_via_partial = False
             logger.debug("🧠 Closed reasoning message")
 
         if self._is_reasoning:
@@ -1375,6 +1395,8 @@ class EventTranslator:
             and not associated with predictive state tools)
         """
 
+        self._closed_partial_reasoning_text = None
+
         for func_response in function_response:
 
             tool_call_id = getattr(func_response, 'id', str(uuid.uuid4()))
@@ -1510,6 +1532,8 @@ class EventTranslator:
         self._is_streaming_reasoning = False
         self._current_reasoning_text = ""
         self._current_reasoning_message_id = None
+        self._reasoning_streamed_via_partial = False
+        self._closed_partial_reasoning_text = None
         # Reset streaming FC args state
         self._active_streaming_fc_id = None
         self._active_streaming_fc_name = None
