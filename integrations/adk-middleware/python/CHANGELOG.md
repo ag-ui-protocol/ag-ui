@@ -261,6 +261,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A `ToolMessage` with `error` set now reaches the model as a failure (#3800).
+  The `FunctionResponse` carries the text as `error`, next to any `content`,
+  and no longer gets the `success` and `status` defaults. Before, `error` was
+  dropped, and empty or plain-text content told the model that the tool had
+  succeeded.
 - A client tool result now resumes the agent on ADK 2.12 when the client's
   history does not include the assistant message with the tool call (#3103).
   The `FunctionResponse` was named `"unknown"`, and ADK 2.12 re-dispatches a

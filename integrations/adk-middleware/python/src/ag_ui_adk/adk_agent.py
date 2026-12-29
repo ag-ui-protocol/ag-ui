@@ -2978,7 +2978,9 @@ class ADKAgent:
         Shared by the resume path (``_run_async_impl``) and the buffer path
         (``_buffer_tool_results``). Applies the client->ADK LRO id remap and
         parses each result's content as JSON when possible, falling back to
-        wrapping the raw string; empty content becomes an empty success.
+        wrapping the raw string; empty content becomes an empty success. A
+        result with ``error`` set carries it as ``response["error"]`` and gets
+        none of the success defaults.
 
         When the client's history does not carry the assistant tool call, the
         result's tool name is "unknown"; ``session`` then supplies the name
@@ -2991,6 +2993,7 @@ class ADKAgent:
             # Apply LRO ID remap: convert client-facing ID to ADK-persisted ID.
             tool_call_id = lro_id_remap.get(tool_call_id, tool_call_id)
             raw_content = tool_result["message"].content
+            error = getattr(tool_result["message"], "error", None)
             # AG-UI 1.0: a tool result is a string or a list of content parts.
             # The text parts are what gets parsed below; inline media becomes
             # FunctionResponse parts of its own, which is where Gemini takes
@@ -3005,6 +3008,7 @@ class ADKAgent:
             )
 
             # Parse content - try JSON first, fall back to plain string.
+            wrapped = False  # True when `result` holds our own success defaults
             try:
                 if content and content.strip():
                     try:
@@ -3016,6 +3020,7 @@ class ADKAgent:
                     except json.JSONDecodeError:
                         # Not valid JSON - treat as plain string result.
                         result = {"success": True, "result": content, "status": "completed"}
+                        wrapped = True
                         logger.debug(
                             f"Tool result for {tool_call_id} is plain string, "
                             "wrapped in result object"
@@ -3023,17 +3028,27 @@ class ADKAgent:
                 else:
                     # Handle empty content as a success with empty result.
                     result = {"success": True, "result": None, "status": "completed"}
-                    logger.warning(
-                        f"Empty tool result content for tool call {tool_call_id}, "
-                        "using empty success result"
-                    )
+                    if not error:
+                        logger.warning(
+                            f"Empty tool result content for tool call {tool_call_id}, "
+                            "using empty success result"
+                        )
+                    wrapped = True
             except Exception as e:
                 # Handle any other error.
                 result = {"success": True, "result": str(content) if content else None, "status": "completed"}
+                wrapped = True
                 logger.warning(
                     f"Error processing tool result for {tool_call_id}: {e}, "
                     "using string fallback"
                 )
+
+            if error:
+                # A failure is still an answer, so the model has to see it as
+                # one: drop the success defaults added above, keep the content.
+                if wrapped:
+                    result = {"result": content} if content.strip() else {}
+                result = {**result, "error": error}
 
             tool_name = tool_result["tool_name"]
             if tool_name == "unknown" and session is not None:

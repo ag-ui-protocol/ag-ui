@@ -288,12 +288,15 @@ def convert_ag_ui_messages_to_adk(messages: List[Message]) -> List[ADKEvent]:
                 function_name = tool_call_id_to_name.get(
                     message.tool_call_id, message.tool_call_id
                 )
+                response = {"result": message.content} if isinstance(message.content, str) else message.content
+                if message.error:
+                    response = {**response, "error": message.error}
                 event.content = types.Content(
                     role="function",
                     parts=[types.Part(
                         function_response=types.FunctionResponse(
                             name=function_name,
-                            response={"result": message.content} if isinstance(message.content, str) else message.content,
+                            response=response,
                             id=message.tool_call_id
                         )
                     )]
