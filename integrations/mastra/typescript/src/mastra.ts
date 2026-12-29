@@ -1126,9 +1126,9 @@ export class MastraAgent extends AbstractAgent {
    *
    * Constructing through `this.constructor` keeps the prototype of a subclass
    * that inherits this adapter's constructor, so its `run()` override applies
-   * to clones too. A subclass whose constructor takes extra arguments can
-   * override this hook; {@link clone} still copies the alias, headers and
-   * middlewares afterwards.
+   * to clones too. The default hook passes only `config`, so a subclass whose
+   * constructor takes extra arguments must override this hook to supply them;
+   * {@link clone} still copies the alias, headers and middlewares afterwards.
    */
   protected constructClone(config: MastraAgentConfig): this {
     const AgentClass = this.constructor as new (
