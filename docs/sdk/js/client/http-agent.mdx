@@ -35,7 +35,8 @@ no bytes arrive on the response body for that long. The timer resets on every
 body chunk, including SSE comment keepalives (`: ping`). The run then fails with
 `HttpAgentIdleTimeoutError` (`code: "IDLE_TIMEOUT"`). Unset, the stream waits
 indefinitely, matching previous behavior. A caller `abortRun()` during a stall
-is still reported as a user abort, not a timeout.
+is still reported as a user abort, not a timeout. While `idleTimeoutMs` is set,
+detaching the run or unsubscribing early also aborts the request.
 
 `HttpAgent` does not follow redirects: a redirect response fails the run, so set
 `url` to the endpoint's final URL (for example, with the trailing slash or the

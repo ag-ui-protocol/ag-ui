@@ -93,6 +93,20 @@ describe.each(["AbortSignal.any", "fallback"])("requestInit signal override (%s)
     expect(agent.own.signal.aborted).toBe(false);
   });
 
+  it("releases listeners on a reused override signal after a detach", async () => {
+    const count = () => EventEmitter.getEventListeners(agent.own.signal, "abort").length;
+    const baseline = count();
+    const run = agent.runAgent();
+    await vi.advanceTimersByTimeAsync(0);
+    await agent.detachActiveRun();
+    await run;
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(signals[0].aborted).toBe(true);
+    expect(count()).toBe(baseline);
+    expect(agent.own.signal.aborted).toBe(false);
+  });
+
   it("keeps the override linked while the response body is pending", async () => {
     const pull = vi.fn();
     agent.fetch = async (_url, init) => {

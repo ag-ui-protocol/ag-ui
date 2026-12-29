@@ -242,6 +242,7 @@ describe("HttpAgent idleTimeoutMs", () => {
     expect(vi.getTimerCount()).toBe(0);
     await vi.advanceTimersByTimeAsync(10_000);
     expect(agent.isRunning).toBe(false);
+    expect(agent.abortController.signal.aborted).toBe(false);
   });
 
   it("reports abortRun() during a stall as an abort, not a timeout", async () => {
@@ -522,6 +523,40 @@ describe("HttpAgent idleTimeoutMs", () => {
     expect(errors).toEqual([]);
     expect(onIdleTimeout).not.toHaveBeenCalled();
   });
+
+  it.each(["headers", "body"])(
+    "aborts the request when detached while waiting for %s",
+    async (phase) => {
+      let signal!: AbortSignal;
+      let body: BodyHandle | undefined;
+      const pendingFetch =
+        phase === "headers"
+          ? hangingHeadersFetch()
+          : streamingFetch(sseHeaders, (handle) => {
+              body = handle;
+            });
+      const agent = new HttpAgent({
+        url: "https://example.test/agent",
+        fetch: (url, init) => {
+          signal = init.signal!;
+          return pendingFetch(url, init);
+        },
+        idleTimeoutMs: 2_000,
+      });
+      const run = agent.runAgent({ runId: "detached" });
+      await vi.advanceTimersByTimeAsync(0);
+      body?.push(sseComment("ping"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(1);
+      expect(signal.aborted).toBe(false);
+
+      await agent.detachActiveRun();
+      await run;
+      expect(signal.aborted).toBe(true);
+      expect(signal.reason).toMatchObject({ name: "AbortError" });
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
 
   it("aborts the stalled run's own controller even if the field is reassigned", async () => {
     let requestSignal: AbortSignal | null | undefined;

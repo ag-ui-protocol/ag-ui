@@ -12,7 +12,7 @@ import { RunAgentInput, BaseEvent } from "@ag-ui/core";
 import { structuredClone_ } from "@/utils";
 import { transformHttpEventStream } from "@/transform/http";
 import { Observable } from "rxjs";
-import { finalize } from "rxjs/operators";
+import { finalize, tap } from "rxjs/operators";
 import { AgentSubscriber } from "./subscriber";
 
 interface RunHttpAgentConfig extends RunAgentParameters {
@@ -212,7 +212,12 @@ export class HttpAgent extends AbstractAgent {
               if (disposeSignal) queueMicrotask(disposeSignal);
             }),
           );
-    return transformHttpEventStream(httpEvents, this.debugLogger);
+    const events = transformHttpEventStream(httpEvents, this.debugLogger);
+    if (idleTimeoutMs === undefined) return events;
+    // The transform keeps reading after its output is unsubscribed, so a
+    // detached run would leave the idle timer armed. Abort the request instead,
+    // which clears the timer. Completion and errors do not come through here.
+    return events.pipe(tap({ unsubscribe: () => abortController.abort() }));
   }
 
   public clone(): HttpAgent {
