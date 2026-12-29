@@ -867,11 +867,11 @@ describe("FilterToolCallsMiddleware - MESSAGES_SNAPSHOT", () => {
     expect(input.messages).toHaveLength(4);
   });
   it.each([
-    { older: "weather", newer: "secret_tool", keepResult: false },
-    { older: "secret_tool", newer: "weather", keepResult: true },
+    { older: "weather", newer: "secret_tool" },
+    { older: "secret_tool", newer: "weather" },
   ])(
-    "filters the live result for $newer when $older also streamed without a result",
-    async ({ older, newer, keepResult }) => {
+    "omits a live result when $older and $newer both streamed without an exact match",
+    async ({ older, newer }) => {
       const middleware = new FilterToolCallsMiddleware({ disallowedToolCalls: ["secret_tool"] });
       const streamCall = (name: string, parentMessageId: string): BaseEvent[] => [
         {
@@ -889,6 +889,26 @@ describe("FilterToolCallsMiddleware - MESSAGES_SNAPSHOT", () => {
         content: "second result",
       } as BaseEvent;
 
+      const snapshot = {
+        type: EventType.MESSAGES_SNAPSHOT,
+        messages: [
+          {
+            id: "assistant-1",
+            role: "assistant",
+            toolCalls: [
+              { id: "call_0", type: "function", function: { name: older, arguments: "{}" } },
+            ],
+          },
+          {
+            id: "assistant-2",
+            role: "assistant",
+            toolCalls: [
+              { id: "call_0", type: "function", function: { name: newer, arguments: "{}" } },
+            ],
+          },
+          { id: "tool-2", role: "tool", toolCallId: "call_0", content: "second result" },
+        ],
+      } as MessagesSnapshotEvent;
       const events = (await middleware
         .run(
           makeInput(),
@@ -896,21 +916,28 @@ describe("FilterToolCallsMiddleware - MESSAGES_SNAPSHOT", () => {
             ...streamCall(older, "assistant-1"),
             ...streamCall(newer, "assistant-2"),
             result,
+            snapshot,
           ]),
         )
         .pipe(toArray())
         .toPromise()) as BaseEvent[];
 
-      expect(events.filter((event) => event.type === EventType.TOOL_CALL_RESULT)).toEqual(
-        keepResult ? [result] : [],
-      );
+      // Call order alone cannot establish whose result this is, so it is
+      // omitted live and stays omitted when the snapshot restates it; the
+      // allowed call itself is kept.
+      expect(events.filter((event) => event.type === EventType.TOOL_CALL_RESULT)).toEqual([]);
+      const finalSnapshot = events.at(-1) as MessagesSnapshotEvent;
+      expect(finalSnapshot.messages.map((message) => message.id)).toEqual([
+        older === "weather" ? "assistant-1" : "assistant-2",
+      ]);
+      expect(JSON.stringify(finalSnapshot.messages)).not.toContain("second result");
     },
   );
 
   it.each([
     ["weather", "secret_tool"],
     ["secret_tool", "weather"],
-  ])("matches ordered results for %s then %s under one parent", async (first, second) => {
+  ])("omits ordered results for %s then %s under one parent", async (first, second) => {
     const middleware = new FilterToolCallsMiddleware({ disallowedToolCalls: ["secret_tool"] });
     const call = (toolCallName: string): BaseEvent[] => [
       {
@@ -924,13 +951,316 @@ describe("FilterToolCallsMiddleware - MESSAGES_SNAPSHOT", () => {
     const result = (messageId: string, content: string) =>
       ({ type: EventType.TOOL_CALL_RESULT, toolCallId: "call_0", messageId, content }) as BaseEvent;
     const results = [result("r1", "first"), result("r2", "second")];
+    const snapshot = {
+      type: EventType.MESSAGES_SNAPSHOT,
+      messages: [
+        {
+          id: "assistant-1",
+          role: "assistant",
+          toolCalls: [first, second].map((name) => ({
+            id: "call_0",
+            type: "function",
+            function: { name, arguments: "{}" },
+          })),
+        },
+        { id: "r1", role: "tool", toolCallId: "call_0", content: "first" },
+        { id: "r2", role: "tool", toolCallId: "call_0", content: "second" },
+      ],
+    } as MessagesSnapshotEvent;
     const events = (await middleware
-      .run(makeInput(), new SnapshotAgent([...call(first), ...call(second), ...results]))
+      .run(makeInput(), new SnapshotAgent([...call(first), ...call(second), ...results, snapshot]))
       .pipe(toArray())
       .toPromise()) as BaseEvent[];
 
-    expect(events.filter((event) => event.type === EventType.TOOL_CALL_RESULT)).toEqual([
-      first === "weather" ? results[0] : results[1],
-    ]);
+    // Matching counts and result order cannot establish ownership either:
+    // both unmatched results are omitted, live and in the snapshot.
+    expect(events.filter((event) => event.type === EventType.TOOL_CALL_RESULT)).toEqual([]);
+    const finalSnapshot = events.at(-1) as MessagesSnapshotEvent;
+    expect(finalSnapshot.messages.map((message) => message.id)).toEqual(["assistant-1"]);
+    expect(JSON.stringify(finalSnapshot.messages)).toContain("weather");
+    expect(JSON.stringify(finalSnapshot.messages)).not.toContain("secret_tool");
   });
+
+  it.each([
+    ["weather", "secret_tool"],
+    ["secret_tool", "weather"],
+  ])(
+    "omits the only result when %s then %s share one parent and only the second returns",
+    async (first, second) => {
+      const middleware = new FilterToolCallsMiddleware({ disallowedToolCalls: ["secret_tool"] });
+      const call = (toolCallName: string): BaseEvent[] => [
+        {
+          type: EventType.TOOL_CALL_START,
+          toolCallId: "call_0",
+          parentMessageId: "assistant-1",
+          toolCallName,
+        } as BaseEvent,
+        { type: EventType.TOOL_CALL_END, toolCallId: "call_0" } as BaseEvent,
+      ];
+      const result = {
+        type: EventType.TOOL_CALL_RESULT,
+        toolCallId: "call_0",
+        messageId: "r2",
+        content: "second result",
+      } as BaseEvent;
+      const snapshot = {
+        type: EventType.MESSAGES_SNAPSHOT,
+        messages: [
+          {
+            id: "assistant-1",
+            role: "assistant",
+            toolCalls: [first, second].map((name) => ({
+              id: "call_0",
+              type: "function",
+              function: { name, arguments: "{}" },
+            })),
+          },
+          { id: "r2", role: "tool", toolCallId: "call_0", content: "second result" },
+        ],
+      } as MessagesSnapshotEvent;
+      const events = (await middleware
+        .run(makeInput(), new SnapshotAgent([...call(first), ...call(second), result, snapshot]))
+        .pipe(toArray())
+        .toPromise()) as BaseEvent[];
+
+      expect(events.filter((event) => event.type === EventType.TOOL_CALL_RESULT)).toEqual([]);
+      const finalSnapshot = events.at(-1) as MessagesSnapshotEvent;
+      expect(finalSnapshot.messages.map((message) => message.id)).toEqual(["assistant-1"]);
+      expect(JSON.stringify(finalSnapshot.messages)).toContain("weather");
+      expect(JSON.stringify(finalSnapshot.messages)).not.toContain("second result");
+    },
+  );
+
+  it.each([
+    ["weather", "secret_tool"],
+    ["secret_tool", "weather"],
+  ])(
+    "omits both results for %s then %s with different or missing parents",
+    async (first, second) => {
+      for (const parents of [
+        ["assistant-1", "assistant-2"],
+        [undefined, undefined],
+      ] as const) {
+        const middleware = new FilterToolCallsMiddleware({ disallowedToolCalls: ["secret_tool"] });
+        const call = (toolCallName: string, parentMessageId?: string): BaseEvent[] => [
+          {
+            type: EventType.TOOL_CALL_START,
+            toolCallId: "call_0",
+            parentMessageId,
+            toolCallName,
+          } as BaseEvent,
+          { type: EventType.TOOL_CALL_END, toolCallId: "call_0" } as BaseEvent,
+        ];
+        const result = (messageId: string, content: string) =>
+          ({
+            type: EventType.TOOL_CALL_RESULT,
+            toolCallId: "call_0",
+            messageId,
+            content,
+          }) as BaseEvent;
+        const snapshot = {
+          type: EventType.MESSAGES_SNAPSHOT,
+          messages: [
+            {
+              id: "assistant-1",
+              role: "assistant",
+              toolCalls: [
+                { id: "call_0", type: "function", function: { name: first, arguments: "{}" } },
+              ],
+            },
+            {
+              id: "assistant-2",
+              role: "assistant",
+              toolCalls: [
+                { id: "call_0", type: "function", function: { name: second, arguments: "{}" } },
+              ],
+            },
+            { id: "r1", role: "tool", toolCallId: "call_0", content: "first result" },
+            { id: "r2", role: "tool", toolCallId: "call_0", content: "second result" },
+          ],
+        } as MessagesSnapshotEvent;
+        const events = (await middleware
+          .run(
+            makeInput(),
+            new SnapshotAgent([
+              ...call(first, parents[0]),
+              ...call(second, parents[1]),
+              result("r1", "first result"),
+              result("r2", "second result"),
+              snapshot,
+            ]),
+          )
+          .pipe(toArray())
+          .toPromise()) as BaseEvent[];
+
+        // Results arriving in call order are not assigned by position.
+        expect(events.filter((event) => event.type === EventType.TOOL_CALL_RESULT)).toEqual([]);
+        const finalSnapshot = events.at(-1) as MessagesSnapshotEvent;
+        expect(finalSnapshot.messages.map((message) => message.id)).toEqual([
+          first === "weather" ? "assistant-1" : "assistant-2",
+        ]);
+        expect(JSON.stringify(finalSnapshot.messages)).not.toContain("result");
+      }
+    },
+  );
+
+  it.each([
+    { older: "weather", newer: "secret_tool" },
+    { older: "secret_tool", newer: "weather" },
+  ])(
+    "does not let a fresh replay inherit the older unanswered $older call after $newer was answered",
+    async ({ older, newer }) => {
+      const middleware = new FilterToolCallsMiddleware({ disallowedToolCalls: ["secret_tool"] });
+      const callMessage = (id: string, name: string) => ({
+        id,
+        role: "assistant",
+        toolCalls: [{ id: "call_0", type: "function", function: { name, arguments: "{}" } }],
+      });
+      const exactResult = {
+        type: EventType.TOOL_CALL_RESULT,
+        toolCallId: "call_0",
+        messageId: "r2",
+        content: `${newer} result`,
+      } as BaseEvent;
+      const history = [
+        callMessage("assistant-1", older),
+        { id: "user-2", role: "user", content: "next" },
+        callMessage("assistant-2", newer),
+        { id: "r2", role: "tool", toolCallId: "call_0", content: `${newer} result` },
+      ];
+      const snapshot = {
+        type: EventType.MESSAGES_SNAPSHOT,
+        messages: history,
+      } as MessagesSnapshotEvent;
+      const freshReplay = {
+        type: EventType.TOOL_CALL_RESULT,
+        toolCallId: "call_0",
+        messageId: "fresh-id",
+        content: "fresh replay",
+      } as BaseEvent;
+      const restated = {
+        type: EventType.MESSAGES_SNAPSHOT,
+        messages: [
+          ...history,
+          { id: "fresh-id", role: "tool", toolCallId: "call_0", content: "fresh replay" },
+        ],
+      } as MessagesSnapshotEvent;
+      const events = (await middleware
+        .run(
+          makeInput(),
+          new SnapshotAgent([
+            {
+              type: EventType.TOOL_CALL_START,
+              toolCallId: "call_0",
+              parentMessageId: "assistant-2",
+              toolCallName: newer,
+            } as BaseEvent,
+            { type: EventType.TOOL_CALL_END, toolCallId: "call_0" } as BaseEvent,
+            exactResult,
+            snapshot,
+            freshReplay,
+            restated,
+          ]),
+        )
+        .pipe(toArray())
+        .toPromise()) as BaseEvent[];
+
+      // The exact match is preserved; the fresh replay is omitted live and
+      // in the snapshot instead of inheriting the older call's decision.
+      expect(events.filter((event) => event.type === EventType.TOOL_CALL_RESULT)).toEqual(
+        newer === "weather" ? [exactResult] : [],
+      );
+      const finalSnapshot = events.at(-1) as MessagesSnapshotEvent;
+      expect(finalSnapshot.messages.map((message) => message.id)).toEqual(
+        newer === "weather" ? ["user-2", "assistant-2", "r2"] : ["assistant-1", "user-2"],
+      );
+      expect(JSON.stringify(finalSnapshot.messages)).not.toContain("fresh replay");
+      expect(JSON.stringify(finalSnapshot.messages)).not.toContain("secret_tool");
+    },
+  );
+
+  it.each([
+    ["weather", "secret_tool"],
+    ["secret_tool", "weather"],
+  ])(
+    "keeps the surviving set unchanged when same-turn results for %s then %s are reversed",
+    async (first, second) => {
+      const callMessage = (id: string, name: string) => ({
+        id,
+        role: "assistant",
+        toolCalls: [{ id: "call_0", type: "function", function: { name, arguments: "{}" } }],
+      });
+      const resultMessage = (id: string, content: string) => ({
+        id,
+        role: "tool",
+        toolCallId: "call_0",
+        content,
+      });
+      const runSnapshot = async (messages: unknown[]) => {
+        const middleware = new FilterToolCallsMiddleware({ disallowedToolCalls: ["secret_tool"] });
+        const events = (await middleware
+          .run(
+            makeInput(),
+            new SnapshotAgent([
+              { type: EventType.MESSAGES_SNAPSHOT, messages } as MessagesSnapshotEvent,
+            ]),
+          )
+          .pipe(toArray())
+          .toPromise()) as BaseEvent[];
+        return (events[0] as MessagesSnapshotEvent).messages;
+      };
+
+      // Two unmatched results: reversing them must not change what
+      // survives — both are omitted either way.
+      const calls = [callMessage("assistant-1", first), callMessage("assistant-2", second)];
+      const r1 = resultMessage("r1", "result one");
+      const r2 = resultMessage("r2", "result two");
+      for (const messages of [
+        [...calls, r1, r2],
+        [...calls, r2, r1],
+      ]) {
+        const surviving = await runSnapshot(messages);
+        expect(surviving.map((message) => message.id)).toEqual([
+          first === "weather" ? "assistant-1" : "assistant-2",
+        ]);
+        expect(JSON.stringify(surviving)).not.toContain("result");
+      }
+
+      // Known exact matches are preserved in either order: establish them
+      // turn by turn, then restate both calls and results in one turn with
+      // the results reversed.
+      const middleware = new FilterToolCallsMiddleware({ disallowedToolCalls: ["secret_tool"] });
+      const exactR1 = resultMessage("r1", `${first} result`);
+      const exactR2 = resultMessage("r2", `${second} result`);
+      const events = (await middleware
+        .run(
+          makeInput(),
+          new SnapshotAgent([
+            {
+              type: EventType.MESSAGES_SNAPSHOT,
+              messages: [
+                callMessage("assistant-1", first),
+                exactR1,
+                { id: "user-2", role: "user", content: "next" },
+                callMessage("assistant-2", second),
+                exactR2,
+              ],
+            } as MessagesSnapshotEvent,
+            {
+              type: EventType.MESSAGES_SNAPSHOT,
+              messages: [...calls, exactR2, exactR1],
+            } as MessagesSnapshotEvent,
+          ]),
+        )
+        .pipe(toArray())
+        .toPromise()) as BaseEvent[];
+      const finalSnapshot = events.at(-1) as MessagesSnapshotEvent;
+      expect(finalSnapshot.messages.map((message) => message.id)).toEqual([
+        first === "weather" ? "assistant-1" : "assistant-2",
+        first === "weather" ? "r1" : "r2",
+      ]);
+      expect(JSON.stringify(finalSnapshot.messages)).toContain("weather result");
+      expect(JSON.stringify(finalSnapshot.messages)).not.toContain("secret_tool");
+    },
+  );
 });

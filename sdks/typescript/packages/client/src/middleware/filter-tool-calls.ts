@@ -41,6 +41,15 @@ interface ToolCallOccurrence {
    * unanswered call that only a snapshot has mentioned.
    */
   streamed?: boolean;
+  /**
+   * The call was still unanswered when a snapshot showed it older than an
+   * already-answered call of the same ID with the opposite filter decision
+   * (or showed it without that answered call at all). An unmatched live
+   * result after that could be this call's late result or a replay of the
+   * answered call under a fresh result ID, so it must not inherit this
+   * call's decision.
+   */
+  ambiguousOwner?: boolean;
 }
 
 /** Key for a tool result, by the call it answers and its own message ID. */
@@ -201,34 +210,26 @@ export class FilterToolCallsMiddleware extends Middleware {
           }
 
           // Handle TOOL_CALL_RESULT events. An exact result-message-ID
-          // match wins first. Otherwise the result answers a streamed
-          // occurrence still awaiting one: an older unanswered call —
-          // whether it only a snapshot has mentioned, or it streamed in an
-          // earlier turn and never returned — must not claim the new call's
-          // result (which would expose a blocked result, or drop an allowed
-          // one, depending on the tool order — and would make the filtered
-          // history depend on whether the result or the next snapshot
-          // arrives first). Among streamed calls awaiting a result, the
-          // most recent call's parent batch goes first, but within one
-          // known parent the calls are answered in call order: two calls
-          // under one assistant message both end before their results
-          // arrive in order, so newest-first would hand the first result
-          // to the second call. Only when no streamed call is awaiting a
-          // result does the earliest unanswered occurrence take it — and
-          // not even then when several unanswered occurrences disagree on
-          // filtering: with no streamed ordering to go by, the owner is
-          // ambiguous in exactly the snapshot sense, so the result is
-          // omitted (and remembered, so the next snapshot omits it too)
-          // rather than handed to the allowed call whenever it came
-          // first. The calls stay unanswered, so a further unmatched
-          // result is omitted the same way, while an exact match still
-          // passes. If every occurrence is already answered and their filter
-          // decisions conflict, an unmatched result is a replay whose
-          // owner cannot be told from insertion order (a snapshot may
-          // have appended an older call after the streamed one), so it is
-          // dropped rather than assigned; an exact match above still
-          // passes. The occurrence is kept, not forgotten: a later
-          // snapshot in the same run must still recognise the blocked
+          // match wins first. Otherwise ownership must be established, not
+          // inferred from order: when the calls still awaiting a result
+          // disagree on filtering — same parent or different, parents
+          // missing, results arriving in call order, counts matching
+          // one-for-one — an unmatched result could belong to either an
+          // allowed or a filtered call, so it is omitted (and remembered,
+          // so snapshots omit it too) rather than assigned by position.
+          // The calls stay unanswered, so further unmatched results are
+          // omitted the same way while an exact match still passes. A
+          // streamed call awaiting a result takes it in preference to an
+          // older unanswered call only a snapshot has mentioned, provided
+          // the streamed calls awaiting one agree on filtering. With no
+          // streamed call awaiting one, a snapshot-only pending call takes
+          // it unless that call is an older unanswered call introduced
+          // after a newer call was answered (see ambiguousOwner): a fresh
+          // replay must not inherit the older call's decision. If every
+          // occurrence is already answered and their decisions conflict, an
+          // unmatched result is likewise a replay whose owner cannot be
+          // told, so it is dropped. Occurrences are kept, not forgotten: a
+          // later snapshot in the same run must still recognise a blocked
           // call even if it renames it.
           if (event.type === EventType.TOOL_CALL_RESULT) {
             const toolCallResultEvent = event as ToolCallResultEvent;
@@ -248,38 +249,36 @@ export class FilterToolCallsMiddleware extends Middleware {
             const exact = occurrences.find(
               (candidate) => candidate.resultMessageId === toolCallResultEvent.messageId,
             );
-            const pendingStreamed = occurrences.filter(
-              (candidate) => candidate.streamed && !candidate.resultSeen,
-            );
-            const newestStreamed = pendingStreamed[pendingStreamed.length - 1];
-            const streamed =
-              newestStreamed?.parentMessageId !== undefined
-                ? pendingStreamed.find(
-                    (candidate) => candidate.parentMessageId === newestStreamed.parentMessageId,
-                  )
-                : newestStreamed;
-            const pending = occurrences.find((candidate) => !candidate.resultSeen);
+            const pending = occurrences.filter((candidate) => !candidate.resultSeen);
+            const pendingStreamed = pending.filter((candidate) => candidate.streamed);
+            const conflicting = (candidates: ToolCallOccurrence[]) =>
+              candidates.some((candidate) => candidate.blocked) &&
+              candidates.some((candidate) => !candidate.blocked);
+            const assignablePending = pending.filter((candidate) => !candidate.ambiguousOwner);
             if (
               !exact &&
-              !streamed &&
-              occurrences.some((candidate) => !candidate.resultSeen && candidate.blocked) &&
-              occurrences.some((candidate) => !candidate.resultSeen && !candidate.blocked)
+              (conflicting(pendingStreamed) ||
+                (pendingStreamed.length === 0 &&
+                  (conflicting(pending) ||
+                    (pending.length > 0 &&
+                      assignablePending.length === 0 &&
+                      occurrences.some(
+                        (candidate) =>
+                          candidate.resultSeen && candidate.blocked !== pending[0].blocked,
+                      )) ||
+                    (pending.length === 0 && conflicting(occurrences)))))
             ) {
               ambiguousResultIds.add(
                 resultKey(toolCallResultEvent.toolCallId, toolCallResultEvent.messageId),
               );
               return null;
             }
-            if (
-              !exact &&
-              !streamed &&
-              !pending &&
-              occurrences.some((candidate) => candidate.blocked) &&
-              occurrences.some((candidate) => !candidate.blocked)
-            ) {
-              return null;
-            }
-            const occurrence = exact ?? streamed ?? pending ?? occurrences[occurrences.length - 1];
+            const occurrence =
+              exact ??
+              pendingStreamed[0] ??
+              assignablePending[0] ??
+              pending[0] ??
+              occurrences[occurrences.length - 1];
             if (occurrence) {
               occurrence.resultSeen = true;
               occurrence.resultMessageId ??= toolCallResultEvent.messageId;
@@ -311,13 +310,16 @@ export class FilterToolCallsMiddleware extends Middleware {
    * tool blocks that occurrence from then on. Tool-result messages are
    * matched by result message ID first, then to the current turn's
    * unanswered same-ID calls before the result (an earlier turn's
-   * unanswered call must not claim a later turn's result), else in order
-   * to the same-ID calls in the snapshot. When the current turn holds
-   * several unanswered same-ID calls whose filter decisions conflict and
-   * the unmatched results do not cover them one-for-one, a result's owner
-   * is ambiguous: the allowed call is kept but the result is omitted,
-   * since assigning it in order would expose it whenever the allowed
-   * call happens to come first. An omitted result is remembered for the
+   * unanswered call must not claim a later turn's result). When those
+   * calls' filter decisions conflict, an unmatched result's owner is
+   * ambiguous however the results are ordered or counted: the allowed
+   * call is kept but the result is omitted, since assigning it by
+   * position would expose it whenever the allowed call happens to come
+   * first, and reversing the results must not change what survives. An
+   * unmatched result with no unanswered call left in its turn is likewise
+   * omitted when same-ID occurrences disagree on filtering, rather than
+   * inheriting an answered or older unanswered call's decision. An
+   * omitted result is remembered for the
    * rest of the run (`ambiguousResultIds`), so neither a live
    * TOOL_CALL_RESULT with the same message ID nor a later snapshot
    * restating it brings it back.
@@ -452,11 +454,6 @@ export class FilterToolCallsMiddleware extends Middleware {
     }
 
     const strippedResults = new Set<Message>();
-    // Turns (by user-boundary index and tool call ID) where an unmatched
-    // result was already omitted as ambiguous: later unmatched results in
-    // the same turn stay omitted instead of becoming assignable once the
-    // remaining count happens to line up.
-    const ambiguousTurns = new Set<string>();
     event.messages.forEach((message, messageIndex) => {
       if (message.role !== "tool") {
         return;
@@ -470,15 +467,19 @@ export class FilterToolCallsMiddleware extends Middleware {
       const ledger = occurrencesById.get(message.toolCallId) ?? [];
       const calls = callsById.get(message.toolCallId) ?? [];
       // Exact result-message-ID match first. Otherwise the result belongs
-      // to the current turn's unanswered same-ID calls before it, in
-      // order: an earlier turn's unanswered call must not claim it, which
-      // would keep a blocked call's result or strip an allowed one. But
-      // when those calls disagree on filtering and the unmatched results
-      // in the snapshot do not cover them one-for-one, the owner is
-      // ambiguous and the result is omitted (an allowed result can be
-      // omitted too — the accepted trade-off). Anything else falls back
-      // to in-order matching, then to the earliest occurrence still
-      // awaiting a result.
+      // to the current turn's unanswered same-ID calls before it: an
+      // earlier turn's unanswered call must not claim it, which would keep
+      // a blocked call's result or strip an allowed one. But when those
+      // calls disagree on filtering, the owner is ambiguous however the
+      // unmatched results are ordered or counted, so the result is
+      // omitted (an allowed result can be omitted too — the accepted
+      // trade-off); the calls stay unanswered, so reversing or adding
+      // unmatched results cannot change what survives. An unmatched result
+      // with no unanswered, unclaimed call left in its turn is omitted
+      // the same way when same-ID occurrences disagree on filtering,
+      // instead of inheriting an answered call's decision or an older
+      // unanswered call's. Anything else falls back to the earliest
+      // unassigned call in the snapshot.
       const byMessageId = ledger.find((candidate) => candidate.resultMessageId === message.id);
       let call: SnapshotCall | undefined;
       if (byMessageId) {
@@ -498,42 +499,17 @@ export class FilterToolCallsMiddleware extends Middleware {
             candidate.messageIndex < messageIndex,
         );
         // Calls already claimed by an exact result ID are not candidates
-        // for an unmatched result, and exact-matched results do not count
-        // towards covering the candidates one-for-one.
+        // for an unmatched result; the remaining candidate, if any, is
+        // established by elimination.
         const candidates = unansweredInTurn.filter(
           (candidate) => candidate.occurrence.resultMessageId === undefined,
         );
-        const knownResultIds = new Set(
-          ledger
-            .map((candidate) => candidate.resultMessageId)
-            .filter((resultId) => resultId !== undefined),
-        );
-        let turnEnd = event.messages.length;
-        for (let index = messageIndex + 1; index < event.messages.length; index++) {
-          if (event.messages[index].role === "user") {
-            turnEnd = index;
-            break;
-          }
-        }
-        const unmatchedResults = event.messages.filter(
-          (candidate, index) =>
-            index >= messageIndex &&
-            index < turnEnd &&
-            candidate.role === "tool" &&
-            candidate.toolCallId === message.toolCallId &&
-            !knownResultIds.has(candidate.id),
-        ).length;
-        const decisionPool = candidates.length > 0 ? candidates : unansweredInTurn;
-        const conflicting =
-          decisionPool.some((candidate) => candidate.blocked) &&
-          decisionPool.some((candidate) => !candidate.blocked);
-        const turnKey = `${turnStart}:${message.toolCallId}`;
+        const conflicting = (decisions: boolean[]) =>
+          decisions.some(Boolean) && decisions.some((blocked) => !blocked);
         if (
-          unansweredInTurn.length > 0 &&
-          conflicting &&
-          (ambiguousTurns.has(turnKey) || unmatchedResults !== candidates.length)
+          conflicting(candidates.map((candidate) => candidate.blocked)) ||
+          (candidates.length === 0 && conflicting(ledger.map((candidate) => candidate.blocked)))
         ) {
-          ambiguousTurns.add(turnKey);
           ambiguousResultIds.add(resultKey(message.toolCallId, message.id));
           strippedResults.add(message);
           return;
@@ -559,6 +535,41 @@ export class FilterToolCallsMiddleware extends Middleware {
         }
       }
     });
+
+    // A call still unanswered in this snapshot, older than an answered
+    // same-ID call with the opposite decision (or shown without that
+    // answered call at all), cannot reliably own a later unmatched live
+    // result: it could equally be a replay of the answered call under a
+    // fresh result ID. Mark it so the live path omits such a result
+    // instead of letting it inherit this call's decision. A pending call
+    // in the same or a later message than the answered call is the next
+    // result's owner by elimination and is not marked.
+    for (const [toolCallId, calls] of callsById) {
+      const ledger = occurrencesById.get(toolCallId) ?? [];
+      for (const call of calls) {
+        if (call.occurrence.resultSeen) {
+          continue;
+        }
+        const oppositeAnswered = ledger.filter(
+          (candidate) =>
+            candidate !== call.occurrence &&
+            candidate.resultSeen &&
+            candidate.blocked !== call.occurrence.blocked,
+        );
+        if (oppositeAnswered.length === 0) {
+          continue;
+        }
+        const oppositeAnsweredCalls = calls.filter((candidate) =>
+          oppositeAnswered.includes(candidate.occurrence),
+        );
+        const demonstrablyNotOlder =
+          oppositeAnsweredCalls.length > 0 &&
+          oppositeAnsweredCalls.every((candidate) => call.messageIndex >= candidate.messageIndex);
+        if (!demonstrablyNotOlder) {
+          call.occurrence.ambiguousOwner = true;
+        }
+      }
+    }
 
     if (strippedToolCalls.size === 0 && strippedResults.size === 0) {
       return inputMessages;
