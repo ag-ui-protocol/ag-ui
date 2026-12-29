@@ -154,20 +154,22 @@ on:
         type: boolean
 
 concurrency:
-  # Two groups, and nothing is ever cancelled in progress:
-  #   - `release-publish`: every stable publish (push to main, or mode=stable),
-  #     plus any prerelease dispatched on main. A main prerelease therefore never
-  #     runs at the same time as a stable publish from main.
-  #   - `release-publish-prerelease`: every prerelease from any other ref (the
-  #     canary/* refs canary.yml dispatches on). One group for all branches, so
-  #     two canaries never publish at the same time and race on the shared
-  #     registry dist-tags.
-  # A canary that waits for a deployment approval holds only the prerelease
-  # group, so it can never block or cancel a stable publish. While it holds that
-  # group, GitHub keeps at most one more prerelease pending and cancels an older
-  # pending one when a newer one arrives. canary.yml waits on its own run id (not
-  # on this group), so a cancelled run fails that canary job visibly.
-  group: ${{ inputs.mode == 'prerelease' && github.ref != 'refs/heads/main' && 'release-publish-prerelease' || 'release-publish' }}
+  # Nothing is ever cancelled in progress. But GitHub keeps one pending run per
+  # group and cancels it when a newer one arrives, and a cancelled pending run
+  # tells nobody. So a run shares a group only with runs that can replace it:
+  #   - `release-publish`: stable publishes from main. A newer one detects and
+  #     publishes whatever a replaced one would have.
+  #   - `release-publish-prerelease`: every prerelease, from any ref, so two
+  #     canaries never publish at the same time and race on the shared registry
+  #     dist-tags. canary.yml waits on its own run id (not on this group), so a
+  #     cancelled run fails that canary job visibly. A canary that waits for a
+  #     deployment approval holds only this group.
+  #   - one group per run for the rest, which publish nothing: dry runs, and
+  #     stable dispatches from another branch.
+  group: >-
+    ${{ inputs.dry_run != true && inputs.mode == 'prerelease' && 'release-publish-prerelease' ||
+    inputs.dry_run != true && github.ref == 'refs/heads/main' && 'release-publish' ||
+    format('release-publish-none-{0}', github.run_id) }}
   cancel-in-progress: false
 
 env:
@@ -312,19 +314,9 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           python-version: ${{ env.PYTHON_VERSION }}
-          # The publish job's copy of this step documents the same post-step
-          # failure and turns caching off, because `uv publish` never writes the
-          # cache. Here uv DOES write it — `uv build` runs for every Python
-          # scope — so the cache stays on and we only stop the post step from
-          # treating "nothing to cache" as an error.
-          #
-          # Without this, a scope with no Python packages (every sdk-ts,
-          # integration-*-ts and middleware-* canary) never invokes uv, so the
-          # cache dir is never created and the post step fails the `build` job
-          # after a completely green build. `publish` needs `build`, so it is
-          # skipped and nothing ships — while the logs show every package
-          # building fine.
-          ignore-nothing-to-cache: true
+          # No cache — release builds start cold, as for pnpm below. setup-uv
+          # defaults to `auto`, which shares one cache with the test jobs.
+          enable-cache: false
 
       - name: Setup Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
@@ -550,14 +542,21 @@ jobs:
         run: |
           echo "$TS_PACKAGES" > /tmp/ts-packages.json
           python3 <<'PYEOF' > /tmp/ts-groups.json
-          import json, re
+          import json, re, sys
           packages = json.load(open('/tmp/ts-packages.json'))
           groups = {}
           for pkg in packages:
               v = pkg['version']
-              # Prerelease → dist-tag is the preid (e.g. "1.2.3-alpha.0" → alpha)
-              m = re.match(r'^\d+\.\d+\.\d+-([a-zA-Z]+)(?:[.\-].*)?$', v)
-              tag = m.group(1) if m else 'latest'
+              # Prerelease → dist-tag is the letters that start the preid
+              # ("1.2.3-alpha.0" → alpha, "1.2.3-rc1" → rc). Never `latest`:
+              # a prerelease with no usable tag stops the release here.
+              _, dash, preid = v.split('+')[0].partition('-')
+              m = re.match(r'[a-zA-Z]+', preid)
+              tag = m.group(0) if m else ''
+              if not dash:
+                  tag = 'latest'
+              elif tag in ('', 'latest'):
+                  sys.exit(f"::error::No npm dist-tag for prerelease {pkg['name']}@{v}")
               groups.setdefault(tag, []).append(pkg['name'])
           print(json.dumps(groups))
           PYEOF
@@ -572,19 +571,6 @@ jobs:
             cat /tmp/ts-groups.json
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
-
-      - name: Upload TypeScript build artifacts (stable)
-        if: steps.meta.outputs.mode == 'stable' && steps.detect_ts.outputs.count != '0'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: ts-build-artifacts
-          path: |
-            sdks/typescript/packages/*/dist/
-            integrations/*/typescript/dist/
-            integrations/**/typescript/dist/
-            integrations/adk-middleware/js/dist/
-            middlewares/*/dist/
-          retention-days: 1
 
       - name: Build Python packages (stable)
         if: steps.meta.outputs.mode == 'stable' && steps.detect_py.outputs.count != '0'
@@ -630,7 +616,7 @@ jobs:
         with:
           java-version: "17"
           distribution: "temurin"
-          cache: maven
+          # No `cache:` — this job also packs the npm tarballs.
 
       - name: Build, test, and check Java release artifacts (stable)
         if: steps.meta.outputs.mode == 'stable' && steps.detect_java.outputs.count != '0'
@@ -782,32 +768,34 @@ jobs:
         env:
           STEPS_PRE_TS_OUTPUTS_PROJECTS: ${{ steps.pre_ts.outputs.projects }}
 
-      # Upload BOTH dist/ AND the canary-bumped package.json files. The bumps
-      # applied by prepare-release.ts (above) live only on this runner's disk
-      # — they are NOT committed. The unified publish job does a fresh
-      # `actions/checkout` and would otherwise see the ORIGINAL versions,
-      # causing `pnpm pack` to produce a tarball with the wrong version that
-      # no longer matches the TARBALL_NAME computed from packages_json.
-      # Including the bumped package.json files in this artifact lets the
-      # download step overlay them into the freshly checked-out workspace
-      # before `pnpm pack` runs. CRITICAL — do not remove without re-thinking
-      # the canary version-restore mechanism.
-      - name: Upload TypeScript build artifacts (prerelease)
-        if: steps.meta.outputs.mode == 'prerelease' && steps.pre_ts.outputs.count != '0'
+      # Pack HERE, for both modes: `pnpm pack` runs the package's own scripts
+      # (it has no --ignore-scripts), so it must not run in the publish job. It
+      # also needs this workspace: installed, so workspace:* deps are rewritten
+      # to real versions, and holding the canary version bumps, which
+      # prepare-release.ts makes on disk and never commits.
+      - name: Pack TypeScript packages
+        if: >
+          (steps.meta.outputs.mode == 'stable' && steps.detect_ts.outputs.count != '0') ||
+          (steps.meta.outputs.mode == 'prerelease' && steps.pre_ts.outputs.count != '0')
+        env:
+          TS_PACKAGES: ${{ steps.meta.outputs.mode == 'prerelease' && steps.pre_ts.outputs.packages_json || steps.detect_ts.outputs.packages }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/npm-tarballs"
+          while read -r PKG_PATH; do
+            echo "=== Packing ${PKG_PATH} ==="
+            (cd "$PKG_PATH" && pnpm pack --pack-destination "$RUNNER_TEMP/npm-tarballs" </dev/null)
+          done < <(echo "$TS_PACKAGES" | jq -r '.[].path')
+
+      - name: Upload npm tarballs
+        if: >
+          (steps.meta.outputs.mode == 'stable' && steps.detect_ts.outputs.count != '0') ||
+          (steps.meta.outputs.mode == 'prerelease' && steps.pre_ts.outputs.count != '0')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: ts-canary-artifacts
-          path: |
-            sdks/typescript/packages/*/dist/
-            integrations/*/typescript/dist/
-            integrations/**/typescript/dist/
-            integrations/adk-middleware/js/dist/
-            middlewares/*/dist/
-            sdks/typescript/packages/*/package.json
-            integrations/*/typescript/package.json
-            integrations/**/typescript/package.json
-            integrations/adk-middleware/js/package.json
-            middlewares/*/package.json
+          name: npm-tarballs
+          path: ${{ runner.temp }}/npm-tarballs/
+          if-no-files-found: error
           retention-days: 1
 
       - name: Build Python packages (prerelease)
@@ -952,12 +940,8 @@ jobs:
           persist-credentials: false
 
       # --- TypeScript publish ---
-      - name: Setup pnpm
-        if: needs.build.outputs.ts_count != '0' || needs.build.outputs.pre_ts_count != '0'
-        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413  # v6.1.0
-        with:
-          version: "10.33.4"
-
+      # No pnpm and no install in this job: it uploads the tarballs the build job
+      # packed, so no package code runs next to the OIDC token.
       - name: Setup Node
         if: needs.build.outputs.ts_count != '0' || needs.build.outputs.pre_ts_count != '0'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
@@ -965,68 +949,41 @@ jobs:
           node-version-file: ".node-version"
           registry-url: https://registry.npmjs.org
 
-      # Stable: download stable ts artifacts.
-      - name: Download TypeScript build artifacts (stable)
-        if: needs.build.outputs.mode == 'stable' && needs.build.outputs.ts_count != '0'
+      # Outside the checkout, so an artifact can never replace a checked-out file.
+      - name: Download npm tarballs
+        if: >
+          (needs.build.outputs.mode == 'stable' && needs.build.outputs.ts_count != '0') ||
+          (needs.build.outputs.mode == 'prerelease' && needs.build.outputs.pre_ts_count != '0')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          name: ts-build-artifacts
+          name: npm-tarballs
+          path: ${{ runner.temp }}/npm-tarballs
 
-      # Prerelease: download canary artifacts (dist/ + bumped package.json files).
-      - name: Download TypeScript build artifacts (prerelease)
-        if: needs.build.outputs.mode == 'prerelease' && needs.build.outputs.pre_ts_count != '0'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          name: ts-canary-artifacts
-
-      # pnpm pack needs the full workspace installed so that workspace:* protocol
-      # deps get rewritten to real versions in the published tarball.
-      # --ignore-scripts preserves the security boundary: no install-time lifecycle
-      # scripts run in the same process tree as the OIDC token.
-      # (pnpm pack itself does not support --ignore-scripts as of 10.33.4, so
-      # the security boundary is enforced at install time only — but `dist/`
-      # artifacts are downloaded from the build job, so prepack/prepublishOnly
-      # scripts have no work to do anyway.)
-      - name: Install dependencies (no lifecycle scripts)
-        if: needs.build.outputs.ts_count != '0' || needs.build.outputs.pre_ts_count != '0'
-        run: pnpm install --frozen-lockfile --ignore-scripts
-
-      # Verify the canary-bumped package.json files were actually restored from
-      # the artifact. prepare-release.ts bumps versions in place without
-      # committing, so the freshly checked-out workspace had ORIGINAL versions.
-      # The artifact MUST overlay the bumped package.json onto each package
-      # directory before `pnpm pack` reads the on-disk version. If this check
-      # fails, the build job's upload glob is no longer covering the package's
-      # path — fail loud rather than silently publishing the wrong version
-      # under the `canary` dist-tag.
-      - name: Verify canary versions restored from artifact (prerelease)
-        if: needs.build.outputs.mode == 'prerelease' && needs.build.outputs.pre_ts_count != '0'
+      # Every detected package must have a tarball that carries its name and
+      # version — fail before anything is uploaded rather than publish the wrong
+      # version (for a canary: the one from before the bump).
+      - name: Check the npm tarballs
+        if: >
+          (needs.build.outputs.mode == 'stable' && needs.build.outputs.ts_count != '0') ||
+          (needs.build.outputs.mode == 'prerelease' && needs.build.outputs.pre_ts_count != '0')
         env:
-          TS_PACKAGES: ${{ needs.build.outputs.pre_ts_packages_json }}
+          TS_PACKAGES: ${{ needs.build.outputs.mode == 'prerelease' && needs.build.outputs.pre_ts_packages_json || needs.build.outputs.ts_packages }}
         run: |
-          echo "$TS_PACKAGES" > /tmp/ts-packages.json
-          MISMATCH=""
-          for PROJECT in $(jq -r '.[].name' /tmp/ts-packages.json); do
-            PKG_PATH=$(jq -r --arg n "$PROJECT" '.[] | select(.name == $n) | .path' /tmp/ts-packages.json)
-            EXPECTED=$(jq -r --arg n "$PROJECT" '.[] | select(.name == $n) | .version' /tmp/ts-packages.json)
-            if [ ! -f "${PKG_PATH}/package.json" ]; then
-              echo "::error::Missing package.json at ${PKG_PATH} for ${PROJECT}"
-              MISMATCH="${MISMATCH} ${PROJECT}"
-              continue
+          set -euo pipefail
+          while read -r pkg; do
+            NAME=$(echo "$pkg" | jq -r '.name')
+            VERSION=$(echo "$pkg" | jq -r '.version')
+            TARBALL=$(echo "$NAME" | sed -e 's/^@//' -e 's|/|-|g')-${VERSION}.tgz
+            if ! ACTUAL=$(tar -xOzf "$RUNNER_TEMP/npm-tarballs/$TARBALL" package/package.json | jq -r '"\(.name)@\(.version)"'); then
+              echo "::error::Cannot read ${TARBALL} for ${NAME}@${VERSION}"
+              exit 1
             fi
-            ACTUAL=$(jq -r '.version' "${PKG_PATH}/package.json")
-            if [ "$ACTUAL" != "$EXPECTED" ]; then
-              echo "::error::Canary version not restored for ${PROJECT}: on-disk=${ACTUAL}, expected=${EXPECTED}"
-              echo "::error::The build job's upload-artifact step must include ${PKG_PATH}/package.json in its path list."
-              MISMATCH="${MISMATCH} ${PROJECT}"
-            else
-              echo "OK: ${PROJECT}@${EXPECTED} restored at ${PKG_PATH}"
+            if [ "$ACTUAL" != "${NAME}@${VERSION}" ]; then
+              echo "::error::${TARBALL} contains ${ACTUAL}, expected ${NAME}@${VERSION}"
+              exit 1
             fi
-          done
-          if [ -n "$MISMATCH" ]; then
-            echo "::error::Canary version restore check failed for:${MISMATCH}"
-            exit 1
-          fi
+            echo "OK: ${NAME}@${VERSION}"
+          done < <(echo "$TS_PACKAGES" | jq -c '.[]')
 
       - name: Publish TypeScript packages (stable)
         if: needs.build.outputs.mode == 'stable' && needs.build.outputs.ts_count != '0'
@@ -1057,21 +1014,12 @@ jobs:
                 continue
               fi
               echo "=== Publishing ${PROJECT}@${PKG_VERSION} from ${PKG_PATH} with --tag ${TAG} ==="
-              # Use pnpm pack + npx npm@11 publish for OIDC trusted publisher flow.
-              # pnpm v10's `publish` does not speak OIDC; npm 11.5.1+ does. We
-              # stay on Node 22 and pull npm 11 via npx for this command only.
-              # pnpm pack still runs from the workspace so workspace:* protocol
-              # deps get rewritten to real versions in the tarball.
-              # Clean stale tarballs from prior runs/retries to prevent pnpm pack
-              # from bundling a previous tarball into the new one.
-              rm -f "$PKG_PATH"/*.tgz
-              if ! (cd "$PKG_PATH" && pnpm pack); then
-                echo "FAILED (pack): ${PROJECT}"
-                TS_FAILED="${TS_FAILED} ${PROJECT}"
-                continue
-              fi
+              # npx npm@11 for the OIDC trusted publisher flow: npm 11.5.1+ speaks
+              # OIDC, the npm 10 bundled with Node 22 does not. The build job
+              # packed the tarball; nothing is packed or built here.
               TARBALL_NAME=$(echo "$PROJECT" | sed -e 's/^@//' -e 's|/|-|g')-${PKG_VERSION}.tgz
-              if ! node scripts/package-licenses/check.mjs archive "$PKG_PATH/$TARBALL_NAME" "$PKG_PATH"; then
+              TARBALL="$RUNNER_TEMP/npm-tarballs/$TARBALL_NAME"
+              if ! node scripts/package-licenses/check.mjs archive "$TARBALL" "$PKG_PATH"; then
                 echo "FAILED (license): ${PROJECT}"
                 TS_FAILED="${TS_FAILED} ${PROJECT}"
                 continue
@@ -1088,8 +1036,25 @@ jobs:
               # the redirect itself fails, npm doesn't run.
               PUBLISH_LOG=$(mktemp)
               echo "Publishing tarball ${TARBALL_NAME}... (output buffered until command completes)"
-              if (cd "$PKG_PATH" && npx --yes npm@11.15.0 publish "$TARBALL_NAME" --tag "$TAG" --access public --provenance) >"$PUBLISH_LOG" 2>&1; then
-                cat "$PUBLISH_LOG"
+              if (cd "$PKG_PATH" && npx --yes npm@11.15.0 publish "$TARBALL" --tag "$TAG" --access public --provenance --ignore-scripts) >"$PUBLISH_LOG" 2>&1; then
+                OUTCOME="PUBLISHED"
+              # Possible "already published". npm 11 surfaces this in several
+              # shapes depending on the registry edge: the legacy
+              # `EPUBLISHCONFLICT` error code, the human-readable "cannot
+              # publish over the previously published versions" message, an
+              # HTTP `E409` conflict, or a `403 Forbidden` paired with the
+              # cannot-publish-over wording. It is benign on retry, because the
+              # version is immutable on npm, but npm also answers E409 when it
+              # did NOT store the version, so the check below must find it.
+              # Do NOT widen this in the CANARY publish loop: canary versions
+              # are unique per run, so a conflict there is a real bug.
+              elif grep -qiE "EPUBLISHCONFLICT|E409|cannot publish over|previously published|you cannot publish over the previously published versions|403 Forbidden.*cannot publish over" "$PUBLISH_LOG"; then
+                OUTCOME="SKIPPED (already published)"
+              else
+                OUTCOME=""
+              fi
+              cat "$PUBLISH_LOG"
+              if [ -n "$OUTCOME" ]; then
                 # Verify publish actually landed on the registry. Catches the
                 # silent-OIDC-fallback failure mode (npm returns 0 but the
                 # version never propagated) and transient registry/CDN issues.
@@ -1114,9 +1079,9 @@ jobs:
                   fi
                 done
                 if [ "$PUBLISH_VERIFIED" -eq 1 ]; then
-                  echo "::notice::PUBLISHED: ${PROJECT}@${PKG_VERSION}"
+                  echo "::notice::${OUTCOME}: ${PROJECT}@${PKG_VERSION}"
                 else
-                  echo "::error::Publish returned 0 but ${PROJECT}@${PKG_VERSION} not visible on registry after ${NPM_VISIBILITY_ATTEMPTS} attempts ($((NPM_VISIBILITY_ATTEMPTS * NPM_VISIBILITY_INTERVAL_SECONDS))s)"
+                  echo "::error::${OUTCOME}, but ${PROJECT}@${PKG_VERSION} not visible on registry after ${NPM_VISIBILITY_ATTEMPTS} attempts ($((NPM_VISIBILITY_ATTEMPTS * NPM_VISIBILITY_INTERVAL_SECONDS))s)"
                   echo "::error::Last npm view stderr (may be empty if npm routed error to stdout):"
                   if [ -s "$VIEW_STDERR" ]; then cat "$VIEW_STDERR"; else echo "  (empty)"; fi
                   echo "::error::Last npm view stdout:"
@@ -1125,23 +1090,8 @@ jobs:
                 fi
                 rm -f "$VIEW_STDERR" "$VIEW_STDOUT"
               else
-                cat "$PUBLISH_LOG"
-                # Benign "already published" detection. npm 11 surfaces this
-                # in several shapes depending on the registry edge: the legacy
-                # `EPUBLISHCONFLICT` error code, the human-readable "cannot
-                # publish over the previously published versions" message, an
-                # HTTP `E409` conflict, or a `403 Forbidden` paired with the
-                # cannot-publish-over wording. Accept all of them as benign
-                # here — the stable loop is allowed to be a no-op on retry
-                # because the version is immutable on npm. Do NOT widen this
-                # in the CANARY publish loop: canary versions are unique per
-                # run, so a conflict there is a real bug.
-                if grep -qiE "EPUBLISHCONFLICT|E409|cannot publish over|previously published|you cannot publish over the previously published versions|403 Forbidden.*cannot publish over" "$PUBLISH_LOG"; then
-                  echo "::notice::SKIPPED (already published): ${PROJECT}@${PKG_VERSION}"
-                else
-                  echo "FAILED (publish): ${PROJECT}"
-                  TS_FAILED="${TS_FAILED} ${PROJECT}"
-                fi
+                echo "FAILED (publish): ${PROJECT}"
+                TS_FAILED="${TS_FAILED} ${PROJECT}"
               fi
               rm -f "$PUBLISH_LOG"
             done
@@ -1166,9 +1116,9 @@ jobs:
           echo "Publishing TypeScript canary: ${INPUT_TS_PROJECTS}"
           echo "$TS_PACKAGES" > /tmp/ts-packages.json
           TS_FAILED=""
-          # Iterate per package — mirror the stable publish loop's pnpm pack +
-          # npx npm@11.15.0 publish mechanism so canary uses an OIDC-capable
-          # npm client (npm 10, bundled with Node 22, does NOT speak OIDC).
+          # Iterate per package — mirror the stable publish loop: the build
+          # job's tarball, uploaded by npx npm@11.15.0, so canary uses an
+          # OIDC-capable npm client (npm 10, bundled with Node 22, is not).
           for PROJECT in $(jq -r '.[].name' /tmp/ts-packages.json); do
             PKG_PATH=$(jq -r --arg n "$PROJECT" '.[] | select(.name == $n) | .path' /tmp/ts-packages.json)
             PKG_VERSION=$(jq -r --arg n "$PROJECT" '.[] | select(.name == $n) | .version' /tmp/ts-packages.json)
@@ -1183,28 +1133,16 @@ jobs:
               continue
             fi
             echo "=== Publishing ${PROJECT}@${PKG_VERSION} from ${PKG_PATH} with --tag canary ==="
-            # Use pnpm pack + npx npm@11 publish for OIDC trusted publisher flow.
-            # pnpm v10's `publish` does not speak OIDC; npm 11.5.1+ does. We
-            # stay on Node 22 and pull npm 11 via npx for this command only.
-            # pnpm pack still runs from the workspace so workspace:* protocol
-            # deps get rewritten to real versions in the tarball.
-            # Clean stale tarballs from prior runs/retries to prevent pnpm pack
-            # from bundling a previous tarball into the new one.
-            rm -f "$PKG_PATH"/*.tgz
-            if ! (cd "$PKG_PATH" && pnpm pack); then
-              echo "FAILED (pack): ${PROJECT}"
-              TS_FAILED="${TS_FAILED} ${PROJECT}"
-              continue
-            fi
             TARBALL_NAME=$(echo "$PROJECT" | sed -e 's/^@//' -e 's|/|-|g')-${PKG_VERSION}.tgz
-            if ! node scripts/package-licenses/check.mjs archive "$PKG_PATH/$TARBALL_NAME" "$PKG_PATH"; then
+            TARBALL="$RUNNER_TEMP/npm-tarballs/$TARBALL_NAME"
+            if ! node scripts/package-licenses/check.mjs archive "$TARBALL" "$PKG_PATH"; then
               echo "FAILED (license): ${PROJECT}"
               TS_FAILED="${TS_FAILED} ${PROJECT}"
               continue
             fi
             PUBLISH_LOG=$(mktemp)
             echo "Publishing tarball ${TARBALL_NAME}... (output buffered until command completes)"
-            if (cd "$PKG_PATH" && npx --yes npm@11.15.0 publish "$TARBALL_NAME" --tag canary --access public --provenance) >"$PUBLISH_LOG" 2>&1; then
+            if (cd "$PKG_PATH" && npx --yes npm@11.15.0 publish "$TARBALL" --tag canary --access public --provenance --ignore-scripts) >"$PUBLISH_LOG" 2>&1; then
               cat "$PUBLISH_LOG"
               # Verify publish actually landed on the registry. Mirrors the
               # stable publish loop's verification. Catches the silent-OIDC-
@@ -1479,33 +1417,27 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-  publish-dotnet:
-    name: Publish to NuGet
-    needs: [build, build-kotlin, publish]
-    # The NuGet lane runs after npm/PyPI. That sequencing avoids racing over
-    # tags/GitHub Releases on mixed releases and prevents a NuGet publish after
-    # an earlier registry lane failed.
+  # .NET builds, tests and packs HERE, with no environment and no id-token, so
+  # project code never runs in the job that can sign and push (publish-dotnet).
+  # It is separate from `build` because it needs a Windows runner.
+  build-dotnet:
+    name: Build and pack NuGet packages
+    needs: build
     if: >
-      always() &&
       needs.build.result == 'success' &&
-      (needs.build.outputs.mode == 'prerelease' || (needs['build-kotlin'].result == 'success' || needs['build-kotlin'].result == 'skipped')) &&
-      (needs.publish.result == 'success' || needs.publish.result == 'skipped') &&
       ((needs.build.outputs.mode == 'stable' && needs.build.outputs.dotnet_count != '0') ||
        (needs.build.outputs.mode == 'prerelease' && needs.build.outputs.pre_dotnet_count != '0')) &&
       (github.event_name != 'workflow_dispatch' || inputs.dry_run != true)
     runs-on: windows-latest
     timeout-minutes: 45
-    environment: nuget
     permissions:
-      contents: write
-      id-token: write
+      contents: read
     steps:
       - name: Checkout release ref
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ needs.build.outputs.source_sha }}
-          token: ${{ secrets.GITHUB_TOKEN }}
           # Step08_Multimodal integration test reads ag-ui-logo.png, which is
           # stored via Git LFS. Without the real bytes the snapshot diff fails.
           lfs: true
@@ -1581,6 +1513,99 @@ jobs:
           bash scripts/release/pack-dotnet-packages.sh "$MODE" dotnet-packages.json artifacts/nuget
           ls -la artifacts/nuget
 
+      - name: Upload NuGet packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: nuget-packages
+          path: artifacts/nuget/
+          if-no-files-found: error
+          # Longer than the npm artifacts, so publish-dotnet can still be re-run
+          # on its own some days after a registry or signing outage.
+          retention-days: 7
+
+  publish-dotnet:
+    name: Publish to NuGet
+    needs: [build, build-kotlin, build-dotnet, publish]
+    # The NuGet lane runs after npm/PyPI. That sequencing avoids racing over
+    # tags/GitHub Releases on mixed releases and prevents a NuGet publish after
+    # an earlier registry lane failed.
+    if: >
+      always() &&
+      needs.build.result == 'success' &&
+      (needs.build.outputs.mode == 'prerelease' || (needs['build-kotlin'].result == 'success' || needs['build-kotlin'].result == 'skipped')) &&
+      needs['build-dotnet'].result == 'success' &&
+      (needs.publish.result == 'success' || needs.publish.result == 'skipped') &&
+      ((needs.build.outputs.mode == 'stable' && needs.build.outputs.dotnet_count != '0') ||
+       (needs.build.outputs.mode == 'prerelease' && needs.build.outputs.pre_dotnet_count != '0')) &&
+      (github.event_name != 'workflow_dispatch' || inputs.dry_run != true)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    environment: nuget
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Checkout release ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.build.outputs.source_sha }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68  # v6.0.0
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+            10.0.x
+
+      - name: Prepare NuGet package set
+        shell: bash
+        env:
+          MODE: ${{ needs.build.outputs.mode }}
+          DOTNET_PACKAGES: ${{ needs.build.outputs.dotnet_packages }}
+          PRE_DOTNET_PACKAGES: ${{ needs.build.outputs.pre_dotnet_packages_json }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "prerelease" ]; then
+            printf '%s' "$PRE_DOTNET_PACKAGES" > dotnet-packages.json
+          else
+            printf '%s' "$DOTNET_PACKAGES" > dotnet-packages.json
+          fi
+          jq -e 'type == "array" and length > 0' dotnet-packages.json >/dev/null
+
+      - name: Download NuGet packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: nuget-packages
+          path: artifacts/nuget
+
+      # The sign and push steps take every file in artifacts/nuget, so it must
+      # hold the detected packages (and their symbol packages) and nothing else.
+      - name: Check the NuGet package set
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob dotglob
+          EXPECTED="|"
+          while read -r pkg; do
+            NAME=$(echo "$pkg" | jq -r '.name')
+            VERSION=$(echo "$pkg" | jq -r '.version')
+            if [ ! -f "artifacts/nuget/${NAME}.${VERSION}.nupkg" ]; then
+              echo "::error::Missing artifacts/nuget/${NAME}.${VERSION}.nupkg"
+              exit 1
+            fi
+            EXPECTED="${EXPECTED}${NAME}.${VERSION}.nupkg|${NAME}.${VERSION}.snupkg|"
+          done < <(jq -c '.[]' dotnet-packages.json)
+          for file in artifacts/nuget/*; do
+            if [[ "$EXPECTED" != *"|${file##*/}|"* ]]; then
+              echo "::error::Unexpected file in the NuGet artifact: ${file}"
+              exit 1
+            fi
+          done
+
       # ── Author signing (pack → SIGN → push) ────────────────────────────────
       # Author-signs the packed *.nupkg in place with a DigiCert code-signing
       # certificate stored (non-exportable, RSA-HSM) in Azure Key Vault, via
@@ -1655,7 +1680,7 @@ jobs:
           AZURE_KEY_VAULT_URL: ${{ secrets.AZURE_KEY_VAULT_URL }}
           CODE_SIGNING_CERT_NAME: ${{ secrets.CODE_SIGNING_CERT_NAME }}
         run: |
-          dotnet tool install --global NuGetKeyVaultSignTool
+          dotnet tool install --global NuGetKeyVaultSignTool --version 3.2.3
           if ($LASTEXITCODE -ne 0) { throw 'Failed to install NuGetKeyVaultSignTool' }
           $toolsDir = Join-Path $env:USERPROFILE '.dotnet\tools'
           if ($env:PATH -notlike "*$toolsDir*") { $env:PATH = "$toolsDir;$env:PATH" }
@@ -1680,10 +1705,17 @@ jobs:
           }
 
       # Fail the release before publishing if signing was requested but didn't
-      # actually apply (verifies the author signature chains to a trusted root).
+      # actually apply: the author signature must chain to a trusted root AND
+      # come from our own certificate.
       - name: Verify packages are signed
         if: vars.SIGNING_PROVIDER == 'keyvault'
         shell: bash
+        env:
+          # SHA-256 fingerprint of the author certificate (CN="Tawkit, Inc.",
+          # valid until 2027-07-14). Update it when the certificate is renewed;
+          # until then this step stops the release before anything is pushed.
+          # `dotnet nuget verify <published .nupkg> --all` prints the value.
+          SIGNING_CERT_SHA256: AC72E3DF55422D9CEB65A84D4B89D0502215512CE247839F690B6A68F1590331
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -1694,7 +1726,7 @@ jobs:
           fi
           for pkg in "${pkgs[@]}"; do
             echo "Verifying signature: ${pkg}"
-            dotnet nuget verify "${pkg}" --all
+            dotnet nuget verify "${pkg}" --all --certificate-fingerprint "$SIGNING_CERT_SHA256"
           done
 
       - name: NuGet login
@@ -1828,7 +1860,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   publish-maven:
-    needs: [build, build-kotlin, publish, publish-dotnet]
+    needs: [build, build-kotlin, build-dotnet, publish, publish-dotnet]
     # Third registry lane; publish-kotlin runs after it. Sequenced after npm/PyPI
     # and NuGet for the same reason publish-dotnet is sequenced after publish: it
     # avoids racing over tags and the shared daily GitHub Release, and it stops a
@@ -1842,6 +1874,7 @@ jobs:
       needs.build.result == 'success' &&
       (needs['build-kotlin'].result == 'success' || needs['build-kotlin'].result == 'skipped') &&
       (needs.publish.result == 'success' || needs.publish.result == 'skipped') &&
+      (needs['build-dotnet'].result == 'success' || needs['build-dotnet'].result == 'skipped') &&
       (needs['publish-dotnet'].result == 'success' || needs['publish-dotnet'].result == 'skipped') &&
       needs.build.outputs.mode == 'stable' &&
       needs.build.outputs.java_count != '0' &&
@@ -1871,7 +1904,8 @@ jobs:
         with:
           java-version: "17"
           distribution: "temurin"
-          cache: maven
+          # No `cache:` — this job signs and deploys what Maven resolves, so it
+          # downloads dependencies fresh instead of restoring a shared cache.
           # Writes ~/.m2/settings.xml with a "central" server whose credentials
           # come from the env vars named below. The id must match the reactor
           # pom's central-publishing-maven-plugin <publishingServerId>.
@@ -2036,11 +2070,12 @@ jobs:
   # event-derived intent gates.
   publish-kotlin:
     name: Publish Kotlin to Maven Central
-    needs: [build, build-kotlin, publish, publish-dotnet, publish-maven]
+    needs: [build, build-kotlin, build-dotnet, publish, publish-dotnet, publish-maven]
     if: >
       always() && needs.build.result == 'success' &&
       needs['build-kotlin'].result == 'success' &&
       (needs.publish.result == 'success' || needs.publish.result == 'skipped') &&
+      (needs['build-dotnet'].result == 'success' || needs['build-dotnet'].result == 'skipped') &&
       (needs['publish-dotnet'].result == 'success' || needs['publish-dotnet'].result == 'skipped') &&
       (needs['publish-maven'].result == 'success' || needs['publish-maven'].result == 'skipped') &&
       needs.build.outputs.mode == 'stable' &&
@@ -2192,7 +2227,7 @@ jobs:
   # kotlin-workflow.test.ts checks that over every lane outcome.
   cleanup-release-next:
     name: Delete release/next
-    needs: [build, build-kotlin, publish, publish-dotnet, publish-maven, publish-kotlin]
+    needs: [build, build-kotlin, build-dotnet, publish, publish-dotnet, publish-maven, publish-kotlin]
     if: >
       always() &&
       needs.build.result == 'success' &&
@@ -2200,6 +2235,7 @@ jobs:
       (github.event_name != 'workflow_dispatch' || inputs.dry_run != true) &&
       (needs['build-kotlin'].result == 'success' || needs['build-kotlin'].result == 'skipped') &&
       (needs.publish.result == 'success' || needs.publish.result == 'skipped') &&
+      (needs['build-dotnet'].result == 'success' || needs['build-dotnet'].result == 'skipped') &&
       (needs['publish-dotnet'].result == 'success' || needs['publish-dotnet'].result == 'skipped') &&
       (needs['publish-maven'].result == 'success' || needs['publish-maven'].result == 'skipped') &&
       (needs['publish-kotlin'].result == 'success' || needs['publish-kotlin'].result == 'skipped') &&
@@ -2250,7 +2286,7 @@ jobs:
 
   notify:
     name: Notify release results
-    needs: [build, build-kotlin, publish, publish-dotnet, publish-maven, publish-kotlin]
+    needs: [build, build-kotlin, build-dotnet, publish, publish-dotnet, publish-maven, publish-kotlin]
     # Run on every real-release context: a push-to-main (merged release PR /
     # version-bump) or a non-dry-run workflow_dispatch. Skipped on dry-run
     # dispatches (the builder also suppresses dry-run, but gating the job off
@@ -2488,7 +2524,7 @@ jobs:
           PY_PACKAGES: ${{ needs.build.outputs.py_packages }}
           NUGET_INTENDED: ${{ steps.intent.outputs.nuget_intended }}
           NUGET_RESULT: ${{ needs['publish-dotnet'].result }}
-          NUGET_BUILD_RESULT: ${{ needs.build.result }}
+          NUGET_BUILD_RESULT: ${{ needs.build.result == 'failure' && 'failure' || needs['build-dotnet'].result }}
           NUGET_PACKAGES: ${{ needs.build.outputs.dotnet_packages }}
           MAVEN_INTENDED: ${{ steps.intent.outputs.java_intended }}
           KOTLIN_INTENDED: ${{ steps.intent.outputs.kotlin_intended }}

@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.0.9 — 2026-12-28
+
+- `RunAgentInputSchema` now stops at the first invalid item in each array, including nested tool calls and content parts.
+- Zod still reports the failing index in the issue path. Valid inputs and exported types are unchanged.
+
+### Breaking changes
+
+- If you display Zod issues by array index, revalidate after each correction. One item can produce several issues, and later items in that array are skipped.
+
+## 1.0.8 — 2026-12-24
+
+- Maintenance release; no consumer-facing changes. Released together with `@ag-ui/client` 1.0.8.
+
+### Breaking changes
+
+None.
+
+## 1.0.7 — 2026-12-21
+
+- Maintenance release; no consumer-facing changes. Released together with the hardening in `@ag-ui/client` 1.0.7.
+
+### Breaking changes
+
+None.
+
+## 1.0.6 — 2026-12-19
+
+- Switched to tree-shakable Zod imports.
+
+### Breaking changes
+
+None.
+
 ## 1.0.5 — 2026-11-17
 
 - Maintenance release; no consumer-facing changes identified.

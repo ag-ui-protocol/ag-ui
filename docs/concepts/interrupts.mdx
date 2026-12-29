@@ -87,7 +87,7 @@ type Interrupt = {
 | `message`        | Human-readable prompt. Universal fallback UI content.                                                                                                                                                                                                                                                                                                                                                                        |
 | `toolCallId`     | Binds the interrupt to a prior `ToolCall*` sequence.                                                                                                                                                                                                                                                                                                                                                                         |
 | `responseSchema` | JSON Schema for the expected `resume.payload`.                                                                                                                                                                                                                                                                                                                                                                               |
-| `expiresAt`      | Optional ISO-8601 TTL. Stale resumes produce `RunError`.                                                                                                                                                                                                                                                                                                                                                                     |
+| `expiresAt`      | Optional deadline for answering, conventionally an ISO 8601 timestamp. Expiry leaves the interrupt pending until cancellation.                                                                                                                                                                                                                                                                                               |
 | `metadata`       | Free-form framework-specific data.                                                                                                                                                                                                                                                                                                                                                                                           |
 | `subagentRunId`  | The subagent whose work raised this interrupt — absent for a root-raised one. Attribution lives per interrupt because one run can carry interrupts from several subagents. A producer that emits the subagent lifecycle events also closes the subagent with `outcome: { type: "suspended" }` — lifecycle events remain optional, so attribution here is valid on its own (see [Subagents](/concepts/subagents#suspension)). |
 
@@ -119,6 +119,29 @@ type RunAgentInput = {
   object itself is either absent or an object, never `null`. The `ag-ui` key is
   reserved for AG-UI's own use. Allowed on either status.
 
+### Cancelling all pending interrupts
+
+If the user chooses to abandon every pending request, send one `cancelled`
+entry per interrupt. You can cancel immediately, even when the producer
+omitted `expiresAt`. In the TypeScript client, use the same agent instance
+that received the interrupts.
+
+```typescript
+await agent.runAgent({
+  resume: agent.pendingInterrupts.map(
+    ({ id }) => ({
+      interruptId: id,
+      status: "cancelled",
+    }),
+  ),
+})
+```
+
+When the resumed run finishes successfully, the client clears
+`agent.pendingInterrupts`. The next call to `agent.runAgent()` can start a
+new run on the same thread without `resume`. If the agent interrupts again,
+address the new requests instead.
+
 ## Contract rules
 
 1. **Same thread.** Resume requests must use the same `threadId` as the
@@ -128,19 +151,19 @@ type RunAgentInput = {
    its existing AG-UI branching/time-travel semantics.
 3. **Cover all open interrupts.** A single `resume` array must address every
    open interrupt from the interrupted run. Partial resumes are not supported.
-4. **Pending interrupts block new input.** If a thread has unresolved
-   interrupts, any `RunAgentInput` on that thread must include a `resume`
-   addressing them. Agents receiving a non-conforming input must emit
-   `RunError`.
+4. **Check coverage before sending.** When interrupts are pending, the client
+   must reject a missing or incomplete `resume` before starting the run.
+   Skipping an interrupt leaves it pending.
 5. **Idempotency.** A resume with the same
    `(threadId, interruptId, status, payload)` must be safe to replay.
 6. **Payload validation.** If an interrupt declares a `responseSchema`, the
    agent may validate the corresponding resume `payload` and emit `RunError` on
    mismatch. Clients should validate before submitting.
-7. **Expiry enforcement.** Clients must not submit a resume past an interrupt's
-   `expiresAt`. Stale resumes produce `RunError`.
-8. **Graceful handling.** Agents should handle missing or invalid resume
-   payloads via `RunError`, not silent failures.
+7. **Expiry enforcement.** An interrupt without `expiresAt` stays answerable.
+   Once an interrupt expires, the client must reject a `resolved` entry for
+   it. Include a `cancelled` entry to continue.
+8. **Graceful handling.** Agents should report invalid answers via `RunError`.
+   A `cancelled` entry needs no answer payload.
 
 ## State at the interrupt boundary
 
@@ -156,15 +179,15 @@ optimization, not a protocol contract.
 
 ## Error handling
 
-`RunError` is the sole error event. The `outcome` enum does not carry an
-`"error"` value. Interrupt-specific error conditions that produce `RunError`:
+In `@ag-ui/client`, a missing or incomplete `resume` or an attempt to answer
+an expired interrupt causes `runAgent()` to reject locally. No request reaches
+the producer, so there is no `RunError` event to wait for. Correct the entries
+and retry on the same thread.
 
-- A resume arrives past an interrupt's `expiresAt`.
-- A resume payload fails validation against its `responseSchema`.
-- A resume references an `interruptId` the agent cannot correlate.
-- A resume fails to address every open interrupt (violates rule 3).
-- A `RunAgentInput` on a thread with pending interrupts omits `resume` (violates
-  rule 4).
+The producer can still report a `RunError` during a run, for example if an
+answer fails validation against its `responseSchema`. See the
+[protocol rules for resuming a run](/spec/1.0/basic/patterns/interrupt-resume#resuming)
+for how producers handle unknown or missing entries.
 
 ## Reason taxonomy
 

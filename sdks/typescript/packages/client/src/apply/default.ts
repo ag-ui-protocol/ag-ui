@@ -46,11 +46,11 @@ import {
   type ToolCallStartEvent,
   type ToolMessage,
 } from "@ag-ui/core";
-import jsonpatch from "fast-json-patch";
 import { EMPTY, concat, defer, of, throwError } from "rxjs";
 import type { Observable } from "rxjs";
 import { catchError, defaultIfEmpty } from "rxjs/operators";
 import untruncateJson from "untruncate-json";
+import { applyPatchWithinCopyBudget, createCopyBudget } from "../json-patch";
 import { structuredClone_ } from "../utils";
 import { applyInOrder, type Backlog } from "./apply-in-order";
 import { MessageLookup } from "./message-lookup";
@@ -682,6 +682,12 @@ export interface ApplyEventsOptions {
  *
  * With `options.coalesce`, an update is emitted only once no further event is
  * waiting to be applied; see {@link ApplyEventsOptions}.
+ *
+ * The copy operations of a run's `STATE_DELTA` and `ACTIVITY_DELTA` patches
+ * may write 1,000,000 JSON values in all, because a copy can double the
+ * document. A patch whose copies go past that is rejected like any patch that
+ * cannot be applied: it is logged and changes nothing. Each subscription (one
+ * per run the agent starts) gets a new budget; a `RUN_STARTED` event does not.
  */
 export const defaultApplyEvents = (
   input: RunAgentInput,
@@ -710,6 +716,11 @@ const applyEvents = (
   const backlog: Backlog = { waiting: 0 };
   let messages = structuredClone_(agent.messages);
   let state = structuredClone_(input.state);
+  // The copy operations of this run's STATE_DELTA and ACTIVITY_DELTA patches
+  // share one budget (see json-patch.ts). A subscription is one run the
+  // client started, and nothing the server sends starts a new budget: a
+  // stream can carry several RUN_STARTED events.
+  const copyBudget = createCopyBudget();
   let currentMutation: AgentStateMutation = {};
   // Every lookup by message id or tool call id goes through this index rather
   // than scanning `messages`, so an event costs the same in a long thread as in
@@ -1443,8 +1454,7 @@ const applyEvents = (
               // reference, so copy the patch first: otherwise the event and the
               // emitted state share those objects and an edit to either
               // changes the other.
-              const result = jsonpatch.applyPatch(state, structuredClone_(delta), true, false);
-              state = result.newDocument;
+              state = applyPatchWithinCopyBudget(state, structuredClone_(delta), copyBudget);
               applyMutation({ state });
             } catch (error: unknown) {
               const errorMessage = error instanceof Error ? error.message : String(error);
@@ -1698,13 +1708,11 @@ const applyEvents = (
 
               const baseContent = structuredClone_(existingActivityMessage.content ?? {});
 
-              const result = jsonpatch.applyPatch(
+              const updatedContent = applyPatchWithinCopyBudget(
                 baseContent,
                 activityEvent.patch ?? [],
-                true,
-                false,
+                copyBudget,
               );
-              const updatedContent = result.newDocument as ActivityMessage["content"];
 
               // The spread carries the metadata merged above.
               messages[existingIndex] = {
