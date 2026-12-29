@@ -62,6 +62,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-1",
           content: "Hello",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -96,6 +97,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-1",
           content: "Hello",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -135,6 +137,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-1",
           content: "Hello",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -162,6 +165,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-1",
           content: "Hello",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -172,6 +176,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-1",
           content: " world",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -192,10 +197,14 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-1",
           content: "Hello",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
       ]);
+      expect(events.map((e) => e.type)).not.toContain(
+        EventType.TEXT_MESSAGE_END,
+      );
       agent.handleSingleEvent([
         {
           type: AI_CHUNK_TYPE,
@@ -211,6 +220,34 @@ describe("messages-tuple stream mode", () => {
       );
       expect(endEvents).toHaveLength(1);
       expect(endEvents[0].messageId).toBe("msg-1");
+    });
+
+    // An AIMessage that a node built itself reaches this handler once, whole.
+    // Both LangGraph runtimes put it on the wire as below: type "ai", no
+    // tool_call_chunks, and no finish reason, so nothing later ends it.
+    it("starts and ends a message that arrives whole", () => {
+      const { agent, events } = createAgent();
+
+      agent.handleSingleEvent([
+        {
+          type: "ai",
+          id: "msg-1",
+          content: "Ticket triaged",
+          additional_kwargs: {},
+          response_metadata: {},
+          tool_calls: [],
+          invalid_tool_calls: [],
+        },
+        {},
+      ]);
+
+      expect(events.map((e) => e.type)).toEqual([
+        EventType.TEXT_MESSAGE_START,
+        EventType.TEXT_MESSAGE_CONTENT,
+        EventType.TEXT_MESSAGE_END,
+      ]);
+      expect(events[2].messageId).toBe("msg-1");
+      expect((agent as any).messagesInProcess["run-1"]).toBeNull();
     });
   });
 
@@ -322,6 +359,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-1",
           content: [{ type: "text", text: "Hello from array" }],
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -333,6 +371,29 @@ describe("messages-tuple stream mode", () => {
       });
     });
 
+    it("joins visible text blocks in order and skips a leading thought", () => {
+      const { agent, events } = createAgent();
+
+      agent.handleSingleEvent([
+        {
+          type: "ai",
+          id: "msg-1",
+          content: [
+            { type: "text", text: "private", thought: true },
+            { type: "text", text: "Let me look. " },
+            { type: "text", text: "The status is OK." },
+          ],
+        },
+        {},
+      ]);
+
+      expect(
+        events
+          .filter((event) => event.type === EventType.TEXT_MESSAGE_CONTENT)
+          .map((event) => event.delta),
+      ).toEqual(["Let me look. The status is OK."]);
+    });
+
     it("ends text message when tool call starts mid-stream", () => {
       const { agent, events } = createAgent();
 
@@ -342,10 +403,15 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-1",
           content: "Let me search",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
       ]);
+
+      expect(events.map((e) => e.type)).not.toContain(
+        EventType.TEXT_MESSAGE_END,
+      );
 
       // Tool call starts — should end the text message first
       agent.handleSingleEvent([
@@ -381,6 +447,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-1",
           content: "Let me search",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -415,6 +482,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-2",
           content: "The result is 42",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -579,6 +647,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-a",
           content: "First",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -609,6 +678,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-b",
           content: "Second",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -639,6 +709,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-c",
           content: "Third",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -674,6 +745,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "run1-chunk",
           content: "Hello",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -698,6 +770,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "run2-chunk",
           content: "World",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -726,6 +799,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-sup",
           content: "Routing to billing",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -754,6 +828,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "msg-bil",
           content: "Here's your invoice",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -781,6 +856,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "chunk-1",
           content: "Let me search",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -810,6 +886,7 @@ describe("messages-tuple stream mode", () => {
           type: AI_CHUNK_TYPE,
           id: "chunk-2",
           content: "The answer is 42",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -863,6 +940,7 @@ describe("messages-tuple stream mode", () => {
     );
     expect(start).toBeDefined();
     expect(content?.delta).toBe("Hello");
+    expect(events.map((e) => e.type)).not.toContain(EventType.TEXT_MESSAGE_END);
   });
 
   describe.each([
@@ -877,6 +955,7 @@ describe("messages-tuple stream mode", () => {
           id: "msg-1",
           type: chunkType,
           content: "Hello",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -913,6 +992,7 @@ describe("messages-tuple stream mode", () => {
           id: "msg-2",
           type: chunkType,
           content: "Hello",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},
@@ -969,6 +1049,7 @@ describe("messages-tuple stream mode", () => {
           id: "msg-2",
           type: AI_CHUNK_TYPE,
           content: "The result is 42",
+          tool_call_chunks: [],
           response_metadata: {},
         },
         {},

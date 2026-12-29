@@ -46,6 +46,7 @@ public actor HttpTransport {
     /// - Resource timeout from configuration
     /// - Custom headers from configuration
     /// - User-Agent header set to "AGUISwift/1.0"
+    /// - A delegate that refuses every redirect
     ///
     /// ## Dependency Injection
     ///
@@ -84,8 +85,7 @@ public actor HttpTransport {
             headers["User-Agent"] = "AGUISwift/1.0"
             sessionConfig.httpAdditionalHeaders = headers
 
-            let session = URLSession(configuration: sessionConfig)
-            self.httpClient = URLSessionHTTPClient(session: session)
+            self.httpClient = URLSessionHTTPClient.create(configuration: sessionConfig)
         }
     }
 
@@ -115,14 +115,19 @@ public actor HttpTransport {
     /// ## Response Validation
     ///
     /// Validates the HTTP response:
-    /// - Status code must be 200-299
+    /// - Status code must be 200-299. A redirect is never followed: any 3xx
+    ///   fails, because following it would re-send the request, with its
+    ///   credential headers and, for 307 and 308, its body, to another URL.
+    ///   Configure the final URL instead.
     /// - Content-Type must be `text/event-stream` (parameters are accepted)
     ///
     /// ## Error Handling
     ///
     /// Throws `ClientError` for:
     /// - Encoding failures → `.encodingError`
-    /// - Non-2xx status codes → `.httpError(statusCode:)`
+    /// - 3xx status codes → `.redirectRefused(statusCode:origin:)`, which names
+    ///   the origin of the request URL only, never its path or query
+    /// - Other non-2xx status codes → `.httpError(statusCode:)`
     /// - Missing or non-SSE Content-Type → `.invalidResponse`
     /// - Network errors → `.networkError`, `.timeout`, `.cancelled`
     public func execute(
@@ -161,6 +166,11 @@ public actor HttpTransport {
         // Execute request via injected HTTP client
         let response = try await httpClient.execute(request)
 
+        // A redirect is refused whatever the HTTP client did with it.
+        if (300 ... 399).contains(response.statusCode) {
+            throw ClientError.redirectRefused(statusCode: response.statusCode, origin: Self.origin(of: url))
+        }
+
         // Validate HTTP status code
         guard (200 ... 299).contains(response.statusCode) else {
             throw ClientError.httpError(statusCode: response.statusCode)
@@ -176,5 +186,23 @@ public actor HttpTransport {
         }
 
         return response.bytes
+    }
+
+    /// Names a URL by its origin (scheme, host and port) for an error message.
+    /// The path, query, fragment and user info can carry credentials and are
+    /// left out, as is a scheme's default port.
+    private static func origin(of url: URL) -> String {
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: true)
+        guard let scheme = components?.scheme?.lowercased(),
+              let host = components?.host?.lowercased(),
+              !host.isEmpty
+        else {
+            return "the request URL"
+        }
+        let defaultPort = ["http": 80, "https": 443][scheme]
+        guard let port = components?.port, port != defaultPort else {
+            return "\(scheme)://\(host)"
+        }
+        return "\(scheme)://\(host):\(port)"
     }
 }

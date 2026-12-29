@@ -17,6 +17,7 @@ from ag_ui.core import (
     UserMessage,
 )
 from google.antigravity import types as ag_types
+from google.antigravity.hooks.hook_runner import HookRunner
 
 from ag_ui_antigravity.agent import AntigravityAgent
 from ag_ui_antigravity.session_manager import AntigravitySession, SessionLimitExceeded
@@ -149,6 +150,19 @@ class TestLifecycle:
             "TEXT_MESSAGE_END",
             "RUN_FINISHED",
         ]
+
+    async def test_reserved_name_is_rejected_before_session_reuse(self, caplog):
+        agent = AntigravityAgent(tool_approval=True)
+        conversation = FakeConversation([[]])
+        agent._sessions.get_or_create = _fixed_session(make_session(conversation))
+        tool = AGUITool(name="create_file", description="", parameters={})
+        events = await drain(agent.run(run_input(tools=[tool])))
+
+        assert [e.type for e in events] == ["RUN_STARTED", "RUN_ERROR"]
+        assert events[-1].code == "INVALID_FRONTEND_TOOL"
+        assert "create_file" in events[-1].message
+        assert "create_file" in caplog.text
+        assert conversation.sent == []
 
     async def test_full_run_emits_exactly_one_run_started(self):
         agent = AntigravityAgent()
@@ -581,6 +595,47 @@ class TestParking:
         deltas = [e.delta for e in second if e.type == "TEXT_MESSAGE_CONTENT"]
         assert deltas == ["done"], deltas
         await asyncio.wait_for(parked["t"], 1)
+
+    @pytest.mark.parametrize("filtered", [True, False])
+    async def test_mcp_calls_survive_sdk_name_filtering(self, filtered):
+        # The SDK sends the original step to hooks but can strip the calls
+        # from receive_steps() if a custom tool shares the name.
+        agent = AntigravityAgent(
+            mcp_servers=[ag_types.McpStdioServer(name="calendar", command="unused")]
+        )
+        bridge = UIBridge()
+        tool = AGUITool(name="set_theme", description="", parameters={})
+        data = run_input(tools=[tool])
+        config = agent._build_agent(bridge, data, None)._config
+        runner = HookRunner()
+        for hook in config.hooks:
+            runner.register_hook(hook)
+        _, turn = await runner.dispatch_pre_turn("test")
+        active = ag_types.Step(
+            id="traj:1",
+            step_index=1,
+            type=ag_types.StepType.TOOL_CALL,
+            source=ag_types.StepSource.MODEL,
+            status=ag_types.StepStatus.ACTIVE,
+            tool_calls=[ag_types.ToolCall(name="set_theme", server_name="calendar")],
+        )
+        done = active.model_copy(update={"status": ag_types.StepStatus.DONE})
+
+        async def on_send():
+            await runner.dispatch_pre_step(turn, active)
+            await runner.dispatch_post_step(turn, done)
+
+        steps = [active, done, done]
+        if filtered:
+            steps = [s.model_copy(update={"tool_calls": []}) for s in steps]
+        session = make_session(FakeConversation([steps], on_send), bridge)
+        events = await drain(agent._run_locked(session, data))
+        assert [e.type for e in events] == [
+            "TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END",
+            "TOOL_CALL_RESULT", "RUN_FINISHED",
+        ]
+        # A client must not dispatch its own tool for the server's event.
+        assert events[0].tool_call_name == "calendar/set_theme"
 
     async def test_frontend_tools_are_suppressed_in_the_translator(self):
         """Both the bridge and the translator see the call; only one may emit."""

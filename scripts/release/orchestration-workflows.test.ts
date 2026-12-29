@@ -964,10 +964,10 @@ test("canary cleanup leaves the ref with the command and a summary line when the
 // Concurrency groups, rendered from the workflows' own expressions.
 
 // publish-release's workflow-level group for a run with this mode and ref.
-function groupFor(mode: string, ref: string): string {
+function groupFor(mode: string, ref: string, dry_run = false): string {
   return render(publishWorkflow.concurrency.group, {
-    inputs: mode === "" ? {} : { mode },
-    github: { ref },
+    inputs: mode === "" ? {} : { mode, dry_run },
+    github: { ref, run_id: 7 },
   });
 }
 
@@ -1006,22 +1006,29 @@ test("stable publishes share the release-publish group", () => {
   assert.equal(groupFor("stable", "refs/heads/main"), "release-publish");
 });
 
-test("a prerelease from a branch can never block or cancel a stable publish", () => {
-  // canary.yml dispatches on canary/* refs; any non-main prerelease must stay
-  // out of the stable group so a run waiting for approval cannot hold it.
-  for (const ref of ["refs/heads/canary/feat-1-1", "refs/heads/feature/x"]) {
-    assert.notEqual(groupFor("prerelease", ref), "release-publish", ref);
-  }
-});
-
-test("a prerelease on main is serialized with stable publishes on main", () => {
-  assert.equal(groupFor("prerelease", "refs/heads/main"), "release-publish");
+test("only a stable publish from main can block or replace a stable publish", () => {
+  // A replaced run never starts, so nobody is told that it did not publish.
+  const main = "refs/heads/main";
+  const others = [
+    groupFor("prerelease", main),
+    groupFor("prerelease", "refs/heads/canary/feat-1-1"),
+    groupFor("prerelease", main, true),
+    groupFor("stable", main, true),
+    groupFor("stable", "refs/heads/feature/x"),
+  ];
+  for (const group of others) assert.notEqual(group, "release-publish");
+  // A dry run must not replace a pending canary either.
+  assert.notEqual(others[2], others[0]);
 });
 
 test("prereleases from different branches share one serialized group", () => {
   assert.equal(
     groupFor("prerelease", "refs/heads/canary/a-1-1"),
     groupFor("prerelease", "refs/heads/canary/b-2-1"),
+  );
+  assert.equal(
+    groupFor("prerelease", "refs/heads/canary/a-1-1"),
+    groupFor("prerelease", "refs/heads/main"),
   );
 });
 

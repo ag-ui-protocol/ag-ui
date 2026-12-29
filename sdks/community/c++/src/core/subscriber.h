@@ -11,6 +11,7 @@
 
 #include "core/error.h"
 #include "core/event.h"
+#include "core/json_depth.h"
 #include "core/session_types.h"
 #include "core/state.h"
 
@@ -202,7 +203,16 @@ public:
                  std::vector<std::shared_ptr<IAgentSubscriber>> subscribers = {});
 
     AgentStateMutation handleEvent(std::unique_ptr<Event> event);
-    void applyMutation(const AgentStateMutation& mutation);
+    /**
+     * @brief Applies a state and/or message mutation.
+     *
+     * A mutation whose state is nested deeper than maxJsonDepth() throws a
+     * Validation/ValidationError AgentError and changes nothing.
+     *
+     * @param stateSource Names where the state came from in that error.
+     */
+    void applyMutation(const AgentStateMutation& mutation,
+                       const std::string& stateSource = "a subscriber mutation");
     void addSubscriber(std::shared_ptr<IAgentSubscriber> subscriber);
     void removeSubscriber(std::shared_ptr<IAgentSubscriber> subscriber);
     void clearSubscribers();
@@ -223,11 +233,32 @@ public:
     void setResult(const nlohmann::json& result) { m_result = result.dump(); }
     void clearResult() { m_result.clear(); }
 
+    /**
+     * @brief Maximum JSON nesting depth for agent state and activity content
+     *        after a STATE_*, ACTIVITY_* or MESSAGES_SNAPSHOT event is applied.
+     *        An event whose result would be deeper is rejected and leaves them
+     *        unchanged.
+     */
+    void setMaxJsonDepth(size_t depth) { m_maxJsonDepth = depth; }
+    size_t maxJsonDepth() const { return m_maxJsonDepth; }
+
+    /**
+     * @brief Starts a new copy budget: from here on, the copy operations of
+     *        STATE_DELTA and ACTIVITY_DELTA patches may write
+     *        kMaxCopiedJsonNodesPerRun nodes and kMaxCopyBytes estimated bytes
+     *        in all before a patch is rejected. HttpAgent::runAgent() calls it
+     *        when it starts a run; nothing else does.
+     */
+    void resetCopyBudget() { m_copyBudget = JsonCopyBudget{}; }
+
 private:
     std::vector<Message> m_messages;
     std::vector<std::shared_ptr<IAgentSubscriber>> m_subscribers;
     nlohmann::json m_state = nlohmann::json::object();
     std::string m_result;
+    size_t m_maxJsonDepth = kDefaultJsonDepthLimit;
+    // What copy operations spent since resetCopyBudget().
+    JsonCopyBudget m_copyBudget;
 
     std::map<MessageId, std::string> m_textBuffers;
     std::map<ToolCallId, std::string> m_toolCallArgsBuffers;

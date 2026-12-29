@@ -7,6 +7,11 @@ from pathlib import Path
 from uuid import uuid4
 from datetime import datetime, timezone
 
+# A session started on 2.1.306 can contain both versions after a restart.
+# Only the current CLI may run or create new records.
+NATIVE_CLI_VERSION = '2.1.350'
+_HISTORY_VERSIONS = ('2.1.306', NATIVE_CLI_VERSION)
+
 
 def blocks(row):
     if row.get('type') not in ('assistant', 'user'):
@@ -74,8 +79,8 @@ def read(path):
     if path.is_symlink():
         raise ValueError('Native transcripts must not be symlinks')
     rows = [json.loads(line) for line in path.read_text().splitlines() if line]
-    if any(row.get('version') and row['version'] != '2.1.306' for row in rows):
-        raise ValueError('Native child recovery requires verified CLI history version 2.1.306')
+    if any('version' in row and row['version'] not in _HISTORY_VERSIONS for row in rows):
+        raise ValueError(f"Native child recovery requires verified CLI history versions {' or '.join(_HISTORY_VERSIONS)}")
     return rows
 
 
@@ -187,8 +192,8 @@ class NativeHistory:
                     row.pop('toolDenialKind', None)
         if remaining:
             source = sources[0]
-            row = {k: source[k] for k in ('sessionId', 'agentId', 'isSidechain', 'cwd', 'version', 'userType', 'entrypoint') if k in source}
-            row.update(type='user', uuid=str(uuid4()), parentUuid=ancestors[-1]['uuid'],
+            row = {k: source[k] for k in ('sessionId', 'agentId', 'isSidechain', 'cwd', 'userType', 'entrypoint') if k in source}
+            row.update(type='user', version=NATIVE_CLI_VERSION, uuid=str(uuid4()), parentUuid=ancestors[-1]['uuid'],
                        sourceToolAssistantUUID=source['uuid'], timestamp=datetime.now(timezone.utc).isoformat(),
                        message={'role': 'user', 'content': [dict(type='tool_result', tool_use_id=key, content=r['content'], is_error=bool(r.get('is_error'))) for key, r in remaining.items()]})
             rows.append(row)
@@ -232,7 +237,7 @@ class NativeHistory:
             raise ValueError('Unresolved recovery tool result; parent remains unresolved')
         if fresh.get('parentResolved'):
             last = [r for r in rows if r.get('uuid')][-1]
-            rows.append(dict(type='user', uuid=str(uuid4()), parentUuid=last['uuid'], sessionId=self.session_id, version='2.1.306', agentId=fresh.get('ownerAgentId'), isSidechain=bool(fresh.get('ownerAgentId')), timestamp=datetime.now(timezone.utc).isoformat(), cwd=last.get('cwd'), userType=last.get('userType'), agUiRecoveredChildId=fresh['childId'], message=dict(role='user', content=f"Recovered child {fresh['childId']} completed: {fresh['final']}")))
+            rows.append(dict(type='user', uuid=str(uuid4()), parentUuid=last['uuid'], sessionId=self.session_id, version=NATIVE_CLI_VERSION, agentId=fresh.get('ownerAgentId'), isSidechain=bool(fresh.get('ownerAgentId')), timestamp=datetime.now(timezone.utc).isoformat(), cwd=last.get('cwd'), userType=last.get('userType'), agUiRecoveredChildId=fresh['childId'], message=dict(role='user', content=f"Recovered child {fresh['childId']} completed: {fresh['final']}")))
             replace(fresh['parentPath'], before, rows)
             return
         changed = False
@@ -249,6 +254,6 @@ class NativeHistory:
             source = next(r for r in rows if any(b.get('id') == fresh['parent']['id'] for b in blocks(r)))
             last = [r for r in rows if r.get('uuid')][-1]
             rows.append(dict(**{k:source[k] for k in ('agentId','isSidechain','cwd','userType','entrypoint') if k in source}, type='user', uuid=str(uuid4()), parentUuid=last['uuid'], sourceToolAssistantUUID=source['uuid'], sessionId=self.session_id,
-                             version=source.get('version'), timestamp=datetime.now(timezone.utc).isoformat(),
+                             version=NATIVE_CLI_VERSION, timestamp=datetime.now(timezone.utc).isoformat(),
                              message={'role':'user','content':[dict(type='tool_result',tool_use_id=fresh['parent']['id'],content=fresh['final'],is_error=False)]},toolUseResult=fresh['final']))
         replace(fresh['parentPath'], before, rows)

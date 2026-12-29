@@ -189,10 +189,10 @@ describe("ADK interrupt bridge", () => {
     });
 
     const state = new State();
-    await new AuthHandler(
-      response as unknown as AuthConfig,
-    ).parseAndStoreAuthResponse(state);
-    expect(state.get("temp:calendar")).toEqual({
+    const handler = new AuthHandler(response as unknown as AuthConfig);
+    expect(handler.getAuthResponse(state)).toBeUndefined();
+    await handler.parseAndStoreAuthResponse(state);
+    expect(handler.getAuthResponse(state)).toEqual({
       authType: "apiKey",
       apiKey: "API_KEY_FROM_BROWSER",
     });

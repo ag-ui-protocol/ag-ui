@@ -26,6 +26,8 @@ from ag_ui.core import (
     ToolCallStartEvent,
     ToolCallArgsEvent,
     ToolCallEndEvent,
+    ToolCallResultEvent,
+    ToolMessage as AguiToolMessage,
     StateSnapshotEvent,
     MessagesSnapshotEvent,
     CustomEvent,
@@ -68,10 +70,13 @@ from .handlers import (
     open_task_activity,
 )
 from .session import SessionWorker
+from .heartbeat import resolve_heartbeat_interval, with_heartbeat
+from .config import resolve_query_timeout
 from .loopback_mcp import LoopbackMcpServer
 from .utils import recovery_user_messages
-from .recovery import unresolved_tool_uses, historical_tool_results, SessionBinding, RecoveryRun
+from .recovery import unresolved_tool_uses, historical_tool_results, SessionBinding, RecoveryRun, clear_stale_children, ABANDONED_CHILD_TOOL_RESULT
 from .run_guidance import append_prompt, prepare_run_guidance
+from . import prompt_files
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +85,57 @@ if not logger.handlers:
     handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
     logger.addHandler(handler)
     logger.setLevel(getattr(logging, os.getenv("LOGLEVEL", "INFO").upper(), logging.INFO))
+
+
+class _QueryDeadline:
+    """The SDK message stream, ending in ``TimeoutError`` once ``seconds`` have passed.
+
+    The clock runs from construction, so the cap is on the whole query, and
+    time the consumer spends away (backpressure) counts too. The timeout is
+    armed only while a message is being awaited, never across the run's own
+    ``yield``: ``asyncio.timeout`` cancels the task that entered it, and
+    between yields that task is busy elsewhere (the heartbeat pump waiting for
+    the next pull, or the consumer itself), where the cancellation would end
+    the run as a bare cancellation instead of a ``RUN_ERROR``. A deadline that
+    passed while nobody was pulling is reported at the next pull.
+
+    Work that must stop at the deadline itself, even while nobody is pulling,
+    is registered with ``call_at_deadline``. Once the SDK stream is exhausted
+    the query has finished: ``exhausted`` is set and that callback disarmed.
+    """
+
+    def __init__(self, stream, seconds: float):
+        self._stream = stream.__aiter__()
+        self._deadline = asyncio.get_running_loop().time() + seconds
+        self._timer = None
+        self.exhausted = False
+
+    def call_at_deadline(self, callback) -> None:
+        """Run ``callback`` when the deadline passes, unless the stream has
+        ended or ``disarm()`` was called first."""
+        self._timer = asyncio.get_running_loop().call_at(self._deadline, callback)
+
+    def disarm(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if asyncio.get_running_loop().time() >= self._deadline:
+            raise TimeoutError()
+        try:
+            async with asyncio.timeout_at(self._deadline):
+                return await self._stream.__anext__()
+        except StopAsyncIteration:
+            self.exhausted = True
+            self.disarm()
+            raise
+
+
+def _with_query_deadline(stream, seconds: Optional[float]):
+    return _QueryDeadline(stream, seconds) if seconds else stream
 
 
 class ClaudeAgentAdapter:
@@ -97,7 +153,7 @@ class ClaudeAgentAdapter:
         description: str = "",
         max_workers: int = 1000,
         worker_ttl_seconds: float = 1800,   # 30 min
-        query_timeout_seconds: Optional[float] = 300,   # 5 min; bounds a hung/slow worker
+        query_timeout_seconds: Optional[float] = 300,   # None or 0: no cap
         *,
         session_binding_store=None,
         resolve_profile=None,
@@ -105,8 +161,12 @@ class ClaudeAgentAdapter:
         defer_tools: tuple[str, ...] = (),
         native_child_recovery=None,
         run_guidance: bool = False,
+        heartbeat_interval: Optional[float] = None,
     ):
         self.name = name
+        # Seconds of quiet in an open run before a keepalive CUSTOM event is
+        # sent (heartbeat.py). None: AG_UI_HEARTBEAT_SECONDS, else 30. 0: off.
+        self._heartbeat_interval = resolve_heartbeat_interval(heartbeat_interval)
         self.description = description
         self._options = options
         if (session_binding_store is None) != (resolve_profile is None):
@@ -121,7 +181,11 @@ class ClaudeAgentAdapter:
         self._run_guidance = run_guidance
         self._max_workers = max_workers
         self._worker_ttl_seconds = worker_ttl_seconds
-        self._query_timeout_seconds = query_timeout_seconds
+        # Cap on the whole query's duration, 300 s by default. Heartbeats do
+        # not extend it: a worker can stay alive without answering, so long
+        # runs opt in with a larger cap or None / 0 (no cap). Validated here so
+        # a bad value fails at construction.
+        self._query_timeout_seconds = resolve_query_timeout(query_timeout_seconds)
         # thread_id -> {"worker": SessionWorker, "last_used": datetime, "active": bool, "active_runs": int}
         self._workers: Dict[str, Dict] = {}
         self._state_locks: Dict[str, asyncio.Lock] = {}
@@ -146,6 +210,16 @@ class ClaudeAgentAdapter:
         # garbage-collected mid-flight before the worker actually shuts down.
         # We discard each task from the set when it completes. (Item 7)
         self._pending_tasks: set = set()
+
+    # Seconds a run's cleanup waits for its worker to stop a query whose
+    # consumer has left (see ``SessionWorker.abandon_inflight``) before the
+    # worker is retired instead.
+    _ABANDON_TIMEOUT_SECONDS = 5.0
+
+    # Seconds ``shutdown`` waits for background cleanup (a retired worker's
+    # disconnect and loopback endpoint close, an evicted worker's stop) before
+    # it returns anyway and logs what is still running.
+    _SHUTDOWN_TIMEOUT_SECONDS = 20.0
 
     def _spawn_cleanup_task(self, coro) -> "asyncio.Task":
         """Schedule a fire-and-forget cleanup coroutine, retaining a strong
@@ -182,6 +256,7 @@ class ClaudeAgentAdapter:
         """Gracefully stop all session workers. Call on server shutdown."""
         for entry in list(self._workers.values()):
             await entry["worker"].stop()
+        await self._await_cleanup_tasks()
         self._workers.clear()
         self._memory_bindings.clear()
         self._binding_last_used.clear()
@@ -191,6 +266,28 @@ class ClaudeAgentAdapter:
         # evicted per-thread — see ``_evict_workers`` for the rationale.
         self._run_locks.clear()
         self._per_run_result.clear()
+
+    async def _await_cleanup_tasks(self) -> None:
+        """Wait, up to ``_SHUTDOWN_TIMEOUT_SECONDS``, for the cleanup tasks
+        this adapter spawned, including any they spawn in turn (a drain that
+        retires its worker). Tasks still running at the limit are logged and
+        left to finish on their own."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._SHUTDOWN_TIMEOUT_SECONDS
+        while self._pending_tasks:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            await asyncio.wait(set(self._pending_tasks), timeout=remaining)
+        # Let done callbacks discard the tasks that just finished.
+        await asyncio.sleep(0)
+        unfinished = [t for t in self._pending_tasks if not t.done()]
+        if unfinished:
+            logger.warning(
+                "shutdown: %d cleanup task(s) did not finish within %ss: %s",
+                len(unfinished), self._SHUTDOWN_TIMEOUT_SECONDS,
+                ", ".join(t.get_coro().__qualname__ for t in unfinished),
+            )
 
     def _evict_workers(self) -> None:
         """Evict idle workers by TTL and LRU cap.
@@ -280,10 +377,24 @@ class ClaudeAgentAdapter:
         self._per_thread_state.pop(thread_id, None)
         self._drop_thread_results(thread_id)
 
-    async def run(
+    def run(
         self, input_data: RunAgentInput, *, trusted_guidance: bool = False,
     ) -> AsyncIterator[BaseEvent]:
-        """Run the agent. Only a host that has authorized this run may set trusted_guidance."""
+        """Run the agent. Only a host that has authorized this run may set trusted_guidance.
+
+        While the run is open and nothing has been sent for ``heartbeat_interval``
+        seconds (a long tool call, say), a keepalive ``CUSTOM`` event named
+        ``HEARTBEAT_EVENT_NAME`` is sent so hosts and proxies do not take the
+        quiet run for a dead connection.
+        """
+        return with_heartbeat(
+            self._run_events(input_data, trusted_guidance=trusted_guidance),
+            self._heartbeat_interval,
+        )
+
+    async def _run_events(
+        self, input_data: RunAgentInput, *, trusted_guidance: bool = False,
+    ) -> AsyncIterator[BaseEvent]:
         from .utils import process_messages
 
         guidance = ""
@@ -355,6 +466,55 @@ class ClaudeAgentAdapter:
         recovery = None
         recovery_prompts = []
         loopback = None
+        # Options this run built, and the ones it handed to a SessionWorker. A
+        # worker removes its own prompt file when it ends; options that never
+        # reached one (an early return, an error, a cancellation, or the native
+        # path, whose process ends with the run) are released in ``finally``.
+        built_options = None
+        worker_options = None
+        worker = None
+        query_finished = False
+        drain_task = None
+
+        def retire_worker(*, drained=False):
+            nonlocal loopback
+            if worker is None or self._workers.get(thread_id, {}).get("worker") is not worker:
+                return
+            # A plain worker may hold the thread's only native session ID.
+            session_id = getattr(worker, "session_id", None)
+            if (recovery is None and self._session_binding_store is None
+                    and thread_id not in self._memory_bindings and session_id):
+                self._memory_bindings[thread_id] = SessionBinding(session_id, self._execution_profile)
+                self._binding_last_used[thread_id] = datetime.now()
+            self._workers.pop(thread_id)
+            endpoint, loopback = loopback, None
+
+            async def retire():
+                try:
+                    if drained:
+                        await worker.stop()
+                    else:
+                        await worker.stop(timeout=0)
+                finally:
+                    if endpoint is not None:
+                        await endpoint.close()
+
+            self._spawn_cleanup_task(retire())
+
+        async def drain():
+            if self._workers.get(thread_id, {}).get("worker") is not worker:
+                return
+            drained = await worker.abandon_inflight(self._ABANDON_TIMEOUT_SECONDS)
+            if not drained:
+                logger.warning("Retiring unresponsive worker for thread=%s", thread_id)
+            if not drained or loopback is not None:
+                retire_worker(drained=drained)
+
+        def start_drain():
+            nonlocal drain_task
+            if (drain_task is None and worker is not None
+                    and self._workers.get(thread_id, {}).get("worker") is worker):
+                drain_task = self._spawn_cleanup_task(drain())
 
         # Task tool calls with an AG-UI activity still open. ``_stream_claude_sdk``
         # fills this and drains it on every path it survives, but a timeout or an
@@ -374,10 +534,9 @@ class ClaudeAgentAdapter:
                 profile = binding.profile if binding else self._execution_profile
                 profile_options = await self._resolve_profile(profile) if self._resolve_profile else {}
                 options = self.build_options(input_data, thread_id=thread_id, profile_options=profile_options)
+                built_options = options
                 if self._run_guidance:
-                    options.system_prompt = append_prompt(
-                        options.system_prompt, guidance, cwd=options.cwd, refresh=True,
-                    )
+                    self._apply_run_guidance(options, guidance)
                 options.resume = binding.session_id if binding else (requested or options.resume)
                 options.session_id = None if options.resume else (options.session_id or str(uuid.uuid4()))
                 proxy = options.mcp_servers.get(AG_UI_MCP_SERVER_NAME) if isinstance(options.mcp_servers, dict) else None
@@ -389,11 +548,17 @@ class ClaudeAgentAdapter:
                     return dict(content='\n'.join(b['text'] for b in result['content']), is_error=bool(result.get('isError')))
                 native = NativeChildRecovery(self._native_child_recovery, {STATE_MANAGEMENT_TOOL_FULL_NAME: execute_state})
                 yield RunStartedEvent(type=EventType.RUN_STARTED, thread_id=thread_id, run_id=run_id)
+                native_stream = _with_query_deadline(native.run(input_data, options, prompt), self._query_timeout_seconds)
+                if isinstance(native_stream, _QueryDeadline):
+                    # Stop native execution at the deadline even while the
+                    # reader is paused; the next pull reports the RUN_ERROR.
+                    native_stream.call_at_deadline(native.stop)
                 try:
-                    async with asyncio.timeout(self._query_timeout_seconds):
-                        async for event in self._stream_claude_sdk(native.run(input_data, options, prompt), thread_id, run_id, input_data, {t.name for t in input_data.tools}, open_task_activities):
-                            yield event
+                    async for event in self._stream_claude_sdk(native_stream, thread_id, run_id, input_data, {t.name for t in input_data.tools}, open_task_activities):
+                        yield event
                 finally:
+                    if isinstance(native_stream, _QueryDeadline):
+                        native_stream.disarm()
                     native.stop()
                 if native.session_id:
                     await self._save_binding(thread_id, SessionBinding(native.session_id, profile))
@@ -431,10 +596,9 @@ class ClaudeAgentAdapter:
                 restored_input = input_data.model_copy(update={'tools': [Tool.model_validate(tool) for tool in tools]})
                 options = self.build_options(restored_input, thread_id=thread_id, profile_options=profile_options,
                                              resolve_frontend_result=lambda name, args: recovery.resolve_frontend_result(name, args))
+                built_options = options
                 if self._run_guidance:
-                    options.system_prompt = append_prompt(
-                        options.system_prompt, guidance, cwd=options.cwd, refresh=True,
-                    )
+                    self._apply_run_guidance(options, guidance)
                 native_history = None
                 async def load_native_history():
                     from claude_agent_sdk import get_session_messages, get_session_messages_from_store
@@ -444,6 +608,14 @@ class ClaudeAgentAdapter:
                     else:
                         messages = get_session_messages(binding.session_id, directory=directory)
                     return messages
+                # Clear abandoned children first so a binding left with only its
+                # pending call still gets the sibling check below. Persist
+                # before the SDK starts so a failed run cannot restore the block.
+                # RecoveryRun.restore does not clear abandoned children (it
+                # rejects a binding still holding them); RecoveryRun.observe and
+                # observe_tool_result update the list only from what this run sees.
+                if clear_stale_children(binding, input_data):
+                    await self._save_binding(thread_id, binding)
                 if binding and binding.pending and not binding.unsupported_pending_tools:
                     native_history = await load_native_history()
                     unresolved = unresolved_tool_uses(native_history)
@@ -554,7 +726,9 @@ class ClaudeAgentAdapter:
             if entry is None:
                 if recovery is None:
                     options = self.build_options(input_data, thread_id=thread_id)
+                    built_options = options
                 worker = SessionWorker(thread_id, options)
+                worker_options = options
                 await worker.start()
                 # ``active_runs`` is a refcount of in-flight run() invocations
                 # sharing this worker. A plain ``active`` bool wedged on
@@ -619,20 +793,29 @@ class ClaudeAgentAdapter:
                     snapshot=input_data.state
                 )
             
-            # Translate Claude SDK messages into AG-UI events
-            if self._query_timeout_seconds:
-                async with asyncio.timeout(self._query_timeout_seconds):
-                    async for event in self._stream_claude_sdk(
-                        message_stream, thread_id, run_id, input_data,
-                        frontend_tool_names, open_task_activities,
-                    ):
-                        yield event
-            else:
+            message_stream = _with_query_deadline(message_stream, self._query_timeout_seconds)
+            deadline = message_stream if isinstance(message_stream, _QueryDeadline) else None
+            if deadline is not None:
+                deadline.call_at_deadline(start_drain)
+            try:
                 async for event in self._stream_claude_sdk(
                     message_stream, thread_id, run_id, input_data,
                     frontend_tool_names, open_task_activities,
+                    abandoned_children=recovery.abandoned_children if recovery else None,
                 ):
                     yield event
+                    # Once the SDK stream has ended the query is complete; a
+                    # pause at the final snapshot is not a timeout.
+                    if drain_task is not None and not (deadline is not None and deadline.exhausted):
+                        raise TimeoutError()
+            except TimeoutError:
+                start_drain()
+                raise
+            else:
+                query_finished = True
+            finally:
+                if deadline is not None:
+                    deadline.disarm()
             
             # Terminal event — owned by run(), one per run. On a turn whose
             # ResultMessage carried is_error (API failure, #2145) RUN_ERROR
@@ -731,6 +914,14 @@ class ClaudeAgentAdapter:
                 entry["last_used"] = datetime.now()
 
             try:
+                if worker is not None and not query_finished:
+                    start_drain()
+                    if drain_task is not None:
+                        try:
+                            await asyncio.shield(drain_task)
+                        except BaseException:
+                            retire_worker()
+                            raise
                 if loopback is not None:
                     # Disconnect the SDK before stopping its tool transport.
                     owned_entry = self._workers.pop(thread_id, None)
@@ -740,9 +931,15 @@ class ClaudeAgentAdapter:
                     finally:
                         await loopback.close()
             finally:
-                self._per_run_result.pop(result_key, None)
-                run_lock.release()
-                self._evict_memory_bindings()
+                try:
+                    if built_options is not None and built_options is not worker_options:
+                        prompt_files.release(built_options)
+                finally:
+                    # Whatever cleanup above does, the thread's next run must
+                    # not wait forever on this lock.
+                    self._per_run_result.pop(result_key, None)
+                    run_lock.release()
+                    self._evict_memory_bindings()
 
     async def _resume_with_user_input(self, worker, stream, recovery, thread_id, profile, prompts):
         # Drain the original tool's response first. Each subsequent query is a
@@ -787,6 +984,29 @@ class ClaudeAgentAdapter:
                 recovery.assert_supported()
             yield message
 
+    @staticmethod
+    def _apply_run_guidance(options: Any, guidance: str) -> None:
+        """Add this run's guidance to the system prompt, rebuilt on every request.
+
+        A preset, custom or string prompt takes the guidance through
+        ``append_prompt`` with ``snapshot`` off. A prompt file stays a file, so a
+        large one never becomes a single command-line argument: the guidance is
+        written into a file of the adapter's own, and since the SDK carries
+        ``snapshot`` only for preset and custom prompts, the CLI is told directly
+        to rebuild it on every request.
+        """
+        prompt = options.system_prompt
+        if not (isinstance(prompt, dict) and prompt.get("type") == "file"):
+            options.system_prompt = append_prompt(prompt, guidance, cwd=options.cwd, refresh=True)
+            return
+        if guidance:
+            text = append_prompt(prompt, guidance, cwd=options.cwd)["prompt"]
+            written = prompt_files.materialize(text, user=getattr(options, "user", None))
+            # The file build_options wrote, if any, is superseded before any process reads it.
+            prompt_files.release(options)
+            options.system_prompt = written
+        options.extra_args = {**(options.extra_args or {}), "system-prompt-snapshot": "off"}
+
     def build_options(self, input_data: Optional[RunAgentInput] = None, thread_id: Optional[str] = None, profile_options=None, resolve_frontend_result=None) -> "ClaudeAgentOptions":
         """Build ClaudeAgentOptions from base config + RunAgentInput."""
         from claude_agent_sdk import ClaudeAgentOptions, create_sdk_mcp_server
@@ -830,13 +1050,25 @@ class ClaudeAgentAdapter:
         if profile_options is not None:
             merged_kwargs.update(profile_options if isinstance(profile_options, dict) else vars(profile_options))
 
+        # Text for a prompt file of the adapter's own, written at the end.
+        prompt_file_text: Optional[str] = None
         # Append state and context to the system prompt (not the user message).
         if input_data:
             addendum = build_state_context_addendum(input_data)
             if addendum:
                 base = merged_kwargs.get("system_prompt")
-                if self._run_guidance:
-                    merged_kwargs["system_prompt"] = append_prompt(base, addendum, cwd=merged_kwargs.get("cwd"))
+                cwd = merged_kwargs.get("cwd")
+                if isinstance(base, dict) and base.get("type") == "file":
+                    # Keep a prompt file a file: as one --system-prompt argument
+                    # the combined text could pass Linux's 128 KiB limit on a
+                    # single argument and stop the CLI from starting. It is
+                    # written once the rest of the options are built, below.
+                    prompt_file_text = append_prompt(base, addendum, cwd=cwd)["prompt"]
+                elif self._run_guidance or isinstance(base, dict):
+                    # A preset or custom prompt is extended in its own field;
+                    # formatting it into a string would send its settings to
+                    # Claude as text and drop the preset.
+                    merged_kwargs["system_prompt"] = append_prompt(base, addendum, cwd=cwd)
                 else:
                     merged_kwargs["system_prompt"] = f"{base}\n\n{addendum}" if base else addendum
                 logger.debug(f"Appended state/context ({len(addendum)} chars) to system_prompt")
@@ -943,8 +1175,16 @@ class ClaudeAgentAdapter:
                 )
                 merged_kwargs.pop(k, None)
 
+        prompt_file = None
+        if prompt_file_text is not None:
+            prompt_file = prompt_files.materialize(prompt_file_text, user=merged_kwargs.get("user"))
+            merged_kwargs["system_prompt"] = prompt_file
         logger.debug(f"Creating ClaudeAgentOptions with merged kwargs: {merged_kwargs}")
-        return ClaudeAgentOptions(**merged_kwargs)
+        try:
+            return ClaudeAgentOptions(**merged_kwargs)
+        except BaseException:
+            prompt_files.release_prompt(prompt_file)
+            raise
 
     async def _stream_claude_sdk(
         self,
@@ -954,8 +1194,19 @@ class ClaudeAgentAdapter:
         input_data: RunAgentInput,
         frontend_tool_names: set[str],
         open_task_activities: Optional[dict] = None,
+        abandoned_children: Optional[set[str]] = None,
     ) -> AsyncIterator[BaseEvent]:
         """Translate a Claude SDK message stream into AG-UI events.
+
+        ``abandoned_children`` is the recovery run's live set of subagent child
+        calls dropped at a turn end without a result. Child calls stream live;
+        at each turn end, every abandoned child the client saw start and that
+        has no result is closed with a TOOL_CALL_RESULT carrying
+        ``ABANDONED_CHILD_TOOL_RESULT``, which says it did not finish. The AG-UI
+        client counts a started call without a result as pending when
+        ``RUN_FINISHED`` names none, so without this a successful run would
+        leave the child pending. A late SDK answer for a closed child is not
+        sent a second time.
 
         ``open_task_activities`` is the run's registry of Task tool calls with
         an open AG-UI activity. run() passes its own, so that a timeout or an
@@ -981,6 +1232,47 @@ class ClaudeAgentAdapter:
         
         # Track which tools we've already emitted START for (to avoid duplicates)
         processed_tool_ids: set = set()
+
+        started_tool_calls: set[str] = set()
+        answered_tool_calls: set[str] = set()
+        closed_child_calls: set[str] = set()
+
+        if abandoned_children is None and self._native_child_recovery is None:
+            local_children: set[str] = set()
+            abandoned_children = local_children
+
+            async def observe_children(source):
+                async for item in source:
+                    if isinstance(item, AssistantMessage) and getattr(item, "parent_tool_use_id", None):
+                        local_children.update(
+                            block.id for block in item.content if isinstance(block, ToolUseBlock)
+                        )
+                    elif isinstance(item, StreamEvent) and getattr(item, "parent_tool_use_id", None):
+                        block = item.event.get("content_block") or {}
+                        if block.get("type") == "tool_use" and block.get("id"):
+                            local_children.add(block["id"])
+                    elif isinstance(item, ResultMessage):
+                        pending = getattr(item, "deferred_tool_use", None)
+                        pending_id = (pending.get("id") if isinstance(pending, dict)
+                                      else getattr(pending, "id", None))
+                        if pending_id:
+                            local_children.discard(pending_id)
+                    yield item
+
+            message_stream = observe_children(message_stream)
+
+        def close_abandoned_child_calls():
+            events = []
+            for call_id in list(abandoned_children or ()):
+                if call_id not in started_tool_calls or call_id in answered_tool_calls or call_id in closed_child_calls:
+                    continue
+                closed_child_calls.add(call_id)
+                logger.info('Closing abandoned subagent child tool call %s as not finished', call_id)
+                upsert_message(AguiToolMessage(id=f"{call_id}-result", role="tool", tool_call_id=call_id,
+                                           content=ABANDONED_CHILD_TOOL_RESULT, error=ABANDONED_CHILD_TOOL_RESULT))
+                events.append(ToolCallResultEvent(type=EventType.TOOL_CALL_RESULT, message_id=f"{call_id}-result",
+                                                  tool_call_id=call_id, content=ABANDONED_CHILD_TOOL_RESULT, role="tool"))
+            return events
 
         # Task tool calls with an open AG-UI activity, mapped to the
         # activity_type they were opened with, so the matching ToolResultBlock
@@ -1138,6 +1430,7 @@ class ClaudeAgentAdapter:
                         if current_tool_call_id:
                             current_tool_display_name = strip_mcp_prefix(current_tool_call_name)
                             processed_tool_ids.add(current_tool_call_id)
+                            started_tool_calls.add(current_tool_call_id)
                             
                             yield ToolCallStartEvent(
                                 type=EventType.TOOL_CALL_START,
@@ -1317,6 +1610,8 @@ class ClaudeAgentAdapter:
                         )
                         if tool_id:
                             processed_tool_ids.add(tool_id)
+                            if not _is_state_management_tool(getattr(block, 'name', '') or ''):
+                                started_tool_calls.add(tool_id)
                         if updated_state is not None:
                             self._per_thread_state[thread_id] = updated_state
                         async for event in tool_events:
@@ -1326,6 +1621,10 @@ class ClaudeAgentAdapter:
                     elif isinstance(block, ToolResultBlock):
                         tool_use_id = getattr(block, 'tool_use_id', None)
                         block_content = getattr(block, 'content', None)
+                        if tool_use_id in closed_child_calls:
+                            logger.info('Ignoring a late result for subagent child tool call %s, already closed as not finished', tool_use_id)
+                            continue
+                        answered_tool_calls.add(tool_use_id)
                         if tool_use_id:
                             upsert_message(build_agui_tool_message(tool_use_id, block_content, bool(getattr(block, "is_error", False))))
                         parent_id = getattr(message, 'parent_tool_use_id', None)
@@ -1347,6 +1646,8 @@ class ClaudeAgentAdapter:
                 )
             
             elif isinstance(message, ResultMessage):
+                for closing_event in close_abandoned_child_calls():
+                    yield closing_event
                 is_error = getattr(message, 'is_error', None)
                 result_text = getattr(message, 'result', None)
                 
