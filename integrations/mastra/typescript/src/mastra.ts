@@ -1470,7 +1470,11 @@ export class MastraAgent extends AbstractAgent {
           // `Agent.resumeStream` takes `AgentExecutionOptionsBase`, and
           // @mastra/client-js `resumeStream` runs `clientTools` through
           // `processClientTools` like its `stream` does.
-          const clientTools = this.buildClientTools(input.tools);
+          const clientTools = await this.buildClientTools(
+            input.tools,
+            requestContext,
+            abortController.signal,
+          );
           const a2uiToolsets = await this.planA2UIToolsets(
             input,
             clientTools,
@@ -4477,19 +4481,105 @@ export class MastraAgent extends AbstractAgent {
    * `agent.resumeStream(...)` call so a resumed run is offered the same tools
    * as the run it continues (#2667) — without it, an agent that answers only
    * through frontend tools ends the resumed run with nothing on the wire.
+   *
+   * Mastra merges `clientTools` over the agent's own tools, so a frontend tool
+   * with the name of a server tool is left out: the server's tool wins.
    */
-  private buildClientTools(tools: RunAgentInput["tools"]): Record<string, any> {
-    return (tools ?? []).reduce(
-      (acc, tool) => {
-        acc[tool.name as string] = {
-          id: tool.name,
-          description: tool.description,
-          inputSchema: tool.parameters,
-        };
-        return acc;
-      },
-      {} as Record<string, any>,
+  private async buildClientTools(
+    tools: RunAgentInput["tools"],
+    requestContext: RequestContext,
+    abortSignal: AbortSignal,
+  ): Promise<Record<string, any>> {
+    const clientTools: Record<string, any> = {};
+    if (!tools?.length) return clientTools;
+    const serverToolNames = await this.listServerToolNames(
+      requestContext,
+      abortSignal,
     );
+    for (const tool of tools) {
+      if (serverToolNames.has(tool.name)) {
+        console.warn(
+          `[MastraAgent] Ignoring client tool "${tool.name}": agent ${this.agentId || "(unnamed)"} already has a server tool with this name.`,
+        );
+        continue;
+      }
+      clientTools[tool.name] = {
+        id: tool.name,
+        description: tool.description,
+        inputSchema: tool.parameters,
+      };
+    }
+    return clientTools;
+  }
+
+  /**
+   * The names of the server tools that Mastra merges `clientTools` over: the
+   * agent's own, its memory's, and those of its default toolsets. Mastra merges
+   * the rest (sub-agents, workflows, workspace, skills) after `clientTools`, so
+   * a frontend tool cannot replace those.
+   */
+  private async listServerToolNames(
+    requestContext: RequestContext,
+    abortSignal: AbortSignal,
+  ): Promise<Set<string>> {
+    let tools: object | undefined;
+    let memoryTools: object | undefined;
+    let toolsets: Record<string, object> | undefined;
+    if (this.isLocalMastraAgent(this.agent)) {
+      // Optional calls: a handle that only implements the streaming surface has
+      // no tools to list.
+      tools = await this.agent.listTools?.({ requestContext });
+      const defaults = await this.agent.getDefaultOptions?.({ requestContext });
+      toolsets = defaults?.toolsets;
+      try {
+        const memory = await this.agent.getMemory({ requestContext });
+        memoryTools = memory?.listTools?.(defaults?.memory?.options);
+      } catch {
+        // Best-effort, like the bridge's other memory reads. A durable agent
+        // resolves its memory without the request context, for example.
+        console.warn(
+          `[MastraAgent] Cannot check client tool names against the memory of agent ${this.agentId || "(unnamed)"}: its memory could not be read.`,
+        );
+      }
+    } else {
+      const details = await this.readRemoteAgentDetails(abortSignal);
+      tools = details?.tools;
+      toolsets = details?.defaultOptions?.toolsets;
+    }
+    return new Set(
+      [tools, memoryTools, ...Object.values(toolsets ?? {})].flatMap((group) =>
+        Object.keys(group ?? {}),
+      ),
+    );
+  }
+
+  /**
+   * A remote agent's details, read from its server within two seconds. For
+   * remote agents the check of client tool names is best effort, based on the
+   * tool list their server reports.
+   */
+  private async readRemoteAgentDetails(abortSignal: AbortSignal) {
+    const signal = AbortSignal.any([abortSignal, AbortSignal.timeout(2_000)]);
+    try {
+      signal.throwIfAborted();
+      // Raced as well as passed on: the client retries an aborted fetch, and a
+      // handle without `ClientOptions` never sees the signal.
+      return await Promise.race([
+        this.remoteAgentForRun(signal).details(),
+        new Promise<never>((_, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          });
+        }),
+      ]);
+    } catch (error) {
+      // A cancelled run must not go on to start the remote one.
+      if (abortSignal.aborted) throw error;
+      console.warn(
+        `[MastraAgent] Cannot check client tool names for remote agent ${this.agentId || "(unnamed)"}: its server tools could not be read.`,
+      );
+      return undefined;
+    }
   }
 
   /**
@@ -4563,12 +4653,15 @@ export class MastraAgent extends AbstractAgent {
     onClientTools?: (clientTools: Record<string, unknown>) => void,
   ): Promise<void> {
     const { onError, onRunFinished, ...chunkCallbacks } = callbacks;
-    const clientTools = this.buildClientTools(tools);
+    const clientTools = await this.buildClientTools(
+      tools,
+      requestContext,
+      abortSignal,
+    );
+    onClientTools?.(clientTools);
     // Names of the frontend tools — only these stream their args live (see
     // createChunkProcessor). Server tools (on the Mastra agent) are absent here.
-    const clientToolNames = new Set<string>(
-      tools.map((tool) => tool.name as string),
-    );
+    const clientToolNames = new Set<string>(Object.keys(clientTools));
     // Seed shared-state diffing from the state the client already holds (its
     // coagent state, minus the message list the bridge strips before syncing to
     // working memory). The first mid-run STATE_DELTA then patches from what the
