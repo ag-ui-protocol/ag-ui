@@ -363,7 +363,7 @@ agent = ADKAgent(
 
     # Timeout settings
     session_timeout_seconds=1200,     # Session inactivity timeout (default: 20 min)
-    execution_timeout_seconds=600,    # Max execution time (default: 10 min)
+    execution_timeout_seconds=600,    # Execution inactivity timeout (default: 10 min)
     tool_timeout_seconds=300          # Tool execution timeout (default: 5 min)
 )
 ```
@@ -371,8 +371,10 @@ agent = ADKAgent(
 ### Timeout Hierarchy
 
 1. **Tool Timeout**: Applied to individual tool executions
-2. **Execution Timeout**: Applied to entire agent execution
+2. **Execution Timeout**: Inactivity timeout for active runs (resets on each queued non-sentinel event; no separate total-duration limit is supported yet). Completed runs with finished producers still expire from `start_time` so pause slots release capacity on the existing schedule.
 3. **Session Timeout**: Applied to user session inactivity
+
+> **Migration note:** Previously `execution_timeout_seconds` measured total age from run start during empty polls and capacity sweeps. With periodic events, an active run can now stay alive indefinitely. If you rely on a hard overall time budget, wrap the stream or request in an outer deadline (for example `asyncio.timeout(...)`).
 
 ## Concurrent Execution Limits
 
