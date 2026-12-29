@@ -271,7 +271,14 @@ export class ADKEventTranslator {
     if (!event.partial) {
       output.push(...this.closeStream(stream));
       resetStream(stream);
-      if (event.finishReason !== undefined || event.turnComplete === true) {
+      // Only carry lastTextId across split non-partial aggregates when a
+      // non-empty invocationId proves the next event belongs to the same turn;
+      // invocation-less streams clear at every non-partial boundary.
+      if (
+        !event.invocationId ||
+        event.finishReason !== undefined ||
+        event.turnComplete === true
+      ) {
         clearTurnParent(stream);
       }
     }
@@ -468,7 +475,10 @@ export class ADKEventTranslator {
     const call = part.functionCall;
     // A streamed sentence and the call that follows it are one model turn:
     // the aggregate event carries a new id, but the call belongs to the
-    // assistant message already emitted on this stream in the same invocation.
+    // assistant message already emitted on this stream in the same turn.
+    // Within an active event or partial->aggregate sequence, lastTextId is
+    // cleared on non-partial completion whenever invocationId is absent, so
+    // cross-event reuse only occurs when both events share a non-empty id.
     const sameInvocationParent =
       ctx.stream.lastTextId &&
       ctx.stream.lastTextInvocationId === event.invocationId
@@ -559,6 +569,10 @@ export class ADKEventTranslator {
     const { event } = ctx;
     const response = part.functionResponse;
     const output = this.closeStream(ctx.stream);
+    // ADK reuses the same invocationId across model->tool->model rounds in one
+    // run, so a function response ends the preceding model turn; any subsequent
+    // tool-only model turn must start a new assistant message instead of
+    // attaching retroactively to the pre-tool text.
     clearTurnParent(ctx.stream);
     const { toolCallId, messageId } = toolResultIds(
       event.id,

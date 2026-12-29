@@ -714,4 +714,104 @@ describe("ADKEventTranslator usage accounting", () => {
       parentMessageId: "next-turn-call",
     });
   });
+
+  it("does not leak lastTextId across non-partial turns when invocationId is omitted", () => {
+    const translator = new ADKEventTranslator({});
+    translator.translate(
+      createEvent({
+        id: "turn-1-text",
+        author: "agent",
+        content: { role: "model", parts: [{ text: "First turn" }] },
+      }),
+    );
+
+    const turn2Events = translator.translate(
+      createEvent({
+        id: "turn-2-call",
+        author: "agent",
+        content: {
+          role: "model",
+          parts: [{ functionCall: { id: "call-1", name: "lookup", args: {} } }],
+        },
+      }),
+    );
+
+    expect(
+      turn2Events
+        .filter((e) => e.type === EventType.TEXT_MESSAGE_START)
+        .map((e) => e.messageId),
+    ).toEqual(["turn-2-call"]);
+    expect(
+      turn2Events.find((e) => e.type === EventType.TOOL_CALL_START),
+    ).toMatchObject({
+      toolCallId: "call-1",
+      parentMessageId: "turn-2-call",
+    });
+  });
+
+  it("parents parallel tool calls to the newest assistant message after text -> thought -> text", () => {
+    const translator = new ADKEventTranslator({});
+    const events = [
+      ...translator.translate(
+        createEvent({
+          id: "m1",
+          author: "agent",
+          invocationId: "inv-1",
+          partial: true,
+          content: { role: "model", parts: [{ text: "Initial note." }] },
+        }),
+      ),
+      ...translator.translate(
+        createEvent({
+          id: "t1",
+          author: "agent",
+          invocationId: "inv-1",
+          partial: true,
+          content: {
+            role: "model",
+            parts: [{ text: "Reconsidering", thought: true }],
+          },
+        }),
+      ),
+      ...translator.translate(
+        createEvent({
+          id: "m2",
+          author: "agent",
+          invocationId: "inv-1",
+          partial: true,
+          content: { role: "model", parts: [{ text: "Calling both now." }] },
+        }),
+      ),
+      ...translator.translate(
+        createEvent({
+          id: "agg",
+          author: "agent",
+          invocationId: "inv-1",
+          partial: false,
+          finishReason: "STOP" as never,
+          content: {
+            role: "model",
+            parts: [
+              { functionCall: { id: "fc-1", name: "toolA", args: {} } },
+              { functionCall: { id: "fc-2", name: "toolB", args: {} } },
+            ],
+          },
+        }),
+      ),
+    ];
+
+    expect(
+      events
+        .filter((e) => e.type === EventType.TEXT_MESSAGE_START)
+        .map((e) => e.messageId),
+    ).toEqual(["m1", "m2"]);
+    expect(
+      events
+        .filter((e) => e.type === EventType.TOOL_CALL_START)
+        .map((e) => [e.toolCallId, e.parentMessageId]),
+    ).toEqual([
+      ["fc-1", "m2"],
+      ["fc-2", "m2"],
+    ]);
+  });
 });
