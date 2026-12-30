@@ -44,6 +44,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Tool results are now matched one by one to the calls the session has open.
+  Results for calls that are not open are skipped. `pending_tool_calls` in
+  `RunAgentInput.state` is ignored, like the other session keys the middleware
+  manages. Requests for one thread must reach one server process at a time.
+  If an open call cannot be saved to the session, the run now ends with
+  `PENDING_TOOL_CALLS_ERROR` and the call is not handed to the client. Sending
+  the same input again ends with the same error until a new message starts a
+  turn.
+- Client tools whose name starts with `adk_request_` are no longer offered to
+  the model, because ADK uses these names for its own calls. The run itself is
+  not refused.
 - Migrate A2UI catalog prompts to the published SDK 0.9 `Catalog`, request
   processor and Direct JSON prompt APIs (#3121). Dependencies now require
   `a2ui-agent-sdk>=0.9.0,<0.10.0` and `a2ui-core>=0.4.0,<0.5.0`; legacy SDK
@@ -337,6 +348,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with their exact bytes, MIME type and `metadata.filename`, in their original
   order. Previously only URL attachments came back, without a filename, and a
   user message that held only attachments was dropped from the history.
+
+## 0.16.0 — 2026-12-30
+
+- Unsaved open tool calls now end the run with `PENDING_TOOL_CALLS_ERROR` before completion, and already-saved calls from that run are removed; failed list reads no longer treated as empty.
+- Failed reads of open `confirm_changes` reviews now end the run with `SESSION_LOOKUP_ERROR`; the confirmation answer is preserved and can be resent.
+- Tool results are matched to open calls one by one; results for unmatched calls are skipped.
+- Client tools with names starting with `adk_request_` are no longer offered to the model, as ADK reserves these names.
+- Stale execution cleanup runs before waiting on an existing same-key task, so a stale execution at capacity is cancelled and replaced instead of blocking.
+- `exec_key` is reserved atomically under the execution lock; starts are blocked after `close()` and concurrent waiters serialize instead of spawning competing producers.
+- Consumed confirmations are filtered under reservation and runs are not finalized during stale sweep.
+- Interrupts are rechecked on every reservation and before producer start.
+
+### Breaking changes
+
+- Tool results are now matched to session-open calls individually; results for other calls are skipped. Requests for one thread must reach one server process at a time.
+- `pending_tool_calls` in `RunAgentInput.state` is now ignored.
+- Client tool names starting with `adk_request_` are not sent to the model.
 
 ## 0.15.1 — 2026-12-01
 

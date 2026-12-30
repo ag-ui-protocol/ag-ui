@@ -3,6 +3,7 @@ from .endpoint import (
   add_crewai_crew_fastapi_endpoint,
   crewai_prepare_inputs,
 )
+from .context import get_forwarded_props
 from .crews import ChatWithCrewFlow
 from ._conversation import (
   ConversationCapacityExceeded,
@@ -43,6 +44,7 @@ __all__ = [
   "add_crewai_flow_fastapi_endpoint",
   "add_crewai_crew_fastapi_endpoint",
   "crewai_prepare_inputs",
+  "get_forwarded_props",
   "ChatWithCrewFlow",
   # Conversational sync-worker observability: active turns, still-running
   # abandoned turns, the oldest abandoned turn's age, and rejection counters.

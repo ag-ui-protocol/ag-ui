@@ -39,5 +39,10 @@ overrides:
   "@strands-agents/sdk>zod": ^4.4.3
   "@ag-ui/aws-strands>zod": ^4.4.3
   "@ag-ui/aws-strands-examples>zod": ^4.4.3
+  "@ag-ui/pi>zod": ^4.6.6
   "@omnara/sdk>zod": ^4.4.3
   hono: 4.12.27
+  # Pi 1.5.0 pins these two exactly. Drop once a Pi release pins newer versions.
+  "@earendil-works/pi-coding-agent@1.5.0>cross-spawn": 7.1.1
+  "@earendil-works/pi-coding-agent@1.5.0>minimatch": 11.0.25
+  "@earendil-works/pi-mcp@1.5.0>cross-spawn": 7.1.1

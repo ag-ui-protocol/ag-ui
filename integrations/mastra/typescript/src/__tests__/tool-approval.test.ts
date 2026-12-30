@@ -15,6 +15,8 @@ import {
   makeInput,
   collectEvents,
   collectRunError,
+  expectDeclinedAndCleared,
+  storedApproval,
 } from "./helpers";
 import { MastraAgent } from "../mastra";
 
@@ -231,7 +233,7 @@ describe("tool approval: resume completes the original call natively", () => {
       resumeChunks: approvedResumeChunks(),
     });
     const interrupt = await pausedInterrupt(agent);
-    fake.lastStreamOpts = null;
+    const pausedOpts = fake.lastStreamOpts;
 
     await collectEvents(agent, resumeFor(interrupt, { approved: true }));
 
@@ -243,7 +245,7 @@ describe("tool approval: resume completes the original call natively", () => {
       memory: { thread: "thread-1", resource: "resource-1" },
     });
     // No fresh run: the paused call is completed, not re-requested.
-    expect(fake.lastStreamOpts).toBeNull();
+    expect(fake.lastStreamOpts).toBe(pausedOpts);
   });
 
   it("decline still goes to Mastra's declineToolCall", async () => {
@@ -278,6 +280,43 @@ describe("tool approval: resume completes the original call natively", () => {
       (e) => e.type === EventType.TEXT_MESSAGE_CHUNK,
     ) as any;
     expect(text.delta).toBe("Okay, not recorded.");
+  });
+
+  it.each([
+    ["Mastra's reason", { approved: false, reason: "Too much" }, "Too much"],
+    ["a default message", undefined, "Tool call was not approved by the user"],
+  ])("a denied call gets %s as its result", async (_label, approval, text) => {
+    const { agent } = makeLocal({
+      streamChunks: approvalChunks(),
+      resumeChunks: [
+        {
+          type: "tool-output-denied",
+          payload: {
+            toolCallId: "tc-1",
+            toolName: "record_expense",
+            args: { amount: 250 },
+            approval,
+          },
+        },
+      ],
+    });
+    const interrupt = await pausedInterrupt(agent);
+
+    const events = await collectEvents(agent, resumeFor(interrupt, false));
+
+    expect(toolEventsFor(events, "tc-1")).toEqual([
+      EventType.TOOL_CALL_START,
+      EventType.TOOL_CALL_ARGS,
+      EventType.TOOL_CALL_END,
+      EventType.TOOL_CALL_RESULT,
+    ]);
+    const find = (type: EventType) =>
+      events.find((e) => e.type === type) as any;
+    expect(find(EventType.TOOL_CALL_START).toolCallName).toBe("record_expense");
+    expect(JSON.parse(find(EventType.TOOL_CALL_ARGS).delta)).toEqual({
+      amount: 250,
+    });
+    expect(JSON.parse(find(EventType.TOOL_CALL_RESULT).content)).toBe(text);
   });
 
   it("an explicit { approved: false } payload declines", async () => {
@@ -700,66 +739,6 @@ const userTurn = makeInput({
   messages: [{ id: "u1", role: "user", content: "Record a $250 expense" }],
 });
 
-function snapshotStatus(snapshot: unknown): unknown {
-  const value =
-    typeof snapshot === "string" ? JSON.parse(snapshot) : (snapshot as any);
-  return value?.status;
-}
-
-// What Mastra has persisted for a paused approval: the workflow runs still
-// suspended under the snapshot runId, and the stored tool invocation.
-async function storedApproval(
-  storage: InMemoryStore,
-  runId: string,
-  toolCallId: string,
-) {
-  const workflows = await storage.getStore("workflows");
-  const { runs } = await workflows!.listWorkflowRuns();
-  const suspendedRuns = runs
-    .filter(
-      (run) =>
-        run.runId === runId && snapshotStatus(run.snapshot) === "suspended",
-    )
-    .map((run) => run.workflowName);
-
-  const memory = await storage.getStore("memory");
-  const { messages } = await memory!.listMessages({ threadId: "thread-1" });
-  const invocation = messages
-    .flatMap((message) => message.content.parts ?? [])
-    .flatMap((part) => (part.type === "tool-invocation" ? [part] : []))
-    .map((part) => part.toolInvocation)
-    .find((inv) => inv.toolCallId === toolCallId);
-
-  return { suspendedRuns, invocation };
-}
-
-// A decline must leave no pending approval behind: the tool never ran, the
-// original call got Mastra's decline result, the snapshot is no longer
-// suspended, and the stored invocation is settled rather than still a `call`.
-async function expectDeclinedAndCleared(
-  resumed: BaseEvent[],
-  storage: InMemoryStore,
-  execute: ReturnType<typeof vi.fn>,
-) {
-  expect(execute).not.toHaveBeenCalled();
-
-  const results = resumed.filter(
-    (e) => e.type === EventType.TOOL_CALL_RESULT,
-  ) as any[];
-  expect(results).toHaveLength(1);
-  expect(results[0].toolCallId).toBe("tc-real");
-  const declineResult = JSON.parse(results[0].content);
-  expect(declineResult).toMatch(/not approved/);
-  expect(outcomeInterrupts(resumed)).toEqual([]);
-
-  const stored = await storedApproval(storage, "run-1", "tc-real");
-  expect(stored.suspendedRuns).toEqual([]);
-  expect(stored.invocation).toMatchObject({
-    state: "result",
-    result: declineResult,
-  });
-}
-
 async function pauseForApproval(level: "tool" | "agent") {
   const setup = realApprovalAgent(level);
   const first = await collectEvents(setup.agent, userTurn);
@@ -768,7 +747,7 @@ async function pauseForApproval(level: "tool" | "agent") {
   // Guard against a vacuous "cleared" check: the pause is really persisted.
   const stored = await storedApproval(setup.storage, "run-1", "tc-real");
   expect(stored.suspendedRuns).not.toEqual([]);
-  expect(stored.invocation).toMatchObject({ state: "call" });
+  expect(stored.invocations).toMatchObject([{ state: "call" }]);
 
   return { ...setup, first };
 }
@@ -834,7 +813,7 @@ describe.each(["tool", "agent"] as const)(
 
       const resumed = await collectEvents(agent, resumeFor(interrupt, false));
 
-      await expectDeclinedAndCleared(resumed, storage, execute);
+      await expectDeclinedAndCleared(resumed, storage, execute, "tc-real");
       const text = resumed
         .filter((e) => e.type === EventType.TEXT_MESSAGE_CHUNK)
         .map((e: any) => e.delta)
@@ -863,7 +842,7 @@ describe.each(["tool", "agent"] as const)(
           }),
         );
 
-        await expectDeclinedAndCleared(resumed, storage, execute);
+        await expectDeclinedAndCleared(resumed, storage, execute, "tc-real");
         expect(resumed[resumed.length - 1].type).toBe(EventType.RUN_FINISHED);
       },
     );
@@ -884,7 +863,7 @@ describe.each(["tool", "agent"] as const)(
       expect(execute).not.toHaveBeenCalled();
       const stored = await storedApproval(storage, "run-1", "tc-real");
       expect(stored.suspendedRuns).not.toEqual([]);
-      expect(stored.invocation).toMatchObject({ state: "call" });
+      expect(stored.invocations).toMatchObject([{ state: "call" }]);
 
       const resumed = await collectEvents(
         agent,

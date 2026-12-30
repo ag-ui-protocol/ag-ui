@@ -1,0 +1,8 @@
+exceptions:
+  - rule: build-publish-same-job
+    file: publish-release.yml
+    reason: >
+      Build and publish are already split into separate jobs. The publish job's
+      pnpm install uses --ignore-scripts to prevent lifecycle script execution
+      with publishing credentials. The install is required for nx to resolve the
+      project graph and for pnpm publish to resolve workspace:* protocol deps.
