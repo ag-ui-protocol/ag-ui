@@ -4,6 +4,7 @@ What each case expects the CLI to load was checked against the bundled one
 (2.1.350): which files, which hooks, and what turns them off.
 """
 
+import errno
 import json
 import logging
 import os
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import threading
 from dataclasses import dataclass
+from typing import Any, cast
 
 import pytest
 from claude_agent_sdk import AgentDefinition
@@ -523,6 +525,74 @@ def test_symbolic_links_are_followed_and_loops_end(why_off, tmp_path, config, wo
     assert os.path.realpath(why_off(setting_sources=["project"])) == os.path.realpath(nested)
 
 
+@pytest.mark.parametrize("error, off", [
+    (errno.EIO, True), (errno.EPERM, True), (errno.ESTALE, True),
+    (errno.ENOENT, False), (errno.ENOTDIR, False), (errno.ELOOP, False), (errno.EACCES, False),
+])
+def test_only_an_error_the_cli_meets_too_lets_a_directory_be_skipped(why_off, workdir, monkeypatch, error, off):
+    path = write(workdir / ".claude" / KINDS["command"], definition())
+    real_stat = os.stat
+
+    def failing(name, *args, **kwargs):
+        if name == str(path.parent):
+            raise OSError(error, "simulated")
+        return real_stat(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", failing)
+    kind = type(OSError(error, "simulated")).__name__
+    assert why_off(setting_sources=["project"]) == (f"{path.parent}, which could not be checked ({kind})" if off else None)
+
+    class Entry:
+        path = "linked"
+
+        def is_dir(self):
+            raise OSError(error, "simulated")
+
+    if off:
+        with pytest.raises(frontmatter_hooks.Unclear, match="linked, which could not be checked"):
+            frontmatter_hooks._is_directory(cast(Any, Entry()))
+    else:
+        assert frontmatter_hooks._is_directory(cast(Any, Entry())) is False
+
+
+def test_an_error_on_the_repositorys_git_entry_turns_path_off(why_off, workdir, monkeypatch):
+    git(workdir)
+    real_stat = os.stat
+
+    def failing(name, *args, **kwargs):
+        if str(name) == os.path.join(os.path.realpath(workdir), ".git"):
+            raise OSError(errno.EIO, "simulated")
+        return real_stat(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", failing)
+    assert ".git, which could not be checked (OSError)" in why_off(setting_sources=["local"])
+
+
+def test_links_that_lead_nowhere_the_cli_could_go_are_skipped(why_off, tmp_path, config, workdir):
+    locked = tmp_path / "locked"
+    for rel in KINDS.values():
+        write(locked / "inside" / ".claude" / rel, definition())
+    inside = locked / "inside" / ".claude"
+    for directory, target in ((config / "skills", None), (config / "commands", inside / "commands"),
+                              (config / "agents", inside / "agents"), (workdir, inside.parent), (workdir / "src", inside.parent),
+                              (workdir / ".claude" / "commands", inside / "commands")):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "loop").symlink_to(directory / "loop")
+        (directory / "loop.md").symlink_to(directory / "loop.md")
+        (directory / "missing").symlink_to(tmp_path / "missing")
+        if target:
+            (directory / "locked").symlink_to(target)
+    (workdir / "nested" / ".claude").mkdir(parents=True)
+    (workdir / "nested" / ".claude" / "skills").symlink_to("skills")
+    locked.chmod(0)
+    try:
+        if os.access(inside, os.F_OK):
+            pytest.skip("this account enters any directory")
+        assert why_off(setting_sources=["user", "project"]) is None
+    finally:
+        locked.chmod(0o700)
+
+
 def test_managed_definitions_count_whatever_the_sources(why_off, managed):
     for kind in ("skill", "command", "subagent"):
         path = write(managed / ".claude" / KINDS[kind], definition())
@@ -643,6 +713,24 @@ def test_frontmatter_that_may_declare_hooks_but_does_not_parse_turns_path_off(fr
         "a-list", "null", "no-hooks", "another-key", "comment", "block-text", "colon-in-value", "two-lists", "in-the-body"])
 def test_frontmatter_without_hooks_keeps_path(frontmatter, content):
     assert frontmatter(content) is None
+
+
+MOST = frontmatter_hooks.MOST_FRONTMATTER_BYTES
+
+
+@pytest.mark.parametrize("content, off", [
+    (f"---{' ' * MOST}\n{HOOKS_FLOW}---\n", True), (f"---{' ' * MOST}\r\n{HOOKS_FLOW}---\n", True),
+    ("\ufeff" * (MOST // 3 + 1) + f"---\n{HOOKS_FLOW}---\n", True),
+    # The read ends inside a character that may be a space, wherever it cuts one.
+    ("---" + "\u2003" * MOST + f"\n{HOOKS_FLOW}---\n", True), ("--- " + "\u2003" * MOST + f"\n{HOOKS_FLOW}---\n", True),
+    ("---  " + "\u2003" * MOST + f"\n{HOOKS_FLOW}---\n", True),
+    # What was read rules frontmatter out.
+    ("# Notes\n" + "long body " * MOST, False), (" " * (MOST + 9) + "---\n", False), ("--- a" + " " * MOST + "\n", False),
+    ("----" + " " * MOST + "\n", False), ("\u00e9" * MOST, False),
+], ids=["spaces", "crlf", "byte-order-marks", "wide-spaces", "wide-spaces-shifted", "wide-spaces-shifted-twice",
+        "plain-markdown", "leading-spaces", "text-after-dashes", "four-dashes", "other-text"])
+def test_a_read_that_ends_inside_a_possible_opening_line_turns_path_off(frontmatter, content, off):
+    assert frontmatter(content) == (", whose opening line exceeds the frontmatter limit" if off else None)
 
 
 def test_hooks_in_a_form_the_adapter_does_not_know_turn_path_off(frontmatter):

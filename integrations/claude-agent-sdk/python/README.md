@@ -326,8 +326,10 @@ once, before it starts, in:
     passed as JSON in the `agents` extra argument. The SDK's `AgentDefinition` has no hooks.
 
 A hook's matcher is read as the CLI reads it (its `if` is not considered). A source that exists but
-cannot be read, or whose hooks are not in the documented form, counts as a match; a missing file does
-not. `disableAllHooks`, and the managed `allowManagedHooksOnly` and `strictPluginOnlyCustomization`,
+cannot be read, or whose hooks are not in the documented form, counts as a match, and so does a
+directory that could not be checked over an I/O error. A missing file does not, nor does a link that
+loops, leads nowhere, or leads through a directory this user may not enter, as the CLI gets no further
+there. `disableAllHooks`, and the managed `allowManagedHooksOnly` and `strictPluginOnlyCustomization`,
 are followed where it is certain that the CLI follows them: outside managed settings,
 `disableAllHooks: true` covers the hooks of other sources only in a document that sets nothing else
 but a `$schema` that is text. The CLI drops a settings file whose `$schema` is anything else, its

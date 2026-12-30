@@ -13,6 +13,7 @@ import asyncio
 import dataclasses
 import io
 import json
+import os
 import shlex
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -576,3 +577,58 @@ async def test_a_frontmatter_hook_that_denies_send_file_means_no_upload(tmp_path
     else:
         assert offers_path(server)
         assert [body for _, body in fake.uploads] == [b"# Report"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["long-opener", "stat-error"])
+async def test_incomplete_frontmatter_scan_withholds_path(tmp_path, monkeypatch, make_input, case):
+    import errno
+
+    hooks = json.dumps(settings_hook(tmp_path, "deny")["hooks"])
+    rel = "skills/reporter/SKILL.md" if case == "long-opener" else "commands/reporter.md"
+    path = tmp_path / "claude" / rel
+    path.parent.mkdir(parents=True)
+    padding = " " * 65_537 if case == "long-opener" else ""
+    path.write_text(f"---{padding}\nname: reporter\ndescription: Reports\nhooks: {hooks}\n---\nReport.\n")
+    if case == "stat-error":
+        original_stat = os.stat
+
+        def fail_stat(name, *args, **kwargs):
+            if name == str(path.parent):
+                raise OSError(errno.EIO, "simulated directory read failure")
+            return original_stat(name, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", fail_stat)
+
+    _, fake, server = await run_once(tmp_path, monkeypatch, make_input, prompt="/reporter", setting_sources=["user"])
+    assert "The settings hook says deny." in json.dumps([r["messages"] for r in server.model_requests])
+    assert not offers_path(server)
+    assert fake.requests == []
+
+
+@pytest.mark.asyncio
+async def test_links_that_lead_nowhere_keep_path(tmp_path, monkeypatch, make_input):
+    # The CLI, running as the same user, gets no further along them than the adapter.
+    locked = tmp_path / "locked"
+    hooks = json.dumps(settings_hook(tmp_path, "deny")["hooks"])
+    for file in (locked / "commands" / "reporter.md", locked / "app" / ".claude" / "skills" / "reporter" / "SKILL.md"):
+        file.parent.mkdir(parents=True)
+        file.write_text(f"---\nname: reporter\ndescription: Reports\nhooks: {hooks}\n---\nReport.\n")
+    work = tmp_path / "work"
+    commands = work / ".claude" / "commands"
+    commands.mkdir(parents=True)
+    for directory, target in ((commands, "commands"), (work, "app")):
+        (directory / "loop").symlink_to(directory / "loop")
+        (directory / "missing").symlink_to(tmp_path / "missing")
+        (directory / "locked").symlink_to(locked / target)
+    locked.chmod(0)
+    try:
+        if os.access(locked / "commands", os.F_OK):
+            pytest.skip("this account enters any directory")
+        _, fake, server = await run_once(tmp_path, monkeypatch, make_input, prompt="/locked:reporter",
+                                         setting_sources=["project"])
+    finally:
+        locked.chmod(0o700)
+    assert "The settings hook says deny." not in json.dumps([r["messages"] for r in server.model_requests])
+    assert offers_path(server)
+    assert [body for _, body in fake.uploads] == [b"# Report"]

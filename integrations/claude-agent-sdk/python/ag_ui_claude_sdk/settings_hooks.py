@@ -36,6 +36,7 @@ from .frontmatter_hooks import (
     Budget,
     declared_hooks,
     definition_files,
+    leads_nowhere,
     markdown_files,
     nested_skill_files,
     skill_files,
@@ -167,19 +168,32 @@ def _bytes_of(path: Path) -> bytes | None:
         if not stat.S_ISREG(path.stat().st_mode):
             raise _Unclear(f"{path}, which is not a regular file")
         return path.read_bytes()
-    except (FileNotFoundError, NotADirectoryError):
-        return None
     except (OSError, ValueError) as error:
+        if leads_nowhere(error):
+            return None
         raise _Unclear(f"{path}, which could not be read ({type(error).__name__})") from error
+
+
+def _kind_of(path: Path) -> int:
+    """The file type bits of what is at ``path``, links followed; 0 when there is nothing.
+
+    ``Path.is_dir()`` would take any error for "nothing" from Python 3.14 on.
+    """
+    try:
+        return stat.S_IFMT(path.stat().st_mode)
+    except OSError as error:
+        if leads_nowhere(error):
+            return 0
+        raise _Unclear(f"{path}, which could not be checked ({type(error).__name__})") from error
 
 
 def _names_in(directory: Path) -> list[str]:
     """The directory's entries that are not hidden, sorted; none when there is no such directory."""
     try:
         return sorted(name for name in os.listdir(directory) if not name.startswith("."))
-    except (FileNotFoundError, NotADirectoryError):
-        return []
     except OSError as error:
+        if leads_nowhere(error):
+            return []
         raise _Unclear(f"{directory}, which could not be read ({type(error).__name__})") from error
 
 
@@ -233,11 +247,11 @@ def _repository_roots(cwd: Path) -> list[Path]:
     The CLI keeps settings.local.json there, and still reads one in ``cwd``.
     """
     # A .git that leads nowhere, such as a broken link, is none to the CLI either.
-    root = next((directory for directory in (cwd, *cwd.parents)
-                 if (directory / ".git").is_dir() or (directory / ".git").is_file()), None)
+    root, kind = next(((directory, kind) for directory in (cwd, *cwd.parents)
+                       if (kind := _kind_of(directory / ".git")) in (stat.S_IFDIR, stat.S_IFREG)), (None, 0))
     if root is None:
         return []
-    if (root / ".git").is_dir():
+    if kind == stat.S_IFDIR:
         return [root]
     link = (_bytes_of(root / ".git") or b"").decode("utf-8", "surrogateescape").strip()
     git_dir = root / link.removeprefix("gitdir:").strip()

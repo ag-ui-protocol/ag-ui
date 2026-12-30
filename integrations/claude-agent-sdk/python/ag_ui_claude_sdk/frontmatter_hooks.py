@@ -7,6 +7,7 @@ the work is bounded: past a limit, or when a file cannot be made out, it raises
 ``Unclear`` and the caller takes a hook to match.
 """
 
+import errno
 import os
 import re
 import stat
@@ -36,6 +37,11 @@ _MAY_DECLARE_HOOKS = re.compile(r"""(?<![\w-])hooks["']?\s*:|\\|(?:^|[{,])[ \t]*
 
 class Unclear(Exception):
     """A source that is there, but whose hooks the adapter cannot tell. The message says which and why."""
+
+
+def leads_nowhere(error: Exception) -> bool:
+    """Whether ``error`` means there is nothing at a path, for the CLI too: a missing file or a loop of links."""
+    return isinstance(error, (FileNotFoundError, NotADirectoryError)) or getattr(error, "errno", None) == errno.ELOOP
 
 
 class Budget:
@@ -79,13 +85,18 @@ def _frontmatter(path: Path) -> str | None:
             raise Unclear(f"{path}, which is not a regular file")
         with path.open("rb") as file:
             head = file.read(MOST_FRONTMATTER_BYTES + 1)
-    except (FileNotFoundError, NotADirectoryError):
-        return None
     except (OSError, ValueError) as error:
+        if leads_nowhere(error):
+            return None
         raise Unclear(f"{path}, which could not be read ({type(error).__name__})") from error
     text = head.decode("utf-8", "replace")
     opening = _OPENING.match(text)
     if opening is None:
+        if len(head) > MOST_FRONTMATTER_BYTES:
+            # The read can end inside a UTF-8 character or before the first newline.
+            prefix = text.removesuffix("\ufffd").lstrip("\ufeff")
+            if "---".startswith(prefix) or _OPENING.fullmatch(prefix + "\n"):
+                raise Unclear(f"{path}, whose opening line exceeds the frontmatter limit")
         return None
     end = text.find("---", opening.end())
     if end >= 0:
@@ -154,8 +165,9 @@ def _tree(top: str, budget: Budget, skipped: frozenset[str] = frozenset()) -> It
         directory = pending.pop()
         try:
             found = os.stat(directory)
-        except (OSError, ValueError):
-            continue  # gone, or out of the CLI's reach too
+        except (OSError, ValueError) as error:
+            _pass_over(directory, error)
+            continue
         if (found.st_dev, found.st_ino) in seen:
             continue
         seen.add((found.st_dev, found.st_ino))
@@ -171,11 +183,9 @@ def _entries(directory: str, budget: Budget) -> list[os.DirEntry]:
             for entry in listing:
                 budget.entry(directory)
                 entries.append(entry)
-    except (FileNotFoundError, NotADirectoryError):
-        pass
     except OSError as error:
         # Without the right to enter it, the CLI opens nothing in it either.
-        if not isinstance(error, PermissionError) or os.access(directory, os.X_OK):
+        if not leads_nowhere(error) and (not isinstance(error, PermissionError) or os.access(directory, os.X_OK)):
             raise Unclear(f"{directory}, which could not be read ({type(error).__name__})") from error
     return sorted(entries, key=lambda entry: entry.name)
 
@@ -183,8 +193,20 @@ def _entries(directory: str, budget: Budget) -> list[os.DirEntry]:
 def _is_directory(entry: os.DirEntry) -> bool:
     try:
         return entry.is_dir()
-    except OSError:  # a link that leads nowhere the CLI could go
+    except OSError as error:
+        _pass_over(entry.path, error)
         return False
+
+
+def _pass_over(path: str, error: Exception) -> None:
+    """Return when ``error`` keeps the CLI, running as the same user, from ``path`` too; otherwise raise ``Unclear``.
+
+    That is so when nothing is there, and when the way to it leads through a
+    directory this user may not enter. After any other error, such as an I/O
+    error, the CLI may still get there.
+    """
+    if not leads_nowhere(error) and getattr(error, "errno", None) != errno.EACCES:
+        raise Unclear(f"{path}, which could not be checked ({type(error).__name__})") from error
 
 
 def _ignored_by_git(cwd: Path, env: Mapping[str, str]) -> frozenset[str]:
