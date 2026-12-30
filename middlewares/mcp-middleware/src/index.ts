@@ -503,7 +503,7 @@ export class MCPMiddleware extends Middleware {
         // A call that is remembered from an earlier interrupt runs only if this
         // run claimed its approval (`claimed`), and only for the same tool.
         // Without `claimed` nothing runs: a new interrupt can ask about the
-        // call as issued now, or as remembered unless it was declined.
+        // call as issued now, or as remembered unless it is blocked.
         //
         // An agent can start a call again without its arguments. Only those of
         // the remembered call replace them, never those in the message history
@@ -521,7 +521,7 @@ export class MCPMiddleware extends Middleware {
             } else if (isSameTool(earlier.tool, tool)) {
               const usable = claimed
                 ? claimed.includes(earlier)
-                : hasArguments || !earlier.declined;
+                : hasArguments || !earlier.blocked;
               if (usable) {
                 return [{ call: hasArguments ? call : earlier.call, tool }];
               }
@@ -577,7 +577,7 @@ export class MCPMiddleware extends Middleware {
         // An approved call the agent issued again counts once, as
         // `resolveIssued` returns it.
         const issuedCalls = issued.ofLatestRun();
-        const claimed = this.interruptedCalls.take(approved);
+        const claimed = this.interruptedCalls.claim(approved);
         const ourCalls = [
           ...resolveRemembered(
             claimed.filter(

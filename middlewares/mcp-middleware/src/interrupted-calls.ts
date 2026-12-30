@@ -3,7 +3,7 @@ import type { ResolvedMCPTool } from "./index";
 
 /**
  * Most calls remembered at once. Beyond that, the one whose latest interrupt is
- * the oldest is dropped, declined or not. If the agent issues a dropped call
+ * the oldest is dropped, blocked or not. If the agent issues a dropped call
  * again, it counts as a new one.
  */
 const MAX_INTERRUPTED_CALLS = 1000;
@@ -24,8 +24,11 @@ interface InterruptedCall extends MCPToolCall {
   threadId: string;
   /** The interrupts that must all be approved before the call may run. */
   interrupts: Interrupt[];
-  /** No answer approves the call anymore; only a new entry can replace it. */
-  declined: boolean;
+  /**
+   * The call was declined, its approval was used, or a later interrupt left it
+   * out. No answer approves it anymore; only a new entry can replace it.
+   */
+  blocked: boolean;
 }
 
 const keyOf = (threadId: string, call: ToolCall) =>
@@ -40,8 +43,9 @@ const hasApprovedTrue: IsApproved = ({ payload }) =>
 
 /**
  * The calls that interrupted runs left open, as the agent streamed them. A call
- * once put to the user stays remembered until its approval is taken. A new
- * interrupt can replace what it waits for, but never makes it forgotten.
+ * once put to the user runs only by claiming an approval, and an approval can be
+ * claimed once. Its entry is only replaced by a new interrupt for the same call,
+ * or dropped at the limit.
  */
 export class InterruptedCalls {
   private readonly entries = new Map<string, InterruptedCall>();
@@ -55,9 +59,9 @@ export class InterruptedCalls {
    *
    * The thread's earlier interrupts no longer count, because interrupt ids are
    * unique only within a run. An earlier call that a new interrupt names waits
-   * for that interrupt's answer, unless it was declined or the agent started it
-   * again since (`startedIds`). Every other earlier call counts as declined
-   * until an interrupt covers it as issued again.
+   * for that interrupt's answer, unless it was blocked or the agent started it
+   * again since (`startedIds`). Every other earlier call is blocked until an
+   * interrupt covers it as issued again.
    */
   remember(
     threadId: string,
@@ -70,13 +74,13 @@ export class InterruptedCalls {
       const { call, tool } = entry;
       if (entry.threadId !== threadId) continue;
       if (
-        !entry.declined &&
+        !entry.blocked &&
         interrupts.some((i) => i.toolCallId === call.id) &&
         !startedIds.has(call.id)
       ) {
         askedAgain.push({ call, tool });
       }
-      entry.declined = true;
+      entry.blocked = true;
       entry.interrupts = [];
     }
 
@@ -93,7 +97,7 @@ export class InterruptedCalls {
         interrupts: relevant,
         call,
         tool,
-        declined: false,
+        blocked: false,
       });
     }
     for (const key of this.entries.keys()) {
@@ -104,8 +108,8 @@ export class InterruptedCalls {
 
   /**
    * Apply the answers a run starts with and return the thread's remembered
-   * calls. A declined call stays declined, however the run ends. The approved
-   * ones are for `take`; until then they stay remembered, so that a run that
+   * calls. A declined call is blocked, however the run ends. The approved ones
+   * are for `claim`; until then their approval isn't used, so that a run that
    * fails can be repeated.
    */
   answer(
@@ -117,7 +121,7 @@ export class InterruptedCalls {
     for (const entry of this.entries.values()) {
       if (entry.threadId !== threadId) continue;
       remembered.push(entry);
-      if (entry.declined) continue;
+      if (entry.blocked) continue;
       const answered = entry.interrupts.map((interrupt) => ({
         interrupt,
         answers: resume.filter((r) => r.interruptId === interrupt.id),
@@ -126,7 +130,7 @@ export class InterruptedCalls {
         answers.every((answer) => this.approves(answer, interrupt)),
       );
       if (!noneDeclined) {
-        entry.declined = true;
+        entry.blocked = true;
       } else if (answered.every(({ answers }) => answers.length > 0)) {
         approved.push(entry);
       }
@@ -135,14 +139,15 @@ export class InterruptedCalls {
   }
 
   /**
-   * Remove the approved calls and return those that were still remembered. A
-   * call another run took, or a later interrupt replaced, is left out.
+   * Use the approvals and return the calls that got theirs. A call that another
+   * run claimed, or that a later interrupt replaced or blocked, is left out.
    */
-  take(approved: InterruptedCall[]): InterruptedCall[] {
+  claim(approved: InterruptedCall[]): InterruptedCall[] {
     return approved.filter((entry) => {
       const key = keyOf(entry.threadId, entry.call);
-      if (this.entries.get(key) !== entry || entry.declined) return false;
-      return this.entries.delete(key);
+      if (this.entries.get(key) !== entry || entry.blocked) return false;
+      entry.blocked = true;
+      return true;
     });
   }
 

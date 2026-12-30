@@ -14,6 +14,7 @@ import { lastValueFrom, Observable } from "rxjs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { MCPMiddleware, type MCPMiddlewareOptions } from "../src/index";
+import { InterruptedCalls } from "../src/interrupted-calls";
 
 // A real MCP server over streamable HTTP that counts the calls it receives.
 let server: Server;
@@ -1047,6 +1048,7 @@ describe("MCPMiddleware — several runs in one stream", () => {
       { interruptId: "i1", status: "resolved", payload },
     ];
     const approved = answer({ approved: true });
+    const historyOfC1 = snapshot([historyCall("c1")]);
     const declined = answer({ approved: false });
 
     // The other combinations of answer and START are covered above.
@@ -1078,10 +1080,32 @@ describe("MCPMiddleware — several runs in one stream", () => {
     // From the interrupt for `c1` to a last run that approves the newest
     // interrupt. All interrupts have the same id. The numbers are the amounts
     // executed: 5 is `c1` as remembered, 7 as issued again, 2 is `c2`.
-    const states: Record<string, [BaseEvent, ResumeEntry[]][]> = {
-      declined: [[success, declined]],
-      unanswered: [],
-      "approved in a failed run": [[cancelled, approved]],
+    const answerWith =
+      (script: BaseEvent[], resume: ResumeEntry[]) =>
+      async (middleware: MCPMiddleware) => {
+        await stream(middleware, script, { ...input, resume });
+      };
+    const states: Record<string, (m: MCPMiddleware) => Promise<void>> = {
+      declined: answerWith([success], declined),
+      unanswered: async () => {},
+      "approved in a failed run": answerWith([cancelled], approved),
+      "approved but issued for another tool": answerWith(
+        [...call("{}", refund), success],
+        approved,
+      ),
+      "approved while its tool was not listed": async (middleware) => {
+        toolNames = ["refund"];
+        Reflect.set(middleware, "listingPromise", null);
+        await answerWith([historyOfC1, success], approved)(middleware);
+        toolNames = ["transfer", "refund"];
+        Reflect.set(middleware, "listingPromise", null);
+      },
+      "approved at the iteration limit": async (middleware) => {
+        const limit: unknown = Reflect.get(middleware, "maxIterations");
+        Reflect.set(middleware, "maxIterations", 0);
+        await answerWith([historyOfC1, success], approved)(middleware);
+        Reflect.set(middleware, "maxIterations", limit);
+      },
     };
     const nexts: Record<string, BaseEvent[][]> = {
       "an interrupt only for c2": [[...other, interruptedFor("c2")]],
@@ -1111,6 +1135,9 @@ describe("MCPMiddleware — several runs in one stream", () => {
       ],
       ["approved in a failed run", "another interrupt for c1", [[7], [5], [5]]],
       ["approved in a failed run", "no interrupt", [[7], [5], [5]]],
+      ["approved but issued for another tool", "no interrupt", [[], [], []]],
+      ["approved while its tool was not listed", "no interrupt", [[], [], []]],
+      ["approved at the iteration limit", "no interrupt", [[], [], []]],
     ];
 
     it.each(
@@ -1125,9 +1152,7 @@ describe("MCPMiddleware — several runs in one stream", () => {
       async (state, next, _reissue, reissue, amounts) => {
         const middleware = createMiddleware();
         await stream(middleware, [...original, interrupted]);
-        for (const [ending, resume] of states[state]) {
-          await stream(middleware, [ending], { ...input, resume });
-        }
+        await states[state](middleware);
         for (const script of nexts[next]) await stream(middleware, script);
         expect(receivedArguments).toEqual([]);
 
@@ -1143,19 +1168,68 @@ describe("MCPMiddleware — several runs in one stream", () => {
       },
     );
 
-    it("runs once after an interrupt for another call when it is issued again and approved", async () => {
+    it("runs only once when a second approved run starts after the first, without its result", async () => {
       const middleware = createMiddleware();
       await stream(middleware, [...original, interrupted]);
-      await stream(middleware, [...other, interruptedFor("c2")]);
-      await stream(middleware, [...again, interruptedFor("c1")]);
+      const resumed = { ...input, resume: approved };
+      await stream(middleware, [historyOfC1, success], resumed);
 
-      await stream(middleware, [snapshot([historyCall("c1")]), success], {
-        ...input,
-        resume: approved,
-      });
+      await stream(middleware, [historyOfC1, ...again, success], resumed);
 
-      expect(receivedArguments).toEqual([{ amount: 7 }]);
+      expect(receivedArguments).toEqual([{ amount: 5 }]);
     });
+
+    // Directly on the memory: streaming that many calls takes too long.
+    it.each([
+      ["remembers a declined call after 999 later ones", 999, 1],
+      ["drops the oldest call, also a declined one, after 1000", 1000, 0],
+    ])("%s", (_name, laterCalls, expected) => {
+      const memory = new InterruptedCalls();
+      const interrupts = [{ id: "i1", reason: "tool_call" }];
+      const issued = (id: string) => ({
+        call: {
+          id,
+          type: "function" as const,
+          function: { name: "mcp__s__transfer", arguments: "{}" },
+        },
+        tool: {
+          tool: { name: "mcp__s__transfer", description: "", parameters: {} },
+          originalName: "transfer",
+          serverConfig: { type: "http" as const, url },
+        },
+      });
+      memory.remember("t", interrupts, [issued("c1")], new Set());
+      memory.answer("t", declined);
+      const later = Array.from({ length: laterCalls }, (_, i) =>
+        issued(`later-${i}`),
+      );
+      memory.remember("another-thread", interrupts, later, new Set());
+
+      expect(memory.answer("t").remembered).toHaveLength(expected);
+    });
+
+    it.each<[string, (m: MCPMiddleware) => Promise<unknown>]>([
+      [
+        "an interrupt for another call",
+        (middleware) => stream(middleware, [...other, interruptedFor("c2")]),
+      ],
+      ["its approval was used", states["approved but issued for another tool"]],
+    ])(
+      "runs once when it is issued again after %s and approved",
+      async (_name, before) => {
+        const middleware = createMiddleware();
+        await stream(middleware, [...original, interrupted]);
+        await before(middleware);
+        await stream(middleware, [...again, interruptedFor("c1")]);
+
+        await stream(middleware, [snapshot([historyCall("c1")]), success], {
+          ...input,
+          resume: approved,
+        });
+
+        expect(receivedArguments).toEqual([{ amount: 7 }]);
+      },
+    );
 
     it("runs once when two approved runs in parallel issue it again", async () => {
       const middleware = createMiddleware();
