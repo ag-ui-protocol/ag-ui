@@ -85,7 +85,8 @@ class TestOrphanToolResults:
 
     def test_result_ahead_of_its_call_is_dropped(self):
         # Nothing offers it a home at the point it arrives, and the forward scan
-        # that pairs calls with results never looks backwards for one.
+        # that pairs calls with results never looks backwards for one. That leaves
+        # the call open, so it is not replayed either.
         history = _build_strands_history(
             [
                 ToolMessage(id="t1", content="sunny", tool_call_id="tc1"),
@@ -94,7 +95,7 @@ class TestOrphanToolResults:
         )
 
         assert _tool_results(history) == []
-        assert _tool_use_ids(history) == ["tc1"]
+        assert _tool_use_ids(history) == []
 
     def test_a_dropped_result_is_reported(self, caplog):
         with caplog.at_level(logging.WARNING, logger="ag_ui_strands.agent"):
