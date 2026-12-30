@@ -631,6 +631,35 @@ class TestConvertAGUIMessagesToADK:
             "error": "Permission denied",
         }
 
+    @pytest.mark.parametrize("error", [None, "Permission denied"])
+    def test_convert_tool_message_with_content_parts(self, error):
+        """A result made of content parts is kept, with or without an error."""
+        tool_msg = ToolMessage(
+            id="tool_1",
+            role="tool",
+            content=[
+                TextInputContent(type="text", text="partial output"),
+                ImageInputContent(
+                    type="image",
+                    source=InputContentDataSource(
+                        type="data", value="aGVsbG8=", mime_type="image/png"
+                    ),
+                ),
+            ],
+            tool_call_id="call_123",
+            error=error,
+        )
+
+        adk_events = convert_ag_ui_messages_to_adk([tool_msg])
+
+        assert len(adk_events) == 1
+        response = adk_events[0].content.parts[0].function_response
+        expected = {"result": "partial output"}
+        if error:
+            expected["error"] = error
+        assert response.response == expected
+        assert [p.inline_data.mime_type for p in response.parts] == ["image/png"]
+
     def test_tool_message_uses_function_name_from_prior_assistant_call(self):
         """When a ToolMessage is preceded by an AssistantMessage carrying a
         tool_call with the matching id, FunctionResponse.name MUST be set to
