@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { Observable, of } from "rxjs";
+import { Observable, Subject, of } from "rxjs";
 import { AbstractAgent } from "../agent";
 import { AgentSubscriber } from "../subscriber";
 import { BaseEvent, EventType, RunAgentInput } from "@ag-ui/core";
@@ -392,4 +392,124 @@ describe("async onRunFinalized", () => {
       }
     },
   );
+  it.each(methods)(
+    "%s tolerates a subclass whose onFinalize override returns synchronously",
+    async (method) => {
+      class SyncFinalize extends SnapshotAgent {
+        protected onFinalize(): any {
+          return undefined;
+        }
+      }
+      const agent = new SyncFinalize({ threadId: "t" });
+      await expect(agent[method]({ runId: "r" })).resolves.toBeDefined();
+      // Handles were released: a second run is accepted and detach returns.
+      await agent[method]({ runId: "r2" });
+      await agent.detachActiveRun();
+    },
+  );
+
+  it.each(methods)(
+    "%s contains a synchronous throw from an onFinalize override",
+    async (method) => {
+      class ThrowingFinalize extends SnapshotAgent {
+        protected onFinalize(): any {
+          throw new Error("sync boom");
+        }
+      }
+      const agent = new ThrowingFinalize({ threadId: "t" });
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await expect(agent[method]({ runId: "r" })).resolves.toBeDefined();
+        expect(errorSpy).toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+      }
+    },
+  );
+
+  it("detachActiveRun on a later run also waits for an earlier run's pending finalizer", async () => {
+    let calls = 0;
+    let opened = false;
+    class TwoRuns extends AbstractAgent {
+      run(input: RunAgentInput): Observable<BaseEvent> {
+        if (++calls === 1) {
+          return of(
+            { type: EventType.RUN_STARTED, threadId: "t", runId: input.runId } as BaseEvent,
+            {
+              type: EventType.RUN_FINISHED,
+              threadId: "t",
+              runId: input.runId,
+              outcome: { type: "success" },
+            } as BaseEvent,
+          );
+        }
+        return new Observable<BaseEvent>((s) => {
+          opened = true;
+          s.next({ type: EventType.RUN_STARTED, threadId: "t", runId: input.runId } as BaseEvent);
+        });
+      }
+    }
+    const agent = new TwoRuns({ threadId: "t" });
+    const release = deferred();
+    const entered = deferred();
+    const runA = agent.runAgent(
+      { runId: "A" },
+      {
+        async onRunFinalized() {
+          entered.resolve();
+          await release.promise;
+          return { state: { value: "A-finalized" } };
+        },
+      },
+    );
+    await entered.promise;
+    // A's stream ended and released ownership; B starts while A's finalizer is pending.
+    const runB = agent.runAgent({ runId: "B" });
+    await vi.waitFor(() => expect(opened).toBe(true));
+    let detached = false;
+    const detach = agent.detachActiveRun().then(() => {
+      detached = true;
+    });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(detached).toBe(false);
+    release.resolve();
+    await detach;
+    expect(agent.state).toEqual({ value: "A-finalized" });
+    await Promise.all([runA, runB]);
+  });
+
+  it("a detachActiveRun made synchronously inside a finalizer does not wait on that finalizer after awaiting a newer run", async () => {
+    const agent = new SnapshotAgent({ threadId: "t" });
+    // Stand in for a newer run B that is still active while A's finalizer runs.
+    const newerRun = deferred();
+    const gate = deferred();
+    let reentrant: Promise<void> | undefined;
+    agent.subscribe({
+      async onRunFinalized() {
+        await gate.promise;
+      },
+    });
+    agent.subscribe({
+      onRunFinalized() {
+        (agent as any).activeRunDetach$ = new Subject<void>();
+        (agent as any).activeRunCompletionPromise = newerRun.promise;
+        reentrant = agent.detachActiveRun();
+        // The finalizer awaits the call it made: any wait on itself deadlocks.
+        return reentrant;
+      },
+    });
+    const runA = agent.runAgent({ runId: "A" });
+    await Promise.resolve();
+    gate.resolve();
+    await vi.waitFor(() => expect(reentrant).toBeDefined());
+    // B finishes only now. Had the call re-checked the callback depth after
+    // this await it would wait on A's own finalizer, which waits on it.
+    newerRun.resolve();
+    await expect(
+      Promise.race([
+        Promise.all([runA, reentrant]).then(() => "ok"),
+        new Promise((r) => setTimeout(() => r("deadlock"), 500)),
+      ]),
+    ).resolves.toBe("ok");
+  });
 });

@@ -111,6 +111,13 @@ export interface RunAgentResult {
   // API decision.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   result: any;
+  /**
+   * Messages added to the agent since this run began, read once its async
+   * `onRunFinalized` mutation has been applied. Runs of one agent share
+   * `messages`, so a run that overlaps another (started while this run's
+   * finalizer was still pending) can also see that run's messages here;
+   * per-run attribution is not provided.
+   */
   newMessages: Message[];
 }
 
@@ -582,16 +589,19 @@ export abstract class AbstractAgent {
    * after an async boundary inside the callback deadlocks and is unsupported.
    */
   public async detachActiveRun(): Promise<void> {
-    if (!this.activeRunDetach$) {
-      if (this.finalizerCallbackDepth === 0 && this.pendingFinalizations.size > 0) {
-        await Promise.all([...this.pendingFinalizations]);
-      }
-      return;
+    // Decided before the first await: afterwards the callback frame is gone and
+    // finalizerCallbackDepth no longer says whether this call re-entered one.
+    const insideFinalizer = this.finalizerCallbackDepth > 0;
+    if (this.activeRunDetach$) {
+      const completion = this.activeRunCompletionPromise ?? Promise.resolve();
+      this.activeRunDetach$.next();
+      this.activeRunDetach$?.complete();
+      await completion;
     }
-    const completion = this.activeRunCompletionPromise ?? Promise.resolve();
-    this.activeRunDetach$.next();
-    this.activeRunDetach$?.complete();
-    await completion;
+    // A finalizer of an earlier run can outlive the stream that is being detached.
+    if (!insideFinalizer && this.pendingFinalizations.size > 0) {
+      await Promise.all([...this.pendingFinalizations]);
+    }
   }
 
   /**
@@ -880,7 +890,11 @@ export abstract class AbstractAgent {
   // failure: a finalizer error (e.g. a throwing onStateChanged) is reported but
   // never rejects an otherwise successful run or masks the run's own error.
   private trackFinalization(input: RunAgentInput, subscribers: AgentSubscriber[]): Promise<void> {
-    const finalization: Promise<void> = this.onFinalize(input, subscribers)
+    // onFinalize is a documented override point returning void: normalize through
+    // a promise boundary so a synchronous return or throw is handled like an async one.
+    const finalization: Promise<void> = new Promise<void>((resolve) =>
+      resolve(this.onFinalize(input, subscribers)),
+    )
       .catch((error) => {
         console.error("Subscriber onRunFinalized finalization failed:", error);
       })
