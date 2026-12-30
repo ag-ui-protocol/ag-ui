@@ -17,8 +17,10 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 // Type-only: erased at compile time, so it never enters the runtime graph.
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { InterruptedCalls } from "./interrupted-calls";
+import { InterruptedCalls, type IsApproved } from "./interrupted-calls";
 import { createTrustedFetch } from "./trusted-fetch";
+
+export type { IsApproved } from "./interrupted-calls";
 
 /**
  * MCP Client configuration for HTTP (streamable) transport.
@@ -90,6 +92,15 @@ export interface MCPMiddlewareOptions {
    * the installed global fetch returns redirects instead of following them.
    */
   fetchHonorsManualRedirect?: boolean;
+  /**
+   * Decides whether the user's answer to an interrupt approves the MCP call
+   * the interrupted run left open. Gets the `resolved` resume entry and the
+   * interrupt it answers; `cancelled` answers are never passed in. The call is
+   * executed only if this returns exactly `true` for every interrupt of the
+   * call; a throw counts as no approval. Defaults to accepting a payload
+   * object with `approved: true`.
+   */
+  isApproved?: IsApproved;
 }
 
 /**
@@ -260,7 +271,7 @@ export class MCPMiddleware extends Middleware {
    * middleware instance, no matter how many runs come through.
    */
   private listingPromise: Promise<ListedTool[]> | null = null;
-  private readonly interruptedCalls = new InterruptedCalls();
+  private readonly interruptedCalls: InterruptedCalls;
 
   constructor(
     mcpServers: MCPClientConfig[] = [],
@@ -276,6 +287,7 @@ export class MCPMiddleware extends Middleware {
       ? Math.max(1, Math.floor(requested))
       : DEFAULT_MAX_ITERATIONS;
     this.fetchHonorsManualRedirect = options.fetchHonorsManualRedirect === true;
+    this.interruptedCalls = new InterruptedCalls(options.isApproved);
   }
 
   run(input: RunAgentInput, next: AbstractAgent): Observable<BaseEvent> {
@@ -489,9 +501,15 @@ export class MCPMiddleware extends Middleware {
         // WITHOUT flushing RUN_FINISHED. The continuation's own RUN_STARTED
         // will be suppressed by `runOnce`, and its RUN_FINISHED will be
         // buffered (and only flushed when the loop truly stops). The
-        // consumer sees one seamless run.
+        // consumer sees one seamless run. The run that just finished already
+        // got the user's answers, so the continuation goes without `resume`.
+        const { resume: _answered, ...continuationInput } = runInput;
         runOnce(
-          { ...runInput, runId: crypto.randomUUID(), messages: updatedMessages },
+          {
+            ...continuationInput,
+            runId: crypto.randomUUID(),
+            messages: updatedMessages,
+          },
           toolMap,
           true,
         );

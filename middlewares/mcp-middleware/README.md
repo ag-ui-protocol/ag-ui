@@ -41,12 +41,17 @@ agent.use(
 - **Interrupted runs.** A middleware instance remembers the open MCP calls of a
   run that ended with an `interrupt` outcome. A later run on the same thread can
   leave such a call open and finish successfully. The middleware then executes
-  the call once if the run's `resume` answers its interrupt with status
-  `resolved`.
+  the call once if the run's `resume` approves it.
+  - An answer approves the call if its status is `resolved` and its payload is
+    an object with `approved: true`. The status `resolved` alone is not enough.
+  - If your application uses another payload shape, set `isApproved`. It gets
+    the `resolved` resume entry and the interrupt, and must return `true` to
+    approve. If it throws or returns anything else, the call stays open. It is
+    never called for a `cancelled` answer.
+  - If several interrupts cover a call, every one of them must be approved.
   - An interrupt with a `toolCallId` covers only that call.
-  - A payload with `approved: false` leaves the call open. The middleware
-    interprets no other payload: if yours expresses a denial in another way, the
-    agent must answer the call itself.
+  - The continuation run gets no `resume`, because the resumed run already
+    received the answers.
   - The memory belongs to the instance and holds the latest 1000 calls. After a
     restart, in another process, or with a middleware constructed per request,
     an approved call is not executed unless the agent issues it again in the
@@ -87,6 +92,9 @@ interface MCPMiddlewareOptions {
   // Only for a runtime whose fetch ignores redirect: "manual" (React Native,
   // the whatwg-fetch polyfill). Only a literal true opts in.
   fetchHonorsManualRedirect?: boolean;
+  // Whether an answer approves a call an interrupted run left open.
+  // Default: the payload is an object with approved: true.
+  isApproved?: (answer: ResumeEntry, interrupt: Interrupt) => boolean;
 }
 ```
 

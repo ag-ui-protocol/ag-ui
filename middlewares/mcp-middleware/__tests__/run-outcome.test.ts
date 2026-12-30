@@ -5,6 +5,7 @@ import {
   type AssistantMessage,
   type BaseEvent,
   EventType,
+  type ResumeEntry,
   type RunAgentInput,
   type RunFinishedEvent,
   type RunFinishedOutcome,
@@ -12,7 +13,7 @@ import {
 import { Observable } from "rxjs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { MCPMiddleware } from "../src/index";
+import { MCPMiddleware, type MCPMiddlewareOptions } from "../src/index";
 
 // A real MCP server over streamable HTTP that counts the calls it receives.
 let server: Server;
@@ -205,8 +206,8 @@ describe("MCPMiddleware — calls issued in the current run", () => {
 });
 
 describe("MCPMiddleware — calls of an interrupted run", () => {
-  const createMiddleware = () =>
-    new MCPMiddleware([{ type: "http", url, serverId: "s" }]);
+  const createMiddleware = (options?: MCPMiddlewareOptions) =>
+    new MCPMiddleware([{ type: "http", url, serverId: "s" }], options);
 
   /** Runs an agent through `middleware` until it interrupts for the call. */
   async function interruptedThread(middleware: MCPMiddleware) {
@@ -222,7 +223,7 @@ describe("MCPMiddleware — calls of an interrupted run", () => {
   async function resumeRun(
     middleware: MCPMiddleware,
     { threadId, messages }: Awaited<ReturnType<typeof interruptedThread>>,
-    { interruptId = "i1", payload = { approved: true } as unknown } = {},
+    answer: Partial<ResumeEntry> = { payload: { approved: true } },
   ) {
     const agent = new ScriptedAgent([
       (input) => [finished(input, { type: "success" })],
@@ -232,9 +233,99 @@ describe("MCPMiddleware — calls of an interrupted run", () => {
     agent.setMessages(messages);
     agent.use(middleware);
     await runAgent(agent, {
-      resume: [{ interruptId, status: "resolved", payload }],
+      resume: [{ interruptId: "i1", status: "resolved", ...answer }],
     });
+    return agent;
   }
+
+  it("leaves the call open when the answer is resolved without a payload", async () => {
+    const middleware = createMiddleware();
+    const thread = await interruptedThread(middleware);
+
+    await resumeRun(middleware, thread, {});
+
+    expect(executions).toBe(0);
+  });
+
+  it("executes the call when isApproved accepts another payload shape", async () => {
+    const seen: unknown[] = [];
+    const middleware = createMiddleware({
+      isApproved: ({ payload }, { id, toolCallId }) => {
+        seen.push({ payload, id, toolCallId });
+        return payload === "yes";
+      },
+    });
+    const thread = await interruptedThread(middleware);
+
+    await resumeRun(middleware, thread, { payload: "yes" });
+
+    expect({ executions, seen }).toEqual({
+      executions: 1,
+      seen: [{ payload: "yes", id: "i1", toolCallId: "c1" }],
+    });
+  });
+
+  it("leaves the call open when isApproved throws", async () => {
+    const middleware = createMiddleware({
+      isApproved: () => {
+        throw new Error("no decision");
+      },
+    });
+    const thread = await interruptedThread(middleware);
+
+    await resumeRun(middleware, thread);
+
+    expect(executions).toBe(0);
+  });
+
+  it("continues after an approved call without repeating the answer", async () => {
+    const middleware = createMiddleware();
+    const thread = await interruptedThread(middleware);
+
+    const { runCalls } = await resumeRun(middleware, thread);
+
+    // With the interrupted run on the first agent, three runs in total.
+    expect({
+      executions,
+      withResume: runCalls.map((input) => "resume" in input),
+    }).toEqual({ executions: 1, withResume: [true, false] });
+  });
+
+  it("executes only the approved call when an earlier run was cancelled", async () => {
+    const laterCall = transferCall.map((event) => ({
+      ...event,
+      toolCallId: "c2",
+    }));
+    const agent = createAgent([
+      (input) => [...transferCall, finished(input, { type: "cancelled" })],
+      (input) => [
+        ...laterCall,
+        finished(input, {
+          type: "interrupt",
+          interrupts: [{ id: "i2", reason: "tool_call", toolCallId: "c2" }],
+        }),
+      ],
+      (input) => [finished(input, { type: "success" })],
+      (input) => [...text, finished(input)],
+    ]);
+
+    await runAgent(agent);
+    await runAgent(agent);
+    await runAgent(agent, {
+      resume: [
+        { interruptId: "i2", status: "resolved", payload: { approved: true } },
+      ],
+    });
+
+    const answered = agent.messages.flatMap((m) =>
+      m.role === "tool" ? [m.toolCallId] : [],
+    );
+    expect({ executions, answered, runs: agent.runCalls.length }).toEqual({
+      executions: 1,
+      answered: ["c2"],
+      runs: 4,
+    });
+  });
 
   it("executes the call once when the same answer arrives twice in parallel", async () => {
     const middleware = createMiddleware();
@@ -270,7 +361,10 @@ describe("MCPMiddleware — calls of an interrupted run", () => {
     const middleware = createMiddleware();
     const thread = await interruptedThread(middleware);
 
-    await resumeRun(middleware, thread, { interruptId: "i2" });
+    await resumeRun(middleware, thread, {
+      interruptId: "i2",
+      payload: { approved: true },
+    });
 
     expect(executions).toBe(0);
   });
