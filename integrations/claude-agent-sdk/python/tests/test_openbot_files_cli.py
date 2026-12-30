@@ -13,6 +13,7 @@ import asyncio
 import dataclasses
 import io
 import json
+import shlex
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -366,10 +367,10 @@ def settings_hook(tmp_path, decision, matcher=SEND):
         f"print(json.dumps({{'hookSpecificOutput': {{'hookEventName': 'PreToolUse', "
         f"'permissionDecision': {decision!r}, 'permissionDecisionReason': 'The settings hook says {decision}.'}}}}))\n")
     return {"hooks": {"PreToolUse": [{"matcher": matcher, "hooks": [
-        {"type": "command", "command": f"{sys.executable} {script}"}]}]}}
+        {"type": "command", "command": shlex.join([sys.executable, str(script)])}]}]}}
 
 
-async def run_once(tmp_path, monkeypatch, make_input, **extra):
+async def run_once(tmp_path, monkeypatch, make_input, *, server_class=SchemaModelServer, **extra):
     config = str(tmp_path / "claude")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", config)
     work = tmp_path / "work"
