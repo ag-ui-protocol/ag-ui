@@ -1,5 +1,5 @@
 import { createServer, type Server } from "node:http";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AbstractAgent,
   type AssistantMessage,
@@ -37,6 +37,10 @@ beforeEach(async () => {
     mcp.registerTool("transfer", { description: "Transfers" }, async () => {
       executions++;
       return { content: [{ type: "text", text: "transferred" }] };
+    });
+    mcp.registerTool("refund", { description: "Refunds" }, async () => {
+      executions++;
+      return { content: [{ type: "text", text: "refunded" }] };
     });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
@@ -492,6 +496,160 @@ describe("MCPMiddleware — calls of an interrupted run", () => {
     await resumeRun(createMiddleware(), thread);
 
     expect(executions).toBe(0);
+  });
+});
+
+describe("MCPMiddleware — a call started again without arguments", () => {
+  const start = (toolCallName = "mcp__s__transfer"): BaseEvent[] => [
+    { type: EventType.TOOL_CALL_START, toolCallId: "c1", toolCallName },
+    { type: EventType.TOOL_CALL_END, toolCallId: "c1" },
+  ];
+  const [callStart, callEnd] = start();
+  const callWithArguments: BaseEvent[] = [
+    callStart,
+    { type: EventType.TOOL_CALL_ARGS, toolCallId: "c1", delta: '{"amount":5}' },
+    callEnd,
+  ];
+  const secondInterrupt: RunFinishedOutcome = {
+    type: "interrupt",
+    interrupts: [{ id: "i2", reason: "tool_call", toolCallId: "c1" }],
+  };
+  const createMiddleware = () =>
+    new MCPMiddleware([{ type: "http", url, serverId: "s" }]);
+
+  /** Interrupts for the call, then resumes on a new agent with `batches`. */
+  async function resumeWith(
+    batches: ((input: RunAgentInput) => BaseEvent[])[],
+    {
+      approved = true,
+      historyArguments,
+      resumedBy,
+    }: {
+      approved?: boolean;
+      historyArguments?: string;
+      resumedBy?: MCPMiddleware;
+    } = {},
+  ) {
+    const middleware = createMiddleware();
+    const first = new ScriptedAgent([
+      (input) => [...callWithArguments, finished(input, interrupt)],
+    ]);
+    first.use(middleware);
+    await runAgent(first);
+
+    const agent = new ScriptedAgent(batches);
+    agent.threadId = first.threadId;
+    const messages = structuredClone(first.messages);
+    for (const message of messages) {
+      if (message.role !== "assistant" || historyArguments === undefined) continue;
+      for (const call of message.toolCalls ?? []) {
+        call.function.arguments = historyArguments;
+      }
+    }
+    agent.setMessages(messages);
+    agent.use(resumedBy ?? middleware);
+    await runAgent(agent, {
+      resume: [
+        { interruptId: "i1", status: "resolved", payload: { approved } },
+      ],
+    });
+    return agent;
+  }
+
+  it.each([
+    ["the original arguments", undefined],
+    ["other arguments", '{"amount":999}'],
+    ["empty arguments", "{}"],
+  ])(
+    "executes the approved call once with its own arguments when the history has %s",
+    async (_name, historyArguments) => {
+      await resumeWith(
+        [
+          (input) => [...start(), finished(input)],
+          (input) => [...text, finished(input)],
+        ],
+        { historyArguments },
+      );
+
+      expect({ executions, receivedArguments }).toEqual({
+        executions: 1,
+        receivedArguments: [{ amount: 5 }],
+      });
+    },
+  );
+
+  it.each([
+    ["it is remembered nowhere", "mcp__s__transfer", {}],
+    ["it was declined", "mcp__s__transfer", { approved: false }],
+    [
+      "it was declined and the history has empty arguments",
+      "mcp__s__transfer",
+      { approved: false, historyArguments: "{}" },
+    ],
+    ["it names another tool", "mcp__s__refund", {}],
+  ])("leaves the call open with one warning when %s", async (name, tool, options) => {
+    const warnings: string[] = [];
+    const warn = vi
+      .spyOn(console, "warn")
+      .mockImplementation((message) => void warnings.push(String(message)));
+
+    try {
+      await resumeWith(
+        [
+          (input) => [...start(tool), finished(input)],
+          (input) => [...text, finished(input)],
+        ],
+        {
+          ...options,
+          ...(name === "it is remembered nowhere" && {
+            resumedBy: createMiddleware(),
+          }),
+        },
+      );
+    } finally {
+      warn.mockRestore();
+    }
+
+    const ours = warnings.filter((w) => w.startsWith("[MCPMiddleware]"));
+    expect({ executions, warnings: ours.length }).toEqual({
+      executions: 0,
+      warnings: 1,
+    });
+    expect(ours[0]).not.toContain("amount");
+  });
+
+  it("keeps the arguments when the call is started again and needs a second approval", async () => {
+    const agent = await resumeWith([
+      (input) => [...start(), finished(input, secondInterrupt)],
+      (input) => [...start(), finished(input)],
+      (input) => [...text, finished(input)],
+    ]);
+    expect(executions).toBe(0);
+
+    await runAgent(agent, {
+      resume: [
+        { interruptId: "i2", status: "resolved", payload: { approved: true } },
+      ],
+    });
+
+    expect({ executions, receivedArguments }).toEqual({
+      executions: 1,
+      receivedArguments: [{ amount: 5 }],
+    });
+  });
+
+  it("executes a new call without arguments", async () => {
+    const agent = createAgent([
+      (input) => [...start(), finished(input)],
+      (input) => [...text, finished(input)],
+    ]);
+
+    await runAgent(agent);
+
+    expect({ executions, receivedArguments }).toEqual({
+      executions: 1,
+      receivedArguments: [{}],
+    });
   });
 });
 

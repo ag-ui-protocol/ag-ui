@@ -11,6 +11,8 @@ interface InterruptedCall {
   /** The interrupts that must all be approved before the call may run. */
   interrupts: Interrupt[];
   call: ToolCall;
+  /** Kept until the next interrupt, so the call can't come back before it. */
+  declined: boolean;
 }
 
 const keyOf = (threadId: string, call: ToolCall) =>
@@ -39,16 +41,23 @@ export class InterruptedCalls {
    *
    * This replaces what the thread's earlier interrupts left, because interrupt
    * ids are unique only within a run. An earlier call stays only if a new
-   * interrupt names it, and then waits for that interrupt's answer.
+   * interrupt names it, and then waits for that interrupt's answer. One that
+   * was declined or that this run started again (`startedIds`) doesn't stay.
    */
-  remember(threadId: string, interrupts: Interrupt[], issued: ToolCall[]): void {
+  remember(
+    threadId: string,
+    interrupts: Interrupt[],
+    issued: ToolCall[],
+    startedIds: { has(id: string): boolean },
+  ): void {
     const askedAgain: ToolCall[] = [];
-    for (const [key, { threadId: owner, call }] of this.entries) {
+    for (const [key, { threadId: owner, call, declined }] of this.entries) {
       if (owner !== threadId) continue;
       this.entries.delete(key);
       if (
+        !declined &&
         interrupts.some((i) => i.toolCallId === call.id) &&
-        !issued.some((tc) => tc.id === call.id)
+        !startedIds.has(call.id)
       ) {
         askedAgain.push(call);
       }
@@ -61,7 +70,12 @@ export class InterruptedCalls {
       if (relevant.length === 0) continue;
 
       const key = keyOf(threadId, call);
-      this.entries.set(key, { threadId, interrupts: relevant, call });
+      this.entries.set(key, {
+        threadId,
+        interrupts: relevant,
+        call,
+        declined: false,
+      });
     }
     for (const key of this.entries.keys()) {
       if (this.entries.size <= MAX_INTERRUPTED_CALLS) break;
@@ -70,14 +84,21 @@ export class InterruptedCalls {
   }
 
   /**
-   * Apply the answers a run starts with. A declined call is forgotten at once,
-   * however the run ends. The approved ones are returned for `take`, and stay
-   * remembered so that a run that fails can be repeated.
+   * Apply the answers a run starts with and return the thread's remembered
+   * calls. A declined call stays declined, however the run ends. The approved
+   * ones are for `take`; until then they stay remembered, so that a run that
+   * fails can be repeated.
    */
-  answer(threadId: string, resume: ResumeEntry[] = []): InterruptedCall[] {
+  answer(
+    threadId: string,
+    resume: ResumeEntry[] = [],
+  ): { remembered: InterruptedCall[]; approved: InterruptedCall[] } {
+    const remembered: InterruptedCall[] = [];
     const approved: InterruptedCall[] = [];
-    for (const [key, entry] of this.entries) {
+    for (const entry of this.entries.values()) {
       if (entry.threadId !== threadId) continue;
+      remembered.push(entry);
+      if (entry.declined) continue;
       const answered = entry.interrupts.map((interrupt) => ({
         interrupt,
         answers: resume.filter((r) => r.interruptId === interrupt.id),
@@ -86,12 +107,12 @@ export class InterruptedCalls {
         answers.every((answer) => this.approves(answer, interrupt)),
       );
       if (!noneDeclined) {
-        this.entries.delete(key);
+        entry.declined = true;
       } else if (answered.every(({ answers }) => answers.length > 0)) {
         approved.push(entry);
       }
     }
-    return approved;
+    return { remembered, approved };
   }
 
   /**
@@ -101,7 +122,7 @@ export class InterruptedCalls {
   take(approved: InterruptedCall[]): ToolCall[] {
     return approved.flatMap((entry) => {
       const key = keyOf(entry.threadId, entry.call);
-      if (this.entries.get(key) !== entry) return [];
+      if (this.entries.get(key) !== entry || entry.declined) return [];
       this.entries.delete(key);
       return [entry.call];
     });

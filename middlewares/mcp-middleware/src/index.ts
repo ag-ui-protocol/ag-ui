@@ -191,6 +191,17 @@ function recordIssuedCall(calls: Map<string, ToolCall>, event: BaseEvent): void 
   }
 }
 
+/** Whether `messages` hold a call with this id and arguments other than `{}`. */
+function hasArgumentsFor(id: string, messages: Message[]): boolean {
+  return messages.some(
+    (message) =>
+      message.role === "assistant" &&
+      message.toolCalls?.some(
+        (tc) => tc.id === id && !/^\s*(\{\s*\})?\s*$/.test(tc.function.arguments),
+      ),
+  );
+}
+
 /**
  * Close an MCP client without letting a `close()` failure escape — a throw
  * here would otherwise clobber the value being returned from the enclosing
@@ -302,7 +313,7 @@ export class MCPMiddleware extends Middleware {
       let toolRounds = 0;
       // The user's answers count for the interrupts known now, not for later
       // ones, whichever way this run ends.
-      const approvedCalls = this.interruptedCalls.answer(
+      const { remembered, approved } = this.interruptedCalls.answer(
         input.threadId,
         input.resume,
       );
@@ -400,6 +411,31 @@ export class MCPMiddleware extends Middleware {
         const isOurs = (tc: ToolCall) =>
           openIds.has(tc.id) && toolMap.has(tc.function.name);
 
+        // The open calls issued in this stream, in the form they may run. An
+        // agent can start an earlier call again without its arguments. Such a
+        // call is the remembered one, if `usable` has it. The arguments in the
+        // message history are never used.
+        const resolveIssued = (usable: ToolCall[]): ToolCall[] =>
+          [...issuedCalls.values()].filter(isOurs).flatMap((tc) => {
+            const earlier = remembered.find(({ call }) => call.id === tc.id);
+            const renamed =
+              earlier && earlier.call.function.name !== tc.function.name;
+            if (!renamed) {
+              if (tc.function.arguments !== "") return [tc];
+              const call = usable.find(({ id }) => id === tc.id);
+              if (call) return [call];
+              if (!earlier && !hasArgumentsFor(tc.id, runInput.messages)) {
+                return [tc];
+              }
+            }
+            console.warn(
+              `[MCPMiddleware] Leaving tool call ${tc.id} (${tc.function.name}) open: ` +
+                `it was started again without arguments or under another name, ` +
+                `and no approved call matches it.`,
+            );
+            return [];
+          });
+
         // Only a run that finished successfully (an omitted outcome means
         // success) hands its open calls to us. After an interrupt they wait
         // for the user's answer; a cancelled or cut-off run executes nothing.
@@ -409,7 +445,10 @@ export class MCPMiddleware extends Middleware {
             this.interruptedCalls.remember(
               runInput.threadId,
               outcome.interrupts,
-              [...issuedCalls.values()].filter(isOurs),
+              resolveIssued(
+                remembered.filter((e) => !e.declined).map((e) => e.call),
+              ),
+              issuedCalls,
             );
           }
           if (bufferedRunFinished) subscriber.next(bufferedRunFinished);
@@ -421,13 +460,12 @@ export class MCPMiddleware extends Middleware {
         // interrupted run that this run's input approves, with the name and
         // arguments they were streamed with. The messages only tell which of
         // them are still unanswered. An approved call the agent issued again
-        // counts once, as issued now.
+        // counts once, as `resolveIssued` returns it.
+        const approvedCalls = this.interruptedCalls.take(approved);
         const ourCalls = [
-          ...this.interruptedCalls
-            .take(approvedCalls)
-            .filter((tc) => !issuedCalls.has(tc.id)),
-          ...issuedCalls.values(),
-        ].filter(isOurs);
+          ...approvedCalls.filter((tc) => !issuedCalls.has(tc.id) && isOurs(tc)),
+          ...resolveIssued(approvedCalls),
+        ];
 
         // Nothing for us — flush the buffered RUN_FINISHED untouched and stop.
         if (ourCalls.length === 0) {
