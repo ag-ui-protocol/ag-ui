@@ -312,23 +312,24 @@ class OpenBotConnection:
         try:
             return httpx.AsyncClient(base_url=self.url, transport=self.transport, timeout=_HTTP_TIMEOUT,
                                      follow_redirects=False)
-        except httpx.InvalidURL as error:
+        except httpx.InvalidURL:
             # httpx reads HTTP(S)_PROXY, ALL_PROXY and NO_PROXY here, and some
             # spellings it cannot parse raise InvalidURL. A bracketed IPv6
             # address in NO_PROXY ([::1], as curl takes it) is read as the
             # address; anything else still unreadable is refused.
-            unreadable = error
             mounts = _proxy_mounts_unbracketed() if self.transport is None else None
             if mounts is not None:
                 try:
                     return httpx.AsyncClient(base_url=self.url, transport=httpx.AsyncHTTPTransport(), mounts=mounts,
                                              timeout=_HTTP_TIMEOUT, follow_redirects=False)
-                except httpx.InvalidURL as still:
-                    unreadable = still
+                except httpx.InvalidURL:
+                    pass
+            # httpx's text quotes part of the setting, which may hold a proxy
+            # login (a "/" in the password reads as a port), so it is not shown.
             raise ProxySettingsInvalid(
-                f"the proxy settings in the environment could not be read ({_error_text(unreadable)}); check "
+                "the proxy settings in the environment could not be read; check "
                 "NO_PROXY, HTTP_PROXY, HTTPS_PROXY and ALL_PROXY"
-            ) from unreadable
+            ) from None
 
     def headers(self, run_assertion: str) -> dict[str, str]:
         return {TOKEN_HEADER: self.token, RUN_HEADER: run_assertion}

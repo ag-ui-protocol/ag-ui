@@ -1847,6 +1847,24 @@ def test_unreadable_proxy_settings_are_named_and_never_escape_the_download_tool(
     assert "proxy settings" in text and "NO_PROXY" in text and "Nothing was downloaded" in text
 
 
+@pytest.mark.parametrize("variable", ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"])
+def test_an_unreadable_proxy_setting_never_shows_its_login(monkeypatch, workdir, caplog, variable):
+    # httpx's own error quotes part of the setting: with a "/" in the password
+    # it reads the password as a port ("Invalid port: 's3cret'").
+    for name in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    monkeypatch.setenv(variable, "http://user:s3cret/x@proxy.example")
+    bare = OpenBotConnection(url="https://openbot.test", token=TOKEN)
+    tool = create_download_tool(bare, RUN, workdir)
+    with caplog.at_level(logging.DEBUG):
+        result = asyncio.run(tool.handler({"attachment_id": "att-1"}))
+    text = result["content"][0]["text"]
+    assert result["is_error"] is True and "proxy settings" in text
+    assert "s3cret" not in text and "user" not in text
+    assert not any("s3cret" in record.getMessage() for record in caplog.records)
+
+
 async def test_unreadable_proxy_settings_refuse_an_upload_naming_them(monkeypatch, workdir, caplog):
     monkeypatch.setenv("NO_PROXY", "http://[::1")
     (workdir / "a.txt").write_text("hi")
