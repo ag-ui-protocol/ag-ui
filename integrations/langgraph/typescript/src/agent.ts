@@ -70,7 +70,9 @@ import {
 } from "@ag-ui/client";
 import {
   langGraphInterruptsToAGUI,
+  aguiResumeEntries,
   buildLgCommandResumeFromAgui,
+  legacyCommandResume,
   reconcileLegacyResumeInterrupts,
 } from "./interrupts";
 import type {
@@ -723,10 +725,10 @@ export class LangGraphAgent extends AbstractAgent {
    * Only the keys in `CLIENT_RUN_PROPS` pass through to `runs.stream`. The run
    * config, context, checkpoint and every other run option are the
    * operator's (`assistantConfig`, or a subclass). A client may resume an
-   * interrupt (`command.resume`), but may not steer the graph (`goto`) or
-   * write its state (`update`). Dropped LangGraph run options are logged;
-   * other keys (the adapter's own `nodeName`, `threadMetadata`, app data) are
-   * not run options and are dropped without a warning.
+   * interrupt (a non-null `command.resume`), but may not steer the graph
+   * (`goto`) or write its state (`update`). Dropped LangGraph run options are
+   * logged; other keys (the adapter's own `nodeName`, `threadMetadata`, app
+   * data) are not run options and are dropped without a warning.
    */
   private clientRunProps(
     forwardedProps: RunAgentExtendedInput["forwardedProps"],
@@ -744,13 +746,17 @@ export class LangGraphAgent extends AbstractAgent {
         `[@ag-ui/langgraph] ignoring forwardedProps run options: ${droppedRunOptions.join(", ")}; the run config comes from the agent's assistantConfig.`,
       );
     }
-    const { resume, ...droppedCommandFields } = forwardedProps?.command ?? {};
+    const { resume: _resume, ...droppedCommandFields } =
+      forwardedProps?.command ?? {};
     const dropped = Object.keys(droppedCommandFields);
     if (dropped.length > 0) {
       console.warn(
         `[@ag-ui/langgraph] ignoring forwardedProps.command fields: ${dropped.join(", ")}; only "resume" is accepted.`,
       );
     }
+    // A null resume is no resume (#1743): forwarding `{ resume: null }` next
+    // to a start run's input would send both `input` and `command`.
+    const resume = legacyCommandResume(forwardedProps);
     const command: { resume?: unknown } | undefined =
       resume !== undefined ? { resume } : undefined;
     return { command, restProps };
@@ -879,9 +885,8 @@ export class LangGraphAgent extends AbstractAgent {
     const nodeNameInput = forwardedProps?.nodeName;
     const threadId = inputThreadId ?? randomUUID();
 
-    const aguiResume: ResumeEntry[] | undefined =
-      input.resume && input.resume.length ? input.resume : undefined;
-    const legacyResume = forwardedProps?.command?.resume;
+    const aguiResume = aguiResumeEntries(input.resume);
+    const legacyResume = legacyCommandResume(forwardedProps);
 
     if (aguiResume && legacyResume !== undefined) {
       console.warn(
@@ -1087,16 +1092,23 @@ export class LangGraphAgent extends AbstractAgent {
     // after a node that never ran.)
     const mode = continueFromNode ? "continue" : "start";
 
-    const payloadInput = getStreamPayloadInput({
-      mode,
-      state: stateValues,
-      schemaKeys: this.activeRun!.schemaKeys,
-    });
+    // A resume sends `command` with a null `input`: "start a run with this
+    // state" contradicts "resume the paused run with this value", and some
+    // servers (Aegra) reject the pair with HTTP 422 (#2173). This is the
+    // equivalent of Python's prepare_stream, where a resume builds
+    // Command(resume=...) and never calls get_stream_payload_input.
+    const payloadInput = hasResume
+      ? null
+      : getStreamPayloadInput({
+          mode,
+          state: stateValues,
+          schemaKeys: this.activeRun!.schemaKeys,
+        });
 
     // A late A2UI result must precede already-persisted user turns. Appending
     // it through the messages reducer leaves the checkpoint invalid forever.
     // Overwrite is atomic and retains every saved message, ID and result.
-    if (payloadInput && !hasResume && !(agentState.tasks ?? []).some((task) => task.interrupts?.length)) {
+    if (payloadInput && !(agentState.tasks ?? []).some((task) => task.interrupts?.length)) {
       const repaired = recoverA2UIHistory(
         agentStateMessages,
         inputMessagesToLangchain,
