@@ -143,6 +143,11 @@ async def test_the_run_ends_when_no_user_turn_is_left_to_answer(history):
     assert EventType.RUN_ERROR not in [event.type for event in events]
 
 
+def _assert_finished(events: list) -> None:
+    assert events[-1].type == EventType.RUN_FINISHED
+    assert EventType.RUN_ERROR not in [event.type for event in events]
+
+
 def _answer_through_bedrock(_model, messages: list) -> str:
     """Refuse what current Claude models on Bedrock refuse, on the real request."""
     bedrock = next(p for p in PROVIDER_FORMATTERS if p.name == "bedrock")
@@ -201,8 +206,9 @@ async def test_a_user_message_among_the_results_is_kept_once(text, tail, answere
         id="a1", content=text, tool_calls=[_call("c1", "tea"), _call("c2", "milk")]
     )
 
-    await collect(adapter, run_input(messages=[QUESTION, calls, *tail]))
+    events = await collect(adapter, run_input(messages=[QUESTION, calls, *tail]))
 
+    _assert_finished(events)
     assert added == []
     _question, called, results, cancel = model.seen_messages[0]
     assert _call_ids([called], "toolUse") == answered
@@ -224,13 +230,56 @@ async def test_a_call_made_after_the_user_message_keeps_its_own_result(text):
         MILK,
     ]
 
-    await collect(adapter, run_input(messages=history))
+    events = await collect(adapter, run_input(messages=history))
 
+    _assert_finished(events)
     assert added == []
     _question, tea, tea_result, message, milk, milk_result = model.seen_messages[0]
     assert _call_ids([tea], "toolUse") == _call_ids([tea_result], "toolResult") == ["c1"]
     assert message["content"] == [{"text": "milk too"}]
     assert _call_ids([milk], "toolUse") == _call_ids([milk_result], "toolResult") == ["c2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("again", "milk_results"),
+    [
+        pytest.param([], ["added milk"], id="repeated-result"),
+        pytest.param(
+            [AssistantMessage(id="a3", tool_calls=[_call("c2", "milk")])],
+            ["added milk", "milk again"],
+            id="reused-id",
+        ),
+    ],
+)
+async def test_each_call_after_the_user_message_has_one_result(again, milk_results):
+    adapter, model, added = _agent(_answer_through_bedrock)
+    history = [
+        QUESTION,
+        AssistantMessage(id="a1", tool_calls=[_call("c1", "tea")]),
+        UserMessage(id="u2", content="milk too"),
+        AssistantMessage(id="a2", tool_calls=[_call("c2", "milk")]),
+        MILK,
+        UserMessage(id="u3", content="thanks"),
+        *again,
+        ToolMessage(id="t3", tool_call_id="c2", content="milk again"),
+        TEA,
+    ]
+
+    events = await collect(adapter, run_input(messages=history))
+
+    _assert_finished(events)
+    assert added == []
+    sent = model.seen_messages[0]
+    for index, message in enumerate(sent):
+        if results := _call_ids([message], "toolResult"):
+            assert _call_ids([sent[index - 1]], "toolUse") == results
+    assert [
+        block["toolResult"]["content"][0]["text"]
+        for message in sent
+        for block in message["content"]
+        if "toolResult" in block and block["toolResult"]["toolUseId"] == "c2"
+    ] == milk_results
 
 
 @pytest.mark.asyncio

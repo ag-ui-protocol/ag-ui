@@ -3079,6 +3079,7 @@ def _normalize_tool_turns(msgs):
                         results_by_id[rid] = b
                     elif rid in wedged_ids:
                         later.append(b)
+                        wedged_ids.discard(rid)
                     # other non-matching / duplicate result blocks are dropped
                 if later:
                     wedged.append({**mk, "content": later})
