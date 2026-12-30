@@ -26,6 +26,18 @@
 - Count delivered audio in `MediaDropped.delivered`.
 - Keep the client's original attachment filenames (`metadata.filename` or `metadata.fileName`) in native persistence: the user message records each named image, document, video and delivered audio block under `metadata.custom["ag-ui"]["attachments"]`, which Strands stores with the message and keeps out of provider requests. The model-visible document name stays neutral.
 
+## 1.2.1 — 2026-12-30
+
+- Run now finishes without calling the model when rebuilt history ends on the assistant's own text, which some models reject.
+- Tool calls without a later result are now omitted from the replayed history (no session manager); the model is called on the rest and may reissue the call.
+- Calls with results, approval/interrupt resumes, and client-answered tools are unchanged.
+- Updated vulnerable dependencies in Python lockfiles.
+- Documentation example routes now use a trailing slash.
+
+### Breaking changes
+
+- Without a session manager, a tool call lacking a later result is dropped when rebuilding history for Strands; verify flows that relied on such open calls being replayed.
+
 ## 1.2.0 — 2026-12-08
 
 - Added `StrandsHarnessAgent`, which builds one harness per thread via `create_harness` and serves it over AG-UI.
