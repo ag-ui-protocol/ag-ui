@@ -294,6 +294,24 @@ async def test_middleware_error_metadata_survives_restart(make_input):
     with pytest.raises(ValueError, match="no matching resumed result"):
         run.resolve_frontend_result("draw", {})
 
+@pytest.mark.asyncio
+async def test_only_the_replayed_client_call_gets_past_an_ask_rule(make_input):
+    pending = {"id": "mcp-call", "name": "mcp__ag_ui__draw", "input": {"shape": "circle"}}
+    inp = make_input(messages=[{"id": "result", "role": "tool", "toolCallId": pending["id"], "content": "Drawn"}])
+    run = RecoveryRun(SessionBinding("native", "profile", pending), inp)
+    asks = {"hook_event_name": "PermissionRequest", "tool_name": pending["name"], "tool_input": {"shape": "circle"}}
+    allowed = {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}}
+    # Not before the PreToolUse hook has matched the call to the saved one.
+    assert await run.permission_hook(asks, pending["id"], {}) == {}
+    await run.hook({**asks, "hook_event_name": "PreToolUse", "tool_use_id": pending["id"]}, pending["id"], {})
+    assert await run.permission_hook(asks, "another-call", {}) == {}
+    assert await run.permission_hook({**asks, "tool_input": {"shape": "square"}}, pending["id"], {}) == {}
+    assert await run.permission_hook({**asks, "tool_name": "Bash"}, pending["id"], {}) == {}
+    assert await run.permission_hook(asks, pending["id"], {}) == allowed
+    run.resolve_frontend_result("draw", {"shape": "circle"})
+    # Nor once the client's result is handed over: the same call made again is a new one.
+    assert await run.permission_hook(asks, pending["id"], {}) == {}
+
 def mixed_request(behavior=None):
     result = SimpleNamespace(id='state-call-result', role='tool', tool_call_id='state-call',
                              content='State updated successfully', error=None)

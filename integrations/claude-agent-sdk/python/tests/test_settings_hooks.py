@@ -1,7 +1,7 @@
-"""When a PreToolUse hook from Claude settings or frontmatter may match send_file, no ``path`` is offered.
+"""When a PreToolUse hook or an ``ask`` rule Claude loads may apply to send_file, no ``path`` is offered.
 
 What each case expects the CLI to load was checked against the bundled one
-(2.1.350): which files, which hooks, and what turns them off.
+(2.1.350): which files, which hooks and rules, and what turns them off.
 """
 
 import errno
@@ -41,6 +41,10 @@ def hooks(matcher: object = SEND):
 
 def hooked(matcher: object = SEND, **more):
     return {"hooks": hooks(matcher), **more}
+
+
+def asks(*rules: object, **more):
+    return {"permissions": {"ask": list(rules) or [SEND]}, **more}
 
 
 def write(path, content):
@@ -309,6 +313,8 @@ def test_a_lock_outside_managed_settings_changes_nothing(why_off):
 def test_saved_server_managed_settings_count(why_off, config):
     path = write(config / "remote-settings.json", hooked())
     assert why_off() == str(path)
+    write(path, asks())
+    assert why_off() == f"the `ask` rule {SEND} in {path}"
 
 
 @pytest.mark.parametrize("given", ["saved", "extra-argument"])
@@ -327,9 +333,11 @@ def test_a_lock_in_managed_settings_the_cli_may_not_apply_turns_no_hook_off(why_
     assert why_off(**options) == str(path)
     # Hooks the run's own settings turn off are off either way.
     assert why_off(settings=json.dumps(OFF), **options) is None
-    # Nor does it hide another managed document's hooks.
+    # Nor does it hide another managed document's hooks or rules.
     base = write(managed / "managed-settings.json", hooked())
     assert why_off(settings=json.dumps(OFF), **options) == str(base)
+    write(base, asks())
+    assert why_off(settings=json.dumps(OFF), **options) == f"the `ask` rule {SEND} in {base}"
 
 
 def test_managed_settings_that_keep_hooks_on_outrank_the_runs_own(why_off, managed):
@@ -353,6 +361,82 @@ def test_macos_managed_preferences_count(why_off, tmp_path, monkeypatch):
 def test_the_managed_directory_is_the_systems(monkeypatch, platform, directory):
     monkeypatch.setattr(sys, "platform", platform)
     assert str(SYSTEM_SETTINGS_DIR()) == directory
+
+
+# ── `ask` permission rules ──
+
+@pytest.mark.parametrize("source", FILES)
+def test_an_ask_rule_in_a_settings_file_the_run_loads_turns_path_off(why_off, tmp_path, source):
+    path = write(tmp_path / FILES[source], asks())
+    others = [other for other in FILES if other != source]
+    assert why_off(setting_sources=[source]) == f"the `ask` rule {SEND} in {path}"
+    assert why_off(setting_sources=others) is None
+    assert why_off() is None
+    # Turning hooks off leaves the rule in force, and an allow rule or an allowed tool does not outrank it.
+    assert why_off(setting_sources=[source], settings=json.dumps(OFF))
+    write(path, {"permissions": {"ask": [SEND], "allow": [SEND]}, **OFF})
+    assert why_off(setting_sources=[source], allowed_tools=[SEND], permission_mode="bypassPermissions")
+
+
+def test_an_ask_rule_in_the_settings_options_turns_path_off(why_off, workdir):
+    path = write(workdir / "extra.json", asks())
+    rule = f"the `ask` rule {SEND} in "
+    assert why_off(settings=json.dumps(asks())) == rule + "the `settings` option"
+    assert why_off(settings=str(path)) == rule + str(path)
+    assert why_off(extra_args={"settings": json.dumps(asks())}) == rule + "the `settings` extra argument"
+    assert why_off(extra_args={"managed-settings": json.dumps(asks())}) == rule + "the `managed-settings` extra argument"
+    assert "could not be parsed" in why_off(extra_args={"managed-settings": "{"})
+
+
+@pytest.mark.parametrize("lock", [
+    OFF, {"allowManagedHooksOnly": True}, {"strictPluginOnlyCustomization": True}, {"allowManagedPermissionRulesOnly": True},
+])
+def test_managed_locks_leave_ask_rules_counted(why_off, managed, lock):
+    # Under allowManagedPermissionRulesOnly the CLI drops the adapter's allowed_tools entry for send_file too.
+    base = write(managed / "managed-settings.json", lock)
+    assert why_off() is None
+    assert why_off(settings=json.dumps(asks())) == f"the `ask` rule {SEND} in the `settings` option"
+    write(base, asks(**lock))
+    assert why_off() == f"the `ask` rule {SEND} in {base}"
+
+
+@pytest.mark.parametrize("rule, off", [
+    (SEND, True), ("mcp__ag_ui", True), ("mcp__ag_ui__*", True), ("mcp__ag_ui__send_*", True), ("mcp__*", True), ("*", True),
+    ("mcp__*__send_file", True), ("*send_file", True), ("mcp__ag_*", True), ("**", True), ("*(*)", True),
+    # The CLI ignores these over their form, which seems meant for send_file.
+    (f"{SEND}(path:*)", True), (f"{SEND}(*)", True), (f"{SEND}(", True), ("mcp__ag_ui(*)", True), (f" {SEND} ", True),
+    (f"Bash, {SEND}", True), (f"Bash|{SEND}", True), (SEND.upper(), True), ("mcp__ag_ui__send_fil?", True),
+    ("^mcp__.*", True), ("mcp__a*_ui", True), ("mcp__ag.ui__send_file", True),
+    ("Bash(git push:*)", False), ("Bash", False), ("Bash *", False), (f"Bash({SEND})", False), ("Read(./.env)", False),
+    ("WebFetch(domain:example.com)", False), ("B*", False), ("mcp__other", False), ("mcp__other__*", False),
+    ("mcp__ag_ui__send", False), ("mcp__ag_ui__other", False), ("mcp__ag", False), ("send_file", False), ("", False),
+])
+def test_which_ask_rules_turn_path_off(why_off, rule, off):
+    assert why_off(settings=json.dumps(asks("Edit", rule))) == (f"the `ask` rule {rule} in the `settings` option" if off else None)
+
+
+def test_a_rule_of_many_wildcards_is_matched_quickly():
+    assert not settings_hooks.rule_covers("*_" * 5_000 + "x", SEND)
+
+
+@pytest.mark.parametrize("permissions, off", [
+    ("nonsense", True), ([SEND], True), ({"ask": SEND}, True), ({"ask": [5]}, True), ({"ask": {SEND: True}}, True),
+    (None, False), ({}, False), ({"ask": None}, False), ({"ask": []}, False), ({"allow": [SEND], "deny": ["Bash"]}, False),
+])
+def test_permissions_the_adapter_cannot_make_out_turn_path_off(why_off, tmp_path, permissions, off):
+    path = write(tmp_path / FILES["project"], {"permissions": permissions})
+    assert why_off(setting_sources=["project"]) == (f"{path}, whose permissions the adapter cannot read" if off else None)
+
+
+def test_an_added_directorys_ask_rule_keeps_path(why_off, tmp_path):
+    # The CLI takes no permission rules from there.
+    write(tmp_path / "added" / ".claude" / "settings.json", asks())
+    assert why_off(add_dirs=[str(tmp_path / "added")], setting_sources=["user", "project", "local"]) is None
+
+
+def test_settings_that_move_the_configuration_turn_path_off_with_hooks_off_too(why_off, tmp_path):
+    write(tmp_path / FILES["user"], {"env": {"CLAUDE_CONFIG_DIR": "/elsewhere"}})
+    assert "whose env sets CLAUDE_CONFIG_DIR" in why_off(setting_sources=["user"], settings=json.dumps(OFF))
 
 
 # ── plugins ──

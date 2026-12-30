@@ -1,9 +1,11 @@
-"""Whether a PreToolUse hook the Claude CLI loads for a run may match a tool.
+"""Whether a PreToolUse hook or an ``ask`` rule the Claude CLI loads for a run may apply to a tool.
 
 The Claude CLI runs all PreToolUse hooks of a call at once, so a hook the
-adapter installs cannot wait for one of the CLI's own, nor see its answer.
-``settings_hook_covering`` finds such a hook before a run starts. It reads what
-the CLI (checked against 2.1.350) reads for the run:
+adapter installs cannot wait for one of the CLI's own, nor see its answer. And
+when the adapter's hook defers a call, the CLI passes over an ``ask``
+permission rule for it: nobody is asked. ``settings_hook_covering`` finds such
+a hook or rule before a run starts. It reads what the CLI (checked against
+2.1.350) reads for the run:
 
 - the user, project and local settings files ``setting_sources`` loads;
 - the ``settings`` option, a file or inline JSON;
@@ -17,10 +19,14 @@ the CLI (checked against 2.1.350) reads for the run:
   project's (and those of added directories), managed ones, plugins' skills,
   and subagents given as JSON.
 
+Rules are in the settings only, not in plugins or frontmatter, and turning
+hooks off leaves them in force.
+
 It errs towards a match: a source that is there but cannot be read or
 understood counts as one, and a missing file is no source.
 """
 
+import fnmatch
 import json
 import os
 import plistlib
@@ -97,8 +103,24 @@ def matcher_covers(matcher: Any, tool_name: str) -> bool:
         return True
 
 
+def rule_covers(rule: str, tool_name: str) -> bool:
+    """Whether an ``ask`` permission rule may apply to the MCP tool ``tool_name``.
+
+    The CLI matches a rule's tool name whole, ``*`` standing for any text, and
+    takes ``mcp__<server>`` for all of a server's tools. What a rule adds in
+    parentheses only narrows it, so it is not read. A rule the CLI ignores over
+    its form counts when it seems meant for the tool: any character a tool name
+    cannot have stands for any text too, and names may be listed with ``,`` or ``|``.
+    """
+    server = tool_name.rpartition("__")[0]
+    patterns = [re.sub(r"[^a-z0-9_-]+", "*", name.strip().lower()) for name in re.split(r"[,|]", rule.partition("(")[0])]
+    return any(fnmatch.fnmatchcase(name.lower(), pattern) for pattern in patterns for name in (tool_name, server))
+
+
 def settings_hook_covering(options: Mapping[str, Any], tool_name: str) -> str | None:
-    """What in the run's Claude configuration may run a PreToolUse hook for ``tool_name``; None when nothing does.
+    """What in the run's Claude configuration may run a PreToolUse hook for ``tool_name``, or ask before it runs.
+
+    None when nothing does.
 
     ``options`` are ``ClaudeAgentOptions`` fields. The answer names the source,
     for a log line. Reads files, so call it off the event loop.
@@ -124,6 +146,16 @@ def _find(options: Mapping[str, Any], tool_name: str) -> str | None:
     for document in documents:
         if document.values.get("policyHelper") is not None:
             return f"{document.where}, whose policyHelper decides the managed settings"
+    own = [*_file_settings(sources, config, cwd, env), *_option_settings(options, extra, cwd)]
+    # Rules apply whatever turns hooks off, and so do moved settings, which may hold rules.
+    return (_hook_covering(managed, own, sources, options, extra, env, config, cwd, home, tool_name)
+            or _ask_rule_in([*documents, *own], tool_name) or _moving_in([*documents, *own]))
+
+
+def _hook_covering(managed: list[list[_Settings]], own: list[_Settings], sources: set, options: Mapping[str, Any],
+                   extra: Mapping[str, Any], env: Mapping[str, str], config: Path, cwd: Path, home: Path,
+                   tool_name: str) -> str | None:
+    documents = [document for source in managed for document in source]
 
     def managed_value(key: str) -> Any:
         # With several managed sources the CLI may take the key from another
@@ -138,7 +170,6 @@ def _find(options: Mapping[str, Any], tool_name: str) -> str | None:
     if found or managed_value("allowManagedHooksOnly") is True:
         return found
 
-    own = [*_file_settings(sources, config, cwd, env), *_option_settings(options, extra, cwd)]
     # A managed value outranks the others'. When it turns hooks off as well, they are off either way.
     disabling = None if any(document.values.get("disableAllHooks", True) is not True for document in documents) else _disabling(own)
     # The CLI drops a settings document with a value it finds invalid, and its
@@ -148,11 +179,6 @@ def _find(options: Mapping[str, Any], tool_name: str) -> str | None:
     if (disabling is not None and set(disabling.values) <= {"$schema", "disableAllHooks"}
             and isinstance(disabling.values.get("$schema", ""), str)):
         return None
-    for document in [*documents, *own]:
-        variables = document.values.get("env")
-        moved = [name for name in _LOCATION_VARIABLES if isinstance(variables, dict) and name in variables]
-        if moved:
-            return f"{document.where}, whose env sets {moved[0]} and so may load other settings or plugins"
     only_plugins = managed_value("strictPluginOnlyCustomization")
     locked = only_plugins is True or isinstance(only_plugins, list) and "hooks" in only_plugins
     if not locked:
@@ -346,6 +372,36 @@ def _disabling(documents: list[_Settings]) -> _Settings | None:
     """The document whose ``disableAllHooks: true`` holds: the last one that sets the key."""
     last = next((document for document in reversed(documents) if "disableAllHooks" in document.values), None)
     return last if last is not None and last.values["disableAllHooks"] is True else None
+
+
+def _moving_in(documents: list[_Settings]) -> str | None:
+    """A document whose ``env`` moves where the CLI looks for settings or plugins."""
+    for document in documents:
+        variables = document.values.get("env")
+        moved = [name for name in _LOCATION_VARIABLES if isinstance(variables, dict) and name in variables]
+        if moved:
+            return f"{document.where}, whose env sets {moved[0]} and so may load other settings or plugins"
+    return None
+
+
+# ── permission rules ──
+
+def _ask_rule_in(documents: list[_Settings], tool_name: str) -> str | None:
+    """An ``ask`` rule that may apply to ``tool_name``; one beside it that allows the tool does not outrank it.
+
+    ``allowManagedPermissionRulesOnly`` is not read. Under it the CLI drops the
+    other settings' rules, but also the adapter's ``allowed_tools`` entry for
+    the tool, which then needs approval all the same.
+    """
+    for document in documents:
+        permissions = document.values.get("permissions") or {}
+        rules = (permissions.get("ask") or []) if isinstance(permissions, dict) else None
+        if not isinstance(rules, list) or not all(isinstance(rule, str) for rule in rules):
+            raise _Unclear(f"{document.where}, whose permissions the adapter cannot read")
+        for rule in rules:
+            if rule_covers(rule, tool_name):
+                return f"the `ask` rule {rule} in {document.where}"
+    return None
 
 
 # ── hooks ──

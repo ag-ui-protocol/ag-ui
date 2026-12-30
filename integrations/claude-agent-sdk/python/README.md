@@ -190,8 +190,9 @@ OpenBot declares it, and Claude sends the contents:
   with `path` added still fails to become a tool, the failure is logged and `send_file` is offered
   as OpenBot declares it;
 - no PreToolUse hook defined in Claude settings, or in the frontmatter of a skill, command or
-  subagent, may match `send_file` (see
-  [Hooks from settings and frontmatter](#hooks-from-settings-and-frontmatter));
+  subagent, may match `send_file`, and no `ask` permission rule in Claude settings may apply to it
+  (see [Hooks from settings and frontmatter](#hooks-from-settings-and-frontmatter) and
+  [Ask rules](#ask-rules));
 - the adapter does not use opt-in native child recovery. Its child run installs hooks of its own,
   but not the PreToolUse hook that reports a refused file back to Claude.
 
@@ -256,7 +257,7 @@ request carries no `openbotRun`, no longer offers `send_file` with a `fileId` (d
 only), or OpenBot is no longer configured: `send_file` keeps `path` for
 that run so the replay fits, and any new `send_file` call naming a path in it is refused, telling
 Claude why (the run carries no `openbotRun`, or one that is malformed, OpenBot is not
-configured, or a hook from settings or frontmatter may match `send_file`) and to give the contents instead. A refused call is held back from the client like any other
+configured, or a hook or an `ask` permission rule may apply to `send_file`) and to give the contents instead. A refused call is held back from the client like any other
 refused call, and never deferred. An empty or null `path` is dropped there too, and the call goes
 ahead with what else it carries. A host's own `send_file` that declares `path` itself is not
 OpenBot's, so its calls are left alone on resume.
@@ -275,10 +276,11 @@ hook adds beside its decision (`systemMessage`, `additionalContext`) is passed o
 `updatedInput` decides what is uploaded and what the client is sent. In a run that handles
 `send_file` calls this way, one that gives contents waits for those hooks too: they may stop it, or
 rewrite it to name a path. The bundled CLI (2.1.350) lets the deferral of a frontend tool call
-outrank an `ask` and never calls `can_use_tool` for it, so nobody is asked. A call that would
-upload a file is therefore refused, with nothing uploaded, when a host hook answers `ask`. A call
-that uploads nothing (one that gives contents, or a replayed one) still goes to the client, and an
-`ask` permission rule stops neither. The CLI's
+outrank an `ask` and does not call `can_use_tool` before the call goes to the client, so nobody is
+asked. A call that would upload a file is therefore refused, with nothing uploaded, when a host hook
+answers `ask`, and `path` is not offered at all when an `ask` permission rule may apply to
+`send_file` ([Ask rules](#ask-rules)). A call that uploads nothing (one that gives contents, or a
+replayed one) still goes to the client. The CLI's
 own hook timeout for the adapter's hook covers the host hooks it asks. A `send_file` call the CLI
 goes on from without asking the hook is refused, nothing uploaded.
 
@@ -348,6 +350,29 @@ large trees git does not ignore can reach that; use a narrower one, or give no `
 
 Not looked at: server-managed settings and claude.ai skills the CLI has not saved yet, and files that
 change during a run.
+
+#### Ask rules
+
+A `permissions.ask` rule that may apply to `send_file` turns `path` off in the same way, with the same
+warning: once the adapter defers the call, the CLI asks nobody, so a file would be uploaded without
+approval. Rules are read from the settings listed above (the files `setting_sources` loads, the
+`settings` option and managed settings). The CLI takes none from added directories, plugins or
+frontmatter. An `ask` rule outranks an `allow` rule and `allowed_tools`, and holds in
+`bypassPermissions` mode and with `disableAllHooks`. Under a managed `allowManagedPermissionRulesOnly`
+the CLI drops the rules of other settings, but also the adapter's `allowed_tools` entry for
+`send_file`, so they still count here.
+
+These apply to `send_file`: `mcp__ag_ui__send_file`, `mcp__ag_ui`, and any pattern with `*` that
+matches the whole name, such as `mcp__ag_ui__*`, `mcp__*`, `*send_file` or `*`. What a rule has in
+parentheses is not considered, so `mcp__ag_ui__send_file(path:*)` counts, although CLI 2.1.350 ignores
+it. So does a rule that seems meant for `send_file` but is not in the CLI's form, and a `permissions`
+or `ask` value that is not. Rules for other tools, such as `Bash(git push:*)`, keep `path`.
+
+A deferred call that is replayed with the client's result is held to the rule as well. When the host
+gives neither `can_use_tool` nor `permission_prompt_tool_name`, the adapter lets that one call through,
+for any frontend tool: the client has already run it, and the replay only hands its result to Claude.
+Otherwise the host is asked then, and refusing ends the run with `RUN_ERROR`. In `dontAsk` mode the CLI
+denies the replay without asking.
 
 ### `openbot_download_attachment`
 

@@ -1071,6 +1071,12 @@ class ClaudeAgentAdapter:
                                            * len(_matcher_field(matcher, "hooks") or [])
                                            for matcher in host_send_file_hooks)
                 options.hooks = {**(options.hooks or {}), "PreToolUse": [*(options.hooks or {}).get("PreToolUse", []), HookMatcher(hooks=[durable_hook], timeout=matcher_timeout)]}
+                if (recovery.frontend_result is not None and options.can_use_tool is None
+                        and options.permission_prompt_tool_name is None):
+                    # An `ask` rule holds for the replayed call too, though its hook allows it. With
+                    # nobody to ask, the CLI would deny it and the client's result would be lost.
+                    options.hooks["PermissionRequest"] = [*options.hooks.get("PermissionRequest", []),
+                                                          HookMatcher(hooks=[recovery.permission_hook])]
                 if recovery.decision:
                     # Resume replays the deferred call automatically. Sending an
                     # empty user message would enqueue an extra model turn.
@@ -1445,12 +1451,14 @@ class ClaudeAgentAdapter:
                 and offers_file_id(tool_def))
 
     def _settings_hook_on_send_file(self, tools: list | None, input_data: RunAgentInput | None, options: dict[str, Any]) -> str | None:
-        """What in the run's Claude configuration may run a PreToolUse hook for send_file, logged; None when nothing does.
+        """What in the run's Claude configuration may run a PreToolUse hook for send_file, or ask before it, logged.
 
-        The CLI runs such a hook at the same time as the adapter's own, so a
-        file sent by path would be uploaded before it answers. send_file is
-        then offered as OpenBot declares it. Looked for (reading files) only
-        when send_file would be offered with a path.
+        None when nothing does. The CLI runs such a hook at the same time as
+        the adapter's own, so a file sent by path would be uploaded before it
+        answers, and it asks nobody under an ``ask`` permission rule once the
+        adapter's hook defers the call. send_file is then offered as OpenBot
+        declares it. Looked for (reading files) only when send_file would be
+        offered with a path.
         """
         from ag_ui.core import Tool
         if not any(self._send_file_with_path(Tool.model_validate(tool) if isinstance(tool, dict) else tool, input_data, log=False)
@@ -1459,8 +1467,9 @@ class ClaudeAgentAdapter:
         source = settings_hook_covering(options, SEND_FILE_FULL_NAME)
         if source is not None:
             logger.warning("send_file is offered without `path` in this run, so Claude sends a file's contents: a "
-                           "PreToolUse hook from Claude settings, a skill, a command or a subagent may match it, and an "
-                           "upload could not wait for that hook's answer. Found in: %s", source)
+                           "PreToolUse hook from Claude settings, a skill, a command or a subagent, or an `ask` "
+                           "permission rule, may apply to it, and an upload could not wait for the hook's answer or "
+                           "for approval. Found in: %s", source)
         return source
 
     def _send_file_with_path(self, tool_def: Any, input_data: Optional[RunAgentInput], *, log: bool = True) -> Optional[Any]:
@@ -1505,7 +1514,7 @@ class ClaudeAgentAdapter:
         if problem:
             return _unsendable_path_reason(problem)
         if settings_hook:
-            return _unsendable_path_reason("a hook in this agent's Claude settings, skills, commands or subagents may apply to send_file")
+            return _unsendable_path_reason("a hook or an `ask` permission rule in this agent's Claude configuration may apply to send_file")
         return _unsendable_path_reason("send_file here takes no path")
 
     def _send_file_wait_seconds(self) -> float:
@@ -1554,7 +1563,7 @@ class ClaudeAgentAdapter:
         The CLI checks a replayed call against the schema the run offers, so a
         send_file deferred with a path must still accept one, even in a run that
         carries no run assertion, has OpenBot off or has a hook of the CLI's
-        that may match send_file.
+        or an ``ask`` rule that may apply to send_file.
         """
         if (getattr(tool, 'name', None) != SEND_FILE_TOOL_NAME or not offers_file_id(tool)
                 or (settings_hook is None and self._send_file_with_path(tool, input_data, log=False) is not None)):
@@ -1837,9 +1846,9 @@ class ClaudeAgentAdapter:
         """The tool Claude is offered for ``tool_def`` (None when it can't be), and whether it is send_file with a path.
 
         OpenBot's send_file is offered a path too where the adapter can upload
-        the file (openbot_files) and no hook of the CLI's own may match it
-        (``settings_hook``). When that definition can't be converted, send_file
-        is offered exactly as OpenBot declares it.
+        the file (openbot_files) and no hook of the CLI's own or ``ask`` rule
+        may apply to it (``settings_hook``). When that definition can't be
+        converted, send_file is offered exactly as OpenBot declares it.
         """
         name = getattr(tool_def, "name", None) if not isinstance(tool_def, dict) else tool_def.get("name")
         with_path = self._send_file_with_path(tool_def, input_data) if settings_hook is None else None

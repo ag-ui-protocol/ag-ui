@@ -217,6 +217,20 @@ class RecoveryRun:
                 output['updatedInput'] = self.decision['updatedInput']
         return {'hookSpecificOutput': output}
 
+    async def permission_hook(self, input_data, tool_use_id, context):
+        """Let the replay of the deferred client call past an ``ask`` permission rule.
+
+        The client has run the call; the replay only hands its result to
+        Claude, so there is nothing left to approve. Any other call is left to
+        the CLI.
+        """
+        pending = self.binding.pending if self.binding else None
+        if (not self.consumed or self.delivered or self.frontend_result is None or not pending
+                or tool_use_id not in (None, pending['id'])
+                or input_data.get('tool_name') != pending['name'] or input_data.get('tool_input') != pending['input']):
+            return {}
+        return {'hookSpecificOutput': {'hookEventName': 'PermissionRequest', 'decision': {'behavior': 'allow'}}}
+
     def observe_tool_result(self, tool_use_id, parent_tool_use_id=None):
         child = self.child_tools.get(tool_use_id)
         if child and child['parentToolUseId'] != parent_tool_use_id:
