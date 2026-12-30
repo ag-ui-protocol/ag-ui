@@ -10,6 +10,7 @@ import {
   collectEvents,
   makeLocalMastraAgent,
   makeRemoteMastraAgent,
+  mastraWithPausedRun,
 } from "./helpers";
 import { MastraAgent } from "../mastra";
 import { decodeReasoningArtifact } from "../encrypted-reasoning";
@@ -141,6 +142,7 @@ function localFake(overrides: Record<string, any>) {
     async listTools() {
       return {};
     },
+    getMastraInstance: mastraWithPausedRun,
     ...overrides,
   };
 }

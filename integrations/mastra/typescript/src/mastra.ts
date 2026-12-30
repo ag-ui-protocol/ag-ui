@@ -32,7 +32,11 @@ import {
   tokenUsageFromAiSdkUsage,
 } from "@ag-ui/core";
 import type { Agent as LocalMastraAgent } from "@mastra/core/agent";
-import { RequestContext } from "@mastra/core/request-context";
+import {
+  MASTRA_RESOURCE_ID_KEY,
+  MASTRA_THREAD_ID_KEY,
+  RequestContext,
+} from "@mastra/core/request-context";
 import { randomUUID } from "@ag-ui/client";
 import jsonpatch from "fast-json-patch";
 // Vendored synchronous copy of @ai-sdk/ui-utils' parsePartialJson, as Mastra did in
@@ -374,10 +378,15 @@ interface ResumeDirective {
   toolCallId: string;
   /** The id Mastra keys the suspended snapshot by. */
   snapshotRunId: string;
+  /** The single pause of the call; absent from ids of older versions. */
+  pauseId?: string;
   approval: boolean;
   declined: boolean;
   resumeData: unknown;
 }
+
+/** Whether a run is paused where a directive says, elsewhere, or not at all. */
+type PauseState = "pending" | "other" | "none";
 
 /** A resume request the adapter rejects before touching the Mastra snapshot. */
 class ResumeRequestError extends Error {
@@ -389,6 +398,95 @@ class ResumeRequestError extends Error {
     this.name = "ResumeRequestError";
   }
 }
+
+/** The paused call of a run, and the thread and resource the run belongs to. */
+interface PausedCall {
+  toolCallId: string;
+  pauseId?: string;
+  threadId: string;
+  resourceId: string;
+}
+
+/**
+ * The paused call per Mastra run id, for local agents that are not registered
+ * on a Mastra instance. Mastra keeps their snapshots in a private in-memory
+ * store the adapter cannot read, which lives as long as the agent does.
+ */
+const unregisteredPausedCalls = new WeakMap<object, Map<string, PausedCall>>();
+
+/**
+ * The request context key a local run stores its pause id under. Mastra writes
+ * the request context into the snapshot, and a run reports at most one pause.
+ */
+const PAUSE_ID_KEY = "ag-ui:pauseId";
+const PAUSE_ID_SUFFIX =
+  /^([^]+)::([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
+
+/**
+ * The runs being resumed in this process, per Mastra storage. A run maps to
+ * null while it is resumed, then for a moment to the pause that was answered,
+ * until its next snapshot has landed.
+ */
+const heldRuns = new WeakMap<object, Map<string, string | null>>();
+
+/** Releases a held run. `answered` when the resumed run reached its end. */
+type ReleaseRun = (answered: boolean) => void;
+
+/** Holds a run for one answer; undefined when it is already taken. */
+function holdRun(
+  store: object,
+  runId: string,
+  pause: string,
+): ReleaseRun | undefined {
+  const runs = heldRuns.get(store) ?? new Map<string, string | null>();
+  heldRuns.set(store, runs);
+  const previous = runs.get(runId);
+  if (previous === null || previous === pause) return undefined;
+  runs.set(runId, null);
+  let released = false;
+  return (answered) => {
+    if (released) return;
+    released = true;
+    if (answered) {
+      runs.set(runId, pause);
+      const timer = setTimeout(() => {
+        if (runs.get(runId) === pause) runs.delete(runId);
+      }, SNAPSHOT_WAIT_MS);
+      (timer as { unref?: () => void }).unref?.();
+    } else if (previous === undefined) {
+      runs.delete(runId);
+    } else {
+      runs.set(runId, previous);
+    }
+  };
+}
+
+/** What the adapter uses of Mastra's output to see a resumed run end. */
+interface ResumedOutput {
+  fullStream: AsyncIterable<unknown>;
+  finishReason?: PromiseLike<unknown>;
+  /** Internal to Mastra, and missing in older versions. */
+  _waitUntilFinished?: () => Promise<void>;
+}
+
+/** Settles once a resumed run has ended, also when its client left early. */
+async function resumedRunEnd(output: ResumedOutput): Promise<void> {
+  try {
+    for await (const _ of output.fullStream);
+  } catch {
+    // Already reported, or stopped on purpose.
+  }
+  // With `untilIdle` a stop closes `fullStream` while a tool may still run.
+  try {
+    await (output._waitUntilFinished?.() ?? output.finishReason);
+  } catch {
+    // The run ended without a finish reason.
+  }
+}
+
+/** How long a snapshot may take to land after its stream ended, as in Mastra. */
+const SNAPSHOT_WAIT_MS = 2000;
+const SNAPSHOT_POLL_MS = 25;
 
 /**
  * The events of one run, as they go out. It records what the run has opened so
@@ -1200,6 +1298,11 @@ export class MastraAgent extends AbstractAgent {
         });
       }
       requestContext.set("ag-ui", aguiContext);
+      const pauseId = localAgent ? randomUUID() : undefined;
+      if (pauseId) requestContext.set(PAUSE_ID_KEY, pauseId);
+      // Set while this run resumes a paused one.
+      let releaseRun: ReleaseRun | undefined;
+      let resumedResponse: ResumedOutput | undefined;
 
       // Cancellation channel for THIS subscription. The teardown below fires it
       // so unsubscribing (or abortRun()) propagates into the Mastra stream.
@@ -1344,6 +1447,8 @@ export class MastraAgent extends AbstractAgent {
         subscriber.error(error);
       };
 
+      let directive: ResumeDirective | undefined;
+
       // The single non-failure exit once the run has produced its stream:
       // the stream's traceId, usage and finish reason, a best-effort
       // working-memory snapshot (no-op for remote agents, which have no local
@@ -1358,6 +1463,17 @@ export class MastraAgent extends AbstractAgent {
         // answered its own. A suspended call is answered when it resumes.
         const cancelled = mastraAborted;
         const succeeded = !cancelled && pendingInterrupts.length === 0;
+        const [paused] = pendingInterrupts;
+        if (localAgent && !localAgent.getMastraInstance?.() && paused) {
+          const pausedCalls =
+            unregisteredPausedCalls.get(localAgent) ?? new Map();
+          pausedCalls.set(paused.metadata?.mastra.runId, {
+            toolCallId: paused.toolCallId,
+            pauseId,
+            ...this.runOwner(input, requestContext),
+          });
+          unregisteredPausedCalls.set(localAgent, pausedCalls);
+        }
         let traceId: string | undefined;
         let usage: TokenUsage[] | undefined;
         let finishReason: string | undefined;
@@ -1369,6 +1485,8 @@ export class MastraAgent extends AbstractAgent {
             ? { type: "suspended", interrupts: pendingInterrupts }
             : { type: "finished" };
         endDrainedRun = () => {
+          // A run stopped here may still be busy; it is released at its end.
+          if (!abortController.signal.aborted) releaseRun?.(true);
           if (succeeded) lifecycle.answerOwnCalls(offeredClientTools);
           lifecycle.next(
             this.makeRunFinishedEvent(input, pendingInterrupts, {
@@ -1402,10 +1520,32 @@ export class MastraAgent extends AbstractAgent {
         subscriber.complete();
       };
 
+      const failNotPending = ({ interruptId }: ResumeDirective) => {
+        const error = new ResumeRequestError(
+          `Interrupt ${interruptId} is not pending on this thread. Nothing was resumed.`,
+          "MASTRA_INTERRUPT_NOT_PENDING",
+        );
+        failRun(error, error.code);
+      };
+
+      const failUnreadPause = (
+        { interruptId }: ResumeDirective,
+        error: unknown,
+      ) => {
+        console.error(
+          `[MastraAgent] Could not read the paused run for interrupt ${interruptId}:`,
+          error,
+        );
+        failRun(
+          new ResumeRequestError(
+            "Could not check whether the interrupt is pending. Nothing was resumed.",
+          ),
+        );
+      };
+
       const run = async () => {
         if (abortController.signal.aborted) return;
 
-        let directive: ResumeDirective | undefined;
         try {
           directive = this.resolveResumeDirective(input);
         } catch (error) {
@@ -1421,6 +1561,27 @@ export class MastraAgent extends AbstractAgent {
         // Mastra either way: a decline has to reach declineToolCall, so it
         // takes the resume path below.
         if (directive?.declined && !directive.approval) {
+          if (this.isLocalMastraAgent(this.agent)) {
+            let state: PauseState;
+            try {
+              state = await this.readPauseState(
+                this.agent,
+                directive,
+                this.runOwner(input, requestContext),
+                abortController.signal,
+                SNAPSHOT_WAIT_MS,
+              );
+            } catch (error) {
+              failUnreadPause(directive, error);
+              return;
+            }
+            if (abortController.signal.aborted) return;
+            // With nothing paused any more, the call is over either way.
+            if (state === "other") {
+              failNotPending(directive);
+              return;
+            }
+          }
           await finishRun();
           return;
         }
@@ -1452,6 +1613,39 @@ export class MastraAgent extends AbstractAgent {
             return;
           }
 
+          if (this.isLocalMastraAgent(this.agent)) {
+            const agent = this.agent;
+            const answered = directive;
+            const isPending = async (waitMs: number) =>
+              (await this.readPauseState(
+                agent,
+                answered,
+                this.runOwner(input, requestContext),
+                abortController.signal,
+                waitMs,
+              )) === "pending";
+            let pending = false;
+            try {
+              if (await isPending(SNAPSHOT_WAIT_MS)) {
+                releaseRun = holdRun(
+                  agent.getMastraInstance?.()?.getStorage() ?? agent,
+                  directive.snapshotRunId,
+                  `${directive.toolCallId}::${directive.pauseId ?? ""}`,
+                );
+                // Read once more now that the run is held.
+                pending = releaseRun !== undefined && (await isPending(0));
+              }
+            } catch (error) {
+              failUnreadPause(directive, error);
+              return;
+            }
+            if (abortController.signal.aborted) return;
+            if (!pending) {
+              failNotPending(directive);
+              return;
+            }
+          }
+
           // Resume options are shared verbatim by the local and remote paths.
           // Mastra keys the suspended snapshot by the runId surfaced on the
           // suspend chunk (decoded from the interrupt id), NOT the AG-UI
@@ -1470,7 +1664,11 @@ export class MastraAgent extends AbstractAgent {
           // `Agent.resumeStream` takes `AgentExecutionOptionsBase`, and
           // @mastra/client-js `resumeStream` runs `clientTools` through
           // `processClientTools` like its `stream` does.
-          const clientTools = this.buildClientTools(input.tools);
+          const clientTools = await this.buildClientTools(
+            input.tools,
+            requestContext,
+            abortController.signal,
+          );
           const a2uiToolsets = await this.planA2UIToolsets(
             input,
             clientTools,
@@ -1518,12 +1716,13 @@ export class MastraAgent extends AbstractAgent {
 
           // A resume entry carries no tool name or arguments: the replayed
           // call takes them from Mastra's tool-result chunk.
+          const resumeReplayCallId = directive.toolCallId;
           const resumeReplay = {
-            toolCallId: directive.toolCallId,
+            toolCallId: resumeReplayCallId,
             historyMessageId: (input.messages ?? []).find(
               (m) =>
                 m.role === "assistant" &&
-                m.toolCalls?.some((tc) => tc.id === directive.toolCallId),
+                m.toolCalls?.some((tc) => tc.id === resumeReplayCallId),
             )?.id,
           };
 
@@ -1537,6 +1736,7 @@ export class MastraAgent extends AbstractAgent {
             pendingInterrupts,
             input.messages,
             suspensionOrigin,
+            pauseId,
           );
           const streamCallbacks: MastraAgentStreamOptions = {
             ...callbacks,
@@ -1590,6 +1790,11 @@ export class MastraAgent extends AbstractAgent {
                 return;
               }
 
+              resumedResponse = response;
+              // Mastra took the answer: the pause it was for is over.
+              unregisteredPausedCalls
+                .get(this.agent)
+                ?.delete(directive.snapshotRunId);
               const outcome = await this.processFullStream(
                 response.fullStream,
                 streamCallbacks,
@@ -1725,6 +1930,7 @@ export class MastraAgent extends AbstractAgent {
             pendingInterrupts,
             [],
             suspensionOrigin,
+            pauseId,
           );
 
           await this.streamMastraAgent(
@@ -1750,7 +1956,15 @@ export class MastraAgent extends AbstractAgent {
         }
       };
 
-      run().catch((error) => failRun(error));
+      run()
+        .catch((error) => failRun(error))
+        .finally(async () => {
+          if (!releaseRun) return;
+          // A run that failed or was stopped can still be busy in a tool:
+          // it is held until Mastra's own run has ended.
+          if (resumedResponse) await resumedRunEnd(resumedResponse);
+          releaseRun(false);
+        });
 
       // Teardown runs on unsubscribe AND on normal completion (RxJS closes the
       // subscription either way), so it is the single place this run's
@@ -2057,7 +2271,10 @@ export class MastraAgent extends AbstractAgent {
       ? entry.interruptId.slice(TOOL_APPROVAL_ID_PREFIX.length)
       : entry.interruptId;
     const sep = encodedId.indexOf("::");
-    const toolCallId = sep >= 0 ? encodedId.slice(sep + 2) : encodedId;
+    const callId = sep >= 0 ? encodedId.slice(sep + 2) : encodedId;
+    const [, toolCallId = callId, pauseId] =
+      (this.isLocalMastraAgent(this.agent) && PAUSE_ID_SUFFIX.exec(callId)) ||
+      [];
     if (toolCallId.length === 0) {
       throw new ResumeRequestError(
         `Invalid resume entry: interrupt ${entry.interruptId} names no tool call`,
@@ -2067,10 +2284,88 @@ export class MastraAgent extends AbstractAgent {
       interruptId: entry.interruptId,
       toolCallId,
       snapshotRunId: sep > 0 ? encodedId.slice(0, sep) : input.runId,
+      pauseId,
       approval,
       declined: entry.status === "cancelled",
       resumeData: entry.payload,
     };
+  }
+
+  /** The thread and resource Mastra stores for this run's snapshot. */
+  private runOwner(
+    input: RunAgentInput,
+    requestContext: RequestContext,
+  ): Omit<PausedCall, "toolCallId"> {
+    // Mastra lets server-set request context override the memory option.
+    const threadId = requestContext.get(MASTRA_THREAD_ID_KEY);
+    const resourceId = requestContext.get(MASTRA_RESOURCE_ID_KEY);
+    return {
+      threadId:
+        typeof threadId === "string" && threadId ? threadId : input.threadId,
+      resourceId:
+        typeof resourceId === "string" && resourceId
+          ? resourceId
+          : (this.resourceId ?? input.threadId),
+    };
+  }
+
+  /** Compares where `owner`'s run is paused with the pause a directive names. */
+  private async readPauseState(
+    agent: LocalMastraAgent,
+    directive: ResumeDirective,
+    owner: Omit<PausedCall, "toolCallId">,
+    signal: AbortSignal,
+    waitMs: number,
+  ): Promise<PauseState> {
+    const { snapshotRunId: runId, toolCallId, pauseId } = directive;
+    const isOwner = (stored?: { threadId?: string; resourceId?: string }) =>
+      stored?.threadId === owner.threadId &&
+      stored.resourceId === owner.resourceId;
+
+    const mastra = agent.getMastraInstance?.();
+    if (!mastra) {
+      const paused = unregisteredPausedCalls.get(agent)?.get(runId);
+      if (!paused) return "none";
+      return paused.toolCallId === toolCallId &&
+        paused.pauseId === pauseId &&
+        isOwner(paused)
+        ? "pending"
+        : "other";
+    }
+
+    const workflows = await mastra.getStorage()?.getStore("workflows");
+    if (!workflows) return "none";
+    // Mastra may write the snapshot shortly after the paused stream ended.
+    const deadline = Date.now() + waitMs;
+    while (!signal.aborted) {
+      const snapshot = await workflows.loadWorkflowSnapshot({
+        workflowName: "agentic-loop",
+        runId,
+      });
+      if (
+        snapshot?.status === "suspended" &&
+        snapshot.requestContext?.[PAUSE_ID_KEY] === pauseId &&
+        Object.hasOwn(snapshot.resumeLabels ?? {}, toolCallId)
+      ) {
+        const paused = Object.values(snapshot.context ?? {}).find(
+          (step) =>
+            step?.status === "suspended" && step.suspendPayload?.__streamState,
+        );
+        return isOwner(
+          paused?.suspendPayload.__streamState.messageList?.memoryInfo,
+        )
+          ? "pending"
+          : "other";
+      }
+      const state = snapshot?.status === "suspended" ? "other" : "none";
+      // A declined suspend resumes nothing, so it needs no wait for a snapshot.
+      const declined = directive.declined && !directive.approval;
+      if (Date.now() >= deadline || (declined && state === "none")) {
+        return state;
+      }
+      await new Promise((resolve) => setTimeout(resolve, SNAPSHOT_POLL_MS));
+    }
+    return "none";
   }
 
   /**
@@ -2097,6 +2392,7 @@ export class MastraAgent extends AbstractAgent {
       subagentRunId?: string;
     },
     runId: string,
+    pauseId?: string,
   ): Interrupt {
     const attribution = payload.subagentRunId
       ? { subagentRunId: payload.subagentRunId }
@@ -2125,10 +2421,12 @@ export class MastraAgent extends AbstractAgent {
     // A client only round-trips `interruptId` in its ResumeEntry, not metadata,
     // so the id is the one channel that can carry the runId resume needs (see
     // resolveResumeDirective). `toolCallId` stays its own field for renderers.
+    // A local run adds its pause id, as one call can pause more than once.
     const snapshotRunId = payload.runId ?? runId;
+    const pauseSuffix = pauseId ? `::${pauseId}` : "";
     if (payload.kind === "approval") {
       return {
-        id: `${TOOL_APPROVAL_ID_PREFIX}${snapshotRunId}::${payload.toolCallId}`,
+        id: `${TOOL_APPROVAL_ID_PREFIX}${snapshotRunId}::${payload.toolCallId}${pauseSuffix}`,
         reason: "mastra:tool_approval",
         toolCallId: payload.toolCallId,
         ...attribution,
@@ -2145,7 +2443,7 @@ export class MastraAgent extends AbstractAgent {
       };
     }
     return {
-      id: `${snapshotRunId}::${payload.toolCallId}`,
+      id: `${snapshotRunId}::${payload.toolCallId}${pauseSuffix}`,
       reason: "mastra:tool_suspend",
       ...(typeof payload.suspendPayload?.message === "string"
         ? { message: payload.suspendPayload.message }
@@ -2383,6 +2681,7 @@ export class MastraAgent extends AbstractAgent {
     pendingInterrupts: Interrupt[],
     historyMessages: Message[] = [],
     suspensionOrigin?: (toolCallId: string) => string | undefined,
+    pauseId?: string,
   ): Omit<MastraAgentStreamOptions, "onError" | "onRunFinished" | "onAbort"> {
     let reasoningMessageId: string | null = null;
     let isReasoning = false;
@@ -2703,6 +3002,7 @@ export class MastraAgent extends AbstractAgent {
           this.suspendToInterrupt(
             subagentRunId ? { ...payload, subagentRunId } : payload,
             runId,
+            pauseId,
           ),
         );
       },
@@ -4477,19 +4777,105 @@ export class MastraAgent extends AbstractAgent {
    * `agent.resumeStream(...)` call so a resumed run is offered the same tools
    * as the run it continues (#2667) — without it, an agent that answers only
    * through frontend tools ends the resumed run with nothing on the wire.
+   *
+   * Mastra merges `clientTools` over the agent's own tools, so a frontend tool
+   * with the name of a server tool is left out: the server's tool wins.
    */
-  private buildClientTools(tools: RunAgentInput["tools"]): Record<string, any> {
-    return (tools ?? []).reduce(
-      (acc, tool) => {
-        acc[tool.name as string] = {
-          id: tool.name,
-          description: tool.description,
-          inputSchema: tool.parameters,
-        };
-        return acc;
-      },
-      {} as Record<string, any>,
+  private async buildClientTools(
+    tools: RunAgentInput["tools"],
+    requestContext: RequestContext,
+    abortSignal: AbortSignal,
+  ): Promise<Record<string, any>> {
+    const clientTools: Record<string, any> = {};
+    if (!tools?.length) return clientTools;
+    const serverToolNames = await this.listServerToolNames(
+      requestContext,
+      abortSignal,
     );
+    for (const tool of tools) {
+      if (serverToolNames.has(tool.name)) {
+        console.warn(
+          `[MastraAgent] Ignoring client tool "${tool.name}": agent ${this.agentId || "(unnamed)"} already has a server tool with this name.`,
+        );
+        continue;
+      }
+      clientTools[tool.name] = {
+        id: tool.name,
+        description: tool.description,
+        inputSchema: tool.parameters,
+      };
+    }
+    return clientTools;
+  }
+
+  /**
+   * The names of the server tools that Mastra merges `clientTools` over: the
+   * agent's own, its memory's, and those of its default toolsets. Mastra merges
+   * the rest (sub-agents, workflows, workspace, skills) after `clientTools`, so
+   * a frontend tool cannot replace those.
+   */
+  private async listServerToolNames(
+    requestContext: RequestContext,
+    abortSignal: AbortSignal,
+  ): Promise<Set<string>> {
+    let tools: object | undefined;
+    let memoryTools: object | undefined;
+    let toolsets: Record<string, object> | undefined;
+    if (this.isLocalMastraAgent(this.agent)) {
+      // Optional calls: a handle that only implements the streaming surface has
+      // no tools to list.
+      tools = await this.agent.listTools?.({ requestContext });
+      const defaults = await this.agent.getDefaultOptions?.({ requestContext });
+      toolsets = defaults?.toolsets;
+      try {
+        const memory = await this.agent.getMemory({ requestContext });
+        memoryTools = memory?.listTools?.(defaults?.memory?.options);
+      } catch {
+        // Best-effort, like the bridge's other memory reads. A durable agent
+        // resolves its memory without the request context, for example.
+        console.warn(
+          `[MastraAgent] Cannot check client tool names against the memory of agent ${this.agentId || "(unnamed)"}: its memory could not be read.`,
+        );
+      }
+    } else {
+      const details = await this.readRemoteAgentDetails(abortSignal);
+      tools = details?.tools;
+      toolsets = details?.defaultOptions?.toolsets;
+    }
+    return new Set(
+      [tools, memoryTools, ...Object.values(toolsets ?? {})].flatMap((group) =>
+        Object.keys(group ?? {}),
+      ),
+    );
+  }
+
+  /**
+   * A remote agent's details, read from its server within two seconds. For
+   * remote agents the check of client tool names is best effort, based on the
+   * tool list their server reports.
+   */
+  private async readRemoteAgentDetails(abortSignal: AbortSignal) {
+    const signal = AbortSignal.any([abortSignal, AbortSignal.timeout(2_000)]);
+    try {
+      signal.throwIfAborted();
+      // Raced as well as passed on: the client retries an aborted fetch, and a
+      // handle without `ClientOptions` never sees the signal.
+      return await Promise.race([
+        this.remoteAgentForRun(signal).details(),
+        new Promise<never>((_, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          });
+        }),
+      ]);
+    } catch (error) {
+      // A cancelled run must not go on to start the remote one.
+      if (abortSignal.aborted) throw error;
+      console.warn(
+        `[MastraAgent] Cannot check client tool names for remote agent ${this.agentId || "(unnamed)"}: its server tools could not be read.`,
+      );
+      return undefined;
+    }
   }
 
   /**
@@ -4563,12 +4949,15 @@ export class MastraAgent extends AbstractAgent {
     onClientTools?: (clientTools: Record<string, unknown>) => void,
   ): Promise<void> {
     const { onError, onRunFinished, ...chunkCallbacks } = callbacks;
-    const clientTools = this.buildClientTools(tools);
+    const clientTools = await this.buildClientTools(
+      tools,
+      requestContext,
+      abortSignal,
+    );
+    onClientTools?.(clientTools);
     // Names of the frontend tools — only these stream their args live (see
     // createChunkProcessor). Server tools (on the Mastra agent) are absent here.
-    const clientToolNames = new Set<string>(
-      tools.map((tool) => tool.name as string),
-    );
+    const clientToolNames = new Set<string>(Object.keys(clientTools));
     // Seed shared-state diffing from the state the client already holds (its
     // coagent state, minus the message list the bridge strips before syncing to
     // working memory). The first mid-run STATE_DELTA then patches from what the

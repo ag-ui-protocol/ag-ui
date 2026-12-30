@@ -5,7 +5,9 @@ import type {
   RunAgentParameters,
 } from "@ag-ui/client";
 import { EventType } from "@ag-ui/client";
+import type { RequestContext } from "@mastra/core/request-context";
 import { firstValueFrom, toArray } from "rxjs";
+import { expect } from "vitest";
 import { MastraAgent } from "../mastra";
 
 // --- Fakes ---
@@ -62,6 +64,56 @@ export class FakeMemory {
   }
 }
 
+/** The calls the stub agents' tests answer, each paused in whatever run they name. */
+const PAUSED_CALLS = [
+  "tc-1",
+  "tc-x",
+  "tc-approve",
+  "call-1",
+  "call-schedule",
+  "c2",
+  "suspended",
+  "deleg-e",
+  "deleg-e2",
+  "tc-A",
+  "tc-sched",
+];
+
+/**
+ * The Mastra instance of a stub agent: its store holds a paused run, as
+ * Mastra writes it, by default of makeInput()'s thread and the usual resource.
+ */
+export function mastraWithPausedRun({
+  thread = "thread-1",
+  resource = "resource-1",
+  requestContext = undefined as RequestContext | undefined,
+} = {}) {
+  const snapshot = {
+    status: "suspended",
+    requestContext: requestContext?.toJSON(),
+    resumeLabels: Object.fromEntries(
+      PAUSED_CALLS.map((id) => [id, { stepId: "executionWorkflow" }]),
+    ),
+    context: {
+      executionWorkflow: {
+        status: "suspended",
+        suspendPayload: {
+          __streamState: {
+            messageList: {
+              memoryInfo: { threadId: thread, resourceId: resource },
+            },
+          },
+        },
+      },
+    },
+  };
+  return {
+    getStorage: () => ({
+      getStore: async () => ({ loadWorkflowSnapshot: async () => snapshot }),
+    }),
+  };
+}
+
 export class FakeLocalAgent {
   memory: FakeMemory;
   streamChunks: any[];
@@ -108,6 +160,14 @@ export class FakeLocalAgent {
 
   async getMemory(_opts?: any) {
     return this.memory;
+  }
+
+  getMastraInstance() {
+    const streamed = this.lastResumeOpts ?? this.lastStreamOpts;
+    return mastraWithPausedRun({
+      ...streamed?.memory,
+      requestContext: streamed?.requestContext,
+    });
   }
 
   async stream(messages: any, opts?: any) {
@@ -228,6 +288,10 @@ export class FakeRemoteAgent {
     };
   }
 }
+
+/** Matches the interrupt id of a local pause: `id` plus its unique pause id. */
+export const pauseOf = (id: string) =>
+  expect.stringMatching(new RegExp(`^${id}::[0-9a-f-]{36}$`));
 
 export function makeInput(
   overrides: Partial<RunAgentInput> = {},
