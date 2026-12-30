@@ -327,26 +327,26 @@ public final class StatefulAgUiAgent: Sendable {
         let rawStream: AsyncThrowingStream<any AGUIEvent, Error>
         if let transport = agentTransport {
             // Test path: transport yields events directly
-            rawStream = Self.rejectingEventsAfterClose(transport.run(input: input))
+            rawStream = Self.rejectingLifecycleViolations(transport.run(input: input))
         } else {
             // Production path: httpAgent performs SSE over HTTP
             let events = try await httpAgent.run(input, endpoint: config.endpoint)
-            rawStream = Self.rejectingEventsAfterClose(events)
+            rawStream = Self.rejectingLifecycleViolations(events)
         }
         guard let manager = toolExecutionManager else { return rawStream }
         await toolResultCollector?.begin(runId: input.runId)
         return await manager.processEventStream(rawStream, threadId: input.threadId, runId: input.runId)
     }
 
-    private static func rejectingEventsAfterClose<S: AsyncSequence>(
+    private static func rejectingLifecycleViolations<S: AsyncSequence>(
         _ events: S
     ) -> AsyncThrowingStream<any AGUIEvent, Error> where S.Element == any AGUIEvent {
         AsyncThrowingStream { continuation in
             let task = Task {
-                var phase = RunPhase.open
+                var lifecycle = RunLifecycle()
                 do {
                     for try await event in events {
-                        try phase.advance(with: event)
+                        try lifecycle.advance(with: event)
                         continuation.yield(event)
                     }
                     continuation.finish()
@@ -780,21 +780,45 @@ private struct ToolCallDrafts {
     }
 }
 
-// MARK: - RunPhase
+// MARK: - RunLifecycle
 
-private enum RunPhase {
-    case open
-    case finished
-    case failed
+private struct RunLifecycle {
+    private enum Phase {
+        case open
+        case finished
+        case failed
+    }
+
+    private var phase = Phase.open
+    private var openMessageIds: Set<String> = []
+    private var openCallIds: Set<String> = []
 
     mutating func advance(with event: any AGUIEvent) throws {
-        switch (self, event) {
+        switch (phase, event) {
         case (_, is RunStartedEvent):
-            self = .open
+            self = RunLifecycle()
         case (.open, is RunErrorEvent), (.finished, is RunErrorEvent):
-            self = .failed
+            phase = .failed
         case (.open, is RunFinishedEvent):
-            self = .finished
+            guard openMessageIds.isEmpty else {
+                throw AGUIProtocolError(
+                    message: "Cannot send 'RUN_FINISHED' while messages are still active"
+                )
+            }
+            guard openCallIds.isEmpty else {
+                throw AGUIProtocolError(
+                    message: "Cannot send 'RUN_FINISHED' while tool calls are still active"
+                )
+            }
+            phase = .finished
+        case (.open, let start as TextMessageStartEvent):
+            openMessageIds.insert(start.messageId)
+        case (.open, let end as TextMessageEndEvent):
+            openMessageIds.remove(end.messageId)
+        case (.open, let start as ToolCallStartEvent):
+            openCallIds.insert(start.toolCallId)
+        case (.open, let end as ToolCallEndEvent):
+            openCallIds.remove(end.toolCallId)
         case (.open, _):
             break
         case (.finished, _), (.failed, _):

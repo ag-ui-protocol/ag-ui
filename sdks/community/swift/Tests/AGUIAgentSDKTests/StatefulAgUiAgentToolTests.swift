@@ -772,25 +772,54 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual((history.last as? ToolMessage)?.toolCallId, "c1")
     }
 
-    func test_runEndingWithAnUnfinishedCall_doesNotRecordIt() async throws {
-        // Given: c0 completes, c1 never gets TOOL_CALL_END before the run finishes
+    func test_unfinishedCallAtRunFinished_rejectsStreamAndKeepsCompletedSibling() async throws {
         let events = toolCall("c0", "barChart", args: chartArgs) + [
             ToolCallStartEvent(toolCallId: "c1", toolCallName: "barChart"),
             ToolCallArgsEvent(toolCallId: "c1", delta: "{"),
         ]
-        let (agent, _) = try await makeAgent(
-            scripts: [run("r1", events)],
-            configure: { $0.toolResultMode = .recordOnly }
-        )
+        let tool = RecordingChartTool()
+        let (agent, transport) = try await makeAgent(scripts: [run("r1", events), run("r2", [])], tool: tool)
 
-        // When
-        try await drain(agent.chat(message: "Charts", threadId: "t1"))
+        do {
+            try await drain(agent.chat(message: "Charts", threadId: "t1"))
+            XCTFail("Expected an open tool call to invalidate RUN_FINISHED")
+        } catch is AGUIProtocolError {}
 
+        let inputs = await transport.inputs
+        XCTAssertEqual(inputs.count, 1)
+        let executed = await tool.receivedArguments
+        XCTAssertEqual(executed, [chartArgs])
         // Then: c0 and its result are recorded, c1 is not
         let history = await agent.history(for: "t1")
         XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool])
         let callIds = history.flatMap { ($0 as? AssistantMessage)?.toolCalls?.map(\.id) ?? [] }
         XCTAssertEqual(callIds, ["c0"])
+    }
+
+    func test_openTextAtRunFinished_rejectsStreamAndKeepsHistory() async throws {
+        let open: [any AGUIEvent] = [
+            TextMessageStartEvent(messageId: "a2"),
+            TextMessageContentEvent(messageId: "a2", delta: "Hello"),
+        ]
+        let reopened = text("a2", "Hello") + [TextMessageStartEvent(messageId: "a2")]
+        for unfinished in [open, reopened] {
+            let tool = RecordingChartTool()
+            let events = toolCall("c1", "barChart", args: chartArgs, parent: "a1") + unfinished
+            let (agent, transport) = try await makeAgent(scripts: [run("r1", events), run("r2", [])], tool: tool)
+
+            do {
+                try await drain(agent.chat(message: "Chart", threadId: "t1"))
+                XCTFail("Expected an open text message to invalidate RUN_FINISHED")
+            } catch is AGUIProtocolError {}
+
+            let inputs = await transport.inputs
+            XCTAssertEqual(inputs.count, 1)
+            let executed = await tool.receivedArguments
+            XCTAssertEqual(executed, [chartArgs])
+            let history = await agent.history(for: "t1")
+            XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool, .assistant])
+            XCTAssertEqual((history.last as? AssistantMessage)?.content, "Hello")
+        }
     }
 
     // MARK: - Follow-up state
@@ -1040,8 +1069,10 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
             + [ToolCallStartEvent(toolCallId: "c1", toolCallName: "barChart", parentMessageId: "a1")]
         let (agent, transport) = try await makeAgent(scripts: [run("r1", events), run("r2", [])], tool: tool)
 
-        // When
-        try await drain(agent.chat(message: "Chart", threadId: "t1"))
+        do {
+            try await drain(agent.chat(message: "Chart", threadId: "t1"))
+            XCTFail("Expected an open, reopened call to invalidate RUN_FINISHED")
+        } catch is AGUIProtocolError {}
 
         // Then: no unanswered call is left in the history
         let executed = await tool.receivedArguments
