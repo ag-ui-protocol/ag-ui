@@ -165,12 +165,15 @@ CREW_AGENT_LIFECYCLE_TYPES = frozenset({
 
 # crewai ``ToolUsage*`` event ``type`` strings, fired when an Agent/Crew runs a
 # backend tool server-side (vs a frontend action streamed via copilotkit_stream).
-# We surface only ``finished`` (success, or a terminal failure whose error text
-# lands in ``output``). The error events are crewai's per-attempt retry signals
-# (up to 3 tries before any tool runs), so surfacing them would render phantom
-# cards and, once recorded into MESSAGES_SNAPSHOT, poison history. ``started`` is
-# parked only so it is "recognized" (never RAW-mirrored) and then dropped. This
-# mirrors LangGraph's OnToolEnd/OnToolError, which emits nothing on tool error.
+# ``started`` opens the call (START/ARGS/END) so the client can render a running
+# tool; ``finished`` (success, or a terminal failure whose error text lands in
+# ``output``) closes it with a RESULT under the SAME ``tool_call_id``, paired
+# through ``started_event_id`` (crewai's event bus stamps the finished event
+# with the started event's ``event_id``; see #3589). The error events are
+# crewai's per-attempt retry signals (up to 3 tries before any tool runs), so
+# surfacing them would render phantom cards and, once recorded into
+# MESSAGES_SNAPSHOT, poison history; they stay dropped. This mirrors LangGraph's
+# OnToolEnd/OnToolError, which emits nothing on tool error.
 _TOOL_USAGE_STARTED = "tool_usage_started"
 _TOOL_USAGE_FINISHED = "tool_usage_finished"
 
@@ -616,6 +619,13 @@ class StreamFrameTranslator:
         # we stash each surfaced call+result pair and merge it into the snapshot
         # or the streamed tool card is wiped at method-finish.
         self._backend_tool_messages: list[Any] = []
+        # Calls opened by ``tool_usage_started`` and not yet closed by their
+        # ``tool_usage_finished``: keyed by the started event's ``event_id``
+        # (``started_event_id`` on the finished event), holding the ids the
+        # RESULT and the snapshot pair must reuse. One instance per run, so a
+        # call whose finish never arrives (run error/cancel mid-tool) simply
+        # stays open for the rest of this run and is discarded with it.
+        self._pending_backend_tools: dict[str, dict[str, str]] = {}
 
     # -- public API --------------------------------------------------------
 
@@ -691,6 +701,7 @@ class StreamFrameTranslator:
             _AGENT_STARTED,
             _AGENT_COMPLETED,
             _AGENT_ERROR,
+            _TOOL_USAGE_STARTED,
             _TOOL_USAGE_FINISHED,
             EventType.TOOL_CALL_RESULT,
         }
@@ -888,16 +899,27 @@ class StreamFrameTranslator:
                 )
             ]
 
-        # Backend tool execution: surface the call + result so the client can
-        # render it. Only ``finished`` (crewai's terminal event, whose ``output``
-        # carries the result or a terminal error string). ``started`` is dropped
-        # (it is parked only so it counts as "recognized" and is never
-        # RAW-mirrored). MCP tools also emit ToolUsage but have their own seam
-        # above, so skip them here to avoid a duplicate card.
+        # Backend tool execution: surface the call so the client can render a
+        # running tool, then its result. ``started`` opens the call (START/ARGS/
+        # END) and ``finished`` (crewai's terminal event, whose ``output``
+        # carries the result or a terminal error string) closes it with just a
+        # RESULT under the SAME ``tool_call_id``, paired through
+        # ``started_event_id`` (#3589). A ``finished`` with no matching
+        # ``started`` (translator attached mid-run, or a caller that never saw
+        # the start) falls back to the atomic path and emits the whole
+        # call+result together. MCP tools also emit ToolUsage but have their
+        # own seam above, so skip them here to avoid a duplicate card. The
+        # per-attempt error events stay dropped: crewai emits them as retry
+        # signals before any tool runs, so surfacing them would render phantom
+        # cards.
+        if event_type == _TOOL_USAGE_STARTED:
+            if getattr(event, "tool_class", None) in _MCP_TOOL_CLASS_NAMES:
+                return []
+            return self._backend_tool_started_events(event)
         if event_type == _TOOL_USAGE_FINISHED:
             if getattr(event, "tool_class", None) in _MCP_TOOL_CLASS_NAMES:
                 return []
-            return self._backend_tool_events(event)
+            return self._backend_tool_finished_events(event)
 
         # crewai native llm / messages / lifecycle events and internal events
         # are intentionally dropped to keep the wire output identical to the
@@ -1298,19 +1320,100 @@ class StreamFrameTranslator:
 
     # -- backend tool execution -------------------------------------------
 
+    @staticmethod
+    def _backend_tool_pending_key(event: Any, tool_name: str, args_json: str) -> str:
+        """Pending-call lookup key for a ``tool_usage_started`` event.
+
+        Prefer the event's own ``event_id`` (crewai generates one per event, so
+        two concurrent calls of the same tool with identical args still get
+        distinct keys). Fall back to ``(name, args)`` only when the event
+        carries no id at all.
+        """
+        event_id = getattr(event, "event_id", None)
+        if event_id:
+            return f"event:{event_id}"
+        return f"args:{tool_name}\n{args_json}"
+
+    def _backend_tool_started_events(self, event: Any) -> list[Any]:
+        """Open a backend tool call on ``tool_usage_started``.
+
+        Emits START/ARGS/END immediately (the name and args are known up
+        front) so the client can render a running tool while the tool body
+        runs, and stashes the ids under the started event's ``event_id`` so
+        the matching ``finished`` can close the SAME call with a RESULT.
+        """
+        tool_name = getattr(event, "tool_name", None) or "tool"
+        args_json = self._tool_args_to_json(getattr(event, "tool_args", None))
+        tool_call_id = uuid.uuid4().hex
+        assistant_message_id = uuid.uuid4().hex
+        self._pending_backend_tools[
+            self._backend_tool_pending_key(event, tool_name, args_json)
+        ] = {
+            "tool_call_id": tool_call_id,
+            "assistant_message_id": assistant_message_id,
+            "tool_name": tool_name,
+            "args_json": args_json,
+        }
+        return self._backend_tool_open_events(
+            tool_call_id, tool_name, args_json,
+            parent_message_id=assistant_message_id,
+        )
+
+    def _backend_tool_finished_events(self, event: Any) -> list[Any]:
+        """Close a backend tool call on ``tool_usage_finished``.
+
+        When a matching ``started`` opened the call, emit only the RESULT
+        under the same ``tool_call_id`` and record the snapshot pair under
+        the same ids (the opened call's name/args, so the snapshot matches
+        the streamed START/ARGS). Otherwise (no matching start) emit the
+        whole call+result atomically, as before. A ``started_event_id`` that
+        matches nothing is NOT retried against (name, args): that would risk
+        closing a concurrent identical call with the wrong result.
+        """
+        tool_name = getattr(event, "tool_name", None) or "tool"
+        args_json = self._tool_args_to_json(getattr(event, "tool_args", None))
+        started_event_id = getattr(event, "started_event_id", None)
+        pending = None
+        if started_event_id:
+            pending = self._pending_backend_tools.pop(
+                f"event:{started_event_id}", None
+            )
+        else:
+            pending = self._pending_backend_tools.pop(
+                f"args:{tool_name}\n{args_json}", None
+            )
+        if pending is None:
+            return self._backend_tool_events(event)
+        content = self._stringify_tool_output(getattr(event, "output", None))
+        result_message_id = uuid.uuid4().hex
+        tool_call_id = pending["tool_call_id"]
+        self._record_backend_tool_messages(
+            assistant_message_id=pending["assistant_message_id"],
+            tool_call_id=tool_call_id,
+            tool_name=pending["tool_name"],
+            args_json=pending["args_json"],
+            result_message_id=result_message_id,
+            content=content,
+        )
+        return [
+            ToolCallResultEvent(
+                type=EventType.TOOL_CALL_RESULT,
+                message_id=result_message_id,
+                tool_call_id=tool_call_id,
+                content=content,
+                role="tool",
+            )
+        ]
+
     def _backend_tool_events(self, event: Any) -> list[Any]:
         """Surface one completed backend tool call + its result, atomically.
 
-        crewai reports a completed backend tool via one ``finished`` event
-        carrying the name, args, and output (a terminal failure lands its error
-        text in ``output``). We emit discrete START/ARGS/END/RESULT (like the MCP
-        path: the call is not streamed and the full args are known up front)
-        under a synthesized ``tool_call_id`` shared by every event and the
-        snapshot pair. ``parent_message_id`` on START ties the call to the
-        assistant message the snapshot pair re-supplies under the SAME id, so the
-        client keys the streamed and snapshot copies identically (no remount at
-        method-finish). The snapshot pair keeps the card alive past the
-        authoritative method-finish MESSAGES_SNAPSHOT.
+        Fallback for a ``finished`` with no matching ``started`` (the
+        translator attached mid-run, or a caller that never saw the start):
+        the whole call+result is emitted together, as before the split
+        started/finished path (#3589). When a matching ``started`` did open
+        the call, ``_backend_tool_finished_events`` closes it instead and
+        this method is not reached.
         """
         tool_name = getattr(event, "tool_name", None) or "tool"
         args_json = self._tool_args_to_json(getattr(event, "tool_args", None))
