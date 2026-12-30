@@ -422,6 +422,29 @@ const PAUSE_ID_KEY = "ag-ui:pauseId";
 const PAUSE_ID_SUFFIX =
   /^([^]+)::([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
 
+/** The thread and resource a snapshot names, when they can be read. */
+type StoredOwner = { threadId?: string; resourceId?: string } | undefined;
+
+/** Where each type of agent stores a paused run, and the run's owner in it. */
+const PAUSED_RUN_SNAPSHOTS: ReadonlyArray<{
+  workflowName: string;
+  ownerOf: (context: Record<string, any>) => StoredOwner;
+}> = [
+  {
+    workflowName: "agentic-loop",
+    ownerOf: (context) =>
+      Object.values(context).find(
+        (step) =>
+          step?.status === "suspended" && step.suspendPayload?.__streamState,
+      )?.suspendPayload.__streamState.messageList?.memoryInfo,
+  },
+  {
+    // A durable agent. Its owner is part of the workflow's input.
+    workflowName: "durable-agentic-loop",
+    ownerOf: (context) => context.input?.messageListState?.memoryInfo,
+  },
+];
+
 /**
  * The runs being resumed in this process, per Mastra storage. A run maps to
  * null while it is resumed, then for a moment to the pause that was answered,
@@ -2318,7 +2341,7 @@ export class MastraAgent extends AbstractAgent {
     waitMs: number,
   ): Promise<PauseState> {
     const { snapshotRunId: runId, toolCallId, pauseId } = directive;
-    const isOwner = (stored?: { threadId?: string; resourceId?: string }) =>
+    const isOwner = (stored: StoredOwner) =>
       stored?.threadId === owner.threadId &&
       stored.resourceId === owner.resourceId;
 
@@ -2338,26 +2361,21 @@ export class MastraAgent extends AbstractAgent {
     // Mastra may write the snapshot shortly after the paused stream ended.
     const deadline = Date.now() + waitMs;
     while (!signal.aborted) {
-      const snapshot = await workflows.loadWorkflowSnapshot({
-        workflowName: "agentic-loop",
-        runId,
-      });
-      if (
-        snapshot?.status === "suspended" &&
-        snapshot.requestContext?.[PAUSE_ID_KEY] === pauseId &&
-        Object.hasOwn(snapshot.resumeLabels ?? {}, toolCallId)
-      ) {
-        const paused = Object.values(snapshot.context ?? {}).find(
-          (step) =>
-            step?.status === "suspended" && step.suspendPayload?.__streamState,
-        );
-        return isOwner(
-          paused?.suspendPayload.__streamState.messageList?.memoryInfo,
-        )
-          ? "pending"
-          : "other";
+      let state: PauseState = "none";
+      for (const { workflowName, ownerOf } of PAUSED_RUN_SNAPSHOTS) {
+        const snapshot = await workflows.loadWorkflowSnapshot({
+          workflowName,
+          runId,
+        });
+        if (snapshot?.status !== "suspended") continue;
+        state = "other";
+        if (
+          snapshot.requestContext?.[PAUSE_ID_KEY] === pauseId &&
+          Object.hasOwn(snapshot.resumeLabels ?? {}, toolCallId)
+        ) {
+          return isOwner(ownerOf(snapshot.context ?? {})) ? "pending" : "other";
+        }
       }
-      const state = snapshot?.status === "suspended" ? "other" : "none";
       // A declined suspend resumes nothing, so it needs no wait for a snapshot.
       const declined = directive.declined && !directive.approval;
       if (Date.now() >= deadline || (declined && state === "none")) {
