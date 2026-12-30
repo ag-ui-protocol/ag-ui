@@ -77,7 +77,7 @@ public final class StatefulAgUiAgent: Sendable {
     private let stateManager: StateManager
 
     /// Optional tool execution manager. Created when `config.toolRegistry` is set.
-    private let toolExecutionManager: ToolExecutionManager?
+    let toolExecutionManager: ToolExecutionManager?
 
     /// Collects the results of client-side tools per run. Set together with `toolExecutionManager`.
     let toolResultCollector: ToolResultCollector?
@@ -366,7 +366,7 @@ public final class StatefulAgUiAgent: Sendable {
     ///
     /// `generation` is the thread's clear generation when the conversation started: once the
     /// thread is cleared, nothing more is recorded in it and no follow-up run is sent.
-    private func runConversation(
+    func runConversation(
         firstInput: RunAgentInput,
         firstStream: AsyncThrowingStream<any AGUIEvent, Error>,
         threadId: String,
@@ -386,28 +386,23 @@ public final class StatefulAgUiAgent: Sendable {
                     var state = state
                     var followUpRuns = 0
                     while true {
-                        let outcome: RunOutcome
-                        do {
-                            outcome = try await self.trackRun(
-                                stream: stream, threadId: threadId, generation: generation,
-                                state: state, copyBudgets: &budgets, continuation: continuation
-                            )
-                        } catch {
-                            // Keep the results of tools that completed, stop collecting this
-                            // run, and report the stream's own error.
-                            _ = await self.recordToolResults(runId: input.runId, threadId: threadId, generation: generation)
-                            throw error
-                        }
+                        let outcome = await self.trackRun(
+                            stream: stream, threadId: threadId, generation: generation,
+                            state: state, copyBudgets: &budgets, continuation: continuation
+                        )
                         state = outcome.state
                         if Task.isCancelled {
                             await self.settleCancelledRun(
                                 runId: input.runId, callIds: outcome.callIds, threadId: threadId, generation: generation
                             )
+                            if let failure = outcome.failure { throw failure }
                             break
                         }
                         let answeredCalls = await self.recordToolResults(
                             runId: input.runId, threadId: threadId, generation: generation
                         )
+                        // The results of tools that completed are kept; report the stream's own error.
+                        if let failure = outcome.failure { throw failure }
                         // Only a run that finished successfully, in a thread not cleared since, is continued.
                         guard !answeredCalls.isEmpty,
                               outcome.canFollowUp,
@@ -456,7 +451,7 @@ public final class StatefulAgUiAgent: Sendable {
     ///   - state: The state the run was sent with.
     ///   - copyBudgets: The copy budgets of the `sendMessage` call this run belongs to.
     /// - Returns: The run's outcome: `state` updated by its `STATE_SNAPSHOT` and `STATE_DELTA`
-    ///   events, and whether its last run finished successfully.
+    ///   events, whether its last run finished successfully, and the error its stream failed with.
     private func trackRun(
         stream: AsyncThrowingStream<any AGUIEvent, Error>,
         threadId: String,
@@ -464,7 +459,7 @@ public final class StatefulAgUiAgent: Sendable {
         state: State,
         copyBudgets: inout CopyBudgets,
         continuation: AsyncThrowingStream<any AGUIEvent, Error>.Continuation
-    ) async throws -> RunOutcome {
+    ) async -> RunOutcome {
         var runState = state
         // True only after RUN_FINISHED with outcome `.success` or none (older servers), and
         // reset by RUN_STARTED: RUN_ERROR, `.cancelled`, `.interrupt` or a stream that ends
@@ -478,6 +473,7 @@ public final class StatefulAgUiAgent: Sendable {
         // The assistant message that tool calls without a parent (or open text) join.
         var callsMessageId: String?
         let patchApplicator = PatchApplicator()
+        var failure: (any Error)?
 
         var events = stream.makeAsyncIterator()
         while true {
@@ -485,14 +481,10 @@ public final class StatefulAgUiAgent: Sendable {
             do {
                 next = try await events.next()
             } catch {
-                // The run failed: still record its text and complete calls (their results are
-                // recorded by the caller), then rethrow. A call whose arguments were cut off
-                // is left out: it never ran, and its partial arguments would be sent again.
-                if let text = textMessage {
-                    await historyManager.record(text, to: threadId, generation: generation)
-                }
-                await closeCalls(&calls, threadId: threadId, generation: generation)
-                throw error
+                // The run failed: its text and complete calls are still recorded below, and their
+                // results by the caller, which then rethrows.
+                failure = error
+                break
             }
             guard let event = next else { break }
 
@@ -630,7 +622,7 @@ public final class StatefulAgUiAgent: Sendable {
         }
         let callIds = calls.ids
         await closeCalls(&calls, threadId: threadId, generation: generation)
-        return RunOutcome(state: runState, canFollowUp: canFollowUp, callIds: callIds)
+        return RunOutcome(state: runState, canFollowUp: canFollowUp, callIds: callIds, failure: failure)
     }
 
     /// Records a run's remaining complete calls and forgets its drafts. A call that was recorded,
@@ -850,6 +842,7 @@ private struct RunOutcome {
     let canFollowUp: Bool
     /// The calls the run made.
     let callIds: [String]
+    let failure: (any Error)?
 }
 
 // MARK: - CopyBudgets

@@ -57,6 +57,24 @@ private struct FailingTransport: AgentTransport {
     }
 }
 
+private actor FailsWhenCancelled {
+    private var events: [any AGUIEvent]
+    private(set) var isWaiting = false
+
+    init(_ events: [any AGUIEvent]) {
+        self.events = events
+    }
+
+    func next() async throws -> (any AGUIEvent)? {
+        guard events.isEmpty else { return events.removeFirst() }
+        isWaiting = true
+        while !Task.isCancelled {
+            await Task.yield()
+        }
+        throw StreamFailure()
+    }
+}
+
 /// Holds the agent under test, for test doubles created before it.
 private actor AgentBox {
     var agent: StatefulAgUiAgent?
@@ -155,12 +173,14 @@ private actor RecordingChartTool: ToolExecutor {
 private actor HeldChartTool: ToolExecutor {
     let tool = Tool(name: "barChart", description: "Shows a bar chart", parameters: Data("{}".utf8))
     private var isReleased = false
+    private(set) var isRunning = false
 
     func release() {
         isReleased = true
     }
 
     func execute(context _: ToolExecutionContext) async throws -> ToolExecutionResult {
+        isRunning = true
         for _ in 0 ..< 5000 where !isReleased {
             try await Task.sleep(nanoseconds: 1_000_000)
         }
@@ -1172,6 +1192,48 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual(history.map(\.id).dropFirst(), ["a2"])
         let executed = await tool.receivedArguments
         XCTAssertEqual(executed, [])
+    }
+
+    func test_streamFailureDuringCancel_keepsTheRunningToolsResult() async throws {
+        let chart = HeldChartTool()
+        let registry = DefaultToolRegistry()
+        try await registry.register(executor: chart)
+        let (agent, _) = try await makeAgent(scripts: [[]], configure: { $0.toolRegistry = registry })
+        let events = run("r1", toolCall("c1", "barChart", args: chartArgs, parent: "a1"))
+        await agent.toolResultCollector?.begin(runId: "r1")
+        let toolRun = try await XCTUnwrap(agent.toolExecutionManager).processEventStream(
+            AsyncStream { continuation in
+                events.forEach { continuation.yield($0) }
+                continuation.finish()
+            },
+            threadId: "t1", runId: "r1"
+        )
+        let running = Task { for try await _ in toolRun {} }
+        let source = FailsWhenCancelled(events)
+        let stream = try agent.runConversation(
+            firstInput: RunAgentInput.builder().threadId("t1").runId("r1").build(),
+            firstStream: AsyncThrowingStream { try await source.next() },
+            threadId: "t1", generation: 0, state: Data("{}".utf8)
+        )
+        let reading = Task { for try await _ in stream {} }
+        for _ in 0 ..< 2000 {
+            if await source.isWaiting, await chart.isRunning { break }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+
+        reading.cancel()
+        for _ in 0 ..< 200 where await agent.toolResultCollector?.isEmpty == false {
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        await chart.release()
+        try await running.value
+        for _ in 0 ..< 1000 where await agent.toolResultCollector?.isEmpty == false {
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.role), [.assistant, .tool])
+        XCTAssertEqual((history.last as? ToolMessage)?.content, "drawn")
     }
 
     func test_cancelWhileToolsRun_recordsEachResult_andDropsCallsThatNeverStarted() async throws {
