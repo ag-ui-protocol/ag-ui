@@ -4,8 +4,10 @@ import {
   type AbstractAgent,
   type BaseEvent,
   type Message,
+  type MessagesSnapshotEvent,
   type RunAgentInput,
   type RunFinishedEvent,
+  type RunStartedEvent,
   type Tool,
   type ToolCall,
   type ToolCallArgsEvent,
@@ -159,7 +161,11 @@ function makeUniqueToolName(
 function getOpenToolCalls(messages: Message[]): ToolCall[] {
   const allToolCalls: ToolCall[] = [];
   for (const message of messages) {
-    if (message.role === "assistant" && "toolCalls" in message && message.toolCalls) {
+    if (
+      message.role === "assistant" &&
+      "toolCalls" in message &&
+      message.toolCalls
+    ) {
       allToolCalls.push(...message.toolCalls);
     }
   }
@@ -170,11 +176,6 @@ function getOpenToolCalls(messages: Message[]): ToolCall[] {
     }
   }
   return allToolCalls.filter((tc) => !resolvedIds.has(tc.id));
-}
-
-/** Whether a call carries arguments other than `{}`. */
-function hasArguments(call: ToolCall): boolean {
-  return !["", "{}"].includes(call.function.arguments.replace(/\s/g, ""));
 }
 
 /** Whether a run ended successfully; an omitted outcome means success. */
@@ -193,12 +194,16 @@ class IssuedCalls {
   /** Calls whose run didn't succeed, unless a later run issued them again. */
   private readonly withdrawn = new Set<string>();
   private readonly currentRun = new Set<string>();
-  // The rest holds over all streams.
-  private readonly started = new Map<string, ToolCall>();
-  private readonly restarted = new Set<string>();
+  // The rest holds over all streams and only grows.
   private readonly answered = new Set<string>();
+  /** Ids seen with arguments, or under another name than the first one. */
+  private readonly needArguments = new Set<string>();
+  private readonly firstNames = new Map<string, string>();
 
-  beginStream(): void {
+  /** @param messages The messages the stream starts with. */
+  beginStream(messages: Message[]): void {
+    this.calls.forEach((call) => this.see(call));
+    this.seeAll(messages);
     this.calls.clear();
     this.withdrawn.clear();
     this.currentRun.clear();
@@ -207,17 +212,16 @@ class IssuedCalls {
   /** Chunk events arrive here already expanded to START / ARGS / END. */
   record(event: BaseEvent): void {
     if (event.type === EventType.TOOL_CALL_START) {
-      const { toolCallId: id, toolCallName: name } = event as ToolCallStartEvent;
-      const earlier = this.started.get(id);
-      if (earlier && (hasArguments(earlier) || earlier.function.name !== name)) {
-        this.restarted.add(id);
-      }
+      const { toolCallId: id, toolCallName: name } =
+        event as ToolCallStartEvent;
+      const replaced = this.calls.get(id);
+      if (replaced) this.see(replaced);
       const call: ToolCall = {
         id,
         type: "function",
         function: { name, arguments: "" },
       };
-      this.started.set(id, call);
+      this.see(call);
       this.calls.set(id, call);
       this.currentRun.add(id);
       this.withdrawn.delete(id);
@@ -232,6 +236,28 @@ class IssuedCalls {
     } else if (event.type === EventType.RUN_STARTED) {
       // Whatever is left belongs to a run that never finished.
       this.endRun(false);
+      this.seeAll((event as RunStartedEvent).input?.messages ?? []);
+    } else if (event.type === EventType.MESSAGES_SNAPSHOT) {
+      this.seeAll((event as MessagesSnapshotEvent).messages);
+    }
+  }
+
+  private seeAll(messages: Message[]): void {
+    for (const message of messages) {
+      if (message.role !== "assistant") continue;
+      message.toolCalls?.forEach((call) => this.see(call));
+    }
+  }
+
+  /**
+   * Every call passes here, wherever it appears. A streamed one passes when it
+   * starts and, with its arguments, when a new START or stream replaces it.
+   */
+  private see({ id, function: { name, arguments: args } }: ToolCall): void {
+    const firstName = this.firstNames.get(id) ?? name;
+    this.firstNames.set(id, firstName);
+    if (name !== firstName || !["", "{}"].includes(args.replace(/\s/g, ""))) {
+      this.needArguments.add(id);
     }
   }
 
@@ -247,26 +273,15 @@ class IssuedCalls {
     return [...this.calls.values()].filter(({ id }) => !this.withdrawn.has(id));
   }
 
-  /** Whether the call was started before with arguments or another name. */
-  wasRestarted(id: string): boolean {
-    return this.restarted.has(id);
+  /** Whether the call was started without the arguments it is known to have. */
+  lacksArguments({ id, function: fn }: ToolCall): boolean {
+    return fn.arguments === "" && this.needArguments.has(id);
   }
 
   /** Whether a result was streamed, even if a snapshot dropped it since. */
   wasAnswered(id: string): boolean {
     return this.answered.has(id);
   }
-}
-
-/** Whether `messages` hold a call with this id and arguments other than `{}`. */
-function hasArgumentsFor(id: string, messages: Message[]): boolean {
-  return messages.some(
-    (message) =>
-      message.role === "assistant" &&
-      message.toolCalls?.some(
-        (tc) => tc.id === id && hasArguments(tc),
-      ),
-  );
 }
 
 /**
@@ -417,7 +432,7 @@ export class MCPMiddleware extends Middleware {
         let latestMessages: Message[] = runInput.messages;
         let errored = false;
         let bufferedRunFinished: BaseEvent | null = null;
-        issued.beginStream();
+        issued.beginStream(runInput.messages);
 
         activeSub = this.runNextWithState(runInput, next).subscribe({
           next: ({ event, messages }) => {
@@ -485,7 +500,10 @@ export class MCPMiddleware extends Middleware {
         // an earlier call again without its arguments. Such a call is the
         // remembered one, if `usable` has it. The arguments in the message
         // history or of an earlier start are never used.
-        const resolveIssued = (calls: ToolCall[], usable: ToolCall[]): ToolCall[] =>
+        const resolveIssued = (
+          calls: ToolCall[],
+          usable: ToolCall[],
+        ): ToolCall[] =>
           calls.filter(isOurs).flatMap((tc) => {
             const earlier = remembered.find(({ call }) => call.id === tc.id);
             const renamed =
@@ -494,13 +512,7 @@ export class MCPMiddleware extends Middleware {
               if (tc.function.arguments !== "") return [tc];
               const call = usable.find(({ id }) => id === tc.id);
               if (call) return [call];
-              if (
-                !earlier &&
-                !issued.wasRestarted(tc.id) &&
-                !hasArgumentsFor(tc.id, runInput.messages)
-              ) {
-                return [tc];
-              }
+              if (!earlier && !issued.lacksArguments(tc)) return [tc];
             }
             console.warn(
               `[MCPMiddleware] Leaving tool call ${tc.id} (${tc.function.name}) open: ` +
@@ -514,7 +526,8 @@ export class MCPMiddleware extends Middleware {
         // success) hands its open calls to us. After an interrupt they wait
         // for the user's answer; a cancelled or cut-off run executes nothing.
         if (!bufferedRunFinished || !isSuccess(bufferedRunFinished)) {
-          const outcome = (bufferedRunFinished as RunFinishedEvent | null)?.outcome;
+          const outcome = (bufferedRunFinished as RunFinishedEvent | null)
+            ?.outcome;
           if (outcome?.type === "interrupt") {
             this.interruptedCalls.remember(
               runInput.threadId,
@@ -647,7 +660,10 @@ export class MCPMiddleware extends Middleware {
             resolved.map((r) => [r.tool.name, r]),
           );
           runOnce(
-            { ...input, tools: [...input.tools, ...resolved.map((r) => r.tool)] },
+            {
+              ...input,
+              tools: [...input.tools, ...resolved.map((r) => r.tool)],
+            },
             toolMap,
             false,
           );
@@ -723,9 +739,13 @@ export class MCPMiddleware extends Middleware {
         let pages = 0;
         do {
           if (++pages > MAX_TOOL_LIST_PAGES) {
-            throw new Error(`tools/list returned more than ${MAX_TOOL_LIST_PAGES} pages`);
+            throw new Error(
+              `tools/list returned more than ${MAX_TOOL_LIST_PAGES} pages`,
+            );
           }
-          const page = await client.listTools(cursor === undefined ? undefined : { cursor });
+          const page = await client.listTools(
+            cursor === undefined ? undefined : { cursor },
+          );
           for (const mcpTool of page.tools) {
             serverTools.push({ mcpTool, serverConfig, serverId });
           }

@@ -566,7 +566,8 @@ describe("MCPMiddleware — a call started again without arguments", () => {
     agent.threadId = first.threadId;
     const messages = structuredClone(first.messages);
     for (const message of messages) {
-      if (message.role !== "assistant" || historyArguments === undefined) continue;
+      if (message.role !== "assistant" || historyArguments === undefined)
+        continue;
       for (const call of message.toolCalls ?? []) {
         call.function.arguments = historyArguments;
       }
@@ -612,36 +613,39 @@ describe("MCPMiddleware — a call started again without arguments", () => {
       { approved: false, historyArguments: "{}" },
     ],
     ["it names another tool", "mcp__s__refund", {}],
-  ])("leaves the call open with one warning when %s", async (name, tool, options) => {
-    const warnings: string[] = [];
-    const warn = vi
-      .spyOn(console, "warn")
-      .mockImplementation((message) => void warnings.push(String(message)));
+  ])(
+    "leaves the call open with one warning when %s",
+    async (name, tool, options) => {
+      const warnings: string[] = [];
+      const warn = vi
+        .spyOn(console, "warn")
+        .mockImplementation((message) => void warnings.push(String(message)));
 
-    try {
-      await resumeWith(
-        [
-          (input) => [...start(tool), finished(input)],
-          (input) => [...text, finished(input)],
-        ],
-        {
-          ...options,
-          ...(name === "it is remembered nowhere" && {
-            resumedBy: createMiddleware(),
-          }),
-        },
-      );
-    } finally {
-      warn.mockRestore();
-    }
+      try {
+        await resumeWith(
+          [
+            (input) => [...start(tool), finished(input)],
+            (input) => [...text, finished(input)],
+          ],
+          {
+            ...options,
+            ...(name === "it is remembered nowhere" && {
+              resumedBy: createMiddleware(),
+            }),
+          },
+        );
+      } finally {
+        warn.mockRestore();
+      }
 
-    const ours = warnings.filter((w) => w.startsWith("[MCPMiddleware]"));
-    expect({ executions, warnings: ours.length }).toEqual({
-      executions: 0,
-      warnings: 1,
-    });
-    expect(ours[0]).not.toContain("amount");
-  });
+      const ours = warnings.filter((w) => w.startsWith("[MCPMiddleware]"));
+      expect({ executions, warnings: ours.length }).toEqual({
+        executions: 0,
+        warnings: 1,
+      });
+      expect(ours[0]).not.toContain("amount");
+    },
+  );
 
   it("keeps the arguments when the call is started again and needs a second approval", async () => {
     const agent = await resumeWith([
@@ -681,7 +685,10 @@ describe("MCPMiddleware — a call started again without arguments", () => {
 // Straight through `run()`: `runAgent()` refuses a second RUN_STARTED here,
 // because the middleware holds back the RUN_FINISHED before it.
 describe("MCPMiddleware — several runs in one stream", () => {
-  const call = (args?: string, toolCallName = "mcp__s__transfer"): BaseEvent[] => [
+  const call = (
+    args?: string,
+    toolCallName = "mcp__s__transfer",
+  ): BaseEvent[] => [
     { type: EventType.TOOL_CALL_START, toolCallId: "c1", toolCallName },
     ...(args === undefined
       ? []
@@ -738,30 +745,6 @@ describe("MCPMiddleware — several runs in one stream", () => {
       [...original, interrupted, nextRun, success],
       [],
       0,
-    ],
-    [
-      "leaves it open when the later run starts it without arguments",
-      [...original, interrupted, nextRun, ...call(), success],
-      [],
-      1,
-    ],
-    [
-      "leaves the call of a successful run open when a later run starts it without arguments",
-      [...original, success, nextRun, ...call(), success],
-      [],
-      1,
-    ],
-    [
-      "leaves a call open when it is started again without arguments in the same run",
-      [...original, ...call(), success],
-      [],
-      1,
-    ],
-    [
-      "leaves a call open when it is started again under another name without arguments",
-      [...original, ...call(undefined, "mcp__s__refund"), success],
-      [],
-      1,
     ],
     [
       "leaves a call open that the agent answered, also when a snapshot omits the result",
@@ -827,34 +810,116 @@ describe("MCPMiddleware — several runs in one stream", () => {
     expect(receivedArguments).toEqual([{ amount: 5 }]);
   });
 
-  it("knows in a continuation which calls had arguments before", async () => {
-    const other: BaseEvent[] = [
-      {
-        type: EventType.TOOL_CALL_START,
-        toolCallId: "c2",
-        toolCallName: "mcp__s__transfer",
-      },
-      { type: EventType.TOOL_CALL_ARGS, toolCallId: "c2", delta: '{"amount":2}' },
-      { type: EventType.TOOL_CALL_END, toolCallId: "c2" },
-    ];
-
-    const warnings = await stream(
-      createMiddleware(),
-      [
-        ...original,
-        interrupted,
-        nextRun,
-        { type: EventType.MESSAGES_SNAPSHOT, messages: [] },
-        ...other,
-        success,
+  const seen = (
+    args: string,
+    name = "mcp__s__transfer",
+  ): AssistantMessage[] => [
+    {
+      id: "seen",
+      role: "assistant",
+      toolCalls: [
+        { id: "c1", type: "function", function: { name, arguments: args } },
       ],
-      input,
-      call(),
-    );
+    },
+  ];
+  const snapshot = (messages: AssistantMessage[]): BaseEvent => ({
+    type: EventType.MESSAGES_SNAPSHOT,
+    messages,
+  });
+  const runWithInput = (messages: AssistantMessage[]): BaseEvent => ({
+    ...nextRun,
+    input: { ...input, messages },
+  });
+  const withArguments = seen('{"amount":5}');
+  const refund = "mcp__s__refund";
+
+  // Each script is followed by a START of `c1` without arguments.
+  it.each<[string, BaseEvent[], AssistantMessage[]]>([
+    ["the input", [], withArguments],
+    ["a messages snapshot", [snapshot(withArguments)], []],
+    [
+      "a messages snapshot that a later one replaced",
+      [snapshot(withArguments), snapshot([])],
+      [],
+    ],
+    ["the input of RUN_STARTED", [success, runWithInput(withArguments)], []],
+    ["the same run", original, []],
+    ["an earlier successful run", [...original, success, nextRun], []],
+    ["an earlier interrupted run", [...original, interrupted, nextRun], []],
+    ["the input, under another name", [], seen("{}", refund)],
+    [
+      "a messages snapshot, under another name",
+      [snapshot(seen("{}", refund))],
+      [],
+    ],
+    ["the same run, under another name", call(undefined, refund), []],
+  ])(
+    "leaves a call open that is started without the arguments it had in %s",
+    async (_name, script, messages) => {
+      const warnings = await stream(
+        createMiddleware(),
+        [...script, ...call(), success],
+        { ...input, messages },
+      );
+
+      expect({ receivedArguments, warnings }).toEqual({
+        receivedArguments: [],
+        warnings: 1,
+      });
+    },
+  );
+
+  it.each<[string, BaseEvent[]]>([
+    ["a call", [...original, interrupted, nextRun]],
+    ["a messages snapshot", [snapshot(withArguments)]],
+  ])(
+    "knows in a continuation the arguments of %s in the stream before",
+    async (_name, script) => {
+      const other: BaseEvent[] = [
+        {
+          type: EventType.TOOL_CALL_START,
+          toolCallId: "c2",
+          toolCallName: "mcp__s__transfer",
+        },
+        {
+          type: EventType.TOOL_CALL_ARGS,
+          toolCallId: "c2",
+          delta: '{"amount":2}',
+        },
+        { type: EventType.TOOL_CALL_END, toolCallId: "c2" },
+      ];
+
+      const warnings = await stream(
+        createMiddleware(),
+        [...script, snapshot([]), ...other, success],
+        input,
+        call(),
+      );
+
+      expect({ receivedArguments, warnings }).toEqual({
+        receivedArguments: [{ amount: 2 }],
+        warnings: 1,
+      });
+    },
+  );
+
+  it.each<[string, BaseEvent[], unknown]>([
+    [
+      "a call that never had arguments",
+      [snapshot(seen("{}")), ...call("{}"), ...call()],
+      {},
+    ],
+    [
+      "a call issued again with new arguments",
+      [snapshot(withArguments), ...call('{"amount":7}')],
+      { amount: 7 },
+    ],
+  ])("executes %s once", async (_name, script, expected) => {
+    const warnings = await stream(createMiddleware(), [...script, success]);
 
     expect({ receivedArguments, warnings }).toEqual({
-      receivedArguments: [{ amount: 2 }],
-      warnings: 1,
+      receivedArguments: [expected],
+      warnings: 0,
     });
   });
 });
