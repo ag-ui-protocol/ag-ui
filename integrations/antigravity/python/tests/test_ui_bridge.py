@@ -5,9 +5,10 @@ import inspect
 import json
 
 import pytest
-from ag_ui.core import Tool as AGUITool
+from ag_ui.core import RunAgentInput, Tool as AGUITool, ToolMessage
 from google.antigravity import types as ag_types
 
+from ag_ui_antigravity.agent import AntigravityAgent
 from ag_ui_antigravity.ui_bridge import UIBridge, experimental_get_context, experimental_get_state, experimental_set_state
 
 
@@ -88,6 +89,39 @@ class TestFrontendTools:
 
         bridge.resolve_tool_call(starts[0].tool_call_id, "first")
         assert await asyncio.wait_for(t1, 1) == "first"
+
+    @pytest.mark.parametrize(
+        "content, expected",
+        [
+            ("", "Error: Permission denied"),
+            ("partial output", "partial output\n\nError: Permission denied"),
+        ],
+    )
+    async def test_error_of_a_failed_tool_reaches_the_model(self, content, expected):
+        bridge = UIBridge()
+        (tool,) = bridge.build_frontend_tools([make_tool()])
+        task = asyncio.create_task(tool(theme="dark"))
+        await asyncio.sleep(0.05)
+        call_id = bridge.drain()[0].tool_call_id
+        message = ToolMessage(
+            id="m-1",
+            role="tool",
+            tool_call_id=call_id,
+            content=content,
+            error="Permission denied",
+        )
+        run_input = RunAgentInput(
+            thread_id="t",
+            run_id="r",
+            state={},
+            messages=[message],
+            tools=[],
+            context=[],
+            forwarded_props={},
+        )
+
+        assert AntigravityAgent(api_key="k")._apply_client_answers(bridge, run_input)
+        assert await asyncio.wait_for(task, 1) == expected
 
     async def test_unknown_tool_call_id_is_ignored(self):
         bridge = UIBridge()

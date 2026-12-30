@@ -928,7 +928,9 @@ class AntigravityAgent:
             tool_call_id = getattr(message, "tool_call_id", None)
             if not tool_call_id:
                 continue
-            content = _tool_result_value(getattr(message, "content", ""))
+            content = _tool_result_value(
+                getattr(message, "content", ""), getattr(message, "error", None)
+            )
             if bridge.resolve_tool_call(tool_call_id, content):
                 resolved = True
             else:
@@ -1126,20 +1128,25 @@ def _warn_on_newer_protocol(declared: Optional[str]) -> None:
         )
 
 
-def _tool_result_value(content: Any) -> Any:
+def _tool_result_value(content: Any, error: Optional[str] = None) -> Any:
     """The value a frontend tool returns to the model, from a ToolMessage.
 
     AG-UI 1.0 lets ``ToolMessage.content`` be a list of content parts as well
     as a string. The harness hands the value to the model as the tool's
     result, so a list of part objects would reach it as their repr. Text parts
     are joined; a string passes through unchanged, whitespace included.
+
+    A tool that failed in the client has ``error`` set. The harness only takes a
+    return value, so the error text is added to it.
     """
     if isinstance(content, list):
-        return "\n".join(
+        content = "\n".join(
             part.text
             for part in content
             if isinstance(getattr(part, "text", None), str)
         )
+    if error:
+        return f"{content}\n\nError: {error}" if content else f"Error: {error}"
     return content
 
 
