@@ -604,10 +604,10 @@ public final class StatefulAgUiAgent: Sendable {
                 // Replace the thread history with the authoritative snapshot.
                 await self.historyManager.replace(msgSnapshot.messages, in: threadId, generation: generation)
                 // Calls the snapshot already holds keep the snapshot's entry, so they aren't
-                // recorded a second time. Their drafts stay: arguments still streaming update
-                // the snapshot's entry when the call is recorded. Closed calls it omits are gone.
+                // recorded a second time. Their drafts continue from the snapshot's arguments, and
+                // update its entry when the call is recorded. Closed calls it omits are gone.
                 let restated = msgSnapshot.messages.compactMap { $0 as? AssistantMessage }
-                calls.reconcile(withSnapshotCallIds: Set(restated.flatMap { $0.toolCalls?.map(\.id) ?? [] }))
+                calls.reconcile(with: restated.flatMap { $0.toolCalls ?? [] })
 
             default:
                 break
@@ -750,10 +750,14 @@ private struct ToolCallDrafts {
         drafts[index].isComplete = true
     }
 
-    /// Marks the calls with these IDs as already in the history, and drops the closed ones without.
-    mutating func reconcile(withSnapshotCallIds ids: Set<String>) {
-        drafts.removeAll { $0.isComplete && !ids.contains($0.id) }
-        for index in drafts.indices where ids.contains(drafts[index].id) {
+    /// Marks a snapshot's calls as already in the history, with its arguments, and drops the
+    /// closed calls it omits.
+    mutating func reconcile(with snapshotCalls: [ToolCall]) {
+        let arguments = Dictionary(snapshotCalls.map { ($0.id, $0.function.arguments) }, uniquingKeysWith: { $1 })
+        drafts.removeAll { $0.isComplete && arguments[$0.id] == nil }
+        for index in drafts.indices {
+            guard let restated = arguments[drafts[index].id] else { continue }
+            drafts[index].arguments = restated
             drafts[index].isInHistory = true
         }
     }

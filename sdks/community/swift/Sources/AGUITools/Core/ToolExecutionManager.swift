@@ -302,11 +302,14 @@ public actor ToolExecutionManager {
 
     private func reconcileCalls(of streamId: UUID, with messages: [any Message]) {
         guard var calls = toolCallBuffer[streamId] else { return }
-        let callIds = Set(messages.flatMap { ($0 as? AssistantMessage)?.toolCalls?.map(\.id) ?? [] })
+        let restated = messages.flatMap { ($0 as? AssistantMessage)?.toolCalls ?? [] }
+        let arguments = Dictionary(restated.map { ($0.id, $0.function.arguments) }, uniquingKeysWith: { $1 })
         let answeredIds = Set(messages.compactMap { ($0 as? ToolMessage)?.toolCallId })
-        calls.removeAll { $0.isClosed && !callIds.contains($0.id) }
-        for index in calls.indices where answeredIds.contains(calls[index].id) {
-            calls[index].isAnswered = true
+        calls.removeAll { $0.isClosed && arguments[$0.id] == nil }
+        for index in calls.indices {
+            let id = calls[index].id
+            calls[index].arguments = arguments[id] ?? calls[index].arguments
+            calls[index].isAnswered = calls[index].isAnswered || answeredIds.contains(id)
         }
         toolCallBuffer[streamId] = calls
     }
@@ -359,7 +362,7 @@ private struct ActiveExecution {
 private struct ToolCallBuilder {
     let id: String
     let name: String
-    private(set) var arguments: String = ""
+    var arguments: String = ""
     /// Whether `TOOL_CALL_END` arrived, and no later start reopened the call.
     var isClosed = false
     var isAnswered = false

@@ -1410,6 +1410,38 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual((history[1] as? AssistantMessage)?.toolCalls?.first?.function.arguments, chartArgs)
     }
 
+    func test_snapshotCorrectingArguments_runsTheToolWithThem() async throws {
+        func snapshot(_ arguments: String) -> MessagesSnapshotEvent {
+            MessagesSnapshotEvent(messages: [
+                UserMessage(id: "u1", content: "Chart"),
+                AssistantMessage(id: "a1", toolCalls: [
+                    ToolCall(id: "c1", function: FunctionCall(name: "barChart", arguments: arguments)),
+                ]),
+            ])
+        }
+        let closed = toolCall("c1", "barChart", args: #"{"title":"Draft"}"#, parent: "a1") + [snapshot(chartArgs)]
+        let streaming: [any AGUIEvent] = [
+            ToolCallStartEvent(toolCallId: "c1", toolCallName: "barChart", parentMessageId: "a1"),
+            ToolCallArgsEvent(toolCallId: "c1", delta: #"{"name":"#),
+            snapshot(#"{"title":"#),
+            ToolCallArgsEvent(toolCallId: "c1", delta: #""Tasks by status"}"#),
+            ToolCallEndEvent(toolCallId: "c1"),
+        ]
+        for events in [closed, streaming] {
+            let tool = RecordingChartTool()
+            let (agent, transport) = try await makeAgent(scripts: [run("r1", events), run("r2", [])], tool: tool)
+
+            try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+            let executed = await tool.receivedArguments
+            XCTAssertEqual(executed, [chartArgs])
+            let inputs = await transport.inputs
+            XCTAssertEqual(inputs.count, 2)
+            let calls = try XCTUnwrap(inputs.last).messages.flatMap { ($0 as? AssistantMessage)?.toolCalls ?? [] }
+            XCTAssertEqual(calls.map(\.function.arguments), [chartArgs])
+        }
+    }
+
     func test_textAfterAMessagesSnapshot_isKept() async throws {
         // Given: a1 streams "Hello", a snapshot records that prefix, then " world" arrives
         let events: [any AGUIEvent] = [
