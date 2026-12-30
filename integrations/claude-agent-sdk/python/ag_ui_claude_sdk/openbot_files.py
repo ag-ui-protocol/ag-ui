@@ -930,7 +930,9 @@ class FileSender:
     it will run, and which the adapter calls only once the host's own
     PreToolUse hooks let the call go ahead: so the file is uploaded only for a
     call the host's hooks and permission rules allow. Any other call is
-    decided by the stream consumer (:meth:`prepare`), as nothing leaves for it.
+    decided by the stream consumer (:meth:`prepare`), as nothing leaves for it,
+    unless the host has hooks for it (:attr:`host_hooks_first`): they may stop
+    it or rewrite its input, so the PreToolUse hook decides it too.
     The stream consumer forwards what was decided (:meth:`forwarded`; nothing,
     for a refused call), and a call the CLI moved on from without asking the
     hook is refused (:meth:`not_run`). A file that could not be sent comes back
@@ -949,9 +951,10 @@ class FileSender:
         self._outcomes: dict[str, asyncio.Future] = {}
         self._work: dict[str, asyncio.Task] = {}
         self._forwarded: dict[str, Any] = {}
-        self._rewritten: dict[str, Any] = {}
         self._refused: set[str] = set()
         self._closed: Optional[str] = None
+        #: Whether the run's PreToolUse hook asks hooks of the host's about every send_file call first.
+        self.host_hooks_first = False
         # The hook's prepare() of each call, kept until it ends.
         self._answering: dict[str, asyncio.Task] = {}
 
@@ -960,11 +963,16 @@ class FileSender:
         return tool_use_id in self._refused
 
     def uploads(self, args: Any) -> bool:
-        """Whether deciding a call with these arguments uploads a file: it names a path.
-
-        Such a call is decided only by the run's PreToolUse hook (:meth:`answer_hook`).
-        """
+        """Whether deciding a call with these arguments uploads a file: it names a path."""
         return isinstance(args, dict) and isinstance(args.get("path"), str) and args["path"] != ""
+
+    def waits_for_hook(self, args: Any) -> bool:
+        """Whether only the run's PreToolUse hook (:meth:`answer_hook`) decides a call with these arguments.
+
+        It does when the call uploads a file, and when the host's own hooks are
+        asked first. Arguments that are not valid JSON are refused either way.
+        """
+        return self.uploads(args) or (self.host_hooks_first and args is not UNREADABLE_ARGUMENTS)
 
     def decided(self, tool_use_id: str) -> asyncio.Future:
         """The future that is done once the call is decided (its result: the refusal, or None)."""
@@ -1076,8 +1084,6 @@ class FileSender:
                                "file %s unsent until it expires", tool_use_id, forwarded["fileId"])
             return None
         self._forwarded[tool_use_id] = forwarded
-        if forwarded is not args:
-            self._rewritten[tool_use_id] = forwarded
         return forwarded
 
     async def refusal(self, tool_use_id: str, timeout: Optional[float] = None) -> Optional[str]:
@@ -1194,12 +1200,12 @@ class FileSender:
         Refused calls are left out; None when nothing of the message is left.
         """
         calls = getattr(message, "tool_calls", None)
-        if not calls or not any(call.id in self._rewritten or call.id in self._refused for call in calls):
+        if not calls or not any(call.id in self._forwarded or call.id in self._refused for call in calls):
             return message
         kept = [
             call.model_copy(update={"function": call.function.model_copy(
-                update={"arguments": json.dumps(self._rewritten[call.id])})})
-            if call.id in self._rewritten else call
+                update={"arguments": json.dumps(self._forwarded[call.id])})})
+            if call.id in self._forwarded else call
             for call in calls if call.id not in self._refused
         ]
         if not kept and not getattr(message, "content", None):
@@ -1213,8 +1219,8 @@ class FileSender:
             if isinstance(block, dict) and block.get("type") == "tool_use":
                 if block.get("id") in self._refused:
                     continue
-                if block.get("id") in self._rewritten:
-                    block = {**block, "input": self._rewritten[block["id"]]}
+                if block.get("id") in self._forwarded:
+                    block = {**block, "input": self._forwarded[block["id"]]}
             shown.append(block)
         return shown
 

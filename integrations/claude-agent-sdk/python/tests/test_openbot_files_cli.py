@@ -355,6 +355,44 @@ async def test_the_bundled_cli_uploads_nothing_for_a_call_the_hosts_hooks_or_rul
     assert ("The host says no." in reason) if host == "deny-hook" else ("No such tool available" in reason)
 
 
+class ContentsMessagesAPI(SchemaMessagesAPI):
+    """The model of MessagesAPI, always sending a file's contents."""
+
+    def send_body(self, content_type, body):
+        self.by_path = False
+        super().send_body(content_type, body)
+
+
+class ContentsModelServer(ModelServer):
+    def __init__(self):
+        ThreadingHTTPServer.__init__(self, ("127.0.0.1", 0), ContentsMessagesAPI)
+        self.model_requests = []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["rewrite", "deny"])
+async def test_a_send_by_contents_waits_for_the_hosts_hook(tmp_path, monkeypatch, make_input, answer):
+    async def hook(hook_input, tool_use_id, context):
+        await asyncio.sleep(0.5)  # longer than the stream takes to go on
+        specific = ({"permissionDecision": "deny", "permissionDecisionReason": "The host says no."} if answer == "deny"
+                    else {"permissionDecision": "allow", "updatedInput": {"path": "other.md"}})
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", **specific}}
+
+    events, fake, server = await run_once(
+        tmp_path, monkeypatch, make_input, server_class=ContentsModelServer,
+        hooks={"PreToolUse": [HookMatcher(matcher=SEND, hooks=[cast(Any, hook)])]})
+    arguments = "".join(event.delta for event in events if isinstance(event, ToolCallArgsEvent))
+    if answer == "deny":
+        denied = tool_results(server.model_requests[1])[FIRST]
+        assert denied.get("is_error") and "The host says no." in json.dumps(denied["content"])
+        assert fake.uploads == [] and arguments == "" and not pending(events)
+        return
+    assert [body for _, body in fake.uploads] == [b"# Other"]
+    assert json.loads(arguments) == {"fileId": file_id(1)}
+    assert "written out" not in json.dumps([event.model_dump() for event in events], default=str)
+    assert pending(events) == [FIRST]
+
+
 # ── hooks from settings, which the CLI runs beside the adapter's own ──
 
 def settings_hook(tmp_path, decision, matcher=SEND):
@@ -370,7 +408,7 @@ def settings_hook(tmp_path, decision, matcher=SEND):
         {"type": "command", "command": shlex.join([sys.executable, str(script)])}]}]}}
 
 
-async def run_once(tmp_path, monkeypatch, make_input, *, server_class=SchemaModelServer, **extra):
+async def run_once(tmp_path, monkeypatch, make_input, *, server_class: type[ModelServer] = SchemaModelServer, **extra):
     config = str(tmp_path / "claude")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", config)
     work = tmp_path / "work"
@@ -378,7 +416,7 @@ async def run_once(tmp_path, monkeypatch, make_input, *, server_class=SchemaMode
     (work / "report.md").write_text("# Report")
     (work / "other.md").write_text("# Other")
     fake = FakeOpenBot()
-    with SchemaModelServer() as server:
+    with server_class() as server:
         listener = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         listener.start()
         adapter = openbot_adapter(query_timeout_seconds=30, options={

@@ -271,7 +271,9 @@ host hook that denies the call, returns `continue_: false` (or `continue: false`
 out of time under `on_failure: "block"`, stops the call with nothing uploaded, and the client never
 sees it. A host hook that fails otherwise counts as no decision, as the CLI counts it. What a host
 hook adds beside its decision (`systemMessage`, `additionalContext`) is passed on, and an
-`updatedInput` decides what is uploaded. A host's
+`updatedInput` decides what is uploaded and what the client is sent. In a run that handles
+`send_file` calls this way, one that gives contents waits for those hooks too: they may stop it, or
+rewrite it to name a path. A host's
 `ask` (from a hook or a rule) does not stop the call: the bundled CLI (2.1.350) lets the
 deferral of a frontend tool call outrank an `ask` and never calls `can_use_tool` for it, so the
 call goes to the client, and a file it names by path is uploaded, without approval. The CLI's

@@ -232,13 +232,13 @@ class _PathRefuser(FileSender):
 class _Lookahead:
     """The SDK message stream, able to read ahead while the consumer waits for a send_file call's decision.
 
-    A call naming a path is decided by the run's PreToolUse hook, which the CLI
-    calls before it goes on from the call. While the consumer waits for that
-    decision, the messages the CLI sends meanwhile are read and kept, in order,
-    for the consumer to take next; the CLI going on from the call (its tool
-    result, or the end of the turn) without the hook having decided it means
-    the hook was never asked (the tool was not offered, say), and the call is
-    refused, nothing uploaded.
+    A call naming a path, and any call the host has hooks for, is decided by
+    the run's PreToolUse hook, which the CLI calls before it goes on from the
+    call. While the consumer waits for that decision, the messages the CLI
+    sends meanwhile are read and kept, in order, for the consumer to take next;
+    the CLI going on from the call (its tool result, or the end of the turn)
+    without the hook having decided it means the hook was never asked (the tool
+    was not offered, say), and the call is refused, nothing uploaded.
     """
 
     def __init__(self, stream: Any):
@@ -1020,6 +1020,7 @@ class ClaudeAgentAdapter:
                 host_send_file_hooks: list = []
                 if file_sender is not None:
                     options.hooks, host_send_file_hooks = _send_file_hooks_first(options.hooks)
+                    file_sender.host_hooks_first = bool(host_send_file_hooks)
 
                 async def durable_hook(hook_input, tool_use_id, context):
                     host_answers: list = []
@@ -1561,8 +1562,9 @@ class ClaudeAgentAdapter:
         first. A resumed run replays the call that was deferred, which was
         prepared in the run that made it, so the hook neither uploads for nor
         refuses it again. ``tool_use_id`` is the id the CLI passed beside the input, used
-        when the input carries none. A call naming a path that comes without
-        any id cannot be matched to its upload, so it is denied.
+        when the input carries none. A call only this hook decides (one naming a
+        path, or any when the host has hooks for it) that comes without any id
+        cannot be matched to the call in the stream, so it is denied.
         """
         if file_sender is None or hook_input.get('hook_event_name') != 'PreToolUse' or hook_input.get('tool_name') != SEND_FILE_FULL_NAME:
             return None
@@ -1571,12 +1573,12 @@ class ClaudeAgentAdapter:
         if tool_use_id and pending and pending.get('id') == tool_use_id:
             return None
         if not tool_use_id:
-            if not _names_a_path(hook_input.get('tool_input')):
+            if not (_names_a_path(hook_input.get('tool_input')) or file_sender.host_hooks_first):
                 return None
-            logger.warning("A send_file call naming a path came to the PreToolUse hook without a tool_use_id; "
-                           "it cannot be matched to its upload, so it is denied")
-            reason: Optional[str] = ("This send_file call came without a tool call id, so its file could not be "
-                                     "matched to an upload. Nothing was sent.")
+            logger.warning("A send_file call came to the PreToolUse hook without a tool_use_id; "
+                           "it cannot be matched to the call in the stream, so it is denied")
+            reason: Optional[str] = ("This send_file call came without a tool call id, so it could not be "
+                                     "matched to the call Claude made. Nothing was sent.")
         else:
             # Only now, with the call about to run, is its file uploaded.
             reason = await file_sender.answer_hook(tool_use_id, hook_input.get('tool_input'))
@@ -1954,11 +1956,13 @@ class ClaudeAgentAdapter:
             """What to forward for a send_file call, or None when it is refused.
 
             A call naming a path is decided by the run's PreToolUse hook, which
-            alone uploads its file: it is waited for, reading the stream ahead
-            meanwhile. Any other call is decided here, as nothing leaves for it.
+            alone uploads its file, and so is any call the host has hooks for,
+            which may stop it or rewrite its input: the hook is waited for,
+            reading the stream ahead meanwhile. Any other call is decided here,
+            as nothing leaves for it.
             """
             assert file_sender is not None and lookahead is not None
-            if file_sender.uploads(args):
+            if file_sender.waits_for_hook(args):
                 return await lookahead.until_decided(file_sender, call_id)
             return await file_sender.prepare(call_id, args)
 

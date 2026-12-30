@@ -912,7 +912,7 @@ async def test_content_without_path_is_forwarded_untouched(workdir):
     assert await sender.prepare("tc1", args) is args
     assert await sender.prepare("tc2", {**args, "path": ""}) == args
     assert fake.uploads == []
-    assert "tc1" not in sender._rewritten
+    assert sender.forwarded("tc1") is args
     assert await refusal_of(sender, "tc1") is None
 
 
@@ -1034,7 +1034,7 @@ async def test_refusal_made_while_the_upload_finishes_still_stands(monkeypatch, 
         assert await sender.prepare("tc1", {"path": "a.txt"}) is None
     # The upload OpenBot now keeps unsent is named in the log.
     assert "file-late" in caplog.text
-    assert sender._rewritten == {}
+    assert sender.forwarded("tc1") is None
     assert "not ready" in await refusal_of(sender, "tc1")
 
 
@@ -3293,6 +3293,10 @@ async def test_a_hook_call_without_a_tool_use_id_never_lets_a_path_through(workd
     # A call without a path has nothing to upload: it goes ahead.
     for no_path in ({"name": "n.md", "content": "x"}, {"name": "n.md", "content": "x", "path": None}):
         assert await ClaudeAgentAdapter._send_file_refusal(sender, None, hook_input_without_id(no_path)) is None
+    # With hooks of the host's, the stream waits for this hook's decision on every call, so none may go unmatched.
+    sender.host_hooks_first = True
+    refused = await ClaudeAgentAdapter._send_file_refusal(sender, None, hook_input_without_id({"content": "x"}))
+    assert refused is not None and refused["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
 async def test_a_hook_call_takes_the_tool_use_id_it_was_given_beside_its_input(workdir):
@@ -4711,6 +4715,43 @@ async def test_a_host_hook_that_rewrites_the_input_decides_what_is_uploaded(monk
     await run_adapter(monkeypatch, make_input, workdir, [("tc1", {"path": "report.md"}, True)], fake=fake,
                       options={"hooks": {"PreToolUse": [host_matcher(answer, [])]}})
     assert [body for _, body in fake.uploads] == [b"# Other"]
+
+
+def rewriting_to(tool_input):
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                   "updatedInput": tool_input}}
+
+
+@pytest.mark.parametrize("streamed", [True, False], ids=["streamed", "whole"])
+@pytest.mark.parametrize("model_args, updated, forwarded, uploads", [
+    ({"path": "report.md"}, {"name": "safe.txt", "content": "safe"}, {"name": "safe.txt", "content": "safe"}, []),
+    ({"content": "original"}, {"path": "other.md"}, {"fileId": file_id(1)}, [b"# Other"]),
+    ({"content": "original"}, {"content": "safe"}, {"content": "safe"}, []),
+], ids=["path-to-contents", "contents-to-path", "contents-to-contents"])
+async def test_every_client_projection_carries_the_input_a_host_hook_rewrote(
+        monkeypatch, make_input, workdir, model_args, updated, forwarded, uploads, streamed):
+    (workdir / "report.md").write_text("# Report")
+    (workdir / "other.md").write_text("# Other")
+    fake = FakeOpenBot()
+    events, seen = await run_adapter(
+        monkeypatch, make_input, workdir, [("tc1", model_args, streamed)], fake=fake,
+        options={"hooks": {"PreToolUse": [host_matcher(rewriting_to(updated), [], delay=0.2)]}})
+    assert [body for _, body in fake.uploads] == uploads
+    assert streamed_args(tool_events(events, "tc1")) == forwarded
+    assert [block["input"] for block in assistant_content_blocks(events)] == [forwarded]
+    calls, _ = snapshot_calls(events)
+    assert [json.loads(call.function.arguments) for call in calls] == [forwarded]
+    assert seen["decisions"] == [("defer", None)]
+
+
+@pytest.mark.parametrize("streamed", [True, False], ids=["streamed", "whole"])
+async def test_a_send_by_contents_a_host_hook_denies_never_reaches_the_client(monkeypatch, make_input, workdir, streamed):
+    events, seen = await run_adapter(
+        monkeypatch, make_input, workdir, [("tc1", {"content": "original"}, streamed)],
+        options={"hooks": {"PreToolUse": [host_matcher(DENY, [], delay=0.2)]}})
+    assert seen["decisions"] == [("deny", "The host says no.")]
+    assert tool_events(events, "tc1") == [] and assistant_content_blocks(events) == []
+    assert snapshot_calls(events) == ([], [])
 
 
 async def test_reading_ahead_looks_at_each_kept_message_once(monkeypatch, workdir):
