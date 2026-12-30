@@ -507,6 +507,9 @@ async function resumedRunEnd(output: ResumedOutput): Promise<void> {
   }
 }
 
+/** The result of a declined call when Mastra gives no reason, as in Mastra. */
+const DEFAULT_DECLINE_MESSAGE = "Tool call was not approved by the user";
+
 /** How long a snapshot may take to land after its stream ended, as in Mastra. */
 const SNAPSHOT_WAIT_MS = 2000;
 const SNAPSHOT_POLL_MS = 25;
@@ -2376,11 +2379,7 @@ export class MastraAgent extends AbstractAgent {
           return isOwner(ownerOf(snapshot.context ?? {})) ? "pending" : "other";
         }
       }
-      // A declined suspend resumes nothing, so it needs no wait for a snapshot.
-      const declined = directive.declined && !directive.approval;
-      if (Date.now() >= deadline || (declined && state === "none")) {
-        return state;
-      }
+      if (Date.now() >= deadline) return state;
       await new Promise((resolve) => setTimeout(resolve, SNAPSHOT_POLL_MS));
     }
     return "none";
@@ -4036,6 +4035,20 @@ export class MastraAgent extends AbstractAgent {
             modelOutput: readModelOutput(chunk.payload.providerMetadata),
           });
           break;
+        }
+        case "tool-output-denied": {
+          // A declined approval. Older Mastra versions report it as an ordinary
+          // `tool-result` carrying the decline message, so it takes that path.
+          const { toolCallId, toolName, args, approval } = chunk.payload;
+          return handleChunk({
+            type: "tool-result",
+            payload: {
+              toolCallId,
+              toolName,
+              args,
+              result: approval?.reason || DEFAULT_DECLINE_MESSAGE,
+            },
+          });
         }
         case "tool-error": {
           const message = toolErrorMessage(chunk.payload.error);

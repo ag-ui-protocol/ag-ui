@@ -6,9 +6,82 @@ import type {
 } from "@ag-ui/client";
 import { EventType } from "@ag-ui/client";
 import type { RequestContext } from "@mastra/core/request-context";
+import type { InMemoryStore } from "@mastra/core/storage";
 import { firstValueFrom, toArray } from "rxjs";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import { MastraAgent } from "../mastra";
+
+// --- Stored approvals ---
+
+function snapshotStatus(snapshot: unknown): unknown {
+  const value =
+    typeof snapshot === "string" ? JSON.parse(snapshot) : (snapshot as any);
+  return value?.status;
+}
+
+// What Mastra has persisted for a paused approval: the workflow runs still
+// suspended under the snapshot runId, and the stored tool invocations.
+export async function storedApproval(
+  storage: InMemoryStore,
+  runId: string,
+  toolCallId: string,
+) {
+  const workflows = await storage.getStore("workflows");
+  const { runs } = await workflows!.listWorkflowRuns();
+  const suspendedRuns = runs
+    .filter(
+      (run) =>
+        run.runId === runId && snapshotStatus(run.snapshot) === "suspended",
+    )
+    .map((run) => run.workflowName);
+
+  const memory = await storage.getStore("memory");
+  const { messages } = await memory!.listMessages({ threadId: "thread-1" });
+  const invocations = messages
+    .flatMap((message) => message.content.parts ?? [])
+    .flatMap((part) => (part.type === "tool-invocation" ? [part] : []))
+    .map((part) => part.toolInvocation)
+    .filter((inv) => inv.toolCallId === toolCallId);
+
+  return { suspendedRuns, invocations };
+}
+
+// A decline must leave no pending approval behind: the tool never ran, the
+// original call got Mastra's decline message as its one result, the snapshot
+// is no longer suspended, and the one stored invocation is settled. Older
+// Mastra versions store the message as a result, newer ones a denied approval.
+export async function expectDeclinedAndCleared(
+  resumed: BaseEvent[],
+  storage: InMemoryStore,
+  execute: (...args: any[]) => unknown,
+  toolCallId: string,
+) {
+  expect(execute).not.toHaveBeenCalled();
+
+  const results = resumed.filter(
+    (e) => e.type === EventType.TOOL_CALL_RESULT,
+  ) as any[];
+  expect(results).toHaveLength(1);
+  expect(results[0].toolCallId).toBe(toolCallId);
+  const message = JSON.parse(results[0].content);
+  expect(message).toMatch(/not approved/);
+  expect(resumed.at(-1)).toMatchObject({ type: EventType.RUN_FINISHED });
+  expect((resumed.at(-1) as any).outcome).toBeUndefined();
+
+  // A newer durable agent clears its nested run just after the stream ends.
+  const stored = await vi.waitFor(async () => {
+    const current = await storedApproval(storage, "run-1", toolCallId);
+    expect(current.suspendedRuns).toEqual([]);
+    return current;
+  });
+  expect(stored.invocations).toHaveLength(1);
+  const [invocation] = stored.invocations as any[];
+  expect(invocation).toMatchObject(
+    invocation.state === "output-denied"
+      ? { approval: { approved: false, reason: message } }
+      : { state: "result", result: message },
+  );
+}
 
 // --- Fakes ---
 
