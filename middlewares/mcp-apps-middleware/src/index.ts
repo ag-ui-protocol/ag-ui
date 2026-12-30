@@ -259,6 +259,18 @@ function recordIssuedCall(
   }
 }
 
+/** Ids of the calls that `messages` hold with arguments other than "" or {}. */
+function getCallIdsWithArguments(messages: Message[]): Set<string> {
+  const ids = new Set<string>();
+  for (const message of messages) {
+    if (message.role !== "assistant") continue;
+    for (const { id, function: fn } of message.toolCalls ?? []) {
+      if (!["", "{}"].includes(fn.arguments.replace(/\s/g, ""))) ids.add(id);
+    }
+  }
+  return ids;
+}
+
 /**
  * MCP Apps middleware - executes model-visible tools and renders UI resources.
  */
@@ -520,6 +532,9 @@ export class MCPAppsMiddleware extends Middleware {
       // Calls the agent issued in this stream, by id. Chunk events arrive here
       // already expanded to START / ARGS / END.
       const issuedCalls = new Map<string, ToolCall>();
+      const startedWithArguments = getCallIdsWithArguments(
+        continuation?.input.messages ?? [],
+      );
       const subscriptions = new Subscription();
 
       const subscription = source.subscribe({
@@ -571,8 +586,30 @@ export class MCPAppsMiddleware extends Middleware {
                   (tc) => tc.id,
                 ),
               );
+              // A call issued again without arguments, while the run started
+              // with arguments for it, stays open: arguments are never taken
+              // from the history, and {} is not what the agent asked for.
+              const withheldIds = new Set<string>();
               const pendingMCPToolCalls = [...issuedCalls.values()].filter(
-                (tc) => pendingIds.has(tc.id) && toolsMap.has(tc.function.name),
+                (tc) => {
+                  if (
+                    !pendingIds.has(tc.id) ||
+                    !toolsMap.has(tc.function.name)
+                  ) {
+                    return false;
+                  }
+                  if (
+                    tc.function.arguments === "" &&
+                    startedWithArguments.has(tc.id)
+                  ) {
+                    withheldIds.add(tc.id);
+                    console.warn(
+                      `MCP tool call ${tc.function.name} (${tc.id}) was issued again without its arguments and is left open`,
+                    );
+                    return false;
+                  }
+                  return true;
+                },
               );
 
               // Bound all middleware-owned tool chains, including UI tools.
@@ -678,10 +715,11 @@ export class MCPAppsMiddleware extends Middleware {
                 continuation &&
                 resultMessages.length > 0 &&
                 !subscriber.closed &&
-                // An MCP call still pending here was not issued in this run.
-                // Nobody will answer it, so it doesn't hold up the continuation.
-                this.findPendingToolCalls(messages).every((tc) =>
-                  toolsMap.has(tc.function.name),
+                // An MCP call present only in the history will not be answered,
+                // so it doesn't hold up the continuation. A withheld call does.
+                this.findPendingToolCalls(messages).every(
+                  (tc) =>
+                    toolsMap.has(tc.function.name) && !withheldIds.has(tc.id),
                 )
               ) {
                 // The outer event subscriber may still be applying earlier events.

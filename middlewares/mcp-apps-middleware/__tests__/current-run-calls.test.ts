@@ -1,6 +1,6 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type BaseEvent,
   EventType,
@@ -20,6 +20,8 @@ import {
   createMCPToolWithUI,
   createRunFinishedEvent,
   createRunStartedEvent,
+  createToolCallEndEvent,
+  createToolCallStartEvent,
 } from "./test-utils";
 
 let server: Server;
@@ -58,6 +60,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
 });
@@ -153,4 +156,112 @@ describe("MCPAppsMiddleware — calls issued in the current run", () => {
       });
     },
   );
+});
+
+describe("MCPAppsMiddleware — issued calls without streamed arguments", () => {
+  const interrupt: RunFinishedOutcome = {
+    type: "interrupt",
+    interrupts: [{ id: "approval", reason: "approval required" }],
+  };
+  const approve = {
+    resume: [{ interruptId: "approval", status: "resolved" as const }],
+  };
+
+  /** Issue `c1` again with START and END only. */
+  const startOnlyTurn = (
+    input: RunAgentInput,
+    otherEvents: BaseEvent[] = [],
+  ): BaseEvent[] => [
+    createRunStartedEvent(input.runId, input.threadId),
+    createToolCallStartEvent("c1", "create_view"),
+    createToolCallEndEvent("c1"),
+    ...otherEvents,
+    createRunFinishedEvent(input.runId, input.threadId),
+  ];
+
+  it("leaves a call resumed without its arguments open and warns once", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const agent = createAgent((input, turn) =>
+      turn === 0 ? issuedTurn(input, interrupt) : startOnlyTurn(input),
+    );
+
+    await agent.runAgent();
+    await agent.runAgent(approve);
+
+    expect({ executedArguments, runs: agent.runCalls.length }).toEqual({
+      executedArguments: [],
+      runs: 2,
+    });
+    expect(agent.messages.some(({ role }) => role === "tool")).toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0].join(" ")).toContain("c1");
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("stream");
+  });
+
+  it("does not use arguments that were changed in the history", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const agent = createAgent((input, turn) => {
+      if (turn === 0) return issuedTurn(input, interrupt);
+      if (turn === 1) return startOnlyTurn(input);
+      return turn === 2 ? issuedTurn(input) : emptyTurn(input);
+    });
+
+    await agent.runAgent();
+    agent.setMessages([
+      createAssistantMessageWithToolCalls([
+        { name: "create_view", args: { from: "changed history" }, id: "c1" },
+      ]),
+    ]);
+    await agent.runAgent(approve);
+    expect(executedArguments).toEqual([]);
+
+    // The call runs once the agent issues it again with its arguments.
+    await agent.runAgent();
+    expect(executedArguments).toEqual([{ from: "stream" }]);
+  });
+
+  it("does not continue while a call without its arguments is open", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const agent = createAgent((input, turn) =>
+      turn === 0
+        ? startOnlyTurn(
+            input,
+            toolTurn(input, "create_view", "c2", '{"from":"stream"}').slice(
+              1,
+              -1,
+            ),
+          )
+        : emptyTurn(input),
+    );
+    agent.setMessages([historyCall("c1")]);
+
+    await agent.runAgent();
+
+    expect({ executedArguments, runs: agent.runCalls.length }).toEqual({
+      executedArguments: [{ from: "stream" }],
+      runs: 1,
+    });
+  });
+
+  it.each([
+    ["is new", undefined],
+    ["has empty arguments in the history", ""],
+    ["has {} in the history", "{}"],
+  ])("executes a call without arguments when it %s", async (_name, args) => {
+    const agent = createAgent((input, turn) =>
+      turn === 0 ? startOnlyTurn(input) : emptyTurn(input),
+    );
+    if (args !== undefined) {
+      const message = historyCall("c1");
+      message.toolCalls![0].function.arguments = args;
+      agent.setMessages([message]);
+    }
+
+    await agent.runAgent();
+
+    expect({ executedArguments, runs: agent.runCalls.length }).toEqual({
+      executedArguments: [{}],
+      runs: 2,
+    });
+  });
 });
