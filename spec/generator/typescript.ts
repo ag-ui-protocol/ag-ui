@@ -19,10 +19,14 @@ import type {
   ProtocolModel,
   TypeExpr,
 } from "./ir";
+import { reachableFrom } from "./ir";
 import { assertTableKeys } from "./tables";
 
 /** The one enum emitted as a TS enum rather than a literal union. */
 const TS_ENUM = "EventType";
+
+/** What a client sends; its lists stop at their first invalid item. */
+const RUN_INPUT = "RunAgentInput";
 
 function banner(model: ProtocolModel): string {
   return [
@@ -222,7 +226,44 @@ const ABSENT_MEANS_EMPTY = new Set([
   "RunAgentInput.context",
 ]);
 
-function zodType(type: TypeExpr): string {
+/**
+ * The helper the generated schemas use for the lists a client sends. Zod has no
+ * option to stop an array at its first invalid item, so the instance's own
+ * parse step is replaced; it stays a ZodArray for anything that walks schemas.
+ */
+const FIRST_ISSUE_ARRAY = `/**
+ * z.array, but validation stops at the first invalid item. Refinements such as
+ * .min() build a new schema and lose this.
+ */
+function firstIssueArray<T extends z.ZodType>(element: T): z.ZodArray<T> {
+  const schema = z.array(element);
+  const parseAll = schema._zod.parse;
+  const parse: typeof parseAll = (payload, ctx) => {
+    const input: unknown = payload.value;
+    if (!Array.isArray(input)) return parseAll(payload, ctx);
+    const output = Array(input.length);
+    for (let i = 0; i < input.length; i++) {
+      const item = element._zod.run({ value: input[i], issues: [] }, ctx);
+      // Only a custom async check gets here, and none is generated.
+      if (item instanceof Promise) return parseAll(payload, ctx);
+      if (item.issues.length > 0) {
+        // Not z.core.util.prefixIssues: naming z.core bundles every Zod locale.
+        for (const issue of item.issues) {
+          payload.issues.push({ ...issue, path: [i, ...(issue.path ?? [])] });
+        }
+        return payload;
+      }
+      output[i] = item.value;
+    }
+    payload.value = output;
+    return payload;
+  };
+  schema._zod.parse = parse;
+  schema._zod.run = parse;
+  return schema;
+}`;
+
+function zodType(type: TypeExpr, firstIssue: boolean): string {
   switch (type.kind) {
     case "string": {
       let expr = "z.string()";
@@ -261,18 +302,25 @@ function zodType(type: TypeExpr): string {
     case "ref":
       return `${type.name}Schema${type.excludeNull ? ".refine((value) => value !== null)" : ""}`;
     case "array": {
-      let expr = `z.array(${zodType(type.items)})`;
+      if (firstIssue && type.minItems !== undefined) {
+        throw new Error(
+          "a list inside RunAgentInput has minItems, which firstIssueArray does not support yet",
+        );
+      }
+      const array = firstIssue ? "firstIssueArray" : "z.array";
+      let expr = `${array}(${zodType(type.items, firstIssue)})`;
       if (type.minItems !== undefined) expr += `.min(${type.minItems})`;
       return expr;
     }
     case "union":
-      return `z.union([${type.members.map(zodType).join(", ")}])`;
+      return `z.union([${type.members.map((member) => zodType(member, firstIssue)).join(", ")}])`;
   }
 }
 
 function emitSchemaDefinition(
   definition: Definition,
   anyAliases: Set<string>,
+  firstIssue: boolean,
   isMixin = false,
 ): string {
   const doc = jsdoc(definition.description);
@@ -305,7 +353,7 @@ function emitSchemaDefinition(
           )
             ? ".nullable().transform((value) => value ?? undefined)"
             : "";
-          return `  ${field.name}: ${zodType(field.type)}${presence}${nullMeansAbsent}${optional},`;
+          return `  ${field.name}: ${zodType(field.type, firstIssue)}${presence}${nullMeansAbsent}${optional},`;
         })
         .join("\n");
       // looseObject on purpose: the spec is strict, the implementation is
@@ -345,7 +393,7 @@ function emitSchemaDefinition(
       return `${doc}\nexport const ${definition.name}Schema = ${expr};`;
     }
     case "alias":
-      return `${doc}\nexport const ${definition.name}Schema = ${zodType(definition.type)};`;
+      return `${doc}\nexport const ${definition.name}Schema = ${zodType(definition.type, firstIssue)};`;
   }
 }
 
@@ -381,17 +429,23 @@ export function emitSchemas(model: ProtocolModel): string {
       }
     }
   }
+  const runInput = reachableFrom(model, RUN_INPUT);
   return [
     banner(model),
     imports,
+    FIRST_ISSUE_ARRAY,
     ...model.definitions.map((definition) =>
-      emitSchemaDefinition(definition, anyAliases),
+      emitSchemaDefinition(
+        definition,
+        anyAliases,
+        runInput.has(definition.name),
+      ),
     ),
     // The mixin shapes, emitted last so everything they reference exists. Never
     // marked spec-open — see the `isMixin` branch above for why: a mixin is not
     // a value, so the mark would say nothing about anything.
     ...model.mixinShapes.map((definition) =>
-      emitSchemaDefinition(definition, anyAliases, true),
+      emitSchemaDefinition(definition, anyAliases, false, true),
     ),
     "",
   ].join("\n\n");
@@ -417,6 +471,7 @@ export function emitTypeScript(model: ProtocolModel): GeneratedFile[] {
   assertTableKeys("TS_ENUM", [TS_ENUM], model);
   assertTableKeys("NULL_MEANS_ABSENT", NULL_MEANS_ABSENT, model);
   assertTableKeys("ABSENT_MEANS_EMPTY", ABSENT_MEANS_EMPTY, model);
+  assertTableKeys("RUN_INPUT", [RUN_INPUT], model);
   return [
     { name: "types.ts", content: emitTypes(model) },
     { name: "schemas.ts", content: emitSchemas(model) },

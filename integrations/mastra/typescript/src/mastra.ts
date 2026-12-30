@@ -1103,8 +1103,8 @@ export class MastraAgent extends AbstractAgent {
     this.tracingOptions = tracingOptions;
   }
 
-  public clone() {
-    const cloned = new MastraAgent({
+  public clone(): MastraAgent {
+    const cloned = this.constructClone({
       ...this.config,
       agentId: this.nativeAgentId,
     });
@@ -1119,6 +1119,16 @@ export class MastraAgent extends AbstractAgent {
     // registered agent never runs at all.
     cloned.middlewares = [...this.middlewares];
     return cloned;
+  }
+
+  /**
+   * Override to return a fresh subclass instance with its required arguments
+   * and any subclass state that should survive cloning. By default, keep the
+   * base agent so existing subclasses need no particular constructor shape.
+   * {@link clone} then copies the public alias, headers and middleware list.
+   */
+  protected constructClone(config: MastraAgentConfig): MastraAgent {
+    return new MastraAgent(config);
   }
 
   private async runGuidanceInputProcessors(
@@ -4627,6 +4637,11 @@ export class MastraAgent extends AbstractAgent {
           // Cancellation from the run() Observable teardown (#2288). Honoured
           // by @mastra/core, which stops generation and emits an `abort` chunk.
           abortSignal,
+          // A durable agent keeps `fullStream` open across a suspension unless
+          // told otherwise, so the run would never reach RUN_FINISHED with its
+          // interrupt (#3485). A plain Agent ignores this, and resumeStream()
+          // already defaults it to true.
+          closeOnSuspend: true,
         };
         // Pipe the background-task lifecycle into this run's fullStream (and
         // re-enter the loop on completion) when opted in. Only meaningful for
@@ -4694,6 +4709,9 @@ export class MastraAgent extends AbstractAgent {
           // `ClientOptions.abortSignal`, so a per-call signal would only be
           // JSON-serialized into the POST body as `{}`. This run's signal is
           // bound to a per-run handle instead, see remoteAgentForRun.
+          // Same as the local path: a remote durable agent must end its stream
+          // at the suspension (#3485). The server passes this through.
+          closeOnSuspend: true,
         };
         if (this.tracingOptions) {
           streamOptions.tracingOptions = this.tracingOptions;

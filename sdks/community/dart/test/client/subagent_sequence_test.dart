@@ -487,7 +487,7 @@ void main() {
     });
 
     test(
-        'multi-event batches preserve one event per entry and each ownership tag',
+        'multi-event batches expand chunks with each originating ownership tag',
         () async {
       final frames = <Map<String, dynamic>>[
         _start('one'),
@@ -510,26 +510,35 @@ void main() {
       ];
       final result = await _consume(frames, batch: true);
       expect(result.errors, isEmpty);
+      expect(result.events.map((event) => event.type), [
+        'SUBAGENT_STARTED',
+        'SUBAGENT_STARTED',
+        'TEXT_MESSAGE_START',
+        'TEXT_MESSAGE_CONTENT',
+        'TEXT_MESSAGE_START',
+        'TEXT_MESSAGE_CONTENT',
+        'TEXT_MESSAGE_END',
+        'SUBAGENT_FINISHED',
+        'TEXT_MESSAGE_END',
+        'SUBAGENT_FINISHED',
+        'RUN_FINISHED',
+      ]);
       expect(
-        result.events.map((event) => event.toJson()),
-        frames.map((frame) => BaseEvent.fromJson(frame).toJson()),
-      );
-      expect(result.events.whereType<TextMessageChunkEvent>(), hasLength(2));
+          result.events
+              .whereType<TextMessageStartEvent>()
+              .map((event) => (event.messageId, event.subagentRunId)),
+          [('m1', 'one'), ('m2', 'two')]);
+      expect(
+          result.events
+              .whereType<TextMessageEndEvent>()
+              .map((event) => (event.messageId, event.subagentRunId)),
+          [('m1', 'one'), ('m2', 'two')]);
+      expect(result.events.whereType<TextMessageChunkEvent>(), isEmpty);
     });
 
     test('canonical null alias fields do not invent owners or entity IDs',
         () async {
-      // A present-null canonical key must not invent an entity id: the
-      // chunk below carries messageId/toolCallId null, so nothing is
-      // recorded for 'ghost'. The probe is a differently-tagged opener
-      // for 'ghost' — it opens cleanly only if the chunk recorded no
-      // owner for that id. (A bare continuation here would violate
-      // sequence rules, so the opener carries the probe instead.)
-      final aliases = <(
-        Map<String, dynamic>,
-        List<Map<String, dynamic>>,
-        String,
-      )>[
+      final aliases = <(Map<String, dynamic>, Map<String, dynamic>, String)>[
         (
           {
             'type': 'TEXT_MESSAGE_CHUNK',
@@ -538,15 +547,12 @@ void main() {
             'delta': 'text',
             'subagentRunId': 'one',
           },
-          [
-            {
-              'type': 'TEXT_MESSAGE_START',
-              'messageId': 'ghost',
-              'role': 'assistant',
-              'subagentRunId': 'two',
-            },
-            {'type': 'TEXT_MESSAGE_END', 'messageId': 'ghost'},
-          ],
+          {
+            'type': 'TEXT_MESSAGE_CONTENT',
+            'messageId': 'ghost',
+            'delta': 'text',
+            'subagentRunId': 'two',
+          },
           'messageId'
         ),
         (
@@ -557,22 +563,45 @@ void main() {
             'toolCallName': 'lookup',
             'subagentRunId': 'one',
           },
-          [
-            {
-              'type': 'TOOL_CALL_START',
-              'toolCallId': 'ghost',
-              'toolCallName': 'lookup',
-              'subagentRunId': 'two',
-            },
-            {'type': 'TOOL_CALL_END', 'toolCallId': 'ghost'},
-          ],
+          {
+            'type': 'TOOL_CALL_ARGS',
+            'toolCallId': 'ghost',
+            'delta': '{}',
+            'subagentRunId': 'two',
+          },
           'toolCallId'
         ),
       ];
-      for (final (opener, followUps, key) in aliases) {
-        final result = await _consume([opener, ...followUps, _runFinished]);
+      for (final (opener, continuation, key) in aliases) {
+        final missing = await _consume([opener, continuation, _runFinished]);
+        expect(missing.errors.single, isA<ValidationError>());
+        expect(missing.events, isEmpty);
+        // Sequence verification rejects a bare 'ghost' continuation with
+        // no START, so probe ownership with an explicit opener instead:
+        // it opens cleanly under 'two' only if the null-alias chunk
+        // recorded no owner for 'ghost'.
+        final isText = key == 'messageId';
+        final endType = isText ? 'TEXT_MESSAGE_END' : 'TOOL_CALL_END';
+        final result = await _consume([
+          {...opener, key: 'existing'},
+          opener,
+          {
+            'type': isText ? 'TEXT_MESSAGE_START' : 'TOOL_CALL_START',
+            key: 'ghost',
+            if (isText) 'role': 'assistant',
+            if (!isText) 'toolCallName': 'lookup',
+            'subagentRunId': 'two',
+          },
+          {'type': endType, key: 'ghost'},
+          _runFinished,
+        ]);
         expect(result.errors, isEmpty);
-        expect(result.events.first.toJson().containsKey(key), isFalse);
+        expect(result.events.first.toJson()[key], 'existing');
+        expect(
+            result.events
+                .where((event) => event.type.endsWith('_START'))
+                .map((event) => event.toJson()[key]),
+            ['existing', 'ghost']);
       }
       final attribution = await _consume([
         {

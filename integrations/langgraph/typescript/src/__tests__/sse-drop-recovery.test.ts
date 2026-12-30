@@ -1,6 +1,7 @@
 /**
  * Repro for the SSE-stream-drop bug (OSS-28 / GitHub #1278) on the
  * TypeScript LangGraph integration.
+ * Also covers SDK reconnects after a clean close before end on Agent Server 0.19+.
  *
  * The Python integration was fixed by an ID guard in `prepare_stream`
  * (regenerate only when the last user message id is present in the
@@ -15,6 +16,8 @@
  * message's ID exists in the checkpoint. These tests assert recovery.
  */
 import { describe, it, expect, vi } from "vitest";
+import { Client } from "@langchain/langgraph-sdk";
+import { lastValueFrom, toArray } from "rxjs";
 import { LangGraphAgent } from "../agent";
 
 function buildAgent(checkpointMessages: any[], history: any[]) {
@@ -41,9 +44,11 @@ function buildAgent(checkpointMessages: any[], history: any[]) {
     threads: {
       get: vi.fn().mockResolvedValue({ thread_id: "thread-1" }),
       create: vi.fn().mockResolvedValue({ thread_id: "thread-1" }),
-      getState: vi
-        .fn()
-        .mockResolvedValue({ values: { messages: checkpointMessages }, tasks: [] }),
+      getState: vi.fn().mockResolvedValue({
+        values: { messages: checkpointMessages },
+        tasks: [],
+        next: [],
+      }),
       getHistory: vi.fn().mockResolvedValue(history),
       updateState: vi
         .fn()
@@ -56,7 +61,7 @@ function buildAgent(checkpointMessages: any[], history: any[]) {
       getGraph: vi.fn().mockResolvedValue({ nodes: [], edges: [] }),
       getSchemas: vi.fn().mockResolvedValue({
         input_schema: { properties: { messages: {}, tools: {} } },
-        output_schema: { properties: { messages: {}, tools: {} } },
+        output_schema: { properties: { messages: {}, tools: {}, count: {} } },
       }),
     },
     runs: {
@@ -83,6 +88,73 @@ function buildAgent(checkpointMessages: any[], history: any[]) {
 }
 
 const STREAM_MODE = ["events", "values", "updates", "messages-tuple"] as const;
+
+describe("clean close before end (Agent Server 0.19+)", () => {
+  it("rejoins an active run after a clean SSE close before end", async () => {
+    // Agent Server 0.19+ can close the response without an error when Redis
+    // disconnects. Exercise the real SDK reader, including its status probe.
+    const { agent } = buildAgent([], []);
+    const run = "/threads/thread-1/runs/server-run";
+    const headers = {
+      "Content-Type": "text/event-stream",
+      Location: run + "/stream",
+    };
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response('id: 1-0\nevent: values\ndata: {"messages":[]}\n\n', {
+          headers,
+        }),
+      )
+      .mockResolvedValueOnce(Response.json({ status: "running" }))
+      .mockResolvedValueOnce(
+        new Response(
+          // The adapter snapshots cached values at the next node event.
+          'id: 2-0\nevent: values\ndata: {"messages":[],"count":1}\n\n' +
+            'id: 3-0\nevent: events\ndata: {"event":"on_chain_start","metadata":{"langgraph_node":"agent"},"data":{}}\n\n' +
+            'id: 4-0\nevent: end\ndata: {"status":"success","run_id":"server-run"}\n\n',
+          { headers },
+        ),
+      );
+    const client = new Client({
+      apiUrl: "http://localhost:8000",
+      callerOptions: { fetch },
+    });
+    Object.assign(agent.client, { runs: client.runs });
+    const events = await lastValueFrom(
+      agent
+        .run({
+          threadId: "thread-1",
+          runId: "run-1",
+          state: {},
+          tools: [],
+          context: [],
+          messages: [{ id: "h1", role: "user", content: "Hello" }],
+          forwardedProps: {},
+        })
+        .pipe(toArray()),
+    );
+
+    expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+      "/threads/thread-1/runs/stream",
+      run,
+      run + "/stream",
+    ]);
+    expect(
+      new Headers(fetch.mock.calls[2][1].headers).get("Last-Event-ID"),
+    ).toBe("1-0");
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "STATE_SNAPSHOT",
+        snapshot: { messages: [], count: 1 },
+      }),
+    );
+    expect(
+      events.filter((event) => event.type === "RUN_FINISHED"),
+    ).toHaveLength(1);
+    expect(events.at(-1)?.type).toBe("RUN_FINISHED");
+  });
+});
 
 describe("OSS-28 / #1278 SSE-drop recovery (TypeScript)", () => {
   it("recovers from a fresh-UUID resend as a continuation (no throw, no regenerate)", async () => {

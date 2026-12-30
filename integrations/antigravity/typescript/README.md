@@ -24,5 +24,11 @@ const capabilities = await agent.getCapabilities();
 against `AgentCapabilitiesSchema`, throwing on a malformed payload. Override
 `capabilitiesUrl()` or `capabilitiesRequestInit()` to customize the URL or auth.
 
+Runs and `getCapabilities()` both use the agent's `fetch` and follow no
+redirect. On React Native, and wherever the whatwg-fetch polyfill is installed,
+`fetch` ignores `redirect: "manual"`, so both refuse to send a request unless
+you supply a `fetch` that does not follow redirects and set
+`fetchHonorsManualRedirect: true` (see `HttpAgentConfig` in `@ag-ui/client`).
+
 See the [Python package](../python/README.md) for the server, the event
 mapping, and the human-in-the-loop design.

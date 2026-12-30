@@ -432,6 +432,17 @@ TEST(StateManagerTest, CopyArrayElement) {
     EXPECT_EQ(arr[3], 1);
 }
 
+// A copy writes the value that "from" held before the operation. When "from"
+// is an ancestor of a path that does not exist yet, the objects that the add
+// creates along that path are not part of the copy.
+TEST(StateManagerTest, CopyOfAncestorIntoMissingPathCopiesTheSourceAsItWas) {
+    StateManager manager(nlohmann::json{{"counter", 0}});
+
+    manager.applyPatch(nlohmann::json::array({{{"op", "copy"}, {"from", "/"}, {"path", "/p/q"}}}));
+
+    EXPECT_EQ(manager.currentState(), nlohmann::json::parse(R"({"counter":0,"p":{"q":{"counter":0}}})"));
+}
+
 TEST(StateManagerTest, CopyNonExistentSource) {
     nlohmann::json initialState = {{"a", 1}};
     StateManager manager(initialState);
