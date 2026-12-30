@@ -197,7 +197,9 @@ function hasArgumentsFor(id: string, messages: Message[]): boolean {
     (message) =>
       message.role === "assistant" &&
       message.toolCalls?.some(
-        (tc) => tc.id === id && !/^\s*(\{\s*\})?\s*$/.test(tc.function.arguments),
+        (tc) =>
+          tc.id === id &&
+          !["", "{}"].includes(tc.function.arguments.replace(/\s/g, "")),
       ),
   );
 }
