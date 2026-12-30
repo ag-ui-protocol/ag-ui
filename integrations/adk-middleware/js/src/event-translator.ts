@@ -69,6 +69,8 @@ function isFunctionResponsePart(part: AdkPart): part is FunctionResponsePart {
  */
 interface StreamState {
   openTextId?: string;
+  lastTextId?: string;
+  lastTextInvocationId?: string;
   openReasoningId?: string;
   lastReasoningId?: string;
   streamedText: string;
@@ -94,11 +96,17 @@ function tagFields(stream: StreamState): { subagentRunId?: string } {
   return stream.subagentRunId ? { subagentRunId: stream.subagentRunId } : {};
 }
 
-/** Forget the accumulators once a model turn (or an invocation) has ended. */
+/** Forget the streaming accumulators once a non-partial event finishes. */
 function resetStream(stream: StreamState): void {
   stream.streamedText = "";
   stream.streamedReasoning = "";
   stream.lastReasoningId = undefined;
+}
+
+/** Forget the remembered assistant parent ID at a turn or invocation boundary. */
+function clearTurnParent(stream: StreamState): void {
+  stream.lastTextId = undefined;
+  stream.lastTextInvocationId = undefined;
 }
 
 /** Tracker inputs the coordinator derives from the runner and the resume. */
@@ -192,7 +200,7 @@ export class ADKEventTranslator {
     return [...this.emittedMessageIds];
   }
 
-  translate(event: AdkEvent): AGUIEvent[] {
+  translate(event: AdkEvent, allowSplitAggregates = true): AGUIEvent[] {
     this.collectUsage(event);
     if (event.errorCode) {
       this.tracker.onError(event);
@@ -263,6 +271,18 @@ export class ADKEventTranslator {
     if (!event.partial) {
       output.push(...this.closeStream(stream));
       resetStream(stream);
+      // A split aggregate may still deliver calls under the same invocation.
+      if (
+        !allowSplitAggregates ||
+        !event.invocationId ||
+        event.finishReason !== undefined ||
+        event.turnComplete === true
+      ) {
+        clearTurnParent(stream);
+      }
+    } else if (!stream.streamedText) {
+      // A fresh partial has no assistant text from this streaming turn yet.
+      clearTurnParent(stream);
     }
 
     if (this.emitRawEvents || !mapped) {
@@ -331,6 +351,7 @@ export class ADKEventTranslator {
     }
     const output = this.closeStream(stream);
     resetStream(stream);
+    clearTurnParent(stream);
     return output;
   }
 
@@ -340,9 +361,6 @@ export class ADKEventTranslator {
     thought: boolean,
   ): AGUIEvent[] {
     const { event, raw, metadata, stream, tag } = ctx;
-    const output = thought
-      ? this.closeText(stream)
-      : this.closeReasoning(stream);
 
     const previouslyEmitted = thought
       ? stream.streamedReasoning
@@ -356,8 +374,12 @@ export class ADKEventTranslator {
       stream.streamedText = accumulated;
     }
     if (!delta) {
-      return output;
+      return [];
     }
+
+    const output = thought
+      ? this.closeText(stream)
+      : this.closeReasoning(stream);
 
     if (thought) {
       if (!stream.openReasoningId) {
@@ -394,6 +416,8 @@ export class ADKEventTranslator {
 
     if (!stream.openTextId) {
       stream.openTextId = event.id;
+      stream.lastTextId = event.id;
+      stream.lastTextInvocationId = event.invocationId;
       this.emittedAssistantMessages.add(event.id);
       this.emittedMessageIds.add(event.id);
       output.push({
@@ -453,8 +477,17 @@ export class ADKEventTranslator {
     const call = part.functionCall;
     // A streamed sentence and the call that follows it are one model turn:
     // the aggregate event carries a new id, but the call belongs to the
-    // assistant message already open on this stream.
-    const parentMessageId = ctx.stream.openTextId ?? event.id;
+    // assistant message already emitted on this stream in the same turn.
+    // Within an active event or partial->aggregate sequence, lastTextId is
+    // cleared on non-partial completion whenever invocationId is absent, so
+    // cross-event reuse only occurs when both events share a non-empty id.
+    const sameInvocationParent =
+      ctx.stream.lastTextId &&
+      ctx.stream.lastTextInvocationId === event.invocationId
+        ? ctx.stream.lastTextId
+        : undefined;
+    const parentMessageId =
+      ctx.stream.openTextId ?? sameInvocationParent ?? event.id;
     const output = this.closeStream(ctx.stream);
     // Progressive ADK streaming exposes partial function-call fragments and
     // later emits one complete aggregate call. Emitting the first fragment
@@ -538,6 +571,11 @@ export class ADKEventTranslator {
     const { event } = ctx;
     const response = part.functionResponse;
     const output = this.closeStream(ctx.stream);
+    // ADK reuses the same invocationId across model->tool->model rounds in one
+    // run, so a function response ends the preceding model turn; any subsequent
+    // tool-only model turn must start a new assistant message instead of
+    // attaching retroactively to the pre-tool text.
+    clearTurnParent(ctx.stream);
     const { toolCallId, messageId } = toolResultIds(
       event.id,
       response.id,

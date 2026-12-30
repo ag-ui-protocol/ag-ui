@@ -137,7 +137,7 @@ export const agentsIntegrations = {
 
   "adk-middleware": async () => {
     const agents = mapAgents(
-      (path) => new ADKAgent({ url: `${envVars.adkMiddlewareUrl}/${path}` }),
+      (path) => new ADKAgent({ url: `${envVars.adkMiddlewareUrl}/${path}/` }),
       {
         agentic_chat: "chat",
         agentic_generative_ui: "adk-agentic-generative-ui",
@@ -693,7 +693,7 @@ export const agentsIntegrations = {
         },
       ),
       human_in_the_loop: new AWSStrandsAgent({
-        url: `${envVars.awsStrandsUrl}/human-in-the-loop`,
+        url: `${envVars.awsStrandsUrl}/human-in-the-loop/`,
         debug: true,
       }),
     };
@@ -704,6 +704,33 @@ export const agentsIntegrations = {
     }
     return agents;
   },
+
+  // The Strands harness (`strands-harness`), served by `StrandsHarnessAgent`:
+  // the Python demos of the lane above, each on a harness instead of a plain
+  // agent, plus the harness's own approval gate. Same AG-UI client.
+  "aws-strands-harness": async () => ({
+    ...mapAgents(
+      (path) =>
+        new AWSStrandsAgent({
+          url: `${envVars.awsStrandsHarnessUrl}/${path}/`,
+        }),
+      {
+        agentic_chat: "agentic-chat",
+        // The adapter puts the client's context into the prompt, so the
+        // plain chat agent serves the generative UI demos.
+        generative_ui_markdown: "agentic-chat",
+        generative_ui_tool: "agentic-chat",
+        backend_tool_rendering: "backend-tool-rendering",
+        agentic_generative_ui: "agentic-generative-ui",
+        shared_state: "shared-state",
+        human_in_the_loop: "human-in-the-loop",
+        interrupt: "interrupt",
+        tool_approval: "tool-approval",
+        predictive_state_updates: "predictive-state-updates",
+        tool_based_generative_ui: "tool-based-generative-ui",
+      },
+    ),
+  }),
 
   "aws-strands-typescript": async () => {
     // TS example server mounts every endpoint on hyphenated paths (matching the
@@ -756,7 +783,9 @@ export const agentsIntegrations = {
   },
 
   ag2: async () =>
-    mapAgents((path) => new Ag2Agent({ url: `${envVars.ag2Url}/${path}` }), {
+    // The trailing slash is the mounted demo's own URL; without it the server
+    // answers with a redirect, which the client does not follow.
+    mapAgents((path) => new Ag2Agent({ url: `${envVars.ag2Url}/${path}/` }), {
       agentic_chat: "agentic_chat",
       // The adapter puts the client's context into the prompt, so the
       // plain chat agent serves the generative UI demos.
@@ -902,6 +931,10 @@ export const agentsIntegrations = {
         generative_ui_tool: "agentic-chat",
       },
     ),
+
+  pi: async () => ({
+    agentic_chat: new HttpAgent({ url: `${envVars.piUrl}/agentic_chat` }),
+  }),
 
   watsonx: async () => {
     const agent = new WatsonxAgent({

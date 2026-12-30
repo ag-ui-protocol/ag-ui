@@ -260,6 +260,14 @@ const ALL_SERVICES = {
       env: { PORT: 8017, STRANDS_DEMO_FIXED_WEATHER: "1" },
     },
   ],
+  "aws-strands-harness": [
+    {
+      command: "poetry run dev-harness",
+      name: "AWS Strands Harness",
+      cwd: path.join(integrationsRoot, "aws-strands/python/examples"),
+      env: { PORT: 8033, STRANDS_DEMO_FIXED_WEATHER: "1" },
+    },
+  ],
   "aws-strands-typescript": [
     {
       command: "pnpm run dojo",
@@ -397,6 +405,18 @@ const ALL_SERVICES = {
       },
     },
   ],
+  pi: [
+    {
+      command: "pnpm start",
+      name: "Pi",
+      cwd: path.join(integrationsRoot, "community/pi/typescript"),
+      env: {
+        PORT: 8032,
+        OPENAI_BASE_URL:
+          process.env.OPENAI_BASE_URL || `http://localhost:${AIMOCK_PORT}/v1`,
+      },
+    },
+  ],
   "cloudflare-agents": [
     {
       // wrangler dev runs the Worker on a local workerd with a local Durable
@@ -479,6 +499,7 @@ const ALL_SERVICES = {
         AGUI_DOTNET_URL: "http://localhost:8023",
         AWS_STRANDS_URL: "http://localhost:8017",
         AWS_STRANDS_TYPESCRIPT_URL: "http://localhost:8022",
+        AWS_STRANDS_HARNESS_URL: "http://localhost:8033",
         CLAUDE_AGENT_SDK_PYTHON_URL: "http://localhost:8019",
         CLAUDE_AGENT_SDK_TYPESCRIPT_URL: "http://localhost:8020",
         CLAUDE_MANAGED_AGENTS_DOTNET_URL: "http://localhost:8026",
@@ -487,6 +508,7 @@ const ALL_SERVICES = {
         LANGROID_URL: "http://localhost:8021",
         SPRING_AI_URL: "http://localhost:8028",
         CLOUDFLARE_AGENTS_URL: "http://localhost:8030",
+        PI_URL: "http://localhost:8032",
         OPENAI_AGENTS_PYTHON_URL: "http://localhost:8031",
         ...adkJsEnv,
         ...watsonxEnv,
@@ -524,6 +546,7 @@ const ALL_SERVICES = {
         AGUI_DOTNET_URL: "http://localhost:8023",
         AWS_STRANDS_URL: "http://localhost:8017",
         AWS_STRANDS_TYPESCRIPT_URL: "http://localhost:8022",
+        AWS_STRANDS_HARNESS_URL: "http://localhost:8033",
         CLAUDE_AGENT_SDK_PYTHON_URL: "http://localhost:8019",
         CLAUDE_AGENT_SDK_TYPESCRIPT_URL: "http://localhost:8020",
         CLAUDE_MANAGED_AGENTS_DOTNET_URL: "http://localhost:8026",
@@ -532,6 +555,7 @@ const ALL_SERVICES = {
         LANGROID_URL: "http://localhost:8021",
         SPRING_AI_URL: "http://localhost:8028",
         CLOUDFLARE_AGENTS_URL: "http://localhost:8030",
+        PI_URL: "http://localhost:8032",
         OPENAI_AGENTS_PYTHON_URL: "http://localhost:8031",
         ...adkJsEnv,
         ...watsonxEnv,

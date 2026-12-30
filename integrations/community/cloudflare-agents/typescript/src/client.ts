@@ -8,6 +8,7 @@ import {
   EventType,
   HttpAgent,
   enforceOutgoingInput,
+  fetchWithoutRedirects,
   runHttpRequest,
   transformHttpEventStream,
   type AgentConfig,
@@ -15,6 +16,7 @@ import {
   type HttpAgentConfig,
   type RunAgentInput,
 } from "@ag-ui/client";
+import type { AgentCapabilities } from "@ag-ui/core";
 import { Observable } from "rxjs";
 import { ABORT_FRAME, EVENT_FRAME, RUN_FRAME, parseFrame, threadUrl } from "./protocol";
 
@@ -30,6 +32,16 @@ export { threadUrl } from "./protocol";
  * ```
  */
 export class CloudflareAgentsHttpAgent extends HttpAgent {
+  /**
+   * Declares this agent's framework. A host reads `identity.type` to tell
+   * which framework an agent runs on; a bundler can rename the class, so the
+   * class name cannot tell it. Other capabilities stay undeclared, which AG-UI
+   * reads as unknown, not as unsupported.
+   */
+  override async getCapabilities(): Promise<AgentCapabilities> {
+    return { identity: { type: "cloudflare-agents" } };
+  }
+
   constructor(config: HttpAgentConfig) {
     super(config);
   }
@@ -37,10 +49,14 @@ export class CloudflareAgentsHttpAgent extends HttpAgent {
   // `HttpAgent.clone()` keeps the prototype, so clones route by thread too.
   run(input: RunAgentInput): Observable<BaseEvent> {
     const url = threadUrl(this.url, input.threadId);
+    // Like HttpAgent.run(), following no redirect, and with its
+    // fetchHonorsManualRedirect opt-in (needed on React Native).
     const events = runHttpRequest(() =>
-      this.fetch(
+      fetchWithoutRedirects(
+        (input: string, init: RequestInit) => this.fetch(input, init),
         url,
         this.requestInit(enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries })),
+        { fetchHonorsManualRedirect: this.fetchHonorsManualRedirect },
       ),
     );
     return transformHttpEventStream(events, this.debugLogger);
@@ -65,6 +81,16 @@ export interface CloudflareAgentsClientConfig extends AgentConfig {
  * thread's Durable Object. The connection closes when the run ends.
  */
 export class CloudflareAgentsClient extends AbstractAgent {
+  /**
+   * Declares this agent's framework. A host reads `identity.type` to tell
+   * which framework an agent runs on; a bundler can rename the class, so the
+   * class name cannot tell it. Other capabilities stay undeclared, which AG-UI
+   * reads as unknown, not as unsupported.
+   */
+  override async getCapabilities(): Promise<AgentCapabilities> {
+    return { identity: { type: "cloudflare-agents" } };
+  }
+
   readonly url: string;
   private readonly WebSocketImpl?: WebSocketConstructor;
   private active: { socket: WebSocket; runId: string; aborted: boolean } | null = null;

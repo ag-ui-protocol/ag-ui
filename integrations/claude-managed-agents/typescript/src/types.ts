@@ -103,7 +103,11 @@ export interface ManagedAgentsAgentConfig extends AgentConfig {
   agentVersion?: number;
   /** ID of the environment the agent runs in. */
   environmentId: string;
-  /** Anthropic client. Defaults to `new Anthropic()`, which reads `ANTHROPIC_API_KEY`. */
+  /**
+   * Anthropic client. The default reads `ANTHROPIC_API_KEY`, like
+   * `new Anthropic()`, and follows no redirect. A client passed here is used as
+   * it is: refusing redirects is then up to whoever built it.
+   */
   client?: Anthropic;
   /**
    * Thread↔session store. Defaults to an in-memory store. Records are keyed by

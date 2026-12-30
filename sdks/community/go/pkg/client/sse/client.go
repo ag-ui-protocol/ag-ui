@@ -16,6 +16,7 @@ import (
 )
 
 type Config struct {
+	// Endpoint is the agent URL. Redirects are not followed, so configure the final URL.
 	Endpoint       string
 	APIKey         string
 	AuthHeader     string
@@ -74,6 +75,12 @@ func NewClient(config Config) *Client {
 	httpClient := &http.Client{
 		Transport: transport,
 		Timeout:   0,
+		// Never follow a redirect: net/http would re-send the run request,
+		// with its body (on 307/308) and its credential headers, to the
+		// Location host. stream refuses the 3xx response instead.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
 	return &Client{
@@ -149,6 +156,16 @@ func (c *Client) stream(opts StreamOptions) (<-chan Frame, <-chan error, error) 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to execute request: %w", err)
+	}
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		// The body is closed unread: it comes from the redirecting server
+		// and may never end. The error names the endpoint by its origin
+		// only, as the path and query can carry credentials.
+		_ = resp.Body.Close()
+		return nil, nil, fmt.Errorf(
+			"Refused a %d redirect from %s://%s: redirects are not followed; configure the final URL instead",
+			resp.StatusCode, req.URL.Scheme, req.URL.Host)
 	}
 
 	if resp.StatusCode != http.StatusOK {

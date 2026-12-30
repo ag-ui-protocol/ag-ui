@@ -1,6 +1,13 @@
 import type { BaseEvent, RunAgentInput } from "@ag-ui/client";
 import { readRunAgentInput } from "./input";
-import { runAGUI, type AGUIRunHandler, type AGUIState, type ApprovalStore, type StateStore } from "./run";
+import {
+  runAGUI,
+  type AGUIRunHandler,
+  type AGUIState,
+  type ApprovalStore,
+  type ApprovalValues,
+  type StateStore,
+} from "./run";
 
 export interface HandleAGUIRequestOptions<State = AGUIState> {
   /** Where shared state lives. Defaults to the state in the request. */
@@ -11,6 +18,8 @@ export interface HandleAGUIRequestOptions<State = AGUIState> {
    * `experimental_toolApprovalSecret`, a resume trusts the client's history.
    */
   approvals?: ApprovalStore;
+  /** The tools whose approval carries a value, and its schema. */
+  approvalValues?: ApprovalValues;
   /** Extra response headers (CORS, for instance). */
   headers?: HeadersInit;
 }
@@ -66,6 +75,7 @@ export async function handleAGUIRequest<State = AGUIState>(
     state: options.state,
     approvals: options.approvals,
     request,
+    approvalValues: options.approvalValues,
   });
   return eventStreamResponse(events, {
     headers: options.headers,

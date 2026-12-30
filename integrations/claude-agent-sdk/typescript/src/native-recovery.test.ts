@@ -5,6 +5,49 @@ import { NativeHistory, type ChildCheckpoint } from "./native-history";
 import { NativeChildRecovery } from "./native-recovery";
 const { queryMock } = vi.hoisted(() => ({ queryMock: vi.fn() }));
 vi.mock("@anthropic-ai/claude-agent-sdk", () => ({ query: queryMock }));
+it.each(["2.1.306", "2.1.350", "2.1.351"])(
+  "checks the active CLI independently of readable history (CLI %s)",
+  async (version) => {
+    const init = {
+      type: "system",
+      subtype: "init",
+      claude_code_version: version,
+    };
+    queryMock.mockImplementationOnce(() =>
+      Object.assign(
+        (async function* () {
+          yield init;
+        })(),
+        { close: vi.fn() },
+      ),
+    );
+    const recovery = new NativeChildRecovery({
+      directory: "unused",
+      tools: ["Read"],
+      execute: vi.fn(),
+      acquire: async () => async () => {},
+    });
+    const messages = recovery.run(
+      {
+        threadId: "thread",
+        runId: "run",
+        messages: [],
+        tools: [],
+        context: [],
+        state: {},
+        forwardedProps: {},
+      },
+      { sessionId: "11111111-1111-4111-8111-111111111111" },
+      "start",
+    );
+    if (version === "2.1.350") {
+      expect((await messages.next()).value).toEqual(init);
+      expect((await messages.next()).done).toBe(true);
+    } else {
+      await expect(messages.next()).rejects.toThrow("requires CLI 2.1.350");
+    }
+  },
+);
 it.each([false, true])(
   "denies a parent Agent during bridge recovery (background=%s)",
   async (background) => {

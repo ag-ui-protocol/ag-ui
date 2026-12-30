@@ -2,7 +2,19 @@
 
 ## Unreleased
 
+- Subclasses can override `constructClone(config)` to preserve their `run()` behavior and supply any required constructor arguments. By default, `clone()` still creates a base `MastraAgent`. It copies the public alias, headers and middleware list onto the fresh instance.
 - `getCapabilities()` now declares the adapter package version as `identity.metadata.adapterVersion`, so a host can tell which bridge release an app runs.
+
+## 2.1.1 — 2026-12-08
+
+- `@mastra/client-js` is now an optional peer dependency; loaded dynamically only in the remote capability probe branch.
+- Local agent typing stays strict without `@mastra/client-js`, falling back to local agents when the peer is absent.
+- Fixed step boundaries, reasoning, and results being lost when snapshot results change or reorder IDs.
+- Documented that TypeScript projects without `@mastra/client-js` may need `skipLibCheck`.
+
+### Breaking changes
+
+- Verify local agent typing after upgrade: without `@mastra/client-js`, `agent` previously accepted anything under `skipLibCheck` but is now strict.
 
 ## 2.1.0 — 2026-11-27
 

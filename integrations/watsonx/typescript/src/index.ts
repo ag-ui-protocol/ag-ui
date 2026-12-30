@@ -23,8 +23,11 @@ import {
   PROTOCOL_VERSION,
   contentHasMedia,
   contentToText,
+  fetchWithoutRedirects,
 } from "@ag-ui/client";
 import { Observable } from "rxjs";
+import type { AgentCapabilities } from "@ag-ui/core";
+import { globalFetch } from "./global-fetch";
 
 const IAM_TOKEN_URL = "https://iam.cloud.ibm.com/identity/token";
 const FETCH_TIMEOUT_MS = 120_000;
@@ -43,14 +46,35 @@ export interface WatsonxAgentConfig {
    * Use it for a private endpoint or an OpenAI-compatible mock.
    */
   baseUrl?: string;
+  /**
+   * Declares that the global `fetch` does not follow redirects itself. On
+   * React Native, and wherever the whatwg-fetch polyfill is installed, fetch
+   * ignores `redirect: "manual"`, so the agent refuses to send a request
+   * unless this is true. Set it only after replacing the global `fetch` with
+   * one that returns the 3xx instead of following it (for example, one over a
+   * native HTTP client with redirects turned off); with any other fetch, a
+   * redirect re-sends the credentials and the body to the redirect target.
+   */
+  fetchHonorsManualRedirect?: boolean;
 }
 
 export class WatsonxAgent extends AbstractAgent {
+  /**
+   * Declares this agent's framework. A host reads `identity.type` to tell
+   * which framework an agent runs on; a bundler can rename the class, so the
+   * class name cannot tell it. Other capabilities stay undeclared, which AG-UI
+   * reads as unknown, not as unsupported.
+   */
+  override async getCapabilities(): Promise<AgentCapabilities> {
+    return { identity: { type: "watsonx" } };
+  }
+
   private region: string;
   private instanceId: string;
   private watsonxAgentId: string;
   private apiKey?: string;
   private baseUrlOverride?: string;
+  private fetchHonorsManualRedirect: boolean;
   private cachedToken?: string;
   private tokenExpiresAt = 0;
   private tokenRefreshPromise?: Promise<string>;
@@ -67,6 +91,7 @@ export class WatsonxAgent extends AbstractAgent {
     this.watsonxAgentId = config.agentId;
     this.apiKey = config.apiKey;
     this.baseUrlOverride = config.baseUrl?.replace(/\/+$/, "");
+    this.fetchHonorsManualRedirect = config.fetchHonorsManualRedirect ?? false;
     this.cachedToken = config.bearerToken;
     if (config.bearerToken) {
       this.tokenExpiresAt = Date.now() + 55 * 60 * 1000;
@@ -98,11 +123,16 @@ export class WatsonxAgent extends AbstractAgent {
   }
 
   private async refreshToken(): Promise<string> {
-    const response = await fetch(IAM_TOKEN_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: `grant_type=urn:ibm:params:oauth:grant-type:apikey&apikey=${encodeURIComponent(this.apiKey!)}`,
-    });
+    const response = await fetchWithoutRedirects(
+      globalFetch,
+      IAM_TOKEN_URL,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: `grant_type=urn:ibm:params:oauth:grant-type:apikey&apikey=${encodeURIComponent(this.apiKey!)}`,
+      },
+      { fetchHonorsManualRedirect: this.fetchHonorsManualRedirect },
+    );
 
     if (!response.ok) {
       throw new Error(
@@ -222,7 +252,8 @@ export class WatsonxAgent extends AbstractAgent {
     subscriber.next(stepStarted);
     this.stepInProgress = true;
 
-    const response = await fetch(
+    const response = await fetchWithoutRedirects(
+      globalFetch,
       `${this.baseUrl}/v1/orchestrate/${this.watsonxAgentId}/chat/completions`,
       {
         method: "POST",
@@ -234,6 +265,7 @@ export class WatsonxAgent extends AbstractAgent {
         body: JSON.stringify(requestBody),
         signal: combinedSignal,
       },
+      { fetchHonorsManualRedirect: this.fetchHonorsManualRedirect },
     );
 
     if (!response.ok || !response.body) {
@@ -580,6 +612,7 @@ export class WatsonxAgent extends AbstractAgent {
     cloned.watsonxAgentId = this.watsonxAgentId;
     cloned.apiKey = this.apiKey;
     cloned.baseUrlOverride = this.baseUrlOverride;
+    cloned.fetchHonorsManualRedirect = this.fetchHonorsManualRedirect;
     cloned.cachedToken = this.cachedToken;
     cloned.tokenExpiresAt = this.tokenExpiresAt;
     cloned.stepInProgress = false;

@@ -100,6 +100,12 @@ The tool call and its result stream to the UI, and the result is returned to the
 | `streamDeltas`                    | `true`              | Request text/thinking previews for token streaming.                                                                                                                                                                                                                                                         |
 | `onError`                         | none                | Notified when a best-effort operation fails. May be `async`; its rejection is absorbed, so nothing it does can fail a run. Bounded like any other best-effort call, so a hook that never settles cannot hold a run open. With no hook set, the cause goes to `console.error` instead — never to the client. |
 
+### Redirects
+
+The default client follows no redirect, because following one would re-send the API key and the run input to the redirect target. A redirected request fails the run, and `onError` gets the reason. If you set `ANTHROPIC_BASE_URL`, use the final URL.
+
+Where `fetch` follows redirects itself (React Native, or the whatwg-fetch polyfill), the default client sends nothing. A `client` you pass is used as it is, so refusing redirects is then up to you.
+
 ## Security: authenticate and bind threads to callers
 
 AG-UI thread IDs are supplied by the client and this agent keys thread↔session state by `managedAgentId:threadId`, so a thread ID is effectively a bearer identifier: **any caller who presents a thread ID resumes that thread's session.** The AG-UI protocol carries no user identity of its own, so authorization is your host's responsibility:

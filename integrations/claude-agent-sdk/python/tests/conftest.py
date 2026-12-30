@@ -15,6 +15,18 @@ import pytest
 from ag_ui.core import RunAgentInput
 
 
+# Environment variables the adapter reads at run time. Tests must not depend
+# on whatever the developer's shell exports, so every test starts with them
+# unset; a test that needs one sets it via ``monkeypatch``.
+_AMBIENT_ENV_VARS = ("AG_UI_HEARTBEAT_SECONDS",)
+
+
+@pytest.fixture(autouse=True)
+def _clear_ambient_env(monkeypatch):
+    for name in _AMBIENT_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+
 # ---------------------------------------------------------------------------
 # Fake Claude Agent SDK stream / message shapes
 #
