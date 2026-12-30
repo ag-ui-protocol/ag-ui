@@ -95,22 +95,30 @@ const RETRYABLE_NETWORK_CODES = new Set([
  * Default retry predicate: transient network failures, HTTP 5xx, 408, and 429.
  * Never retries `AbortError` / `ABORT_ERR`, and never retries other 4xx client
  * errors (400, 401, 403, 404, …). An abort anywhere in the `cause` chain is never
- * retried, and an explicit `cause` HTTP status takes precedence over
- * network-message heuristics on the wrapping error.
+ * retried, and the nearest HTTP status in the chain takes precedence over
+ * network codes and messages on the errors that wrap it.
  */
 export function isRetryableError(error: unknown, _attempt?: number): boolean {
   if (error == null) return false;
-  if (isAbortError(error) || hasAbortCause(error)) return false;
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  let decision: boolean | undefined;
+  while (current != null && typeof current === "object" && !seen.has(current)) {
+    seen.add(current);
+    if (isAbortError(current)) return false;
 
-  const status = getHttpStatus(error);
-  if (status !== undefined) {
-    if (status === 0) return true;
-    if (RETRYABLE_CLIENT_STATUS.has(status)) return true;
-    if (status >= 500 && status <= 599) return true;
-    if (status >= 400 && status <= 499) return false;
+    // Keep the nearest decisive HTTP status, but a deeper abort still wins.
+    if (decision === undefined) {
+      const status = getHttpStatus(current);
+      if (status !== undefined) {
+        if (status === 0 || (status >= 500 && status <= 599)) decision = true;
+        else if (status >= 400 && status <= 499) decision = RETRYABLE_CLIENT_STATUS.has(status);
+      }
+    }
+    current = (current as { cause?: unknown }).cause;
   }
 
-  return isNetworkError(error, 0);
+  return decision ?? isNetworkError(error, 0);
 }
 
 function isAbortError(error: unknown): boolean {
@@ -120,19 +128,6 @@ function isAbortError(error: unknown): boolean {
   if (e.code === "ABORT_ERR" || e.code === 20) return true;
   if (typeof DOMException !== "undefined" && error instanceof DOMException) {
     return error.name === "AbortError" || error.code === DOMException.ABORT_ERR;
-  }
-  return false;
-}
-
-/** True when any error below `error` in its `cause` chain is an abort. */
-function hasAbortCause(error: unknown): boolean {
-  if (error == null || typeof error !== "object") return false;
-  const seen = new Set<unknown>([error]);
-  let cause = (error as { cause?: unknown }).cause;
-  while (cause != null && typeof cause === "object" && !seen.has(cause)) {
-    if (isAbortError(cause)) return true;
-    seen.add(cause);
-    cause = (cause as { cause?: unknown }).cause;
   }
   return false;
 }
@@ -184,18 +179,7 @@ function isNetworkError(error: unknown, depth: number): boolean {
     typeof e.code === "string" ? e.code : typeof e.errno === "string" ? e.errno : undefined;
   if (code && RETRYABLE_NETWORK_CODES.has(code)) return true;
 
-  // Classify an explicit cause before treating this error's message as a
-  // transient network failure. A wrapper such as `fetch failed` must not retry
-  // when the cause is a non-retryable HTTP status.
-  if (e.cause && e.cause !== error) {
-    const causeStatus = getHttpStatus(e.cause);
-    if (causeStatus !== undefined) {
-      if (RETRYABLE_CLIENT_STATUS.has(causeStatus) || causeStatus === 0) return true;
-      if (causeStatus >= 500 && causeStatus <= 599) return true;
-      if (causeStatus >= 400 && causeStatus <= 499) return false;
-    }
-    if (isNetworkError(e.cause, depth + 1)) return true;
-  }
+  if (e.cause && e.cause !== error && isNetworkError(e.cause, depth + 1)) return true;
 
   if (typeof e.message === "string" && isNetworkMessage(e.message)) return true;
   if (
@@ -460,6 +444,12 @@ export class RetryMiddleware extends Middleware {
                   if (stopped || subscriber.closed || signal.aborted) return;
                   waitEmitted = true;
                   teardownDelay();
+                  // Another run on this agent replaced the controller while this one
+                  // waited. A retry would be cancelled by that run instead of this one.
+                  if (abortSignal && abortControllerOf(next)?.signal !== abortSignal) {
+                    fail(error);
+                    return;
+                  }
                   runAttempt();
                 },
                 complete: () => {

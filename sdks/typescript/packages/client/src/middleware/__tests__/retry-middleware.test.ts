@@ -157,6 +157,22 @@ describe("isRetryableError", () => {
     ).toBe(false);
   });
 
+  it.each([
+    { status: 401, expected: false },
+    { status: 403, expected: false },
+    { status: 429, expected: true },
+    { status: 503, expected: true },
+  ])("honors HTTP $status inside network wrappers", ({ status, expected }) => {
+    const cause = httpError(status);
+    const coded = Object.assign(new Error("connect"), { code: "ECONNRESET", cause });
+    const nested = Object.assign(new TypeError("fetch failed"), {
+      cause: Object.assign(new Error("wrapper"), { cause }),
+    });
+
+    expect(isRetryableError(coded)).toBe(expected);
+    expect(isRetryableError(nested)).toBe(expected);
+  });
+
   it("does not retry a fetch-failed wrapper whose cause is AbortError", () => {
     expect(
       isRetryableError(Object.assign(new Error("fetch failed"), { cause: abortError() })),
@@ -902,6 +918,34 @@ describe("RetryMiddleware", () => {
 
     subscription.unsubscribe();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not retry A under B's controller when B starts during backoff", async () => {
+    const gate = new Subject<void>();
+    const posts: string[] = [];
+    const agent = new HttpAgent({
+      url: "https://example.test/agent",
+      threadId: "http-thread",
+      fetch: async (_url, init) => {
+        const { runId } = JSON.parse(String(init.body)) as { runId: string };
+        posts.push(runId);
+        if (runId === "run-a") return jsonErrorResponse(503);
+        return sseResponse([
+          { type: "RUN_STARTED", threadId: "http-thread", runId },
+          { type: "RUN_FINISHED", threadId: "http-thread", runId },
+        ]);
+      },
+    });
+    const sleep = vi.fn(() => gate);
+    agent.use(new RetryMiddleware({ maxRetries: 1, sleep }));
+
+    const runA = agent.runAgent({ runId: "run-a" });
+    await vi.waitFor(() => expect(sleep).toHaveBeenCalledOnce());
+    await agent.runAgent({ runId: "run-b" });
+    gate.next();
+
+    await expect(runA).rejects.toMatchObject({ status: 503 });
+    expect(posts).toEqual(["run-a", "run-b"]);
   });
 
   it("abortRun during backoff cancels retry even if another run starts after", async () => {
