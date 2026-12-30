@@ -251,8 +251,11 @@ function hasArguments(serialized: string): boolean {
  * continuations. Chunk events arrive already expanded to START / ARGS / END.
  */
 class IssuedCalls {
-  /** Ids ever seen with arguments, and the first name seen per id. Only grow. */
-  private readonly idsWithArguments = new Set<string>();
+  /**
+   * Ids ever seen with arguments or under a second name, which may not run
+   * without arguments, and the first name seen per id. Both only grow.
+   */
+  private readonly needArguments = new Set<string>();
   private readonly firstNames = new Map<string, string>();
   /** Calls of the current run that may be executed when the stream ends, by id. */
   private readonly executable = new Map<string, ToolCall>();
@@ -308,10 +311,7 @@ class IssuedCalls {
 
   /** Whether a call was issued without the arguments or name it was seen with. */
   lacksArguments({ id, function: fn }: ToolCall): boolean {
-    return (
-      fn.arguments === "" &&
-      (this.idsWithArguments.has(id) || this.firstNames.get(id) !== fn.name)
-    );
+    return fn.arguments === "" && this.needArguments.has(id);
   }
 
   private noteMessages(messages: Message[]): void {
@@ -321,10 +321,14 @@ class IssuedCalls {
   }
 
   private readonly note = ({ id, function: fn }: ToolCall): void => {
-    if (!this.firstNames.has(id)) this.firstNames.set(id, fn.name);
+    const firstName = this.firstNames.get(id) ?? fn.name;
+    this.firstNames.set(id, firstName);
     // Checking the set first avoids rescanning long arguments on every delta.
-    if (!this.idsWithArguments.has(id) && hasArguments(fn.arguments)) {
-      this.idsWithArguments.add(id);
+    if (
+      !this.needArguments.has(id) &&
+      (fn.name !== firstName || hasArguments(fn.arguments))
+    ) {
+      this.needArguments.add(id);
     }
   };
 }

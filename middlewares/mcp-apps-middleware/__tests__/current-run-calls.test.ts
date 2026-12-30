@@ -565,6 +565,30 @@ describe("MCPAppsMiddleware — several runs in one stream", () => {
     ).toEqual({ executedArguments: [], streams: 1, openCallWarnings: 1 });
   });
 
+  it.each([
+    ["create_view", "ask_user"],
+    ["ask_user", "create_view"],
+  ])(
+    "leaves a call open that the history showed as %s and a snapshot as %s",
+    async (inHistory, inSnapshot) => {
+      expect(
+        await playStreams(
+          [
+            [
+              {
+                events: [
+                  snapshot(historyCall("c1", inSnapshot, "{}")),
+                  ...issue(),
+                ],
+              },
+            ],
+          ],
+          [historyCall("c1", inHistory, "{}")],
+        ),
+      ).toEqual({ executedArguments: [], streams: 1, openCallWarnings: 1 });
+    },
+  );
+
   it("executes a call whose earlier empty arguments were streamed in parts", async () => {
     const parts = [
       createToolCallStartEvent("c1", "create_view"),
