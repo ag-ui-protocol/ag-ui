@@ -216,8 +216,27 @@ export class HttpAgent extends AbstractAgent {
     if (idleTimeoutMs === undefined) return events;
     // The transform keeps reading after its output is unsubscribed, so a
     // detached run would leave the idle timer armed. Abort the request instead,
-    // which clears the timer. Completion and errors do not come through here.
-    return events.pipe(tap({ unsubscribe: () => abortController.abort() }));
+    // which clears the timer.
+    // One HTTP request backs all observers of this run, so abort only when the
+    // last one leaves before the stream completes or errors.
+    let activeObservers = 0;
+    let settled = false;
+    const markSettled = () => {
+      settled = true;
+    };
+    return events.pipe(
+      tap({
+        subscribe: () => {
+          activeObservers++;
+        },
+        complete: markSettled,
+        error: markSettled,
+        finalize: () => {
+          activeObservers--;
+          if (activeObservers === 0 && !settled) abortController.abort();
+        },
+      }),
+    );
   }
 
   public clone(): HttpAgent {

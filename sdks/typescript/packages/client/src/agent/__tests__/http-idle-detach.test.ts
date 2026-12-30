@@ -112,3 +112,76 @@ it("a detached run must not abort its replacement at the old idle deadline", asy
     vi.restoreAllMocks();
   }
 }, 10_000);
+
+it("aborts a shared run only when its last observer leaves", async () => {
+  vi.useFakeTimers();
+  const enc = new TextEncoder();
+  let streamController!: ReadableStreamDefaultController<Uint8Array>;
+  const aborted = vi.fn();
+  const fetchFixture = vi.fn<HttpAgentFetchFn>((_url, init) => {
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        streamController = c;
+      },
+    });
+    init.signal!.addEventListener("abort", () => {
+      aborted();
+      streamController.error(new DOMException("The operation was aborted.", "AbortError"));
+    });
+    return Promise.resolve(
+      new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    );
+  });
+  const frame = (event: object) => enc.encode("data: " + JSON.stringify(event) + "\n\n");
+  const agent = new HttpAgent({
+    url: "https://example.test/no-network-fixture",
+    threadId: "idle-shared-thread",
+    idleTimeoutMs: 2_000,
+    fetch: fetchFixture,
+  });
+
+  try {
+    const events = agent.run({
+      threadId: agent.threadId,
+      runId: "shared",
+      messages: [],
+      state: {},
+      tools: [],
+      context: [],
+      forwardedProps: {},
+    });
+    const seenByA: string[] = [];
+    const seenByB: string[] = [];
+    const onError = vi.fn();
+    const a = events.subscribe({ next: (event) => seenByA.push(event.type), error: onError });
+    const b = events.subscribe({ next: (event) => seenByB.push(event.type), error: onError });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchFixture).toHaveBeenCalledOnce();
+
+    streamController.enqueue(
+      frame({ type: EventType.RUN_STARTED, threadId: agent.threadId, runId: "shared" }),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+
+    a.unsubscribe();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(aborted).not.toHaveBeenCalled();
+
+    streamController.enqueue(frame({ type: EventType.STEP_STARTED, stepName: "after A left" }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(seenByA).toEqual([EventType.RUN_STARTED]);
+    expect(seenByB).toEqual([EventType.RUN_STARTED, EventType.STEP_STARTED]);
+
+    b.unsubscribe();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(aborted).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(onError).not.toHaveBeenCalled();
+  } finally {
+    if (!agent.abortController.signal.aborted) agent.abortController.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  }
+});
