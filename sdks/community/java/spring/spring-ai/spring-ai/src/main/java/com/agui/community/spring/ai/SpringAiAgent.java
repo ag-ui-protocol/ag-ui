@@ -486,6 +486,9 @@ public final class SpringAiAgent implements Agent {
         Flux<Event> turnEvents = Flux.concat(
                 stream(messages, advertised).concatMapIterable(translator::onChunk),
                 Flux.defer(() -> Flux.fromIterable(translator.finish())));
+        turnEvents = turnEvents.onErrorResume(error -> Flux.concat(
+                Flux.fromIterable(translator.flushBeforeError()),
+                Flux.error(error)));
         if (emitDeltas) {
             turnEvents = turnEvents.map(event -> asStateDelta(event, inputState));
         }

@@ -20,6 +20,9 @@ import java.util.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.part.MessagePart;
+import org.springframework.ai.chat.messages.part.ReasoningPart;
+import org.springframework.ai.chat.messages.part.TextPart;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.util.JsonHelper;
 
@@ -37,7 +40,7 @@ import org.springframework.ai.util.JsonHelper;
  * TOOL_CALL_START, TOOL_CALL_ARGS*, TOOL_CALL_END
  * </pre>
  *
- * <p>Reasoning is detected from inline {@code <think>...</think>} tags in the
+ * <p>Reasoning is also detected from inline {@code <think>...</think>} tags in the
  * streamed text via {@link ReasoningSegmenter}; content inside the tags becomes
  * the reasoning sub-stream and content outside becomes text. Switching between
  * text, reasoning and tool calls closes whichever message is currently open
@@ -71,6 +74,7 @@ final class SpringAiEventTranslator {
     private final String reasoningMessageId;
     private final String stateToolName;
     private final ReasoningSegmenter segmenter = new ReasoningSegmenter();
+    private final List<DeferredNativeReasoning> deferredNativeReasoning = new ArrayList<>();
 
     private Mode mode = Mode.NONE;
     private boolean textOpen;
@@ -95,6 +99,9 @@ final class SpringAiEventTranslator {
         ToolCallBuffer(String name) {
             this.name = name;
         }
+    }
+
+    private record DeferredNativeReasoning(String text, int pendingOffset) {
     }
 
     // A call to the state tool is intercepted: its streamed arguments are buffered
@@ -125,14 +132,31 @@ final class SpringAiEventTranslator {
         }
         AssistantMessage message = response.getResult().getOutput();
 
-        String text = message.getText();
-        if (Objects.nonNull(text) && !text.isEmpty()) {
-            for (ReasoningSegmenter.Segment segment : segmenter.feed(text)) {
-                emitSegment(segment, events);
+        for (MessagePart part : message.getParts()) {
+            if (part instanceof TextPart textPart) {
+                String text = textPart.text();
+                if (Objects.nonNull(text) && !text.isEmpty()) {
+                    emitTextPart(text, events);
+                }
+            } else if (part instanceof ReasoningPart reasoningPart) {
+                String reasoning = reasoningPart.text();
+                // Empty native parts must not change the active text/reasoning mode.
+                if (Objects.nonNull(reasoning) && !reasoning.isEmpty()) {
+                    if (segmenter.hasPendingTagPrefix()) {
+                        deferredNativeReasoning.add(
+                                new DeferredNativeReasoning(reasoning, segmenter.pendingPrefixLength()));
+                    } else {
+                        emitNativeReasoning(reasoning, events);
+                    }
+                }
             }
         }
 
         if (message.hasToolCalls()) {
+            // A tool call ends the assistant content stream. Resolve any pending
+            // inline-tag prefix and native reasoning before emitting tool events,
+            // otherwise finish() would deliver earlier content after tool arguments.
+            flushPendingAndDeferred(events);
             closeOpenMessage(events);
             for (AssistantMessage.ToolCall toolCall : message.getToolCalls()) {
                 handleToolCall(toolCall, events);
@@ -149,9 +173,7 @@ final class SpringAiEventTranslator {
      */
     List<Event> finish() {
         List<Event> events = new ArrayList<>();
-        for (ReasoningSegmenter.Segment segment : segmenter.flush()) {
-            emitSegment(segment, events);
-        }
+        flushPendingAndDeferred(events);
         closeOpenMessage(events);
         for (String id : openToolCalls) {
             events.add(new ToolCallEndEvent(id));
@@ -167,6 +189,92 @@ final class SpringAiEventTranslator {
             }
         }
         return events;
+    }
+
+    /**
+     * Flushes content buffered before an upstream stream error. Unlike {@link #finish()},
+     * this does not emit state snapshots or close tool calls; it only preserves pending
+     * text/reasoning output and closes the active message lifecycle.
+     *
+     * @return the pending content events, in stream order
+     */
+    List<Event> flushBeforeError() {
+        List<Event> events = new ArrayList<>();
+        flushPendingAndDeferred(events);
+        closeOpenMessage(events);
+        return events;
+    }
+
+    private void emitTextPart(String text, List<Event> events) {
+        if (deferredNativeReasoning.isEmpty() || !segmenter.hasPendingTagPrefix()) {
+            for (ReasoningSegmenter.Segment segment : segmenter.feed(text)) {
+                emitSegment(segment, events);
+            }
+            return;
+        }
+
+        int completionLength = segmenter.pendingTagCompletionLength(text);
+        if (completionLength < 0) {
+            // The new text is still only a partial tag; keep the native part queued
+            // until the tag is either completed or disproved.
+            for (ReasoningSegmenter.Segment segment : segmenter.feed(text)) {
+                emitSegment(segment, events);
+            }
+        } else if (completionLength == 0) {
+            // The candidate was ordinary text. Emit it with native parts at the
+            // positions where they occurred, then parse the new text normally.
+            flushPendingAndDeferred(events);
+            for (ReasoningSegmenter.Segment segment : segmenter.feed(text)) {
+                emitSegment(segment, events);
+            }
+        } else {
+            // The candidate was a real tag. Consume just its remaining characters
+            // before the native part, preserving the native part's stream position
+            // relative to any content after the tag.
+            for (ReasoningSegmenter.Segment segment : segmenter.feed(text.substring(0, completionLength))) {
+                emitSegment(segment, events);
+            }
+            emitDeferredNativeReasoning(events);
+            for (ReasoningSegmenter.Segment segment : segmenter.feed(text.substring(completionLength))) {
+                emitSegment(segment, events);
+            }
+        }
+    }
+
+    private void emitNativeReasoning(String reasoning, List<Event> events) {
+        emitSegment(new ReasoningSegmenter.Segment(ReasoningSegmenter.Kind.REASONING, reasoning), events);
+    }
+
+    private void emitDeferredNativeReasoning(List<Event> events) {
+        for (DeferredNativeReasoning reasoning : deferredNativeReasoning) {
+            emitNativeReasoning(reasoning.text(), events);
+        }
+        deferredNativeReasoning.clear();
+    }
+
+    private void flushPendingAndDeferred(List<Event> events) {
+        if (deferredNativeReasoning.isEmpty()) {
+            for (ReasoningSegmenter.Segment segment : segmenter.flush()) {
+                emitSegment(segment, events);
+            }
+            return;
+        }
+
+        int emitted = 0;
+        int pendingLength = segmenter.pendingPrefixLength();
+        for (DeferredNativeReasoning reasoning : deferredNativeReasoning) {
+            int offset = Math.max(emitted, Math.min(reasoning.pendingOffset(), pendingLength));
+            for (ReasoningSegmenter.Segment segment : segmenter.flushPendingPrefix(offset - emitted)) {
+                emitSegment(segment, events);
+            }
+            emitNativeReasoning(reasoning.text(), events);
+            emitted = offset;
+        }
+        for (ReasoningSegmenter.Segment segment : segmenter.flushPendingPrefix(
+                pendingLength - emitted)) {
+            emitSegment(segment, events);
+        }
+        deferredNativeReasoning.clear();
     }
 
     private void emitSegment(ReasoningSegmenter.Segment segment, List<Event> events) {

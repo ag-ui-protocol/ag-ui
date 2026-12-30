@@ -43,6 +43,7 @@ import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.part.ReasoningPart;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
@@ -213,6 +214,49 @@ class SpringAiAgentTest {
 
         RunErrorEvent error = assertInstanceOf(RunErrorEvent.class, last);
         assertTrue(error.message().contains("model exploded"), error.message());
+    }
+
+    @Test
+    void flushesQueuedNativeReasoningBeforeRunError() {
+        AssistantMessage nativeReasoning = AssistantMessage.builder()
+                .part(ReasoningPart.of("r"))
+                .build();
+        ChatModel failingAfterReasoning = new ChatModel() {
+            @Override
+            public ChatResponse call(Prompt prompt) {
+                throw new IllegalStateException("model exploded");
+            }
+
+            @Override
+            public Flux<ChatResponse> stream(Prompt prompt) {
+                return Flux.concat(
+                        Flux.just(
+                                chunk("a<"),
+                                new ChatResponse(List.of(new Generation(nativeReasoning)))),
+                        Flux.error(new IllegalStateException("model exploded")));
+            }
+        };
+        SpringAiAgent agent = new SpringAiAgent(ChatClient.create(failingAfterReasoning), () -> "msg-1");
+
+        List<Event> events = collect(agent.run(INPUT));
+
+        assertEquals(
+                List.of(
+                        EventType.RUN_STARTED,
+                        EventType.TEXT_MESSAGE_START,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_CONTENT,
+                        EventType.TEXT_MESSAGE_END,
+                        EventType.REASONING_START,
+                        EventType.REASONING_MESSAGE_START,
+                        EventType.REASONING_MESSAGE_CONTENT,
+                        EventType.REASONING_MESSAGE_END,
+                        EventType.REASONING_END,
+                        EventType.RUN_ERROR),
+                events.stream().map(Event::type).toList());
+        assertEquals(
+                "r",
+                ((ReasoningMessageContentEvent) events.get(7)).delta());
     }
 
     @Test
