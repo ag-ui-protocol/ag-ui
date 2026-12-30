@@ -2845,6 +2845,13 @@ def _build_strands_history(
     real providers reject, so replaying one turns a turn the continuation prompt
     could still have carried into a generic provider failure.
 
+    Open tool calls are left out as well: a call no later result answers.
+    Providers reject one, and Strands runs the calls of a conversation's last
+    message without calling the model, so a replayed one would run again. A tool
+    runs when the model asks for it in this run; a call parked on an interrupt
+    resumes from Strands' own state, not from here.
+    An assistant message that held nothing else goes with its calls.
+
     A dropped result is also an answer this history no longer carries, so the
     caller has to know: pass *dropped_tool_result_ids* and it is filled with the
     ids left out, which is the signal to reach the model some other way rather
@@ -2876,7 +2883,15 @@ def _build_strands_history(
         out.append({"role": "user", "content": list(pending_tool_results)})
         pending_tool_results.clear()
 
-    for msg in input_messages or []:
+    # Where each id was last answered. A call is open when that is not after it,
+    # so an answered id used again does not count as answered the second time.
+    last_answer_index = {
+        msg.tool_call_id: index
+        for index, msg in enumerate(input_messages or [])
+        if getattr(msg, "role", None) == "tool" and getattr(msg, "tool_call_id", None)
+    }
+
+    for msg_index, msg in enumerate(input_messages or []):
         role = getattr(msg, "role", None)
         if role == "tool":
             tool_call_id = getattr(msg, "tool_call_id", "") or ""
@@ -2948,6 +2963,13 @@ def _build_strands_history(
                 blocks.append({"text": text})
             raw_tool_calls = getattr(msg, "tool_calls", None) or []
             for tc in raw_tool_calls:
+                if last_answer_index.get(tc.id, -1) < msg_index:
+                    logger.warning(
+                        "History replay dropped a tool call no replayed tool result "
+                        "answers: tool_call_id=%s",
+                        tc.id,
+                    )
+                    continue
                 fn = getattr(tc, "function", None)
                 if isinstance(fn, dict):
                     name = fn.get("name") or "unknown"
@@ -2968,9 +2990,10 @@ def _build_strands_history(
                         }
                     }
                 )
-                if tc.id:
-                    offered_tool_use_ids.add(tc.id)
+                offered_tool_use_ids.add(tc.id)
             if not blocks:
+                if raw_tool_calls:
+                    continue
                 blocks = [{"text": ""}]
             out.append({"role": "assistant", "content": blocks})
 
@@ -6690,6 +6713,36 @@ class StrandsAgent:
                             "delivered": _replayed_tool_media_count(native_history),
                         },
                     )
+                # A request that ends on an open call leaves the model nothing
+                # to answer once the call is left out, unless a user turn is now
+                # last. Several models refuse a conversation that ends on the
+                # assistant, so the run finishes here without calling one.
+                last_turn = next(
+                    (
+                        msg
+                        for msg in reversed(input_data.messages or [])
+                        if msg.role in ("user", "assistant", "tool")
+                    ),
+                    None,
+                )
+                if (
+                    not dropped_replay_result_ids
+                    and getattr(last_turn, "tool_calls", None)
+                    and (not native_history or native_history[-1]["role"] == "assistant")
+                ):
+                    logger.warning(
+                        "The history ends on a tool call without a result and no "
+                        "user turn is left to answer; finishing the run without "
+                        "calling the model: thread_id=%s",
+                        input_data.thread_id,
+                    )
+                    yield RunFinishedEvent(
+                        type=EventType.RUN_FINISHED,
+                        thread_id=input_data.thread_id,
+                        run_id=input_data.run_id,
+                        outcome=RunFinishedSuccessOutcome(type="success"),
+                    )
+                    return
             if replay_history and dropped_replay_result_ids:
                 # The rebuilt history has no home for those results, so replaying
                 # it would hand the model a turn the client's answer is missing
