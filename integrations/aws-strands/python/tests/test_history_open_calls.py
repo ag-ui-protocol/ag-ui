@@ -16,13 +16,16 @@ from ag_ui.core import (
     AssistantMessage,
     EventType,
     FunctionCall,
+    SystemMessage,
     ToolCall,
     ToolMessage,
     UserMessage,
 )
 
 from ag_ui_strands import StrandsAgent
-from tests.provider_binding import PROVIDER_FORMATTERS, bound_roles
+from ag_ui_strands.agent import _build_strands_history
+from tests.media_helpers import rejecting_bedrock_model
+from tests.provider_binding import PROVIDER_FORMATTERS, assert_binds_cleanly, bound_roles
 from tests.scripted_model import ScriptedModel, collect, has_tool_result, run_input
 
 
@@ -327,6 +330,14 @@ async def test_a_reused_id_keeps_its_call_while_the_batch_is_pending():
             "bread",
             id="call-repeated",
         ),
+        pytest.param(
+            [
+                AssistantMessage(id="a1", tool_calls=[_call("c1", "tea"), _call("c1", "bread")]),
+                TEA,
+            ],
+            "bread",
+            id="call-repeated-in-one-message",
+        ),
         pytest.param([CALL, TEA, CANCEL, TEA], "tea", id="result-repeated"),
     ],
 )
@@ -369,3 +380,102 @@ async def test_a_call_the_model_makes_in_this_run_still_runs():
 
     assert added == ["milk"]
     assert events[-1].type == EventType.RUN_FINISHED
+
+
+@pytest.mark.asyncio
+async def test_extra_fields_on_non_tool_messages_do_not_answer_calls():
+    adapter, model, added = _agent(_answer_through_bedrock)
+    note = SystemMessage.model_validate(
+        {"id": "s1", "role": "system", "content": "note", "tool_call_id": "c1"}
+    )
+    events = await collect(adapter, run_input(messages=[QUESTION, CALL, note]))
+
+    _assert_finished(events)
+    assert added == []
+    assert _call_ids(model.seen_messages[0], "toolUse") == []
+
+
+@pytest.mark.asyncio
+async def test_only_assistant_messages_can_add_calls_to_the_replay():
+    adapter, model, added = _agent(_answer_through_bedrock)
+    user = UserMessage.model_validate(
+        {"id": "u2", "role": "user", "content": "stop", "tool_calls": [{"id": "c1"}]}
+    )
+    events = await collect(adapter, run_input(messages=[QUESTION, CALL, user, TEA]))
+
+    _assert_finished(events)
+    assert added == []
+    assert _call_ids(model.seen_messages[0], "toolResult") == ["c1"]
+    assert model.seen_messages[0][-1]["content"] == [{"text": "stop"}]
+
+
+@pytest.mark.asyncio
+async def test_bedrock_can_retry_a_result_followed_by_a_user_message():
+    """Let Strands handle Bedrock's turn validation without changing replay for OpenAI."""
+    from botocore.exceptions import ClientError
+
+    model = rejecting_bedrock_model()
+    accept = model.client.converse_stream
+    attempts = []
+
+    def strict_converse_stream(**request):
+        roles = [message["role"] for message in request["messages"]]
+        attempts.append(roles)
+        if roles[-2:] == ["user", "user"]:
+            raise ClientError(
+                {
+                    "Error": {
+                        "Code": "ValidationException",
+                        "Message": (
+                            "Conversation blocks and tool result blocks "
+                            "cannot be provided in the same turn."
+                        ),
+                    }
+                },
+                "ConverseStream",
+            )
+        return accept(**request)
+
+    model.client.converse_stream = strict_converse_stream
+    core = strands.Agent(model=model, callback_handler=None)
+    adapter = StrandsAgent(core, name="list")
+    events = await collect(adapter, run_input(messages=[QUESTION, CALL, CANCEL, TEA]))
+
+    _assert_finished(events)
+    [request] = model.requests
+    sent = request["messages"]
+    assert attempts == [
+        ["user", "assistant", "user", "user"],
+        ["user", "assistant", "user", "assistant", "user"],
+    ]
+    assert _call_ids(sent, "toolUse") == _call_ids(sent, "toolResult") == ["c1"]
+    assert sent[-1]["content"] == [{"text": "cancel the milk"}]
+
+
+@pytest.mark.asyncio
+async def test_openai_gets_the_result_before_the_user_message():
+    adapter, model, added = _agent(lambda *_: "done")
+    events = await collect(adapter, run_input(messages=[QUESTION, CALL, CANCEL, TEA]))
+
+    _assert_finished(events)
+    assert added == []
+    openai = next(p for p in PROVIDER_FORMATTERS if p.name == "openai")
+    roles = assert_binds_cleanly(openai, model.seen_messages[0])
+    assert roles == ["user", "assistant", "tool", "user"]
+
+
+def test_overlapping_turns_keep_their_results_when_answers_arrive_in_reverse():
+    history = []
+    results = []
+    for i in range(1000):
+        history.append(UserMessage(id=f"u{i}", content=f"add {i}"))
+        history.append(AssistantMessage(id=f"a{i}", tool_calls=[_call(f"c{i}", str(i))]))
+        results.append(ToolMessage(id=f"t{i}", tool_call_id=f"c{i}", content=f"added {i}"))
+
+    replay = _build_strands_history([*history, *reversed(results)])
+
+    assert len(replay) == 3 * len(results)
+    for i in range(len(results)):
+        user, call, result = replay[3 * i : 3 * i + 3]
+        assert user["content"] == [{"text": f"add {i}"}]
+        assert _call_ids([call], "toolUse") == _call_ids([result], "toolResult") == [f"c{i}"]
