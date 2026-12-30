@@ -1865,6 +1865,36 @@ def test_an_unreadable_proxy_setting_never_shows_its_login(monkeypatch, workdir,
     assert not any("s3cret" in record.getMessage() for record in caplog.records)
 
 
+@pytest.mark.parametrize("no_proxy", [None, "[::1]"], ids=["no-NO_PROXY", "bracketed-NO_PROXY"])
+@pytest.mark.parametrize("proxy, secret", [
+    ("http://user:s3cret/x@proxy.example", "s3cret"),  # httpx: "Invalid port: 's3cret'"
+    ("ftp://s3cret@proxy.example", "s3cret"),  # httpx: a ValueError naming the URL, its user name included
+], ids=["slash-in-password", "unknown-scheme"])
+async def test_an_unreadable_proxy_setting_stays_out_of_results_and_logs(monkeypatch, workdir, caplog, no_proxy, proxy,
+                                                                         secret):
+    # With a bracketed IPv6 address in NO_PROXY the adapter reads the proxies again itself.
+    for name in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", proxy)
+    if no_proxy:
+        monkeypatch.setenv("NO_PROXY", no_proxy)
+    (workdir / "a.txt").write_text("hi")
+    bare = OpenBotConnection(url="https://openbot.test", token=TOKEN)
+    sender = FileSender(workdir, bare, RUN)
+    with caplog.at_level(logging.DEBUG):
+        result = await create_download_tool(bare, RUN, workdir).handler({"attachment_id": "att-1"})
+        assert await sender.prepare("tc1", {"path": "a.txt"}) is None
+    reason = await refusal_of(sender, "tc1")
+    text = result["content"][0]["text"]
+    assert result["is_error"] is True
+    formatter = logging.Formatter()  # with the traceback, when a record carries one
+    for shown in (text, reason, *(formatter.format(record) for record in caplog.records)):
+        assert secret not in shown
+    for told in (text, reason):
+        assert "proxy settings" in told and "HTTPS_PROXY" in told
+
+
 async def test_unreadable_proxy_settings_refuse_an_upload_naming_them(monkeypatch, workdir, caplog):
     monkeypatch.setenv("NO_PROXY", "http://[::1")
     (workdir / "a.txt").write_text("hi")

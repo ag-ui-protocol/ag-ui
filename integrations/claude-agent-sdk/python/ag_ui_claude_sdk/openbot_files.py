@@ -312,18 +312,19 @@ class OpenBotConnection:
         try:
             return httpx.AsyncClient(base_url=self.url, transport=self.transport, timeout=_HTTP_TIMEOUT,
                                      follow_redirects=False)
-        except httpx.InvalidURL:
+        except (httpx.InvalidURL, ValueError):
             # httpx reads HTTP(S)_PROXY, ALL_PROXY and NO_PROXY here, and some
-            # spellings it cannot parse raise InvalidURL. A bracketed IPv6
-            # address in NO_PROXY ([::1], as curl takes it) is read as the
-            # address; anything else still unreadable is refused.
-            mounts = _proxy_mounts_unbracketed() if self.transport is None else None
-            if mounts is not None:
-                try:
+            # spellings it cannot parse raise InvalidURL (a proxy scheme it
+            # does not know raises ValueError). A bracketed IPv6 address in
+            # NO_PROXY ([::1], as curl takes it) is read as the address;
+            # anything else still unreadable is refused.
+            try:
+                mounts = _proxy_mounts_unbracketed() if self.transport is None else None
+                if mounts is not None:
                     return httpx.AsyncClient(base_url=self.url, transport=httpx.AsyncHTTPTransport(), mounts=mounts,
                                              timeout=_HTTP_TIMEOUT, follow_redirects=False)
-                except httpx.InvalidURL:
-                    pass
+            except (httpx.InvalidURL, ValueError):
+                pass
             # httpx's text quotes part of the setting, which may hold a proxy
             # login (a "/" in the password reads as a port), so it is not shown.
             raise ProxySettingsInvalid(
