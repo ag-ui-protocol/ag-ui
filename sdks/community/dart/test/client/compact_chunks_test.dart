@@ -249,6 +249,158 @@ void main() {
     ]);
   });
 
+  // The malformed event must fail before emitting a synthetic successful END
+  // for the otherwise valid pending stream in the claimed owner lane.
+  for (final batch in [false, true]) {
+    for (final (kind, opener, idField, extra) in [
+      (
+        'TEXT_MESSAGE',
+        'TEXT_MESSAGE_START',
+        'messageId',
+        {'role': 'assistant'}
+      ),
+      (
+        'REASONING_MESSAGE',
+        'REASONING_MESSAGE_START',
+        'messageId',
+        {'role': 'reasoning'}
+      ),
+      (
+        'TOOL_CALL',
+        'TOOL_CALL_START',
+        'toolCallId',
+        {'toolCallName': 'lookup'}
+      ),
+    ]) {
+      for (final suffix in [
+        'START',
+        if (kind == 'TOOL_CALL') 'ARGS' else 'CONTENT',
+        'END',
+        'CHUNK',
+      ]) {
+        test('ownership preflight $kind $suffix (batch=$batch)', () async {
+          final bad = {
+            'type': '${kind}_$suffix',
+            idField: 'owned',
+            'subagentRunId': 's',
+            if (suffix == 'START' ||
+                (suffix == 'CHUNK' && kind != 'REASONING_MESSAGE'))
+              ...extra,
+            if (suffix == 'CONTENT' || suffix == 'ARGS' || suffix == 'CHUNK')
+              'delta': 'invalid',
+          };
+          final result = await consumeChunks(
+            [
+              runStart,
+              start('s'),
+              {'type': opener, idField: 'owned', ...extra},
+              chunk('TEXT_MESSAGE', 'innocent', 's'),
+              bad,
+              finish('s'),
+              runFinish,
+            ],
+            batch: batch,
+          );
+          expect(
+            (result.errors.single as ValidationError).field,
+            'subagentRunId',
+          );
+          expect(types(result.events), [
+            'RUN_STARTED',
+            'SUBAGENT_STARTED',
+            opener,
+            'TEXT_MESSAGE_START',
+            'TEXT_MESSAGE_CONTENT',
+          ]);
+        });
+      }
+    }
+  }
+
+  test('ownership preflight rejects untagged child-only step finish', () async {
+    final result = await consumeChunks([
+      runStart,
+      start('s'),
+      {'type': 'STEP_STARTED', 'stepName': 'plan', 'subagentRunId': 's'},
+      chunk('TEXT_MESSAGE', 'innocent', null),
+      {'type': 'STEP_FINISHED', 'stepName': 'plan'},
+      finish('s'),
+      runFinish,
+    ]);
+    expect((result.errors.single as ValidationError).field, 'subagentRunId');
+    expect(types(result.events), [
+      'RUN_STARTED',
+      'SUBAGENT_STARTED',
+      'STEP_STARTED',
+      'TEXT_MESSAGE_START',
+      'TEXT_MESSAGE_CONTENT',
+    ]);
+  });
+
+  test('ownership preflight allows matching same-name root and child steps',
+      () async {
+    final result = await consumeChunks([
+      runStart,
+      start('s'),
+      {'type': 'STEP_STARTED', 'stepName': 'plan', 'subagentRunId': 's'},
+      {'type': 'STEP_STARTED', 'stepName': 'plan'},
+      chunk('TEXT_MESSAGE', 'parent', null),
+      {'type': 'STEP_FINISHED', 'stepName': 'plan'},
+      {'type': 'STEP_FINISHED', 'stepName': 'plan', 'subagentRunId': 's'},
+      finish('s'),
+      runFinish,
+    ]);
+    expect(result.errors, isEmpty);
+    expect(types(result.events), [
+      'RUN_STARTED',
+      'SUBAGENT_STARTED',
+      'STEP_STARTED',
+      'STEP_STARTED',
+      'TEXT_MESSAGE_START',
+      'TEXT_MESSAGE_CONTENT',
+      'TEXT_MESSAGE_END',
+      'STEP_FINISHED',
+      'STEP_FINISHED',
+      'SUBAGENT_FINISHED',
+      'RUN_FINISHED',
+    ]);
+    expect(
+      result.events.whereType<StepFinishedEvent>().map((e) => e.subagentRunId),
+      [null, 's'],
+    );
+  });
+
+  test('ownership preflight rejects invalid root finish before flushing lanes',
+      () async {
+    final result = await consumeChunks([
+      runStart,
+      chunk('TEXT_MESSAGE', 'innocent', null),
+      {'type': 'RUN_FINISHED', 'threadId': 't', 'runId': 'other'},
+      runFinish,
+    ]);
+    expect((result.errors.single as ValidationError).field, 'runId');
+    expect(
+      types(result.events),
+      ['RUN_STARTED', 'TEXT_MESSAGE_START', 'TEXT_MESSAGE_CONTENT'],
+    );
+  });
+
+  test(
+      'ownership preflight rejects unknown child terminal before flushing its lane',
+      () async {
+    final result = await consumeChunks([
+      runStart,
+      chunk('TEXT_MESSAGE', 'innocent', 'unannounced'),
+      finish('unannounced'),
+      runFinish,
+    ]);
+    expect((result.errors.single as ValidationError).field, 'subagentRunId');
+    expect(
+      types(result.events),
+      ['RUN_STARTED', 'TEXT_MESSAGE_START', 'TEXT_MESSAGE_CONTENT'],
+    );
+  });
+
   test('same-owner kind switch closes prior stream before opening next',
       () async {
     final result = await consumeChunks([

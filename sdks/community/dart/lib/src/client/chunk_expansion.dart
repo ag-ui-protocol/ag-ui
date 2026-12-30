@@ -76,6 +76,7 @@ class ChunkExpansion {
   final Map<String?, _Pending> _lanes = {};
 
   List<ExpandedEvent> expand(BaseEvent event, Map<String, dynamic> wire) {
+    _subagents.checkBeforeExpansion(event, wire);
     final output = <ExpandedEvent>[];
     if (event is TextMessageChunkEvent ||
         event is ToolCallChunkEvent ||
