@@ -3,6 +3,7 @@
 import asyncio
 import json
 import threading
+from contextvars import copy_context
 from unittest.mock import patch
 
 import httpx
@@ -15,10 +16,13 @@ from crewai.llms.base_llm import BaseLLM
 from crewai.tools import tool
 from fastapi import FastAPI
 from litellm import ModelResponse
+from starlette.requests import ClientDisconnect
 
 import ag_ui_crewai
 from ag_ui_crewai import crews as crews_module
+from ag_ui_crewai.context import forwarded_props_context
 from ag_ui_crewai.endpoint import (
+    _ClosingStreamingResponse,
     add_crewai_crew_fastapi_endpoint,
     add_crewai_flow_fastapi_endpoint,
 )
@@ -224,6 +228,121 @@ async def test_concurrent_requests_read_their_own_props(serve):
     assert ag_ui_crewai.get_forwarded_props() == {}
 
 
+async def test_copied_context_expires_after_run(serve):
+    contexts = []
+
+    def step(_state):
+        assert ag_ui_crewai.get_forwarded_props() == _PROPS
+        contexts.append(copy_context())
+
+    app, _store = serve(step)
+    await _run(app, _PROPS)
+
+    assert len(contexts) == 2
+    for context in contexts:
+        assert context.run(ag_ui_crewai.get_forwarded_props) == {}
+
+
+async def _post_with_failing_body_write(app, error):
+    """Call the ASGI app in this task and fail its first response body write."""
+    body = json.dumps({**_body("run-1"), "forwardedProps": _PROPS}).encode()
+    scope = {
+        "type": "http",
+        # From 2.4 on, Starlette streams the body in the task that called the app.
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/flow",
+        "raw_path": b"/flow",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("test", 1),
+        "server": ("test", 80),
+    }
+    failed_writes = []
+
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            failed_writes.append(message)
+            raise error
+
+    try:
+        await app(scope, receive, send)
+    finally:
+        assert len(failed_writes) == 1
+
+
+# Starlette reports a failed write as ``ClientDisconnect``.
+_FAILED_WRITES = pytest.mark.parametrize(
+    ("error", "raised"),
+    [
+        (OSError("closed"), ClientDisconnect),
+        (asyncio.CancelledError(), asyncio.CancelledError),
+    ],
+    ids=["os-error", "cancelled"],
+)
+
+
+@_FAILED_WRITES
+async def test_failed_body_write_restores_the_previous_props(serve, error, raised):
+    app, _store = serve(lambda _state: None)
+    forwarded_props_context.set({"caller": "previous"})
+
+    with pytest.raises(raised):
+        await _post_with_failing_body_write(app, error)
+
+    assert ag_ui_crewai.get_forwarded_props() == {"caller": "previous"}
+
+
+@_FAILED_WRITES
+async def test_failed_body_write_with_run_guidance_restores_the_previous_props(
+    error, raised
+):
+    class _Guided(Flow[_State]):
+        @start()
+        def read(self):
+            return None
+
+    app = FastAPI()
+    add_crewai_flow_fastapi_endpoint(app, _Guided(), "/flow", enable_run_guidance=True)
+    forwarded_props_context.set({"caller": "previous"})
+
+    with pytest.raises(raised):
+        await _post_with_failing_body_write(app, error)
+
+    assert ag_ui_crewai.get_forwarded_props() == {"caller": "previous"}
+
+
+class _Frames:
+    """A response body iterator without ``aclose``."""
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return "frame"
+
+
+class _FramesFailingToClose(_Frames):
+    async def aclose(self):
+        raise RuntimeError("close failed")
+
+
+@pytest.mark.parametrize("frames", [_Frames, _FramesFailingToClose])
+async def test_closing_the_stream_keeps_the_write_error(frames):
+    async def send(message):
+        if message["type"] == "http.response.body":
+            raise OSError("closed")
+
+    with pytest.raises(OSError, match="closed"):
+        await _ClosingStreamingResponse(frames()).stream_response(send)
+
+
 class _ToolCallingLLM(BaseLLM):
     """Calls the crew's tool once, then answers. No network."""
 
@@ -233,7 +352,9 @@ class _ToolCallingLLM(BaseLLM):
         return "Thought: I need the tool.\nAction: read_props\nAction Input: {}"
 
 
-async def test_tool_inside_the_crew_endpoint_reads_props():
+@pytest.fixture
+def crew_app():
+    """An app around a real crew whose tool reads the props, and what it read."""
     seen = []
 
     @tool("read_props")
@@ -272,7 +393,25 @@ async def test_tool_inside_the_crew_endpoint_reads_props():
     app = FastAPI()
     with _stub_llm_network(), patch.object(crews_module, "acompletion", _completion):
         add_crewai_crew_fastapi_endpoint(app, _PropsCrew(), "/flow")
-        events = await _run(app, _PROPS)
+        yield app, seen
+
+
+async def test_tool_inside_the_crew_endpoint_reads_props(crew_app):
+    app, seen = crew_app
+    events = await _run(app, _PROPS)
 
     assert seen == [_PROPS]
     assert _MARKER not in json.dumps(events)
+
+
+@_FAILED_WRITES
+async def test_failed_crew_body_write_restores_the_previous_props(
+    crew_app, error, raised
+):
+    app, _seen = crew_app
+    forwarded_props_context.set({"caller": "previous"})
+
+    with pytest.raises(raised):
+        await _post_with_failing_body_write(app, error)
+
+    assert ag_ui_crewai.get_forwarded_props() == {"caller": "previous"}

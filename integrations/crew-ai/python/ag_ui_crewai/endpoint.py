@@ -104,6 +104,28 @@ __all__ = [
 # constructor with it — and is imported above. It stays in ``__all__`` so
 # downstream callers keep importing it from ``ag_ui_crewai.endpoint``.
 
+class _ClosingStreamingResponse(StreamingResponse):
+    """A stream whose iterator is closed in the task that consumed it.
+
+    When a body write fails or is cancelled, Starlette leaves the iterator
+    suspended at its last ``yield``. The run driver's cleanup, which restores this
+    task's context variables, would then wait for the garbage collector.
+    """
+
+    async def stream_response(self, send) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            aclose = getattr(self.body_iterator, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except Exception:  # noqa: BLE001 - keep the write's own exception
+                    _LOGGER.warning(
+                        "ag-ui-crewai failed to close a response stream", exc_info=True
+                    )
+
+
 class _NeverRaised(Exception):
     """Placeholder exception type that is never raised.
 
@@ -930,7 +952,7 @@ async def _run_flow_frame_stream(
     # to reference even if sink registration or ``astream``/``__aiter__`` raises
     # before assignment. ``flow_context`` is set ABOVE and reset in the
     # ``finally`` — mirroring the legacy path's token-then-finally discipline.
-    props_token = None
+    props_binding = None
     sink_token = None
     session = None
     aiter = None
@@ -941,7 +963,7 @@ async def _run_flow_frame_stream(
             # Copied because a listed prop shares its nested values with Flow
             # state, which the Flow may change. Inside the ``try`` because a very
             # deeply nested value cannot be copied.
-            props_token = forwarded_props_context.set(
+            props_binding = forwarded_props_context.set(
                 deepcopy(input_data.forwarded_props)
             )
             # Register the sink and open the stream INSIDE the ``try`` so a
@@ -1468,9 +1490,8 @@ async def _run_flow_frame_stream(
                     foreign_events.clear()
                     pending_raw.clear()
                 finally:
+                    forwarded_props_context.reset(props_binding)
                     flow_context.reset(token)
-                    if props_token is not None:
-                        forwarded_props_context.reset(props_token)
 
 
 def _run_flow_stream(
@@ -1811,10 +1832,10 @@ def add_crewai_flow_fastapi_endpoint(
         def stream_response(events):
             if guidance is not None:
                 events = bind_run_guidance(events, guidance)
-            return StreamingResponse(events, media_type=encoder.get_content_type())
+            return _ClosingStreamingResponse(events, media_type=encoder.get_content_type())
 
         if conversational and not flow_supports_conversational_stream(flow):
-            return StreamingResponse(
+            return _ClosingStreamingResponse(
                 _reject_unsupported_conversational_flow(input_data, encoder),
                 media_type=encoder.get_content_type(),
             )
@@ -1824,7 +1845,7 @@ def add_crewai_flow_fastapi_endpoint(
         # (for its class) rather than a fresh ``_copy_flow``.
         if resume_requested(input_data):
             if not flow_supports_human_feedback(flow):
-                return StreamingResponse(
+                return _ClosingStreamingResponse(
                     _reject_unsupported_resume(input_data, encoder),
                     media_type=encoder.get_content_type(),
                 )
@@ -1948,7 +1969,7 @@ def add_crewai_crew_fastapi_endpoint(
         # crew never pauses for async feedback. Reject a resume directive
         # explicitly rather than silently starting a fresh run.
         if resume_requested(input_data):
-            return StreamingResponse(
+            return _ClosingStreamingResponse(
                 _reject_unsupported_resume(input_data, encoder),
                 media_type=encoder.get_content_type(),
             )
@@ -1978,7 +1999,7 @@ def add_crewai_crew_fastapi_endpoint(
 
         timeout = _flow_timeout_seconds()
 
-        return StreamingResponse(
+        return _ClosingStreamingResponse(
             _run_flow_stream(
                 flow_copy=flow_copy,
                 encoder=encoder,

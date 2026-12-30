@@ -148,14 +148,20 @@ from ag_ui_crewai import get_forwarded_props
 class MyFlow(Flow[CopilotKitState]):
     @start()
     async def chat(self):
-        page_size = get_forwarded_props().get("pageSize", 20)
+        props = get_forwarded_props()
+        page_size = props.get("pageSize", 20) if isinstance(props, dict) else 20
 ```
 
-The result is a copy, so changing it affects nothing else. It is not part of Flow
-state: it is not saved, and it is not sent back in state snapshots. The client
-chooses these values, so check them as you would any other request input. A thread
-that you start yourself sees them only if you run it in a copy of the current
-context (`contextvars.copy_context()`).
+Each call returns a copy. Reading a prop leaves Flow state unchanged. Props
+listed in `client_state_keys` can still be saved and sent in state snapshots.
+Validate client-supplied values and use server-side checks for identity and
+permissions.
+
+The getter needs the current Python context. Use `contextvars.copy_context()`
+when starting your own thread. On CrewAI 1.15.7, calling `ainvoke()` on a
+synchronous structured tool runs it without that context, so the getter returns
+`{}`. CrewAI 1.15.53 propagates the context on this path. The props end with the
+run: code that is still running afterwards also gets `{}`.
 
 ### Conversational Flows
 
