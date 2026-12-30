@@ -19,6 +19,7 @@ import weakref
 from contextlib import contextmanager
 from unittest.mock import patch
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -960,6 +961,73 @@ def test_real_crewbase_endpoint_triggers_lazy_flow_without_attribute_error():
                 resp = client.post("/crew", json=payload)
 
     assert resp.status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "expected_roles"),
+    [
+        (None, [["system", "user", "assistant", "user"]]),
+        (
+            "EndpointCrew",
+            [
+                ["system", "user", "assistant", "user"],
+                ["system", "user", "assistant", "user", "assistant", "tool"],
+            ],
+        ),
+        (
+            "crew_exit",
+            [
+                ["system", "user", "assistant", "user"],
+                ["system", "user", "assistant", "user", "assistant", "tool"],
+            ],
+        ),
+    ],
+)
+def test_replayed_reasoning_messages_are_not_sent_to_the_provider(
+    tool_name, expected_roles
+):
+    """A client replays the reasoning it was streamed as ``role="reasoning"``
+    messages. Providers reject that role, so no completion in the turn may
+    carry one: not the first, nor the follow-up after a crew run or an exit."""
+    sent_roles = []
+
+    async def _fake_acompletion(**kwargs):
+        sent_roles.append([message["role"] for message in kwargs["messages"]])
+        return object()
+
+    async def _fake_stream(_resp):
+        message = {"role": "assistant", "content": "hello"}
+        if tool_name is not None and len(sent_roles) == 1:
+            message["tool_calls"] = [{
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": tool_name, "arguments": "{}"},
+            }]
+        return type("_R", (), {"choices": [{"message": message}]})()
+
+    app = FastAPI()
+    with _stub_llm_network(), patch.object(
+        crews_mod, "acompletion", _fake_acompletion
+    ), patch.object(crews_mod, "copilotkit_stream", _fake_stream), patch.object(
+        crews_mod, "crew_chat_create_tool_function",
+        lambda _crew, _messages: lambda **_kwargs: "CREW OUTPUT",
+    ):
+        ep.add_crewai_crew_fastapi_endpoint(
+            app, _make_real_crewbase(cls_name="EndpointCrew"), path="/crew"
+        )
+        resp = TestClient(app).post("/crew", json={
+            "thread_id": "t1", "run_id": "r2", "state": {},
+            "messages": [
+                {"id": "m1", "role": "user", "content": "hi"},
+                {"id": "rs1", "role": "reasoning", "content": "Thinking."},
+                {"id": "a1", "role": "assistant", "content": "hello"},
+                {"id": "m2", "role": "user", "content": "again"},
+            ],
+            "tools": [], "context": [], "forwarded_props": {},
+        })
+
+    assert '"type":"RUN_FINISHED"' in resp.text
+    assert sent_roles == expected_roles
 
 
 def test_unnamed_crew_raises_clear_error():
