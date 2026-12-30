@@ -134,19 +134,19 @@ function createAgent(batches: ((input: RunAgentInput) => BaseEvent[])[]) {
   return agent;
 }
 
-describe("MCPMiddleware — calls issued in the current run", () => {
-  const historyCall = (id: string): AssistantMessage => ({
-    id: `history-${id}`,
-    role: "assistant",
-    toolCalls: [
-      {
-        id,
-        type: "function",
-        function: { name: "mcp__s__transfer", arguments: '{"from":"history"}' },
-      },
-    ],
-  });
+const historyCall = (id: string): AssistantMessage => ({
+  id: `history-${id}`,
+  role: "assistant",
+  toolCalls: [
+    {
+      id,
+      type: "function",
+      function: { name: "mcp__s__transfer", arguments: '{"from":"history"}' },
+    },
+  ],
+});
 
+describe("MCPMiddleware — calls issued in the current run", () => {
   const snapshot = ({ messages }: RunAgentInput): BaseEvent => ({
     type: EventType.MESSAGES_SNAPSHOT,
     messages,
@@ -370,6 +370,31 @@ describe("MCPMiddleware — calls of an interrupted run", () => {
         executions: 1,
         answered: ["c2"],
       });
+    },
+  );
+
+  it.each([
+    ["declined (cancelled)", "cancelled", false, [], [false, true]],
+    ["declined (resolved)", "resolved", false, [], [false, true]],
+    ["approved", "resolved", true, ["c1"], [false, true, false]],
+  ] as const)(
+    "leaves an older open call from the history alone when another call is %s",
+    async (_name, status, approved, answered, withResume) => {
+      const agent = createAgent([
+        (input) => [...transferCall, finished(input, interrupt)],
+        (input) => [finished(input, { type: "success" })],
+        (input) => [...text, finished(input)],
+      ]);
+      agent.setMessages([historyCall("old")]);
+
+      await runAgent(agent);
+      await answer(agent, approved, { status });
+
+      expect({
+        executions,
+        answered: answeredCalls(agent),
+        withResume: agent.runCalls.map((input) => input.resume !== undefined),
+      }).toEqual({ executions: answered.length, answered, withResume });
     },
   );
 
