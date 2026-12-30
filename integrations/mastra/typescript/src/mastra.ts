@@ -4069,7 +4069,7 @@ export class MastraAgent extends AbstractAgent {
           });
         }
         case "error": {
-          const error = new Error(chunk.payload.error as string);
+          const error = new Error(toolErrorMessage(chunk.payload.error));
           callbacks.onError(error);
           return true;
         }

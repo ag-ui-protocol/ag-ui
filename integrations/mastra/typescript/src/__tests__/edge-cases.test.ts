@@ -360,6 +360,33 @@ describe("error handling", () => {
       },
     );
 
+    // Mastra puts the thrown Error on the chunk; a remote client receives it
+    // as the plain object its JSON parses to.
+    it.each([
+      ["local", makeLocalMastraAgent, new Error("Rate limit reached")],
+      [
+        "remote",
+        makeRemoteMastraAgent,
+        { name: "Error", message: "Rate limit reached" },
+      ],
+    ] as const)(
+      "reports the message of the error a %s error chunk carries",
+      async (_kind, makeAgent, chunkError) => {
+        const { error, events } = await collectRunError(
+          makeAgent({
+            streamChunks: [{ type: "error", payload: { error: chunkError } }],
+          }),
+          makeInput(),
+        );
+
+        expect(error.message).toBe("Rate limit reached");
+        expect(events.at(-1)).toEqual({
+          type: EventType.RUN_ERROR,
+          message: "Rate limit reached",
+        });
+      },
+    );
+
     it("emits RUN_ERROR, then the original error, when the local agent's stream() throws", async () => {
       const thrown = new Error("Agent connection failed");
       const fakeAgent = new FakeLocalAgent({ streamChunks: [] });

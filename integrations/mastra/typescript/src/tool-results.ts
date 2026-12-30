@@ -204,9 +204,9 @@ export function readModelOutput(providerMetadata: unknown): unknown {
 }
 
 /**
- * The message of a `tool-error` chunk's error. Locally it is the thrown value;
- * over the remote stream it arrives serialized, so an object without a
- * `message` is shown as JSON rather than "[object Object]".
+ * The message of a `tool-error` or `error` chunk's error. Locally it is the
+ * thrown value; over the remote stream it arrives serialized, so an object
+ * without a `message` is shown as JSON rather than "[object Object]".
  */
 export function toolErrorMessage(error: unknown): string {
   if (typeof error === "string" && error) return error;
