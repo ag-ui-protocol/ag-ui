@@ -96,7 +96,11 @@ def serve(request, tmp_path):
 
 
 async def _run(app, props, thread_id="thread-1"):
-    body = {**_body(f"run-{thread_id}", forwarded_props=props), "threadId": thread_id}
+    body = {
+        **_body(f"run-{thread_id}"),
+        "threadId": thread_id,
+        "forwardedProps": props,
+    }
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.post("/flow", json=body)
@@ -131,6 +135,15 @@ async def test_flow_reads_props_without_them_entering_state(serve, tmp_path):
     assert (saved["ui_theme"], saved["page_options"]) == ("light", {})
     for path in tmp_path.glob("flows.db*"):
         assert _MARKER.encode() not in path.read_bytes()
+
+
+async def test_null_props_read_as_an_empty_dict(serve):
+    seen = []
+
+    app, _store = serve(lambda _state: seen.append(ag_ui_crewai.get_forwarded_props()))
+    await _run(app, None)
+
+    assert seen == [{}, {}]
 
 
 # CrewAI's conversational ``stream_turn`` takes no checkpoint arguments.

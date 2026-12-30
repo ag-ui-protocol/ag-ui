@@ -19,6 +19,7 @@ def get_forwarded_props() -> Any:
 
     Call it from Flow methods, crews and tools while a request runs. The value is
     not part of Flow state, so it is not saved or sent back to the client. Outside
-    a request the result is an empty dict.
+    a request, or when the request sent null, the result is an empty dict.
     """
-    return deepcopy(forwarded_props_context.get({}))
+    props = forwarded_props_context.get(None)
+    return {} if props is None else deepcopy(props)
