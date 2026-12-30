@@ -147,28 +147,73 @@ class TestFinalChunkPayload(unittest.IsolatedAsyncioTestCase):
                     _streamed(events), [*expected_text, *CALL, EventType.TOOL_CALL_RESULT, *TEXT])
                 self.assertEqual(_delta(events, EventType.TOOL_CALL_ARGS), ARGS)
 
-    async def test_final_args_of_a_parallel_call_stay_off_the_open_call(self):
-        """The adapter streams only the first call of a chunk that opens two.
-        The second one is emitted whole when its tool ends."""
-        rome = '{"city": "Rome"}'
-        events = await _run(
-            [
-                _chunk(tool_call_chunks=[
-                    tool_call_chunk(name="get_weather", args="", id="call_1", index=0),
-                    tool_call_chunk(name="get_weather", args="", id="call_2", index=1),
-                ]),
-                _tool_chunk(args=ARGS),
-                _chunk(finish="tool_calls", tool_call_chunks=[
-                    tool_call_chunk(name=None, args=rome, id=None, index=1)]),
-            ],
-            [_chunk("Sunny."), _chunk(finish="stop")],
-        )
+    async def test_final_args_go_only_to_the_call_they_belong_to(self):
+        """The adapter streams only the call it has open. Any other call of the
+        same turn is emitted whole when its tool ends."""
+        def part(name=None, args="", id=None, index=None):
+            return tool_call_chunk(name=name, args=args, id=id, index=index)
 
-        args = {"call_1": "", "call_2": ""}
-        for event in events:
-            if event.type == EventType.TOOL_CALL_ARGS:
-                args[event.tool_call_id] += event.delta
-        self.assertEqual(args, {"call_1": ARGS, "call_2": rome})
+        rome = '{"city": "Rome"}'
+        head, tail = ARGS[:8], ARGS[8:]
+        both = {"call_1": ARGS, "call_2": rome}
+        opens = part("get_weather", id="call_1", index=0)
+        opens_other = part("get_weather", rome, "call_2", 1)
+        for case, chunks, expected in (
+            ("other call by index",
+             [[opens, part("get_weather", id="call_2", index=1)],
+              [part(args=ARGS, index=0)], [part(args=rome, index=1)]], both),
+            ("other call by id, open call without an index",
+             # The args sent with call_1's name are not streamed: see #2464.
+             [[part("get_weather", ARGS, "call_1"), part("get_weather", id="call_2", index=1)],
+              [part(args=rome, id="call_2", index=1)]], {"call_2": rome}),
+            ("open call second in the chunk",
+             [[part("get_weather", id="call_1", index=1), part("get_weather", rome, "call_2", 0)],
+              [part(args=head, index=1)], [part(index=0), part(args=tail, index=1)]], both),
+            ("new call after the open one",
+             [[opens], [part(args=head, index=0)], [part(args=tail, index=0), opens_other]], both),
+            ("new call before the open one",
+             [[opens], [part(args=head, index=0)], [opens_other, part(args=tail, index=0)]], both),
+        ):
+            with self.subTest(case):
+                *first, last = chunks
+                events = await _run(
+                    [*(_chunk(tool_call_chunks=parts) for parts in first),
+                     _chunk(finish="tool_calls", tool_call_chunks=last)],
+                    [_chunk("Sunny."), _chunk(finish="stop")],
+                )
+
+                self.assertEqual(events[-1].type, EventType.RUN_FINISHED)
+                args = {}
+                started = [e.tool_call_id for e in events if e.type == EventType.TOOL_CALL_START]
+                ended = []
+                for event in events:
+                    if event.type == EventType.TOOL_CALL_ARGS:
+                        self.assertNotIn(event.tool_call_id, ended)
+                        args[event.tool_call_id] = args.get(event.tool_call_id, "") + event.delta
+                    elif event.type == EventType.TOOL_CALL_END:
+                        ended.append(event.tool_call_id)
+                self.assertEqual(args, expected)
+                self.assertEqual(ended, started)
+
+    async def test_final_text_is_streamed_after_the_open_call_ends(self):
+        for case, before, last_args, deltas in (
+            ("text only", ARGS, None, 1),
+            ("text next to the last args", ARGS[:8], ARGS[8:], 2),
+        ):
+            with self.subTest(case):
+                final = (_chunk("Checking.", "tool_calls") if last_args is None
+                         else _tool_chunk(args=last_args, content="Checking.", finish="tool_calls"))
+                events = await _run(
+                    [_tool_chunk("get_weather", call_id="call_1"), _tool_chunk(args=before), final],
+                    [_chunk("Sunny."), _chunk(finish="stop")],
+                )
+
+                self.assertEqual(
+                    _streamed(events),
+                    [CALL[0], *[CALL[1]] * deltas, CALL[2], *TEXT, EventType.TOOL_CALL_RESULT, *TEXT])
+                self.assertEqual(_delta(events, EventType.TOOL_CALL_ARGS), ARGS)
+                self.assertEqual(
+                    _delta(events, EventType.TEXT_MESSAGE_CONTENT), "Checking.Sunny.")
 
     async def test_reasoning_on_the_final_chunk_is_streamed_and_closed(self):
         thinking = {"type": "thinking", "thinking": "Hmm", "index": 0}
