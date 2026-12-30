@@ -10,7 +10,7 @@ import {
   type RunFinishedEvent,
   type RunFinishedOutcome,
 } from "@ag-ui/client";
-import { Observable } from "rxjs";
+import { lastValueFrom, Observable } from "rxjs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { MCPMiddleware, type MCPMiddlewareOptions } from "../src/index";
@@ -674,6 +674,187 @@ describe("MCPMiddleware — a call started again without arguments", () => {
     expect({ executions, receivedArguments }).toEqual({
       executions: 1,
       receivedArguments: [{}],
+    });
+  });
+});
+
+// Straight through `run()`: `runAgent()` refuses a second RUN_STARTED here,
+// because the middleware holds back the RUN_FINISHED before it.
+describe("MCPMiddleware — several runs in one stream", () => {
+  const call = (args?: string, toolCallName = "mcp__s__transfer"): BaseEvent[] => [
+    { type: EventType.TOOL_CALL_START, toolCallId: "c1", toolCallName },
+    ...(args === undefined
+      ? []
+      : [{ type: EventType.TOOL_CALL_ARGS, toolCallId: "c1", delta: args }]),
+    { type: EventType.TOOL_CALL_END, toolCallId: "c1" },
+  ];
+  const input: RunAgentInput = {
+    threadId: "t",
+    runId: "r",
+    messages: [],
+    tools: [],
+    context: [],
+    state: {},
+    forwardedProps: {},
+  };
+  const nextRun: BaseEvent = {
+    type: EventType.RUN_STARTED,
+    threadId: "t",
+    runId: "next-run",
+  };
+  const success = finished(input);
+  const interrupted = finished(input, interrupt);
+  const createMiddleware = () =>
+    new MCPMiddleware([{ type: "http", url, serverId: "s" }]);
+
+  /** Streams `script`, then `continuationEvents` if the middleware continues. */
+  async function stream(
+    middleware: MCPMiddleware,
+    script: BaseEvent[],
+    runInput = input,
+    continuationEvents = text,
+  ) {
+    const agent = new ScriptedAgent([
+      () => script,
+      (continuation) => [...continuationEvents, finished(continuation)],
+      (continuation) => [...text, finished(continuation)],
+    ]);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await lastValueFrom(middleware.run(runInput, agent));
+      return warn.mock.calls.filter(([message]) =>
+        String(message).startsWith("[MCPMiddleware]"),
+      ).length;
+    } finally {
+      warn.mockRestore();
+    }
+  }
+
+  const original = call('{"amount":5}');
+
+  it.each<[string, BaseEvent[], unknown[], number]>([
+    [
+      "leaves the call of an interrupted run open after a later success",
+      [...original, interrupted, nextRun, success],
+      [],
+      0,
+    ],
+    [
+      "leaves it open when the later run starts it without arguments",
+      [...original, interrupted, nextRun, ...call(), success],
+      [],
+      1,
+    ],
+    [
+      "leaves the call of a successful run open when a later run starts it without arguments",
+      [...original, success, nextRun, ...call(), success],
+      [],
+      1,
+    ],
+    [
+      "leaves a call open when it is started again without arguments in the same run",
+      [...original, ...call(), success],
+      [],
+      1,
+    ],
+    [
+      "leaves a call open when it is started again under another name without arguments",
+      [...original, ...call(undefined, "mcp__s__refund"), success],
+      [],
+      1,
+    ],
+    [
+      "leaves a call open that the agent answered, also when a snapshot omits the result",
+      [
+        ...original,
+        {
+          type: EventType.TOOL_CALL_RESULT,
+          messageId: "m1",
+          toolCallId: "c1",
+          content: "done by the agent",
+        },
+        { type: EventType.MESSAGES_SNAPSHOT, messages: [historyCall("c1")] },
+        success,
+      ],
+      [],
+      0,
+    ],
+    [
+      "keeps the open call of a successful run when a later run is interrupted",
+      [...original, success, nextRun, interrupted, nextRun, success],
+      [{ amount: 5 }],
+      0,
+    ],
+    [
+      "leaves the call of a run open that is cut off after a successful one",
+      [success, nextRun, ...original],
+      [],
+      0,
+    ],
+    [
+      "executes a call once with the new arguments when a later run issues it again",
+      [...original, interrupted, nextRun, ...call('{"amount":7}'), success],
+      [{ amount: 7 }],
+      0,
+    ],
+    [
+      "executes the call of a successful run once after another successful run",
+      [...original, success, nextRun, success],
+      [{ amount: 5 }],
+      0,
+    ],
+  ])("%s", async (_name, script, expected, warnings) => {
+    const logged = await stream(createMiddleware(), script);
+
+    expect({ receivedArguments, warnings: logged }).toEqual({
+      receivedArguments: expected,
+      warnings,
+    });
+  });
+
+  it("executes a remembered, approved call once with its own arguments", async () => {
+    const middleware = createMiddleware();
+    await stream(middleware, [...original, interrupted]);
+
+    await stream(middleware, [...call(), interrupted, nextRun, success], {
+      ...input,
+      messages: [historyCall("c1")],
+      resume: [
+        { interruptId: "i1", status: "resolved", payload: { approved: true } },
+      ],
+    });
+
+    expect(receivedArguments).toEqual([{ amount: 5 }]);
+  });
+
+  it("knows in a continuation which calls had arguments before", async () => {
+    const other: BaseEvent[] = [
+      {
+        type: EventType.TOOL_CALL_START,
+        toolCallId: "c2",
+        toolCallName: "mcp__s__transfer",
+      },
+      { type: EventType.TOOL_CALL_ARGS, toolCallId: "c2", delta: '{"amount":2}' },
+      { type: EventType.TOOL_CALL_END, toolCallId: "c2" },
+    ];
+
+    const warnings = await stream(
+      createMiddleware(),
+      [
+        ...original,
+        interrupted,
+        nextRun,
+        { type: EventType.MESSAGES_SNAPSHOT, messages: [] },
+        ...other,
+        success,
+      ],
+      input,
+      call(),
+    );
+
+    expect({ receivedArguments, warnings }).toEqual({
+      receivedArguments: [{ amount: 2 }],
+      warnings: 1,
     });
   });
 });

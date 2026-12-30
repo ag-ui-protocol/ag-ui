@@ -172,22 +172,89 @@ function getOpenToolCalls(messages: Message[]): ToolCall[] {
   return allToolCalls.filter((tc) => !resolvedIds.has(tc.id));
 }
 
+/** Whether a call carries arguments other than `{}`. */
+function hasArguments(call: ToolCall): boolean {
+  return !["", "{}"].includes(call.function.arguments.replace(/\s/g, ""));
+}
+
+/** Whether a run ended successfully; an omitted outcome means success. */
+function isSuccess(event: BaseEvent): boolean {
+  const { outcome } = event as RunFinishedEvent;
+  return !outcome || outcome.type === "success";
+}
+
 /**
- * Add a streamed tool-call event to `calls`. A repeated START for an id begins
- * that call anew.
+ * The tool calls the agent issued, as streamed. One stream can carry several
+ * runs, and one `run()` of the middleware several streams.
  */
-function recordIssuedCall(calls: Map<string, ToolCall>, event: BaseEvent): void {
-  if (event.type === EventType.TOOL_CALL_START) {
-    const { toolCallId, toolCallName } = event as ToolCallStartEvent;
-    calls.set(toolCallId, {
-      id: toolCallId,
-      type: "function",
-      function: { name: toolCallName, arguments: "" },
-    });
-  } else if (event.type === EventType.TOOL_CALL_ARGS) {
-    const { toolCallId, delta } = event as ToolCallArgsEvent;
-    const call = calls.get(toolCallId);
-    if (call) call.function.arguments += delta;
+class IssuedCalls {
+  /** The current stream's calls, by id. A repeated START begins a call anew. */
+  readonly calls = new Map<string, ToolCall>();
+  /** Calls whose run didn't succeed, unless a later run issued them again. */
+  private readonly withdrawn = new Set<string>();
+  private readonly currentRun = new Set<string>();
+  // The rest holds over all streams.
+  private readonly started = new Map<string, ToolCall>();
+  private readonly restarted = new Set<string>();
+  private readonly answered = new Set<string>();
+
+  beginStream(): void {
+    this.calls.clear();
+    this.withdrawn.clear();
+    this.currentRun.clear();
+  }
+
+  /** Chunk events arrive here already expanded to START / ARGS / END. */
+  record(event: BaseEvent): void {
+    if (event.type === EventType.TOOL_CALL_START) {
+      const { toolCallId: id, toolCallName: name } = event as ToolCallStartEvent;
+      const earlier = this.started.get(id);
+      if (earlier && (hasArguments(earlier) || earlier.function.name !== name)) {
+        this.restarted.add(id);
+      }
+      const call: ToolCall = {
+        id,
+        type: "function",
+        function: { name, arguments: "" },
+      };
+      this.started.set(id, call);
+      this.calls.set(id, call);
+      this.currentRun.add(id);
+      this.withdrawn.delete(id);
+    } else if (event.type === EventType.TOOL_CALL_ARGS) {
+      const { toolCallId, delta } = event as ToolCallArgsEvent;
+      const call = this.calls.get(toolCallId);
+      if (call) call.function.arguments += delta;
+    } else if (event.type === EventType.TOOL_CALL_RESULT) {
+      this.answered.add((event as ToolCallResultEvent).toolCallId);
+    } else if (event.type === EventType.RUN_FINISHED) {
+      this.endRun(isSuccess(event));
+    } else if (event.type === EventType.RUN_STARTED) {
+      // Whatever is left belongs to a run that never finished.
+      this.endRun(false);
+    }
+  }
+
+  private endRun(success: boolean): void {
+    if (!success) {
+      for (const id of this.currentRun) this.withdrawn.add(id);
+    }
+    this.currentRun.clear();
+  }
+
+  /** The calls a successful end of the stream hands over for execution. */
+  executable(): ToolCall[] {
+    return [...this.calls.values()].filter(({ id }) => !this.withdrawn.has(id));
+  }
+
+  /** Whether the call was started before with arguments or another name. */
+  wasRestarted(id: string): boolean {
+    return this.restarted.has(id);
+  }
+
+  /** Whether a result was streamed, even if a snapshot dropped it since. */
+  wasAnswered(id: string): boolean {
+    return this.answered.has(id);
   }
 }
 
@@ -197,9 +264,7 @@ function hasArgumentsFor(id: string, messages: Message[]): boolean {
     (message) =>
       message.role === "assistant" &&
       message.toolCalls?.some(
-        (tc) =>
-          tc.id === id &&
-          !["", "{}"].includes(tc.function.arguments.replace(/\s/g, "")),
+        (tc) => tc.id === id && hasArguments(tc),
       ),
   );
 }
@@ -319,6 +384,7 @@ export class MCPMiddleware extends Middleware {
         input.threadId,
         input.resume,
       );
+      const issued = new IssuedCalls();
 
       // Run the agent once; on completion decide whether to execute MCP tool
       // calls and loop. `toolMap` (exposed name -> origin) is built once and
@@ -351,14 +417,12 @@ export class MCPMiddleware extends Middleware {
         let latestMessages: Message[] = runInput.messages;
         let errored = false;
         let bufferedRunFinished: BaseEvent | null = null;
-        // Calls the agent issued in this stream, by id. Chunk events arrive
-        // here already expanded to START / ARGS / END.
-        const issuedCalls = new Map<string, ToolCall>();
+        issued.beginStream();
 
         activeSub = this.runNextWithState(runInput, next).subscribe({
           next: ({ event, messages }) => {
             latestMessages = messages;
-            recordIssuedCall(issuedCalls, event);
+            issued.record(event);
             if (event.type === EventType.RUN_ERROR) {
               errored = true;
               subscriber.next(event);
@@ -368,6 +432,10 @@ export class MCPMiddleware extends Middleware {
               // Always buffer; only flushed when the loop truly stops.
               bufferedRunFinished = event;
               return;
+            }
+            if (event.type === EventType.RUN_STARTED) {
+              // The stream's next run has to finish on its own.
+              bufferedRunFinished = null;
             }
             if (event.type === EventType.RUN_STARTED && isContinuation) {
               // Hide continuation run boundary — consumer sees one run.
@@ -383,7 +451,6 @@ export class MCPMiddleware extends Middleware {
             onRunComplete(
               runInput,
               latestMessages,
-              issuedCalls,
               toolMap,
               errored,
               bufferedRunFinished,
@@ -395,7 +462,6 @@ export class MCPMiddleware extends Middleware {
       const onRunComplete = async (
         runInput: RunAgentInput,
         messages: Message[],
-        issuedCalls: Map<string, ToolCall>,
         toolMap: Map<string, ResolvedMCPTool>,
         errored: boolean,
         bufferedRunFinished: BaseEvent | null,
@@ -411,14 +477,16 @@ export class MCPMiddleware extends Middleware {
 
         const openIds = new Set(getOpenToolCalls(messages).map((tc) => tc.id));
         const isOurs = (tc: ToolCall) =>
-          openIds.has(tc.id) && toolMap.has(tc.function.name);
+          openIds.has(tc.id) &&
+          !issued.wasAnswered(tc.id) &&
+          toolMap.has(tc.function.name);
 
-        // The open calls issued in this stream, in the form they may run. An
-        // agent can start an earlier call again without its arguments. Such a
-        // call is the remembered one, if `usable` has it. The arguments in the
-        // message history are never used.
-        const resolveIssued = (usable: ToolCall[]): ToolCall[] =>
-          [...issuedCalls.values()].filter(isOurs).flatMap((tc) => {
+        // The open ones of `calls`, in the form they may run. An agent can start
+        // an earlier call again without its arguments. Such a call is the
+        // remembered one, if `usable` has it. The arguments in the message
+        // history or of an earlier start are never used.
+        const resolveIssued = (calls: ToolCall[], usable: ToolCall[]): ToolCall[] =>
+          calls.filter(isOurs).flatMap((tc) => {
             const earlier = remembered.find(({ call }) => call.id === tc.id);
             const renamed =
               earlier && earlier.call.function.name !== tc.function.name;
@@ -426,7 +494,11 @@ export class MCPMiddleware extends Middleware {
               if (tc.function.arguments !== "") return [tc];
               const call = usable.find(({ id }) => id === tc.id);
               if (call) return [call];
-              if (!earlier && !hasArgumentsFor(tc.id, runInput.messages)) {
+              if (
+                !earlier &&
+                !issued.wasRestarted(tc.id) &&
+                !hasArgumentsFor(tc.id, runInput.messages)
+              ) {
                 return [tc];
               }
             }
@@ -441,16 +513,17 @@ export class MCPMiddleware extends Middleware {
         // Only a run that finished successfully (an omitted outcome means
         // success) hands its open calls to us. After an interrupt they wait
         // for the user's answer; a cancelled or cut-off run executes nothing.
-        const outcome = (bufferedRunFinished as RunFinishedEvent | null)?.outcome;
-        if (!bufferedRunFinished || (outcome && outcome.type !== "success")) {
+        if (!bufferedRunFinished || !isSuccess(bufferedRunFinished)) {
+          const outcome = (bufferedRunFinished as RunFinishedEvent | null)?.outcome;
           if (outcome?.type === "interrupt") {
             this.interruptedCalls.remember(
               runInput.threadId,
               outcome.interrupts,
               resolveIssued(
+                [...issued.calls.values()],
                 remembered.filter((e) => !e.declined).map((e) => e.call),
               ),
-              issuedCalls,
+              issued.calls,
             );
           }
           if (bufferedRunFinished) subscriber.next(bufferedRunFinished);
@@ -458,15 +531,18 @@ export class MCPMiddleware extends Middleware {
           return;
         }
 
-        // Ours to execute are the calls issued in this stream, and those of an
-        // interrupted run that this run's input approves, with the name and
-        // arguments they were streamed with. The messages only tell which of
-        // them are still unanswered. An approved call the agent issued again
-        // counts once, as `resolveIssued` returns it.
+        // Ours to execute are the calls issued in this stream, except by a run
+        // that didn't succeed, and those of an interrupted run that this run's
+        // input approves, with the name and arguments they were streamed with.
+        // An approved call the agent issued again counts once, as
+        // `resolveIssued` returns it.
+        const issuedCalls = issued.executable();
         const approvedCalls = this.interruptedCalls.take(approved);
         const ourCalls = [
-          ...approvedCalls.filter((tc) => !issuedCalls.has(tc.id) && isOurs(tc)),
-          ...resolveIssued(approvedCalls),
+          ...approvedCalls.filter(
+            (tc) => isOurs(tc) && !issuedCalls.some(({ id }) => id === tc.id),
+          ),
+          ...resolveIssued(issuedCalls, approvedCalls),
         ];
 
         // Nothing for us — flush the buffered RUN_FINISHED untouched and stop.
@@ -510,6 +586,7 @@ export class MCPMiddleware extends Middleware {
             content,
             role: "tool",
           };
+          issued.record(resultEvent);
           subscriber.next(resultEvent);
           resultMessages.push({
             id: messageId,

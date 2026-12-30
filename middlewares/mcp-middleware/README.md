@@ -35,6 +35,10 @@ agent.use(
   and — if no other tool call is open — starts another run with the results
   appended. The name and arguments come from the run's tool-call events. A call
   present only in the message history is not executed.
+  When one stream carries several runs, a call of a run that did not succeed
+  stays open unless a later run issues it again with its arguments. A call that
+  had arguments before and is started again without them stays open with a
+  warning. A call the agent answered itself is not executed.
   If non-MCP tool calls remain open (e.g. frontend tools), it stops and hands
   off to the frontend. Tool calls that don't target an injected MCP tool are
   never touched.
