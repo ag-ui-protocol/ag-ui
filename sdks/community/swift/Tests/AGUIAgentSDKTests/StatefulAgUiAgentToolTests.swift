@@ -1354,15 +1354,18 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
             AssistantMessage(id: "a1", toolCalls: [call]),
             ToolMessage(id: "m1", content: "server", toolCallId: "c1"),
         ])
+        let tool = RecordingChartTool()
         let (agent, transport) = try await makeAgent(
             scripts: [
                 run("r1", toolCall("c1", "barChart", args: chartArgs) + [snapshot]),
                 run("r2", text("a2", "Done.")),
-            ]
+            ],
+            tool: tool
         )
 
-        // When (default mode, followUpRun)
         try await drain(agent.chat(message: "Chart", threadId: "t1"))
+        let executed = await tool.receivedArguments
+        XCTAssertTrue(executed.isEmpty)
 
         // Then: only the snapshot's answer, and nothing left to send back
         let history = await agent.history(for: "t1")
@@ -1430,22 +1433,20 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual((history[1] as? AssistantMessage)?.content, "Hello world")
     }
 
-    func test_messagesSnapshotWithoutThePendingCall_keepsTheCall() async throws {
-        // Given: the snapshot doesn't hold the client-side call yet
+    func test_snapshotOmittingClosedCall_dropsItWithoutExecutionOrFollowUp() async throws {
         let snapshot = MessagesSnapshotEvent(messages: [UserMessage(id: "u1", content: "Chart")])
-        let (agent, _) = try await makeAgent(
-            scripts: [run("r1", toolCall("c1", "barChart", args: chartArgs) + [snapshot])],
-            configure: { $0.toolResultMode = .recordOnly }
-        )
+        let events = toolCall("c1", "barChart", args: chartArgs, parent: "a1") + [snapshot]
+        let tool = RecordingChartTool()
+        let (agent, transport) = try await makeAgent(scripts: [run("r1", events), run("r2", [])], tool: tool)
 
-        // When
         try await drain(agent.chat(message: "Chart", threadId: "t1"))
 
-        // Then: the call is kept after the snapshot, with its result
+        let executed = await tool.receivedArguments
+        let inputs = await transport.inputs
         let history = await agent.history(for: "t1")
-        XCTAssertEqual(history.map(\.role), [.user, .assistant, .tool])
-        XCTAssertEqual((history[1] as? AssistantMessage)?.toolCalls?.map(\.id), ["c1"])
-        XCTAssertEqual((history[2] as? ToolMessage)?.toolCallId, "c1")
+        XCTAssertTrue(executed.isEmpty)
+        XCTAssertEqual(inputs.count, 1)
+        XCTAssertEqual(history.map(\.id), ["u1"])
     }
 
     // MARK: - (c) History with text after a client-side tool call

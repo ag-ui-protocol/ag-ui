@@ -605,11 +605,9 @@ public final class StatefulAgUiAgent: Sendable {
                 await self.historyManager.replace(msgSnapshot.messages, in: threadId, generation: generation)
                 // Calls the snapshot already holds keep the snapshot's entry, so they aren't
                 // recorded a second time. Their drafts stay: arguments still streaming update
-                // the snapshot's entry when the call is recorded.
-                let snapshotCallIds = Set(msgSnapshot.messages.flatMap {
-                    ($0 as? AssistantMessage)?.toolCalls?.map(\.id) ?? []
-                })
-                calls.markInHistory(snapshotCallIds)
+                // the snapshot's entry when the call is recorded. Closed calls it omits are gone.
+                let restated = msgSnapshot.messages.compactMap { $0 as? AssistantMessage }
+                calls.reconcile(withSnapshotCallIds: Set(restated.flatMap { $0.toolCalls?.map(\.id) ?? [] }))
 
             default:
                 break
@@ -752,8 +750,9 @@ private struct ToolCallDrafts {
         drafts[index].isComplete = true
     }
 
-    /// Marks the calls with these IDs as already in the history.
-    mutating func markInHistory(_ ids: Set<String>) {
+    /// Marks the calls with these IDs as already in the history, and drops the closed ones without.
+    mutating func reconcile(withSnapshotCallIds ids: Set<String>) {
+        drafts.removeAll { $0.isComplete && !ids.contains($0.id) }
         for index in drafts.indices where ids.contains(drafts[index].id) {
             drafts[index].isInHistory = true
         }

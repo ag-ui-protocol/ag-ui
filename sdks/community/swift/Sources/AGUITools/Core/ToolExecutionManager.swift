@@ -185,6 +185,9 @@ public actor ToolExecutionManager {
         case let e as ToolCallResultEvent:
             updateCall(e.toolCallId, of: streamId) { $0.isAnswered = true }
 
+        case let e as MessagesSnapshotEvent:
+            reconcileCalls(of: streamId, with: e.messages)
+
         case is RunStartedEvent, is RunFinishedEvent, is RunErrorEvent:
             // The run closed (or a new one starts): its calls can't be reopened any more. The
             // executions are awaited in processEventStream after the loop.
@@ -295,6 +298,17 @@ public actor ToolExecutionManager {
         change(&calls[index])
         toolCallBuffer[streamId] = calls
         return true
+    }
+
+    private func reconcileCalls(of streamId: UUID, with messages: [any Message]) {
+        guard var calls = toolCallBuffer[streamId] else { return }
+        let callIds = Set(messages.flatMap { ($0 as? AssistantMessage)?.toolCalls?.map(\.id) ?? [] })
+        let answeredIds = Set(messages.compactMap { ($0 as? ToolMessage)?.toolCallId })
+        calls.removeAll { $0.isClosed && !callIds.contains($0.id) }
+        for index in calls.indices where answeredIds.contains(calls[index].id) {
+            calls[index].isAnswered = true
+        }
+        toolCallBuffer[streamId] = calls
     }
 
     /// Starts the stream's closed calls, once each. A call left open is discarded: its
