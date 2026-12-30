@@ -56,14 +56,14 @@ class ExecutionState:
         self.interrupts: List[Any] = interrupts if interrupts is not None else []
 
         if isinstance(event_queue, asyncio.Queue):
-            orig_put = event_queue.put
+            orig_put_nowait = event_queue.put_nowait
 
-            async def _tracked_put(item: Any) -> None:
-                await orig_put(item)
+            def _tracked_put_nowait(item: Any) -> None:
+                orig_put_nowait(item)
                 if item is not None:
                     self.touch()
 
-            event_queue.put = _tracked_put  # type: ignore[method-assign]
+            event_queue.put_nowait = _tracked_put_nowait  # type: ignore[method-assign]
 
         logger.debug(f"Created execution state for thread {thread_id}")
 

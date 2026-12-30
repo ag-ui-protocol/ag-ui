@@ -374,7 +374,23 @@ agent = ADKAgent(
 2. **Execution Timeout**: Inactivity timeout for active runs (resets on each queued non-sentinel event; no separate total-duration limit is supported yet). Completed runs with finished producers still expire from `start_time` so pause slots release capacity on the existing schedule.
 3. **Session Timeout**: Applied to user session inactivity
 
-> **Migration note:** Previously `execution_timeout_seconds` measured total age from run start during empty polls and capacity sweeps. With periodic events, an active run can now stay alive indefinitely. If you rely on a hard overall time budget, wrap the stream or request in an outer deadline (for example `asyncio.timeout(...)` on Python 3.11+, or `asyncio.wait_for(...)` / `anyio.fail_after(...)` on Python 3.10).
+> **Migration note.** Previously, `execution_timeout_seconds` checked total run age during empty polls and capacity sweeps. Periodic events can now keep a run active indefinitely.
+>
+> If you need an overall time budget, apply one deadline to the entire loop, including event handling. Use `aclosing` so a timeout, exception, or early `break` closes the stream. This example works on Python 3.10 and later.
+>
+> ~~~python
+> import asyncio
+> from contextlib import aclosing
+>
+> async def consume():
+>     async with aclosing(agent.run(run_input)) as events:
+>         async for event in events:
+>             await handle_event(event)
+>
+> await asyncio.wait_for(consume(), timeout=600)
+> ~~~
+>
+> On Python 3.11+, you can instead wrap `await consume()` in `async with asyncio.timeout(600)`. With AnyIO, put `with anyio.fail_after(600)` around the loop inside `aclosing` so the stream closes outside the expired cancel scope. Closing an unfinished stream requests producer cancellation and waits for cleanup, which can finish after the deadline.
 
 ## Concurrent Execution Limits
 

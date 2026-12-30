@@ -229,6 +229,46 @@ class TestExecutionState:
                 await task_b
 
     @pytest.mark.asyncio
+    async def test_hitl_deferring_queue_tracks_insertions_not_buffers(self, monkeypatch):
+        """Deferred HITL events refresh activity on flush insertion, not buffering."""
+        from ag_ui.core import EventType, ToolCallEndEvent
+        from ag_ui_adk.adk_agent import _HitlDeferringQueue
+
+        now = [1000.0]
+        monkeypatch.setattr("ag_ui_adk.execution_state.time.time", lambda: now[0])
+
+        queue = _HitlDeferringQueue(long_running_tool_ids={"hitl-1"})
+        task = asyncio.create_task(asyncio.sleep(10))
+        try:
+            state = ExecutionState(task=task, thread_id="hitl_q", event_queue=queue)
+            assert state.last_activity_time is None
+
+            # Buffering a deferred HITL ToolCallEndEvent does not insert or refresh activity
+            now[0] = 1200.0
+            await queue.put(
+                ToolCallEndEvent(type=EventType.TOOL_CALL_END, tool_call_id="hitl-1")
+            )
+            assert state.last_activity_time is None
+
+            # Sentinel-triggered flush inserts the deferred event (which refreshes activity)
+            now[0] = 1400.0
+            await queue.put(None)
+            assert state.last_activity_time == 1400.0
+
+            # Full-queue put_nowait failure does not refresh activity
+            bounded: asyncio.Queue = asyncio.Queue(maxsize=1)
+            bounded_state = ExecutionState(task=task, thread_id="full_q", event_queue=bounded)
+            bounded.put_nowait("first")
+            now[0] = 1600.0
+            with pytest.raises(asyncio.QueueFull):
+                bounded.put_nowait("overflow")
+            assert bounded_state.last_activity_time == 1400.0
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    @pytest.mark.asyncio
     async def test_cancel_with_pending_task(self, mock_queue):
         """Test cancelling execution with pending task."""
         # Create a real asyncio task for testing
