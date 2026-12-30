@@ -108,7 +108,13 @@ interrupt outcome and sends `RunAgentInput.resume`, such as CopilotKit
 
 For local agents, an entry that doesn't match the pending interrupt of that
 thread and resource ends the run with `MASTRA_INTERRUPT_NOT_PENDING`. Requests
-for one thread should go to one server process at a time.
+for one thread should go to one server process at a time. Cancelling a call that
+is already over finishes the run normally, after a wait of up to two seconds for
+a paused run that may still be on its way to storage.
+
+Durable agents pause and resume the same way. They need a `@mastra/core` version
+whose durable agents support `closeOnSuspend` and `resumeStream()`; 1.91.0 does,
+1.47.0 does not.
 
 A local agent that isn't registered on a `Mastra` instance must pause and resume
 in the same process and on the same agent object, because its paused runs are
@@ -187,7 +193,7 @@ The bridge then completes the original call, keyed by the snapshot `runId` and `
 call Mastra's `approveToolCall` or `declineToolCall`, and remote agents call
 `resumeStream({ approved })`, which is what those calls do on the server. The
 resumed run streams the original call with its result: the tool's output when
-approved, or Mastra's decline message when declined, without running the tool.
+approved, or the decline reason when declined, without running the tool.
 
 ## How a run ends
 

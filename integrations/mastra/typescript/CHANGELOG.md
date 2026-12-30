@@ -4,6 +4,9 @@
 
 - Subclasses can override `constructClone(config)` to preserve their `run()` behavior and supply any required constructor arguments. By default, `clone()` still creates a base `MastraAgent`. It copies the public alias, headers and middleware list onto the fresh instance.
 - `getCapabilities()` now declares the adapter package version as `identity.metadata.adapterVersion`, so a host can tell which bridge release an app runs.
+- Durable agents registered on a `Mastra` instance accept valid approval and resume answers again.
+- Declined tool calls return a `TOOL_CALL_RESULT` with the decline reason on newer Mastra versions, which report them as `tool-output-denied`.
+- A `cancelled` entry for a suspended tool waits up to two seconds for the paused run to be stored before it is matched, so a mismatched entry ends with `MASTRA_INTERRUPT_NOT_PENDING` in that case too.
 
 ## 2.2.0 — 2026-12-30
 
