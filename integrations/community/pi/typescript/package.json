@@ -46,7 +46,7 @@
   },
   "dependencies": {
     "@ag-ui/encoder": "1.0.4",
-    "zod": "3.25.76"
+    "zod": "^3.25.76 || ^4.6.6"
   },
   "devDependencies": {
     "@ag-ui/client": "1.0.4",
