@@ -157,6 +157,84 @@ class TestReplayedAudio:
 
 class TestUnansweredToolTurns:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("source", ["url", "serialized"])
+    async def test_late_frontend_image_reaches_model_once(self, source, monkeypatch):
+        import io
+        from unittest.mock import Mock
+
+        import strands
+        from ag_ui.core import ImageInputContent, Tool
+        from ag_ui.core.types import InputContentUrlSource
+        from ag_ui_strands import StrandsAgent, StrandsAgentConfig, UrlFetchPolicy, utils
+        from ag_ui_strands.agent import _serialize_tool_result_data
+        from tests.media_helpers import png_bytes
+        from tests.scripted_model import ScriptedModel, collect, run_input
+
+        raw = png_bytes()
+        opened = Mock(side_effect=lambda *args, **kwargs: io.BytesIO(raw))
+        monkeypatch.setattr(utils, "_validate_fetch_url", lambda *args, **kwargs: None)
+        monkeypatch.setattr(utils, "_open_url", opened)
+        image = {"image": {"format": "png", "source": {"bytes": raw}}}
+        if source == "url":
+            url = InputContentUrlSource(value="https://example.org/a.png", mime_type="image/png")
+            content = [ImageInputContent(source=url)]
+        else:
+            content = _serialize_tool_result_data(image)
+        history = [
+            UserMessage(id="u1", content="pick"),
+            AssistantMessage(id="a1", tool_calls=[_tool_call("x", "pick_image")]),
+            AssistantMessage(id="a2", content="moving on"),
+            ToolMessage(id="t1", tool_call_id="x", content=content),
+            UserMessage(id="u2", content="describe it"),
+        ]
+        model = ScriptedModel(lambda *_: "ok")
+        adapter = StrandsAgent(
+            strands.Agent(model=model, callback_handler=None),
+            name="test",
+            config=StrandsAgentConfig(url_fetch_policy=UrlFetchPolicy(max_attachments=1)),
+        )
+        tool = Tool(name="pick_image", description="Pick an image", parameters={})
+        events = await collect(adapter, run_input(messages=history, tools=[tool]))
+        assert events[-1].type == EventType.RUN_FINISHED
+        [sent] = model.seen_messages
+        assert opened.call_count == (1 if source == "url" else 0)
+        assert [b for b in sent[-1]["content"] if "image" in b] == [image]
+        text_blocks = [b["text"] for b in sent[-1]["content"] if "text" in b]
+        assert len(text_blocks) == 1
+        assert "base64" not in text_blocks[0] and "iVBOR" not in text_blocks[0]
+
+    @pytest.mark.asyncio
+    async def test_late_frontend_mixed_media_reports_recovered_delivery_in_media_dropped(self):
+        import strands
+        from ag_ui.core import InputContentDataSource, Tool, VideoInputContent
+        from ag_ui_strands import StrandsAgent
+        from tests.media_helpers import image_part, png_bytes
+        from tests.scripted_model import ScriptedModel, collect, run_input
+
+        raw = png_bytes()
+        video = VideoInputContent(
+            source=InputContentDataSource(value="AAAA", mime_type="video/mp4")
+        )
+        history = [
+            UserMessage(id="u1", content="pick"),
+            AssistantMessage(id="a1", tool_calls=[_tool_call("x", "pick_media")]),
+            AssistantMessage(id="a2", content="moving on"),
+            ToolMessage(id="t1", tool_call_id="x", content=[image_part(raw), video]),
+            UserMessage(id="u2", content="describe it"),
+        ]
+        model = ScriptedModel(lambda *_: "ok")
+        adapter = StrandsAgent(strands.Agent(model=model, callback_handler=None), name="test")
+        tool = Tool(name="pick_media", description="Pick media", parameters={})
+        events = await collect(adapter, run_input(messages=history, tools=[tool]))
+        assert events[-1].type == EventType.RUN_FINISHED
+        dropped_events = [
+            e for e in events if e.type == EventType.CUSTOM and e.name == "MediaDropped"
+        ]
+        assert len(dropped_events) == 1
+        assert dropped_events[0].value["delivered"] == 1
+        assert [d["type"] for d in dropped_events[0].value["dropped"]] == ["video"]
+
+    @pytest.mark.asyncio
     async def test_abandoned_tool_call_is_not_re_executed_and_later_prompt_reaches_model(self):
         import copy
         import strands
@@ -238,8 +316,91 @@ class TestUnansweredToolTurns:
             for block in msg["content"]
             if "text" in block
         ]
-        assert "Stop, do not run step 99. What is 2 + 2?" in sent_texts
+        assert sent_texts == ["Run step 99\n\nStop, do not run step 99. What is 2 + 2?"]
         assert _tool_use_ids(model.calls[0]) == []
+
+    @pytest.mark.asyncio
+    async def test_repeated_pending_call_executes_once(self):
+        import strands
+        from ag_ui_strands import StrandsAgent
+        from tests.scripted_model import ScriptedModel, collect, run_input
+
+        executions = []
+
+        @strands.tool
+        def record_step() -> str:
+            """Record one execution."""
+            executions.append("ran")
+            return "ok"
+
+        history = [
+            UserMessage(id="u1", content="start"),
+            AssistantMessage(id="a1", content="starting", tool_calls=[_tool_call("x", "record_step")]),
+            AssistantMessage(id="a2", tool_calls=[_tool_call("x", "record_step")]),
+        ]
+        core = strands.Agent(
+            model=ScriptedModel(lambda *_: "ok"), tools=[record_step], callback_handler=None
+        )
+        events = await collect(StrandsAgent(core, name="test"), run_input(messages=history))
+        assert events[-1].type == EventType.RUN_FINISHED
+        assert executions == ["ran"]
+
+    @pytest.mark.asyncio
+    async def test_conflicting_repeated_pending_call_refuses_execution(self):
+        import strands
+        from ag_ui_strands import StrandsAgent
+        from tests.scripted_model import ScriptedModel, collect, run_input
+
+        executions: list[int] = []
+
+        @strands.tool
+        def record_step(step: int) -> str:
+            """Record one execution."""
+            executions.append(step)
+            return "ok"
+
+        history = [
+            UserMessage(id="u1", content="start"),
+            AssistantMessage(
+                id="a1",
+                content="starting",
+                tool_calls=[
+                    ToolCall(
+                        id="x",
+                        function=FunctionCall(name="record_step", arguments='{"step": 1}'),
+                    )
+                ],
+            ),
+            AssistantMessage(
+                id="a2",
+                tool_calls=[
+                    ToolCall(
+                        id="x",
+                        function=FunctionCall(name="record_step", arguments='{"step": 2}'),
+                    )
+                ],
+            ),
+        ]
+        core = strands.Agent(
+            model=ScriptedModel(lambda *_: "ok"), tools=[record_step], callback_handler=None
+        )
+        events = await collect(StrandsAgent(core, name="test"), run_input(messages=history))
+        assert executions == []
+        assert events[-1].type == EventType.RUN_ERROR
+        assert events[-1].code == "STRANDS_ERROR"
+        assert "x" in events[-1].message
+
+    def test_repeated_paired_call_emits_single_tooluse_and_toolresult(self):
+        history = _build_strands_history(
+            [
+                UserMessage(id="u1", content="start"),
+                AssistantMessage(id="a1", content="starting", tool_calls=[_tool_call("x", "lookup")]),
+                AssistantMessage(id="a2", tool_calls=[_tool_call("x", "lookup")]),
+                ToolMessage(id="t1", tool_call_id="x", content="found"),
+            ]
+        )
+        assert _tool_use_ids(history) == ["x"]
+        assert [r["toolUseId"] for r in _tool_results(history)] == ["x"]
 
     def test_partial_parallel_batch_with_assistant_text_strips_unanswered_call_and_keeps_next_turn(self):
         history = _build_strands_history(
@@ -551,3 +712,109 @@ class TestUnansweredToolTurns:
         ]
         sent4 = model4.calls[0]
         assert "pick_city returned: Lyon" in sent4[-1]["content"][0]["text"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("orphan_first", [True, False], ids=["before-call", "duplicate"])
+    async def test_unowned_result_is_not_carried(self, orphan_first):
+        import strands
+        from ag_ui.core import Tool
+        from ag_ui_strands import StrandsAgent
+        from tests.scripted_model import ScriptedModel, collect, run_input
+
+        call = AssistantMessage(id="a1", tool_calls=[_tool_call("x", "pick_city")])
+        answer = ToolMessage(id="t1", tool_call_id="x", content="Lyon")
+        stray = ToolMessage(id="t2", tool_call_id="x", content="Tokyo")
+        history = [
+            UserMessage(id="u1", content="pick"),
+            *([stray, call, answer] if orphan_first else [call, answer, stray]),
+            AssistantMessage(id="a2", content="done"),
+            UserMessage(id="u2", content="continue"),
+        ]
+        model = ScriptedModel(lambda *_: "ok")
+        adapter = StrandsAgent(strands.Agent(model=model, callback_handler=None), name="test")
+        tool = Tool(name="pick_city", description="Pick a city", parameters={})
+        events = await collect(adapter, run_input(messages=history, tools=[tool]))
+        assert events[-1].type == EventType.RUN_FINISHED
+        [sent] = model.seen_messages
+        [result] = _tool_results(sent)
+        assert result["content"] == [{"text": "Lyon"}]
+        assert sent[-1]["content"] == [{"text": "continue"}]
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_reused_id_retry_binds_first_post_retry_result_without_carrying_duplicate(self):
+        import strands
+        from ag_ui.core import Tool
+        from ag_ui_strands import StrandsAgent
+        from tests.scripted_model import ScriptedModel, collect, run_input
+
+        history = [
+            UserMessage(id="u1", content="pick"),
+            AssistantMessage(id="a1", tool_calls=[_tool_call("x", "pick_city")]),
+            UserMessage(id="u2", content="retry"),
+            AssistantMessage(id="a2", tool_calls=[_tool_call("x", "pick_city")]),
+            ToolMessage(id="t_old", tool_call_id="x", content="old_answer"),
+            ToolMessage(id="t_new", tool_call_id="x", content="new_answer"),
+            AssistantMessage(id="a3", content="recorded"),
+            UserMessage(id="u3", content="continue"),
+        ]
+        model = ScriptedModel(lambda *_: "ok")
+        adapter = StrandsAgent(strands.Agent(model=model, callback_handler=None), name="test")
+        tool = Tool(name="pick_city", description="Pick a city", parameters={})
+        events = await collect(adapter, run_input(messages=history, tools=[tool]))
+        assert events[-1].type == EventType.RUN_FINISHED
+        [sent] = model.seen_messages
+        assert _tool_use_ids(sent) == ["x"]
+        [result] = _tool_results(sent)
+        assert result["content"] == [{"text": "old_answer"}]
+        assert sent[-1]["content"] == [{"text": "continue"}]
+
+    def test_stripped_pure_unanswered_call_binds_cleanly_across_providers(self):
+        from tests.provider_binding import PROVIDER_FORMATTERS, assert_binds_cleanly, bound_roles
+
+        history = _build_strands_history(
+            [
+                UserMessage(id="u1", content="Run step 99"),
+                AssistantMessage(id="a1", content=None, tool_calls=[_tool_call("x", "record_step")]),
+                UserMessage(id="u2", content="Stop, what is 2 + 2?"),
+            ]
+        )
+        by_name = {p.name: p for p in PROVIDER_FORMATTERS}
+        assert bound_roles(by_name["bedrock"], history) == ["user"]
+        assert bound_roles(by_name["openai"], history) == ["user"]
+        for provider in PROVIDER_FORMATTERS:
+            try:
+                roles = provider.bind(list(history))
+            except ImportError:
+                continue
+            assert roles == ["user"]
+            assert_binds_cleanly(provider, history)
+
+    def test_wedged_user_text_preserves_splitting_adjacency_and_keeps_text_out_of_tool_result(self):
+        from tests.provider_binding import (
+            PROVIDER_FORMATTERS,
+            SPLITTING_FORMATTERS,
+            assert_binds_cleanly,
+            bound_roles,
+        )
+
+        history = _build_strands_history(
+            [
+                UserMessage(id="u1", content="hi"),
+                AssistantMessage(id="a1", tool_calls=[_tool_call("x", "lookup")]),
+                UserMessage(id="u2", content="wait, interrupting"),
+                ToolMessage(id="t1", tool_call_id="x", content="ok"),
+            ]
+        )
+        by_name = {p.name: p for p in PROVIDER_FORMATTERS}
+        assert bound_roles(by_name["openai"], history) == ["user", "assistant", "tool", "user"]
+        for provider in SPLITTING_FORMATTERS:
+            try:
+                provider.bind(list(history))
+            except ImportError:
+                continue
+            assert_binds_cleanly(provider, history)
+        # Keep wedged user text in chronological order after toolResult; general
+        # user(toolResult) -> user(text) repair for one-to-one formatters remains
+        # deferred per ARCHITECTURE.md.
+        assert bound_roles(by_name["bedrock"], history) == ["user", "assistant", "user", "user"]
+        assert history[-1] == {"role": "user", "content": [{"text": "wait, interrupting"}]}
