@@ -19,7 +19,11 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 // Type-only: erased at compile time, so it never enters the runtime graph.
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { InterruptedCalls, type IsApproved } from "./interrupted-calls";
+import {
+  InterruptedCalls,
+  type IsApproved,
+  type MCPToolCall,
+} from "./interrupted-calls";
 import { createTrustedFetch } from "./trusted-fetch";
 
 export type { IsApproved } from "./interrupted-calls";
@@ -118,6 +122,11 @@ export interface ResolvedMCPTool {
   originalName: string;
   /** The server this tool came from. */
   serverConfig: MCPClientConfig;
+}
+
+/** Whether both are the same tool of the same configured server entry. */
+function isSameTool(a: ResolvedMCPTool, b: ResolvedMCPTool): boolean {
+  return a.serverConfig === b.serverConfig && a.originalName === b.originalName;
 }
 
 /**
@@ -505,33 +514,52 @@ export class MCPMiddleware extends Middleware {
         }
 
         const openIds = new Set(getOpenToolCalls(messages).map((tc) => tc.id));
-        const isOurs = (tc: ToolCall) =>
-          openIds.has(tc.id) &&
-          !issued.wasAnswered(tc.id) &&
-          toolMap.has(tc.function.name);
+        const isOpen = (tc: ToolCall) =>
+          openIds.has(tc.id) && !issued.wasAnswered(tc.id);
 
-        // The open ones of `calls`, in the form they may run. An agent can start
-        // an earlier call again without its arguments. Such a call is the
-        // remembered one, if `usable` has it. The arguments in the message
+        // The open MCP calls among `calls`, in the form they may run. Their
+        // names are those of this run's `toolMap`. An agent can start an earlier
+        // call again without its arguments. Such a call is the remembered one,
+        // if `usable` has it for the same tool. The arguments in the message
         // history or of an earlier start are never used.
         const resolveIssued = (
           calls: ToolCall[],
-          usable: ToolCall[],
-        ): ToolCall[] =>
-          calls.filter(isOurs).flatMap((tc) => {
-            const earlier = remembered.find(({ call }) => call.id === tc.id);
-            const renamed =
-              earlier && earlier.call.function.name !== tc.function.name;
-            if (!renamed) {
-              if (tc.function.arguments !== "") return [tc];
-              const call = usable.find(({ id }) => id === tc.id);
-              if (call) return [call];
-              if (!earlier && !issued.lacksArguments(tc)) return [tc];
+          usable: MCPToolCall[],
+        ): MCPToolCall[] =>
+          calls.filter(isOpen).flatMap((call) => {
+            const tool = toolMap.get(call.function.name);
+            if (!tool) return [];
+            const sameCall = (e: MCPToolCall) => e.call.id === call.id;
+            const earlier = remembered.find(sameCall);
+            if (!earlier || isSameTool(earlier.tool, tool)) {
+              if (call.function.arguments !== "") return [{ call, tool }];
+              const approvedCall = usable.find(sameCall);
+              if (approvedCall) return [{ call: approvedCall.call, tool }];
+              if (!earlier && !issued.lacksArguments(call)) {
+                return [{ call, tool }];
+              }
             }
             console.warn(
-              `[MCPMiddleware] Leaving tool call ${tc.id} (${tc.function.name}) open: ` +
-                `it was started again without arguments or under another name, ` +
+              `[MCPMiddleware] Leaving tool call ${call.id} (${call.function.name}) open: ` +
+                `it was started again without arguments or for another tool, ` +
                 `and no approved call matches it.`,
+            );
+            return [];
+          });
+
+        // The open ones of the remembered `calls`, each with the tool it was
+        // issued for. That tool can have another exposed name in this run, and
+        // its earlier name can mean another tool.
+        const resolveRemembered = (calls: MCPToolCall[]): MCPToolCall[] =>
+          calls.flatMap(({ call, tool: issuedFor }) => {
+            if (!isOpen(call)) return [];
+            const tool = [...toolMap.values()].find((t) =>
+              isSameTool(t, issuedFor),
+            );
+            if (tool) return [{ call, tool }];
+            console.warn(
+              `[MCPMiddleware] Leaving approved tool call ${call.id} (${call.function.name}) open: ` +
+                `the tool it was issued for is no longer listed.`,
             );
             return [];
           });
@@ -548,7 +576,7 @@ export class MCPMiddleware extends Middleware {
               outcome.interrupts,
               resolveIssued(
                 issued.awaitingAnswer(),
-                remembered.filter((e) => !e.declined).map((e) => e.call),
+                remembered.filter((e) => !e.declined),
               ),
               issued.calls,
             );
@@ -560,14 +588,16 @@ export class MCPMiddleware extends Middleware {
 
         // Ours to execute are the calls issued in this stream, except by a run
         // that didn't succeed, and those of an interrupted run that this run's
-        // input approves, with the name and arguments they were streamed with.
+        // input approves, with the tool and arguments they were issued with.
         // An approved call the agent issued again counts once, as
         // `resolveIssued` returns it.
         const issuedCalls = issued.executable();
         const approvedCalls = this.interruptedCalls.take(approved);
         const ourCalls = [
-          ...approvedCalls.filter(
-            (tc) => isOurs(tc) && !issuedCalls.some(({ id }) => id === tc.id),
+          ...resolveRemembered(
+            approvedCalls.filter(
+              (e) => !issuedCalls.some(({ id }) => id === e.call.id),
+            ),
           ),
           ...resolveIssued(issuedCalls, approvedCalls),
         ];
@@ -595,11 +625,10 @@ export class MCPMiddleware extends Middleware {
         // their original order — *before* flushing the held RUN_FINISHED —
         // so the stream stays valid under AG-UI verify.
         const executed = await Promise.all(
-          ourCalls.map(async (tc) => {
-            const resolved = toolMap.get(tc.function.name)!;
-            const content = await this.executeToolCall(resolved, tc);
-            return { tc, content };
-          }),
+          ourCalls.map(async ({ call, tool }) => ({
+            tc: call,
+            content: await this.executeToolCall(tool, call),
+          })),
         );
         if (cancelled) return;
 
@@ -625,9 +654,13 @@ export class MCPMiddleware extends Middleware {
 
         const updatedMessages = [...messages, ...resultMessages];
         // An MCP call that is still open here is not ours to execute. Nobody
-        // else will answer it, so it doesn't hold up the continuation.
+        // else will answer it, so it doesn't hold up the continuation. A
+        // remembered call is one too, whatever its name means in this run,
+        // unless the agent issued it again.
+        const isRemembered = (id: string) =>
+          !issued.calls.has(id) && remembered.some((e) => e.call.id === id);
         const stillOpen = getOpenToolCalls(updatedMessages).filter(
-          (tc) => !toolMap.has(tc.function.name),
+          (tc) => !toolMap.has(tc.function.name) && !isRemembered(tc.id),
         );
 
         // Scenario 2: other (e.g. frontend) tool calls are still open — we

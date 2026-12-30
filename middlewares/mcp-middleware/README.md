@@ -59,9 +59,12 @@ agent.use(
   - A new interrupt on the thread replaces the earlier ones, so earlier answers
     no longer count. If it names an earlier call in `toolCallId`, that call
     waits for the new answer, unless it was declined.
+  - An approved call runs only with the tool it was issued for, even if that
+    tool has another exposed name in the resumed run. If the tool is no longer
+    listed, the call stays open with a warning.
   - If the resumed run starts the call again without arguments, the remembered
-    name and arguments are used, never those in the message history. Without a
-    remembered, approved call of that name, the call stays open with a warning.
+    arguments are used, never those in the message history. Without a
+    remembered, approved call for that tool, the call stays open with a warning.
   - The continuation run gets no `resume`, because the resumed run already
     received the answers.
   - The memory belongs to the instance and holds the latest 1000 calls. After a

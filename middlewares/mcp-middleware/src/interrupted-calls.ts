@@ -1,4 +1,5 @@
 import type { Interrupt, ResumeEntry, ToolCall } from "@ag-ui/client";
+import type { ResolvedMCPTool } from "./index";
 
 /** Most calls remembered at once; the oldest is dropped first. */
 const MAX_INTERRUPTED_CALLS = 1000;
@@ -6,11 +7,19 @@ const MAX_INTERRUPTED_CALLS = 1000;
 /** Decides whether a `resolved` answer to an interrupt approves its call. */
 export type IsApproved = (answer: ResumeEntry, interrupt: Interrupt) => boolean;
 
-interface InterruptedCall {
+/**
+ * A call with the tool it was issued for. The name in the call identifies that
+ * tool only within one run: the exposed names depend on the run's other tools.
+ */
+export interface MCPToolCall {
+  call: ToolCall;
+  tool: ResolvedMCPTool;
+}
+
+interface InterruptedCall extends MCPToolCall {
   threadId: string;
   /** The interrupts that must all be approved before the call may run. */
   interrupts: Interrupt[];
-  call: ToolCall;
   /** Kept until the next interrupt, so the call can't come back before it. */
   declined: boolean;
 }
@@ -47,24 +56,25 @@ export class InterruptedCalls {
   remember(
     threadId: string,
     interrupts: Interrupt[],
-    issued: ToolCall[],
+    issued: MCPToolCall[],
     startedIds: { has(id: string): boolean },
   ): void {
-    const askedAgain: ToolCall[] = [];
-    for (const [key, { threadId: owner, call, declined }] of this.entries) {
-      if (owner !== threadId) continue;
+    const askedAgain: MCPToolCall[] = [];
+    for (const [key, entry] of this.entries) {
+      const { call, tool, declined } = entry;
+      if (entry.threadId !== threadId) continue;
       this.entries.delete(key);
       if (
         !declined &&
         interrupts.some((i) => i.toolCallId === call.id) &&
         !startedIds.has(call.id)
       ) {
-        askedAgain.push(call);
+        askedAgain.push({ call, tool });
       }
     }
 
     const unbound = interrupts.filter((i) => i.toolCallId === undefined);
-    for (const call of [...askedAgain, ...issued]) {
+    for (const { call, tool } of [...askedAgain, ...issued]) {
       const bound = interrupts.filter((i) => i.toolCallId === call.id);
       const relevant = bound.length > 0 ? bound : unbound;
       if (relevant.length === 0) continue;
@@ -74,6 +84,7 @@ export class InterruptedCalls {
         threadId,
         interrupts: relevant,
         call,
+        tool,
         declined: false,
       });
     }
@@ -119,12 +130,11 @@ export class InterruptedCalls {
    * Remove the approved calls and return those that were still remembered. A
    * call another run took, or a later interrupt replaced, is left out.
    */
-  take(approved: InterruptedCall[]): ToolCall[] {
-    return approved.flatMap((entry) => {
+  take(approved: InterruptedCall[]): InterruptedCall[] {
+    return approved.filter((entry) => {
       const key = keyOf(entry.threadId, entry.call);
-      if (this.entries.get(key) !== entry || entry.declined) return [];
-      this.entries.delete(key);
-      return [entry.call];
+      if (this.entries.get(key) !== entry || entry.declined) return false;
+      return this.entries.delete(key);
     });
   }
 

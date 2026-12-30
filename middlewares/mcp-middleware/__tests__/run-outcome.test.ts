@@ -20,10 +20,15 @@ let server: Server;
 let url: string;
 let executions: number;
 let receivedArguments: unknown[];
+/** The executed tools, each with the query string of the URL it was called at. */
+let executedTools: string[];
+let toolNames: string[];
 
 beforeEach(async () => {
   executions = 0;
   receivedArguments = [];
+  executedTools = [];
+  toolNames = ["transfer", "refund"];
   server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
@@ -34,14 +39,13 @@ beforeEach(async () => {
       receivedArguments.push(body.params.arguments);
     }
     const mcp = new McpServer({ name: "test", version: "0.0.1" });
-    mcp.registerTool("transfer", { description: "Transfers" }, async () => {
-      executions++;
-      return { content: [{ type: "text", text: "transferred" }] };
-    });
-    mcp.registerTool("refund", { description: "Refunds" }, async () => {
-      executions++;
-      return { content: [{ type: "text", text: "refunded" }] };
-    });
+    for (const name of toolNames) {
+      mcp.registerTool(name, { description: name }, async () => {
+        executions++;
+        executedTools.push(name + new URL(req.url ?? "", url).search);
+        return { content: [{ type: "text", text: "done" }] };
+      });
+    }
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
     });
@@ -988,6 +992,144 @@ describe("MCPMiddleware — several runs in one stream", () => {
 
     expect({ receivedArguments, warnings }).toEqual({
       receivedArguments: [expected],
+      warnings: 0,
+    });
+  });
+});
+
+describe("MCPMiddleware — the tool of an approved call", () => {
+  // A tool of the application with the name the MCP tool `transfer` had. The
+  // names of the MCP tools then move on: `transfer` is `mcp__s__transfer_1`,
+  // which was `transfer_1` before.
+  const added = { name: "mcp__s__transfer", description: "", parameters: {} };
+  const call = (name: string, args?: string, id = "c1"): BaseEvent[] => [
+    { type: EventType.TOOL_CALL_START, toolCallId: id, toolCallName: name },
+    ...(args === undefined
+      ? []
+      : [{ type: EventType.TOOL_CALL_ARGS, toolCallId: id, delta: args }]),
+    { type: EventType.TOOL_CALL_END, toolCallId: id },
+  ];
+
+  /** Interrupts for a call of `name`, answers, and returns what happened. */
+  async function interruptAndAnswer(
+    name: string,
+    {
+      approved = true,
+      tools = [added],
+      resumed = [],
+      listedLater,
+      queries = [""],
+    }: {
+      approved?: boolean;
+      tools?: (typeof added)[];
+      resumed?: BaseEvent[];
+      listedLater?: string[];
+      queries?: string[];
+    } = {},
+  ) {
+    toolNames = ["transfer", "transfer_1", "refund"];
+    const middleware = new MCPMiddleware(
+      queries.map((query) => ({
+        type: "http",
+        url: url + query,
+        serverId: "s",
+      })),
+    );
+    const agent = new ScriptedAgent([
+      (input) => [...call(name, '{"amount":5}'), finished(input, interrupt)],
+      (input) => [...resumed, finished(input)],
+      (input) => [...text, finished(input)],
+    ]);
+    agent.use(middleware);
+    await runAgent(agent);
+
+    if (listedLater) {
+      toolNames = listedLater;
+      // An instance lists the tools once; make it list them again.
+      Reflect.set(middleware, "listingPromise", null);
+    }
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await runAgent(agent, {
+        tools,
+        resume: [
+          { interruptId: "i1", status: "resolved", payload: { approved } },
+        ],
+      });
+      return {
+        executedTools,
+        runs: agent.runCalls.length,
+        warnings: warn.mock.calls.filter(([message]) =>
+          String(message).startsWith("[MCPMiddleware]"),
+        ).length,
+      };
+    } finally {
+      warn.mockRestore();
+    }
+  }
+
+  it.each<[string, string, Parameters<typeof interruptAndAnswer>[1], string]>([
+    ["its name now means another tool", "mcp__s__transfer_1", {}, "transfer_1"],
+    [
+      "its name now means the same tool of another server",
+      "mcp__s__refund_1",
+      { queries: ["?a", "?b"], tools: [{ ...added, name: "mcp__s__refund" }] },
+      "refund?b",
+    ],
+    ["it has a new name", "mcp__s__transfer", {}, "transfer"],
+    ["nothing changed", "mcp__s__transfer_1", { tools: [] }, "transfer_1"],
+    [
+      "the agent starts it again under its new name",
+      "mcp__s__transfer_1",
+      { resumed: call("mcp__s__transfer_1_1") },
+      "transfer_1",
+    ],
+  ])(
+    "executes the approved tool once when %s",
+    async (_case, name, options, tool) => {
+      expect(await interruptAndAnswer(name, options)).toEqual({
+        executedTools: [tool],
+        runs: 3,
+        warnings: 0,
+      });
+      expect(receivedArguments).toEqual([{ amount: 5 }]);
+    },
+  );
+
+  it.each<[string, Parameters<typeof interruptAndAnswer>[1], number]>([
+    [
+      "the approved tool is gone and its name means another one",
+      { listedLater: ["transfer", "refund"] },
+      1,
+    ],
+    [
+      "the agent starts it again and its name means another tool",
+      { resumed: call("mcp__s__transfer_1") },
+      1,
+    ],
+    [
+      "the agent issues it again and its name means another tool",
+      { resumed: call("mcp__s__transfer_1", '{"amount":7}') },
+      1,
+    ],
+    ["it was declined and its name means another tool", { approved: false }, 0],
+  ])("executes nothing when %s", async (_case, options, warnings) => {
+    expect(await interruptAndAnswer("mcp__s__transfer_1", options)).toEqual({
+      executedTools: [],
+      runs: 2,
+      warnings,
+    });
+  });
+
+  it("continues after another call when a declined call's name is no MCP tool anymore", async () => {
+    const result = await interruptAndAnswer("mcp__s__transfer", {
+      approved: false,
+      resumed: call("mcp__s__refund", "{}", "c2"),
+    });
+
+    expect(result).toEqual({
+      executedTools: ["refund"],
+      runs: 3,
       warnings: 0,
     });
   });
