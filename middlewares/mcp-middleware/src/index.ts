@@ -198,27 +198,26 @@ function isSuccess(event: BaseEvent): boolean {
  * runs, and one `run()` of the middleware several streams.
  */
 class IssuedCalls {
-  /** The current stream's calls, by id. A repeated START begins a call anew. */
-  readonly calls = new Map<string, ToolCall>();
-  /** Calls whose run didn't succeed, unless a later run issued them again. */
-  private readonly withdrawn = new Set<string>();
-  private currentRun = new Set<string>();
-  /** The calls of the run that ended last. */
-  private lastRun = new Set<string>();
-  // The rest holds over all streams and only grows.
+  /** The latest run's calls, by id. A repeated START begins a call anew. */
+  private readonly calls = new Map<string, ToolCall>();
+  // The rest holds over all runs and streams and only grows.
+  /** The ids of all calls the agent started. */
+  readonly startedIds = new Set<string>();
   private readonly answered = new Set<string>();
   /** Ids seen with arguments, or under another name than the first one. */
   private readonly needArguments = new Set<string>();
   private readonly firstNames = new Map<string, string>();
 
-  /** @param messages The messages the stream starts with. */
-  beginStream(messages: Message[]): void {
+  /**
+   * A stream or a run in it begins. The calls of the run before are no longer
+   * ours to execute, however it ended.
+   *
+   * @param messages The messages it starts with.
+   */
+  begin(messages: Message[]): void {
     this.calls.forEach((call) => this.see(call));
-    this.seeAll(messages);
     this.calls.clear();
-    this.withdrawn.clear();
-    this.currentRun.clear();
-    this.lastRun.clear();
+    this.seeAll(messages);
   }
 
   /** Chunk events arrive here already expanded to START / ARGS / END. */
@@ -235,20 +234,15 @@ class IssuedCalls {
       };
       this.see(call);
       this.calls.set(id, call);
-      this.currentRun.add(id);
-      this.withdrawn.delete(id);
+      this.startedIds.add(id);
     } else if (event.type === EventType.TOOL_CALL_ARGS) {
       const { toolCallId, delta } = event as ToolCallArgsEvent;
       const call = this.calls.get(toolCallId);
       if (call) call.function.arguments += delta;
     } else if (event.type === EventType.TOOL_CALL_RESULT) {
       this.answered.add((event as ToolCallResultEvent).toolCallId);
-    } else if (event.type === EventType.RUN_FINISHED) {
-      this.endRun(isSuccess(event));
     } else if (event.type === EventType.RUN_STARTED) {
-      // Whatever is left belongs to a run that never finished.
-      this.endRun(false);
-      this.seeAll((event as RunStartedEvent).input?.messages ?? []);
+      this.begin((event as RunStartedEvent).input?.messages ?? []);
     } else if (event.type === EventType.MESSAGES_SNAPSHOT) {
       this.seeAll((event as MessagesSnapshotEvent).messages);
     }
@@ -263,7 +257,7 @@ class IssuedCalls {
 
   /**
    * Every call passes here, wherever it appears. A streamed one passes when it
-   * starts and, with its arguments, when a new START or stream replaces it.
+   * starts and, with its arguments, when a new START, run or stream replaces it.
    */
   private see({ id, function: { name, arguments: args } }: ToolCall): void {
     const firstName = this.firstNames.get(id) ?? name;
@@ -273,27 +267,12 @@ class IssuedCalls {
     }
   }
 
-  private endRun(success: boolean): void {
-    if (!success) {
-      for (const id of this.currentRun) this.withdrawn.add(id);
-    }
-    this.lastRun = this.currentRun;
-    this.currentRun = new Set();
-  }
-
-  /** The calls a successful end of the stream hands over for execution. */
-  executable(): ToolCall[] {
-    return [...this.calls.values()].filter(({ id }) => !this.withdrawn.has(id));
-  }
-
   /**
-   * The calls an interrupt at the end of the stream can be about: also those of
-   * the interrupted run itself, but not those an earlier run withdrew.
+   * The calls of the run that ended the stream: ours to execute if it
+   * succeeded, waiting for an answer if it was interrupted.
    */
-  awaitingAnswer(): ToolCall[] {
-    return [...this.calls.values()].filter(
-      ({ id }) => !this.withdrawn.has(id) || this.lastRun.has(id),
-    );
+  ofLatestRun(): ToolCall[] {
+    return [...this.calls.values()];
   }
 
   /** Whether the call was started without the arguments it is known to have. */
@@ -455,7 +434,7 @@ export class MCPMiddleware extends Middleware {
         let latestMessages: Message[] = runInput.messages;
         let errored = false;
         let bufferedRunFinished: BaseEvent | null = null;
-        issued.beginStream(runInput.messages);
+        issued.begin(runInput.messages);
 
         activeSub = this.runNextWithState(runInput, next).subscribe({
           next: ({ event, messages }) => {
@@ -575,10 +554,10 @@ export class MCPMiddleware extends Middleware {
               runInput.threadId,
               outcome.interrupts,
               resolveIssued(
-                issued.awaitingAnswer(),
+                issued.ofLatestRun(),
                 remembered.filter((e) => !e.declined),
               ),
-              issued.calls,
+              issued.startedIds,
             );
           }
           if (bufferedRunFinished) subscriber.next(bufferedRunFinished);
@@ -586,12 +565,12 @@ export class MCPMiddleware extends Middleware {
           return;
         }
 
-        // Ours to execute are the calls issued in this stream, except by a run
-        // that didn't succeed, and those of an interrupted run that this run's
-        // input approves, with the tool and arguments they were issued with.
+        // Ours to execute are the calls issued by the run that ended the stream
+        // and those of an interrupted run that this run's input approves, with
+        // the tool and arguments they were issued with.
         // An approved call the agent issued again counts once, as
         // `resolveIssued` returns it.
-        const issuedCalls = issued.executable();
+        const issuedCalls = issued.ofLatestRun();
         const approvedCalls = this.interruptedCalls.take(approved);
         const ourCalls = [
           ...resolveRemembered(
@@ -658,7 +637,8 @@ export class MCPMiddleware extends Middleware {
         // remembered call is one too, whatever its name means in this run,
         // unless the agent issued it again.
         const isRemembered = (id: string) =>
-          !issued.calls.has(id) && remembered.some((e) => e.call.id === id);
+          !issued.startedIds.has(id) &&
+          remembered.some((e) => e.call.id === id);
         const stillOpen = getOpenToolCalls(updatedMessages).filter(
           (tc) => !toolMap.has(tc.function.name) && !isRemembered(tc.id),
         );

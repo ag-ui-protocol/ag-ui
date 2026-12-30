@@ -51,7 +51,8 @@ export class InterruptedCalls {
    * This replaces what the thread's earlier interrupts left, because interrupt
    * ids are unique only within a run. An earlier call stays only if a new
    * interrupt names it, and then waits for that interrupt's answer. One that
-   * was declined or that this run started again (`startedIds`) doesn't stay.
+   * was declined or that the agent started again since (`startedIds`) doesn't
+   * stay.
    */
   remember(
     threadId: string,

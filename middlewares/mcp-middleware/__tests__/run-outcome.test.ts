@@ -718,6 +718,9 @@ describe("MCPMiddleware — several runs in one stream", () => {
   const createMiddleware = () =>
     new MCPMiddleware([{ type: "http", url, serverId: "s" }]);
 
+  /** How many streams the last `stream()` took; 1 means no continuation. */
+  let streams: number;
+
   /** Streams `script`, then `continuationEvents` if the middleware continues. */
   async function stream(
     middleware: MCPMiddleware,
@@ -733,6 +736,7 @@ describe("MCPMiddleware — several runs in one stream", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       await lastValueFrom(middleware.run(runInput, agent));
+      streams = agent.runCalls.length;
       return warn.mock.calls.filter(([message]) =>
         String(message).startsWith("[MCPMiddleware]"),
       ).length;
@@ -780,9 +784,9 @@ describe("MCPMiddleware — several runs in one stream", () => {
       0,
     ],
     [
-      "keeps the open call of a successful run when a later run is interrupted",
+      "leaves the call of a successful run open across an interrupted run",
       [...original, success, nextRun, interrupted, nextRun, success],
-      [{ amount: 5 }],
+      [],
       0,
     ],
     [
@@ -798,33 +802,74 @@ describe("MCPMiddleware — several runs in one stream", () => {
       0,
     ],
     [
-      "executes the call of a successful run once after another successful run",
+      "leaves the call of a successful run open when the next run issues none",
       [...original, success, nextRun, success],
-      [{ amount: 5 }],
+      [],
+      0,
+    ],
+    [
+      "executes only the call of the last of two successful runs",
+      [...original, success, nextRun, ...other, success],
+      [{ amount: 2 }],
       0,
     ],
   ])("%s", async (_name, script, expected, warnings) => {
     const logged = await stream(createMiddleware(), script);
 
-    expect({ receivedArguments, warnings: logged }).toEqual({
+    expect({ receivedArguments, warnings: logged, streams }).toEqual({
       receivedArguments: expected,
       warnings,
+      streams: expected.length > 0 ? 2 : 1,
     });
   });
 
-  it("executes a remembered, approved call once with its own arguments", async () => {
+  it.each<[string, BaseEvent[]]>([
+    ["starts it again and is interrupted", [...call(), interrupted]],
+    [
+      "issues it again with other arguments",
+      [...call('{"amount":7}'), success],
+    ],
+    ["issues nothing", [success]],
+  ])(
+    "executes a remembered, approved call once with its own arguments when a run before the last one %s",
+    async (_name, firstRun) => {
+      const middleware = createMiddleware();
+      await stream(middleware, [...original, interrupted]);
+
+      await stream(middleware, [...firstRun, nextRun, success], {
+        ...input,
+        messages: [historyCall("c1")],
+        resume: [
+          {
+            interruptId: "i1",
+            status: "resolved",
+            payload: { approved: true },
+          },
+        ],
+      });
+
+      expect(receivedArguments).toEqual([{ amount: 5 }]);
+    },
+  );
+
+  it("forgets a remembered call that an earlier run of the stream issued again", async () => {
     const middleware = createMiddleware();
     await stream(middleware, [...original, interrupted]);
+    await stream(middleware, [
+      ...call('{"amount":7}'),
+      success,
+      nextRun,
+      interrupted,
+    ]);
 
-    await stream(middleware, [...call(), interrupted, nextRun, success], {
+    await stream(middleware, [snapshot([historyCall("c1")]), success], {
       ...input,
-      messages: [historyCall("c1")],
       resume: [
         { interruptId: "i1", status: "resolved", payload: { approved: true } },
       ],
     });
 
-    expect(receivedArguments).toEqual([{ amount: 5 }]);
+    expect(receivedArguments).toEqual([]);
   });
 
   const seen = (
@@ -935,9 +980,9 @@ describe("MCPMiddleware — several runs in one stream", () => {
       [2, 5],
     ],
     [
-      "the open call of a successful run before",
+      "not the open call of a successful run before",
       [...original, success, nextRun, ...other, interruptedFor()],
-      [2, 5],
+      [2],
     ],
     [
       "a call the interrupted run issued again",
