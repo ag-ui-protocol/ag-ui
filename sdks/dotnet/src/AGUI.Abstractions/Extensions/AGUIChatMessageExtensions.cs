@@ -42,9 +42,14 @@ public static class AGUIChatMessageExtensions
     /// </summary>
     /// <param name="aguiMessages">The AG-UI messages to convert.</param>
     /// <returns>A sequence of <see cref="ChatMessage"/> instances.</returns>
+    /// <remarks>
+    /// Reasoning is attached to the next answer or tool call from the same owner, or to a
+    /// matching tool-call turn in progress. Unmatched reasoning stays in the original input.
+    /// Emitting it alone would leave an empty assistant message on clients that ignore reasoning.
+    /// </remarks>
     public static IEnumerable<ChatMessage> AsChatMessages(this IEnumerable<AGUIMessage> aguiMessages)
     {
-        // Accumulates a run of consecutive assistant messages that carry tool calls. Clients such
+        // Accumulates the tool calls and interleaved reasoning from one assistant turn. Clients such
         // as @ag-ui/client split a single parallel-tool-call turn into one assistant message per
         // call, producing assistant(call_1), assistant(call_2), tool(call_1), tool(call_2).
         // Providers (e.g. OpenAI) reject that: an assistant tool_calls message must be immediately
@@ -72,26 +77,92 @@ public static class AGUIChatMessageExtensions
         // non-subagent parallel calls as well, so it is a deliberate decision rather than a
         // drive-by fix. PNI-293 carries the analysis.
         string? pendingToolCallSubagentRunId = null;
-        // Whether the run's owner has been captured yet. A separate flag rather than
-        // "pendingToolCallSubagentRunId is still null", because the PARENT is an owner too
-        // and its owner IS null: capturing the first non-null value promoted a later
-        // subagent onto a run the parent opened, attributing the parent's own tool call to
-        // it.
-        var pendingToolCallOwnerCaptured = false;
+
+        // Interleaved subagents can answer independently. A null id (the parent) and
+        // an empty subagent id are distinct owners.
+        Dictionary<(bool IsParent, string? RunId), List<AIContent>>? pendingReasoning = null;
+        Dictionary<string, (bool IsParent, string? RunId)>? pendingCallOwners = null;
+        bool followsReasoning = false;
 
         foreach (var message in aguiMessages)
         {
+            // Frontend-only activity must not interrupt a pending tool-call run.
+            if (message is AGUIActivityMessage)
+            {
+                continue;
+            }
+
+            var owner = (message.SubagentRunId is null, message.SubagentRunId);
+            if (message is AGUIReasoningMessage reasoning)
+            {
+                followsReasoning = true;
+                if (pendingToolCallContents is not null && reasoning.SubagentRunId == pendingToolCallSubagentRunId)
+                {
+                    // Keep the calls together and retain the order of their content.
+                    pendingToolCallContents.Add(ToReasoningContent(reasoning));
+                }
+                else
+                {
+                    pendingReasoning ??= [];
+                    if (!pendingReasoning.TryGetValue(owner, out var parts))
+                    {
+                        pendingReasoning[owner] = parts = [];
+                    }
+
+                    parts.Add(ToReasoningContent(reasoning));
+                }
+
+                continue;
+            }
+
+            // An empty placeholder after reasoning is neither an answer nor a tool-call
+            // boundary. Leave unrelated empty assistant messages alone.
+            if (message is AGUIAssistantMessage { ToolCalls: not { Count: > 0 } } placeholder &&
+                string.IsNullOrEmpty(placeholder.Content) &&
+                (followsReasoning || pendingReasoning?.ContainsKey(owner) == true))
+            {
+                continue;
+            }
+
+            followsReasoning = false;
+            List<AIContent>? leadingContents = null;
+            if (message is AGUIAssistantMessage)
+            {
+                if (pendingReasoning?.TryGetValue(owner, out leadingContents) == true)
+                {
+                    pendingReasoning.Remove(owner);
+                }
+            }
+            else if (message is AGUIToolMessage result)
+            {
+                // The result belongs to the executor, but ends the caller's turn.
+                // A partial history may omit the call, so keep the old fallback there.
+                if (result.ToolCallId is { } callId && pendingCallOwners?.TryGetValue(callId, out var caller) == true)
+                {
+                    pendingCallOwners.Remove(callId);
+                    pendingReasoning?.Remove(caller);
+                }
+                else
+                {
+                    pendingReasoning?.Remove(owner);
+                }
+            }
+            else
+            {
+                // A new user request or instruction starts a fresh turn for everyone.
+                pendingReasoning?.Clear();
+                pendingCallOwners?.Clear();
+            }
+
             if (message is AGUIAssistantMessage toolCallAssistant && toolCallAssistant.ToolCalls is { Count: > 0 })
             {
-                pendingToolCallContents ??= new List<AIContent>();
-                pendingToolCallId ??= message.Id;
-                // First owner in the run wins, whoever that is. Splitting the run when the
-                // owner changes was tried and reverted: see the note on
-                // pendingToolCallSubagentRunId.
-                if (!pendingToolCallOwnerCaptured)
+                // The first call owns the merged turn. Never put another owner's reasoning
+                // on it, even when a later call belongs to that other owner.
+                if (pendingToolCallContents is null)
                 {
+                    pendingToolCallContents = leadingContents ?? [];
+                    pendingToolCallId = message.Id;
                     pendingToolCallSubagentRunId = message.SubagentRunId;
-                    pendingToolCallOwnerCaptured = true;
                 }
 
                 if (!string.IsNullOrEmpty(toolCallAssistant.Content))
@@ -101,6 +172,9 @@ public static class AGUIChatMessageExtensions
 
                 foreach (var toolCall in toolCallAssistant.ToolCalls)
                 {
+                    // Each call keeps its own caller even when the merged message has a different owner.
+                    pendingCallOwners ??= new(StringComparer.Ordinal);
+                    pendingCallOwners[toolCall.Id] = owner;
                     pendingToolCallContents.Add(new FunctionCallContent(
                         toolCall.Id,
                         toolCall.Function.Name,
@@ -114,7 +188,7 @@ public static class AGUIChatMessageExtensions
                 continue;
             }
 
-            // Any non-(assistant-with-tool-calls) message ends the current run; flush it first.
+            // All other messages end the current tool-call run.
             if (pendingToolCallContents is not null)
             {
                 yield return WithSubagentRunId(
@@ -123,12 +197,18 @@ public static class AGUIChatMessageExtensions
                 pendingToolCallContents = null;
                 pendingToolCallId = null;
                 pendingToolCallSubagentRunId = null;
-                pendingToolCallOwnerCaptured = false;
             }
 
             var role = MapChatRole(message.Role);
 
-            if (message is AGUIUserMessage userMessage && userMessage.Content.Count > 0)
+            if (message is AGUIAssistantMessage assistantMessage && leadingContents is not null)
+            {
+                leadingContents.Add(new TextContent(assistantMessage.Content));
+                yield return WithSubagentRunId(
+                    new ChatMessage(role, leadingContents) { MessageId = message.Id },
+                    message.SubagentRunId);
+            }
+            else if (message is AGUIUserMessage userMessage && userMessage.Content.Count > 0)
             {
                 var authorName = userMessage.Name;
                 var contents = new List<AIContent>();
@@ -167,7 +247,6 @@ public static class AGUIChatMessageExtensions
                     AGUIAssistantMessage assistant => assistant.Content ?? string.Empty,
                     AGUISystemMessage system => system.Content,
                     AGUIDeveloperMessage developer => developer.Content,
-                    AGUIReasoningMessage reasoning => reasoning.Content,
                     _ => string.Empty,
                 };
 
@@ -185,6 +264,11 @@ public static class AGUIChatMessageExtensions
                 pendingToolCallSubagentRunId);
         }
     }
+
+    // Match ReasoningEncryptedValueEvent in sdks/dotnet/src/AGUI.Client/Internal/EventStreamConverter.cs.
+    // The containing ChatMessage uses the answer or first tool call's id, so keep the source here.
+    private static TextReasoningContent ToReasoningContent(AGUIReasoningMessage message) =>
+        new(message.Content) { ProtectedData = message.EncryptedValue, RawRepresentation = message };
 
     private static AIContent ConvertMediaInputContent(AGUIMediaInputContent mediaInput)
     {
@@ -532,10 +616,16 @@ public static class AGUIChatMessageExtensions
     /// </summary>
     /// <param name="role">The AG-UI role string.</param>
     /// <returns>The corresponding <see cref="ChatRole"/>.</returns>
+    /// <remarks>
+    /// Reasoning belongs to the assistant in message history. Activity has no chat role
+    /// and is skipped by <see cref="AsChatMessages"/>. Streamed text has a narrower set
+    /// of valid roles than message history.
+    /// </remarks>
     public static ChatRole MapChatRole(string role) =>
         string.Equals(role, AGUIRoles.System, StringComparison.OrdinalIgnoreCase) ? ChatRole.System :
         string.Equals(role, AGUIRoles.User, StringComparison.OrdinalIgnoreCase) ? ChatRole.User :
         string.Equals(role, AGUIRoles.Assistant, StringComparison.OrdinalIgnoreCase) ? ChatRole.Assistant :
+        string.Equals(role, AGUIRoles.Reasoning, StringComparison.OrdinalIgnoreCase) ? ChatRole.Assistant :
         string.Equals(role, AGUIRoles.Developer, StringComparison.OrdinalIgnoreCase) ? s_developerChatRole :
         string.Equals(role, AGUIRoles.Tool, StringComparison.OrdinalIgnoreCase) ? ChatRole.Tool :
         throw new InvalidOperationException($"Unknown chat role: {role}");

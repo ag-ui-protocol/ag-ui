@@ -930,6 +930,443 @@ public sealed class AGUIChatMessageExtensionsTest
         Assert.Equal("application/pdf", hostedFile.MediaType);
     }
 
+    [Fact]
+    public void MapChatRole_ReasoningRole_MapsToAssistant()
+    {
+        // The helper must not throw for a role the SDK itself declares and deserializes.
+        Assert.Equal(ChatRole.Assistant, AGUIChatMessageExtensions.MapChatRole(AGUIRoles.Reasoning));
+    }
+
+    [Theory]
+    [InlineData("why", "enc-blob")]
+    [InlineData("", "enc-blob")]
+    [InlineData("why", null)]
+    public void AsChatMessages_ReasoningBeforeAnswer_PreservesSourceAndProtectedData(string text, string? encrypted)
+    {
+        var source = new AGUIReasoningMessage
+        {
+            Id = "r1", Content = text, EncryptedValue = encrypted, SubagentRunId = "s1"
+        };
+        AGUIMessage[] history =
+        [
+            source,
+            new AGUIActivityMessage { Id = "progress", ActivityType = "progress" },
+            new AGUIAssistantMessage { Id = "a1", Content = "Answer", SubagentRunId = "s1" }
+        ];
+
+        var answer = Assert.Single(history.AsChatMessages());
+
+        Assert.Equal("a1", answer.MessageId);
+        Assert.Equal("s1", answer.AdditionalProperties?["agui.subagentRunId"]);
+        Assert.Equal("Answer", answer.Text);
+        Assert.Collection(answer.Contents,
+            first =>
+            {
+                var reasoning = Assert.IsType<TextReasoningContent>(first);
+                Assert.Same(source, reasoning.RawRepresentation);
+                Assert.Equal(text, reasoning.Text);
+                Assert.Equal(encrypted, reasoning.ProtectedData);
+            },
+            last => Assert.Equal("Answer", Assert.IsType<TextContent>(last).Text));
+    }
+
+    [Fact]
+    public void AsChatMessages_LeadingReasoning_PreservesOrderBeforeToolCalls()
+    {
+        AGUIMessage[] history =
+        [
+            new AGUIReasoningMessage { Id = "r1", Content = "First" },
+            new AGUIReasoningMessage { Id = "r2", Content = "Second" },
+            new AGUIAssistantMessage
+            {
+                Id = "a1",
+                ToolCalls = [new AGUIToolCall { Id = "tc1", Function = new AGUIToolCallFunction { Name = "weather" } }]
+            },
+            new AGUIToolMessage { Id = "t1", ToolCallId = "tc1", Content = "Sunny" }
+        ];
+
+        var messages = history.AsChatMessages().ToList();
+
+        Assert.Equal([ChatRole.Assistant, ChatRole.Tool], messages.Select(m => m.Role));
+        Assert.Equal("a1", messages[0].MessageId);
+        Assert.Collection(messages[0].Contents,
+            first => Assert.Equal("First", Assert.IsType<TextReasoningContent>(first).Text),
+            second => Assert.Equal("Second", Assert.IsType<TextReasoningContent>(second).Text),
+            last => Assert.Equal("tc1", Assert.IsType<FunctionCallContent>(last).CallId));
+    }
+
+    [Theory]
+    [InlineData("a", "b")]
+    [InlineData("A", "a")]
+    [InlineData(null, "")]
+    public void AsChatMessages_InterleavedReasoning_FollowsEachOwner(string? first, string? second)
+    {
+        AGUIMessage[] history =
+        [
+            new AGUIReasoningMessage { Id = "r1", SubagentRunId = first, Content = "Plan A" },
+            new AGUIReasoningMessage { Id = "r2", SubagentRunId = second, Content = "", EncryptedValue = "opaque" },
+            new AGUIAssistantMessage { Id = "a1", SubagentRunId = first, Content = "Answer A" },
+            new AGUIAssistantMessage { Id = "a2", SubagentRunId = second, Content = "Answer B" }
+        ];
+
+        var messages = history.AsChatMessages().ToList();
+
+        Assert.Equal(2, messages.Count);
+        Assert.Collection(messages[0].Contents,
+            part => Assert.Equal("Plan A", Assert.IsType<TextReasoningContent>(part).Text),
+            part => Assert.Equal("Answer A", Assert.IsType<TextContent>(part).Text));
+        Assert.Collection(messages[1].Contents,
+            part =>
+            {
+                var reasoning = Assert.IsType<TextReasoningContent>(part);
+                Assert.Same(history[1], reasoning.RawRepresentation);
+                Assert.Equal("opaque", reasoning.ProtectedData);
+            },
+            part => Assert.Equal("Answer B", Assert.IsType<TextContent>(part).Text));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public void AsChatMessages_EmptyAssistant_SkipsOnlyReasoningPlaceholders(string? content)
+    {
+        AGUIMessage[] history =
+        [
+            new AGUIAssistantMessage { Id = "original", Content = content },
+            new AGUIReasoningMessage { Id = "r1", SubagentRunId = "s1", Content = "Plan" },
+            new AGUIAssistantMessage { Id = "placeholder", Content = content },
+            new AGUIAssistantMessage { Id = "answer", SubagentRunId = "s1", Content = "Done" }
+        ];
+
+        var messages = history.AsChatMessages().ToList();
+
+        Assert.Equal(["original", "answer"], messages.Select(m => m.MessageId));
+        Assert.Equal("Plan", Assert.IsType<TextReasoningContent>(messages[1].Contents[0]).Text);
+    }
+
+    [Fact]
+    public void AsChatMessages_ParallelCalls_PreserveAnotherOwnersPendingReasoning()
+    {
+        static AGUIAssistantMessage Call(string id) => new()
+        {
+            Id = id, SubagentRunId = "a",
+            ToolCalls = [new AGUIToolCall { Id = id, Function = new AGUIToolCallFunction { Name = "lookup" } }]
+        };
+
+        AGUIMessage[] history =
+        [
+            new AGUIReasoningMessage { Id = "r1", SubagentRunId = "b", Content = "Plan B" },
+            Call("tc1"),
+            new AGUIReasoningMessage { Id = "r2", SubagentRunId = "a", Content = "Check again" },
+            new AGUIAssistantMessage { Id = "placeholder", SubagentRunId = "a", Content = "" },
+            Call("tc2"),
+            new AGUIToolMessage { Id = "t1", SubagentRunId = "a", ToolCallId = "tc1", Content = "one" },
+            new AGUIToolMessage { Id = "t2", SubagentRunId = "a", ToolCallId = "tc2", Content = "two" },
+            new AGUIAssistantMessage { Id = "answer", SubagentRunId = "b", Content = "Done" }
+        ];
+
+        var messages = history.AsChatMessages().ToList();
+
+        Assert.Equal(["tc1", "t1", "t2", "answer"], messages.Select(m => m.MessageId));
+        Assert.Collection(messages[0].Contents,
+            part => Assert.Equal("tc1", Assert.IsType<FunctionCallContent>(part).CallId),
+            part => Assert.Equal("Check again", Assert.IsType<TextReasoningContent>(part).Text),
+            part => Assert.Equal("tc2", Assert.IsType<FunctionCallContent>(part).CallId));
+        Assert.Equal("Plan B", Assert.IsType<TextReasoningContent>(messages[3].Contents[0]).Text);
+    }
+
+    [Theory]
+    [InlineData("a", null)]
+    [InlineData("a", "b")]
+    [InlineData(null, "b")]
+    [InlineData(null, "")]
+    public void AsChatMessages_ToolResult_PreservesExecutorsPendingReasoning(string? caller, string? executor)
+    {
+        var reasoning = new AGUIReasoningMessage
+        {
+            Id = "r1", SubagentRunId = executor, Content = "Plan", EncryptedValue = "opaque"
+        };
+        AGUIMessage[] history =
+        [
+            reasoning,
+            new AGUIAssistantMessage
+            {
+                Id = "call", SubagentRunId = caller,
+                ToolCalls = [new AGUIToolCall { Id = "tc1", Function = new AGUIToolCallFunction { Name = "lookup" } }]
+            },
+            new AGUIToolMessage { Id = "result", SubagentRunId = executor, ToolCallId = "tc1", Content = "ok" },
+            new AGUIAssistantMessage { Id = "answer", SubagentRunId = executor, Content = "Done" }
+        ];
+
+        var messages = history.AsChatMessages().ToList();
+
+        Assert.Equal(["call", "result", "answer"], messages.Select(m => m.MessageId));
+        Assert.Equal(caller, messages[0].AdditionalProperties?["agui.subagentRunId"]);
+        Assert.IsType<FunctionCallContent>(Assert.Single(messages[0].Contents));
+        Assert.Equal(executor, messages[1].AdditionalProperties?["agui.subagentRunId"]);
+        Assert.Equal("tc1", Assert.IsType<FunctionResultContent>(Assert.Single(messages[1].Contents)).CallId);
+        Assert.Collection(messages[2].Contents,
+            part =>
+            {
+                var content = Assert.IsType<TextReasoningContent>(part);
+                Assert.Same(reasoning, content.RawRepresentation);
+                Assert.Equal("opaque", content.ProtectedData);
+            },
+            part => Assert.Equal("Done", Assert.IsType<TextContent>(part).Text));
+    }
+
+    [Fact]
+    public void AsChatMessages_ParallelToolResults_EndOnlyTheMatchingCallersTurn()
+    {
+        static AGUIAssistantMessage Call(string id, string owner) => new()
+        {
+            Id = id, SubagentRunId = owner,
+            ToolCalls = [new AGUIToolCall { Id = id, Function = new AGUIToolCallFunction { Name = "lookup" } }]
+        };
+
+        AGUIMessage[] history =
+        [
+            Call("tc", "a"),
+            Call("TC", "b"),
+            new AGUIReasoningMessage { Id = "r1", SubagentRunId = "b", Content = "Prior turn" },
+            new AGUIReasoningMessage { Id = "r2", SubagentRunId = "c", Content = "Plan C" },
+            new AGUIToolMessage { Id = "t2", SubagentRunId = "c", ToolCallId = "TC", Content = "two" },
+            new AGUIToolMessage { Id = "t1", SubagentRunId = "c", ToolCallId = "tc", Content = "one" },
+            new AGUIAssistantMessage { Id = "b1", SubagentRunId = "b", Content = "New turn" },
+            new AGUIAssistantMessage { Id = "c1", SubagentRunId = "c", Content = "Done" }
+        ];
+
+        var messages = history.AsChatMessages().ToList();
+
+        Assert.Equal(["tc", "t2", "t1", "b1", "c1"], messages.Select(m => m.MessageId));
+        Assert.Equal(["tc", "TC"], messages[0].Contents.OfType<FunctionCallContent>().Select(c => c.CallId));
+        Assert.IsType<TextContent>(Assert.Single(messages[3].Contents));
+        Assert.Equal("Plan C", Assert.IsType<TextReasoningContent>(messages[4].Contents[0]).Text);
+    }
+
+    [Fact]
+    public void AsChatMessages_ToolResultAfterUserMessage_DoesNotReuseAPreviousCaller()
+    {
+        AGUIMessage[] history =
+        [
+            new AGUIAssistantMessage
+            {
+                Id = "call", SubagentRunId = "a",
+                ToolCalls = [new AGUIToolCall { Id = "tc1", Function = new AGUIToolCallFunction { Name = "lookup" } }]
+            },
+            new AGUIUserMessage { Id = "user", Content = [new AGUITextInputContent { Text = "New request" }] },
+            new AGUIReasoningMessage { Id = "r1", SubagentRunId = "b", Content = "Before result" },
+            new AGUIToolMessage { Id = "result", SubagentRunId = "b", ToolCallId = "tc1", Content = "ok" },
+            new AGUIAssistantMessage { Id = "answer", SubagentRunId = "b", Content = "Done" }
+        ];
+
+        var answer = history.AsChatMessages().Last();
+
+        Assert.Equal("Done", Assert.IsType<TextContent>(Assert.Single(answer.Contents)).Text);
+    }
+
+    [Fact]
+    public void AsChatMessages_UnmatchedReasoning_DoesNotCrossTurnsOrCreateEmptyReplies()
+    {
+        AGUIMessage[] history =
+        [
+            new AGUIReasoningMessage { Id = "r1", Content = "Previous turn" },
+            new AGUIUserMessage { Id = "u1", Content = [new AGUITextInputContent { Text = "Question" }] },
+            new AGUIReasoningMessage { Id = "r2", Content = "Other agent", SubagentRunId = "other" },
+            new AGUIAssistantMessage { Id = "a1", Content = "Answer" },
+            new AGUIReasoningMessage { Id = "placeholder", Content = "No answer yet" },
+            new AGUIAssistantMessage { Id = "a2", Content = "" },
+            new AGUIReasoningMessage { Id = "r3", Content = "Unfinished" }
+        ];
+
+        var messages = history.AsChatMessages().ToList();
+
+        Assert.Equal([ChatRole.User, ChatRole.Assistant], messages.Select(m => m.Role));
+        Assert.Equal("Answer", Assert.IsType<TextContent>(Assert.Single(messages[1].Contents)).Text);
+    }
+
+    [Fact]
+    public void AsChatMessages_ActivityMessage_IsSkipped()
+    {
+        using var activityContent = JsonDocument.Parse("""{"percent":50}""");
+        var aguiMessages = new AGUIMessage[]
+        {
+            new AGUIUserMessage { Id = "u1", Content = [new AGUITextInputContent { Text = "Hi" }] },
+            new AGUIActivityMessage
+            {
+                Id = "activity-1",
+                ActivityType = "progress",
+                Content = activityContent.RootElement.Clone()
+            },
+            new AGUIAssistantMessage { Id = "asst-1", Content = "Hello" }
+        };
+
+        var chatMessages = aguiMessages.AsChatMessages().ToList();
+
+        Assert.Equal(2, chatMessages.Count);
+        Assert.Equal(ChatRole.User, chatMessages[0].Role);
+        Assert.Equal(ChatRole.Assistant, chatMessages[1].Role);
+    }
+
+    [Fact]
+    public void AsChatMessages_ActivityBetweenParallelToolCallMessages_DoesNotSplitTheRun()
+    {
+        // A parallel-tool-call run is one assistant message per call on the wire. An activity
+        // arriving mid-run is frontend-only noise: dropped WITHOUT flushing the buffer, or the
+        // run would split into assistant(call_1), assistant(call_2), tool(call_1), tool(call_2)
+        // — the provider-invalid shape AsChatMessages exists to repair.
+        using var activityContent = JsonDocument.Parse("""{"percent":50}""");
+        var aguiMessages = new AGUIMessage[]
+        {
+            new AGUIAssistantMessage
+            {
+                Id = "asst-1",
+                ToolCalls =
+                [
+                    new AGUIToolCall
+                    {
+                        Id = "tc_1",
+                        Type = "function",
+                        Function = new AGUIToolCallFunction { Name = "weather" }
+                    }
+                ]
+            },
+            new AGUIActivityMessage
+            {
+                Id = "activity-1",
+                ActivityType = "progress",
+                Content = activityContent.RootElement.Clone()
+            },
+            new AGUIAssistantMessage
+            {
+                Id = "asst-2",
+                ToolCalls =
+                [
+                    new AGUIToolCall
+                    {
+                        Id = "tc_2",
+                        Type = "function",
+                        Function = new AGUIToolCallFunction { Name = "time" }
+                    }
+                ]
+            },
+            new AGUIToolMessage { Id = "tc_1", ToolCallId = "tc_1", Content = "22°C, sunny" },
+            new AGUIToolMessage { Id = "tc_2", ToolCallId = "tc_2", Content = "18:30" }
+        };
+
+        var chatMessages = aguiMessages.AsChatMessages().ToList();
+
+        Assert.Equal(3, chatMessages.Count);
+        Assert.Equal(ChatRole.Assistant, chatMessages[0].Role);
+        Assert.Equal(
+            ["tc_1", "tc_2"],
+            chatMessages[0].Contents.OfType<FunctionCallContent>().Select(call => call.CallId).ToList());
+        Assert.Equal(
+            ["tc_1", "tc_2"],
+            chatMessages.Skip(1)
+                .SelectMany(message => message.Contents.OfType<FunctionResultContent>())
+                .Select(result => result.CallId)
+                .ToList());
+    }
+
+    [Fact]
+    public void AsChatMessages_ReasoningBetweenParallelToolCalls_PreservesOrderInOneAssistantTurn()
+    {
+        const string json = """
+        {
+          "threadId": "t-1",
+          "runId": "r-2",
+          "messages": [
+            { "id": "asst-1", "role": "assistant", "toolCalls": [
+              { "id": "tc_1", "type": "function", "function": { "name": "weather", "arguments": "{}" } }
+            ] },
+            { "id": "r1", "role": "reasoning", "content": "Check local time too.", "encryptedValue": "enc-blob" },
+            { "id": "asst-2", "role": "assistant", "toolCalls": [
+              { "id": "tc_2", "type": "function", "function": { "name": "time", "arguments": "{}" } }
+            ] },
+            { "id": "tool-1", "role": "tool", "toolCallId": "tc_1", "content": "Sunny" },
+            { "id": "tool-2", "role": "tool", "toolCallId": "tc_2", "content": "18:30" }
+          ]
+        }
+        """;
+        var input = JsonSerializer.Deserialize(json, AGUIJsonSerializerContext.Default.RunAgentInput)!;
+
+        var messages = input.Messages.AsChatMessages().ToList();
+
+        Assert.Equal([ChatRole.Assistant, ChatRole.Tool, ChatRole.Tool], messages.Select(m => m.Role));
+        Assert.Equal("asst-1", messages[0].MessageId);
+        Assert.Collection(messages[0].Contents,
+            first => Assert.Equal("tc_1", Assert.IsType<FunctionCallContent>(first).CallId),
+            middle =>
+            {
+                var reasoning = Assert.IsType<TextReasoningContent>(middle);
+                Assert.Equal("r1", Assert.IsType<AGUIReasoningMessage>(reasoning.RawRepresentation).Id);
+                Assert.Equal("Check local time too.", reasoning.Text);
+                Assert.Equal("enc-blob", reasoning.ProtectedData);
+            },
+            last => Assert.Equal("tc_2", Assert.IsType<FunctionCallContent>(last).CallId));
+        Assert.Equal("tc_1", Assert.IsType<FunctionResultContent>(Assert.Single(messages[1].Contents)).CallId);
+        Assert.Equal("tc_2", Assert.IsType<FunctionResultContent>(Assert.Single(messages[2].Contents)).CallId);
+    }
+
+    [Theory]
+    [InlineData("""{"id":"1","role":"system","content":"s"}""", 1)]
+    [InlineData("""{"id":"2","role":"user","content":"u"}""", 1)]
+    [InlineData("""{"id":"3","role":"assistant","content":"a"}""", 1)]
+    [InlineData("""{"id":"4","role":"developer","content":"d"}""", 1)]
+    [InlineData("""{"id":"5","role":"tool","toolCallId":"tc_1","content":"result"}""", 1)]
+    [InlineData("""{"id":"6","role":"reasoning","content":"why"}""", 0)]
+    [InlineData("""{"id":"7","role":"activity","activityType":"progress","content":{"percent":50}}""", 0)]
+    public void AsChatMessages_EveryRoleTheConverterDeserializes_IsConsumed(
+        string messageJson,
+        int expectedChatMessages)
+    {
+        // Guards the drift the issue reported: AGUIRoles, AGUIMessageJsonConverter and
+        // MapChatRole disagreed about which roles exist, so a message the converter happily
+        // deserialized bricked the whole request. Anything the converter accepts must be
+        // consumable — mapped, or deliberately skipped.
+        var payload = $$"""{"threadId":"t-1","runId":"r-1","messages":[{{messageJson}}]}""";
+        var input = JsonSerializer.Deserialize(
+            payload,
+            AGUIJsonSerializerContext.Default.RunAgentInput)!;
+
+        var chatMessages = input.Messages.AsChatMessages().ToList();
+
+        Assert.Equal(expectedChatMessages, chatMessages.Count);
+    }
+
+    [Fact]
+    public void AsChatMessages_TurnTwoRunAgentInputWithReasoning_ConsumesTheReplayedHistory()
+    {
+        // The reproduction from the issue: a conforming client re-sends the reasoning message
+        // it streamed on turn 1. Before the fix this threw "Unknown chat role: reasoning" and
+        // every later turn of the thread returned HTTP 500.
+        const string json = """
+        {
+          "threadId": "t-1",
+          "runId": "r-2",
+          "messages": [
+            { "id": "1", "role": "user",      "content": "How many objectives are listed?" },
+            { "id": "2", "role": "reasoning", "content": "**Counting objectives** ... 4 items." },
+            { "id": "3", "role": "assistant", "content": "There are 4 objectives listed." },
+            { "id": "4", "role": "user",      "content": "How many agreed actions are listed?" }
+          ]
+        }
+        """;
+
+        var input = JsonSerializer.Deserialize(
+            json,
+            AGUIJsonSerializerContext.Default.RunAgentInput)!;
+
+        var chatMessages = input.Messages.AsChatMessages().ToList();
+
+        Assert.Equal([ChatRole.User, ChatRole.Assistant, ChatRole.User], chatMessages.Select(m => m.Role));
+        Assert.Equal("3", chatMessages[1].MessageId);
+        Assert.Equal("There are 4 objectives listed.", chatMessages[1].Text);
+        var reasoning = Assert.Single(chatMessages[1].Contents.OfType<TextReasoningContent>());
+        Assert.Equal("**Counting objectives** ... 4 items.", reasoning.Text);
+    }
+
     private static AGUIMediaInputContent CreateMediaInputContent(
         string mediaType,
         AGUIInputContentSource source)

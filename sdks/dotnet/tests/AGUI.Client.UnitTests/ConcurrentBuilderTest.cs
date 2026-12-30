@@ -122,6 +122,37 @@ public sealed class ConcurrentBuilderTest
         Assert.True(fc2.Arguments.ContainsKey("flag"));
     }
 
+    [Theory]
+    [InlineData(AGUIRoles.Reasoning)]
+    [InlineData("Reasoning")]
+    [InlineData(AGUIRoles.Activity)]
+    [InlineData("unknown")]
+    public void TextBuilder_InvalidTextRole_RejectsStartBeforeContent(string role)
+    {
+        var builder = new TextMessageBuilder();
+
+        Assert.Throws<InvalidOperationException>(() =>
+            builder.AddTextStart(new TextMessageStartEvent { MessageId = "m1", Role = role }));
+        Assert.Throws<InvalidOperationException>(() =>
+            builder.EmitTextUpdate(new TextMessageContentEvent { MessageId = "m1", Delta = "hidden" }));
+    }
+
+    [Theory]
+    [InlineData(null, "assistant")]
+    [InlineData("developer", "developer")]
+    [InlineData("Assistant", "assistant")]
+    [InlineData("tool", "tool")]
+    [InlineData("TOOL", "tool")]
+    public void TextBuilder_ValidTextRole_EmitsText(string? role, string expected)
+    {
+        var builder = new TextMessageBuilder();
+        builder.AddTextStart(new TextMessageStartEvent { MessageId = "m1", Role = role });
+        var update = builder.EmitTextUpdate(new TextMessageContentEvent { MessageId = "m1", Delta = "hi" });
+
+        Assert.Equal(new ChatRole(expected), update.Role);
+        Assert.Equal("hi", update.Text);
+    }
+
     [Fact]
     public void SequentialTextMessages_BuilderResetsCorrectly()
     {
