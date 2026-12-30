@@ -1227,6 +1227,9 @@ class ADKAgent:
 
         The open reviews on record decide. Only a thread without a session has
         no record; there the name in the message history is all there is.
+
+        Raises:
+            _SessionLookupError: The record could not be read.
         """
         result_ids = {
             message.tool_call_id
@@ -1235,9 +1238,16 @@ class ADKAgent:
         }
         user_id = self._get_user_id(input)
         app_name = self._get_app_name(input)
-        pending = await self._get_pending_tool_call_ids(
-            input.thread_id, user_id, app_name=app_name
-        )
+        try:
+            pending = await self._get_pending_tool_call_ids(
+                input.thread_id, user_id, app_name=app_name, raise_on_error=True
+            )
+            open_ids = await self._open_confirm_changes_ids(
+                input.thread_id, user_id, app_name=app_name, raise_on_error=True
+            )
+        except Exception as exc:
+            _log_session_lookup_failure(input.thread_id, app_name, user_id)
+            raise _SessionLookupError from exc
         if pending is None:
             return result_ids & {
                 call.id
@@ -1245,9 +1255,6 @@ class ADKAgent:
                 for call in getattr(message, "tool_calls", None) or []
                 if call.function.name == CONFIRM_CHANGES_TOOL_NAME
             }
-        open_ids = await self._open_confirm_changes_ids(
-            input.thread_id, user_id, app_name=app_name
-        )
         return (result_ids & open_ids) - set(pending)
 
     async def _consume_pending_confirm_changes(
@@ -1842,6 +1849,9 @@ class ADKAgent:
                     )
                     or []
                 )
+                open_confirm_ids = await self._open_confirm_changes_ids(
+                    input.thread_id, user_id, app_name=app_name, raise_on_error=True
+                )
             except Exception:
                 _log_session_lookup_failure(input.thread_id, app_name, user_id)
                 yield _session_lookup_error_event()
@@ -1850,9 +1860,7 @@ class ADKAgent:
         if pending_tool_ids:
             # A synthetic confirmation is also live until its decision is
             # consumed. Keep an earlier answer to it in a mixed result batch.
-            live_result_ids = pending_tool_ids | await self._open_confirm_changes_ids(
-                input.thread_id, user_id, app_name=app_name
-            )
+            live_result_ids = pending_tool_ids | open_confirm_ids
             # Restored history may contain earlier completed tool results. Only
             # a result answering a live call or confirmation is the boundary;
             # starting at a historical result can replay the old user prompt.
@@ -2683,7 +2691,17 @@ class ADKAgent:
         # Extract tool results that are sent by the frontend
         # Note: _extract_tool_results filters out 'confirm_changes' synthetic tool results
         candidate_messages = tool_messages if tool_messages is not None else await self._get_unseen_messages(input)
-        tool_results = await self._extract_tool_results(input, candidate_messages)
+        try:
+            tool_results = await self._extract_tool_results(input, candidate_messages)
+            # confirm_changes results are not ADK tool results, but the user's
+            # decision is handed to the model as user text so it can react.
+            confirm_decisions = await self._extract_confirm_changes_decisions(
+                input, candidate_messages
+            )
+        except _SessionLookupError:
+            # Nothing is marked processed yet, so the answers can be sent again.
+            yield _session_lookup_error_event()
+            return
 
         # Check if there were actual tool messages that were filtered out
         # (i.e., synthetic confirm_changes tool results)
@@ -2691,10 +2709,6 @@ class ADKAgent:
             msg for msg in candidate_messages
             if hasattr(msg, 'role') and msg.role == "tool"
         ]
-
-        # confirm_changes results are not ADK tool results, but the user's
-        # decision is handed to the model as user text so it can react.
-        confirm_decisions = await self._extract_confirm_changes_decisions(input, candidate_messages)
 
         async def consume_confirm_decisions() -> None:
             if confirm_decisions:
@@ -3571,11 +3585,16 @@ class ADKAgent:
                 if waited and not self._emit_interrupt_outcome:
                     self._session_manager.stop_session_read_cache(session_cache_token)
                     session_cache_token = self._session_manager.start_session_read_cache()
-                pending_confirm_ids = set(
-                    await self._get_pending_confirm_changes(
-                        input.thread_id, user_id, app_name=app_name
+                try:
+                    pending_confirm_ids = set(
+                        await self._get_pending_confirm_changes(
+                            input.thread_id, user_id, app_name=app_name, raise_on_error=True
+                        )
                     )
-                )
+                except Exception:
+                    _log_session_lookup_failure(input.thread_id, app_name, user_id)
+                    yield _session_lookup_error_event()
+                    return
                 live_decisions = [
                     decision
                     for decision in confirm_decisions
