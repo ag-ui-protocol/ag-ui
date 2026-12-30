@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type BaseEvent,
   EventType,
+  type Message,
   type RunAgentInput,
   type RunFinishedOutcome,
 } from "@ag-ui/client";
@@ -88,10 +89,13 @@ const issuedTurn = (
   { ...createRunFinishedEvent(input.runId, input.threadId), outcome },
 ];
 
-const historyCall = (id: string) =>
-  createAssistantMessageWithToolCalls([
-    { name: "create_view", args: { from: "history" }, id },
+const historyCall = (id: string, name = "create_view", args?: string) => {
+  const message = createAssistantMessageWithToolCalls([
+    { name, args: { from: "history" }, id },
   ]);
+  if (args !== undefined) message.toolCalls![0].function.arguments = args;
+  return message;
+};
 
 describe("MCPAppsMiddleware — calls issued in the current run", () => {
   it("executes a call issued in the current run once and continues", async () => {
@@ -254,9 +258,7 @@ describe("MCPAppsMiddleware — issued calls without streamed arguments", () => 
       turn === 0 ? startOnlyTurn(input) : emptyTurn(input),
     );
     if (args !== undefined) {
-      const message = historyCall("c1");
-      message.toolCalls![0].function.arguments = args;
-      agent.setMessages([message]);
+      agent.setMessages([historyCall("c1", "create_view", args)]);
     }
 
     await agent.runAgent();
@@ -282,23 +284,39 @@ describe("MCPAppsMiddleware — several runs in one stream", () => {
     createToolCallEndEvent("c1"),
   ];
 
-  /** Play all runs in the first stream; a continuation finishes without calls. */
-  async function play(
-    ...runs: { events: BaseEvent[]; outcome?: RunFinishedOutcome }[]
-  ) {
+  const snapshot = (...messages: Message[]): BaseEvent => ({
+    type: EventType.MESSAGES_SNAPSHOT,
+    messages,
+  });
+
+  interface Run {
+    events: BaseEvent[];
+    outcome?: RunFinishedOutcome;
+    /** Messages that RUN_STARTED carries in its input. */
+    startedWith?: Message[];
+  }
+
+  /** Play the runs of each stream; any further stream finishes without calls. */
+  async function playStreams(streams: Run[][], history: Message[] = []) {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const agent = createAgent((input, turn) =>
-      turn > 0
-        ? emptyTurn(input)
-        : runs.flatMap(({ events, outcome }, index) => {
-            const runId = index === 0 ? input.runId : `${input.runId}-${index}`;
-            return [
-              createRunStartedEvent(runId, input.threadId),
-              ...events,
-              { ...createRunFinishedEvent(runId, input.threadId), outcome },
-            ];
-          }),
+      (streams[turn] ?? [{ events: [] }]).flatMap(
+        ({ events, outcome, startedWith }, index) => {
+          const runId = index === 0 ? input.runId : `${input.runId}-${index}`;
+          return [
+            {
+              ...createRunStartedEvent(runId, input.threadId),
+              ...(startedWith && {
+                input: { ...input, runId, messages: startedWith },
+              }),
+            },
+            ...events,
+            { ...createRunFinishedEvent(runId, input.threadId), outcome },
+          ];
+        },
+      ),
     );
+    agent.setMessages(history);
     await agent.runAgent();
     return {
       executedArguments,
@@ -308,6 +326,8 @@ describe("MCPAppsMiddleware — several runs in one stream", () => {
       ).length,
     };
   }
+
+  const play = (...runs: Run[]) => playStreams([runs]);
 
   const first = issue('{"from":"first"}');
 
@@ -326,11 +346,6 @@ describe("MCPAppsMiddleware — several runs in one stream", () => {
   );
 
   it.each([
-    [
-      "after an interrupted run",
-      [{ events: first, outcome: interrupted }, { events: issue() }],
-    ],
-    ["after a successful run", [{ events: first }, { events: issue() }]],
     ["inside one run", [{ events: [...first, ...issue()] }]],
     [
       "under another tool name",
@@ -350,25 +365,6 @@ describe("MCPAppsMiddleware — several runs in one stream", () => {
         executedArguments: [],
         streams: 1,
         openCallWarnings: 1,
-      });
-    },
-  );
-
-  it.each([
-    ["an interrupted", interrupted],
-    ["a successful", undefined],
-  ])(
-    "executes a call issued again after %s run once, with its new arguments",
-    async (_name, outcome) => {
-      expect(
-        await play(
-          { events: first, outcome },
-          { events: issue('{"from":"second"}') },
-        ),
-      ).toEqual({
-        executedArguments: [{ from: "second" }],
-        streams: 2,
-        openCallWarnings: 0,
       });
     },
   );
@@ -408,31 +404,169 @@ describe("MCPAppsMiddleware — several runs in one stream", () => {
     });
   });
 
-  it("remembers the calls of the previous run in a continuation", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const agent = createAgent((input, turn) => {
-      const [started, finished] = emptyTurn(input);
-      if (turn > 0) return [started, ...issue(), finished];
-      return [
-        started,
-        ...first,
-        { ...finished, outcome: interrupted },
-        createRunStartedEvent("later-run", input.threadId),
-        { type: EventType.MESSAGES_SNAPSHOT, messages: [] },
-        ...toolTurn(input, "create_view", "c2", '{"from":"later"}').slice(
-          1,
-          -1,
-        ),
-        createRunFinishedEvent("later-run", input.threadId),
-      ];
-    });
+  it("leaves a call open when a later snapshot shows the arguments it was issued without", async () => {
+    expect(
+      await play({ events: [...issue(), snapshot(historyCall("c1"))] }),
+    ).toEqual({ executedArguments: [], streams: 1, openCallWarnings: 1 });
+  });
 
-    await agent.runAgent();
+  const later = toolTurn(
+    { threadId: "test-thread", runId: "later" } as RunAgentInput,
+    "create_view",
+    "c2",
+    '{"from":"later"}',
+  ).slice(1, -1);
 
-    expect({ executedArguments, streams: agent.runCalls.length }).toEqual({
-      executedArguments: [{ from: "later" }],
-      streams: 2,
-    });
-    expect(warn).toHaveBeenCalledTimes(1);
+  /**
+   * Every route by which `c1` can appear with `args` before the agent issues it
+   * `again`. `executed` holds what runs before that.
+   */
+  const routes: {
+    route: string;
+    streams: (
+      args: string,
+      again: BaseEvent[],
+      outcome?: RunFinishedOutcome,
+    ) => Run[][];
+    history?: (args: string) => Message[];
+    executed?: unknown[];
+  }[] = [
+    {
+      route: "the input",
+      history: (args) => [historyCall("c1", "create_view", args)],
+      streams: (_args, again, outcome) => [
+        [{ events: [], outcome }, { events: again }],
+      ],
+    },
+    {
+      route: "a snapshot",
+      streams: (args, again, outcome) => [
+        [
+          {
+            events: [snapshot(historyCall("c1", "create_view", args))],
+            outcome,
+          },
+          { events: again },
+        ],
+      ],
+    },
+    {
+      route: "a snapshot that a later one replaced",
+      streams: (args, again, outcome) => [
+        [
+          {
+            events: [snapshot(historyCall("c1", "create_view", args))],
+            outcome,
+          },
+          { events: [snapshot(), ...again] },
+        ],
+      ],
+    },
+    {
+      route: "RUN_STARTED.input",
+      streams: (args, again, outcome) => [
+        [
+          {
+            startedWith: [historyCall("c1", "create_view", args)],
+            events: [],
+            outcome,
+          },
+          { events: again },
+        ],
+      ],
+    },
+    {
+      route: "an earlier run in the stream",
+      streams: (args, again, outcome) => [
+        [{ events: issue(args), outcome }, { events: again }],
+      ],
+    },
+    {
+      route: "an earlier stream before a continuation",
+      streams: (args, again, outcome) => [
+        [{ events: issue(args), outcome }, { events: [snapshot(), ...later] }],
+        [{ events: again }],
+      ],
+      executed: [{ from: "later" }],
+    },
+    {
+      route: "an earlier stream that also issued it without arguments",
+      streams: (args, again, outcome) => [
+        [
+          { events: issue(args), outcome },
+          { events: [...issue(), snapshot(), ...later] },
+        ],
+        [{ events: again }],
+      ],
+      executed: [{ from: "later" }],
+    },
+  ];
+
+  describe.each([
+    ["", undefined],
+    [", with an interrupt in between", interrupted],
+  ])("a call seen earlier%s", (_name, outcome) => {
+    it.each(routes)(
+      "stays open when issued again without the arguments from $route",
+      async ({ streams, history, executed = [] }) => {
+        const args = '{"from":"earlier"}';
+        expect(
+          await playStreams(streams(args, issue(), outcome), history?.(args)),
+        ).toEqual({
+          executedArguments: executed,
+          streams: executed.length + 1,
+          openCallWarnings: 1,
+        });
+      },
+    );
+
+    it.each(routes)(
+      "executes when it had no arguments in $route either",
+      async ({ streams, history, executed = [] }) => {
+        expect(
+          await playStreams(streams("{}", issue(), outcome), history?.("{}")),
+        ).toEqual({
+          executedArguments: [...executed, {}],
+          streams: executed.length + 2,
+          openCallWarnings: 0,
+        });
+      },
+    );
+
+    it.each(routes)(
+      "executes with its new arguments after $route",
+      async ({ streams, history, executed = [] }) => {
+        const args = '{"from":"earlier"}';
+        const again = issue('{"from":"again"}');
+        expect(
+          await playStreams(streams(args, again, outcome), history?.(args)),
+        ).toEqual({
+          executedArguments: [...executed, { from: "again" }],
+          streams: executed.length + 2,
+          openCallWarnings: 0,
+        });
+      },
+    );
+  });
+
+  it("leaves a call open that a snapshot showed under another tool name", async () => {
+    expect(
+      await play(
+        { events: [snapshot(historyCall("c1", "ask_user", "{}"))] },
+        { events: issue() },
+      ),
+    ).toEqual({ executedArguments: [], streams: 1, openCallWarnings: 1 });
+  });
+
+  it("executes a call whose earlier empty arguments were streamed in parts", async () => {
+    const parts = [
+      createToolCallStartEvent("c1", "create_view"),
+      createToolCallArgsEvent("c1", "{"),
+      createToolCallArgsEvent("c1", "}"),
+      createToolCallEndEvent("c1"),
+    ];
+    expect(
+      await play({ events: parts, outcome: interrupted }, { events: issue() }),
+    ).toEqual({ executedArguments: [{}], streams: 2, openCallWarnings: 0 });
   });
 });

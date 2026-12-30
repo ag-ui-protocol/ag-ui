@@ -41,7 +41,7 @@ After a tool returns, including a UI tool, the middleware continues the agent wi
 
 The name and arguments of an executed call come from the run's tool-call events. A call present only in the message history is not executed, stays open, and does not hold up the continuation. This includes a call left open by an earlier interrupted or cancelled run: it runs only if the agent issues it again.
 
-After an approval, the agent must issue the approved call again with its arguments: a call issued again without them stays open with a warning, because arguments are never taken from the message history or from an earlier run. The same rules apply when one stream carries several runs.
+After an approval, the agent must issue the approved call again with its arguments: a call issued again without them stays open with a warning, because arguments are never taken from the message history or from an earlier run. This holds wherever the call appeared before: in the input, a messages snapshot, or an earlier run or continuation.
 
 ## Configuration
 
