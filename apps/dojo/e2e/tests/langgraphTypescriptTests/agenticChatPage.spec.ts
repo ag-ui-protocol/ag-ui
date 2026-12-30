@@ -31,6 +31,19 @@ test("[LangGraph] Agentic Chat changes background on message and reset", async (
   page,
   eventTrace,
 }) => {
+  // A late stop can reach the server after success and leave the trace unchanged.
+  const stopRequests: string[] = [];
+  page.on("request", (request) => {
+    if (
+      request.method() === "POST" &&
+      new URL(request.url()).pathname ===
+        "/api/copilotkit/langgraph-typescript" &&
+      request.postDataJSON()?.method === "agent/stop"
+    ) {
+      stopRequests.push(request.url());
+    }
+  });
+
   await page.goto("/langgraph-typescript/feature/agentic_chat");
 
   const chat = new AgenticChatPage(page);
@@ -61,6 +74,9 @@ test("[LangGraph] Agentic Chat changes background on message and reset", async (
   await chat.assertUserMessageVisible("Hi change the background color to pink");
 
   await expect.poll(getBackground).not.toBe(backgroundAfterBlue);
+  expect(stopRequests, "Sending pink must not stop the blue follow-up").toEqual(
+    [],
+  );
   await eventTrace.expectJourney(agenticChatPageEventTrace.changesBackground);
 });
 

@@ -296,16 +296,9 @@ func (e *ToolCallChunkEvent) WithToolCallChunkParentMessageID(parentMessageID st
 
 // Validate validates the tool call chunk event
 func (e *ToolCallChunkEvent) Validate() error {
-	if err := e.BaseEvent.Validate(); err != nil {
-		return err
-	}
-
-	// At least one field should be present
-	if e.ToolCallID == nil && e.ToolCallName == nil && e.Delta == nil {
-		return fmt.Errorf("ToolCallChunkEvent validation failed: at least one of toolCallId, toolCallName, or delta must be present")
-	}
-
-	return nil
+	// Payload fields are optional continuations. Opening a call requires
+	// stream context, which cannot be inferred from this event alone.
+	return e.BaseEvent.Validate()
 }
 
 // ToJSON serializes the event to JSON

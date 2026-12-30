@@ -1,7 +1,6 @@
 /// Client-specific encoding and decoding extensions for AG-UI protocol.
 library;
 
-import 'dart:convert';
 import '../client/client.dart' show SimpleRunAgentInput;
 import '../types/types.dart';
 
@@ -13,6 +12,10 @@ class Encoder {
   Map<String, dynamic> encodeRunAgentInput(SimpleRunAgentInput input) {
     return input.toJson();
   }
+
+  /// Encode the typed request, omitting unset optional JSON fields.
+  Map<String, dynamic> encodeCanonicalRunAgentInput(RunAgentInput input) =>
+      input.toJson();
 
   /// Encode UserMessage to JSON
   Map<String, dynamic> encodeUserMessage(UserMessage message) {

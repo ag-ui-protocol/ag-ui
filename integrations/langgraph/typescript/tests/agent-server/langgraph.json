@@ -1,0 +1,7 @@
+{
+  "dependencies": ["."],
+  "graphs": {
+    "shared_state": "./graphs.py:shared",
+    "subgraphs": "./graphs.py:nested"
+  }
+}

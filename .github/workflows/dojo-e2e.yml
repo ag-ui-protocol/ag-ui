@@ -11,6 +11,8 @@ on:
         type: boolean
         default: false
     secrets:
+      # Unused: every lane runs on aimock. Declared because dojo-e2e-published.yml
+      # still passes it.
       OPENAI_API_KEY:
         required: false
   push:
@@ -185,6 +187,9 @@ jobs:
         working-directory: apps/dojo/e2e
         run: pnpm install --frozen-lockfile --ignore-scripts
 
+      - name: Validate Pi endpoint configuration
+        run: pnpm exec nx run demo-viewer:test:pi-config
+
       - name: Run event trace unit tests
         working-directory: apps/dojo/e2e
         run: pnpm test:event-trace-unit
@@ -218,11 +223,8 @@ jobs:
         working-directory: apps/dojo/e2e
         run: pnpm test:protocol-fixture
 
-      # aimock is owned by the dojo package, so install that package before
-      # type-checking fixtures imported by the ADK-JS suite.
-      - name: Install dojo dependencies for ADK-JS E2E type-check
-        run: pnpm install --frozen-lockfile --filter demo-viewer
-
+      # Reuse the dojo dependencies (including aimock) from the initial workspace
+      # install. A second, filtered install needlessly rewrites pnpm's hoisted links.
       - name: Type-check ADK-JS Playwright specs and fixtures
         working-directory: apps/dojo/e2e
         run: pnpm check:adk-js-e2e-types
@@ -320,6 +322,10 @@ jobs:
             test_path: tests/middlewareStarterTests
             services: ["dojo"]
             wait_on: http://localhost:9999
+          - suite: pi
+            test_path: tests/piTests
+            services: ["dojo", "pi"]
+            wait_on: http://localhost:9999,tcp:localhost:8032
           - suite: pydantic-ai
             test_path: tests/pydanticAITests
             services: ["dojo", "pydantic-ai"]
@@ -336,6 +342,10 @@ jobs:
             test_path: tests/awsStrandsTests
             services: ["dojo", "aws-strands"]
             wait_on: http://localhost:9999,tcp:localhost:8017
+          - suite: aws-strands-harness
+            test_path: tests/awsStrandsHarnessTests
+            services: ["dojo", "aws-strands-harness"]
+            wait_on: http://localhost:9999,tcp:localhost:8033
           - suite: aws-strands-typescript
             test_path: tests/awsStrandsTypescriptTests
             services: ["dojo", "aws-strands-typescript"]
@@ -605,20 +615,10 @@ jobs:
 
       - name: write langroid env files
         working-directory: integrations/langroid/python/examples
-        env:
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-        # Only inject OPENAI_API_KEY for same-repo PRs / push events.
-        # Fork PRs skip this step (and the langroid suite that depends on it)
-        # to prevent secret exfiltration via a malicious PR modifying the
-        # langroid test runner. Tracked for follow-up: move langroid e2e to a
-        # workflow_run pattern so fork PRs can run with secrets injected in
-        # the trusted base context.
-        if: >-
-          contains(join(matrix.services, ','), 'langroid')
-          && (github.event_name != 'pull_request'
-              || github.event.pull_request.head.repo.full_name == github.repository)
+        # A mock key: run-dojo-everything.js points langroid at aimock.
+        if: ${{ contains(join(matrix.services, ','), 'langroid') }}
         run: |
-          echo "OPENAI_API_KEY=${OPENAI_API_KEY}" > .env
+          echo "OPENAI_API_KEY=sk-mock" > .env
 
       - name: Run dojo+agents
         uses: JarvusInnovations/background-action@1f5e5fa2462e48a95f97b54b4842d076d1008e3b  # v2.0.0

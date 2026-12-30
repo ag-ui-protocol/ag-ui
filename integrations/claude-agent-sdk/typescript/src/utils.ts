@@ -24,6 +24,7 @@ import type { ContentBlockParam } from "@anthropic-ai/sdk/resources/messages/mes
 import type { BetaToolUseBlock } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import {
   ALLOWED_FORWARDED_PROPS,
+  HOST_METADATA_FORWARDED_PROP_PREFIX,
   STATE_MANAGEMENT_TOOL_NAME,
   STATE_MANAGEMENT_TOOL_FULL_NAME,
 } from "./config";
@@ -724,7 +725,9 @@ export function createStateManagementTool(): any {
  *
  * Only whitelisted keys are applied for security. forwardedProps enables
  * runtime control (model selection, limits, session control) without
- * changing agent identity or security boundaries.
+ * changing agent identity or security boundaries. Keys starting with
+ * `openbot` are host metadata: they are never applied and are dropped
+ * silently (debug log only). Any other unknown key is dropped with a warning.
  */
 export function applyForwardedProps(
   forwardedProps: Record<string, unknown> | undefined,
@@ -741,6 +744,14 @@ export function applyForwardedProps(
 
   let appliedCount = 0;
   for (const [key, value] of Object.entries(forwardedProps)) {
+    // Host metadata (openbot*) is never an option override, and hosts send it
+    // on every run, so drop it without a warning.
+    if (key.startsWith(HOST_METADATA_FORWARDED_PROP_PREFIX)) {
+      console.debug(
+        `[ClaudeAdapter] Ignoring host metadata forwarded_prop: ${key}`,
+      );
+      continue;
+    }
     if (allowedKeys.has(key) && value != null) {
       mergedOptions[key] = value;
       appliedCount++;

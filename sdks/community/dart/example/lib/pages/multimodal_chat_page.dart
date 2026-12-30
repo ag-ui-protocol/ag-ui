@@ -86,7 +86,10 @@ class MultimodalChatPageView extends StatelessWidget {
                     itemCount: state.messages.length,
                     itemBuilder: (context, index) {
                       final reversedIndex = state.messages.length - 1 - index;
-                      return ChatMessageWidget(message: state.messages[reversedIndex]);
+                      return ChatMessageWidget(
+                        key: ValueKey(state.messages[reversedIndex].displayKey),
+                        message: state.messages[reversedIndex],
+                      );
                     },
                   ),
           ),

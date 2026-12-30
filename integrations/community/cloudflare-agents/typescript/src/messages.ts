@@ -29,6 +29,83 @@ export const APPROVAL_RESPONSE_SCHEMA = {
   required: ["approved"],
 } as const;
 
+/**
+ * The schema of an approval's answer. For a tool whose approval carries a
+ * value, the answer approves with that value beside it:
+ * `{ approved: true, value }`. A denial may carry anything, or nothing.
+ */
+export function approvalResponseSchema(valueSchema?: Record<string, unknown>): Record<string, unknown> {
+  if (!valueSchema) return { ...APPROVAL_RESPONSE_SCHEMA };
+  // The value schema moves to /anyOf/1/properties/value; its local
+  // references move with it, and its dialect becomes the response schema's.
+  // The answer's own keywords (`anyOf`, `enum`, ...) mean the same in every
+  // draft from 4 on; `if`/`then` would be ignored before draft 7.
+  const { $schema, ...value } = valueSchema;
+  const idKeyword = isDraft4(valueSchema) ? "id" : "$id";
+  const slot = ownsResource(valueSchema, idKeyword) ? valueSchema : value;
+  return {
+    ...($schema !== undefined && { $schema }),
+    type: "object",
+    properties: { approved: { type: "boolean" } },
+    required: ["approved"],
+    anyOf: [
+      { properties: { approved: { enum: [false] } } },
+      {
+        properties: {
+          approved: { enum: [true] },
+          value: rebaseRefs(slot, "#/anyOf/1/properties/value", idKeyword),
+        },
+        required: ["value"],
+      },
+    ],
+  };
+}
+
+/** Whether a schema says it is draft 3 or older, which cannot describe an approval's answer. */
+export function isBeforeDraft4(schema: Record<string, unknown>): boolean {
+  return typeof schema.$schema === "string" && /json-schema\.org\/draft-0[0-3]\//.test(schema.$schema);
+}
+
+/** Draft 4 names a schema's identifier `id`; later drafts call it `$id`. */
+function isDraft4(schema: Record<string, unknown>): boolean {
+  return typeof schema.$schema === "string" && /json-schema\.org\/draft-04\//.test(schema.$schema);
+}
+
+/** A schema with an identifier of its own (not a `#` anchor) is a resource: its references resolve within it. */
+function ownsResource(schema: Record<string, unknown>, idKeyword: string): boolean {
+  const id = schema[idKeyword];
+  return typeof id === "string" && !id.startsWith("#");
+}
+
+/** Keywords whose values are data, not schemas: a `$ref` in them refers to nothing. */
+const DATA_KEYWORDS = new Set(["const", "enum", "default", "examples"]);
+/** Keywords that map names to schemas: their keys are names, not keywords. */
+const SCHEMA_MAPS = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"]);
+
+/**
+ * Copies a schema, moving its local references (`#`, `#/...`) under `base`.
+ * A schema with its own identifier (`$id`, or `id` in draft 4) is a resource
+ * of its own: the references in it resolve within it, so it stays as it is.
+ */
+function rebaseRefs(schema: unknown, base: string, idKeyword: string): unknown {
+  if (Array.isArray(schema)) return schema.map((item) => rebaseRefs(item, base, idKeyword));
+  if (!isRecord(schema)) return schema;
+  if (ownsResource(schema, idKeyword)) return schema;
+  const copy: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(schema)) {
+    if (key === "$ref" && typeof value === "string" && (value === "#" || value.startsWith("#/"))) {
+      copy[key] = base + value.slice(1);
+    } else if (DATA_KEYWORDS.has(key)) {
+      copy[key] = value;
+    } else if (SCHEMA_MAPS.has(key) && isRecord(value)) {
+      copy[key] = Object.fromEntries(Object.entries(value).map(([name, sub]) => [name, rebaseRefs(sub, base, idKeyword)]));
+    } else {
+      copy[key] = rebaseRefs(value, base, idKeyword);
+    }
+  }
+  return copy;
+}
+
 /** A tool call the server paused for approval, as the server recorded it. */
 export interface PendingApproval {
   toolCallId: string;
@@ -84,6 +161,19 @@ export interface ConvertedMessages {
    * history carries it from then on.
    */
   denials: Map<string, string>;
+  /**
+   * The approved calls, by tool call id: each one's tool, and the value its
+   * answer carried beside the approval (`{ approved: true, value }`), if any.
+   * The run checks the value against the tool's schema before anything runs.
+   */
+  answers: Map<string, ApprovalAnswer>;
+}
+
+/** An approved call: its tool, and the value the approval carried, if any. */
+export interface ApprovalAnswer {
+  toolName: string;
+  /** Present only when the answer had a `value`. */
+  value?: unknown;
 }
 
 type AssistantModelMessage = Extract<ModelMessage, { role: "assistant" }>;
@@ -100,13 +190,18 @@ type UserPart = Exclude<Extract<ModelMessage, { role: "user" }>["content"], stri
  * write the response into the history as the tool's result. Here the server
  * runs the tool and the response is only the decision.
  */
-export function approvalInterrupt(toolCallId: string, toolName: string, input: unknown): Interrupt {
+export function approvalInterrupt(
+  toolCallId: string,
+  toolName: string,
+  input: unknown,
+  valueSchema?: Record<string, unknown>,
+): Interrupt {
   return {
     id: toolCallId,
     reason: "tool_approval",
     message: `Approve call to ${toolName}?`,
     toolCallId,
-    responseSchema: { ...APPROVAL_RESPONSE_SCHEMA },
+    responseSchema: approvalResponseSchema(valueSchema),
     metadata: {
       tool_name: toolName,
       tool_input: input,
@@ -273,6 +368,7 @@ export function convertMessages(
     resumed: settled.resumed,
     abandoned: settled.abandoned,
     denials: settled.denials,
+    answers: settled.answers,
   };
 }
 
@@ -282,6 +378,7 @@ interface Settlement {
   resumed: string[];
   abandoned: string[];
   denials: Map<string, string>;
+  answers: Map<string, ApprovalAnswer>;
 }
 
 /** Closes or resumes the calls without a result, and says why the request cannot run, if it cannot. */
@@ -295,6 +392,7 @@ function settleOpenCalls(
   const warnings: string[] = [];
   const resumed: string[] = [];
   const denials = new Map<string, string>();
+  const answers = new Map<string, ApprovalAnswer>();
   const clientTools = new Set(options.clientToolNames ?? []);
   const recorded = options.pendingApprovals
     ? new Map(options.pendingApprovals.map((approval) => [approval.toolCallId, approval]))
@@ -382,13 +480,16 @@ function settleOpenCalls(
       toolCallId: call.id,
       ...(approval.signature && { signature: approval.signature }),
     } as ModelPart);
-    if (!decision.approved && decision.reason) denials.set(call.id, decision.reason);
+    if (!decision.approved) denials.set(call.id, decision.reason);
+    if (decision.approved) {
+      answers.set(call.id, { toolName: call.function.name, ...("value" in decision && { value: decision.value }) });
+    }
     resumed.push(call.id);
     approvals.push({
       type: "tool-approval-response",
       approvalId: approval.approvalId,
       approved: decision.approved,
-      ...(decision.reason && { reason: decision.reason }),
+      ...(!decision.approved && { reason: decision.reason }),
     } as ToolPart);
   }
 
@@ -434,15 +535,22 @@ function settleOpenCalls(
     else result.splice(index + 1, 0, { role: "tool", content: parts });
   }
   if (approvals.length > 0) appendToolParts(result, approvals);
-  return { errors, warnings, resumed, abandoned, denials };
+  return { errors, warnings, resumed, abandoned, denials, answers };
 }
 
 function quoted(ids: string[]): string {
   return ids.map((id) => `"${id}"`).join(", ");
 }
 
-type Decision = { approved: boolean; reason?: string } | { error: string };
+type Decision = { approved: true; value?: unknown } | { approved: false; reason: string } | { error: string };
 
+/**
+ * Reads an approval's answer. It has to decide: a cancelled entry, `true` /
+ * `false`, or `{ approved: boolean }`. Anything else is refused, so an
+ * answer that does not say yes never runs the tool. An approval can carry a
+ * value beside it, `{ approved: true, value }`, such as the time slot a
+ * picker resolved with; a denial's value is dropped.
+ */
 function readDecision(entry: ResumeEntry): Decision {
   if (entry.status === "cancelled") return { approved: false, reason: CANCELLED };
   const payload: unknown = entry.payload;
@@ -450,7 +558,7 @@ function readDecision(entry: ResumeEntry): Decision {
     return payload ? { approved: true } : { approved: false, reason: REJECTED };
   }
   if (isRecord(payload) && typeof payload.approved === "boolean") {
-    if (payload.approved) return { approved: true };
+    if (payload.approved) return "value" in payload ? { approved: true, value: payload.value } : { approved: true };
     const reason = typeof payload.reason === "string" && payload.reason ? payload.reason : REJECTED;
     return { approved: false, reason };
   }
