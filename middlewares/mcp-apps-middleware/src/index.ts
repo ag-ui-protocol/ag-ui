@@ -7,7 +7,9 @@ import {
   EventType,
   Message,
   ToolCall,
+  ToolCallArgsEvent,
   ToolCallResultEvent,
+  ToolCallStartEvent,
   ActivitySnapshotEvent,
   RunStartedEvent,
   RunFinishedEvent,
@@ -233,6 +235,28 @@ function convertMCPToolToAGUITool(mcpTool: {
   }
 
   return tool;
+}
+
+/**
+ * Add a streamed tool-call event to `calls`. A repeated START for an id begins
+ * that call anew.
+ */
+function recordIssuedCall(
+  calls: Map<string, ToolCall>,
+  event: BaseEvent,
+): void {
+  if (event.type === EventType.TOOL_CALL_START) {
+    const { toolCallId, toolCallName } = event as ToolCallStartEvent;
+    calls.set(toolCallId, {
+      id: toolCallId,
+      type: "function",
+      function: { name: toolCallName, arguments: "" },
+    });
+  } else if (event.type === EventType.TOOL_CALL_ARGS) {
+    const { toolCallId, delta } = event as ToolCallArgsEvent;
+    const call = calls.get(toolCallId);
+    if (call) call.function.arguments += delta;
+  }
 }
 
 /**
@@ -493,12 +517,16 @@ export class MCPAppsMiddleware extends Middleware {
       let heldRunFinished: EventWithState | null = null;
       let isProcessing = false;
       let errored = false;
+      // Calls the agent issued in this stream, by id. Chunk events arrive here
+      // already expanded to START / ARGS / END.
+      const issuedCalls = new Map<string, ToolCall>();
       const subscriptions = new Subscription();
 
       const subscription = source.subscribe({
         next: (eventWithState) => {
           const event = eventWithState.event;
           if (event.type === EventType.RUN_ERROR) errored = true;
+          recordIssuedCall(issuedCalls, event);
 
           // If we have a held RunFinished and a new event comes, flush it first
           if (heldRunFinished) {
@@ -535,14 +563,17 @@ export class MCPAppsMiddleware extends Middleware {
                 return;
               }
               const resultMessages: Message[] = [];
-              // Find tool calls that don't have a corresponding result message
-              const pendingToolCalls = this.findPendingToolCalls(
-                heldRunFinished.messages,
+              // Execute only calls issued in this stream that target our
+              // injected MCP tools. The messages only tell which of them are
+              // still unanswered.
+              const pendingIds = new Set(
+                this.findPendingToolCalls(heldRunFinished.messages).map(
+                  (tc) => tc.id,
+                ),
               );
-
-              // Filter for MCP tool calls (tools we injected from MCP servers)
-              const pendingMCPToolCalls = pendingToolCalls.filter((tc) =>
-                toolsMap.has(tc.function.name),
+              const pendingMCPToolCalls = [...issuedCalls.values()].filter(
+                (tc) =>
+                  pendingIds.has(tc.id) && toolsMap.has(tc.function.name),
               );
 
               // Bound all middleware-owned tool chains, including UI tools.
@@ -648,7 +679,11 @@ export class MCPAppsMiddleware extends Middleware {
                 continuation &&
                 resultMessages.length > 0 &&
                 !subscriber.closed &&
-                this.findPendingToolCalls(messages).length === 0
+                // An MCP call still pending here was not issued in this run.
+                // Nobody will answer it, so it doesn't hold up the continuation.
+                this.findPendingToolCalls(messages).every((tc) =>
+                  toolsMap.has(tc.function.name),
+                )
               ) {
                 // The outer event subscriber may still be applying earlier events.
                 // Seed the next reducer with the complete resolved history, not just
