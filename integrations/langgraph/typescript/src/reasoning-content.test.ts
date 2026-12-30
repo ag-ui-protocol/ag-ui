@@ -588,3 +588,70 @@ describe("an OpenAI reasoning item with two summary parts", () => {
     ).toBe(snapshot.content);
   });
 });
+
+describe("an Anthropic thinking block whose signature streams on its own", () => {
+  function stream(...contents: Record<string, unknown>[]) {
+    const agent = new LangGraphAgent({
+      graphId: "test-graph",
+      deploymentUrl: "http://localhost:8000",
+    });
+    const events: any[] = [];
+    agent.subscriber = new Subscriber<ProcessedEvents>({
+      next: (event: ProcessedEvents) => events.push(event),
+      error: (error: unknown) => {
+        throw error;
+      },
+      complete: () => {},
+    });
+    agent.activeRun = {
+      id: "run-1",
+      threadId: "thread-1",
+      hasFunctionStreaming: false,
+    };
+    for (const block of contents) {
+      agent.handleSingleEvent({
+        event: "on_chat_model_stream",
+        metadata: {},
+        data: {
+          chunk: { id: "msg-1", content: [block], response_metadata: {} },
+        },
+      });
+    }
+    return events;
+  }
+
+  // The chunks @langchain/anthropic yields for content_block_start,
+  // thinking_delta and signature_delta.
+  const start = { index: 0, type: "thinking", thinking: "", signature: "" };
+  const thinking = { index: 0, type: "thinking", thinking: "Let me think" };
+  const signature = { index: 0, type: "thinking", signature: "sig-1" };
+  const text = { index: 1, type: "text", text: "42" };
+
+  it("sends the signature before the reasoning closes", () => {
+    const events = stream(start, thinking, signature, text);
+
+    expect(events.map((e) => e.type)).toEqual([
+      EventType.REASONING_START,
+      EventType.REASONING_MESSAGE_START,
+      EventType.REASONING_MESSAGE_CONTENT,
+      EventType.REASONING_ENCRYPTED_VALUE,
+      EventType.REASONING_MESSAGE_END,
+      EventType.REASONING_END,
+      EventType.TEXT_MESSAGE_START,
+      EventType.TEXT_MESSAGE_CONTENT,
+    ]);
+    expect(events[3]).toMatchObject({
+      subtype: "message",
+      entityId: events[0].messageId,
+      encryptedValue: "sig-1",
+    });
+  });
+
+  it("does not put the signature of a block without text on another block", () => {
+    const events = stream(thinking, { ...signature, index: 1 }, text);
+
+    expect(events.map((e) => e.type)).not.toContain(
+      EventType.REASONING_ENCRYPTED_VALUE,
+    );
+  });
+});

@@ -2702,6 +2702,13 @@ export class LangGraphAgent extends AbstractAgent {
       if (reasoningData.id) {
         this.pendingReasoningId = reasoningData.id;
       }
+      // A signature without text belongs to the block already streamed.
+      if (
+        reasoningData.signature &&
+        this.reasoningProcess?.index === reasoningData.index
+      ) {
+        this.reasoningProcess.signature = reasoningData.signature;
+      }
       return;
     }
 

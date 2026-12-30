@@ -1743,9 +1743,10 @@ export function resolveReasoningContent(
     }
 
     // Old langchain-anthropic format: { type: "thinking", thinking: "..." }
-    if (block.type === "thinking" && block.thinking) {
+    // Anthropic streams the signature in a last chunk that has no text.
+    if (block.type === "thinking" && (block.thinking || block.signature)) {
       const result: LangGraphReasoning = {
-        text: block.thinking,
+        text: block.thinking ?? "",
         type: "text",
         index: block.index ?? 0,
       };
