@@ -393,6 +393,20 @@ describe("async onRunFinalized", () => {
     },
   );
   it.each(methods)(
+    "%s settles when an onFinalize override returns detachActiveRun()",
+    async (method) => {
+      class DetachingAgent extends SnapshotAgent {
+        protected onFinalize(): Promise<void> {
+          return this.detachActiveRun();
+        }
+      }
+
+      const agent = new DetachingAgent({ threadId: "t" });
+      await expect(agent[method]({ runId: "r" })).resolves.toBeDefined();
+    },
+  );
+
+  it.each(methods)(
     "%s tolerates a subclass whose onFinalize override returns synchronously",
     async (method) => {
       class SyncFinalize extends SnapshotAgent {
@@ -423,6 +437,62 @@ describe("async onRunFinalized", () => {
         expect(errorSpy).toHaveBeenCalled();
       } finally {
         errorSpy.mockRestore();
+      }
+    },
+  );
+
+  it.each(methods)(
+    "%s detach does not wait for a run started after the request",
+    async (method) => {
+      const opened = deferred();
+      const enteredA = deferred();
+      const releaseA = deferred();
+      const enteredB = deferred();
+      const releaseB = deferred();
+      class TwoRuns extends SnapshotAgent {
+        run(input: RunAgentInput): Observable<BaseEvent> {
+          if (input.runId === "B") return super.run(input);
+          return new Observable<BaseEvent>((s) => {
+            s.next({ type: EventType.RUN_STARTED, threadId: "t", runId: "A" } as BaseEvent);
+            opened.resolve();
+          });
+        }
+      }
+
+      const agent = new TwoRuns({ threadId: "t" });
+      const runA = agent[method](
+        { runId: "A" },
+        {
+          async onRunFinalized() {
+            enteredA.resolve();
+            await releaseA.promise;
+          },
+        },
+      );
+      await opened.promise;
+      let detached = false;
+      const detach = agent.detachActiveRun().then(() => {
+        detached = true;
+      });
+      await enteredA.promise;
+
+      const runB = agent[method](
+        { runId: "B" },
+        {
+          async onRunFinalized() {
+            enteredB.resolve();
+            await releaseB.promise;
+          },
+        },
+      );
+      await enteredB.promise;
+      releaseA.resolve();
+      try {
+        await runA;
+        await vi.waitFor(() => expect(detached).toBe(true));
+      } finally {
+        releaseB.resolve();
+        await Promise.all([runB, detach]);
       }
     },
   );

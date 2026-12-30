@@ -449,12 +449,16 @@ export abstract class AbstractAgent {
           // rxjs `finalize` cannot await, so the finalizer's promise is kept:
           // the run (and a pending detachActiveRun) settles only after every
           // onRunFinalized subscriber has returned and its mutation is applied.
+          // The handles are released before the subclass hook runs: an
+          // onFinalize override may call detachActiveRun() synchronously and
+          // must not find (and wait on) this run's own completion promise.
+          // The local resolver stays intact for callers already detaching.
+          this.activeRunCompletionPromise = undefined;
+          this.activeRunDetach$ = undefined;
           finalization = this.trackFinalization(input, subscribers);
           const settleCompletion = resolveActiveRunCompletion;
           resolveActiveRunCompletion = undefined;
           void finalization.then(settleCompletion, settleCompletion);
-          this.activeRunCompletionPromise = undefined;
-          this.activeRunDetach$ = undefined;
         }),
       );
 
@@ -549,12 +553,16 @@ export abstract class AbstractAgent {
           // rxjs `finalize` cannot await, so the finalizer's promise is kept:
           // the run (and a pending detachActiveRun) settles only after every
           // onRunFinalized subscriber has returned and its mutation is applied.
+          // The handles are released before the subclass hook runs: an
+          // onFinalize override may call detachActiveRun() synchronously and
+          // must not find (and wait on) this run's own completion promise.
+          // The local resolver stays intact for callers already detaching.
+          this.activeRunCompletionPromise = undefined;
+          this.activeRunDetach$ = undefined;
           finalization = this.trackFinalization(input, subscribers);
           const settleCompletion = resolveActiveRunCompletion;
           resolveActiveRunCompletion = undefined;
           void finalization.then(settleCompletion, settleCompletion);
-          this.activeRunCompletionPromise = undefined;
-          this.activeRunDetach$ = undefined;
         }),
       );
 
@@ -589,18 +597,23 @@ export abstract class AbstractAgent {
    * after an async boundary inside the callback deadlocks and is unsupported.
    */
   public async detachActiveRun(): Promise<void> {
-    // Decided before the first await: afterwards the callback frame is gone and
-    // finalizerCallbackDepth no longer says whether this call re-entered one.
-    const insideFinalizer = this.finalizerCallbackDepth > 0;
-    if (this.activeRunDetach$) {
+    // finalizerCallbackDepth is read before the first await: afterwards the
+    // callback frame is gone and it no longer says whether this call re-entered one.
+    // Snapshot the finalizers pending *now*, before signalling the active run:
+    // a run started after this request can have a finalizer that awaits this
+    // very promise, so waiting on the live set would be a cycle. The active
+    // run's own completion already covers its finalizer.
+    const pending = this.finalizerCallbackDepth > 0 ? [] : [...this.pendingFinalizations];
+    const detach$ = this.activeRunDetach$;
+    if (detach$) {
       const completion = this.activeRunCompletionPromise ?? Promise.resolve();
-      this.activeRunDetach$.next();
-      this.activeRunDetach$?.complete();
+      detach$.next();
+      detach$.complete();
       await completion;
     }
     // A finalizer of an earlier run can outlive the stream that is being detached.
-    if (!insideFinalizer && this.pendingFinalizations.size > 0) {
-      await Promise.all([...this.pendingFinalizations]);
+    if (pending.length > 0) {
+      await Promise.all(pending);
     }
   }
 
