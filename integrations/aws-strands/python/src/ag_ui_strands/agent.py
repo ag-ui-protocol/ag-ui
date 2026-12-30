@@ -18,6 +18,7 @@ import types
 import typing
 import uuid
 import weakref
+from collections import defaultdict, deque
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from importlib.metadata import version as distribution_version
@@ -2886,17 +2887,23 @@ def _build_strands_history(
         pending_tool_results.clear()
 
     # Which result answers which call: the first one after it, before the id is
-    # used again. A call without one is open; a result without one is a repeat.
-    unanswered: Dict[str, int] = {}
-    answered_calls: set[tuple[int, str]] = set()
+    # used again. Include the position within the message so the last of two
+    # calls with the same id wins even when both are in the same turn. Only
+    # the corresponding roles can supply calls and results: the input models
+    # also retain unknown fields on other messages.
+    unanswered: Dict[str, tuple[int, int]] = {}
+    answered_calls: set[tuple[int, int]] = set()
     answer_indices: set[int] = set()
     for index, msg in enumerate(input_messages or []):
-        for tc in getattr(msg, "tool_calls", None) or []:
-            unanswered[tc.id] = index
-        answered_id = getattr(msg, "tool_call_id", None)
-        if answered_id and answered_id in unanswered:
-            answered_calls.add((unanswered.pop(answered_id), answered_id))
-            answer_indices.add(index)
+        role = getattr(msg, "role", None)
+        if role == "assistant":
+            for position, tc in enumerate(getattr(msg, "tool_calls", None) or []):
+                unanswered[tc.id] = (index, position)
+        elif role == "tool":
+            answered_id = getattr(msg, "tool_call_id", None)
+            if answered_id and answered_id in unanswered:
+                answered_calls.add(unanswered.pop(answered_id))
+                answer_indices.add(index)
 
     for msg_index, msg in enumerate(input_messages or []):
         role = getattr(msg, "role", None)
@@ -2971,8 +2978,8 @@ def _build_strands_history(
             if text:
                 blocks.append({"text": text})
             raw_tool_calls = getattr(msg, "tool_calls", None) or []
-            for tc in raw_tool_calls:
-                if (msg_index, tc.id) not in answered_calls:
+            for position, tc in enumerate(raw_tool_calls):
+                if (msg_index, position) not in answered_calls:
                     logger.warning(
                         "History replay dropped a tool call no replayed tool result "
                         "answers: tool_call_id=%s",
@@ -3030,103 +3037,56 @@ def _is_toolresult_only_user(m):
 
 
 def _normalize_tool_turns(msgs):
-    """Merge same-turn toolUse into one assistant msg and their toolResults
-    into the immediately following user msg, so Bedrock accepts the history.
+    """Place each batch of calls next to its results, in call order.
 
-    Messages that legitimately *follow* a completed toolUse/toolResult pair are
-    preserved in place. A user message wedged *between* the toolUse turn and its
-    results moves to right after them, as does a later call with its own result;
-    assistant text wedged there is dropped.
+    The builder already removed open calls, orphan results and repeats. Index
+    the remaining results once so overlapping turns never rescan the history.
+    An id can be reused after its previous result, so consume answers in order.
     """
-    msgs = list(msgs)
+    results = defaultdict(deque)
+    for index, msg in enumerate(msgs):
+        if _is_toolresult_only_user(msg):
+            for block in msg["content"]:
+                results[block["toolResult"]["toolUseId"]].append((index, block))
+
     out = []
+    last_result = -1
     i = 0
-    n = len(msgs)
-    while i < n:
-        m = msgs[i]
-        if not _is_tooluse_assistant(m):
-            out.append(m)
+    while i < len(msgs):
+        msg = msgs[i]
+        if not _is_tooluse_assistant(msg):
+            # Results travel with their calls. Keep intervening user messages
+            # in order, and omit assistant filler while a call was pending.
+            if not _is_toolresult_only_user(msg) and (
+                msg["role"] == "user" or i > last_result
+            ):
+                out.append(msg)
             i += 1
             continue
 
-        # Collect consecutive assistant messages that make calls into one.
-        merged_tooluse = list(m["content"])
-        j = i + 1
-        while j < n and _is_tooluse_assistant(msgs[j]):
-            merged_tooluse.extend(msgs[j]["content"])
-            j += 1
-        # Preserve first-seen order and de-duplicate ids: a repeated toolUseId
-        # must not later emit a duplicate toolResult (Bedrock rejects that).
-        tooluse_ids = []
-        seen_ids = set()
-        for b in merged_tooluse:
-            if "toolUse" not in b:
-                continue
-            rid = b["toolUse"]["toolUseId"]
-            if rid not in seen_ids:
-                seen_ids.add(rid)
-                tooluse_ids.append(rid)
+        # Consecutive assistant messages issuing calls form one parallel turn.
+        text = []
+        calls = {}
+        while i < len(msgs) and _is_tooluse_assistant(msgs[i]):
+            for block in msgs[i]["content"]:
+                if "toolUse" in block:
+                    calls[block["toolUse"]["toolUseId"]] = block
+                else:
+                    text.append(block)
+            i += 1
 
-        # Scan forward for the matching toolResults. What appears *before*
-        # results are complete is "wedged": user messages, and later calls with
-        # their results, are kept for after this turn's results; anything else
-        # is dropped. Once every result is collected, the remaining messages
-        # are left untouched to be processed in place by the outer loop.
-        results_by_id = {}
-        wedged = []
-        wedged_ids = set()
-        k = j
-        while k < n and len(results_by_id) < len(tooluse_ids):
-            mk = msgs[k]
-            if _is_toolresult_only_user(mk):
-                later = []
-                for b in mk["content"]:
-                    rid = b["toolResult"].get("toolUseId")
-                    if rid in seen_ids and rid not in results_by_id:
-                        results_by_id[rid] = b
-                    elif rid in wedged_ids:
-                        later.append(b)
-                        wedged_ids.discard(rid)
-                    # other non-matching / duplicate result blocks are dropped
-                if later:
-                    wedged.append({**mk, "content": later})
-            elif mk.get("role") == "user":
-                wedged.append(mk)
-            else:
-                # A repeat of an id still pending here would be left without a
-                # result.
-                calls = {
-                    b["toolUse"]["toolUseId"] for b in mk["content"] if "toolUse" in b
-                } - (seen_ids - results_by_id.keys())
-                if calls:
-                    wedged_ids |= calls
-                    wedged.append(
-                        {
-                            **mk,
-                            "content": [
-                                b
-                                for b in mk["content"]
-                                if "toolUse" not in b
-                                or b["toolUse"]["toolUseId"] in calls
-                            ],
-                        }
-                    )
-            k += 1
-
-        # Emit merged assistant(toolUse) + merged user(toolResult) adjacently,
-        # with any text the assistant wrote ahead of its calls.
-        merged_tooluse.sort(key=lambda b: "toolUse" in b)
-        out.append({"role": "assistant", "content": merged_tooluse})
-        ordered = [results_by_id[tid] for tid in tooluse_ids if tid in results_by_id]
-        if ordered:
-            out.append({"role": "user", "content": ordered})
-
-        # Continue with the wedged messages, then whatever legitimately follows.
-        if wedged:
-            msgs[i:k] = wedged
-            n = len(msgs)
-        else:
-            i = k
+        uses = []
+        answers = []
+        for call_id, block in calls.items():
+            if results[call_id]:
+                index, answer = results[call_id].popleft()
+                last_result = max(last_result, index)
+                uses.append(block)
+                answers.append(answer)
+        if text or uses:
+            out.append({"role": "assistant", "content": text + uses})
+        if answers:
+            out.append({"role": "user", "content": answers})
     return out
 
 
