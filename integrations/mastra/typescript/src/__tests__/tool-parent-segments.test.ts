@@ -7,6 +7,7 @@ import {
   makeInput,
   makeLocalMastraAgent,
   makeRemoteMastraAgent,
+  pauseOf,
   runThroughClient,
 } from "./helpers";
 
@@ -222,11 +223,11 @@ it.each([false, true])(
       [BASE, "", ["c1"]],
       [SEGMENT, "Need approval.", ["c2"]],
     ]);
+    const [{ id: interruptId }] = agent.pendingInterrupts;
+    expect(interruptId).toEqual(pauseOf("mastra-run::c2"));
     const resumed = await runThroughClient(agent, suspended, {
       runId: "run-2",
-      resume: [
-        { interruptId: "mastra-run::c2", status: "resolved", payload: {} },
-      ],
+      resume: [{ interruptId, status: "resolved", payload: {} }],
     });
     expect(owners(resumed)).toEqual([
       [BASE, "", ["c1"]],

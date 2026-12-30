@@ -5,6 +5,7 @@ import {
   type BaseEvent,
   type Message,
   type RunAgentInput,
+  type RunFinishedEvent,
   type Tool,
   type ToolCall,
   type ToolCallResultEvent,
@@ -60,6 +61,13 @@ export const MCP_TOOL_NAME_PREFIX = "mcp";
  * calling MCP tools forever.
  */
 export const DEFAULT_MAX_ITERATIONS = 32;
+
+/**
+ * Cap on the `tools/list` pages read from one MCP server. Listing finishes
+ * before a run starts, so a server that kept returning new cursors would
+ * otherwise hold every run.
+ */
+export const MAX_TOOL_LIST_PAGES = 100;
 
 /**
  * Options for {@link MCPMiddleware}.
@@ -205,7 +213,7 @@ interface ListedTool {
  * them into the agent run (namespaced as `mcp__{server}__{tool}`), and
  * executes the resulting MCP tool calls server-side.
  *
- * Loop, on each agent `RUN_FINISHED`:
+ * Loop, on each agent `RUN_FINISHED` with a success (or omitted) outcome:
  *   - Find open tool calls (assistant calls without a result message).
  *   - Of those, execute the ones that target our injected MCP tools and emit
  *     a `TOOL_CALL_RESULT` for each.
@@ -335,6 +343,16 @@ export class MCPMiddleware extends Middleware {
         // The run errored — do not execute tools or loop; the RUN_ERROR has
         // already been forwarded. There's no RUN_FINISHED to flush.
         if (errored) {
+          subscriber.complete();
+          return;
+        }
+
+        // Only a run that finished successfully (an omitted outcome means
+        // success) hands its open calls to us. After an interrupt they wait
+        // for the user's answer; a cancelled or cut-off run executes nothing.
+        const outcome = (bufferedRunFinished as RunFinishedEvent | null)?.outcome;
+        if (!bufferedRunFinished || (outcome && outcome.type !== "success")) {
+          if (bufferedRunFinished) subscriber.next(bufferedRunFinished);
           subscriber.complete();
           return;
         }
@@ -501,10 +519,29 @@ export class MCPMiddleware extends Middleware {
       let client: Client | undefined;
       try {
         client = await this.connect(serverConfig);
-        const { tools } = await client.listTools();
-        for (const mcpTool of tools) {
-          listed.push({ mcpTool, serverConfig, serverId });
-        }
+        // tools/list is paginated: follow nextCursor until the server stops
+        // returning one. A server's tools are kept only once every page is in.
+        const serverTools: ListedTool[] = [];
+        const seenCursors = new Set<string>();
+        let cursor: string | undefined;
+        let pages = 0;
+        do {
+          if (++pages > MAX_TOOL_LIST_PAGES) {
+            throw new Error(`tools/list returned more than ${MAX_TOOL_LIST_PAGES} pages`);
+          }
+          const page = await client.listTools(cursor === undefined ? undefined : { cursor });
+          for (const mcpTool of page.tools) {
+            serverTools.push({ mcpTool, serverConfig, serverId });
+          }
+          cursor = page.nextCursor;
+          if (cursor !== undefined) {
+            if (seenCursors.has(cursor)) {
+              throw new Error("tools/list returned a repeated cursor");
+            }
+            seenCursors.add(cursor);
+          }
+        } while (cursor !== undefined);
+        for (const tool of serverTools) listed.push(tool);
       } catch (error) {
         console.error(
           `[MCPMiddleware] Failed to list tools from MCP server ${serverConfig.url}:`,

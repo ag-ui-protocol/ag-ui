@@ -231,7 +231,7 @@ describe("tool approval: resume completes the original call natively", () => {
       resumeChunks: approvedResumeChunks(),
     });
     const interrupt = await pausedInterrupt(agent);
-    fake.lastStreamOpts = null;
+    const pausedOpts = fake.lastStreamOpts;
 
     await collectEvents(agent, resumeFor(interrupt, { approved: true }));
 
@@ -243,7 +243,7 @@ describe("tool approval: resume completes the original call natively", () => {
       memory: { thread: "thread-1", resource: "resource-1" },
     });
     // No fresh run: the paused call is completed, not re-requested.
-    expect(fake.lastStreamOpts).toBeNull();
+    expect(fake.lastStreamOpts).toBe(pausedOpts);
   });
 
   it("decline still goes to Mastra's declineToolCall", async () => {

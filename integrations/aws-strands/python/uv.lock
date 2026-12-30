@@ -35,7 +35,7 @@ wheels = [
 
 [[package]]
 name = "ag-ui-strands"
-version = "1.2.0"
+version = "1.2.1"
 source = { editable = "." }
 dependencies = [
     { name = "ag-ui-a2ui-toolkit" },
