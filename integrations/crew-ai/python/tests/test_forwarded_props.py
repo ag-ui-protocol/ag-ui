@@ -23,6 +23,7 @@ from ag_ui_crewai.endpoint import (
     add_crewai_flow_fastapi_endpoint,
 )
 from ag_ui_crewai.sdk import CopilotKitState
+from tests.test_checkpointing import _isolate_checkpoint_bus
 from tests.test_crew_chat import _stub_llm_network
 from tests.test_persisted_state_input import _body
 
@@ -149,6 +150,7 @@ async def test_null_props_read_as_an_empty_dict(serve):
 # CrewAI's conversational ``stream_turn`` takes no checkpoint arguments.
 @pytest.mark.parametrize("serve", ["regular"], indirect=True)
 async def test_checkpoints_do_not_contain_props(serve, monkeypatch, tmp_path):
+    _isolate_checkpoint_bus(monkeypatch)
     checkpoints = tmp_path / "checkpoints"
     monkeypatch.setenv("CREWAI_CHECKPOINT", "1")
     monkeypatch.setenv("CREWAI_CHECKPOINT_DIR", str(checkpoints))
