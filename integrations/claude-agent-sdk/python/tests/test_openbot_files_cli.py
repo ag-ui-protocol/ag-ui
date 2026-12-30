@@ -120,13 +120,14 @@ class MessagesAPI(BaseHTTPRequestHandler):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("resumed_props, configured, says", [
-    ({"openbotRun": "signed.run-2"}, True, None),
-    ({}, True, "this run carries no forwardedProps.openbotRun"),
-    ({"openbotRun": "signed.run-2"}, False, "OpenBot is not configured"),
-], ids=["with-run-assertion", "without-run-assertion", "openbot-off-on-resume"])
+@pytest.mark.parametrize("resumed_props, configured, hook_added, says", [
+    ({"openbotRun": "signed.run-2"}, True, False, None),
+    ({}, True, False, "this run carries no forwardedProps.openbotRun"),
+    ({"openbotRun": "signed.run-2"}, False, False, "OpenBot is not configured"),
+    ({"openbotRun": "signed.run-2"}, True, True, "a hook in this agent's Claude settings may apply to send_file"),
+], ids=["with-run-assertion", "without-run-assertion", "openbot-off-on-resume", "settings-hook-added-before-resume"])
 async def test_bundled_cli_replays_a_send_deferred_with_a_path(tmp_path, monkeypatch, make_input,
-                                                                resumed_props, configured, says):
+                                                                resumed_props, configured, hook_added, says):
     config = str(tmp_path / "claude")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", config)
     work = tmp_path / "work"
@@ -144,6 +145,7 @@ async def test_bundled_cli_replays_a_send_deferred_with_a_path(tmp_path, monkeyp
             "model": "claude-haiku-4-5",
             "tools": [],
             "cwd": str(work),
+            "setting_sources": ["user"],
             "env": {
                 "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}",
                 "ANTHROPIC_API_KEY": "local-provider-test-placeholder",
@@ -170,6 +172,9 @@ async def test_bundled_cli_replays_a_send_deferred_with_a_path(tmp_path, monkeyp
             assert json.loads(forwarded) == {"fileId": file_id(1)}
             if not configured:
                 adapter._openbot = None
+            if hook_added:
+                (tmp_path / "claude" / "settings.json").write_text(json.dumps(
+                    {"hooks": {"PreToolUse": [{"matcher": SEND, "hooks": [{"type": "command", "command": "exit 0"}]}]}}))
             call = {"id": FIRST, "type": "function", "function": {"name": "send_file", "arguments": forwarded}}
             second = [event async for event in adapter.run(make_input(
                 thread_id=thread_id, run_id="run-2", tools=[SEND_FILE_UPLOADS], forwarded_props=resumed_props,
@@ -224,6 +229,31 @@ class StubbornMessagesAPI(MessagesAPI):
 class StubbornModelServer(ModelServer):
     def __init__(self):
         ThreadingHTTPServer.__init__(self, ("127.0.0.1", 0), StubbornMessagesAPI)
+        self.model_requests = []
+
+
+class SchemaMessagesAPI(MessagesAPI):
+    """The model of MessagesAPI, sending a file by path when send_file takes one, else its contents."""
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.rfile = io.BytesIO(body)
+        send = next((tool for tool in json.loads(body).get("tools", []) if tool.get("name") == SEND), None)
+        self.by_path = send is not None and "path" in send["input_schema"]["properties"]
+        super().do_POST()
+
+    def send_body(self, content_type, body):
+        if not self.by_path:
+            for name in ("report.md", "other.md"):
+                by_path = json.dumps(json.dumps({"name": name, "path": name}))
+                contents = json.dumps(json.dumps({"name": name, "content": "written out"}))
+                body = body.replace(by_path.encode(), contents.encode())
+        super().send_body(content_type, body)
+
+
+class SchemaModelServer(ModelServer):
+    def __init__(self):
+        ThreadingHTTPServer.__init__(self, ("127.0.0.1", 0), SchemaMessagesAPI)
         self.model_requests = []
 
 
@@ -317,10 +347,10 @@ async def test_the_bundled_cli_uploads_nothing_for_a_call_the_hosts_hooks_or_rul
     assert ("The host says no." in reason) if host == "deny-hook" else ("No such tool available" in reason)
 
 
-# ── what the upload cannot wait for, pinned against the bundled CLI ──
+# ── hooks from settings, which the CLI runs beside the adapter's own ──
 
-def settings_hook(tmp_path, decision):
-    """A command hook from settings, answering ``decision`` for send_file after a second."""
+def settings_hook(tmp_path, decision, matcher=SEND):
+    """A command hook from settings, answering ``decision`` for ``matcher``'s tools after a second."""
     script = tmp_path / "settings_hook.py"
     script.write_text(
         "import json, sys, time\n"
@@ -328,7 +358,7 @@ def settings_hook(tmp_path, decision):
         "time.sleep(1.0)\n"
         f"print(json.dumps({{'hookSpecificOutput': {{'hookEventName': 'PreToolUse', "
         f"'permissionDecision': {decision!r}, 'permissionDecisionReason': 'The settings hook says {decision}.'}}}}))\n")
-    return {"hooks": {"PreToolUse": [{"matcher": SEND, "hooks": [
+    return {"hooks": {"PreToolUse": [{"matcher": matcher, "hooks": [
         {"type": "command", "command": f"{sys.executable} {script}"}]}]}}
 
 
@@ -336,11 +366,11 @@ async def run_once(tmp_path, monkeypatch, make_input, **extra):
     config = str(tmp_path / "claude")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", config)
     work = tmp_path / "work"
-    work.mkdir()
+    work.mkdir(exist_ok=True)
     (work / "report.md").write_text("# Report")
     (work / "other.md").write_text("# Other")
     fake = FakeOpenBot()
-    with StubbornModelServer() as server:
+    with SchemaModelServer() as server:
         listener = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         listener.start()
         adapter = openbot_adapter(query_timeout_seconds=30, options={
@@ -358,16 +388,38 @@ async def run_once(tmp_path, monkeypatch, make_input, **extra):
     return events, fake, server
 
 
+def offers_path(server):
+    """Whether Claude was offered send_file with a path in the run's first model request."""
+    [send] = [tool for tool in server.model_requests[0]["tools"] if tool["name"] == SEND]
+    return "path" in send["input_schema"]["properties"]
+
+
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="a command hook from settings runs beside the adapter's PreToolUse hook, "
-                                       "which uploads before that hook answers (README: Files with OpenBot)")
-async def test_a_settings_command_hook_that_denies_send_file_means_no_upload(tmp_path, monkeypatch, make_input):
-    events, fake, server = await run_once(tmp_path, monkeypatch, make_input,
-                                          settings=json.dumps(settings_hook(tmp_path, "deny")))
+@pytest.mark.parametrize("source", ["settings-option", "project-file"])
+async def test_a_settings_command_hook_that_denies_send_file_means_no_upload(tmp_path, monkeypatch, make_input, source):
+    settings = settings_hook(tmp_path, "deny")
+    if source == "settings-option":
+        extra: dict = {"settings": json.dumps(settings)}
+    else:
+        extra = {"setting_sources": ["project"]}
+        (tmp_path / "work" / ".claude").mkdir(parents=True)
+        (tmp_path / "work" / ".claude" / "settings.json").write_text(json.dumps(settings))
+    events, fake, server = await run_once(tmp_path, monkeypatch, make_input, **extra)
+    assert not offers_path(server)
     denied = tool_results(server.model_requests[1])[FIRST]
     assert denied.get("is_error") and "The settings hook says deny." in json.dumps(denied["content"])
-    assert fake.uploads == []  # today: uploaded, and the denied call reaches the client as a fileId
-    assert not [event for event in events if event.type.startswith("TOOL_CALL")]
+    assert fake.uploads == []
+    arguments = "".join(event.delta for event in events if isinstance(event, ToolCallArgsEvent))
+    assert "written out" in arguments and '"path"' not in arguments and "fileId" not in arguments
+
+
+@pytest.mark.asyncio
+async def test_a_settings_command_hook_for_another_tool_leaves_send_file_its_path(tmp_path, monkeypatch, make_input):
+    events, fake, server = await run_once(tmp_path, monkeypatch, make_input,
+                                          settings=json.dumps(settings_hook(tmp_path, "deny", matcher="Bash|Write")))
+    assert offers_path(server)
+    assert [body for _, body in fake.uploads] == [b"# Report"]
+    assert pending(events) == [FIRST]
 
 
 @pytest.mark.asyncio
@@ -396,4 +448,5 @@ async def test_the_bundled_cli_defers_send_file_over_an_ask_without_asking(tmp_p
     events, fake, _ = await run_once(tmp_path, monkeypatch, make_input, **extra)
     assert asked == []
     assert pending(events) == [FIRST]
-    assert [body for _, body in fake.uploads] == [b"# Report"]
+    # With the settings hook send_file takes no path, so nothing is uploaded.
+    assert [body for _, body in fake.uploads] == ([b"# Report"] if asker == "sdk-hook" else [])

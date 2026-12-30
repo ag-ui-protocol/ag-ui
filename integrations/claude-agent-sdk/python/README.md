@@ -187,6 +187,8 @@ OpenBot declares it, and Claude sends the contents:
   `$ref`, `dependentRequired`, `propertyNames`, `enum`, `const` and the like. When the definition
   with `path` added still fails to become a tool, the failure is logged and `send_file` is offered
   as OpenBot declares it;
+- no PreToolUse hook defined in Claude settings may match `send_file` (see
+  [Hooks from settings](#hooks-from-settings));
 - the adapter does not use opt-in native child recovery. Its child run installs hooks of its own,
   but not the PreToolUse hook that reports a refused file back to Claude.
 
@@ -250,8 +252,8 @@ A resumed run replays a `send_file` call that was deferred with a path even when
 request carries no `openbotRun`, no longer offers `send_file` with a `fileId` (dropped, or contents
 only), or OpenBot is no longer configured: `send_file` keeps `path` for
 that run so the replay fits, and any new `send_file` call naming a path in it is refused, telling
-Claude why (the run carries no `openbotRun`, or one that is malformed, or OpenBot is not
-configured) and to give the contents instead. A refused call is held back from the client like any other
+Claude why (the run carries no `openbotRun`, or one that is malformed, OpenBot is not
+configured, or a hook from settings may match `send_file`) and to give the contents instead. A refused call is held back from the client like any other
 refused call, and never deferred. An empty or null `path` is dropped there too, and the call goes
 ahead with what else it carries. A host's own `send_file` that declares `path` itself is not
 OpenBot's, so its calls are left alone on resume.
@@ -267,13 +269,10 @@ host hook that denies the call, returns `continue: false` or `decision: "block"`
 out of time under `on_failure: "block"`, stops the call with nothing uploaded, and the client never
 sees it. A host hook that fails otherwise counts as no decision, as the CLI counts it. What a host
 hook adds beside its decision (`systemMessage`, `additionalContext`) is passed on, and an
-`updatedInput` decides what is uploaded. Command hooks from settings (files `setting_sources`
-loads, or the `settings` option) run beside the adapter's hook, and the adapter cannot ask them
-first or see their answers: the upload does not wait for them, and a call one of them denies has
-still been uploaded and is shown to the client as a `fileId`, though Claude gets the denial. A
-host's `ask` (from a hook or a rule) does not stop the call: the bundled CLI (2.1.350) lets the
+`updatedInput` decides what is uploaded. A host's
+`ask` (from a hook or a rule) does not stop the call: the bundled CLI (2.1.350) lets the
 deferral of a frontend tool call outrank an `ask` and never calls `can_use_tool` for it, so the
-call goes to the client, and its file is uploaded, without approval. The CLI's
+call goes to the client, and a file it names by path is uploaded, without approval. The CLI's
 own hook timeout for the adapter's hook covers the host hooks it asks. A `send_file` call the CLI
 goes on from without asking the hook is refused, nothing uploaded.
 
@@ -288,6 +287,34 @@ once ("The run ended before the file was sent. Nothing was sent."), and so is on
 the file was sent. Nothing was sent."). A file OpenBot stored but the
 adapter never sent is not reused: an upload that finishes after its call was refused is logged
 with its `fileId`, and OpenBot lets it expire.
+
+#### Hooks from settings
+
+The CLI runs hooks defined in Claude settings at the same time as the adapter's own, so an upload
+could not wait for their answer. When one of them may match `send_file` (which the CLI knows as
+`mcp__ag_ui__send_file`), `path` is not offered in that run: `send_file` is offered as OpenBot
+declares it, Claude sends the contents, and a warning names where the hook was found. Each run looks
+once, before it starts, in:
+
+- the settings files `setting_sources` loads: `settings.json` in `CLAUDE_CONFIG_DIR` (or
+  `~/.claude`), and `.claude/settings.json` and `.claude/settings.local.json` in the working
+  directory (the local file at the git repository's root too). The adapter loads none by default;
+- the `settings` option, a file or inline JSON;
+- managed settings: `managed-settings.json` and `managed-settings.d/*.json` in the system directory
+  (`/Library/Application Support/ClaudeCode`, `/etc/claude-code` or `C:\Program Files\ClaudeCode`),
+  macOS managed preferences, the Windows registry policy, and the CLI's saved copy of server-managed
+  settings;
+- plugins: those in `plugins`, `CLAUDE_CODE_PLUGIN_DIRS` and the user's skills directory are read.
+  A marketplace plugin enabled in any of these settings counts without its hooks being looked up, as
+  does one whose hooks are code.
+
+A hook's matcher is read as the CLI reads it (its `if` is not considered). A source that exists but
+cannot be read, or whose hooks are not in the documented form, counts as a match; a missing file does
+not. `disableAllHooks`, and the managed `allowManagedHooksOnly` and `strictPluginOnlyCustomization`,
+are followed where it is certain that the CLI follows them: outside managed settings,
+`disableAllHooks: true` covers the hooks of other sources only in a document that sets nothing else.
+Not looked at: hooks in the frontmatter of skills, commands and subagents, server-managed settings
+the CLI has not saved yet, and settings that change during a run.
 
 ### `openbot_download_attachment`
 

@@ -4551,10 +4551,12 @@ async def test_a_host_hook_that_rewrites_the_input_decides_what_is_uploaded(monk
 @pytest.mark.parametrize("matcher, covers", [
     (None, True), ("", True), ("*", True), (SEND, True), (f"Bash|{SEND}", True), ("mcp__ag_ui__.*", True),
     ("mcp__.*__send_file", True), ("Bash", False), ("Bash|Write", False), ("mcp__ag_ui__send", False),
-    ("send_file", False), ("[", True),
+    ("send_file", False), ("[", True), (f"Bash | {SEND}", True), (f"{SEND}, Bash", True), (f"Bash,{SEND}", True),
+    (f"Bash {SEND}", False), ("mcp__ag_ui", False), ("^mcp__ag_ui__send_file$", True), ("^send_file$", False),
+    ("(?<server>mcp).*", True), (r"\mcp__ag_ui.*", True),
 ])
 def test_which_host_matchers_the_adapters_hook_asks_first(matcher, covers):
-    assert adapter_module._matcher_covers(matcher, SEND) is covers
+    assert adapter_module.matcher_covers(matcher, SEND) is covers
 
 
 async def test_host_hooks_for_other_tools_are_left_to_the_cli(make_input):

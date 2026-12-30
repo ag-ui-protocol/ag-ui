@@ -5,7 +5,6 @@ import collections
 import dataclasses
 import math
 import os
-import re
 import logging
 import json
 import uuid
@@ -97,6 +96,7 @@ from .openbot_files import (
     run_assertion_problem,
     send_file_tool_def,
 )
+from .settings_hooks import matcher_covers, settings_hook_covering
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +178,9 @@ def _unsendable_path_reason(cause: str) -> str:
 #: was offered send_file with ``path`` in them. _file_sender reads it, so a run
 #: holds send_file calls back only when the path it handles was offered.
 _SEND_FILE_PATH_OFFERED = "_ag_ui_send_file_path_offered"
+
+#: build_options' ``settings_hook`` when its caller has not looked for one.
+_NOT_LOOKED_UP: Any = object()
 
 
 @dataclasses.dataclass
@@ -292,25 +295,6 @@ class _Lookahead:
             isinstance(block, ToolResultBlock) and block.tool_use_id == call_id for block in content)
 
 
-def _matcher_covers(matcher: Any, tool_name: str) -> bool:
-    """Whether a PreToolUse matcher may match ``tool_name``, read as the CLI reads it.
-
-    No matcher, ``""`` and ``*`` match every tool; names joined by ``|`` match
-    those names; anything else is a regular expression. One that cannot be
-    read is taken to match, so a host hook is never skipped by mistake.
-    """
-    if matcher in (None, "", "*"):
-        return True
-    if not isinstance(matcher, str):
-        return True
-    if re.fullmatch(r"[\w|-]+", matcher):
-        return tool_name in matcher.split("|")
-    try:
-        return re.search(matcher, tool_name) is not None
-    except re.error:
-        return True
-
-
 def _matcher_field(matcher: Any, key: str) -> Any:
     return matcher.get(key) if isinstance(matcher, dict) else getattr(matcher, key, None)
 
@@ -338,7 +322,7 @@ def _send_file_hooks_first(hooks: Any) -> tuple[dict, list]:
     first: list = []
     matchers: list = []
     for matcher in hooks.get("PreToolUse") or []:
-        if not _matcher_covers(_matcher_field(matcher, "matcher"), SEND_FILE_FULL_NAME):
+        if not matcher_covers(_matcher_field(matcher, "matcher"), SEND_FILE_FULL_NAME):
             matchers.append(matcher)
             continue
         first.append(matcher)
@@ -938,10 +922,14 @@ class ClaudeAgentAdapter:
                 profile = binding.profile if binding else self._execution_profile
                 profile_options = await self._resolve_profile(profile) if self._resolve_profile else {}
                 tools = binding.frontend_tools if binding and binding.pending and binding.frontend_tools is not None else [tool.model_dump() for tool in input_data.tools]
-                restored_input = input_data.model_copy(update={'tools': self._resumed_tools(binding, tools, input_data)})
+                # Settings can change between runs, so each run looks anew, off the event loop.
+                settings_hook = await asyncio.to_thread(self._settings_hook_on_send_file, tools, input_data,
+                                                        self._host_options(profile_options))
+                restored_input = input_data.model_copy(update={'tools': self._resumed_tools(binding, tools, input_data, settings_hook)})
                 options = self.build_options(restored_input, thread_id=thread_id, profile_options=profile_options,
                                              unsupported_tools=unsupported_tools,
-                                             resolve_frontend_result=lambda name, args: recovery.resolve_frontend_result(name, args))
+                                             resolve_frontend_result=lambda name, args: recovery.resolve_frontend_result(name, args),
+                                             settings_hook=settings_hook)
                 built_options = options
                 # The schema is the saved one (the deferred call replays against
                 # it); a new upload follows the current request's tools.
@@ -953,7 +941,7 @@ class ClaudeAgentAdapter:
                         reason=self._unsendable_path_reason(input_data),
                     )
                 else:
-                    file_sender = self._file_sender(restored_input, options, binding)
+                    file_sender = self._file_sender(restored_input, options, binding, settings_hook)
                 if file_sender is not None:
                     self._file_senders[thread_id] = file_sender
                 if self._run_guidance:
@@ -1426,6 +1414,25 @@ class ClaudeAgentAdapter:
         return (self._native_child_recovery is None and self._offers_download(input_data)
                 and offers_file_id(tool_def))
 
+    def _settings_hook_on_send_file(self, tools: list | None, input_data: RunAgentInput | None, options: dict[str, Any]) -> str | None:
+        """What in the run's Claude settings may run a PreToolUse hook for send_file, logged; None when nothing does.
+
+        The CLI runs such a hook at the same time as the adapter's own, so a
+        file sent by path would be uploaded before it answers. send_file is
+        then offered as OpenBot declares it. Looked for (reading files) only
+        when send_file would be offered with a path.
+        """
+        from ag_ui.core import Tool
+        if not any(self._send_file_with_path(Tool.model_validate(tool) if isinstance(tool, dict) else tool, input_data, log=False)
+                   for tool in tools or []):
+            return None
+        source = settings_hook_covering(options, SEND_FILE_FULL_NAME)
+        if source is not None:
+            logger.warning("send_file is offered without `path` in this run, so Claude sends a file's contents: a "
+                           "PreToolUse hook from settings may match it, and an upload could not wait for that hook's "
+                           "answer. Found in: %s", source)
+        return source
+
     def _send_file_with_path(self, tool_def: Any, input_data: Optional[RunAgentInput], *, log: bool = True) -> Optional[Any]:
         """The send_file definition with ``path`` Claude is offered for ``tool_def``; None when it is offered as it is.
 
@@ -1442,7 +1449,8 @@ class ClaudeAgentAdapter:
                 logger.exception("Could not add `path` to send_file; offering it unchanged")
             return None
 
-    def _file_sender(self, input_data: RunAgentInput, options: Any, binding: Any = None) -> Optional[FileSender]:
+    def _file_sender(self, input_data: RunAgentInput, options: Any, binding: Any = None,
+                     settings_hook: str | None = None) -> Optional[FileSender]:
         """This run's handler for ``send_file`` with a ``path``, when that is what Claude is offered.
 
         A resumed run that offers ``path`` only so its deferred call replays
@@ -1453,19 +1461,21 @@ class ClaudeAgentAdapter:
         if openbot_run is None or not getattr(options, _SEND_FILE_PATH_OFFERED, False):
             if self._replays_send_file_path(binding):
                 return _PathRefuser(getattr(options, "cwd", None), wait_seconds=self._send_file_wait_seconds(),
-                                    reason=self._unsendable_path_reason(input_data))
+                                    reason=self._unsendable_path_reason(input_data, settings_hook))
             return None
         connection, run_assertion = openbot_run
         return FileSender(getattr(options, "cwd", None), connection, run_assertion,
                           wait_seconds=self._send_file_wait_seconds())
 
-    def _unsendable_path_reason(self, input_data: RunAgentInput) -> str:
+    def _unsendable_path_reason(self, input_data: RunAgentInput, settings_hook: str | None = None) -> str:
         """Why send_file can't send a file by path in this run, as Claude is told it."""
         if self._openbot is None:
             return _unsendable_path_reason("OpenBot is not configured in this agent")
         problem = run_assertion_problem(input_data)
         if problem:
             return _unsendable_path_reason(problem)
+        if settings_hook:
+            return _unsendable_path_reason("a hook in this agent's Claude settings may apply to send_file")
         return _unsendable_path_reason("send_file here takes no path")
 
     def _send_file_wait_seconds(self) -> float:
@@ -1496,7 +1506,7 @@ class ClaudeAgentAdapter:
                     and isinstance(pending.get('input'), dict) and 'path' in pending['input']
                     and any(offers_file_id(tool) for tool in (binding.frontend_tools or ())))
 
-    def _resumed_tools(self, binding: Any, tools: list, input_data: RunAgentInput) -> list:
+    def _resumed_tools(self, binding: Any, tools: list, input_data: RunAgentInput, settings_hook: str | None = None) -> list:
         """The frontend tools a resumed run offers, from their saved or requested definitions.
 
         The deferred send_file call the run replays still names its path, so
@@ -1506,17 +1516,18 @@ class ClaudeAgentAdapter:
         restored = [Tool.model_validate(tool) for tool in tools]
         if not self._replays_send_file_path(binding):
             return restored
-        return [self._keep_send_file_path(tool, input_data) for tool in restored]
+        return [self._keep_send_file_path(tool, input_data, settings_hook) for tool in restored]
 
-    def _keep_send_file_path(self, tool: Any, input_data: RunAgentInput) -> Any:
+    def _keep_send_file_path(self, tool: Any, input_data: RunAgentInput, settings_hook: str | None = None) -> Any:
         """``tool`` with ``path`` kept, where it is OpenBot's send_file and this run would offer it without one.
 
         The CLI checks a replayed call against the schema the run offers, so a
         send_file deferred with a path must still accept one, even in a run that
-        carries no run assertion or has OpenBot off.
+        carries no run assertion, has OpenBot off or has a hook from settings
+        that may match send_file.
         """
         if (getattr(tool, 'name', None) != SEND_FILE_TOOL_NAME or not offers_file_id(tool)
-                or self._send_file_with_path(tool, input_data, log=False) is not None):
+                or (settings_hook is None and self._send_file_with_path(tool, input_data, log=False) is not None)):
             return tool
         try:
             return send_file_tool_def(tool)
@@ -1581,17 +1592,10 @@ class ClaudeAgentAdapter:
             options.system_prompt = written
         options.extra_args = {**(options.extra_args or {}), "system-prompt-snapshot": "off"}
 
-    def build_options(self, input_data: Optional[RunAgentInput] = None, thread_id: Optional[str] = None, profile_options=None, resolve_frontend_result=None,
-                      unsupported_tools: list | None = None) -> "ClaudeAgentOptions":
-        """Build ClaudeAgentOptions from base config + RunAgentInput.
-
-        ``unsupported_tools``, when given, gets ``{"toolName", "reason"}`` for
-        each frontend tool that could not be offered to Claude.
-        """
-        from claude_agent_sdk import ClaudeAgentOptions, create_sdk_mcp_server
-        
+    def _host_options(self, profile_options: Any = None) -> dict[str, Any]:
+        """The ClaudeAgentOptions fields the host set, over the adapter's defaults, before what a run adds."""
         # Start with sensible defaults
-        merged_kwargs: Dict[str, Any] = {
+        merged_kwargs: dict[str, Any] = {
             "include_partial_messages": True,
             "stderr": lambda data: logger.debug(f"[Claude CLI stderr] {data.rstrip()}"),
             # Load no filesystem settings unless the caller asks for them.
@@ -1628,6 +1632,22 @@ class ClaudeAgentAdapter:
         
         if profile_options is not None:
             merged_kwargs.update(profile_options if isinstance(profile_options, dict) else vars(profile_options))
+        return merged_kwargs
+
+    def build_options(self, input_data: Optional[RunAgentInput] = None, thread_id: Optional[str] = None, profile_options=None, resolve_frontend_result=None,
+                      unsupported_tools: list | None = None, settings_hook: str | None = _NOT_LOOKED_UP) -> "ClaudeAgentOptions":
+        """Build ClaudeAgentOptions from base config + RunAgentInput.
+
+        ``unsupported_tools``, when given, gets ``{"toolName", "reason"}`` for
+        each frontend tool that could not be offered to Claude.
+        ``settings_hook`` is what ``_settings_hook_on_send_file`` found for this
+        run, looked up here when left out: with one, send_file gets no ``path``.
+        """
+        from claude_agent_sdk import ClaudeAgentOptions, create_sdk_mcp_server
+
+        merged_kwargs = self._host_options(profile_options)
+        if settings_hook is _NOT_LOOKED_UP:
+            settings_hook = self._settings_hook_on_send_file(input_data.tools if input_data else [], input_data, merged_kwargs)
 
         # Text for a prompt file of the adapter's own, written at the end.
         prompt_file_text: Optional[str] = None
@@ -1706,7 +1726,7 @@ class ClaudeAgentAdapter:
                 
                 for tool_def in input_data.tools:
                     claude_tool, offers_path = self._convert_frontend_tool(tool_def, input_data, resolve_frontend_result,
-                                                                           unsupported_tools)
+                                                                           unsupported_tools, settings_hook)
                     if claude_tool is not None:
                         ag_ui_tools.append(claude_tool)
                         send_file_path_offered = send_file_path_offered or offers_path
@@ -1781,15 +1801,17 @@ class ClaudeAgentAdapter:
         return options
 
     def _convert_frontend_tool(self, tool_def: Any, input_data: RunAgentInput,
-                               resolve_frontend_result: Any, unsupported: list | None = None) -> tuple[Any, bool]:
+                               resolve_frontend_result: Any, unsupported: list | None = None,
+                               settings_hook: str | None = None) -> tuple[Any, bool]:
         """The tool Claude is offered for ``tool_def`` (None when it can't be), and whether it is send_file with a path.
 
         OpenBot's send_file is offered a path too where the adapter can upload
-        the file (openbot_files). When that definition can't be converted,
-        send_file is offered exactly as OpenBot declares it.
+        the file (openbot_files) and no hook from settings may match it
+        (``settings_hook``). When that definition can't be converted, send_file
+        is offered exactly as OpenBot declares it.
         """
         name = getattr(tool_def, "name", None) if not isinstance(tool_def, dict) else tool_def.get("name")
-        with_path = self._send_file_with_path(tool_def, input_data)
+        with_path = self._send_file_with_path(tool_def, input_data) if settings_hook is None else None
         if with_path is not None:
             try:
                 return convert_agui_tool_to_claude_sdk(with_path, resolve_frontend_result), True

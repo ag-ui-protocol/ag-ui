@@ -30,6 +30,16 @@ def _clear_ambient_env(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _no_managed_claude_settings(monkeypatch, tmp_path_factory):
+    """Keep the machine's managed Claude settings out of the adapter's look for settings hooks."""
+    from ag_ui_claude_sdk import settings_hooks
+
+    nowhere = tmp_path_factory.getbasetemp() / "no-managed-settings"
+    monkeypatch.setattr(settings_hooks, "_system_settings_dir", lambda: nowhere)
+    monkeypatch.setattr(settings_hooks, "_MANAGED_PREFERENCES", nowhere)
+
+
 # ---------------------------------------------------------------------------
 # Fake Claude Agent SDK stream / message shapes
 #
