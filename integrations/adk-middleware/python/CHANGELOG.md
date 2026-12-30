@@ -49,7 +49,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RunAgentInput.state` is ignored, like the other session keys the middleware
   manages. Requests for one thread must reach one server process at a time.
   If an open call cannot be saved to the session, the run now ends with
-  `PENDING_TOOL_CALLS_ERROR` and the call is not handed to the client.
+  `PENDING_TOOL_CALLS_ERROR` and the call is not handed to the client. Sending
+  the same input again ends with the same error until a new message starts a
+  turn.
 - Client tools whose name starts with `adk_request_` are no longer offered to
   the model, because ADK uses these names for its own calls. The run itself is
   not refused.

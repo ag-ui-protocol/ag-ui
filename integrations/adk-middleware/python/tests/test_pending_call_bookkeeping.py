@@ -341,6 +341,70 @@ async def test_run_fails_when_a_call_cannot_be_recorded(
     await agent.close()
 
 
+async def run_with_failing_saves(agent, session_service, monkeypatch, *, saves: int):
+    """Run a turn with two calls; the store accepts only the first ``saves`` list writes."""
+    append_event = session_service.append_event
+    writes = []
+
+    async def append(session, event):
+        if "pending_tool_calls" in event.actions.state_delta:
+            writes.append(event.actions.state_delta["pending_tool_calls"])
+            if len(writes) > saves:
+                raise RuntimeError("backend unavailable")
+        return await append_event(session, event)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(session_service, "append_event", append)
+        events = await run(agent, [USER], run_id="run_1")
+    assert len(writes) > saves
+    assert events[-1].code == "PENDING_TOOL_CALLS_ERROR"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answered", [False, True])
+async def test_call_left_by_a_failed_save_is_not_open(
+    session_service, recorded, monkeypatch, answered
+):
+    """Saving c2 fails, and so does removing c1."""
+    llm = ScriptedLlm(turns=[model_call("pick_color", "c1") + model_call("pick_color", "c2")])
+    agent = build_agent(llm, session_service, recorded)
+    await run_with_failing_saves(agent, session_service, monkeypatch, saves=1)
+    answer = [
+        assistant_call("c1", "pick_color", {}),
+        tool_result("t1", "c1", {"color": "red"}),
+    ]
+
+    events = await run(agent, [USER, *(answer if answered else [])], run_id="run_2")
+
+    session = await load_session(session_service)
+    assert session.state["pending_tool_calls"] == []
+    assert responses(session) == []
+    assert events[-1].type.value == "RUN_ERROR"
+    assert llm.calls == 1
+    await agent.close()
+
+
+@pytest.mark.asyncio
+async def test_resend_after_a_failed_save_is_an_error(session_service, recorded, monkeypatch):
+    llm = ScriptedLlm(turns=[model_call("pick_color", "c1") + model_call("pick_color", "c2")])
+    agent = build_agent(llm, session_service, recorded)
+    await run_with_failing_saves(agent, session_service, monkeypatch, saves=0)
+
+    for run_id in ("run_2", "run_3"):
+        events = await run(agent, [USER], run_id=run_id)
+        assert [event.type.value for event in events] == ["RUN_STARTED", "RUN_ERROR"]
+        assert events[-1].code == "PENDING_TOOL_CALLS_ERROR"
+    assert llm.calls == 1
+
+    # A new message starts a turn of its own; after it, a resend has nothing to do.
+    follow_up = [USER, UserMessage(id="u2", role="user", content="Try again")]
+    for run_id in ("run_4", "run_5"):
+        events = await run(agent, follow_up, run_id=run_id)
+        assert events[-1].type.value == "RUN_FINISHED"
+        assert llm.calls == 2
+    await agent.close()
+
+
 @pytest.mark.asyncio
 async def test_adk_request_names_are_not_offered_to_the_model(session_service, recorded):
     llm = ScriptedLlm()
