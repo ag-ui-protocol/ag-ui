@@ -110,6 +110,11 @@ For local agents, an entry that doesn't match the pending interrupt of that
 thread and resource ends the run with `MASTRA_INTERRUPT_NOT_PENDING`. Requests
 for one thread should go to one server process at a time.
 
+A local agent that isn't registered on a `Mastra` instance must pause and resume
+in the same process and on the same agent object, because its paused runs are
+kept in memory. Register it on an instance with shared storage to resume from
+another process.
+
 Remote interrupt and approval support requires an agent handle with a callable
 `resumeStream`. Older `@mastra/client-js` versions remain supported for ordinary
 streaming, but `getCapabilities().humanInTheLoop` reports `supported`,
