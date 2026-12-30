@@ -496,32 +496,41 @@ export class MCPMiddleware extends Middleware {
         const isOpen = (tc: ToolCall) =>
           openIds.has(tc.id) && !issued.wasAnswered(tc.id);
 
-        // The open MCP calls among `calls`, in the form they may run. Their
-        // names are those of this run's `toolMap`. An agent can start an earlier
-        // call again without its arguments. Such a call is the remembered one,
-        // if `usable` has it for the same tool. The arguments in the message
-        // history or of an earlier start are never used.
-        const resolveIssued = (
-          calls: ToolCall[],
-          usable: MCPToolCall[],
-        ): MCPToolCall[] =>
-          calls.filter(isOpen).flatMap((call) => {
+        // The open MCP calls the latest run issued, in the form they may run
+        // or, after an interrupt, wait for an answer. Their names are those of
+        // this run's `toolMap`.
+        //
+        // A call that is remembered from an earlier interrupt runs only if this
+        // run claimed its approval (`claimed`), and only for the same tool.
+        // Without `claimed` nothing runs: a new interrupt can ask about the
+        // call as issued now, or as remembered unless it was declined.
+        //
+        // An agent can start a call again without its arguments. Only those of
+        // the remembered call replace them, never those in the message history
+        // or of an earlier start.
+        const resolveIssued = (claimed?: MCPToolCall[]): MCPToolCall[] =>
+          issued.ofLatestRun().flatMap((call) => {
             const tool = toolMap.get(call.function.name);
-            if (!tool) return [];
-            const sameCall = (e: MCPToolCall) => e.call.id === call.id;
-            const earlier = remembered.find(sameCall);
-            if (!earlier || isSameTool(earlier.tool, tool)) {
-              if (call.function.arguments !== "") return [{ call, tool }];
-              const approvedCall = usable.find(sameCall);
-              if (approvedCall) return [{ call: approvedCall.call, tool }];
-              if (!earlier && !issued.lacksArguments(call)) {
+            if (!tool || !isOpen(call)) return [];
+            const hasArguments = call.function.arguments !== "";
+            const earlier = remembered.find((e) => e.call.id === call.id);
+            if (!earlier) {
+              if (hasArguments || !issued.lacksArguments(call)) {
                 return [{ call, tool }];
+              }
+            } else if (isSameTool(earlier.tool, tool)) {
+              const usable = claimed
+                ? claimed.includes(earlier)
+                : hasArguments || !earlier.declined;
+              if (usable) {
+                return [{ call: hasArguments ? call : earlier.call, tool }];
               }
             }
             console.warn(
               `[MCPMiddleware] Leaving tool call ${call.id} (${call.function.name}) open: ` +
-                `it was started again without arguments or for another tool, ` +
-                `and no approved call matches it.`,
+                (earlier
+                  ? `it was interrupted before, and this run has no approval for it with this tool.`
+                  : `it was started again without its arguments or under another name.`),
             );
             return [];
           });
@@ -553,10 +562,7 @@ export class MCPMiddleware extends Middleware {
             this.interruptedCalls.remember(
               runInput.threadId,
               outcome.interrupts,
-              resolveIssued(
-                issued.ofLatestRun(),
-                remembered.filter((e) => !e.declined),
-              ),
+              resolveIssued(),
               issued.startedIds,
             );
           }
@@ -571,14 +577,14 @@ export class MCPMiddleware extends Middleware {
         // An approved call the agent issued again counts once, as
         // `resolveIssued` returns it.
         const issuedCalls = issued.ofLatestRun();
-        const approvedCalls = this.interruptedCalls.take(approved);
+        const claimed = this.interruptedCalls.take(approved);
         const ourCalls = [
           ...resolveRemembered(
-            approvedCalls.filter(
+            claimed.filter(
               (e) => !issuedCalls.some(({ id }) => id === e.call.id),
             ),
           ),
-          ...resolveIssued(issuedCalls, approvedCalls),
+          ...resolveIssued(claimed),
         ];
 
         // Nothing for us — flush the buffered RUN_FINISHED untouched and stop.

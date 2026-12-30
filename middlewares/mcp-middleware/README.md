@@ -55,17 +55,22 @@ agent.use(
     never called for a `cancelled` answer.
   - If several interrupts cover a call, every one of them must be approved.
   - An interrupt with a `toolCallId` covers only that call.
-  - A declined call stays open, however the resumed run ends. If a resumed run
-    fails or is cancelled, you can repeat it with the same approval.
+  - A call that was declined or not answered yet stays open, even if the agent
+    issues it again under the same id, with or without arguments. The same is
+    true for an answer that `isApproved` doesn't recognise. A declined call can
+    run only if the agent issues it again and a new interrupt for it is approved.
+  - An approval counts once, for one run. If a resumed run fails or is
+    cancelled, you can repeat it with the same approval.
   - A new interrupt on the thread replaces the earlier ones, so earlier answers
     no longer count. If it names an earlier call in `toolCallId`, that call
     waits for the new answer, unless it was declined.
   - An approved call runs only with the tool it was issued for, even if that
     tool has another exposed name in the resumed run. If the tool is no longer
     listed, the call stays open with a warning.
-  - If the resumed run starts the call again without arguments, the remembered
-    arguments are used, never those in the message history. Without a
-    remembered, approved call for that tool, the call stays open with a warning.
+  - If the resumed run issues an approved call again with arguments, it runs
+    with the new ones. If it starts the call again without arguments, the
+    remembered ones are used, never those in the message history. Without an
+    approval for that tool, the call stays open with a warning.
   - The continuation run gets no `resume`, because the resumed run already
     received the answers.
   - The memory belongs to the instance and holds the latest 1000 calls. After a

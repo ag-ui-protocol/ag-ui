@@ -1040,6 +1040,71 @@ describe("MCPMiddleware — several runs in one stream", () => {
       warnings: 0,
     });
   });
+
+  describe("a remembered call the agent issues again", () => {
+    const again = call('{"amount":7}');
+    const answer = (payload: unknown): ResumeEntry[] => [
+      { interruptId: "i1", status: "resolved", payload },
+    ];
+    const approved = answer({ approved: true });
+    const declined = answer({ approved: false });
+
+    // The other combinations of answer and START are covered above.
+    it.each<[string, string, ResumeEntry[], BaseEvent[], unknown[], number]>([
+      ["declined", "with arguments", declined, again, [], 1],
+      ["answered otherwise", "with arguments", answer("yes"), again, [], 1],
+      ["unanswered", "with arguments", [], again, [], 1],
+      ["unanswered", "without arguments", [], call(), [], 1],
+      ["approved", "with arguments", approved, again, [{ amount: 7 }], 0],
+    ])(
+      "%s, issued again %s",
+      async (_answer, _start, resume, reissue, expected, warnings) => {
+        const middleware = createMiddleware();
+        await stream(middleware, [...original, interrupted]);
+
+        const logged = await stream(middleware, [...reissue, success], {
+          ...input,
+          resume,
+        });
+
+        expect({ receivedArguments, warnings: logged, streams }).toEqual({
+          receivedArguments: expected,
+          warnings,
+          streams: expected.length > 0 ? 2 : 1,
+        });
+      },
+    );
+
+    it("runs once when two approved runs in parallel issue it again", async () => {
+      const middleware = createMiddleware();
+      await stream(middleware, [...original, interrupted]);
+
+      const resumed = { ...input, resume: approved };
+      await Promise.all([
+        stream(middleware, [...again, success], resumed),
+        stream(middleware, [...again, success], resumed),
+      ]);
+
+      expect(receivedArguments).toEqual([{ amount: 7 }]);
+    });
+
+    it("runs after a decline once a new interrupt for it is approved", async () => {
+      const middleware = createMiddleware();
+      await stream(middleware, [...original, interrupted]);
+      await stream(middleware, [...again, interrupted], {
+        ...input,
+        resume: declined,
+      });
+      expect(receivedArguments).toEqual([]);
+
+      await stream(middleware, [snapshot([historyCall("c1")]), success], {
+        ...input,
+        resume: approved,
+      });
+
+      expect(receivedArguments).toEqual([{ amount: 7 }]);
+    });
+  });
 });
 
 describe("MCPMiddleware — the tool of an approved call", () => {
