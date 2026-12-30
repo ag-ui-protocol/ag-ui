@@ -321,45 +321,73 @@ void main() {
     },
   );
 
-  test(
-    'an empty chunk ID cannot poison the next actual HTTP request',
-    () async {
-      final requests = <Map<String, dynamic>>[];
-      final service = AgUiService(
-        httpClient: MockClient((request) async {
-          final input = jsonDecode(request.body) as Map<String, dynamic>;
-          requests.add(input);
-          return _response([
-            _started(input),
-            if (requests.length == 1)
-              {
-                'type': 'TEXT_MESSAGE_CHUNK',
-                'messageId': '',
-                'delta': 'valid reply',
-              },
-            _finished(input),
-          ]);
-        }),
-      );
-      final state = ChatPageState(
-        endpoint: EndpointConfig.availableEndpoints.first,
-        service: service,
-      );
-      addTearDown(state.dispose);
-      state.sendMessage('first');
-      await pumpEventQueue();
-      state.sendMessage('second');
-      await pumpEventQueue();
-      expect(requests, hasLength(2));
-      final history = (requests.last['messages'] as List)
-          .cast<Map<String, dynamic>>();
-      final reply = history.singleWhere(
-        (message) => message['role'] == 'assistant',
-      );
-      expect(reply['id'], isNotEmpty);
-      expect(reply['content'], 'valid reply');
-    },
-  );
+  test('an empty first chunk ID is rejected without poisoning the next actual HTTP request', () async {
+    final requests = <Map<String, dynamic>>[];
+    final service = AgUiService(
+      httpClient: MockClient((request) async {
+        final input = jsonDecode(request.body) as Map<String, dynamic>;
+        requests.add(input);
+        return _response([
+          _started(input),
+          if (requests.length == 1)
+            {
+              'type': 'TEXT_MESSAGE_CHUNK',
+              'messageId': '',
+              'delta': 'invalid reply',
+            },
+          if (requests.length == 2) ..._reply('valid', 'valid reply'),
+          _finished(input),
+        ]);
+      }),
+    );
+    final state = ChatPageState(
+      endpoint: EndpointConfig.availableEndpoints.first,
+      service: service,
+    );
+    addTearDown(state.dispose);
+    state.sendMessage('first');
+    await pumpEventQueue();
+    expect(state.isLoading, isFalse);
+    expect(
+      state.messages.where((message) => message.type == ChatMessageType.system),
+      hasLength(1),
+    );
+    expect(
+      state.messages
+          .where((message) => message.type == ChatMessageType.system)
+          .single
+          .content,
+      startsWith('Error:'),
+    );
+    expect(
+      state.messages.where(
+        (message) => message.type == ChatMessageType.assistant,
+      ),
+      isEmpty,
+    );
+    state.sendMessage('second');
+    await pumpEventQueue();
+    expect(requests, hasLength(2));
+    final history = (requests.last['messages'] as List)
+        .cast<Map<String, dynamic>>();
+    expect(history.where((message) => message['role'] == 'assistant'), isEmpty);
+    expect(history.where((message) => message['role'] == 'user'), hasLength(2));
+    final reply = state.messages.singleWhere(
+      (message) => message.type == ChatMessageType.assistant,
+    );
+    expect(reply.id, 'valid');
+    expect(reply.content, 'valid reply');
+    expect(state.isLoading, isFalse);
+    state.sendMessage('third');
+    await pumpEventQueue();
+    expect(requests, hasLength(3));
+    final replayed = (requests.last['messages'] as List)
+        .cast<Map<String, dynamic>>()
+        .where((message) => message['role'] == 'assistant')
+        .single;
+    expect(replayed['id'], 'valid');
+    expect(replayed['content'], 'valid reply');
+  });
 
   test(
     'empty text snapshots remain authoritative for the same wire thread',

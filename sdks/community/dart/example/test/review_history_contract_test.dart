@@ -58,14 +58,14 @@ void main() {
   }
 
   test(
-    'pre-start chunks survive matching start in display and next POST',
+    'compact chunks survive a different explicit start in display and next POST',
     () async {
       await check(
         [
           {'type': 'TEXT_MESSAGE_CHUNK', 'messageId': 'a', 'delta': 'hel'},
-          {'type': 'TEXT_MESSAGE_START', 'messageId': 'a'},
-          {'type': 'TEXT_MESSAGE_CONTENT', 'messageId': 'a', 'delta': 'lo'},
-          {'type': 'TEXT_MESSAGE_END', 'messageId': 'a'},
+          // A compact item continues in compact form; its END is synthesized
+          // before a different explicit item starts (AG-UI 1.0 streaming).
+          {'type': 'TEXT_MESSAGE_CHUNK', 'delta': 'lo'},
           {'type': 'TEXT_MESSAGE_START', 'messageId': 'new'},
           {
             'type': 'TEXT_MESSAGE_CONTENT',
