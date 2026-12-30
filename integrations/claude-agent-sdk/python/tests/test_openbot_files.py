@@ -4713,6 +4713,29 @@ async def test_a_host_hook_that_rewrites_the_input_decides_what_is_uploaded(monk
     assert [body for _, body in fake.uploads] == [b"# Other"]
 
 
+async def test_reading_ahead_looks_at_each_kept_message_once(monkeypatch, workdir):
+    # Looking through all kept messages after each read is quadratic, on the event loop.
+    looked_at = []
+    real = adapter_module._Lookahead._goes_on_from
+
+    def counting(reading, call_id):
+        looked_at.append(reading)
+        return real(reading, call_id)
+
+    monkeypatch.setattr(adapter_module._Lookahead, "_goes_on_from", staticmethod(counting))
+    sender = FileSender(workdir, connection(FakeOpenBot()), RUN)
+    sent = [SystemMessage(subtype="note", data={"n": n}) for n in range(50)]
+    result = UserMessage(content=[ToolResultBlock(tool_use_id="tc1", content="No such tool", is_error=True)])
+    lookahead = adapter_module._Lookahead(aiter([*sent, result]))
+    assert await lookahead.until_decided(sender, "tc1") is None
+    assert len(looked_at) == len(sent) + 1
+    # A second undecided call looks through what is already kept, once.
+    looked_at.clear()
+    assert await lookahead.until_decided(sender, "tc2") is None
+    assert len(looked_at) == len(sent) + 2  # and the end of the stream
+    assert [message async for message in lookahead] == [*sent, result]
+
+
 @pytest.mark.parametrize("matcher, covers", [
     (None, True), ("", True), ("*", True), (SEND, True), (f"Bash|{SEND}", True), ("mcp__ag_ui__.*", True),
     ("mcp__.*__send_file", True), ("Bash", False), ("Bash|Write", False), ("mcp__ag_ui__send", False),

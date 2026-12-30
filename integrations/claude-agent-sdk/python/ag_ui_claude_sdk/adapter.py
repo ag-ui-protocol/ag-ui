@@ -261,8 +261,10 @@ class _Lookahead:
     async def until_decided(self, file_sender: FileSender, call_id: str) -> Optional[Any]:
         """The arguments forwarded for ``call_id``, or None when it is refused, once it is decided."""
         decided = file_sender.decided(call_id)
+        # Each message is looked at once: those already kept here, the others as they are read.
+        gone_on = not decided.done() and any(self._goes_on_from(reading, call_id) for reading in self._kept)
         while not decided.done():
-            if any(self._goes_on_from(reading, call_id) for reading in self._kept):
+            if gone_on:
                 file_sender.not_run(call_id)
                 break
             reading = self._next
@@ -279,6 +281,7 @@ class _Lookahead:
             if reading.done():
                 self._kept.append(reading)
                 self._next = None
+                gone_on = self._goes_on_from(reading, call_id)
         return file_sender.forwarded(call_id)
 
     @staticmethod
