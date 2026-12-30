@@ -1,0 +1,325 @@
+"""Tool results are matched one by one to the calls the session has open.
+
+``pending_tool_calls`` is written by the middleware when a run pauses on a
+long-running call; ``RunAgentInput.state`` does not set it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any, AsyncGenerator, Dict, List, Optional
+
+import pytest
+
+from ag_ui.core import (
+    AssistantMessage,
+    FunctionCall,
+    RunAgentInput,
+    Tool,
+    ToolCall,
+    ToolMessage,
+    UserMessage,
+)
+from ag_ui_adk import ADKAgent, AGUIToolset
+from ag_ui_adk.client_proxy_toolset import ClientProxyToolset
+from ag_ui_adk.session_manager import SessionManager
+from google.adk.agents import LlmAgent
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.llm_response import LlmResponse
+from google.adk.sessions import InMemorySessionService
+from google.adk.tools import FunctionTool
+from google.genai import types
+
+
+class ScriptedLlm(BaseLlm):
+    """Plays one list of parts per model request, then answers with text."""
+
+    model: str = "scripted-llm"
+    turns: list = []
+    calls: int = 0
+    offered: list = []
+
+    async def generate_content_async(
+        self, llm_request, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+        parts = (
+            self.turns[self.calls]
+            if self.calls < len(self.turns)
+            else [types.Part(text="answer")]
+        )
+        self.calls += 1
+        self.offered.append(sorted(llm_request.tools_dict))
+        yield LlmResponse(
+            content=types.Content(role="model", parts=parts),
+            partial=False,
+            turn_complete=True,
+        )
+
+
+def client_tool(name: str) -> Tool:
+    return Tool(
+        name=name,
+        description="Pick a color",
+        parameters={"type": "object", "properties": {}},
+    )
+
+
+PICK_COLOR = client_tool("pick_color")
+USER = UserMessage(id="u1", role="user", content="Pick a color")
+
+
+def model_call(name: str, call_id: Optional[str] = None, **args: Any) -> List[types.Part]:
+    return [types.Part(function_call=types.FunctionCall(id=call_id, name=name, args=args))]
+
+
+def assistant_call(call_id: str, name: str, arguments: Dict[str, Any]) -> AssistantMessage:
+    return AssistantMessage(
+        id=f"assistant-{call_id}",
+        role="assistant",
+        tool_calls=[
+            ToolCall(
+                id=call_id,
+                type="function",
+                function=FunctionCall(name=name, arguments=json.dumps(arguments)),
+            )
+        ],
+    )
+
+
+def tool_result(message_id: str, call_id: str, content: Dict[str, Any]) -> ToolMessage:
+    return ToolMessage(
+        id=message_id, role="tool", tool_call_id=call_id, content=json.dumps(content)
+    )
+
+
+@pytest.fixture(autouse=True)
+def reset_session_manager():
+    SessionManager.reset_instance()
+    yield
+    SessionManager.reset_instance()
+
+
+@pytest.fixture
+def recorded():
+    return []
+
+
+@pytest.fixture
+def session_service():
+    return InMemorySessionService()
+
+
+def build_agent(
+    llm: ScriptedLlm, session_service, recorded: List[str], *, approval: bool = False
+) -> ADKAgent:
+    def record_note(text: str) -> dict:
+        """Record a note."""
+        recorded.append(text)
+        return {"ok": True}
+
+    return ADKAgent(
+        adk_agent=LlmAgent(
+            name="notes_agent",
+            model=llm,
+            instruction="Answer.",
+            tools=[FunctionTool(record_note, require_confirmation=approval), AGUIToolset()],
+        ),
+        app_name="app",
+        user_id="user",
+        session_service=session_service,
+        use_thread_id_as_session_id=True,
+    )
+
+
+def run_input(
+    messages: List[Any],
+    *,
+    run_id: str,
+    state: Optional[Dict[str, Any]] = None,
+    tools: Optional[List[Tool]] = None,
+) -> RunAgentInput:
+    return RunAgentInput(
+        thread_id="thread",
+        run_id=run_id,
+        state=state or {},
+        messages=messages,
+        tools=tools or [PICK_COLOR],
+        context=[],
+        forwarded_props={},
+    )
+
+
+async def run(agent: ADKAgent, messages: List[Any], **kwargs: Any) -> List[Any]:
+    return [event async for event in agent.run(run_input(messages, **kwargs))]
+
+
+async def load_session(session_service):
+    return await session_service.get_session(
+        app_name="app", user_id="user", session_id="thread"
+    )
+
+
+def responses(session) -> List[Any]:
+    return [
+        (response.id, response.name, response.response)
+        for event in session.events
+        for response in event.get_function_responses()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_run_state_does_not_set_the_pending_calls(session_service, recorded):
+    llm = ScriptedLlm(turns=[model_call("pick_color", "c1")])
+    agent = build_agent(llm, session_service, recorded)
+
+    await run(agent, [USER], run_id="run_1", state={"pending_tool_calls": ["other"], "a": 1})
+
+    state = (await load_session(session_service)).state
+    assert state["pending_tool_calls"] == ["c1"]
+    assert state["a"] == 1
+    await agent.close()
+
+
+@pytest.mark.asyncio
+async def test_only_results_of_open_calls_are_recorded(session_service, recorded):
+    llm = ScriptedLlm(turns=[model_call("pick_color", "c1")])
+    agent = build_agent(llm, session_service, recorded)
+    await run(agent, [USER], run_id="run_1")
+
+    await run(
+        agent,
+        [
+            USER,
+            assistant_call("c1", "pick_color", {}),
+            tool_result("t1", "c1", {"color": "red"}),
+            tool_result("t2", "c0", {"color": "blue"}),
+        ],
+        run_id="run_2",
+    )
+
+    session = await load_session(session_service)
+    assert responses(session) == [("c1", "pick_color", {"color": "red"})]
+    assert session.state["pending_tool_calls"] == []
+    assert llm.calls == 2
+    await agent.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("follow_up", [False, True])
+async def test_result_sent_twice_is_recorded_once(session_service, recorded, follow_up):
+    """The same result is submitted again while the first submission still runs."""
+    llm = ScriptedLlm(turns=[model_call("pick_color", "c1")])
+    agent = build_agent(llm, session_service, recorded)
+    await run(agent, [USER], run_id="run_1")
+    answered = [USER, assistant_call("c1", "pick_color", {})]
+    extra = [UserMessage(id="u2", role="user", content="And now?")] if follow_up else []
+
+    second = agent.run(
+        run_input([*answered, tool_result("t2", "c1", {"color": "red"}), *extra], run_id="run_3")
+    )
+    events = [await anext(second)]
+    await run(agent, [*answered, tool_result("t1", "c1", {"color": "red"})], run_id="run_2")
+    events += [event async for event in second]
+
+    session = await load_session(session_service)
+    assert responses(session) == [("c1", "pick_color", {"color": "red"})]
+    assert [events[0].type.value, events[-1].type.value] == ["RUN_STARTED", "RUN_FINISHED"]
+    # The follow-up message is still answered.
+    assert llm.calls == (3 if follow_up else 2)
+    await agent.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_read_before_the_start_leaves_the_result_open(
+    session_service, recorded, monkeypatch
+):
+    llm = ScriptedLlm(turns=[model_call("pick_color", "c1")])
+    agent = build_agent(llm, session_service, recorded)
+    await run(agent, [USER], run_id="run_1")
+    messages = [
+        USER,
+        assistant_call("c1", "pick_color", {}),
+        tool_result("t1", "c1", {"color": "red"}),
+    ]
+
+    first = agent.run(run_input(messages, run_id="run_2"))
+    events = [await anext(first)]
+    with monkeypatch.context() as patch:
+
+        async def unavailable(**kwargs):
+            raise RuntimeError("backend unavailable")
+
+        patch.setattr(agent._session_manager._session_service, "get_session", unavailable)
+        events += [event async for event in first]
+    assert events[-1].type.value == "RUN_ERROR"
+    assert (await load_session(session_service)).state["pending_tool_calls"] == ["c1"]
+
+    await run(agent, messages, run_id="run_3")
+    session = await load_session(session_service)
+    assert responses(session) == [("c1", "pick_color", {"color": "red"})]
+    await agent.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_first_read_leaves_the_result_open(session_service, recorded, monkeypatch):
+    llm = ScriptedLlm(turns=[model_call("pick_color", "c1")])
+    agent = build_agent(llm, session_service, recorded)
+    await run(agent, [USER], run_id="run_1")
+    messages = [
+        USER,
+        assistant_call("c1", "pick_color", {}),
+        tool_result("t1", "c1", {"color": "red"}),
+    ]
+
+    with monkeypatch.context() as patch:
+        get_unseen = agent._get_unseen_messages
+
+        async def unavailable(**kwargs):
+            raise RuntimeError("backend unavailable")
+
+        async def get_unseen_then_fail(input):
+            unseen = await get_unseen(input)
+            patch.setattr(agent._session_manager._session_service, "get_session", unavailable)
+            return unseen
+
+        patch.setattr(agent, "_get_unseen_messages", get_unseen_then_fail)
+        events = await run(agent, messages, run_id="run_2")
+    assert events[-1].type.value == "RUN_ERROR"
+
+    await run(agent, messages, run_id="run_3")
+    session = await load_session(session_service)
+    assert responses(session) == [("c1", "pick_color", {"color": "red"})]
+    await agent.close()
+
+
+@pytest.mark.asyncio
+async def test_adk_request_names_are_not_offered_to_the_model(session_service, recorded):
+    llm = ScriptedLlm()
+    agent = build_agent(llm, session_service, recorded)
+    names = [
+        "adk_request_confirmation",
+        "adk_request_credential",
+        "adk_request_input",
+        "confirm_changes",
+        "pick_color",
+    ]
+
+    events = await run(
+        agent, [USER], run_id="run_1", tools=[client_tool(name) for name in names]
+    )
+
+    assert llm.offered == [["confirm_changes", "pick_color", "record_note"]]
+    assert events[-1].type.value == "RUN_FINISHED"
+    await agent.close()
+
+
+@pytest.mark.asyncio
+async def test_adk_request_names_are_not_offered_with_a_prefix():
+    toolset = ClientProxyToolset(
+        ag_ui_tools=[client_tool("request_input"), client_tool("pick_color")],
+        event_queue=asyncio.Queue(),
+        tool_name_prefix="adk",
+    )
+
+    assert [tool.name for tool in await toolset.get_tools_with_prefix()] == ["adk_pick_color"]

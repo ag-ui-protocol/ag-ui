@@ -44,6 +44,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Tool results are now matched one by one to the calls the session has open.
+  Results for calls that are not open are skipped. `pending_tool_calls` in
+  `RunAgentInput.state` is ignored, like the other session keys the middleware
+  manages. Requests for one thread must reach one server process at a time.
+- Client tools whose name starts with `adk_request_` are no longer offered to
+  the model, because ADK uses these names for its own calls. The run itself is
+  not refused.
 - Migrate A2UI catalog prompts to the published SDK 0.9 `Catalog`, request
   processor and Direct JSON prompt APIs (#3121). Dependencies now require
   `a2ui-agent-sdk>=0.9.0,<0.10.0` and `a2ui-core>=0.4.0,<0.5.0`; legacy SDK
