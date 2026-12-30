@@ -17,6 +17,12 @@ ignoredBuiltDependencies:
 patchedDependencies:
   "@copilotkit/aimock@1.37.4": patches/@copilotkit__aimock@1.37.4.patch
 
+packageExtensions:
+  # Langium imports lib/common directly, which the Copilot SDK's JSON-RPC 10 no longer exports.
+  "langium@3.2.0":
+    dependencies:
+      vscode-jsonrpc: 8.2.0
+
 overrides:
   langium: 3.2.0
   # @copilotkit/runtime 1.76 pulls @copilotkit/channels-* 0.11.0, which still pin
@@ -38,6 +44,7 @@ overrides:
   "@google/adk>zod": ^4.2.1
   "@strands-agents/sdk>zod": ^4.4.3
   "@ag-ui/aws-strands>zod": ^4.4.3
+  "@microsoft/copilot-sdk>zod": 4.6.7
   "@ag-ui/aws-strands-examples>zod": ^4.4.3
   "@ag-ui/pi>zod": ^4.6.6
   "@omnara/sdk>zod": ^4.4.3
