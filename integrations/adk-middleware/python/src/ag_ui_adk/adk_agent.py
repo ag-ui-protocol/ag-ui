@@ -177,6 +177,17 @@ def _session_lookup_error_event() -> RunErrorEvent:
     )
 
 
+def _pending_calls_error_event() -> RunErrorEvent:
+    return RunErrorEvent(
+        type=EventType.RUN_ERROR,
+        message=(
+            "Failed to save the open tool calls of this run, so "
+            "their results could not be accepted."
+        ),
+        code="PENDING_TOOL_CALLS_ERROR",
+    )
+
+
 class _HitlDeferringQueue(asyncio.Queue):
     """``asyncio.Queue`` that defers HITL ``ToolCallEndEvent``s.
 
@@ -675,6 +686,10 @@ class ADKAgent:
         # resume[] and confirm_changes results correlate without replayed
         # history. In-memory, per instance.
         self._open_interrupts: Dict[Tuple[str, str, str], Dict[str, str]] = {}
+        # Threads whose latest turn ended because its open calls could not be
+        # saved, with the call ids that still have to leave the pending list.
+        # Kept until a later turn starts. In-memory, per instance.
+        self._unsaved_turns: Dict[Tuple[str, str, str], List[str]] = {}
         # Frontend tool-name sets already warned about (no AGUIToolset in the tree).
         self._warned_undeclared_frontend_tools: Set[Tuple[str, ...]] = set()
 
@@ -1104,22 +1119,87 @@ class ADKAgent:
         Raises:
             _PendingCallNotRecordedError: A call could not be recorded. Its
                 result would be skipped later, so none of the buffered calls is
-                released and none stays recorded.
+                released and none stays recorded. A call that cannot be
+                removed now is removed before the thread's next run.
         """
         if not isinstance(event_queue, _HitlDeferringQueue):
             return
-        recorded: List[str] = []
-        for hitl_tool_call_id in list(event_queue.deferred_hitl_ids):
+        turn_ids = list(event_queue.deferred_hitl_ids)
+        for hitl_tool_call_id in turn_ids:
             if await self._add_pending_tool_call_with_context(
                 thread_id, hitl_tool_call_id, app_name, user_id
             ) is False:
                 event_queue.discard_deferred()
-                for recorded_id in recorded:
-                    await self._remove_pending_tool_call(
-                        thread_id, recorded_id, user_id, app_name=app_name
-                    )
+                key = (thread_id, user_id, app_name)
+                self._unsaved_turns[key] = turn_ids
+                await self._clear_unsaved_calls(key)
                 raise _PendingCallNotRecordedError
-            recorded.append(hitl_tool_call_id)
+
+    async def _unsaved_calls_error(
+        self, key: Tuple[str, str, str]
+    ) -> Optional[RunErrorEvent]:
+        """Clear what an unsaved turn left on the pending list before a run uses it.
+
+        Returns:
+            The error to end the run with if the list cannot be read or some
+            calls are still on it, else None.
+        """
+        if not self._unsaved_turns.get(key):
+            return None
+        thread_id, user_id, app_name = key
+        try:
+            await self._get_pending_tool_call_ids(
+                thread_id, user_id, app_name=app_name, raise_on_error=True
+            )
+        except Exception:
+            _log_session_lookup_failure(thread_id, app_name, user_id)
+            return _session_lookup_error_event()
+        if await self._clear_unsaved_calls(key):
+            return None
+        return _pending_calls_error_event()
+
+    async def _clear_unsaved_calls(self, key: Tuple[str, str, str]) -> bool:
+        """Take the calls of an unsaved turn off the pending list.
+
+        Returns:
+            False if some are still on it; they are kept for the next attempt.
+        """
+        thread_id, user_id, app_name = key
+        remaining = [
+            tool_call_id
+            for tool_call_id in self._unsaved_turns.get(key, [])
+            if not await self._remove_pending_tool_call(
+                thread_id, tool_call_id, user_id, app_name=app_name
+            )
+        ]
+        if key in self._unsaved_turns:
+            self._unsaved_turns[key] = remaining
+        return not remaining
+
+    def _idle_run_events(
+        self, input: RunAgentInput, key: Tuple[str, str, str]
+    ) -> List[BaseEvent]:
+        """The events of a run without new work.
+
+        It ends with an error while the thread's latest turn is an unsaved one:
+        the model's calls are unanswered and the client never got them.
+        """
+        started = RunStartedEvent(
+            type=EventType.RUN_STARTED,
+            thread_id=input.thread_id,
+            run_id=input.run_id,
+            protocol_version=PROTOCOL_VERSION,
+        )
+        if key in self._unsaved_turns:
+            return [started, _pending_calls_error_event()]
+        return [
+            started,
+            RunFinishedEvent(
+                type=EventType.RUN_FINISHED,
+                thread_id=input.thread_id,
+                run_id=input.run_id,
+            ),
+        ]
 
     async def _add_pending_tool_call_with_context(
         self, thread_id: str, tool_call_id: str, app_name: str, user_id: str
@@ -1304,7 +1384,9 @@ class ADKAgent:
         except Exception as e:
             logger.error(f"Failed to clear answered confirm_changes {sorted(answered)}: {e}")
 
-    async def _remove_pending_tool_call(self, thread_id: str, tool_call_id: str, user_id: str, *, app_name: str):
+    async def _remove_pending_tool_call(
+        self, thread_id: str, tool_call_id: str, user_id: str, *, app_name: str
+    ) -> bool:
         """Remove a tool call from the session's pending list.
 
         Args:
@@ -1312,6 +1394,9 @@ class ADKAgent:
             tool_call_id: The tool call ID to remove
             user_id: The user identifier to scope the lookup (use "" only when explicitly anonymous)
             app_name: The resolved app name (``_get_app_name(input)``)
+
+        Returns:
+            False if the list could not be read or written.
         """
         try:
             # Use efficient session metadata lookup
@@ -1320,14 +1405,9 @@ class ADKAgent:
             if metadata:
                 session_id, app_name, user_id = metadata
 
-                # Get current pending calls using SessionManager
-                pending_calls = await self._session_manager.get_state_value(
-                    session_id=session_id,
-                    app_name=app_name,
-                    user_id=user_id,
-                    key="pending_tool_calls",
-                    default=[]
-                )
+                pending_calls = await self._get_pending_tool_call_ids(
+                    thread_id, user_id, app_name=app_name, raise_on_error=True
+                ) or []
 
                 # Remove tool call if present
                 if tool_call_id in pending_calls:
@@ -1342,10 +1422,14 @@ class ADKAgent:
                         value=pending_calls
                     )
 
-                    if success:
-                        logger.info(f"Removed tool call {tool_call_id} from thread {thread_id} pending list")
+                    if not success:
+                        logger.error(f"Failed to remove pending tool call {tool_call_id} from thread {thread_id}")
+                        return False
+                    logger.info(f"Removed tool call {tool_call_id} from thread {thread_id} pending list")
+            return True
         except Exception as e:
             logger.error(f"Failed to remove pending tool call {tool_call_id} from thread {thread_id}: {e}")
+            return False
     
     async def _get_pending_tool_call_ids(
         self, thread_id: str, user_id: str, *, app_name: str, raise_on_error: bool = False
@@ -1750,6 +1834,20 @@ class ADKAgent:
                 # can skip the redundant _find_session_by_thread_id scan.
                 self._cache_checked_keys.add(cache_key)
 
+        # Calls an unsaved turn left on the pending list are not open. Nothing
+        # (resume, interrupt check, tool results) may be matched to the list
+        # while they are still on it.
+        unsaved_error = await self._unsaved_calls_error(cache_key)
+        if unsaved_error is not None:
+            yield RunStartedEvent(
+                type=EventType.RUN_STARTED,
+                thread_id=input.thread_id,
+                run_id=input.run_id,
+                protocol_version=PROTOCOL_VERSION,
+            )
+            yield unsaved_error
+            return
+
         if getattr(input, "resume", None):
             try:
                 input = await self._apply_resume_entries(input, user_id, app_name=app_name)
@@ -1795,17 +1893,8 @@ class ADKAgent:
                 "No unseen messages for thread %s; emitting an empty terminal pair.",
                 input.thread_id,
             )
-            yield RunStartedEvent(
-                type=EventType.RUN_STARTED,
-                thread_id=input.thread_id,
-                run_id=input.run_id,
-                protocol_version=PROTOCOL_VERSION,
-            )
-            yield RunFinishedEvent(
-                type=EventType.RUN_FINISHED,
-                thread_id=input.thread_id,
-                run_id=input.run_id,
-            )
+            for event in self._idle_run_events(input, cache_key):
+                yield event
             return
 
         # First run of a thread with no session yet: the messages before the
@@ -2099,17 +2188,8 @@ class ADKAgent:
                 input.thread_id,
                 total_unseen,
             )
-            yield RunStartedEvent(
-                type=EventType.RUN_STARTED,
-                thread_id=input.thread_id,
-                run_id=input.run_id,
-                protocol_version=PROTOCOL_VERSION,
-            )
-            yield RunFinishedEvent(
-                type=EventType.RUN_FINISHED,
-                thread_id=input.thread_id,
-                run_id=input.run_id,
-            )
+            for event in self._idle_run_events(input, cache_key):
+                yield event
 
     async def _ensure_session_exists(self, app_name: str, user_id: str, thread_id: str, initial_state: dict) -> Tuple[Any, str]:
         """Ensure a session exists, creating it if necessary via session manager.
@@ -3529,6 +3609,16 @@ class ADKAgent:
                     logger.debug(f"Waiting for pending execution start for thread {input.thread_id}")
                     await wait_event.wait()
 
+            # The run this one waited for may have ended without saving its
+            # calls. Clear them before anything is matched to the list.
+            if self._unsaved_turns.get(exec_key):
+                self._session_manager.stop_session_read_cache(session_cache_token)
+                session_cache_token = self._session_manager.start_session_read_cache()
+                unsaved_error = await self._unsaved_calls_error(exec_key)
+                if unsaved_error is not None:
+                    yield unsaved_error
+                    return
+
             # Taking the lock or sweeping stale runs can also yield long enough
             # for a confirmation to be saved. Recheck under the reservation.
             if self._emit_interrupt_outcome:
@@ -4326,6 +4416,9 @@ class ADKAgent:
             # intact for a retry.
             if on_accepted is not None:
                 await on_accepted()
+            unsaved_key = (input.thread_id, user_id, app_name)
+            if not self._unsaved_turns.get(unsaved_key):
+                self._unsaved_turns.pop(unsaved_key, None)
 
             # Register any `temp:` state so it gets merged into the session
             # that ADK's Runner fetches for this invocation. Cleared in the
@@ -5090,16 +5183,7 @@ class ADKAgent:
             await event_queue.put(None)
         except _PendingCallNotRecordedError:
             # Logged where the write failed.
-            await event_queue.put(
-                RunErrorEvent(
-                    type=EventType.RUN_ERROR,
-                    message=(
-                        "Failed to save the open tool calls of this run, so "
-                        "their results could not be accepted."
-                    ),
-                    code="PENDING_TOOL_CALLS_ERROR",
-                )
-            )
+            await event_queue.put(_pending_calls_error_event())
             await event_queue.put(None)
         except Exception as e:
             logger.error(f"Background execution error: {e}", exc_info=True)
@@ -5193,6 +5277,7 @@ class ADKAgent:
         self._session_lookup_cache.clear()
         self._cache_checked_keys.clear()
         self._sessions_verified_locally.clear()
+        self._unsaved_turns.clear()
 
         # Stop session manager cleanup task
         await self._session_manager.stop_cleanup_task()

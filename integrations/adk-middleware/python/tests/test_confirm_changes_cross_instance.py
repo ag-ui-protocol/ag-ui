@@ -248,6 +248,7 @@ class TestFailedSessionRead:
                 lookup_errors += 1
                 assert llm_b.turn_count == 0
                 last = (await collect(agent_b, run_input(THREAD, "run-3", answered)))[-1]
+                assert last.type == EventType.RUN_FINISHED
             # An error of the ADK run itself comes after the decision was handed on.
             if last.type == EventType.RUN_FINISHED and not (
                 llm_b.turn_count == 1
