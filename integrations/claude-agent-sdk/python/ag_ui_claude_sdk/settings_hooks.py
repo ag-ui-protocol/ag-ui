@@ -123,8 +123,10 @@ def _find(options: Mapping[str, Any], tool_name: str) -> str | None:
     disabling = None if any("disableAllHooks" in document.values for document in documents) else _disabling(own)
     # The CLI drops a settings document with a value it finds invalid, and its
     # disableAllHooks with it. So other sources' hooks count as off only when
-    # the document holds nothing else that could be invalid.
-    if disabling is not None and set(disabling.values) <= {"$schema", "disableAllHooks"}:
+    # the document holds nothing else that could be invalid: at most a
+    # $schema, which the CLI takes when it is any text.
+    if (disabling is not None and set(disabling.values) <= {"$schema", "disableAllHooks"}
+            and isinstance(disabling.values.get("$schema", ""), str)):
         return None
     for document in [*documents, *own]:
         variables = document.values.get("env")
@@ -162,10 +164,15 @@ def _names_in(directory: Path) -> list[str]:
         raise _Unclear(f"{directory}, which could not be read ({type(error).__name__})") from error
 
 
+def _no_such_number(literal: str) -> Any:
+    raise ValueError(f"{literal} is not JSON")
+
+
 def _parsed(text: "bytes | str", where: str) -> _Settings:
     try:
         text = text.decode("utf-8-sig") if isinstance(text, bytes) else text
-        values = json.loads(text) if text.strip() else {}
+        # Python would take NaN and Infinity; the CLI rejects a document holding one.
+        values = json.loads(text, parse_constant=_no_such_number) if text.strip() else {}
     except (ValueError, RecursionError) as error:
         raise _Unclear(f"{where}, which could not be parsed as JSON") from error
     if not isinstance(values, dict):

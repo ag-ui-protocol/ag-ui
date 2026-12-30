@@ -314,7 +314,10 @@ A hook's matcher is read as the CLI reads it (its `if` is not considered). A sou
 cannot be read, or whose hooks are not in the documented form, counts as a match; a missing file does
 not. `disableAllHooks`, and the managed `allowManagedHooksOnly` and `strictPluginOnlyCustomization`,
 are followed where it is certain that the CLI follows them: outside managed settings,
-`disableAllHooks: true` covers the hooks of other sources only in a document that sets nothing else.
+`disableAllHooks: true` covers the hooks of other sources only in a document that sets nothing else
+but a `$schema` that is text. The CLI drops a settings file whose `$schema` is anything else, its
+`disableAllHooks` included. A document holding `NaN` or `Infinity`, which JSON does not have and the
+CLI rejects, counts as one that cannot be read.
 Not looked at: hooks in the frontmatter of skills, commands and subagents, server-managed settings
 the CLI has not saved yet, and settings that change during a run.
 

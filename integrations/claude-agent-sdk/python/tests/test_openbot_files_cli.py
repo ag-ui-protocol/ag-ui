@@ -421,6 +421,23 @@ async def test_a_settings_command_hook_that_denies_send_file_means_no_upload(tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("schema, dropped", [('"any text"', False), ("5", True), ("null", True), ("NaN", True)])
+async def test_the_bundled_cli_drops_a_settings_file_over_its_schema_and_path_goes_with_it(
+        tmp_path, monkeypatch, make_input, schema, dropped):
+    # The project file turns hooks off, unless the CLI drops it: then the user's hook runs.
+    (tmp_path / "claude").mkdir()
+    (tmp_path / "claude" / "settings.json").write_text(json.dumps(settings_hook(tmp_path, "deny")))
+    (tmp_path / "work" / ".claude").mkdir(parents=True)
+    (tmp_path / "work" / ".claude" / "settings.json").write_text(f'{{"$schema": {schema}, "disableAllHooks": true}}')
+    _, fake, server = await run_once(tmp_path, monkeypatch, make_input, setting_sources=["user", "project"])
+    denied = len(server.model_requests) > 1 and "The settings hook says deny." in json.dumps(
+        tool_results(server.model_requests[1])[FIRST]["content"])
+    assert denied is dropped
+    assert offers_path(server) is not dropped
+    assert len(fake.uploads) == (0 if dropped else 1)
+
+
+@pytest.mark.asyncio
 async def test_a_settings_command_hook_for_another_tool_leaves_send_file_its_path(tmp_path, monkeypatch, make_input):
     events, fake, server = await run_once(tmp_path, monkeypatch, make_input,
                                           settings=json.dumps(settings_hook(tmp_path, "deny", matcher="Bash|Write")))

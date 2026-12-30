@@ -229,6 +229,30 @@ def test_disable_all_hooks_that_may_not_hold_turns_path_off(why_off, tmp_path):
     assert why_off(setting_sources=["user"], settings=option) == "the `settings` option"
 
 
+@pytest.mark.parametrize("schema, off", [
+    ('"https://json.schemastore.org/claude-code-settings.json"', False), ('"any text"', False), ('""', False),
+    ("5", True), ("null", True), ("{}", True), ("1e999", True),
+    ("NaN", True), ("Infinity", True), ("-Infinity", True),
+])
+def test_disable_all_hooks_beside_a_schema_the_cli_rejects_turns_path_off(why_off, tmp_path, schema, off):
+    user = write(tmp_path / FILES["user"], hooked())
+    write(tmp_path / FILES["project"], f'{{"$schema": {schema}, "disableAllHooks": true}}')
+    reason = why_off(setting_sources=["user", "project"])
+    assert (reason is not None) is off
+    if schema in ("5", "null", "{}", "1e999"):
+        assert reason == str(user)
+
+
+@pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity"])
+def test_a_number_json_does_not_have_turns_path_off(why_off, tmp_path, managed, number):
+    # The CLI drops such a file, or does not start over it (managed settings, the `settings` option).
+    path = write(tmp_path / FILES["project"], f'{{"cleanupPeriodDays": {number}}}')
+    assert why_off(setting_sources=["project"]) == f"{path}, which could not be parsed as JSON"
+    assert "could not be parsed" in why_off(settings=f'{{"x": {number}}}')
+    write(managed / "managed-settings.json", f'{{"x": {number}, "disableAllHooks": true}}')
+    assert "could not be parsed" in why_off()
+
+
 # ── managed settings ──
 
 def test_managed_settings_files_count(why_off, managed):
