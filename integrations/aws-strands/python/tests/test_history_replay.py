@@ -180,7 +180,17 @@ class TestUnansweredToolTurns:
             content = [ImageInputContent(source=url)]
         else:
             content = _serialize_tool_result_data(image)
+        duplicate = InputContentUrlSource(
+            value="https://example.org/dup.png", mime_type="image/png"
+        )
         history = [
+            UserMessage(id="u0", content="pick"),
+            AssistantMessage(id="a0", tool_calls=[_tool_call("prev", "pick_image")]),
+            ToolMessage(id="t0", tool_call_id="prev", content="ok"),
+            ToolMessage(
+                id="dup", tool_call_id="prev", content=[ImageInputContent(source=duplicate)]
+            ),
+            AssistantMessage(id="done", content="done"),
             UserMessage(id="u1", content="pick"),
             AssistantMessage(id="a1", tool_calls=[_tool_call("x", "pick_image")]),
             AssistantMessage(id="a2", content="moving on"),
@@ -202,6 +212,128 @@ class TestUnansweredToolTurns:
         text_blocks = [b["text"] for b in sent[-1]["content"] if "text" in b]
         assert len(text_blocks) == 1
         assert "base64" not in text_blocks[0] and "iVBOR" not in text_blocks[0]
+
+    @pytest.mark.asyncio
+    async def test_late_frontend_image_reaches_model_once_marks_unavailable_when_slot_exhausted(
+        self, monkeypatch
+    ):
+        import io
+        from unittest.mock import Mock
+
+        import strands
+        from ag_ui.core import ImageInputContent, Tool
+        from ag_ui.core.types import InputContentUrlSource
+        from ag_ui_strands import StrandsAgent, StrandsAgentConfig, UrlFetchPolicy, utils
+        from tests.media_helpers import png_bytes
+        from tests.scripted_model import ScriptedModel, collect, run_input
+
+        raw = png_bytes()
+        opened = Mock(side_effect=lambda *args, **kwargs: io.BytesIO(raw))
+        monkeypatch.setattr(utils, "_validate_fetch_url", lambda *args, **kwargs: None)
+        monkeypatch.setattr(utils, "_open_url", opened)
+        image = {"image": {"format": "png", "source": {"bytes": raw}}}
+        first_url = InputContentUrlSource(value="https://example.org/first.png", mime_type="image/png")
+        late_url = InputContentUrlSource(value="https://example.org/late.png", mime_type="image/png")
+        history = [
+            UserMessage(id="u0", content="pick"),
+            AssistantMessage(id="a0", tool_calls=[_tool_call("prev", "pick_image")]),
+            ToolMessage(
+                id="t0", tool_call_id="prev", content=[ImageInputContent(source=first_url)]
+            ),
+            AssistantMessage(id="done", content="done"),
+            UserMessage(id="u1", content="pick"),
+            AssistantMessage(id="a1", tool_calls=[_tool_call("x", "pick_image")]),
+            AssistantMessage(id="a2", content="moving on"),
+            ToolMessage(
+                id="t1", tool_call_id="x", content=[ImageInputContent(source=late_url)]
+            ),
+            UserMessage(id="u2", content="describe it"),
+        ]
+        model = ScriptedModel(lambda *_: "ok")
+        adapter = StrandsAgent(
+            strands.Agent(model=model, callback_handler=None),
+            name="test",
+            config=StrandsAgentConfig(url_fetch_policy=UrlFetchPolicy(max_attachments=1)),
+        )
+        tool = Tool(name="pick_image", description="Pick an image", parameters={})
+        events = await collect(adapter, run_input(messages=history, tools=[tool]))
+        assert events[-1].type == EventType.RUN_FINISHED
+        assert opened.call_count == 1
+        dropped_events = [
+            e for e in events if e.type == EventType.CUSTOM and e.name == "MediaDropped"
+        ]
+        assert len(dropped_events) == 1
+        assert dropped_events[0].value["delivered"] == 1
+        assert len(dropped_events[0].value["dropped"]) == 1
+        [sent] = model.seen_messages
+        assert [
+            b
+            for r in _tool_results(sent)
+            for b in r["content"]
+            if "image" in b
+        ] == [image]
+        assert [b for b in sent[-1]["content"] if "image" in b] == []
+        final_text = "\n".join(b["text"] for b in sent[-1]["content"] if "text" in b)
+        assert "[media unavailable]" in final_text
+        assert "executed successfully with no return value" not in final_text
+
+    @pytest.mark.asyncio
+    async def test_late_frontend_empty_return_and_retried_id_controls(self, monkeypatch):
+        import io
+        from unittest.mock import Mock
+
+        import strands
+        from ag_ui.core import ImageInputContent, Tool
+        from ag_ui.core.types import InputContentUrlSource
+        from ag_ui_strands import StrandsAgent, StrandsAgentConfig, UrlFetchPolicy, utils
+        from tests.media_helpers import png_bytes
+        from tests.scripted_model import ScriptedModel, collect, run_input
+
+        raw = png_bytes()
+        opened = Mock(side_effect=lambda *args, **kwargs: io.BytesIO(raw))
+        monkeypatch.setattr(utils, "_validate_fetch_url", lambda *args, **kwargs: None)
+        monkeypatch.setattr(utils, "_open_url", opened)
+        image = {"image": {"format": "png", "source": {"bytes": raw}}}
+        dup_url = InputContentUrlSource(value="https://example.org/dup.png", mime_type="image/png")
+        retry_url = InputContentUrlSource(value="https://example.org/retry.png", mime_type="image/png")
+        history = [
+            UserMessage(id="u0", content="pick"),
+            AssistantMessage(id="a0", tool_calls=[_tool_call("prev", "pick_image")]),
+            ToolMessage(id="t0", tool_call_id="prev", content="ok"),
+            ToolMessage(
+                id="dup", tool_call_id="prev", content=[ImageInputContent(source=dup_url)]
+            ),
+            AssistantMessage(id="a_retry", tool_calls=[_tool_call("prev", "pick_image")]),
+            ToolMessage(
+                id="t_retry", tool_call_id="prev", content=[ImageInputContent(source=retry_url)]
+            ),
+            AssistantMessage(id="done", content="done"),
+            UserMessage(id="u1", content="clear"),
+            AssistantMessage(id="a1", tool_calls=[_tool_call("x", "pick_image")]),
+            AssistantMessage(id="a2", content="moving on"),
+            ToolMessage(id="t1", tool_call_id="x", content=""),
+            UserMessage(id="u2", content="what happened"),
+        ]
+        model = ScriptedModel(lambda *_: "ok")
+        adapter = StrandsAgent(
+            strands.Agent(model=model, callback_handler=None),
+            name="test",
+            config=StrandsAgentConfig(url_fetch_policy=UrlFetchPolicy(max_attachments=1)),
+        )
+        tool = Tool(name="pick_image", description="Pick an image", parameters={})
+        events = await collect(adapter, run_input(messages=history, tools=[tool]))
+        assert events[-1].type == EventType.RUN_FINISHED
+        assert opened.call_count == 1
+        [sent] = model.seen_messages
+        assert [
+            b
+            for r in _tool_results(sent)
+            for b in r["content"]
+            if "image" in b
+        ] == [image]
+        final_text = "\n".join(b["text"] for b in sent[-1]["content"] if "text" in b)
+        assert "executed successfully with no return value." in final_text
+        assert "[media unavailable]" not in final_text
 
     @pytest.mark.asyncio
     async def test_late_frontend_mixed_media_reports_recovered_delivery_in_media_dropped(self):
@@ -389,6 +521,26 @@ class TestUnansweredToolTurns:
         assert events[-1].type == EventType.RUN_ERROR
         assert events[-1].code == "STRANDS_ERROR"
         assert "x" in events[-1].message
+
+    @pytest.mark.parametrize("first, second", [
+        ('{"step":true}', '{"step":1}'),
+        ('{"steps":[{"ok":false}]}', '{"steps":[{"ok":0}]}'),
+    ])
+    def test_pending_id_rejects_distinct_json_types(self, first, second):
+        calls = [
+            ToolCall(id="x", function=FunctionCall(name="record_step", arguments=args))
+            for args in (first, second)
+        ]
+        with pytest.raises(ValueError, match="Conflicting tool calls.*'x'"):
+            _build_strands_history([AssistantMessage(id="a", tool_calls=calls)])
+
+    def test_pending_id_ignores_object_key_order(self):
+        calls = [
+            ToolCall(id="x", function=FunctionCall(name="record_step", arguments=args))
+            for args in ('{"a":1,"b":true}', '{"b":true,"a":1}')
+        ]
+        history = _build_strands_history([AssistantMessage(id="a", tool_calls=calls)])
+        assert _tool_use_ids(history) == ["x"]
 
     def test_repeated_paired_call_emits_single_tooluse_and_toolresult(self):
         history = _build_strands_history(

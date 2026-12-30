@@ -2884,6 +2884,7 @@ def _build_strands_history(
         out.append({"role": "user", "content": list(pending_tool_results)})
         pending_tool_results.clear()
 
+    answered_tool_use_ids: set[str] = set()
     for msg_idx, msg in enumerate(input_messages or []):
         role = getattr(msg, "role", None)
         if role == "tool":
@@ -2896,11 +2897,16 @@ def _build_strands_history(
                 )
                 if dropped_tool_result_ids is not None:
                     dropped_tool_result_ids.add(tool_call_id)
-                if unoffered_tool_result_ids is not None:
+                if (
+                    unoffered_tool_result_ids is not None
+                    and tool_call_id not in answered_tool_use_ids
+                ):
                     unoffered_tool_result_ids.add(tool_call_id)
                 if dropped_tool_result_indices is not None:
                     dropped_tool_result_indices.add(msg_idx)
                 continue
+            offered_tool_use_ids.remove(tool_call_id)
+            answered_tool_use_ids.add(tool_call_id)
             result_blocks = _tool_result_content_blocks(
                 msg.content,
                 url_fetch_policy,
@@ -3199,9 +3205,10 @@ def _normalize_tool_turns(
                 calls_by_id[tid] = block
             else:
                 prev_tu = existing["toolUse"]
-                if (prev_tu.get("name"), prev_tu.get("input")) != (
-                    tu.get("name"),
-                    tu.get("input"),
+                if (
+                    prev_tu.get("name") != tu.get("name")
+                    or json.dumps(prev_tu.get("input"), sort_keys=True)
+                    != json.dumps(tu.get("input"), sort_keys=True)
                 ) and tid not in conflicting_ids:
                     conflicting_ids.append(tid)
         merged_tooluse = list(calls_by_id.values())
@@ -7010,6 +7017,12 @@ class StrandsAgent:
                             _dropped_carry_media.extend(_msg_media_blocks)
                         else:
                             _text = "\n".join(_text_parts)
+                            _parts = getattr(_dropped_msg, "content", None)
+                            if not _text.strip() and isinstance(_parts, list) and any(
+                                getattr(part, "type", None) in ("image", "document", "audio", "video")
+                                for part in _parts
+                            ):
+                                _text = "[media unavailable]"
                         _dropped_carry_lines.append(
                             _continuation_result_line(
                                 _carried_name,
