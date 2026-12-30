@@ -2885,13 +2885,18 @@ def _build_strands_history(
         out.append({"role": "user", "content": list(pending_tool_results)})
         pending_tool_results.clear()
 
-    # Where each id was last answered. A call is open when that is not after it,
-    # so an answered id used again does not count as answered the second time.
-    last_answer_index = {
-        msg.tool_call_id: index
-        for index, msg in enumerate(input_messages or [])
-        if getattr(msg, "role", None) == "tool" and getattr(msg, "tool_call_id", None)
-    }
+    # Which result answers which call: the first one after it, before the id is
+    # used again. A call without one is open; a result without one is a repeat.
+    unanswered: Dict[str, int] = {}
+    answered_calls: set[tuple[int, str]] = set()
+    answer_indices: set[int] = set()
+    for index, msg in enumerate(input_messages or []):
+        for tc in getattr(msg, "tool_calls", None) or []:
+            unanswered[tc.id] = index
+        answered_id = getattr(msg, "tool_call_id", None)
+        if answered_id and answered_id in unanswered:
+            answered_calls.add((unanswered.pop(answered_id), answered_id))
+            answer_indices.add(index)
 
     for msg_index, msg in enumerate(input_messages or []):
         role = getattr(msg, "role", None)
@@ -2905,6 +2910,8 @@ def _build_strands_history(
                 )
                 if dropped_tool_result_ids is not None:
                     dropped_tool_result_ids.add(tool_call_id)
+                continue
+            if msg_index not in answer_indices:
                 continue
             pending_tool_results.append(
                 {
@@ -2965,7 +2972,7 @@ def _build_strands_history(
                 blocks.append({"text": text})
             raw_tool_calls = getattr(msg, "tool_calls", None) or []
             for tc in raw_tool_calls:
-                if last_answer_index.get(tc.id, -1) < msg_index:
+                if (msg_index, tc.id) not in answered_calls:
                     logger.warning(
                         "History replay dropped a tool call no replayed tool result "
                         "answers: tool_call_id=%s",
@@ -3086,10 +3093,11 @@ def _normalize_tool_turns(msgs):
             elif mk.get("role") == "user":
                 wedged.append(mk)
             else:
-                # A repeat of an id answered here would be left without a result.
+                # A repeat of an id still pending here would be left without a
+                # result.
                 calls = {
                     b["toolUse"]["toolUseId"] for b in mk["content"] if "toolUse" in b
-                } - seen_ids
+                } - (seen_ids - results_by_id.keys())
                 if calls:
                     wedged_ids |= calls
                     wedged.append(

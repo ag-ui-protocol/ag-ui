@@ -283,6 +283,66 @@ async def test_each_call_after_the_user_message_has_one_result(again, milk_resul
 
 
 @pytest.mark.asyncio
+async def test_a_reused_id_keeps_its_call_while_the_batch_is_pending():
+    adapter, model, added = _agent(_answer_through_bedrock)
+    history = [
+        QUESTION,
+        AssistantMessage(id="a1", tool_calls=[_call("a", "tea")]),
+        UserMessage(id="u2", content="more"),
+        AssistantMessage(id="a2", tool_calls=[_call("b", "milk"), _call("c", "sugar")]),
+        ToolMessage(id="t1", tool_call_id="b", content="added milk"),
+        ToolMessage(id="t2", tool_call_id="a", content="added tea"),
+        UserMessage(id="u3", content="bread too"),
+        AssistantMessage(id="a3", tool_calls=[_call("b", "bread")]),
+        ToolMessage(id="t3", tool_call_id="b", content="added bread"),
+        ToolMessage(id="t4", tool_call_id="c", content="added sugar"),
+    ]
+
+    events = await collect(adapter, run_input(messages=history))
+
+    _assert_finished(events)
+    assert added == []
+    sent = model.seen_messages[0]
+    turns = [
+        (
+            [block["toolUse"]["input"]["item"] for block in message["content"]],
+            [block["toolResult"]["content"][0]["text"] for block in sent[index + 1]["content"]],
+        )
+        for index, message in enumerate(sent)
+        if message["role"] == "assistant"
+    ]
+    assert turns == [
+        (["tea"], ["added tea"]),
+        (["milk", "sugar"], ["added milk", "added sugar"]),
+        (["bread"], ["added bread"]),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tail", "item"),
+    [
+        pytest.param(
+            [CALL, AssistantMessage(id="a3", tool_calls=[_call("c1", "bread")]), TEA],
+            "bread",
+            id="call-repeated",
+        ),
+        pytest.param([CALL, TEA, CANCEL, TEA], "tea", id="result-repeated"),
+    ],
+)
+async def test_a_repeated_id_leaves_one_call_with_one_result(tail, item):
+    adapter, model, added = _agent(_answer_through_bedrock)
+
+    events = await collect(adapter, run_input(messages=[QUESTION, *tail]))
+
+    _assert_finished(events)
+    assert added == []
+    sent = model.seen_messages[0]
+    assert _call_ids(sent, "toolUse") == _call_ids(sent, "toolResult") == ["c1"]
+    assert sent[1]["content"][0]["toolUse"]["input"] == {"item": item}
+
+
+@pytest.mark.asyncio
 async def test_a_partly_answered_batch_keeps_the_answered_call():
     adapter, model, added = _agent(lambda *_: "tea is there")
     history = [
