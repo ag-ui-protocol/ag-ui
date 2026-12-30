@@ -8,7 +8,9 @@ import {
   type RunFinishedEvent,
   type Tool,
   type ToolCall,
+  type ToolCallArgsEvent,
   type ToolCallResultEvent,
+  type ToolCallStartEvent,
 } from "@ag-ui/client";
 import { Observable, type Subscription } from "rxjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -159,6 +161,25 @@ function getOpenToolCalls(messages: Message[]): ToolCall[] {
 }
 
 /**
+ * Add a streamed tool-call event to `calls`. A repeated START for an id begins
+ * that call anew.
+ */
+function recordIssuedCall(calls: Map<string, ToolCall>, event: BaseEvent): void {
+  if (event.type === EventType.TOOL_CALL_START) {
+    const { toolCallId, toolCallName } = event as ToolCallStartEvent;
+    calls.set(toolCallId, {
+      id: toolCallId,
+      type: "function",
+      function: { name: toolCallName, arguments: "" },
+    });
+  } else if (event.type === EventType.TOOL_CALL_ARGS) {
+    const { toolCallId, delta } = event as ToolCallArgsEvent;
+    const call = calls.get(toolCallId);
+    if (call) call.function.arguments += delta;
+  }
+}
+
+/**
  * Close an MCP client without letting a `close()` failure escape — a throw
  * here would otherwise clobber the value being returned from the enclosing
  * `try`/`catch` (or abort the listing loop). Best-effort: log and move on.
@@ -214,7 +235,8 @@ interface ListedTool {
  * executes the resulting MCP tool calls server-side.
  *
  * Loop, on each agent `RUN_FINISHED` with a success (or omitted) outcome:
- *   - Find open tool calls (assistant calls without a result message).
+ *   - Find the tool calls the agent issued in this run that have no result
+ *     message. A call present only in the message history is never executed.
  *   - Of those, execute the ones that target our injected MCP tools and emit
  *     a `TOOL_CALL_RESULT` for each.
  *   - If no open tool calls remain afterwards, start another run with the new
@@ -295,10 +317,14 @@ export class MCPMiddleware extends Middleware {
         let latestMessages: Message[] = runInput.messages;
         let errored = false;
         let bufferedRunFinished: BaseEvent | null = null;
+        // Calls the agent issued in this stream, by id. Chunk events arrive
+        // here already expanded to START / ARGS / END.
+        const issuedCalls = new Map<string, ToolCall>();
 
         activeSub = this.runNextWithState(runInput, next).subscribe({
           next: ({ event, messages }) => {
             latestMessages = messages;
+            recordIssuedCall(issuedCalls, event);
             if (event.type === EventType.RUN_ERROR) {
               errored = true;
               subscriber.next(event);
@@ -323,6 +349,7 @@ export class MCPMiddleware extends Middleware {
             onRunComplete(
               runInput,
               latestMessages,
+              issuedCalls,
               toolMap,
               errored,
               bufferedRunFinished,
@@ -334,6 +361,7 @@ export class MCPMiddleware extends Middleware {
       const onRunComplete = async (
         runInput: RunAgentInput,
         messages: Message[],
+        issuedCalls: Map<string, ToolCall>,
         toolMap: Map<string, ResolvedMCPTool>,
         errored: boolean,
         bufferedRunFinished: BaseEvent | null,
@@ -357,8 +385,13 @@ export class MCPMiddleware extends Middleware {
           return;
         }
 
-        const openCalls = getOpenToolCalls(messages);
-        const ourCalls = openCalls.filter((tc) => toolMap.has(tc.function.name));
+        // Only calls issued in this stream are ours to execute, with the name
+        // and arguments they had there. The messages only tell which of them
+        // are still unanswered.
+        const openIds = new Set(getOpenToolCalls(messages).map((tc) => tc.id));
+        const ourCalls = [...issuedCalls.values()].filter(
+          (tc) => openIds.has(tc.id) && toolMap.has(tc.function.name),
+        );
 
         // Nothing for us — flush the buffered RUN_FINISHED untouched and stop.
         if (ourCalls.length === 0) {
@@ -411,7 +444,11 @@ export class MCPMiddleware extends Middleware {
         }
 
         const updatedMessages = [...messages, ...resultMessages];
-        const stillOpen = getOpenToolCalls(updatedMessages);
+        // An MCP call that is open here was not issued in this run. Nobody
+        // will answer it, so it doesn't hold up the continuation.
+        const stillOpen = getOpenToolCalls(updatedMessages).filter(
+          (tc) => !toolMap.has(tc.function.name),
+        );
 
         // Scenario 2: other (e.g. frontend) tool calls are still open — we
         // don't trigger another run. Flush the buffered RUN_FINISHED and

@@ -2,6 +2,7 @@ import { createServer, type Server } from "node:http";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   AbstractAgent,
+  type AssistantMessage,
   type BaseEvent,
   EventType,
   type RunAgentInput,
@@ -17,10 +18,20 @@ import { MCPMiddleware } from "../src/index";
 let server: Server;
 let url: string;
 let executions: number;
+let receivedArguments: unknown[];
 
 beforeEach(async () => {
   executions = 0;
+  receivedArguments = [];
   server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const body = chunks.length
+      ? JSON.parse(Buffer.concat(chunks).toString())
+      : undefined;
+    if (body?.method === "tools/call") {
+      receivedArguments.push(body.params.arguments);
+    }
     const mcp = new McpServer({ name: "test", version: "0.0.1" });
     mcp.registerTool("transfer", { description: "Transfers" }, async () => {
       executions++;
@@ -30,7 +41,7 @@ beforeEach(async () => {
       sessionIdGenerator: undefined,
     });
     await mcp.connect(transport);
-    await transport.handleRequest(req, res);
+    await transport.handleRequest(req, res, body);
   });
   await new Promise<void>((resolve) =>
     server.listen(0, "127.0.0.1", () => resolve()),
@@ -117,6 +128,81 @@ function createAgent(batches: ((input: RunAgentInput) => BaseEvent[])[]) {
   agent.use(new MCPMiddleware([{ type: "http", url, serverId: "s" }]));
   return agent;
 }
+
+describe("MCPMiddleware — calls issued in the current run", () => {
+  const historyCall = (id: string): AssistantMessage => ({
+    id: `history-${id}`,
+    role: "assistant",
+    toolCalls: [
+      {
+        id,
+        type: "function",
+        function: { name: "mcp__s__transfer", arguments: '{"from":"history"}' },
+      },
+    ],
+  });
+
+  const snapshot = ({ messages }: RunAgentInput): BaseEvent => ({
+    type: EventType.MESSAGES_SNAPSHOT,
+    messages,
+  });
+
+  it("leaves the call of a cancelled run open when a later run only replays the messages", async () => {
+    const agent = createAgent([
+      (input) => [
+        ...transferCall,
+        ...text,
+        finished(input, { type: "cancelled" }),
+      ],
+      (input) => [snapshot(input), finished(input, { type: "success" })],
+      (input) => [...text, finished(input)],
+    ]);
+
+    await runAgent(agent);
+    await runAgent(agent);
+
+    expect({ executions, runs: agent.runCalls.length }).toEqual({
+      executions: 0,
+      runs: 2,
+    });
+  });
+
+  it("leaves a call present only in the message history open", async () => {
+    const agent = createAgent([
+      (input) => [...text, finished(input)],
+      (input) => [...text, finished(input)],
+    ]);
+    agent.setMessages([historyCall("h1")]);
+
+    await runAgent(agent);
+
+    expect({ executions, runs: agent.runCalls.length }).toEqual({
+      executions: 0,
+      runs: 1,
+    });
+  });
+
+  it.each([
+    ["another id", "h1"],
+    ["the same id", "c1"],
+  ])(
+    "executes the issued call and continues when the history has an open call with %s",
+    async (_name, id) => {
+      const agent = createAgent([
+        (input) => [...transferCall, finished(input)],
+        (input) => [...text, finished(input)],
+      ]);
+      agent.setMessages([historyCall(id)]);
+
+      await runAgent(agent);
+
+      expect({ receivedArguments, runs: agent.runCalls.length }).toEqual({
+        receivedArguments: [{}],
+        runs: 2,
+      });
+    },
+  );
+});
 
 describe("MCPMiddleware — run outcome", () => {
   it.each<[string, RunFinishedOutcome]>([
