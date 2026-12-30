@@ -300,6 +300,12 @@ export class MCPMiddleware extends Middleware {
       let activeSub: Subscription | undefined;
       // Number of MCP tool-execution rounds performed so far in this run.
       let toolRounds = 0;
+      // The user's answers count for the interrupts known now, not for later
+      // ones, whichever way this run ends.
+      const approvedCalls = this.interruptedCalls.answer(
+        input.threadId,
+        input.resume,
+      );
 
       // Run the agent once; on completion decide whether to execute MCP tool
       // calls and loop. `toolMap` (exposed name -> origin) is built once and
@@ -416,12 +422,10 @@ export class MCPMiddleware extends Middleware {
         // arguments they were streamed with. The messages only tell which of
         // them are still unanswered. An approved call the agent issued again
         // counts once, as issued now.
-        const approvedCalls = this.interruptedCalls.take(
-          runInput.threadId,
-          runInput.resume,
-        );
         const ourCalls = [
-          ...approvedCalls.filter((tc) => !issuedCalls.has(tc.id)),
+          ...this.interruptedCalls
+            .take(approvedCalls)
+            .filter((tc) => !issuedCalls.has(tc.id)),
           ...issuedCalls.values(),
         ].filter(isOurs);
 

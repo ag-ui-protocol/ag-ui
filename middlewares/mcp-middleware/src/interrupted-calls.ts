@@ -13,6 +13,9 @@ interface InterruptedCall {
   call: ToolCall;
 }
 
+const keyOf = (threadId: string, call: ToolCall) =>
+  JSON.stringify([threadId, call.id]);
+
 /** The default approval: a payload object with `approved: true`. */
 const hasApprovedTrue: IsApproved = ({ payload }) =>
   typeof payload === "object" &&
@@ -33,16 +36,31 @@ export class InterruptedCalls {
    * Remember the calls the interrupts are about: the one an interrupt names
    * in `toolCallId`, or, for an interrupt that names none, every call no other
    * interrupt names.
+   *
+   * This replaces what the thread's earlier interrupts left, because interrupt
+   * ids are unique only within a run. An earlier call stays only if a new
+   * interrupt names it, and then waits for that interrupt's answer.
    */
-  remember(threadId: string, interrupts: Interrupt[], calls: ToolCall[]): void {
+  remember(threadId: string, interrupts: Interrupt[], issued: ToolCall[]): void {
+    const askedAgain: ToolCall[] = [];
+    for (const [key, { threadId: owner, call }] of this.entries) {
+      if (owner !== threadId) continue;
+      this.entries.delete(key);
+      if (
+        interrupts.some((i) => i.toolCallId === call.id) &&
+        !issued.some((tc) => tc.id === call.id)
+      ) {
+        askedAgain.push(call);
+      }
+    }
+
     const unbound = interrupts.filter((i) => i.toolCallId === undefined);
-    for (const call of calls) {
+    for (const call of [...askedAgain, ...issued]) {
       const bound = interrupts.filter((i) => i.toolCallId === call.id);
       const relevant = bound.length > 0 ? bound : unbound;
       if (relevant.length === 0) continue;
 
-      const key = JSON.stringify([threadId, call.id]);
-      this.entries.delete(key); // Re-inserting makes it the newest.
+      const key = keyOf(threadId, call);
       this.entries.set(key, { threadId, interrupts: relevant, call });
     }
     for (const key of this.entries.keys()) {
@@ -52,26 +70,41 @@ export class InterruptedCalls {
   }
 
   /**
-   * Remove the calls whose interrupts `resume` answers and return the approved
-   * ones. Removing them here lets each answer count only once.
+   * Apply the answers a run starts with. A declined call is forgotten at once,
+   * however the run ends. The approved ones are returned for `take`, and stay
+   * remembered so that a run that fails can be repeated.
    */
-  take(threadId: string, resume: ResumeEntry[] = []): ToolCall[] {
-    const approved: ToolCall[] = [];
+  answer(threadId: string, resume: ResumeEntry[] = []): InterruptedCall[] {
+    const approved: InterruptedCall[] = [];
     for (const [key, entry] of this.entries) {
       if (entry.threadId !== threadId) continue;
       const answered = entry.interrupts.map((interrupt) => ({
         interrupt,
         answers: resume.filter((r) => r.interruptId === interrupt.id),
       }));
-      if (answered.some(({ answers }) => answers.length === 0)) continue;
-
-      this.entries.delete(key);
-      const allApproved = answered.every(({ interrupt, answers }) =>
+      const noneDeclined = answered.every(({ interrupt, answers }) =>
         answers.every((answer) => this.approves(answer, interrupt)),
       );
-      if (allApproved) approved.push(entry.call);
+      if (!noneDeclined) {
+        this.entries.delete(key);
+      } else if (answered.every(({ answers }) => answers.length > 0)) {
+        approved.push(entry);
+      }
     }
     return approved;
+  }
+
+  /**
+   * Remove the approved calls and return those that were still remembered. A
+   * call another run took, or a later interrupt replaced, is left out.
+   */
+  take(approved: InterruptedCall[]): ToolCall[] {
+    return approved.flatMap((entry) => {
+      const key = keyOf(entry.threadId, entry.call);
+      if (this.entries.get(key) !== entry) return [];
+      this.entries.delete(key);
+      return [entry.call];
+    });
   }
 
   /** Anything but `true` from the callback, or a throw, is no approval. */

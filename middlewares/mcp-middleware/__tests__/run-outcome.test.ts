@@ -327,6 +327,123 @@ describe("MCPMiddleware — calls of an interrupted run", () => {
     });
   });
 
+  const laterCall = transferCall.map((event) => ({
+    ...event,
+    toolCallId: "c2",
+  }));
+  /** Another interrupt with the id of the first one, for the later call. */
+  const laterInterrupt: RunFinishedOutcome = {
+    type: "interrupt",
+    interrupts: [{ id: "i1", reason: "tool_call", toolCallId: "c2" }],
+  };
+  const answer = (
+    agent: ScriptedAgent,
+    approved: boolean,
+    { interruptId = "i1", status = "resolved" }: Partial<ResumeEntry> = {},
+  ) =>
+    runAgent(agent, {
+      resume: [{ interruptId, status, payload: { approved } }],
+    });
+  const answeredCalls = (agent: ScriptedAgent) =>
+    agent.messages.flatMap((m) => (m.role === "tool" ? [m.toolCallId] : []));
+
+  it.each(["cancelled", "resolved"] as const)(
+    "keeps a declined call closed when the next interrupt reuses its ID (%s)",
+    async (status) => {
+      const agent = createAgent([
+        (input) => [...transferCall, finished(input, interrupt)],
+        (input) => [...laterCall, finished(input, laterInterrupt)],
+        (input) => [finished(input)],
+        (input) => [...text, finished(input)],
+      ]);
+
+      await runAgent(agent);
+      await answer(agent, false, { status });
+      expect(executions).toBe(0);
+      await answer(agent, true);
+
+      expect({ executions, answered: answeredCalls(agent) }).toEqual({
+        executions: 1,
+        answered: ["c2"],
+      });
+    },
+  );
+
+  it("waits for a second approval of the same call without a new START", async () => {
+    const agent = createAgent([
+      (input) => [...transferCall, finished(input, interrupt)],
+      (input) => [
+        finished(input, {
+          type: "interrupt",
+          interrupts: [{ id: "i2", reason: "tool_call", toolCallId: "c1" }],
+        }),
+      ],
+      (input) => [finished(input)],
+      (input) => [...text, finished(input)],
+    ]);
+
+    await runAgent(agent);
+    await answer(agent, true);
+    expect(executions).toBe(0);
+    await answer(agent, true, { interruptId: "i2" });
+
+    expect({ executions, runs: agent.runCalls.length }).toEqual({
+      executions: 1,
+      runs: 4,
+    });
+  });
+
+  const runError: BaseEvent = { type: EventType.RUN_ERROR, message: "failed" };
+
+  it.each<[string, (input: RunAgentInput) => BaseEvent[]]>([
+    ["ends in an error", () => [runError]],
+    ["is cancelled", (input) => [finished(input, { type: "cancelled" })]],
+    ["is cut off", () => []],
+  ])(
+    "executes only the later call when the resumed run %s and the next interrupt reuses the ID",
+    async (_name, ending) => {
+      const agent = createAgent([
+        (input) => [...transferCall, finished(input, interrupt)],
+        ending,
+        (input) => [...laterCall, finished(input, laterInterrupt)],
+        (input) => [finished(input)],
+        (input) => [...text, finished(input)],
+      ]);
+
+      await runAgent(agent);
+      await answer(agent, true);
+      await answer(agent, true); // Repeated; ends in the next interrupt.
+      expect(executions).toBe(0);
+      await answer(agent, true);
+
+      expect({ executions, answered: answeredCalls(agent) }).toEqual({
+        executions: 1,
+        answered: ["c2"],
+      });
+    },
+  );
+
+  it.each([
+    ["executes the call once when an approval", true, 1],
+    ["leaves the call open when a decline", false, 0],
+  ])(
+    "%s is followed by an error and then an approval",
+    async (_name, approved, expected) => {
+      const agent = createAgent([
+        (input) => [...transferCall, finished(input, interrupt)],
+        () => [runError],
+        (input) => [finished(input)],
+        (input) => [...text, finished(input)],
+      ]);
+
+      await runAgent(agent);
+      await answer(agent, approved);
+      await answer(agent, true);
+
+      expect(executions).toBe(expected);
+    },
+  );
+
   it("executes the call once when the same answer arrives twice in parallel", async () => {
     const middleware = createMiddleware();
     const thread = await interruptedThread(middleware);
