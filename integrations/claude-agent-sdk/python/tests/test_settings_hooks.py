@@ -311,6 +311,32 @@ def test_saved_server_managed_settings_count(why_off, config):
     assert why_off() == str(path)
 
 
+@pytest.mark.parametrize("given", ["saved", "extra-argument"])
+@pytest.mark.parametrize("lock", [
+    {"disableAllHooks": True}, {"allowManagedHooksOnly": True}, {"strictPluginOnlyCustomization": True},
+    {"strictPluginOnlyCustomization": ["hooks"]},
+])
+def test_a_lock_in_managed_settings_the_cli_may_not_apply_turns_no_hook_off(why_off, managed, config, lock, given):
+    options: dict = {"setting_sources": ["user"]}
+    if given == "saved":
+        write(config / "remote-settings.json", lock)
+    else:
+        options["extra_args"] = {"managed-settings": json.dumps(lock)}
+    assert why_off(settings=json.dumps(hooked()), **options) == "the `settings` option"
+    path = write(config / KINDS["command"], definition())
+    assert why_off(**options) == str(path)
+    # Hooks the run's own settings turn off are off either way.
+    assert why_off(settings=json.dumps(OFF), **options) is None
+    # Nor does it hide another managed document's hooks.
+    base = write(managed / "managed-settings.json", hooked())
+    assert why_off(settings=json.dumps(OFF), **options) == str(base)
+
+
+def test_managed_settings_that_keep_hooks_on_outrank_the_runs_own(why_off, managed):
+    write(managed / "managed-settings.json", {"disableAllHooks": False})
+    assert why_off(settings=json.dumps(hooked(**OFF))) == "the `settings` option"
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS managed preferences")
 def test_macos_managed_preferences_count(why_off, tmp_path, monkeypatch):
     monkeypatch.setattr(settings_hooks, "_MANAGED_PREFERENCES", tmp_path)

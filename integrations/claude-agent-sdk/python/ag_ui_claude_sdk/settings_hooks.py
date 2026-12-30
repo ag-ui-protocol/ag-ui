@@ -8,7 +8,8 @@ the CLI (checked against 2.1.350) reads for the run:
 - the user, project and local settings files ``setting_sources`` loads;
 - the ``settings`` option, a file or inline JSON;
 - managed settings: the system directory's files, macOS managed preferences,
-  the Windows registry, and the CLI's saved copy of server-managed settings;
+  the Windows registry, the CLI's saved copy of server-managed settings, and
+  the ``managed-settings`` extra argument;
 - plugins: given in ``plugins``, listed in ``CLAUDE_CODE_PLUGIN_DIRS``, kept in
   the user's or the project's skills directory, or enabled in any of the
   settings above;
@@ -27,7 +28,7 @@ import re
 import stat
 import sys
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +67,11 @@ def _system_settings_dir() -> Path:
 class _Settings:
     where: str
     values: dict
+    #: Whether the CLI is sure to apply it, once it is there. The saved copy of
+    #: server-managed settings is not used with an API key or another endpoint,
+    #: say, and settings the host passes as managed ones yield to an
+    #: administrator's.
+    in_force: bool = True
 
 
 def matcher_covers(matcher: Any, tool_name: str) -> bool:
@@ -113,7 +119,7 @@ def _find(options: Mapping[str, Any], tool_name: str) -> str | None:
     config = cwd / (env.get("CLAUDE_CONFIG_DIR") or home / ".claude")
     sources = _file_sources(options, extra)
 
-    managed = _managed_sources(config)
+    managed = _managed_sources(config, extra)
     documents = [document for source in managed for document in source]
     for document in documents:
         if document.values.get("policyHelper") is not None:
@@ -121,8 +127,9 @@ def _find(options: Mapping[str, Any], tool_name: str) -> str | None:
 
     def managed_value(key: str) -> Any:
         # With several managed sources the CLI may take the key from another
-        # one than the adapter would, so then no key is taken to turn hooks off.
-        return _last_value(managed[0], key) if len(managed) == 1 else None
+        # one than the adapter would, and it may not apply one that is not
+        # sure to be in force. Then no key is taken to turn hooks off.
+        return _last_value(managed[0], key) if len(managed) == 1 and managed[0][0].in_force else None
 
     if managed_value("disableAllHooks") is True:
         return None
@@ -132,7 +139,8 @@ def _find(options: Mapping[str, Any], tool_name: str) -> str | None:
         return found
 
     own = [*_file_settings(sources, config, cwd, env), *_option_settings(options, extra, cwd)]
-    disabling = None if any("disableAllHooks" in document.values for document in documents) else _disabling(own)
+    # A managed value outranks the others'. When it turns hooks off as well, they are off either way.
+    disabling = None if any(document.values.get("disableAllHooks", True) is not True for document in documents) else _disabling(own)
     # The CLI drops a settings document with a value it finds invalid, and its
     # disableAllHooks with it. So other sources' hooks count as off only when
     # the document holds nothing else that could be invalid: at most a
@@ -284,14 +292,17 @@ def _added_settings(directories: list[Path]) -> Iterator[_Settings]:
             yield from _document(directory / ".claude" / name)
 
 
-def _managed_sources(config: Path) -> list[list[_Settings]]:
+def _managed_sources(config: Path, extra: Mapping[str, Any]) -> list[list[_Settings]]:
     """The managed settings on this machine, by source; a source setting nothing is left out."""
     system = _system_settings_dir()
     drop_ins = system / "managed-settings.d"
     files = [system / "managed-settings.json",
              *(drop_ins / name for name in _names_in(drop_ins) if name.endswith(".json"))]
-    sources = [[document for path in files for document in _document(path)],
-               list(_document(config / "remote-settings.json")), *_managed_by_os()]
+    given = str(extra.get("managed-settings") or "").strip()
+    unsure = [list(_document(config / "remote-settings.json")),
+              [_parsed(given, "the `managed-settings` extra argument")] if given else []]
+    sources = [[document for path in files for document in _document(path)], *_managed_by_os(),
+               *([replace(document, in_force=False) for document in source] for source in unsure)]
     return [source for source in sources if any(document.values for document in source)]
 
 

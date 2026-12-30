@@ -309,8 +309,8 @@ once, before it starts, in:
 - the `settings` option, a file or inline JSON;
 - managed settings: `managed-settings.json` and `managed-settings.d/*.json` in the system directory
   (`/Library/Application Support/ClaudeCode`, `/etc/claude-code` or `C:\Program Files\ClaudeCode`),
-  macOS managed preferences, the Windows registry policy, and the CLI's saved copy of server-managed
-  settings;
+  macOS managed preferences, the Windows registry policy, the CLI's saved copy of server-managed
+  settings (`remote-settings.json`), and the `managed-settings` extra argument;
 - plugins: those in `plugins`, `CLAUDE_CODE_PLUGIN_DIRS` and the user's and the project's skills
   directories are read, with their skills. A marketplace plugin enabled in any of these settings
   counts without its hooks being looked up, as does one whose hooks are code;
@@ -333,7 +333,9 @@ there. `disableAllHooks`, and the managed `allowManagedHooksOnly` and `strictPlu
 are followed where it is certain that the CLI follows them: outside managed settings,
 `disableAllHooks: true` covers the hooks of other sources only in a document that sets nothing else
 but a `$schema` that is text. The CLI drops a settings file whose `$schema` is anything else, its
-`disableAllHooks` included. A document holding `NaN` or `Infinity`, which JSON does not have and the
+`disableAllHooks` included. The saved copy of server-managed settings and the `managed-settings` extra
+argument turn no hooks off, as the CLI may not apply them (it does not apply the saved copy with an API
+key and an endpoint of your own, for example); the hooks they hold count. A document holding `NaN` or `Infinity`, which JSON does not have and the
 CLI rejects, counts as one that cannot be read.
 
 A skill, command or subagent without a `hooks` field keeps `path`, even when the rest of its

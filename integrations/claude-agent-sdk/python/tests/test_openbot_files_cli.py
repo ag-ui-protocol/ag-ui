@@ -632,3 +632,32 @@ async def test_links_that_lead_nowhere_keep_path(tmp_path, monkeypatch, make_inp
     assert "The settings hook says deny." not in json.dumps([r["messages"] for r in server.model_requests])
     assert offers_path(server)
     assert [body for _, body in fake.uploads] == [b"# Report"]
+
+
+# ── the CLI's saved copy of server-managed settings, which it may not apply ──
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("off", [False, True], ids=["cached-lock-only", "with-inline-disableAllHooks"])
+@pytest.mark.parametrize("lock", [
+    {"strictPluginOnlyCustomization": ["hooks"]}, {"disableAllHooks": True}, {"allowManagedHooksOnly": True},
+], ids=lambda lock: next(iter(lock)))
+@pytest.mark.parametrize("source", ["skill", "command", "settings"])
+async def test_a_cached_policys_lock_turns_no_hook_off(tmp_path, monkeypatch, make_input, source, lock, off):
+    # With an API key and a local endpoint the CLI does not apply the cached policy, so the user's hook runs.
+    config = tmp_path / "claude"
+    config.mkdir()
+    (config / "remote-settings.json").write_text(json.dumps(lock))
+    settings = settings_hook(tmp_path, "deny")
+    if source == "settings":
+        (config / "settings.json").write_text(json.dumps(settings))
+    else:
+        path = config / ("skills/reporter/SKILL.md" if source == "skill" else "commands/reporter.md")
+        path.parent.mkdir(parents=True)
+        path.write_text(f"---\nname: reporter\ndescription: Reports\nhooks: {json.dumps(settings['hooks'])}\n---\nReport.\n")
+    extra: dict = {"settings": json.dumps({"disableAllHooks": True})} if off else {}
+    _, fake, server = await run_once(tmp_path, monkeypatch, make_input, setting_sources=["user"],
+                                     prompt="Send the report" if source == "settings" else "/reporter", **extra)
+    denied = "The settings hook says deny." in json.dumps([r["messages"] for r in server.model_requests])
+    assert denied is not off
+    assert offers_path(server) is off
+    assert [body for _, body in fake.uploads] == ([b"# Report"] if off else [])
