@@ -20,7 +20,9 @@ import {
   createMCPToolWithUI,
   createRunFinishedEvent,
   createRunStartedEvent,
+  createToolCallArgsEvent,
   createToolCallEndEvent,
+  createToolCallResultEvent,
   createToolCallStartEvent,
 } from "./test-utils";
 
@@ -263,5 +265,174 @@ describe("MCPAppsMiddleware — issued calls without streamed arguments", () => 
       executedArguments: [{}],
       runs: 2,
     });
+  });
+});
+
+describe("MCPAppsMiddleware — several runs in one stream", () => {
+  const cancelled: RunFinishedOutcome = { type: "cancelled" };
+  const interrupted: RunFinishedOutcome = {
+    type: "interrupt",
+    interrupts: [{ id: "approval", reason: "approval required" }],
+  };
+
+  /** Issue `c1`, without an ARGS event when `args` is omitted. */
+  const issue = (args?: string, name = "create_view"): BaseEvent[] => [
+    createToolCallStartEvent("c1", name),
+    ...(args === undefined ? [] : [createToolCallArgsEvent("c1", args)]),
+    createToolCallEndEvent("c1"),
+  ];
+
+  /** Play all runs in the first stream; a continuation finishes without calls. */
+  async function play(
+    ...runs: { events: BaseEvent[]; outcome?: RunFinishedOutcome }[]
+  ) {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const agent = createAgent((input, turn) =>
+      turn > 0
+        ? emptyTurn(input)
+        : runs.flatMap(({ events, outcome }, index) => {
+            const runId = index === 0 ? input.runId : `${input.runId}-${index}`;
+            return [
+              createRunStartedEvent(runId, input.threadId),
+              ...events,
+              { ...createRunFinishedEvent(runId, input.threadId), outcome },
+            ];
+          }),
+    );
+    await agent.runAgent();
+    return {
+      executedArguments,
+      streams: agent.runCalls.length,
+      openCallWarnings: warn.mock.calls.filter(([message]) =>
+        String(message).includes("is left open"),
+      ).length,
+    };
+  }
+
+  const first = issue('{"from":"first"}');
+
+  it.each([
+    ["an interrupted", interrupted],
+    ["a cancelled", cancelled],
+  ])(
+    "leaves the call of %s run open when a later run succeeds",
+    async (_name, outcome) => {
+      expect(await play({ events: first, outcome }, { events: [] })).toEqual({
+        executedArguments: [],
+        streams: 1,
+        openCallWarnings: 0,
+      });
+    },
+  );
+
+  it.each([
+    [
+      "after an interrupted run",
+      [{ events: first, outcome: interrupted }, { events: issue() }],
+    ],
+    ["after a successful run", [{ events: first }, { events: issue() }]],
+    ["inside one run", [{ events: [...first, ...issue()] }]],
+    [
+      "under another tool name",
+      [{ events: issue(undefined, "ask_user") }, { events: issue() }],
+    ],
+    [
+      "under another tool name after an interrupted run",
+      [
+        { events: issue(undefined, "ask_user"), outcome: interrupted },
+        { events: issue() },
+      ],
+    ],
+  ])(
+    "leaves a call started again without its arguments open: %s",
+    async (_name, runs) => {
+      expect(await play(...runs)).toEqual({
+        executedArguments: [],
+        streams: 1,
+        openCallWarnings: 1,
+      });
+    },
+  );
+
+  it.each([
+    ["an interrupted", interrupted],
+    ["a successful", undefined],
+  ])(
+    "executes a call issued again after %s run once, with its new arguments",
+    async (_name, outcome) => {
+      expect(
+        await play(
+          { events: first, outcome },
+          { events: issue('{"from":"second"}') },
+        ),
+      ).toEqual({
+        executedArguments: [{ from: "second" }],
+        streams: 2,
+        openCallWarnings: 0,
+      });
+    },
+  );
+
+  it("executes the open call of an earlier successful run", async () => {
+    expect(await play({ events: first }, { events: [] })).toEqual({
+      executedArguments: [{ from: "first" }],
+      streams: 2,
+      openCallWarnings: 0,
+    });
+  });
+
+  it("keeps the open call of a successful run when a later run is interrupted", async () => {
+    expect(
+      await play(
+        { events: first },
+        { events: [], outcome: interrupted },
+        { events: [] },
+      ),
+    ).toEqual({
+      executedArguments: [{ from: "first" }],
+      streams: 2,
+      openCallWarnings: 0,
+    });
+  });
+
+  it("does not execute a call the agent answered when a snapshot omits the result", async () => {
+    const events = [
+      ...first,
+      createToolCallResultEvent("c1", "done by the agent"),
+      { type: EventType.MESSAGES_SNAPSHOT, messages: [historyCall("c1")] },
+    ];
+    expect(await play({ events })).toEqual({
+      executedArguments: [],
+      streams: 1,
+      openCallWarnings: 0,
+    });
+  });
+
+  it("remembers the calls of the previous run in a continuation", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const agent = createAgent((input, turn) => {
+      const [started, finished] = emptyTurn(input);
+      if (turn > 0) return [started, ...issue(), finished];
+      return [
+        started,
+        ...first,
+        { ...finished, outcome: interrupted },
+        createRunStartedEvent("later-run", input.threadId),
+        { type: EventType.MESSAGES_SNAPSHOT, messages: [] },
+        ...toolTurn(input, "create_view", "c2", '{"from":"later"}').slice(
+          1,
+          -1,
+        ),
+        createRunFinishedEvent("later-run", input.threadId),
+      ];
+    });
+
+    await agent.runAgent();
+
+    expect({ executedArguments, streams: agent.runCalls.length }).toEqual({
+      executedArguments: [{ from: "later" }],
+      streams: 2,
+    });
+    expect(warn).toHaveBeenCalledTimes(1);
   });
 });

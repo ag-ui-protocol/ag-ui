@@ -237,38 +237,84 @@ function convertMCPToolToAGUITool(mcpTool: {
   return tool;
 }
 
-/**
- * Add a streamed tool-call event to `calls`. A repeated START for an id begins
- * that call anew.
- */
-function recordIssuedCall(
-  calls: Map<string, ToolCall>,
-  event: BaseEvent,
-): void {
-  if (event.type === EventType.TOOL_CALL_START) {
-    const { toolCallId, toolCallName } = event as ToolCallStartEvent;
-    calls.set(toolCallId, {
-      id: toolCallId,
-      type: "function",
-      function: { name: toolCallName, arguments: "" },
-    });
-  } else if (event.type === EventType.TOOL_CALL_ARGS) {
-    const { toolCallId, delta } = event as ToolCallArgsEvent;
-    const call = calls.get(toolCallId);
-    if (call) call.function.arguments += delta;
-  }
+/** Whether serialized tool-call arguments are something other than "" or {}. */
+function hasArguments(serialized: string): boolean {
+  return !["", "{}"].includes(serialized.replace(/\s/g, ""));
 }
 
-/** Ids of the calls that `messages` hold with arguments other than "" or {}. */
+/** Ids of the calls that `messages` hold with arguments. */
 function getCallIdsWithArguments(messages: Message[]): Set<string> {
   const ids = new Set<string>();
   for (const message of messages) {
     if (message.role !== "assistant") continue;
     for (const { id, function: fn } of message.toolCalls ?? []) {
-      if (!["", "{}"].includes(fn.arguments.replace(/\s/g, ""))) ids.add(id);
+      if (hasArguments(fn.arguments)) ids.add(id);
     }
   }
   return ids;
+}
+
+/**
+ * Tracks the calls an agent issues in one stream, which can carry several runs.
+ * Chunk events arrive here already expanded to START / ARGS / END.
+ */
+class IssuedCalls {
+  /** Calls that may be executed when the stream ends, by id. */
+  private readonly executable = new Map<string, ToolCall>();
+  private readonly currentRunIds = new Set<string>();
+  private readonly idsNeedingArguments: Set<string>;
+
+  /**
+   * @param messages The messages the stream started with.
+   * @param seen The latest call per id, shared by a stream and its continuations.
+   */
+  constructor(
+    messages: Message[],
+    private readonly seen: Map<string, ToolCall>,
+  ) {
+    this.idsNeedingArguments = getCallIdsWithArguments(messages);
+  }
+
+  record(event: BaseEvent): void {
+    if (event.type === EventType.TOOL_CALL_START) {
+      const { toolCallId: id, toolCallName: name } =
+        event as ToolCallStartEvent;
+      const earlier = this.seen.get(id)?.function;
+      if (earlier && (earlier.name !== name || hasArguments(earlier.arguments)))
+        this.idsNeedingArguments.add(id);
+      // A repeated START begins the call anew.
+      const call: ToolCall = {
+        id,
+        type: "function",
+        function: { name, arguments: "" },
+      };
+      this.seen.set(id, call);
+      this.executable.set(id, call);
+      this.currentRunIds.add(id);
+    } else if (event.type === EventType.TOOL_CALL_ARGS) {
+      const { toolCallId, delta } = event as ToolCallArgsEvent;
+      const call = this.executable.get(toolCallId);
+      if (call) call.function.arguments += delta;
+    } else if (event.type === EventType.TOOL_CALL_RESULT) {
+      // The agent answered the call itself.
+      this.executable.delete((event as ToolCallResultEvent).toolCallId);
+    } else if (event.type === EventType.RUN_FINISHED) {
+      const { outcome } = event as RunFinishedEvent;
+      if (outcome && outcome.type !== "success") {
+        for (const id of this.currentRunIds) this.executable.delete(id);
+      }
+      this.currentRunIds.clear();
+    }
+  }
+
+  values(): ToolCall[] {
+    return [...this.executable.values()];
+  }
+
+  /** Whether a call was issued again without the arguments it had before. */
+  lacksArguments({ id, function: fn }: ToolCall): boolean {
+    return fn.arguments === "" && this.idsNeedingArguments.has(id);
+  }
 }
 
 /**
@@ -346,7 +392,7 @@ export class MCPAppsMiddleware extends Middleware {
         return this.processStream(
           this.runNextWithState(enhancedInput, next),
           toolsMap,
-          { input: enhancedInput, next, rounds: 0 },
+          { input: enhancedInput, next, rounds: 0, seenCalls: new Map() },
         );
       }),
     );
@@ -523,17 +569,16 @@ export class MCPAppsMiddleware extends Middleware {
       input: RunAgentInput;
       next: AbstractAgent;
       rounds: number;
+      seenCalls: Map<string, ToolCall>;
     },
   ): Observable<BaseEvent> {
     return new Observable<BaseEvent>((subscriber) => {
       let heldRunFinished: EventWithState | null = null;
       let isProcessing = false;
       let errored = false;
-      // Calls the agent issued in this stream, by id. Chunk events arrive here
-      // already expanded to START / ARGS / END.
-      const issuedCalls = new Map<string, ToolCall>();
-      const startedWithArguments = getCallIdsWithArguments(
+      const issuedCalls = new IssuedCalls(
         continuation?.input.messages ?? [],
+        continuation?.seenCalls ?? new Map(),
       );
       const subscriptions = new Subscription();
 
@@ -541,7 +586,7 @@ export class MCPAppsMiddleware extends Middleware {
         next: (eventWithState) => {
           const event = eventWithState.event;
           if (event.type === EventType.RUN_ERROR) errored = true;
-          recordIssuedCall(issuedCalls, event);
+          issuedCalls.record(event);
 
           // If we have a held RunFinished and a new event comes, flush it first
           if (heldRunFinished) {
@@ -586,31 +631,23 @@ export class MCPAppsMiddleware extends Middleware {
                   (tc) => tc.id,
                 ),
               );
-              // A call issued again without arguments, while the run started
-              // with arguments for it, stays open: arguments are never taken
-              // from the history, and {} is not what the agent asked for.
+              // A call issued again without the arguments it had before stays
+              // open: they are never taken from the history or an earlier run,
+              // and {} is not what the agent asked for.
               const withheldIds = new Set<string>();
-              const pendingMCPToolCalls = [...issuedCalls.values()].filter(
-                (tc) => {
-                  if (
-                    !pendingIds.has(tc.id) ||
-                    !toolsMap.has(tc.function.name)
-                  ) {
-                    return false;
-                  }
-                  if (
-                    tc.function.arguments === "" &&
-                    startedWithArguments.has(tc.id)
-                  ) {
-                    withheldIds.add(tc.id);
-                    console.warn(
-                      `MCP tool call ${tc.function.name} (${tc.id}) was issued again without its arguments and is left open`,
-                    );
-                    return false;
-                  }
-                  return true;
-                },
-              );
+              const pendingMCPToolCalls = issuedCalls.values().filter((tc) => {
+                if (!pendingIds.has(tc.id) || !toolsMap.has(tc.function.name)) {
+                  return false;
+                }
+                if (issuedCalls.lacksArguments(tc)) {
+                  withheldIds.add(tc.id);
+                  console.warn(
+                    `MCP tool call ${tc.function.name} (${tc.id}) was issued again without its arguments and is left open`,
+                  );
+                  return false;
+                }
+                return true;
+              });
 
               // Bound all middleware-owned tool chains, including UI tools.
               if (
