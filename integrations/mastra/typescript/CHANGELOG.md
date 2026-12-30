@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `MastraAgent.clone()` now returns an instance of the subclass instead of a base `MastraAgent`, so a subclass's `run()` override applies to clones too. `clone()` carries over the alias, headers and middlewares; subclasses whose constructor takes extra arguments override `constructClone()` to supply them.
+- Subclasses can override `constructClone(config)` to preserve their `run()` behavior and supply any required constructor arguments. By default, `clone()` still creates a base `MastraAgent`. It copies the public alias, headers and middleware list onto the fresh instance.
 - `getCapabilities()` now declares the adapter package version as `identity.metadata.adapterVersion`, so a host can tell which bridge release an app runs.
 
 ## 2.1.1 — 2026-12-08
