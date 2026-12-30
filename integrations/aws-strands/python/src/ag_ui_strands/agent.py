@@ -6713,6 +6713,36 @@ class StrandsAgent:
                             "delivered": _replayed_tool_media_count(native_history),
                         },
                     )
+                # A request that ends on an open call leaves the model nothing
+                # to answer once the call is left out, unless a user turn is now
+                # last. Several models refuse a conversation that ends on the
+                # assistant, so the run finishes here without calling one.
+                last_turn = next(
+                    (
+                        msg
+                        for msg in reversed(input_data.messages or [])
+                        if msg.role in ("user", "assistant", "tool")
+                    ),
+                    None,
+                )
+                if (
+                    not dropped_replay_result_ids
+                    and getattr(last_turn, "tool_calls", None)
+                    and (not native_history or native_history[-1]["role"] == "assistant")
+                ):
+                    logger.warning(
+                        "The history ends on a tool call without a result and no "
+                        "user turn is left to answer; finishing the run without "
+                        "calling the model: thread_id=%s",
+                        input_data.thread_id,
+                    )
+                    yield RunFinishedEvent(
+                        type=EventType.RUN_FINISHED,
+                        thread_id=input_data.thread_id,
+                        run_id=input_data.run_id,
+                        outcome=RunFinishedSuccessOutcome(type="success"),
+                    )
+                    return
             if replay_history and dropped_replay_result_ids:
                 # The rebuilt history has no home for those results, so replaying
                 # it would hand the model a turn the client's answer is missing

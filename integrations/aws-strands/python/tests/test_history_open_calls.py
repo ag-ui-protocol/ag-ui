@@ -64,15 +64,18 @@ QUESTION = UserMessage(id="u1", content="what is on the list?")
     [
         pytest.param([AssistantMessage(id="a1", tool_calls=[_call("c1", "tea")])], id="last"),
         pytest.param(
-            [AssistantMessage(id="a1", content="one moment", tool_calls=[_call("c1", "tea")])],
-            id="last-with-text",
-        ),
-        pytest.param(
             [
                 AssistantMessage(id="a1", tool_calls=[_call("c1", "tea")]),
                 UserMessage(id="u2", content="never mind"),
             ],
             id="before-a-user-message",
+        ),
+        pytest.param(
+            [
+                AssistantMessage(id="a1", content="one moment", tool_calls=[_call("c1", "tea")]),
+                UserMessage(id="u2", content="never mind"),
+            ],
+            id="with-text-before-a-user-message",
         ),
         pytest.param([AssistantMessage(id="a1", tool_calls=[_call("", "tea")])], id="without-id"),
         pytest.param(
@@ -103,6 +106,40 @@ async def test_an_open_call_in_the_history_does_not_run(tail):
         for block in message["content"]
         if "text" in block
     ] == users
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "history",
+    [
+        pytest.param(
+            [
+                QUESTION,
+                AssistantMessage(id="a1", content="one moment", tool_calls=[_call("c1", "tea")]),
+            ],
+            id="with-text",
+        ),
+        pytest.param(
+            [
+                QUESTION,
+                AssistantMessage(id="a1", content="the list is empty"),
+                AssistantMessage(id="a2", tool_calls=[_call("c1", "tea")]),
+            ],
+            id="after-assistant-text",
+        ),
+        pytest.param([AssistantMessage(id="a1", tool_calls=[_call("c1", "tea")])], id="alone"),
+    ],
+)
+async def test_the_run_ends_when_no_user_turn_is_left_to_answer(history):
+    """Some models refuse a request whose last message is the assistant's."""
+    adapter, model, added = _agent(lambda *_: "nothing yet")
+
+    events = await collect(adapter, run_input(messages=history))
+
+    assert model.calls == 0
+    assert added == []
+    assert events[-1].type == EventType.RUN_FINISHED
+    assert EventType.RUN_ERROR not in [event.type for event in events]
 
 
 @pytest.mark.asyncio
