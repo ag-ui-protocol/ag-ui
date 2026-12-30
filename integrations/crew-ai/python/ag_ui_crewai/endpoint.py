@@ -6,7 +6,7 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from inspect import isawaitable
 from typing import Any
 from fastapi import APIRouter, FastAPI, Request
@@ -21,6 +21,7 @@ from ._copyutil import safe_deepcopy, rebind_bound_methods
 # crewai capability probe (run once at import).
 from ._capabilities import flow_supports_stream_frames, flow_supports_conversational_stream, flow_supports_human_feedback, supported_checkpoint_kwargs, add_stream_sink, reset_stream_sinks, HITL_ENABLING_VERSIONS, HumanFeedbackPending
 from ._checkpoint import build_checkpoint_kwargs
+from ._client_state import ClientStateFilter
 from ._frames import CREW_AGENT_LIFECYCLE_TYPES, StreamFrameTranslator, capture_method_emit_context, is_backend_tool_event, is_recognized_event, log_raw_loss, raw_event_for
 from ._config import (
     DEFAULT_EMISSION_SHAPE,
@@ -1685,6 +1686,7 @@ def add_crewai_flow_fastapi_endpoint(
     enable_run_guidance: bool | None = None,
     authorize_guidance: Callable[[Request], bool | Awaitable[bool]] | None = None,
     trusted_ingress: bool = False,
+    client_state_keys: Iterable[str] | None = None,
     **kwargs: Any,
 ):
     """Adds a CrewAI endpoint to the FastAPI app.
@@ -1731,6 +1733,10 @@ def add_crewai_flow_fastapi_endpoint(
     HTTPException to reject the request. Without a callback, ``trusted_ingress``
     grants authority only when set explicitly for restricted ingress.
 
+    ``client_state_keys`` names the Flow state fields the client may write,
+    through ``state`` and ``forwardedProps``. An empty list means none. Left unset,
+    ``state`` may write every field and ``forwardedProps`` may write none.
+
     ``**kwargs`` are forwarded to ``app.post`` (``name``, ``tags``,
     ``operation_id``, ``dependencies``, ``include_in_schema``, ...).
     """
@@ -1743,6 +1749,7 @@ def add_crewai_flow_fastapi_endpoint(
     # startup rather than on every call.
     resolved_emit_raw_events = resolve_emit_raw_events(emit_raw_events)
     resolved_emission_shape = resolve_emission_shape(emission_shape)
+    client_state = ClientStateFilter(client_state_keys, path=path)
 
     if enable_run_guidance is None:
         enable_run_guidance = (
@@ -1834,12 +1841,15 @@ def add_crewai_flow_fastapi_endpoint(
         # Legacy integrations wrap this helper using its original signature.
         # Only guidance-enabled flows need to keep the leading system message.
         prepare_options = {"strip_leading_system": False} if guidance is not None else {}
+        state, forwarded_props = client_state.apply(
+            input_data.state, input_data.forwarded_props
+        )
         inputs = crewai_prepare_inputs(
-            state=input_data.state,
+            state=state,
             messages=input_data.messages,
             tools=input_data.tools or [],
             context=input_data.context,
-            forwarded_props=input_data.forwarded_props,
+            forwarded_props=forwarded_props,
             **prepare_options,
         )
         # Keep the thread linkage crewai has always used; checkpointing layers
@@ -1876,6 +1886,7 @@ def add_crewai_crew_fastapi_endpoint(
     *,
     emit_raw_events: bool | None = None,
     emission_shape: str | None = None,
+    client_state_keys: Iterable[str] | None = None,
     **kwargs: Any,
 ):
     """Adds a CrewAI crew endpoint to the FastAPI app.
@@ -1891,11 +1902,15 @@ def add_crewai_crew_fastapi_endpoint(
     constructor calls crew_chat_generate_crew_chat_inputs which makes an LLM
     call. At import time the LLM mock server may not be running yet.
 
+    ``client_state_keys`` works as on :func:`add_crewai_flow_fastapi_endpoint`.
+    The crew chat reads one field a client may want to set: ``inputs``.
+
     ``**kwargs`` are forwarded to ``app.post`` (``name``, ``tags``,
     ``operation_id``, ``dependencies``, ``include_in_schema``, ...).
     """
     resolved_emit_raw_events = resolve_emit_raw_events(emit_raw_events)
     resolved_emission_shape = resolve_emission_shape(emission_shape)
+    client_state = ClientStateFilter(client_state_keys, path=path)
 
     _cached_flow = None
     # Dedicated per-endpoint lock so two concurrent first-requests cannot
@@ -1936,12 +1951,15 @@ def add_crewai_crew_fastapi_endpoint(
         # run driver is selected, so both drivers are covered.
         apply_thread_memory_scope(flow_copy, input_data.thread_id)
 
+        state, forwarded_props = client_state.apply(
+            input_data.state, input_data.forwarded_props
+        )
         inputs = crewai_prepare_inputs(
-            state=input_data.state,
+            state=state,
             messages=input_data.messages,
             tools=input_data.tools,
             context=input_data.context,
-            forwarded_props=input_data.forwarded_props,
+            forwarded_props=forwarded_props,
         )
         # Keep the thread linkage; layer opt-in checkpointing on top.
         inputs["id"] = input_data.thread_id
@@ -2010,8 +2028,10 @@ def crewai_prepare_inputs(  # pylint: disable=unused-argument, too-many-argument
     # FIRST, so both the agent's persisted ``state`` and the reserved keys
     # below (``messages`` / ``tools`` / ``context`` / ``copilotkit``) win on a
     # name collision. This mirrors the LangGraph adapter, where the run payload
-    # is spread AFTER forwarded_props (``{**forwarded_props, **payload_input}``)
-    # so a forwarded key can never silently overwrite persisted agent state.
+    # is spread AFTER forwarded_props (``{**forwarded_props, **payload_input}``).
+    # That order covers only the ``state`` sent with THIS request. State CrewAI
+    # restores later is handled by the endpoints, which pass on only the
+    # forwarded keys that ``client_state_keys`` names (see ``_client_state``).
     normalized_forwarded_props: dict = {}
     if isinstance(forwarded_props, dict):
         normalized_forwarded_props = {
