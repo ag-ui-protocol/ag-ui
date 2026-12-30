@@ -17,6 +17,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 // Type-only: erased at compile time, so it never enters the runtime graph.
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { InterruptedCalls } from "./interrupted-calls";
 import { createTrustedFetch } from "./trusted-fetch";
 
 /**
@@ -235,8 +236,9 @@ interface ListedTool {
  * executes the resulting MCP tool calls server-side.
  *
  * Loop, on each agent `RUN_FINISHED` with a success (or omitted) outcome:
- *   - Find the tool calls the agent issued in this run that have no result
- *     message. A call present only in the message history is never executed.
+ *   - Find the tool calls without a result message that the agent issued in
+ *     this run, or in an interrupted run of this instance that the user has now
+ *     approved. A call present only in the message history is never executed.
  *   - Of those, execute the ones that target our injected MCP tools and emit
  *     a `TOOL_CALL_RESULT` for each.
  *   - If no open tool calls remain afterwards, start another run with the new
@@ -258,6 +260,7 @@ export class MCPMiddleware extends Middleware {
    * middleware instance, no matter how many runs come through.
    */
   private listingPromise: Promise<ListedTool[]> | null = null;
+  private readonly interruptedCalls = new InterruptedCalls();
 
   constructor(
     mcpServers: MCPClientConfig[] = [],
@@ -375,23 +378,40 @@ export class MCPMiddleware extends Middleware {
           return;
         }
 
+        const openIds = new Set(getOpenToolCalls(messages).map((tc) => tc.id));
+        const isOurs = (tc: ToolCall) =>
+          openIds.has(tc.id) && toolMap.has(tc.function.name);
+
         // Only a run that finished successfully (an omitted outcome means
         // success) hands its open calls to us. After an interrupt they wait
         // for the user's answer; a cancelled or cut-off run executes nothing.
         const outcome = (bufferedRunFinished as RunFinishedEvent | null)?.outcome;
         if (!bufferedRunFinished || (outcome && outcome.type !== "success")) {
+          if (outcome?.type === "interrupt") {
+            this.interruptedCalls.remember(
+              runInput.threadId,
+              outcome.interrupts,
+              [...issuedCalls.values()].filter(isOurs),
+            );
+          }
           if (bufferedRunFinished) subscriber.next(bufferedRunFinished);
           subscriber.complete();
           return;
         }
 
-        // Only calls issued in this stream are ours to execute, with the name
-        // and arguments they had there. The messages only tell which of them
-        // are still unanswered.
-        const openIds = new Set(getOpenToolCalls(messages).map((tc) => tc.id));
-        const ourCalls = [...issuedCalls.values()].filter(
-          (tc) => openIds.has(tc.id) && toolMap.has(tc.function.name),
+        // Ours to execute are the calls issued in this stream, and those of an
+        // interrupted run that this run's input approves, with the name and
+        // arguments they were streamed with. The messages only tell which of
+        // them are still unanswered. An approved call the agent issued again
+        // counts once, as issued now.
+        const approvedCalls = this.interruptedCalls.take(
+          runInput.threadId,
+          runInput.resume,
         );
+        const ourCalls = [
+          ...approvedCalls.filter((tc) => !issuedCalls.has(tc.id)),
+          ...issuedCalls.values(),
+        ].filter(isOurs);
 
         // Nothing for us — flush the buffered RUN_FINISHED untouched and stop.
         if (ourCalls.length === 0) {
@@ -444,8 +464,8 @@ export class MCPMiddleware extends Middleware {
         }
 
         const updatedMessages = [...messages, ...resultMessages];
-        // An MCP call that is open here was not issued in this run. Nobody
-        // will answer it, so it doesn't hold up the continuation.
+        // An MCP call that is still open here is not ours to execute. Nobody
+        // else will answer it, so it doesn't hold up the continuation.
         const stillOpen = getOpenToolCalls(updatedMessages).filter(
           (tc) => !toolMap.has(tc.function.name),
         );

@@ -204,6 +204,86 @@ describe("MCPMiddleware — calls issued in the current run", () => {
   );
 });
 
+describe("MCPMiddleware — calls of an interrupted run", () => {
+  const createMiddleware = () =>
+    new MCPMiddleware([{ type: "http", url, serverId: "s" }]);
+
+  /** Runs an agent through `middleware` until it interrupts for the call. */
+  async function interruptedThread(middleware: MCPMiddleware) {
+    const agent = new ScriptedAgent([
+      (input) => [...transferCall, finished(input, interrupt)],
+    ]);
+    agent.use(middleware);
+    await runAgent(agent);
+    return { threadId: agent.threadId, messages: agent.messages };
+  }
+
+  /** Resumes on a new agent that leaves the call to the middleware. */
+  async function resumeRun(
+    middleware: MCPMiddleware,
+    { threadId, messages }: Awaited<ReturnType<typeof interruptedThread>>,
+    { interruptId = "i1", payload = { approved: true } as unknown } = {},
+  ) {
+    const agent = new ScriptedAgent([
+      (input) => [finished(input, { type: "success" })],
+      (input) => [...text, finished(input)],
+    ]);
+    agent.threadId = threadId;
+    agent.setMessages(messages);
+    agent.use(middleware);
+    await runAgent(agent, {
+      resume: [{ interruptId, status: "resolved", payload }],
+    });
+  }
+
+  it("executes the call once when the same answer arrives twice in parallel", async () => {
+    const middleware = createMiddleware();
+    const thread = await interruptedThread(middleware);
+
+    await Promise.all([
+      resumeRun(middleware, thread),
+      resumeRun(middleware, thread),
+    ]);
+
+    expect(executions).toBe(1);
+  });
+
+  it("leaves the call open when the user answers approved: false", async () => {
+    const middleware = createMiddleware();
+    const thread = await interruptedThread(middleware);
+
+    await resumeRun(middleware, thread, { payload: { approved: false } });
+
+    expect(executions).toBe(0);
+  });
+
+  it("leaves the call open when the answer is for another thread", async () => {
+    const middleware = createMiddleware();
+    const thread = await interruptedThread(middleware);
+
+    await resumeRun(middleware, { ...thread, threadId: "another-thread" });
+
+    expect(executions).toBe(0);
+  });
+
+  it("leaves the call open when the answer is for another interrupt", async () => {
+    const middleware = createMiddleware();
+    const thread = await interruptedThread(middleware);
+
+    await resumeRun(middleware, thread, { interruptId: "i2" });
+
+    expect(executions).toBe(0);
+  });
+
+  it("leaves the call open when another middleware instance saw the interrupt", async () => {
+    const thread = await interruptedThread(createMiddleware());
+
+    await resumeRun(createMiddleware(), thread);
+
+    expect(executions).toBe(0);
+  });
+});
+
 describe("MCPMiddleware — run outcome", () => {
   it.each<[string, RunFinishedOutcome]>([
     ["interrupt", interrupt],

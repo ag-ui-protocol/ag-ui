@@ -38,6 +38,19 @@ agent.use(
   If non-MCP tool calls remain open (e.g. frontend tools), it stops and hands
   off to the frontend. Tool calls that don't target an injected MCP tool are
   never touched.
+- **Interrupted runs.** A middleware instance remembers the open MCP calls of a
+  run that ended with an `interrupt` outcome. A later run on the same thread can
+  leave such a call open and finish successfully. The middleware then executes
+  the call once if the run's `resume` answers its interrupt with status
+  `resolved`.
+  - An interrupt with a `toolCallId` covers only that call.
+  - A payload with `approved: false` leaves the call open. The middleware
+    interprets no other payload: if yours expresses a denial in another way, the
+    agent must answer the call itself.
+  - The memory belongs to the instance and holds the latest 1000 calls. After a
+    restart, in another process, or with a middleware constructed per request,
+    an approved call is not executed unless the agent issues it again in the
+    resumed run.
 - **Single-run presentation.** The whole multi-iteration loop looks like one
   run to the consumer: the first `RUN_STARTED` is forwarded, continuation
   `RUN_STARTED` events are suppressed, and a single terminal `RUN_FINISHED` is
