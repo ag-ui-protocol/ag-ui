@@ -701,7 +701,7 @@ async def _run_flow_frame_stream(
     and crewai enqueues the frame via ``loop.call_soon_threadsafe`` (a later
     loop turn), the raw event is ALWAYS parked before its frame is dequeued.
     """
-    token =flow_context.set(flow_copy)
+    token = flow_context.set(flow_copy)
     translator = StreamFrameTranslator(
         thread_id=input_data.thread_id,
         run_id=input_data.run_id,
