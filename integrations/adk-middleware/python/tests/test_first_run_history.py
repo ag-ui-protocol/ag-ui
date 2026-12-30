@@ -8,6 +8,7 @@ the run instead of dropping them (or dispatching an old question as new work).
 
 from __future__ import annotations
 
+import asyncio
 from typing import AsyncGenerator, List
 
 import pytest
@@ -85,8 +86,7 @@ def _agent(llm: RecordingLlm, session_service, **kwargs) -> ADKAgent:
         app_name="app",
         user_id="user",
         session_service=session_service,
-        use_thread_id_as_session_id=True,
-        **kwargs,
+        **{"use_thread_id_as_session_id": True, **kwargs},
     )
 
 
@@ -439,4 +439,38 @@ async def test_native_session_is_not_seeded(session_service):
     await _run(agent, TEXT_HISTORY)
 
     assert llm.requests == [[("user", ["What is her real name?"])]]
+    await agent.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("expired", [False, True])
+async def test_second_turn_has_the_whole_history(session_service, direct, expired):
+    """A live session continues, and the session that replaces an expired one is
+    seeded, also when the backend session ID is generated (the default)."""
+    llm = RecordingLlm(requests=[])
+    agent = _agent(
+        llm,
+        session_service,
+        use_thread_id_as_session_id=direct,
+        session_timeout_seconds=0,
+    )
+    await _run(agent, TEXT_HISTORY[:1])
+    manager = agent._session_manager
+    assert len(manager._session_keys) == 1
+    if expired:
+        await asyncio.sleep(0.01)
+        await manager._cleanup_expired_sessions()
+        assert manager._session_keys == set()
+    llm.requests.clear()
+
+    events = await _run(agent, TEXT_HISTORY, run_id="run_2")
+
+    assert "RunErrorEvent" not in _event_types(events)
+    assert llm.requests == [[
+        ("user", ["Who is Ada?"]),
+        # A live session keeps the model's own answer, a new one the client's copy.
+        ("model", ["Ada Lovelace." if expired else "answer"]),
+        ("user", ["What is her real name?"]),
+    ]]
     await agent.close()

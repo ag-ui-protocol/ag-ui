@@ -1047,15 +1047,21 @@ class SessionManager:
 
         ``thread_id`` is the session's owning thread, defaulting to the thread
         that tracked it. That thread's processed IDs for this user, and its
-        unscoped marks, are cleared only when its ID is the backend ID, as on
-        main. Another thread's IDs are never cleared. ``keep_processed`` keeps
-        them for a session that stays in the backend.
+        unscoped marks, are cleared with the session: they say what the session
+        already holds, so keeping them would hide the client's history from the
+        thread's next session. They stay while another tracked session serves
+        the thread. Another thread's IDs are never cleared. ``keep_processed``
+        keeps them for a session that stays in the backend.
         """
         self._session_keys.discard(session_key)
         tracked_thread = self._session_threads.pop(session_key, None)
         owner = thread_id if thread_id is not None else tracked_thread
-        app_name, _, backend_session_id = session_key
-        if not keep_processed and owner == backend_session_id:
+        app_name = session_key[0]
+        replaced = any(
+            thread == owner and key[:2] == (app_name, user_id)
+            for key, thread in self._session_threads.items()
+        )
+        if not keep_processed and owner is not None and not replaced:
             self._processed_message_ids.pop((app_name, user_id, owner), None)
             self._processed_message_ids.pop((app_name, None, owner), None)
             self._persisted_processed_ids.pop((app_name, user_id, owner), None)

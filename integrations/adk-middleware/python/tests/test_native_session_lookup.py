@@ -1053,7 +1053,7 @@ async def test_untrack_clears_only_scoped_processed_ids():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("direct", [False, True])
-async def test_evicting_created_session_clears_processed_ids_only_under_its_id(direct):
+async def test_evicting_created_session_clears_its_threads_processed_ids(direct):
     service = InMemorySessionService()
     manager = SessionManager(
         session_service=service,
@@ -1066,11 +1066,8 @@ async def test_evicting_created_session_clears_processed_ids_only_under_its_id(d
         manager.mark_messages_processed("app", "t", ["t-seen"], user_id="user")
         await manager.get_or_create_session("u", "app", "user")
     assert await stored(service, sid) is None
-    # Keyed by thread: cleared when the backend ID is the thread ID, while a
-    # generated ID never names the thread.
-    assert manager.get_processed_message_ids(
-        "app", "t", user_id="user"
-    ) == (set() if direct else {"t-seen"})
+    # Keyed by thread, so cleared whether or not the backend ID is the thread ID.
+    assert manager.get_processed_message_ids("app", "t", user_id="user") == set()
 
 
 async def untrack_by(how, manager, service, sid, user="user"):
@@ -1094,6 +1091,22 @@ async def test_untracking_a_created_session_clears_its_threads_processed_ids(how
     manager.mark_messages_processed("app", "t", ["t-seen"], user_id="user")
     await untrack_by(how, manager, service, sid)
     assert manager.get_processed_message_ids("app", "t", user_id="user") == set()
+
+
+@pytest.mark.asyncio
+async def test_untracking_a_replaced_session_keeps_its_threads_processed_ids():
+    # The thread already runs on a new session when cleanup finds the old one gone.
+    service = InMemorySessionService()
+    manager = SessionManager(session_service=service)
+    with patch.object(manager, "_start_cleanup_task"):
+        _, old_sid = await manager.get_or_create_session("t", "app", "user")
+        await service.delete_session(app_name="app", user_id="user", session_id=old_sid)
+        _, new_sid = await manager.get_or_create_session("t", "app", "user")
+    assert new_sid != old_sid
+    manager.mark_messages_processed("app", "t", ["t-seen"], user_id="user")
+    await manager._cleanup_expired_sessions()
+    assert manager._session_keys == {("app", "user", new_sid)}
+    assert manager.get_processed_message_ids("app", "t", user_id="user") == {"t-seen"}
 
 
 @pytest.mark.asyncio
