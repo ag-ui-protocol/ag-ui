@@ -5,6 +5,23 @@
 - Subclasses can override `constructClone(config)` to preserve their `run()` behavior and supply any required constructor arguments. By default, `clone()` still creates a base `MastraAgent`. It copies the public alias, headers and middleware list onto the fresh instance.
 - `getCapabilities()` now declares the adapter package version as `identity.metadata.adapterVersion`, so a host can tell which bridge release an app runs.
 
+## 2.2.0 — 2026-12-30
+
+- Durable agent runs now end at tool suspensions; adapter passes `closeOnSuspend` on local and remote `stream()` calls, preventing hung runs (fixes #3485).
+- Local resume entries must match the pending interrupt; answers from a different thread or resource are refused with `MASTRA_INTERRUPT_NOT_PENDING`. Remote agents are not checked.
+- Cancelled resume entries are now matched to the paused call; mismatched entries end with `MASTRA_INTERRUPT_NOT_PENDING` instead of declining the current pause.
+- Server tools are kept when a client tool shares a name with an agent, memory or default toolset tool; the client tool is dropped with a warning.
+- `clone()` keeps its `MastraAgent` return type; default `constructClone()` builds a base MastraAgent and preserves subclass prototype.
+- Raised `fast-json-patch` requirement to `^3.2.0`.
+
+### Breaking changes
+
+- Local resume entries must now match the pending interrupt; answers from a different thread, resource, or while paused elsewhere are rejected with `MASTRA_INTERRUPT_NOT_PENDING`.
+- Local interrupt ids now carry an extra unique suffix; clients must send the id back unchanged.
+- Client tools sharing a name with a server-side tool are now dropped with a warning instead of being offered.
+- Subclasses with required constructor arguments must override `constructClone`.
+- Requires `fast-json-patch` `^3.2.0`.
+
 ## 2.1.1 — 2026-12-08
 
 - `@mastra/client-js` is now an optional peer dependency; loaded dynamically only in the remote capability probe branch.
