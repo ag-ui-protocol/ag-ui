@@ -512,7 +512,9 @@ const DEFAULT_DECLINE_MESSAGE = "Tool call was not approved by the user";
 
 /** How long a snapshot may take to land after its stream ended, as in Mastra. */
 const SNAPSHOT_WAIT_MS = 2000;
+/** The first pause between two looks, and the longest one after backing off. */
 const SNAPSHOT_POLL_MS = 25;
+const SNAPSHOT_MAX_POLL_MS = 250;
 
 /**
  * The events of one run, as they go out. It records what the run has opened so
@@ -2379,8 +2381,16 @@ export class MastraAgent extends AbstractAgent {
           return isOwner(ownerOf(snapshot.context ?? {})) ? "pending" : "other";
         }
       }
-      if (Date.now() >= deadline) return state;
-      await new Promise((resolve) => setTimeout(resolve, SNAPSHOT_POLL_MS));
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return state;
+      // Look often at first, then back off. The last look is at the deadline.
+      const elapsed = Math.max(0, waitMs - remaining);
+      const delay = Math.min(
+        remaining,
+        SNAPSHOT_POLL_MS + elapsed,
+        SNAPSHOT_MAX_POLL_MS,
+      );
+      await new Promise((resolve) => setTimeout(resolve, delay));
     }
     return "none";
   }

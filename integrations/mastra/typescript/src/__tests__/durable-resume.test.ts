@@ -210,6 +210,38 @@ async function expectNotPending(
   expect((error as any).code).toBe("MASTRA_INTERRUPT_NOT_PENDING");
 }
 
+/**
+ * Runs a cancellation on a mocked clock and returns how many snapshot reads it
+ * took. The store shows no snapshot for the first `hiddenForMs`.
+ */
+async function snapshotReadsOf(
+  cancellation: () => Promise<unknown>,
+  storage: InMemoryStore,
+  hiddenForMs = 0,
+) {
+  const workflows = (await storage.getStore("workflows"))!;
+  const load = workflows.loadWorkflowSnapshot.bind(workflows);
+  vi.useFakeTimers();
+  const visibleAt = Date.now() + hiddenForMs;
+  const reads = vi
+    .spyOn(workflows, "loadWorkflowSnapshot")
+    .mockImplementation(async (args) =>
+      Date.now() < visibleAt ? null : load(args),
+    );
+  try {
+    const pending = cancellation();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await pending;
+    return reads.mock.calls.length;
+  } finally {
+    reads.mockRestore();
+    vi.useRealTimers();
+  }
+}
+
+/** Twelve looks at the two workflows within the two-second wait. */
+const READ_BUDGET = 24;
+
 describe.each(["durable", "ordinary"] as const)(
   "%s agent resume",
   (type) => {
@@ -289,6 +321,38 @@ describe.each(["durable", "ordinary"] as const)(
       expect(filed).not.toHaveBeenCalled();
     });
 
+    it("leaves a cancelled suspension answerable", async () => {
+      const { bridge, filed, answers } = setup(type, "suspend");
+      const { id } = await pausedOn(bridge());
+
+      const events = await collectEvents(bridge(), cancel(id));
+      expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+      expect(answers).toEqual([]);
+      expect(filed).not.toHaveBeenCalled();
+
+      const later = answer(id, "thread-1", { note: "later" });
+      const resumed = await collectEvents(bridge(), {
+        ...later,
+        runId: "run-3",
+      });
+      expectFiled(resumed, filed);
+      expect(answers).toEqual([{ note: "later" }]);
+    });
+
+    it("bounds the reads for a mismatched snapshot that lands at the end of the wait", async () => {
+      const { bridge, filed, storage } = setup(type, "suspend");
+      const { id } = await pausedOn(bridge());
+
+      const reads = await snapshotReadsOf(
+        () => expectNotPending(bridge("resource-2"), cancel(id)),
+        storage,
+        1_900,
+      );
+
+      expect(reads).toBeLessThanOrEqual(READ_BUDGET);
+      expect(filed).not.toHaveBeenCalled();
+    });
+
     it("matches a cancelled suspension to a snapshot that lands late", async () => {
       const { bridge, storage } = setup(type, "suspend");
       const { id } = await pausedOn(bridge());
@@ -309,17 +373,20 @@ describe.each(["durable", "ordinary"] as const)(
     });
 
     it("finishes a cancellation of a call that is already over", async () => {
-      const { bridge, filed } = setup(type, "suspend");
+      const { bridge, filed, storage } = setup(type, "suspend");
       const { id } = await pausedOn(bridge());
       const note = answer(id, "thread-1", { note: "ok" });
       expectFiled(await collectEvents(bridge(), note), filed);
 
-      const events = await collectEvents(bridge(), cancel(id));
+      const reads = await snapshotReadsOf(async () => {
+        const events = await collectEvents(bridge(), cancel(id));
+        expect(events.map((e) => e.type)).toEqual([
+          EventType.RUN_STARTED,
+          EventType.RUN_FINISHED,
+        ]);
+      }, storage);
 
-      expect(events.map((e) => e.type)).toEqual([
-        EventType.RUN_STARTED,
-        EventType.RUN_FINISHED,
-      ]);
+      expect(reads).toBeLessThanOrEqual(READ_BUDGET);
       expect(filed).toHaveBeenCalledTimes(1);
     });
 
