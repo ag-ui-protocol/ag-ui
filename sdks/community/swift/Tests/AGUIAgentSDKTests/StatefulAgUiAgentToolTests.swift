@@ -792,6 +792,45 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual((history.last as? ToolMessage)?.toolCallId, "c1")
     }
 
+    func test_snapshotWithUnfinishedCall_keepsOnlyCompletedSiblingOnNextTurn() async throws {
+        let snapshot = MessagesSnapshotEvent(messages: [
+            AssistantMessage(id: "a1", content: "Working", toolCalls: [
+                ToolCall(id: "c0", function: FunctionCall(name: "barChart", arguments: chartArgs)),
+                ToolCall(id: "c1", function: FunctionCall(name: "barChart", arguments: "{")),
+            ]),
+        ])
+        let events = toolCall("c0", "barChart", args: chartArgs, parent: "a1") + [
+            ToolCallStartEvent(toolCallId: "c1", toolCallName: "barChart", parentMessageId: "a1"),
+            ToolCallArgsEvent(toolCallId: "c1", delta: "{"),
+            snapshot,
+        ]
+        let failed: [any AGUIEvent] = [RunStartedEvent(threadId: "t1", runId: "r1")] + events
+            + [RunErrorEvent(message: "Failed")]
+        for script in [failed, run("r1", events)] {
+            let tool = RecordingChartTool()
+            let (agent, transport) = try await makeAgent(scripts: [script, run("r2", [])], tool: tool)
+            do {
+                let received = try await drain(agent.chat(message: "Chart", threadId: "t1"))
+                XCTAssertTrue(received.last is RunErrorEvent)
+            } catch is AGUIProtocolError {
+                XCTAssertTrue(script.last is RunFinishedEvent)
+            }
+
+            let executed = await tool.receivedArguments
+            XCTAssertEqual(executed, [chartArgs])
+            try await drain(agent.chat(message: "Next", threadId: "t1"))
+            let inputs = await transport.inputs
+            XCTAssertEqual(inputs.count, 2)
+            let messages = try XCTUnwrap(inputs.last).messages
+            let assistant = try XCTUnwrap(messages.first as? AssistantMessage)
+            XCTAssertEqual(assistant.content, "Working")
+            XCTAssertEqual(assistant.toolCalls?.map(\.id), ["c0"])
+            let answers = messages.compactMap { $0 as? ToolMessage }
+            XCTAssertEqual(answers.map(\.toolCallId), ["c0"])
+            XCTAssertNil(answers.first?.error)
+        }
+    }
+
     func test_unfinishedCallAtRunFinished_rejectsStreamAndKeepsCompletedSibling() async throws {
         let events = toolCall("c0", "barChart", args: chartArgs) + [
             ToolCallStartEvent(toolCallId: "c1", toolCallName: "barChart"),

@@ -626,11 +626,11 @@ public final class StatefulAgUiAgent: Sendable {
         return RunOutcome(state: runState, canFollowUp: canFollowUp, callIds: callIds, failure: failure)
     }
 
-    /// Records a run's remaining complete calls and forgets its drafts. A call that was recorded,
-    /// then reopened and cut off, is removed again: it never ran.
+    /// Records a run's remaining complete calls and forgets its drafts. A call the history
+    /// holds but whose arguments were cut off is removed again: it never ran.
     private func closeCalls(_ calls: inout ToolCallDrafts, threadId: String, generation: Int) async {
         await recordCalls(calls.takeComplete(), threadId: threadId, generation: generation)
-        for id in calls.cutOffReopenedIds {
+        for id in calls.incompleteRecordedIds {
             await historyManager.removeUnansweredToolCall(id, in: threadId, generation: generation)
         }
         calls = ToolCallDrafts()
@@ -710,8 +710,6 @@ private struct ToolCallDraft {
     var arguments = ""
     /// Whether `TOOL_CALL_END` arrived, and no later start reopened the call.
     var isComplete = false
-    /// Whether a later start reopened the call.
-    var isReopened = false
     /// Whether the call was handed out for recording and not reopened since.
     var isTaken = false
     /// Whether the history already holds the call (recorded earlier, or by a messages snapshot).
@@ -735,7 +733,6 @@ private struct ToolCallDrafts {
     mutating func reopen(_ id: String) -> Bool {
         guard let index = drafts.firstIndex(where: { $0.id == id }) else { return false }
         drafts[index].isComplete = false
-        drafts[index].isReopened = true
         drafts[index].isTaken = false
         return true
     }
@@ -780,9 +777,9 @@ private struct ToolCallDrafts {
         drafts.map(\.id)
     }
 
-    /// The calls in the history that were reopened and never closed again.
-    var cutOffReopenedIds: [String] {
-        drafts.filter { $0.isInHistory && $0.isReopened && !$0.isComplete }.map(\.id)
+    /// Incomplete calls already recorded by a snapshot or before a reopen.
+    var incompleteRecordedIds: [String] {
+        drafts.filter { $0.isInHistory && !$0.isComplete }.map(\.id)
     }
 }
 
