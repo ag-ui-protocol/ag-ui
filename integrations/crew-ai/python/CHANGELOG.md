@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.0 — 2026-12-30
+
+- Added `client_state_keys` endpoint option to explicitly list client-writable Flow state fields.
+- Updated crewai to 1.15.53 and refreshed vulnerable dependencies in lockfiles.
+
+### Breaking changes
+
+- Forwarded properties not listed in `client_state_keys` no longer reach Flow state, including `inputs` on the crew endpoint.
+- `client_state_keys` also limits which fields `state` can write; include every shared field.
+- Without the option, `state` behaves as before.
+
 ## 1.1.0 — 2026-12-01
 
 - Add OpenBot run guidance v1 to the stock `agentic_chat` and `interrupt` CrewAI Flows. Trusted callers can supply standing role and granted-tool guidance through `RunAgentInput.context`, with a fallback to leading tagged system messages from older clients. Public callers can supply a standing role as user-level guidance.
