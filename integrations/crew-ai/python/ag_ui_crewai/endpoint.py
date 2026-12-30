@@ -701,10 +701,7 @@ async def _run_flow_frame_stream(
     and crewai enqueues the frame via ``loop.call_soon_threadsafe`` (a later
     loop turn), the raw event is ALWAYS parked before its frame is dequeued.
     """
-    # Copied because a listed prop shares its nested values with Flow state, which
-    # the Flow may change.
-    props_token = forwarded_props_context.set(deepcopy(input_data.forwarded_props))
-    token = flow_context.set(flow_copy)
+    token =flow_context.set(flow_copy)
     translator = StreamFrameTranslator(
         thread_id=input_data.thread_id,
         run_id=input_data.run_id,
@@ -933,6 +930,7 @@ async def _run_flow_frame_stream(
     # to reference even if sink registration or ``astream``/``__aiter__`` raises
     # before assignment. ``flow_context`` is set ABOVE and reset in the
     # ``finally`` — mirroring the legacy path's token-then-finally discipline.
+    props_token = None
     sink_token = None
     session = None
     aiter = None
@@ -940,6 +938,12 @@ async def _run_flow_frame_stream(
     resume_read_cancelled = False
     try:
         try:
+            # Copied because a listed prop shares its nested values with Flow
+            # state, which the Flow may change. Inside the ``try`` because a very
+            # deeply nested value cannot be copied.
+            props_token = forwarded_props_context.set(
+                deepcopy(input_data.forwarded_props)
+            )
             # Register the sink and open the stream INSIDE the ``try`` so a
             # raising ``astream``/``__aiter__`` (a) is caught and mapped through
             # the RUN_ERROR taxonomy below instead of escaping the generator with
@@ -1465,7 +1469,8 @@ async def _run_flow_frame_stream(
                     pending_raw.clear()
                 finally:
                     flow_context.reset(token)
-                    forwarded_props_context.reset(props_token)
+                    if props_token is not None:
+                        forwarded_props_context.reset(props_token)
 
 
 def _run_flow_stream(

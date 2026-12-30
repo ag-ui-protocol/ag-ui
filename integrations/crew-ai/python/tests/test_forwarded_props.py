@@ -96,20 +96,25 @@ def serve(request, tmp_path):
     return _serve
 
 
-async def _run(app, props, thread_id="thread-1"):
+async def _post(app, props, thread_id="thread-1"):
     body = {
         **_body(f"run-{thread_id}"),
         "threadId": thread_id,
         "forwardedProps": props,
     }
-    transport = httpx.ASGITransport(app=app)
+    # As over a real connection: a failure in the stream only ends the response.
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.post("/flow", json=body)
-    events = [
+    return [
         json.loads(line.removeprefix("data:").strip())
         for line in response.text.splitlines()
         if line.startswith("data:")
     ]
+
+
+async def _run(app, props, thread_id="thread-1"):
+    events = await _post(app, props, thread_id)
     assert events[-1]["type"] == "RUN_FINISHED", events[-1]
     return events
 
@@ -145,6 +150,22 @@ async def test_null_props_read_as_an_empty_dict(serve):
     await _run(app, None)
 
     assert seen == [{}, {}]
+
+
+async def test_props_nested_too_deeply_to_copy_end_the_run_with_an_error(serve):
+    nested = []
+    for _ in range(600):
+        nested = [nested]
+    seen = []
+
+    app, _store = serve(lambda _state: seen.append(ag_ui_crewai.get_forwarded_props()))
+    events = await _post(app, {"tree": nested})
+
+    assert [event["type"] for event in events][-1:] == ["RUN_ERROR"]
+    assert events[-1]["code"] == "AGUI_CREWAI_FLOW_ERROR_RECURSIONERROR"
+    # The next request is not affected.
+    await _run(app, _PROPS)
+    assert seen == [_PROPS, _PROPS]
 
 
 # CrewAI's conversational ``stream_turn`` takes no checkpoint arguments.
