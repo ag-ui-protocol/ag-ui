@@ -175,6 +175,10 @@ class WatsonxAgent:
         messages = []
         for msg in input_data.messages:
             content = _content_to_text(msg.content, msg.role)
+            if msg.role == "tool" and msg.error:
+                # watsonx has no error field, so the failure goes into the text.
+                error = f"Error: {msg.error}"
+                content = f"{content}\n\n{error}" if content else error
             entry: dict = {"role": msg.role, "content": content}
             if hasattr(msg, "tool_call_id") and msg.tool_call_id:
                 entry["tool_call_id"] = msg.tool_call_id
