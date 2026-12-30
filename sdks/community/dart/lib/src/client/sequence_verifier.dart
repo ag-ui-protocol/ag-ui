@@ -25,15 +25,18 @@ class SequenceVerificationError extends ValidationError {
 /// attribution: this verifier owns the open/close state of text messages,
 /// tool calls, reasoning spans/messages, and steps, plus the run
 /// lifecycle (first event, re-start, finish, late producer errors).
-/// Ownership checks stay in [SubagentSequence]; this verifier never reads
-/// `subagentRunId`.
+/// The owner-scoped step keys below serve sequence bookkeeping only —
+/// a step name is unique per agent, so parent and child may hold the
+/// same name open at once — while ownership enforcement remains in
+/// [SubagentSequence].
 ///
-/// Chunk events (`TEXT_MESSAGE_CHUNK`, `TOOL_CALL_CHUNK`,
-/// `REASONING_MESSAGE_CHUNK`) pass through untouched: once expanded they
-/// arrive here as their `START`/`CONTENT`/`END` form, and a chunk on its
-/// own is a self-contained unit that leaves nothing open. Checking a chunk
-/// against the open sets would reject the compact form the expansion stage
-/// exists to accept.
+/// Raw chunk events (`TEXT_MESSAGE_CHUNK`, `TOOL_CALL_CHUNK`,
+/// `REASONING_MESSAGE_CHUNK`) are expanded before this boundary, so they
+/// arrive here in their `START`/`CONTENT`/`END` form and are verified
+/// like any explicit sequence. A chunk that reaches this stage
+/// unexpanded is a self-contained unit that leaves nothing open;
+/// checking it against the open sets would reject the compact form the
+/// expansion stage exists to accept.
 class SequenceVerifier {
   final Set<String> _activeMessages = {};
   final Set<String> _activeToolCalls = {};

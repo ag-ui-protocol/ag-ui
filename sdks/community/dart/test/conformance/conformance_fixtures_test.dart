@@ -424,5 +424,118 @@ void main() {
       );
       _assertMessages(_assembleMessages(result.delivered), expected);
     });
+
+    // Paired control: the frozen cancelled-outcome fixture is accepted
+    // whole (partial text retained, outcome intact), while omitting
+    // only its explicit TEXT_MESSAGE_END rejects the terminal — a
+    // cancelled outcome does not excuse an open message.
+    test('cancelled outcome accepted; missing TEXT_MESSAGE_END rejected',
+        () async {
+      final fixture = _loadFixture('run-finished-cancelled-outcome-accepted');
+      final expected = fixture['expect'] as Map<String, dynamic>;
+      final stream = fixture['stream'] as List<dynamic>;
+
+      final accepted = await _drive(stream);
+      expect(accepted.error, isNull);
+      expect(
+        accepted.delivered.map((event) => event.type).toList(),
+        equals(expected['eventTypes']),
+      );
+      _assertMessages(_assembleMessages(accepted.delivered), expected);
+      final terminal = accepted.delivered.last as RunFinishedEvent;
+      expect(terminal.outcome?.type, equals('cancelled'));
+
+      final withoutEnd = [
+        for (final event in stream)
+          if ((event as Map<String, dynamic>)['type'] != 'TEXT_MESSAGE_END')
+            event,
+      ];
+      final rejected = await _drive(withoutEnd);
+      expect(rejected.error, isNotNull);
+      expect(
+        rejected.error.toString(),
+        contains("Cannot send 'RUN_FINISHED' while text messages are "
+            'still active'),
+      );
+      expect(
+        rejected.delivered.map((event) => event.type).toList(),
+        equals(['RUN_STARTED', 'TEXT_MESSAGE_START', 'TEXT_MESSAGE_CONTENT']),
+      );
+      // The partial text delivered before the stop stays delivered.
+      final messages = _assembleMessages(rejected.delivered);
+      expect(messages, hasLength(1));
+      expect(messages.single['content'], equals('delivered before the stop'));
+    });
+
+    // Paired control: with a pending child compact stream, the
+    // synthesized child END is delivered before SUBAGENT_FINISHED
+    // whether or not the explicit parent END is present; only the
+    // former accepts RUN_FINISHED, because the parent message is
+    // otherwise still open at the terminal.
+    test('pending child compact stream closes before SUBAGENT_FINISHED',
+        () async {
+      List<dynamic> stream({required bool parentEnd}) => [
+            {'type': 'RUN_STARTED', 'threadId': 't', 'runId': 'r'},
+            {
+              'type': 'SUBAGENT_STARTED',
+              'subagentRunId': 's1',
+              'name': 'worker',
+            },
+            {
+              'type': 'TEXT_MESSAGE_START',
+              'messageId': 'parent-m',
+              'role': 'assistant',
+            },
+            {
+              'type': 'TEXT_MESSAGE_CONTENT',
+              'messageId': 'parent-m',
+              'delta': 'parent ',
+            },
+            {
+              'type': 'TEXT_MESSAGE_CHUNK',
+              'messageId': 'child-m',
+              'role': 'assistant',
+              'delta': 'child ',
+              'subagentRunId': 's1',
+            },
+            if (parentEnd)
+              {'type': 'TEXT_MESSAGE_END', 'messageId': 'parent-m'},
+            {'type': 'SUBAGENT_FINISHED', 'subagentRunId': 's1'},
+            {'type': 'RUN_FINISHED', 'threadId': 't', 'runId': 'r'},
+          ];
+
+      void expectChildEndBeforeSubagentFinished(List<BaseEvent> delivered) {
+        final childEndIndex = delivered.indexWhere(
+          (event) =>
+              event is TextMessageEndEvent && event.messageId == 'child-m',
+        );
+        final subagentFinishedIndex = delivered.indexWhere(
+          (event) => event.type == 'SUBAGENT_FINISHED',
+        );
+        expect(childEndIndex, isNonNegative);
+        expect(subagentFinishedIndex, isNonNegative);
+        expect(childEndIndex, lessThan(subagentFinishedIndex));
+        final childEnd = delivered[childEndIndex] as TextMessageEndEvent;
+        expect(childEnd.subagentRunId, equals('s1'));
+      }
+
+      final accepted = await _drive(stream(parentEnd: true));
+      expect(accepted.error, isNull);
+      expectChildEndBeforeSubagentFinished(accepted.delivered);
+      expect(accepted.delivered.last.type, equals('RUN_FINISHED'));
+
+      final rejected = await _drive(stream(parentEnd: false));
+      expectChildEndBeforeSubagentFinished(rejected.delivered);
+      expect(rejected.error, isNotNull);
+      expect(
+        rejected.error.toString(),
+        contains("Cannot send 'RUN_FINISHED' while text messages are "
+            'still active: parent-m'),
+      );
+      expect(
+        rejected.delivered.map((event) => event.type),
+        isNot(contains('RUN_FINISHED')),
+      );
+    });
   });
 }
