@@ -1,7 +1,11 @@
 import type { Interrupt, ResumeEntry, ToolCall } from "@ag-ui/client";
 import type { ResolvedMCPTool } from "./index";
 
-/** Most calls remembered at once; the oldest is dropped first. */
+/**
+ * Most calls remembered at once. Beyond that, the one whose latest interrupt is
+ * the oldest is dropped, declined or not. If the agent issues a dropped call
+ * again, it counts as a new one.
+ */
 const MAX_INTERRUPTED_CALLS = 1000;
 
 /** Decides whether a `resolved` answer to an interrupt approves its call. */
@@ -20,7 +24,7 @@ interface InterruptedCall extends MCPToolCall {
   threadId: string;
   /** The interrupts that must all be approved before the call may run. */
   interrupts: Interrupt[];
-  /** Kept until the next interrupt, so the call can't come back before it. */
+  /** No answer approves the call anymore; only a new entry can replace it. */
   declined: boolean;
 }
 
@@ -35,8 +39,9 @@ const hasApprovedTrue: IsApproved = ({ payload }) =>
   payload.approved === true;
 
 /**
- * The calls that interrupted runs left open, as the agent streamed them, kept
- * until the user answers the interrupt.
+ * The calls that interrupted runs left open, as the agent streamed them. A call
+ * once put to the user stays remembered until its approval is taken. A new
+ * interrupt can replace what it waits for, but never makes it forgotten.
  */
 export class InterruptedCalls {
   private readonly entries = new Map<string, InterruptedCall>();
@@ -48,11 +53,11 @@ export class InterruptedCalls {
    * in `toolCallId`, or, for an interrupt that names none, every call no other
    * interrupt names.
    *
-   * This replaces what the thread's earlier interrupts left, because interrupt
-   * ids are unique only within a run. An earlier call stays only if a new
-   * interrupt names it, and then waits for that interrupt's answer. One that
-   * was declined or that the agent started again since (`startedIds`) doesn't
-   * stay.
+   * The thread's earlier interrupts no longer count, because interrupt ids are
+   * unique only within a run. An earlier call that a new interrupt names waits
+   * for that interrupt's answer, unless it was declined or the agent started it
+   * again since (`startedIds`). Every other earlier call counts as declined
+   * until an interrupt covers it as issued again.
    */
   remember(
     threadId: string,
@@ -61,17 +66,18 @@ export class InterruptedCalls {
     startedIds: { has(id: string): boolean },
   ): void {
     const askedAgain: MCPToolCall[] = [];
-    for (const [key, entry] of this.entries) {
-      const { call, tool, declined } = entry;
+    for (const entry of this.entries.values()) {
+      const { call, tool } = entry;
       if (entry.threadId !== threadId) continue;
-      this.entries.delete(key);
       if (
-        !declined &&
+        !entry.declined &&
         interrupts.some((i) => i.toolCallId === call.id) &&
         !startedIds.has(call.id)
       ) {
         askedAgain.push({ call, tool });
       }
+      entry.declined = true;
+      entry.interrupts = [];
     }
 
     const unbound = interrupts.filter((i) => i.toolCallId === undefined);
@@ -81,6 +87,7 @@ export class InterruptedCalls {
       if (relevant.length === 0) continue;
 
       const key = keyOf(threadId, call);
+      this.entries.delete(key); // The new entry goes to the end.
       this.entries.set(key, {
         threadId,
         interrupts: relevant,

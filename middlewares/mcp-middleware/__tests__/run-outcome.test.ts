@@ -852,7 +852,7 @@ describe("MCPMiddleware — several runs in one stream", () => {
     },
   );
 
-  it("forgets a remembered call that an earlier run of the stream issued again", async () => {
+  it("blocks a remembered call that an earlier run of the stream issued again", async () => {
     const middleware = createMiddleware();
     await stream(middleware, [...original, interrupted]);
     await stream(middleware, [
@@ -1074,6 +1074,88 @@ describe("MCPMiddleware — several runs in one stream", () => {
         });
       },
     );
+
+    // From the interrupt for `c1` to a last run that approves the newest
+    // interrupt. All interrupts have the same id. The numbers are the amounts
+    // executed: 5 is `c1` as remembered, 7 as issued again, 2 is `c2`.
+    const states: Record<string, [BaseEvent, ResumeEntry[]][]> = {
+      declined: [[success, declined]],
+      unanswered: [],
+      "approved in a failed run": [[cancelled, approved]],
+    };
+    const nexts: Record<string, BaseEvent[][]> = {
+      "an interrupt only for c2": [[...other, interruptedFor("c2")]],
+      "an interrupt that names no call": [[...other, interruptedFor()]],
+      "another interrupt for c1": [[interruptedFor("c1")]],
+      "no interrupt": [],
+    };
+    const reissues: [string, BaseEvent[]][] = [
+      ["issued again with arguments", again],
+      ["issued again without arguments", call()],
+      ["not issued again", []],
+    ];
+    const life: [string, string, number[][]][] = [
+      ["declined", "an interrupt only for c2", [[2], [2], [2]]],
+      ["declined", "an interrupt that names no call", [[2], [2], [2]]],
+      ["declined", "another interrupt for c1", [[], [], []]],
+      ["declined", "no interrupt", [[], [], []]],
+      ["unanswered", "an interrupt only for c2", [[2], [2], [2]]],
+      ["unanswered", "an interrupt that names no call", [[2], [2], [2]]],
+      ["unanswered", "another interrupt for c1", [[7], [5], [5]]],
+      ["unanswered", "no interrupt", [[7], [5], [5]]],
+      ["approved in a failed run", "an interrupt only for c2", [[2], [2], [2]]],
+      [
+        "approved in a failed run",
+        "an interrupt that names no call",
+        [[2], [2], [2]],
+      ],
+      ["approved in a failed run", "another interrupt for c1", [[7], [5], [5]]],
+      ["approved in a failed run", "no interrupt", [[7], [5], [5]]],
+    ];
+
+    it.each(
+      life.flatMap(([state, next, amounts]) =>
+        reissues.map(
+          ([name, reissue], i) =>
+            [state, next, name, reissue, amounts[i]] as const,
+        ),
+      ),
+    )(
+      "c1 %s, then %s, then %s",
+      async (state, next, _reissue, reissue, amounts) => {
+        const middleware = createMiddleware();
+        await stream(middleware, [...original, interrupted]);
+        for (const [ending, resume] of states[state]) {
+          await stream(middleware, [ending], { ...input, resume });
+        }
+        for (const script of nexts[next]) await stream(middleware, script);
+        expect(receivedArguments).toEqual([]);
+
+        const open = snapshot([historyCall("c1"), historyCall("c2")]);
+        await stream(middleware, [open, ...reissue, success], {
+          ...input,
+          resume: approved,
+        });
+
+        expect(receivedArguments).toEqual(
+          amounts.map((amount) => ({ amount })),
+        );
+      },
+    );
+
+    it("runs once after an interrupt for another call when it is issued again and approved", async () => {
+      const middleware = createMiddleware();
+      await stream(middleware, [...original, interrupted]);
+      await stream(middleware, [...other, interruptedFor("c2")]);
+      await stream(middleware, [...again, interruptedFor("c1")]);
+
+      await stream(middleware, [snapshot([historyCall("c1")]), success], {
+        ...input,
+        resume: approved,
+      });
+
+      expect(receivedArguments).toEqual([{ amount: 7 }]);
+    });
 
     it("runs once when two approved runs in parallel issue it again", async () => {
       const middleware = createMiddleware();
