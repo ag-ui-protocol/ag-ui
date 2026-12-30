@@ -4469,8 +4469,9 @@ DENY = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecisio
 @pytest.mark.parametrize("answer, says", [
     (DENY, "The host says no."),
     ({"continue": False, "stopReason": "Stopped by the host."}, "Stopped by the host."),
+    ({"continue_": False, "stopReason": "Stopped by the host."}, "Stopped by the host."),
     ({"decision": "block", "reason": "Blocked by the host."}, "Blocked by the host."),
-], ids=["deny", "continue-false", "decision-block"])
+], ids=["deny", "continue-false", "continue_-false", "decision-block"])
 async def test_a_host_hook_that_stops_a_send_file_call_means_no_upload(monkeypatch, make_input, workdir, answer, says):
     (workdir / "report.md").write_text("# Report")
     log: list = []
@@ -4481,6 +4482,27 @@ async def test_a_host_hook_that_stops_a_send_file_call_means_no_upload(monkeypat
     assert tool_events(events, "tc1") == []
     assert seen["decisions"][0][0] == "deny" or answer is not DENY
     assert ("host answered", SEND) in log
+
+
+@pytest.mark.parametrize("answer, stops", [
+    ({"continue_": False}, True), ({"continue": False}, True),
+    ({"continue_": False, "continue": True}, True), ({"continue_": True, "continue": False}, True),
+    ({"continue_": True}, False), ({"async_": True}, False), ({"async_": True, "asyncTimeout": 5}, False),
+])
+def test_a_hooks_output_is_read_in_the_sdks_spelling_and_the_clis(answer, stops):
+    assert adapter_module._blocks(answer) is stops
+
+
+@pytest.mark.parametrize("answer, sent", [
+    ({"continue": False, "continue_": True, "stopReason": "x"}, {"continue": False, "stopReason": "x"}),
+    ({"async_": True, "asyncTimeout": 5, **DENY}, DENY),
+    (DENY, DENY),
+])
+async def test_a_stop_reaches_the_cli_as_one(answer, sent):
+    from claude_agent_sdk._internal.query import _convert_hook_output_for_cli
+
+    stopped, _ = await adapter_module._ask_host_hooks([host_matcher(answer, [], delay=0)], {}, "tc1", None)
+    assert stopped is not None and _convert_hook_output_for_cli(stopped) == sent
 
 
 async def test_a_host_hook_is_asked_before_anything_is_uploaded(monkeypatch, make_input, workdir):

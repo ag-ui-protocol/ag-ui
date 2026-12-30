@@ -265,7 +265,7 @@ available" without asking any hook), and only once the host's own PreToolUse hoo
 in `hooks`) have answered: the CLI asks all matching hooks at once, so the adapter takes the host's
 hooks whose matcher may match `send_file` and asks them itself, in order and each under its
 matcher's timeout, before it uploads; the CLI's copies of them answer nothing for `send_file`. A
-host hook that denies the call, returns `continue: false` or `decision: "block"`, or fails or runs
+host hook that denies the call, returns `continue_: false` (or `continue: false`) or `decision: "block"`, or fails or runs
 out of time under `on_failure: "block"`, stops the call with nothing uploaded, and the client never
 sees it. A host hook that fails otherwise counts as no decision, as the CLI counts it. What a host
 hook adds beside its decision (`systemMessage`, `additionalContext`) is passed on, and an

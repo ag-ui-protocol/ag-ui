@@ -338,13 +338,25 @@ def _send_file_hooks_first(hooks: Any) -> tuple[dict, list]:
 _DEFAULT_HOOK_TIMEOUT_SECONDS = 60
 
 
+def _stops_the_turn(output: dict) -> bool:
+    """``continue: false``, in the SDK's Python spelling (``continue_``, which it sends the CLI as ``continue``) or the CLI's."""
+    return output.get('continue_') is False or output.get('continue') is False
+
+
 def _blocks(output: Any) -> bool:
     """Whether a PreToolUse hook's output stops the call."""
     if not isinstance(output, dict):
         return False
     specific = output.get('hookSpecificOutput')
-    return (output.get('continue') is False or output.get('decision') == 'block'
+    return (_stops_the_turn(output) or output.get('decision') == 'block'
             or (isinstance(specific, dict) and specific.get('permissionDecision') == 'deny'))
+
+
+def _stopping(output: dict) -> dict:
+    """``output``, which stops the call, as the CLI is sure to read it: not as an async answer, nor as two of ``continue``."""
+    dropped = {'async', 'async_', 'asyncTimeout'} | ({'continue', 'continue_'} if _stops_the_turn(output) else set())
+    kept = {key: value for key, value in output.items() if key not in dropped}
+    return {**kept, 'continue_': False} if _stops_the_turn(output) else kept
 
 
 def _reason_of(output: dict) -> str:
@@ -378,8 +390,8 @@ async def _ask_host_hooks(matchers: list, hook_input: dict, tool_use_id: Any, co
                 continue
             if output is None and blocks_on_failure:
                 return _denial("A PreToolUse hook gave no answer, so the call was stopped. Nothing was sent."), answers
-            if _blocks(output):
-                return output, answers
+            if isinstance(output, dict) and _blocks(output):
+                return _stopping(output), answers
             if isinstance(output, dict):
                 answers.append(output)
     return None, answers

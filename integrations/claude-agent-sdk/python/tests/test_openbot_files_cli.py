@@ -283,13 +283,15 @@ def host_hook(decision, log):
         if decision == "deny":
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                            "permissionDecisionReason": "The host says no."}}
+        if decision == "stop":
+            return {"continue_": False, "stopReason": "The host stops here."}
         return {}
 
     return hook
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("host", ["deny-hook", "disallowed-tools", "settings-deny-rule", "allowing-hook"])
+@pytest.mark.parametrize("host", ["deny-hook", "stopping-hook", "disallowed-tools", "settings-deny-rule", "allowing-hook"])
 async def test_the_bundled_cli_uploads_nothing_for_a_call_the_hosts_hooks_or_rules_deny(
         tmp_path, monkeypatch, make_input, host):
     config = str(tmp_path / "claude")
@@ -311,9 +313,10 @@ async def test_the_bundled_cli_uploads_nothing_for_a_call_the_hosts_hooks_or_rul
         listener = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         listener.start()
         options: dict = {"model": "claude-haiku-4-5", "tools": [], "cwd": str(work), "env": cli_env(server, config)}
-        if host in ("deny-hook", "allowing-hook"):
+        decisions = {"deny-hook": "deny", "stopping-hook": "stop", "allowing-hook": "allow"}
+        if host in decisions:
             options["hooks"] = {"PreToolUse": [HookMatcher(matcher=SEND, hooks=[
-                cast(Any, host_hook("deny" if host == "deny-hook" else "allow", log))])]}
+                cast(Any, host_hook(decisions[host], log))])]}
         elif host == "disallowed-tools":
             options["disallowed_tools"] = [SEND]
         else:
@@ -340,6 +343,10 @@ async def test_the_bundled_cli_uploads_nothing_for_a_call_the_hosts_hooks_or_rul
     # Denied: no upload request at all, and the client sees no tool call (nor its denial).
     assert fake.uploads == [] and ("upload", "started", None) not in log
     assert tool_events == [] and not pending(events)
+    if host == "stopping-hook":
+        # The SDK sends `continue_` to the CLI as `continue`, which ends the turn there.
+        assert len(server.model_requests) == 1
+        return
     # The model got the denial as the call's result.
     denied = tool_results(server.model_requests[1])[FIRST]
     assert denied.get("is_error")
