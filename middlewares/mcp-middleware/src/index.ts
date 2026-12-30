@@ -193,7 +193,9 @@ class IssuedCalls {
   readonly calls = new Map<string, ToolCall>();
   /** Calls whose run didn't succeed, unless a later run issued them again. */
   private readonly withdrawn = new Set<string>();
-  private readonly currentRun = new Set<string>();
+  private currentRun = new Set<string>();
+  /** The calls of the run that ended last. */
+  private lastRun = new Set<string>();
   // The rest holds over all streams and only grows.
   private readonly answered = new Set<string>();
   /** Ids seen with arguments, or under another name than the first one. */
@@ -207,6 +209,7 @@ class IssuedCalls {
     this.calls.clear();
     this.withdrawn.clear();
     this.currentRun.clear();
+    this.lastRun.clear();
   }
 
   /** Chunk events arrive here already expanded to START / ARGS / END. */
@@ -265,12 +268,23 @@ class IssuedCalls {
     if (!success) {
       for (const id of this.currentRun) this.withdrawn.add(id);
     }
-    this.currentRun.clear();
+    this.lastRun = this.currentRun;
+    this.currentRun = new Set();
   }
 
   /** The calls a successful end of the stream hands over for execution. */
   executable(): ToolCall[] {
     return [...this.calls.values()].filter(({ id }) => !this.withdrawn.has(id));
+  }
+
+  /**
+   * The calls an interrupt at the end of the stream can be about: also those of
+   * the interrupted run itself, but not those an earlier run withdrew.
+   */
+  awaitingAnswer(): ToolCall[] {
+    return [...this.calls.values()].filter(
+      ({ id }) => !this.withdrawn.has(id) || this.lastRun.has(id),
+    );
   }
 
   /** Whether the call was started without the arguments it is known to have. */
@@ -533,7 +547,7 @@ export class MCPMiddleware extends Middleware {
               runInput.threadId,
               outcome.interrupts,
               resolveIssued(
-                [...issued.calls.values()],
+                issued.awaitingAnswer(),
                 remembered.filter((e) => !e.declined).map((e) => e.call),
               ),
               issued.calls,

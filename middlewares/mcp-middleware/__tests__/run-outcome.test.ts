@@ -738,6 +738,19 @@ describe("MCPMiddleware — several runs in one stream", () => {
   }
 
   const original = call('{"amount":5}');
+  const other: BaseEvent[] = [
+    {
+      type: EventType.TOOL_CALL_START,
+      toolCallId: "c2",
+      toolCallName: "mcp__s__transfer",
+    },
+    {
+      type: EventType.TOOL_CALL_ARGS,
+      toolCallId: "c2",
+      delta: '{"amount":2}',
+    },
+    { type: EventType.TOOL_CALL_END, toolCallId: "c2" },
+  ];
 
   it.each<[string, BaseEvent[], unknown[], number]>([
     [
@@ -875,20 +888,6 @@ describe("MCPMiddleware — several runs in one stream", () => {
   ])(
     "knows in a continuation the arguments of %s in the stream before",
     async (_name, script) => {
-      const other: BaseEvent[] = [
-        {
-          type: EventType.TOOL_CALL_START,
-          toolCallId: "c2",
-          toolCallName: "mcp__s__transfer",
-        },
-        {
-          type: EventType.TOOL_CALL_ARGS,
-          toolCallId: "c2",
-          delta: '{"amount":2}',
-        },
-        { type: EventType.TOOL_CALL_END, toolCallId: "c2" },
-      ];
-
       const warnings = await stream(
         createMiddleware(),
         [...script, snapshot([]), ...other, success],
@@ -902,6 +901,76 @@ describe("MCPMiddleware — several runs in one stream", () => {
       });
     },
   );
+
+  const cancelled = finished(input, { type: "cancelled" });
+  const interruptedFor = (toolCallId?: string) =>
+    finished(input, {
+      type: "interrupt",
+      interrupts: [{ id: "i1", reason: "tool_call", toolCallId }],
+    });
+
+  it.each<[string, BaseEvent[], number[]]>([
+    [
+      "not the call of a cancelled run before",
+      [...original, cancelled, nextRun, ...other, interruptedFor()],
+      [2],
+    ],
+    [
+      "not the call of an interrupted run before",
+      [...original, interruptedFor(), nextRun, ...other, interruptedFor()],
+      [2],
+    ],
+    [
+      "not the call of a run before that never finished",
+      [...original, nextRun, ...other, interruptedFor()],
+      [2],
+    ],
+    [
+      "all calls of the interrupted run",
+      [...original, ...other, interruptedFor()],
+      [2, 5],
+    ],
+    [
+      "the open call of a successful run before",
+      [...original, success, nextRun, ...other, interruptedFor()],
+      [2, 5],
+    ],
+    [
+      "a call the interrupted run issued again",
+      [
+        ...original,
+        cancelled,
+        nextRun,
+        ...call('{"amount":7}'),
+        ...other,
+        interruptedFor(),
+      ],
+      [2, 7],
+    ],
+    [
+      "only the call the interrupt names",
+      [...original, ...other, interruptedFor("c2")],
+      [2],
+    ],
+  ])("an approval executes %s", async (_name, script, amounts) => {
+    const middleware = createMiddleware();
+    await stream(middleware, script);
+    expect(executions).toBe(0);
+
+    const open = [historyCall("c1"), historyCall("c2")];
+    await stream(middleware, [snapshot(open), success], {
+      ...input,
+      resume: [
+        { interruptId: "i1", status: "resolved", payload: { approved: true } },
+      ],
+    });
+
+    // The calls run in parallel, so they arrive in any order.
+    expect(receivedArguments).toHaveLength(amounts.length);
+    expect(receivedArguments).toEqual(
+      expect.arrayContaining(amounts.map((amount) => ({ amount }))),
+    );
+  });
 
   it.each<[string, BaseEvent[], unknown]>([
     [
