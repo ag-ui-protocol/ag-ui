@@ -1410,6 +1410,17 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual((history[1] as? AssistantMessage)?.toolCalls?.first?.function.arguments, chartArgs)
     }
 
+    func test_reopenedText_appendsToTheRecordedMessage() async throws {
+        let events = text("a1", "Hello") + text("a1", " world")
+        let (agent, _) = try await makeAgent(scripts: [run("r1", events)])
+
+        try await drain(agent.chat(message: "Hi", threadId: "t1"))
+
+        let replies = await agent.history(for: "t1").compactMap { $0 as? AssistantMessage }
+        XCTAssertEqual(replies.map(\.id), ["a1"])
+        XCTAssertEqual(replies.map(\.content), ["Hello world"])
+    }
+
     func test_snapshotCorrectingArguments_runsTheToolWithThem() async throws {
         func snapshot(_ arguments: String) -> MessagesSnapshotEvent {
             MessagesSnapshotEvent(messages: [
@@ -1463,6 +1474,23 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         let history = await agent.history(for: "t1")
         XCTAssertEqual(history.map(\.id), ["u1", "a1"])
         XCTAssertEqual((history[1] as? AssistantMessage)?.content, "Hello world")
+    }
+
+    func test_snapshotRestatingOpenText_replacesTheDraftPrefix() async throws {
+        let events: [any AGUIEvent] = [
+            TextMessageStartEvent(messageId: "a1"),
+            TextMessageContentEvent(messageId: "a1", delta: "Hello"),
+            MessagesSnapshotEvent(messages: [AssistantMessage(id: "a1", content: "Corrected")]),
+            TextMessageContentEvent(messageId: "a1", delta: " world"),
+            TextMessageEndEvent(messageId: "a1"),
+        ]
+        let (agent, _) = try await makeAgent(scripts: [run("r1", events)])
+
+        try await drain(agent.chat(message: "Hi", threadId: "t1"))
+
+        let history = await agent.history(for: "t1")
+        XCTAssertEqual(history.map(\.id), ["a1"])
+        XCTAssertEqual((history.first as? AssistantMessage)?.content, "Corrected world")
     }
 
     func test_snapshotOmittingClosedCall_dropsItWithoutExecutionOrFollowUp() async throws {

@@ -508,7 +508,11 @@ public final class StatefulAgUiAgent: Sendable {
                 // Calls made so far are complete once the agent starts writing text.
                 await recordCalls(calls.takeComplete(), threadId: threadId, generation: generation)
                 callsMessageId = nil
-                textMessage = AssistantMessage(id: start.messageId, content: "")
+                let recorded = await historyManager.history(for: threadId)
+                    .last { $0.id == start.messageId } as? AssistantMessage
+                textMessage = AssistantMessage(
+                    id: start.messageId, content: recorded?.content ?? "", name: recorded?.name
+                )
 
             case let content as TextMessageContentEvent:
                 if let msg = textMessage, msg.id == content.messageId {
@@ -608,6 +612,9 @@ public final class StatefulAgUiAgent: Sendable {
                 // update its entry when the call is recorded. Closed calls it omits are gone.
                 let restated = msgSnapshot.messages.compactMap { $0 as? AssistantMessage }
                 calls.reconcile(with: restated.flatMap { $0.toolCalls ?? [] })
+                if let text = textMessage, let message = restated.last(where: { $0.id == text.id }) {
+                    textMessage = AssistantMessage(id: text.id, content: message.content ?? "", name: message.name)
+                }
 
             default:
                 break
