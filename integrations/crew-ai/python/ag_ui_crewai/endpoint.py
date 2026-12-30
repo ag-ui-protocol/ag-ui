@@ -7,6 +7,7 @@ import re
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable
+from copy import deepcopy
 from inspect import isawaitable
 from typing import Any
 from fastapi import APIRouter, FastAPI, Request
@@ -53,7 +54,7 @@ from ag_ui.core import RunAgentInput, EventType, RunStartedEvent, RunErrorEvent,
 from ag_ui.core.events import MessagesSnapshotEvent
 from ag_ui.encoder import EventEncoder
 
-from .context import flow_context
+from .context import flow_context, forwarded_props_context
 from .utils import camel_to_snake, dump_agui_message
 # Toolkit split: routes the A2UI component-schema context entry (stamped by
 # ``@ag-ui/a2ui-middleware``) into ``state["ag-ui"]`` for the a2ui subagent tool.
@@ -700,6 +701,9 @@ async def _run_flow_frame_stream(
     and crewai enqueues the frame via ``loop.call_soon_threadsafe`` (a later
     loop turn), the raw event is ALWAYS parked before its frame is dequeued.
     """
+    # Copied because a listed prop shares its nested values with Flow state, which
+    # the Flow may change.
+    props_token = forwarded_props_context.set(deepcopy(input_data.forwarded_props))
     token = flow_context.set(flow_copy)
     translator = StreamFrameTranslator(
         thread_id=input_data.thread_id,
@@ -1461,6 +1465,7 @@ async def _run_flow_frame_stream(
                     pending_raw.clear()
                 finally:
                     flow_context.reset(token)
+                    forwarded_props_context.reset(props_token)
 
 
 def _run_flow_stream(

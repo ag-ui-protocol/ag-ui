@@ -127,14 +127,35 @@ persist its state. Messages, tools, context and A2UI are not affected.
 - With checkpoints on, a client can go back to an earlier checkpoint of the same
   thread, which brings back older values.
 - `forwardedProps` write a state field only when `client_state_keys` lists it.
-  Keys are converted to snake_case first, so `uiTheme` writes `ui_theme`. A Flow
-  has no other way to read custom `forwardedProps`. Setting the list for a prop
-  also limits `state`, so include the other shared fields too.
+  Keys are converted to snake_case first, so `uiTheme` writes `ui_theme`. Setting
+  the list for a prop also limits `state`, so include the other shared fields too.
+  To read a prop without writing state, see
+  [Forwarded properties](#forwarded-properties).
 - The adapter loads the conversation named by `threadId`. Your app must check
   that the caller may use that thread, for example with a FastAPI dependency
   passed as `dependencies=[...]`.
 
 `add_crewai_crew_fastapi_endpoint` takes the same option.
+
+### Forwarded properties
+
+`get_forwarded_props()` returns the `forwardedProps` of the current request, with
+the keys and values the client sent. Call it from Flow methods, crews and tools:
+
+```python
+from ag_ui_crewai import get_forwarded_props
+
+class MyFlow(Flow[CopilotKitState]):
+    @start()
+    async def chat(self):
+        page_size = get_forwarded_props().get("pageSize", 20)
+```
+
+The result is a copy, so changing it affects nothing else. It is not part of Flow
+state: it is not saved, and it is not sent back in state snapshots. The client
+chooses these values, so check them as you would any other request input. A thread
+that you start yourself sees them only if you run it in a copy of the current
+context (`contextvars.copy_context()`).
 
 ### Conversational Flows
 
