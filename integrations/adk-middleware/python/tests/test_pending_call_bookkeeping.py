@@ -294,6 +294,54 @@ async def test_failed_first_read_leaves_the_result_open(session_service, recorde
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failing", ["write", "read"])
+async def test_run_fails_when_a_call_cannot_be_recorded(
+    session_service, recorded, monkeypatch, failing
+):
+    """The client is not handed calls whose results would be skipped later."""
+    llm = ScriptedLlm(turns=[model_call("pick_color", "c1") + model_call("pick_color", "c2")])
+    agent = build_agent(llm, session_service, recorded)
+    manager = agent._session_manager
+    set_state_value, get_session = manager.set_state_value, session_service.get_session
+    recorded_calls = []
+    failures = []
+
+    def fails(kind: str) -> bool:
+        """The first access of this kind after c1 is recorded fails, once."""
+        if kind != failing or failures or not recorded_calls:
+            return False
+        failures.append(kind)
+        return True
+
+    async def set_state(**kwargs):
+        if kwargs["key"] == "pending_tool_calls":
+            if fails("write"):
+                return False
+            recorded_calls.append(list(kwargs["value"]))
+        return await set_state_value(**kwargs)
+
+    async def read(**kwargs):
+        # The write of c1 reads the session as well.
+        session = await get_session(**kwargs)
+        if session and session.state.get("pending_tool_calls") and fails("read"):
+            raise RuntimeError("backend unavailable")
+        return session
+
+    monkeypatch.setattr(manager, "set_state_value", set_state)
+    monkeypatch.setattr(session_service, "get_session", read)
+
+    events = await run(agent, [USER], run_id="run_1")
+
+    types_seen = [event.type.value for event in events]
+    assert failures == [failing]
+    assert types_seen[-1] == "RUN_ERROR"
+    assert events[-1].code == "PENDING_TOOL_CALLS_ERROR"
+    assert "TOOL_CALL_END" not in types_seen
+    assert (await load_session(session_service)).state["pending_tool_calls"] == []
+    await agent.close()
+
+
+@pytest.mark.asyncio
 async def test_adk_request_names_are_not_offered_to_the_model(session_service, recorded):
     llm = ScriptedLlm()
     agent = build_agent(llm, session_service, recorded)

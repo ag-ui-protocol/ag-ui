@@ -153,6 +153,10 @@ class _SessionLookupError(Exception):
     """A session backend read failed. The detail is logged, not sent."""
 
 
+class _PendingCallNotRecordedError(Exception):
+    """An open tool call could not be written to the session."""
+
+
 def _log_session_lookup_failure(thread_id: str, app_name: str, user_id: str) -> None:
     # Backend errors can name internal resources or other users' sessions,
     # so the detail goes to the log, not the client.
@@ -248,6 +252,10 @@ class _HitlDeferringQueue(asyncio.Queue):
         """Release all buffered HITL TCEs onto the underlying queue."""
         for event in list(self._deferred_hitl_ends.values()):
             await super().put(event)
+        self._deferred_hitl_ends.clear()
+
+    def discard_deferred(self) -> None:
+        """Drop all buffered HITL TCEs; the client never sees these calls end."""
         self._deferred_hitl_ends.clear()
 
 
@@ -1092,22 +1100,30 @@ class ADKAgent:
         Idempotent: safe to call multiple times. No-op when ``event_queue``
         is not a :class:`_HitlDeferringQueue` or has no deferred events.
         See issue #1755.
+
+        Raises:
+            _PendingCallNotRecordedError: A call could not be recorded. Its
+                result would be skipped later, so none of the buffered calls is
+                released and none stays recorded.
         """
         if not isinstance(event_queue, _HitlDeferringQueue):
             return
+        recorded: List[str] = []
         for hitl_tool_call_id in list(event_queue.deferred_hitl_ids):
-            try:
-                await self._add_pending_tool_call_with_context(
-                    thread_id, hitl_tool_call_id, app_name, user_id
-                )
-            except Exception as persist_error:
-                logger.error(
-                    f"Failed to persist HITL pending_tool_call "
-                    f"{hitl_tool_call_id} for thread {thread_id}: "
-                    f"{persist_error}"
-                )
+            if await self._add_pending_tool_call_with_context(
+                thread_id, hitl_tool_call_id, app_name, user_id
+            ) is False:
+                event_queue.discard_deferred()
+                for recorded_id in recorded:
+                    await self._remove_pending_tool_call(
+                        thread_id, recorded_id, user_id, app_name=app_name
+                    )
+                raise _PendingCallNotRecordedError
+            recorded.append(hitl_tool_call_id)
 
-    async def _add_pending_tool_call_with_context(self, thread_id: str, tool_call_id: str, app_name: str, user_id: str):
+    async def _add_pending_tool_call_with_context(
+        self, thread_id: str, tool_call_id: str, app_name: str, user_id: str
+    ) -> bool:
         """Add a tool call to the session's pending list for HITL tracking.
 
         Args:
@@ -1115,24 +1131,25 @@ class ADKAgent:
             tool_call_id: The tool call ID to track
             app_name: App name (for session lookup)
             user_id: User ID (for session lookup)
+
+        Returns:
+            False if the list could not be read or written. A thread without a
+            session has no list, which is not a failure.
         """
         # Get the backend session_id from cache
         metadata = self._get_session_metadata(thread_id, user_id, app_name=app_name)
         if not metadata:
             logger.warning(f"No session metadata for thread {thread_id}, cannot add pending tool call")
-            return
+            return True
 
         session_id, _, _ = metadata
         logger.debug(f"Adding pending tool call {tool_call_id} for thread {thread_id} (session {session_id})")
         try:
-            # Get current pending calls using SessionManager
-            pending_calls = await self._session_manager.get_state_value(
-                session_id=session_id,
-                app_name=app_name,
-                user_id=user_id,
-                key="pending_tool_calls",
-                default=[]
-            )
+            # A failed read must not look like an empty list: the write below
+            # would drop the calls already on it.
+            pending_calls = await self._get_pending_tool_call_ids(
+                thread_id, user_id, app_name=app_name, raise_on_error=True
+            ) or []
 
             # Add new tool call if not already present
             if tool_call_id not in pending_calls:
@@ -1147,10 +1164,14 @@ class ADKAgent:
                     value=pending_calls
                 )
 
-                if success:
-                    logger.info(f"Added tool call {tool_call_id} to thread {thread_id} pending list")
+                if not success:
+                    logger.error(f"Failed to add pending tool call {tool_call_id} to thread {thread_id}")
+                    return False
+                logger.info(f"Added tool call {tool_call_id} to thread {thread_id} pending list")
+            return True
         except Exception as e:
             logger.error(f"Failed to add pending tool call {tool_call_id} to thread {thread_id}: {e}")
+            return False
 
     async def _add_pending_confirm_changes(
         self, session_id: str, app_name: str, user_id: str, confirm_ids: List[str]
@@ -5066,6 +5087,19 @@ class ADKAgent:
         except _SessionLookupError:
             # Logged with the backend detail where the read failed.
             await event_queue.put(_session_lookup_error_event())
+            await event_queue.put(None)
+        except _PendingCallNotRecordedError:
+            # Logged where the write failed.
+            await event_queue.put(
+                RunErrorEvent(
+                    type=EventType.RUN_ERROR,
+                    message=(
+                        "Failed to save the open tool calls of this run, so "
+                        "their results could not be accepted."
+                    ),
+                    code="PENDING_TOOL_CALLS_ERROR",
+                )
+            )
             await event_queue.put(None)
         except Exception as e:
             logger.error(f"Background execution error: {e}", exc_info=True)
