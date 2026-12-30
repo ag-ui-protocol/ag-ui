@@ -20,8 +20,6 @@ import { tmpdir } from "os";
 import { join } from "path";
 import {
   Agent as StrandsAgentCore,
-  BedrockModel,
-  FileStorage,
   SessionManager,
   type Message as StrandsMessage,
 } from "@strands-agents/sdk";
@@ -33,15 +31,19 @@ import { convertAguiContentToStrandsDetailed } from "../utils";
 import {
   AUDIO_DROP_FOR_UNSUPPORTED_MODEL,
   InstalledAudioBlock,
+  STORAGES,
   bedrockConverseModel,
+  bedrockRequest,
   collect,
   expectNoRunError,
+  legacyStorage,
   minimalRunInput,
   modelTurn,
   realStrandsAgent,
   snapshotPathOf,
   threadAgent,
   type ScriptedModel,
+  type Storage,
 } from "./helpers";
 
 const SESSION_ID = "attachments-session";
@@ -102,40 +104,6 @@ function attachmentsMessage(): Message {
     ] as InputContent[],
   } as Message;
 }
-
-type Storage = () => ConstructorParameters<typeof SessionManager>[0]["storage"];
-
-const legacyStorage =
-  (dir: string): Storage =>
-  () => ({ snapshot: new FileStorage(dir) });
-
-/**
- * The unified `Storage` backend newer SDKs ship, or undefined where the
- * installed SDK predates it. The specifier is held in a variable so this file
- * still typechecks against an SDK without the subpath.
- */
-async function unifiedStorage(): Promise<
-  ((dir: string) => Storage) | undefined
-> {
-  const specifier = "@strands-agents/sdk/storage";
-  try {
-    const mod = (await import(specifier)) as {
-      LocalFileStorage?: new (dir: string) => unknown;
-    };
-    const LocalFileStorage = mod.LocalFileStorage;
-    if (!LocalFileStorage) return undefined;
-    return (dir) => () => new LocalFileStorage(dir) as never;
-  } catch {
-    return undefined;
-  }
-}
-
-const UNIFIED = await unifiedStorage();
-
-const STORAGES: Array<[string, ((dir: string) => Storage) | undefined]> = [
-  ["legacy snapshot FileStorage", legacyStorage],
-  ["unified LocalFileStorage", UNIFIED],
-];
 
 function persistedAdapter(
   storage: Storage,
@@ -210,22 +178,6 @@ function mediaBlocks(messages: Array<Record<string, unknown>>) {
       ["image", "document", "video", "audio"].includes(kindOf(block)),
     ),
   );
-}
-
-/** What the Bedrock Converse formatter would send; no AWS call is made. */
-function bedrockRequest(messages: StrandsMessage[]) {
-  const bedrock = new BedrockModel({
-    modelId: "anthropic.claude-3-haiku-20240307-v1:0",
-    clientConfig: { region: "us-east-1" },
-  });
-  return (
-    bedrock as unknown as {
-      _formatRequest(
-        messages: StrandsMessage[],
-        options: object,
-      ): { messages: Array<{ role: string; content: unknown[] }> };
-    }
-  )._formatRequest(messages, {});
 }
 
 function expectNameFreeProviderRequest(seen: StrandsMessage[]): void {
