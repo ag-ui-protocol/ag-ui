@@ -93,6 +93,162 @@ void main() {
     }
   }
 
+  test('parent tool result closes its lane, not the child caller lane',
+      () async {
+    final result = await consumeChunks([
+      runStart,
+      start('s'),
+      {
+        'type': 'TOOL_CALL_START',
+        'toolCallId': 'c',
+        'toolCallName': 'lookup',
+        'subagentRunId': 's',
+      },
+      {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'c', 'delta': '{}'},
+      {'type': 'TOOL_CALL_END', 'toolCallId': 'c'},
+      chunk('TEXT_MESSAGE', 'child', 's'),
+      chunk('TEXT_MESSAGE', 'parent', null),
+      {
+        'type': 'TOOL_CALL_RESULT',
+        'messageId': 'result',
+        'toolCallId': 'c',
+        'content': 'found',
+      },
+      chunk('TEXT_MESSAGE', null, 's', delta: 'child continues'),
+      finish('s'),
+      runFinish,
+    ]);
+    expect(result.errors, isEmpty);
+    expect(types(result.events), [
+      'RUN_STARTED',
+      'SUBAGENT_STARTED',
+      'TOOL_CALL_START',
+      'TOOL_CALL_ARGS',
+      'TOOL_CALL_END',
+      'TEXT_MESSAGE_START',
+      'TEXT_MESSAGE_CONTENT',
+      'TEXT_MESSAGE_START',
+      'TEXT_MESSAGE_CONTENT',
+      'TEXT_MESSAGE_END',
+      'TOOL_CALL_RESULT',
+      'TEXT_MESSAGE_CONTENT',
+      'TEXT_MESSAGE_END',
+      'SUBAGENT_FINISHED',
+      'RUN_FINISHED',
+    ]);
+    final parentEnd = result.events[9] as TextMessageEndEvent;
+    expect(parentEnd.messageId, 'parent');
+    expect(parentEnd.subagentRunId, isNull);
+    final toolResult = result.events[10] as ToolCallResultEvent;
+    expect(toolResult.messageId, 'result');
+    expect(toolResult.toolCallId, 'c');
+    expect(toolResult.subagentRunId, isNull);
+    expect(toolResult.content, 'found');
+    final continuation = result.events[11] as TextMessageContentEvent;
+    expect(continuation.messageId, 'child');
+    expect(continuation.subagentRunId, 's');
+    expect(continuation.delta, 'child continues');
+    final childEnd = result.events[12] as TextMessageEndEvent;
+    expect(childEnd.messageId, 'child');
+    expect(childEnd.subagentRunId, 's');
+  });
+
+  test('untagged reasoning end inherits the span owner, not message owner',
+      () async {
+    final result = await consumeChunks([
+      runStart,
+      start('s'),
+      {'type': 'REASONING_START', 'messageId': 'span', 'subagentRunId': 's'},
+      chunk('REASONING_MESSAGE', 'span', null),
+      chunk('REASONING_MESSAGE', 'inner', 's'),
+      {'type': 'REASONING_END', 'messageId': 'span'},
+      chunk('REASONING_MESSAGE', null, null, delta: 'parent continues'),
+      finish('s'),
+      runFinish,
+    ]);
+    expect(result.errors, isEmpty);
+    expect(types(result.events), [
+      'RUN_STARTED',
+      'SUBAGENT_STARTED',
+      'REASONING_START',
+      'REASONING_MESSAGE_START',
+      'REASONING_MESSAGE_CONTENT',
+      'REASONING_MESSAGE_START',
+      'REASONING_MESSAGE_CONTENT',
+      'REASONING_MESSAGE_END',
+      'REASONING_END',
+      'REASONING_MESSAGE_CONTENT',
+      'SUBAGENT_FINISHED',
+      'REASONING_MESSAGE_END',
+      'RUN_FINISHED',
+    ]);
+    final childEnd = result.events[7] as ReasoningMessageEndEvent;
+    expect(childEnd.messageId, 'inner');
+    expect(childEnd.subagentRunId, 's');
+    final spanEnd = result.events[8] as ReasoningEndEvent;
+    expect(spanEnd.messageId, 'span');
+    expect(spanEnd.subagentRunId, isNull);
+    final continuation = result.events[9] as ReasoningMessageContentEvent;
+    expect(continuation.messageId, 'span');
+    expect(continuation.subagentRunId, isNull);
+    expect(continuation.delta, 'parent continues');
+    final parentEnd = result.events[11] as ReasoningMessageEndEvent;
+    expect(parentEnd.messageId, 'span');
+    expect(parentEnd.subagentRunId, isNull);
+  });
+
+  test('conflicting span end is rejected before flushing a sibling lane',
+      () async {
+    final result = await consumeChunks([
+      runStart,
+      start('s'),
+      start('q'),
+      {'type': 'REASONING_START', 'messageId': 'span', 'subagentRunId': 's'},
+      chunk('REASONING_MESSAGE', 'inner', 's'),
+      chunk('TEXT_MESSAGE', 'sibling', 'q'),
+      {'type': 'REASONING_END', 'messageId': 'span', 'subagentRunId': 'q'},
+      finish('s'),
+      finish('q'),
+      runFinish,
+    ]);
+    expect(result.errors.single, isA<ValidationError>());
+    expect((result.errors.single as ValidationError).field, 'subagentRunId');
+    expect(types(result.events), [
+      'RUN_STARTED',
+      'SUBAGENT_STARTED',
+      'SUBAGENT_STARTED',
+      'REASONING_START',
+      'REASONING_MESSAGE_START',
+      'REASONING_MESSAGE_CONTENT',
+      'TEXT_MESSAGE_START',
+      'TEXT_MESSAGE_CONTENT',
+    ]);
+  });
+
+  test('closed reasoning span ID may reopen for another owner', () async {
+    final result = await consumeChunks([
+      runStart,
+      start('s'),
+      start('q'),
+      {'type': 'REASONING_START', 'messageId': 'span', 'subagentRunId': 's'},
+      {'type': 'REASONING_END', 'messageId': 'span'},
+      {'type': 'REASONING_START', 'messageId': 'span', 'subagentRunId': 'q'},
+      chunk('REASONING_MESSAGE', 'sibling', 'q'),
+      {'type': 'REASONING_END', 'messageId': 'span'},
+      finish('s'),
+      finish('q'),
+      runFinish,
+    ]);
+    expect(result.errors, isEmpty);
+    final childEnd = result.events.whereType<ReasoningMessageEndEvent>().single;
+    expect(childEnd.messageId, 'sibling');
+    expect(childEnd.subagentRunId, 'q');
+    expect(types(result.events).sublist(8, 10), [
+      'REASONING_MESSAGE_END',
+      'REASONING_END',
+    ]);
+  });
+
   test('same-owner kind switch closes prior stream before opening next',
       () async {
     final result = await consumeChunks([

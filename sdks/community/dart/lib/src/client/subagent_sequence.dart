@@ -18,6 +18,7 @@ class SubagentSequence {
   final Set<String> _attributedBeforeStart = {};
   final Map<String, String?> _messages = {};
   final Map<String, String?> _reasoning = {};
+  final Map<String, String?> _reasoningSpans = {};
   final Map<String, String?> _tools = {};
   final Map<String, String?> _activities = {};
   final Set<(String?, String)> _steps = {};
@@ -87,6 +88,7 @@ class SubagentSequence {
           );
         }
         _activeRunId = null;
+        _reasoningSpans.clear();
         return;
       case RunErrorEvent():
         _reset();
@@ -112,6 +114,11 @@ class SubagentSequence {
       case TextMessageContentEvent(:final messageId):
       case TextMessageEndEvent(:final messageId):
         _check(_messages, messageId, owner);
+      case ReasoningStartEvent(:final messageId):
+        _open(_reasoningSpans, messageId, owner);
+      case ReasoningEndEvent(:final messageId):
+        _check(_reasoningSpans, messageId, owner);
+        _reasoningSpans.remove(messageId);
       case ReasoningMessageStartEvent(:final messageId):
         _open(_reasoning, messageId, owner);
       case ReasoningMessageChunkEvent(:final messageId):
@@ -171,6 +178,15 @@ class SubagentSequence {
   /// state. Untagged explicit events keep their original wire shape.
   String? laneForExplicit(BaseEvent event, Map<String, dynamic> wire) {
     final owner = _owner(wire);
+    // Span IDs are independent of the reasoning message IDs. Check before
+    // expansion can emit the END of an unrelated lane.
+    if (event case ReasoningStartEvent(:final messageId)) {
+      _check(_reasoningSpans, messageId, owner);
+    }
+    if (event case ReasoningEndEvent(:final messageId)) {
+      _check(_reasoningSpans, messageId, owner);
+      return owner ?? _reasoningSpans[messageId];
+    }
     return switch (event) {
       TextMessageContentEvent(:final messageId) ||
       TextMessageEndEvent(:final messageId) =>
@@ -181,9 +197,10 @@ class SubagentSequence {
       ToolCallStartEvent(:final toolCallId, :final parentMessageId) =>
         toolLane(toolCallId, parentMessageId, owner).owner,
       ToolCallArgsEvent(:final toolCallId) ||
-      ToolCallEndEvent(:final toolCallId) ||
-      ToolCallResultEvent(:final toolCallId) =>
+      ToolCallEndEvent(:final toolCallId) =>
         owner ?? _tools[toolCallId],
+      // A result is its own message; its caller may be in a different lane.
+      ToolCallResultEvent() => owner,
       _ => owner,
     };
   }
@@ -272,6 +289,7 @@ class SubagentSequence {
     _attributedBeforeStart.clear();
     _messages.clear();
     _reasoning.clear();
+    _reasoningSpans.clear();
     _tools.clear();
     _activities.clear();
     _steps.clear();

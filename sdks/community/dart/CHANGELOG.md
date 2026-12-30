@@ -5,6 +5,16 @@ All notable changes to the AG-UI Dart SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Expand compact text, tool, and reasoning chunks in HTTP client streams.
+  Parent and subagent streams stay independent, and child terminals close their
+  own pending stream first. Standalone codecs and adapters retain one event per
+  wire record.
+  Tool results use their own owner, and reasoning span ends inherit the span
+  opener independently of reasoning message ownership.
+
 ## [0.4.0] - 2026-12-21
 
 ### Added
@@ -21,10 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A mismatched root finish fails before changing lifecycle or response cleanup.
 - Bind injected client adapters to one wire object at a time, requiring exactly
   one returned event and preserving batch order with indexed, redacted failures.
-- Expand compact text, tool, and reasoning chunks in HTTP client streams.
-  Parent and subagent streams stay independent, and child terminals close their
-  own pending stream first. Standalone codecs and adapters retain one event per
-  wire record.
+- Compact chunks currently pass through without lane expansion. Subagent lane
+  closure before a child terminal is tracked in ag-ui-protocol/ag-ui#3563.
 - Add `EventType.subagentStarted`, `EventType.subagentFinished`, and
   `EventType.subagentError`. Existing enum values retain their indexes.
   Exhaustive switches over `EventType` or `BaseEvent` must handle the new cases.
