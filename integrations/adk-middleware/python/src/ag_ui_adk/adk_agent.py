@@ -1135,6 +1135,29 @@ class ADKAgent:
                 await self._clear_unsaved_calls(key)
                 raise _PendingCallNotRecordedError
 
+    async def _unsaved_calls_error(
+        self, key: Tuple[str, str, str]
+    ) -> Optional[RunErrorEvent]:
+        """Clear what an unsaved turn left on the pending list before a run uses it.
+
+        Returns:
+            The error to end the run with if the list cannot be read or some
+            calls are still on it, else None.
+        """
+        if not self._unsaved_turns.get(key):
+            return None
+        thread_id, user_id, app_name = key
+        try:
+            await self._get_pending_tool_call_ids(
+                thread_id, user_id, app_name=app_name, raise_on_error=True
+            )
+        except Exception:
+            _log_session_lookup_failure(thread_id, app_name, user_id)
+            return _session_lookup_error_event()
+        if await self._clear_unsaved_calls(key):
+            return None
+        return _pending_calls_error_event()
+
     async def _clear_unsaved_calls(self, key: Tuple[str, str, str]) -> bool:
         """Take the calls of an unsaved turn off the pending list.
 
@@ -1811,6 +1834,20 @@ class ADKAgent:
                 # can skip the redundant _find_session_by_thread_id scan.
                 self._cache_checked_keys.add(cache_key)
 
+        # Calls an unsaved turn left on the pending list are not open. Nothing
+        # (resume, interrupt check, tool results) may be matched to the list
+        # while they are still on it.
+        unsaved_error = await self._unsaved_calls_error(cache_key)
+        if unsaved_error is not None:
+            yield RunStartedEvent(
+                type=EventType.RUN_STARTED,
+                thread_id=input.thread_id,
+                run_id=input.run_id,
+                protocol_version=PROTOCOL_VERSION,
+            )
+            yield unsaved_error
+            return
+
         if getattr(input, "resume", None):
             try:
                 input = await self._apply_resume_entries(input, user_id, app_name=app_name)
@@ -1842,13 +1879,6 @@ class ADKAgent:
                 protocol_version=PROTOCOL_VERSION,
             )
             yield _session_lookup_error_event()
-            return
-
-        # Calls an unsaved turn left on the pending list are not open. No
-        # result may be matched to the list while they are still on it.
-        if not await self._clear_unsaved_calls(cache_key):
-            for event in self._idle_run_events(input, cache_key):
-                yield event
             return
 
         if not unseen_messages:
@@ -3579,6 +3609,16 @@ class ADKAgent:
                     logger.debug(f"Waiting for pending execution start for thread {input.thread_id}")
                     await wait_event.wait()
 
+            # The run this one waited for may have ended without saving its
+            # calls. Clear them before anything is matched to the list.
+            if self._unsaved_turns.get(exec_key):
+                self._session_manager.stop_session_read_cache(session_cache_token)
+                session_cache_token = self._session_manager.start_session_read_cache()
+                unsaved_error = await self._unsaved_calls_error(exec_key)
+                if unsaved_error is not None:
+                    yield unsaved_error
+                    return
+
             # Taking the lock or sweeping stale runs can also yield long enough
             # for a confirmation to be saved. Recheck under the reservation.
             if self._emit_interrupt_outcome:
@@ -4376,7 +4416,9 @@ class ADKAgent:
             # intact for a retry.
             if on_accepted is not None:
                 await on_accepted()
-            self._unsaved_turns.pop((input.thread_id, user_id, app_name), None)
+            unsaved_key = (input.thread_id, user_id, app_name)
+            if not self._unsaved_turns.get(unsaved_key):
+                self._unsaved_turns.pop(unsaved_key, None)
 
             # Register any `temp:` state so it gets merged into the session
             # that ADK's Runner fetches for this invocation. Cleared in the

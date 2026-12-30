@@ -111,7 +111,12 @@ def session_service():
 
 
 def build_agent(
-    llm: ScriptedLlm, session_service, recorded: List[str], *, approval: bool = False
+    llm: ScriptedLlm,
+    session_service,
+    recorded: List[str],
+    *,
+    approval: bool = False,
+    **options: Any,
 ) -> ADKAgent:
     def record_note(text: str) -> dict:
         """Record a note."""
@@ -129,6 +134,7 @@ def build_agent(
         user_id="user",
         session_service=session_service,
         use_thread_id_as_session_id=True,
+        **options,
     )
 
 
@@ -402,6 +408,93 @@ async def test_resend_after_a_failed_save_is_an_error(session_service, recorded,
         events = await run(agent, follow_up, run_id=run_id)
         assert events[-1].type.value == "RUN_FINISHED"
         assert llm.calls == 2
+    await agent.close()
+
+
+@pytest.mark.asyncio
+async def test_confirmation_left_by_a_failed_save_does_not_block_the_thread(
+    session_service, recorded, monkeypatch
+):
+    """Saving the second confirmation fails, and so does removing the first."""
+    llm = ScriptedLlm(
+        turns=[model_call("record_note", text="a") + model_call("record_note", text="b")]
+    )
+    agent = build_agent(
+        llm, session_service, recorded, approval=True, emit_interrupt_outcome=True
+    )
+    await run_with_failing_saves(agent, session_service, monkeypatch, saves=1)
+    assert len((await load_session(session_service)).state["pending_tool_calls"]) == 1
+    follow_up = [USER, UserMessage(id="u2", role="user", content="Try again")]
+
+    with monkeypatch.context() as patch:
+
+        async def unavailable(**kwargs):
+            raise RuntimeError("backend unavailable")
+
+        patch.setattr(session_service, "get_session", unavailable)
+        events = await run(agent, follow_up, run_id="run_2")
+    assert events[-1].code == "SESSION_LOOKUP_ERROR"
+
+    events = await run(agent, follow_up, run_id="run_3")
+    assert getattr(events[-1], "code", None) is None
+    assert events[-1].type.value == "RUN_FINISHED"
+    assert (await load_session(session_service)).state["pending_tool_calls"] == []
+    assert recorded == []
+    assert llm.calls == 2
+    await agent.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_writes", [{2, 3}, {2, 3, 4}])
+async def test_waiting_run_clears_the_calls_of_a_failed_save(
+    session_service, recorded, monkeypatch, failing_writes
+):
+    """The second run passes its first check, then waits until the save has failed."""
+    llm = ScriptedLlm(turns=[model_call("pick_color", "c1") + model_call("pick_color", "c2")])
+    agent = build_agent(llm, session_service, recorded)
+    append_event = session_service.append_event
+    saving, release = asyncio.Event(), asyncio.Event()
+    writes = 0
+
+    async def append(session, event):
+        nonlocal writes
+        if "pending_tool_calls" in event.actions.state_delta:
+            writes += 1
+            if writes == 2:
+                saving.set()
+                await release.wait()
+            if writes in failing_writes:
+                raise RuntimeError("backend unavailable")
+        return await append_event(session, event)
+
+    monkeypatch.setattr(session_service, "append_event", append)
+    follow_up = [USER, UserMessage(id="u2", role="user", content="Try again")]
+
+    first = asyncio.create_task(run(agent, [USER], run_id="run_1"))
+    await saving.wait()
+    events = []
+
+    async def second_run():
+        async for event in agent.run(run_input(follow_up, run_id="run_2")):
+            events.append(event)
+
+    second = asyncio.create_task(second_run())
+    await asyncio.sleep(0.05)
+    assert [event.type.value for event in events] == ["RUN_STARTED"]
+    assert not second.done()
+    assert llm.calls == 1
+    release.set()
+    assert (await first)[-1].code == "PENDING_TOOL_CALLS_ERROR"
+    await second
+
+    if 4 in failing_writes:
+        assert [event.type.value for event in events] == ["RUN_STARTED", "RUN_ERROR"]
+        assert events[-1].code == "PENDING_TOOL_CALLS_ERROR"
+        assert llm.calls == 1
+        events = await run(agent, follow_up, run_id="run_3")
+    assert events[-1].type.value == "RUN_FINISHED"
+    assert (await load_session(session_service)).state["pending_tool_calls"] == []
+    assert llm.calls == 2
     await agent.close()
 
 
