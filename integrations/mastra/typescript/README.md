@@ -91,8 +91,9 @@ to an `Interrupt` (`reason`, `toolCallId`, `responseSchema` parsed from
 `resumeSchema`, and `message` when the suspend payload has a string `message`);
 the Mastra payload (`toolName`, `suspendPayload`, `args`, `resumeSchema` and the
 snapshot-keying `runId`) lives under `metadata.mastra`. Its `id` is
-`` `${runId}::${toolCallId}` ``: a client only round-trips `interruptId` on
-resume, so the snapshot `runId` is encoded into the id and decoded back out.
+`` `${runId}::${toolCallId}` ``, with a unique `` `::${pauseId}` `` added for
+local agents: a client only round-trips `interruptId` on resume, so what the
+resume needs is encoded into the id. Send it back unchanged.
 
 A run reports at most one interrupt, because a resume can continue only one
 suspended call. Mastra runs suspendable and approval-gated tools one at a time,
@@ -104,6 +105,10 @@ passes its `payload` to Mastra's `resumeStream`; a `cancelled` entry declines
 the call and ends the run without resuming. This needs a client that reads the
 interrupt outcome and sends `RunAgentInput.resume`, such as CopilotKit
 `>= 1.76.0`.
+
+For local agents, an entry that doesn't match the pending interrupt of that
+thread and resource ends the run with `MASTRA_INTERRUPT_NOT_PENDING`. Requests
+for one thread should go to one server process at a time.
 
 Remote interrupt and approval support requires an agent handle with a callable
 `resumeStream`. Older `@mastra/client-js` versions remain supported for ordinary
@@ -131,8 +136,8 @@ The bridge holds back that tool call and ends the run with an interrupt whose
 `reason` is `mastra:tool_approval`, with the call's `toolCallId`,
 `responseSchema` (Mastra's `{ approved: boolean }` schema), and `toolName`,
 `args` and the snapshot `runId` under `metadata.mastra`. Its `id` is
-`` `mastra-approval::${runId}::${toolCallId}` ``, and `metadata.mastra.type` is
-`mastra_tool_approval`.
+`mastra-approval::` followed by the id described above, and
+`metadata.mastra.type` is `mastra_tool_approval`.
 
 **Storage.** The paused call lives in Mastra's workflow snapshot until the user
 decides, and the resume run loads it from storage. Configure persistent storage
