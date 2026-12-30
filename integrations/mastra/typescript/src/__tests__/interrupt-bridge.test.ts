@@ -1497,6 +1497,46 @@ describe("interrupt bridge: resume path", () => {
     expect(types).toContain(EventType.RUN_FINISHED);
   });
 
+  it("declines only the pause that is pending, not an earlier one of the same call", async () => {
+    const { agent, fakeAgent, calls } = makeFakeLocalAgentWithResumeStream([]);
+    fakeAgent.streamChunks = makeSuspendChunks("tc-1");
+    const [earlier] = interruptsOf(await collectEvents(agent, makeInput()));
+    const [pending] = interruptsOf(await collectEvents(agent, makeInput()));
+    const decline = (interrupt: Interrupt) =>
+      makeInput({
+        resume: [{ interruptId: interrupt.id, status: "cancelled" }],
+      });
+
+    const declined = await collectEvents(agent, decline(pending));
+    expect(declined.map((e) => e.type)).toEqual([
+      EventType.RUN_STARTED,
+      EventType.RUN_FINISHED,
+    ]);
+
+    const { events } = await collectRunError(agent, decline(earlier));
+    expect(events.at(-1)).toMatchObject({
+      type: EventType.RUN_ERROR,
+      code: "MASTRA_INTERRUPT_NOT_PENDING",
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("finishes a decline when nothing is paused any more", async () => {
+    const { agent, fakeAgent, calls } = makeFakeLocalAgentWithResumeStream([]);
+    const loadWorkflowSnapshot = vi.fn(async () => null);
+    (fakeAgent as any).getMastraInstance = () => ({
+      getStorage: () => ({ getStore: async () => ({ loadWorkflowSnapshot }) }),
+    });
+
+    const events = await collectEvents(
+      agent,
+      makeDeclineInput({ toolCallId: "tc-1", runId: "run-1" }),
+    );
+
+    expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+    expect(calls).toHaveLength(0);
+  });
+
   it("decline path emits STATE_SNAPSHOT before RUN_FINISHED when working memory is available", async () => {
     const fakeAgent = new FakeLocalAgent({ streamChunks: [] });
     fakeAgent.memory.workingMemoryValue = JSON.stringify({

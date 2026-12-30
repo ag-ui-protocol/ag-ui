@@ -385,6 +385,9 @@ interface ResumeDirective {
   resumeData: unknown;
 }
 
+/** Whether a run is paused where a directive says, elsewhere, or not at all. */
+type PauseState = "pending" | "other" | "none";
+
 /** A resume request the adapter rejects before touching the Mastra snapshot. */
 class ResumeRequestError extends Error {
   constructor(
@@ -1517,6 +1520,29 @@ export class MastraAgent extends AbstractAgent {
         subscriber.complete();
       };
 
+      const failNotPending = ({ interruptId }: ResumeDirective) => {
+        const error = new ResumeRequestError(
+          `Interrupt ${interruptId} is not pending on this thread. Nothing was resumed.`,
+          "MASTRA_INTERRUPT_NOT_PENDING",
+        );
+        failRun(error, error.code);
+      };
+
+      const failUnreadPause = (
+        { interruptId }: ResumeDirective,
+        error: unknown,
+      ) => {
+        console.error(
+          `[MastraAgent] Could not read the paused run for interrupt ${interruptId}:`,
+          error,
+        );
+        failRun(
+          new ResumeRequestError(
+            "Could not check whether the interrupt is pending. Nothing was resumed.",
+          ),
+        );
+      };
+
       const run = async () => {
         if (abortController.signal.aborted) return;
 
@@ -1535,6 +1561,27 @@ export class MastraAgent extends AbstractAgent {
         // Mastra either way: a decline has to reach declineToolCall, so it
         // takes the resume path below.
         if (directive?.declined && !directive.approval) {
+          if (this.isLocalMastraAgent(this.agent)) {
+            let state: PauseState;
+            try {
+              state = await this.readPauseState(
+                this.agent,
+                directive,
+                this.runOwner(input, requestContext),
+                abortController.signal,
+                SNAPSHOT_WAIT_MS,
+              );
+            } catch (error) {
+              failUnreadPause(directive, error);
+              return;
+            }
+            if (abortController.signal.aborted) return;
+            // With nothing paused any more, the call is over either way.
+            if (state === "other") {
+              failNotPending(directive);
+              return;
+            }
+          }
           await finishRun();
           return;
         }
@@ -1569,14 +1616,14 @@ export class MastraAgent extends AbstractAgent {
           if (this.isLocalMastraAgent(this.agent)) {
             const agent = this.agent;
             const answered = directive;
-            const isPending = (waitMs: number) =>
-              this.isInterruptPending(
+            const isPending = async (waitMs: number) =>
+              (await this.readPauseState(
                 agent,
                 answered,
                 this.runOwner(input, requestContext),
                 abortController.signal,
                 waitMs,
-              );
+              )) === "pending";
             let pending = false;
             try {
               if (await isPending(SNAPSHOT_WAIT_MS)) {
@@ -1589,24 +1636,12 @@ export class MastraAgent extends AbstractAgent {
                 pending = releaseRun !== undefined && (await isPending(0));
               }
             } catch (error) {
-              console.error(
-                `[MastraAgent] Could not read the paused run for interrupt ${directive.interruptId}:`,
-                error,
-              );
-              failRun(
-                new ResumeRequestError(
-                  "Could not check whether the interrupt is pending. Nothing was resumed.",
-                ),
-              );
+              failUnreadPause(directive, error);
               return;
             }
             if (abortController.signal.aborted) return;
             if (!pending) {
-              const error = new ResumeRequestError(
-                `Interrupt ${directive.interruptId} is not pending on this thread. Nothing was resumed.`,
-                "MASTRA_INTERRUPT_NOT_PENDING",
-              );
-              failRun(error, error.code);
+              failNotPending(directive);
               return;
             }
           }
@@ -2274,14 +2309,15 @@ export class MastraAgent extends AbstractAgent {
     };
   }
 
-  /** Whether `owner`'s run is paused at the call and pause a directive names. */
-  private async isInterruptPending(
+  /** Compares where `owner`'s run is paused with the pause a directive names. */
+  private async readPauseState(
     agent: LocalMastraAgent,
-    { snapshotRunId: runId, toolCallId, pauseId }: ResumeDirective,
+    directive: ResumeDirective,
     owner: Omit<PausedCall, "toolCallId">,
     signal: AbortSignal,
     waitMs: number,
-  ): Promise<boolean> {
+  ): Promise<PauseState> {
+    const { snapshotRunId: runId, toolCallId, pauseId } = directive;
     const isOwner = (stored?: { threadId?: string; resourceId?: string }) =>
       stored?.threadId === owner.threadId &&
       stored.resourceId === owner.resourceId;
@@ -2289,15 +2325,16 @@ export class MastraAgent extends AbstractAgent {
     const mastra = agent.getMastraInstance?.();
     if (!mastra) {
       const paused = unregisteredPausedCalls.get(agent)?.get(runId);
-      return (
-        paused?.toolCallId === toolCallId &&
+      if (!paused) return "none";
+      return paused.toolCallId === toolCallId &&
         paused.pauseId === pauseId &&
         isOwner(paused)
-      );
+        ? "pending"
+        : "other";
     }
 
     const workflows = await mastra.getStorage()?.getStore("workflows");
-    if (!workflows) return false;
+    if (!workflows) return "none";
     // Mastra may write the snapshot shortly after the paused stream ended.
     const deadline = Date.now() + waitMs;
     while (!signal.aborted) {
@@ -2316,12 +2353,19 @@ export class MastraAgent extends AbstractAgent {
         );
         return isOwner(
           paused?.suspendPayload.__streamState.messageList?.memoryInfo,
-        );
+        )
+          ? "pending"
+          : "other";
       }
-      if (Date.now() >= deadline) return false;
+      const state = snapshot?.status === "suspended" ? "other" : "none";
+      // A declined suspend resumes nothing, so it needs no wait for a snapshot.
+      const declined = directive.declined && !directive.approval;
+      if (Date.now() >= deadline || (declined && state === "none")) {
+        return state;
+      }
       await new Promise((resolve) => setTimeout(resolve, SNAPSHOT_POLL_MS));
     }
-    return false;
+    return "none";
   }
 
   /**
