@@ -189,8 +189,9 @@ OpenBot declares it, and Claude sends the contents:
   `$ref`, `dependentRequired`, `propertyNames`, `enum`, `const` and the like. When the definition
   with `path` added still fails to become a tool, the failure is logged and `send_file` is offered
   as OpenBot declares it;
-- no PreToolUse hook defined in Claude settings may match `send_file` (see
-  [Hooks from settings](#hooks-from-settings));
+- no PreToolUse hook defined in Claude settings, or in the frontmatter of a skill, command or
+  subagent, may match `send_file` (see
+  [Hooks from settings and frontmatter](#hooks-from-settings-and-frontmatter));
 - the adapter does not use opt-in native child recovery. Its child run installs hooks of its own,
   but not the PreToolUse hook that reports a refused file back to Claude.
 
@@ -255,7 +256,7 @@ request carries no `openbotRun`, no longer offers `send_file` with a `fileId` (d
 only), or OpenBot is no longer configured: `send_file` keeps `path` for
 that run so the replay fits, and any new `send_file` call naming a path in it is refused, telling
 Claude why (the run carries no `openbotRun`, or one that is malformed, OpenBot is not
-configured, or a hook from settings may match `send_file`) and to give the contents instead. A refused call is held back from the client like any other
+configured, or a hook from settings or frontmatter may match `send_file`) and to give the contents instead. A refused call is held back from the client like any other
 refused call, and never deferred. An empty or null `path` is dropped there too, and the call goes
 ahead with what else it carries. A host's own `send_file` that declares `path` itself is not
 OpenBot's, so its calls are left alone on resume.
@@ -292,9 +293,10 @@ the file was sent. Nothing was sent."). A file OpenBot stored but the
 adapter never sent is not reused: an upload that finishes after its call was refused is logged
 with its `fileId`, and OpenBot lets it expire.
 
-#### Hooks from settings
+#### Hooks from settings and frontmatter
 
-The CLI runs hooks defined in Claude settings at the same time as the adapter's own, so an upload
+The CLI runs hooks defined in Claude settings, and those in the frontmatter of skills, slash commands
+and subagents, at the same time as the adapter's own, so an upload
 could not wait for their answer. When one of them may match `send_file` (which the CLI knows as
 `mcp__ag_ui__send_file`), `path` is not offered in that run: `send_file` is offered as OpenBot
 declares it, Claude sends the contents, and a warning names where the hook was found. Each run looks
@@ -308,9 +310,19 @@ once, before it starts, in:
   (`/Library/Application Support/ClaudeCode`, `/etc/claude-code` or `C:\Program Files\ClaudeCode`),
   macOS managed preferences, the Windows registry policy, and the CLI's saved copy of server-managed
   settings;
-- plugins: those in `plugins`, `CLAUDE_CODE_PLUGIN_DIRS` and the user's skills directory are read.
-  A marketplace plugin enabled in any of these settings counts without its hooks being looked up, as
-  does one whose hooks are code.
+- plugins: those in `plugins`, `CLAUDE_CODE_PLUGIN_DIRS` and the user's and the project's skills
+  directories are read, with their skills. A marketplace plugin enabled in any of these settings
+  counts without its hooks being looked up, as does one whose hooks are code;
+- the frontmatter of every skill, command and subagent the CLI could load for the run, used or not:
+  - with the `user` setting source, `skills/`, `commands/` and `agents/` in `CLAUDE_CONFIG_DIR` (or
+    `~/.claude`);
+  - with the `project` source, those in `.claude/` of the working directory and of each directory
+    above it up to the repository's root (never the home directory or above it), of the main
+    checkout when a linked worktree has none, and of `add_dirs`; and skills in `.claude/skills/`
+    anywhere below the working directory, which the CLI loads when Claude reads or writes files
+    there. Directories git ignores are skipped there, as the CLI skips them;
+  - whatever the sources, managed ones (`.claude/` in the system directory above) and subagents
+    passed as JSON in the `agents` extra argument. The SDK's `AgentDefinition` has no hooks.
 
 A hook's matcher is read as the CLI reads it (its `if` is not considered). A source that exists but
 cannot be read, or whose hooks are not in the documented form, counts as a match; a missing file does
@@ -320,8 +332,17 @@ are followed where it is certain that the CLI follows them: outside managed sett
 but a `$schema` that is text. The CLI drops a settings file whose `$schema` is anything else, its
 `disableAllHooks` included. A document holding `NaN` or `Infinity`, which JSON does not have and the
 CLI rejects, counts as one that cannot be read.
-Not looked at: hooks in the frontmatter of skills, commands and subagents, server-managed settings
-the CLI has not saved yet, and settings that change during a run.
+
+A skill, command or subagent without a `hooks` field keeps `path`, even when the rest of its
+frontmatter is not valid YAML. One that may have the field, but whose frontmatter cannot be parsed or
+uses YAML aliases, turns it off: the CLI mends some such files and runs their hooks. So does a project
+subagent's hook in a folder the user has not trusted, though the CLI does not run it. The search stops
+at 100,000 files and directories, 5,000 skills, commands and subagents, or 64 KiB of frontmatter in
+one file, and `path` is then not offered. With the `project` source, a working directory above very
+large trees git does not ignore can reach that; use a narrower one, or give no `project` source.
+
+Not looked at: server-managed settings and claude.ai skills the CLI has not saved yet, and files that
+change during a run.
 
 ### `openbot_download_attachment`
 

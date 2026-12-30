@@ -1,7 +1,7 @@
-"""Whether a PreToolUse hook defined in Claude settings may match a tool.
+"""Whether a PreToolUse hook the Claude CLI loads for a run may match a tool.
 
 The Claude CLI runs all PreToolUse hooks of a call at once, so a hook the
-adapter installs cannot wait for one defined in settings, nor see its answer.
+adapter installs cannot wait for one of the CLI's own, nor see its answer.
 ``settings_hook_covering`` finds such a hook before a run starts. It reads what
 the CLI (checked against 2.1.350) reads for the run:
 
@@ -10,7 +10,11 @@ the CLI (checked against 2.1.350) reads for the run:
 - managed settings: the system directory's files, macOS managed preferences,
   the Windows registry, and the CLI's saved copy of server-managed settings;
 - plugins: given in ``plugins``, listed in ``CLAUDE_CODE_PLUGIN_DIRS``, kept in
-  the user's skills directory, or enabled in any of the settings above.
+  the user's or the project's skills directory, or enabled in any of the
+  settings above;
+- the frontmatter of skills, slash commands and subagents: the user's, the
+  project's (and those of added directories), managed ones, plugins' skills,
+  and subagents given as JSON.
 
 It errs towards a match: a source that is there but cannot be read or
 understood counts as one, and a missing file is no source.
@@ -26,6 +30,17 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from .frontmatter_hooks import (
+    DEFINITION_DIRECTORIES,
+    Budget,
+    declared_hooks,
+    definition_files,
+    markdown_files,
+    nested_skill_files,
+    skill_files,
+)
+from .frontmatter_hooks import Unclear as _Unclear
 
 _FILE_SOURCES = ("user", "project", "local")
 
@@ -44,10 +59,6 @@ def _system_settings_dir() -> Path:
     if sys.platform == "win32":
         return Path("C:\\Program Files\\ClaudeCode")
     return Path("/etc/claude-code")
-
-
-class _Unclear(Exception):
-    """A source that is there, but whose hooks the adapter cannot tell. The message says which and why."""
 
 
 @dataclass(frozen=True)
@@ -80,7 +91,7 @@ def matcher_covers(matcher: Any, tool_name: str) -> bool:
 
 
 def settings_hook_covering(options: Mapping[str, Any], tool_name: str) -> str | None:
-    """What in the run's Claude settings may run a PreToolUse hook for ``tool_name``; None when nothing does.
+    """What in the run's Claude configuration may run a PreToolUse hook for ``tool_name``; None when nothing does.
 
     ``options`` are ``ClaudeAgentOptions`` fields. The answer names the source,
     for a log line. Reads files, so call it off the event loop.
@@ -90,7 +101,7 @@ def settings_hook_covering(options: Mapping[str, Any], tool_name: str) -> str | 
     except _Unclear as unclear:
         return str(unclear)
     except (OSError, ValueError, TypeError, AttributeError, RecursionError) as error:
-        return f"the Claude settings, which could not be checked ({type(error).__name__}: {error})"
+        return f"the Claude configuration, which could not be checked ({type(error).__name__}: {error})"
 
 
 def _find(options: Mapping[str, Any], tool_name: str) -> str | None:
@@ -133,11 +144,19 @@ def _find(options: Mapping[str, Any], tool_name: str) -> str | None:
         moved = [name for name in _LOCATION_VARIABLES if isinstance(variables, dict) and name in variables]
         if moved:
             return f"{document.where}, whose env sets {moved[0]} and so may load other settings or plugins"
-    locked = managed_value("strictPluginOnlyCustomization")
-    if not (locked is True or isinstance(locked, list) and "hooks" in locked):
+    only_plugins = managed_value("strictPluginOnlyCustomization")
+    locked = only_plugins is True or isinstance(only_plugins, list) and "hooks" in only_plugins
+    if not locked:
         found = _hook_in([document for document in own if document is not disabling], tool_name)
-    return (found or _enabled_plugin_in([*own, *_added_directories(sources, options, extra, cwd)])
-            or _hook_in_plugins(_plugin_dirs(sources, options, extra, env, config, cwd, home), tool_name))
+    added = _added_directories(options, extra, cwd)
+    budget = Budget()
+    return (found or _enabled_plugin_in([*own, *(_added_settings(added) if sources else ())])
+            or _hook_in_plugins(_plugin_dirs(sources, options, extra, env, config, cwd, home), tool_name, budget)
+            # Managed skills, commands and subagents keep their hooks under that lock.
+            or _hook_in_files(definition_files(_system_settings_dir() / ".claude", budget), tool_name, budget)
+            or (None if locked else
+                _hook_in_agents(options, extra, cwd, tool_name)
+                or _hook_in_files(_own_definitions(sources, own, added, env, config, cwd, home, budget), tool_name, budget)))
 
 
 # ── reading ──
@@ -213,7 +232,9 @@ def _repository_roots(cwd: Path) -> list[Path]:
 
     The CLI keeps settings.local.json there, and still reads one in ``cwd``.
     """
-    root = next((directory for directory in (cwd, *cwd.parents) if os.path.lexists(directory / ".git")), None)
+    # A .git that leads nowhere, such as a broken link, is none to the CLI either.
+    root = next((directory for directory in (cwd, *cwd.parents)
+                 if (directory / ".git").is_dir() or (directory / ".git").is_file()), None)
     if root is None:
         return []
     if (root / ".git").is_dir():
@@ -238,13 +259,15 @@ def _option_settings(options: Mapping[str, Any], extra: Mapping[str, Any], cwd: 
             yield from _document(cwd / text)
 
 
-def _added_directories(sources: set, options: Mapping[str, Any], extra: Mapping[str, Any], cwd: Path) -> Iterator[_Settings]:
+def _added_directories(options: Mapping[str, Any], extra: Mapping[str, Any], cwd: Path) -> list[Path]:
+    return [cwd / directory for directory in [*(options.get("add_dirs") or []), extra.get("add-dir")] if directory]
+
+
+def _added_settings(directories: list[Path]) -> Iterator[_Settings]:
     """The settings files of added directories, of which the CLI takes the enabled plugins but no hooks."""
-    if not sources:
-        return
-    for directory in [*(options.get("add_dirs") or []), *([extra["add-dir"]] if extra.get("add-dir") else [])]:
+    for directory in directories:
         for name in ("settings.json", "settings.local.json"):
-            yield from _document(cwd / directory / ".claude" / name)
+            yield from _document(directory / ".claude" / name)
 
 
 def _managed_sources(config: Path) -> list[list[_Settings]]:
@@ -363,9 +386,11 @@ def _plugin_dirs(sources: set, options: Mapping[str, Any], extra: Mapping[str, A
         yield config / "skills"
         synced = config / "plugins" / "synced"
         yield from (synced / name for name in _names_in(synced))
+    if "project" in sources:
+        yield cwd / ".claude" / "skills"
 
 
-def _hook_in_plugins(directories: Iterator[Path], tool_name: str) -> str | None:
+def _hook_in_plugins(directories: Iterator[Path], tool_name: str, budget: Budget) -> str | None:
     for directory in directories:
         if directory.is_file():
             raise _Unclear(f"the plugin {directory}, an archive the adapter does not open")
@@ -374,7 +399,31 @@ def _hook_in_plugins(directories: Iterator[Path], tool_name: str) -> str | None:
             for where, hooks in _plugin_hooks(root):
                 if _covers(hooks, where, tool_name):
                     return where
+            found = _hook_in_files(_plugin_skills(root, budget), tool_name, budget)
+            if found:
+                return found
     return None
+
+
+def _plugin_skills(root: Path, budget: Budget) -> Iterator[Path]:
+    """The skills of the plugin at ``root``. The CLI takes no hooks from its other commands or its subagents."""
+    skills, commands = [root / "skills"], [root / "commands"]
+    for manifest in _document(root / ".claude-plugin" / "plugin.json"):
+        for key, directories in (("skills", skills), ("commands", commands)):
+            declared = manifest.values.get(key)
+            if key == "commands" and isinstance(declared, dict):
+                continue  # single commands
+            for path in declared if isinstance(declared, list) else [declared]:
+                if isinstance(path, str):
+                    directories.append(root / path)
+                elif path is not None:
+                    raise _Unclear(f"{manifest.where}, whose {key} the adapter cannot read")
+    yield root / "SKILL.md"
+    for directory in skills:
+        yield directory / "SKILL.md"
+        yield from skill_files(directory, budget)
+    for directory in commands:
+        yield from (path for path in markdown_files(directory, budget) if path.name.lower() == "skill.md")
 
 
 def _plugin_hooks(root: Path) -> Iterator[tuple[str, Any]]:
@@ -392,3 +441,72 @@ def _plugin_hooks(root: Path) -> Iterator[tuple[str, Any]]:
             if document.values.get("modules"):
                 raise _Unclear(f"{document.where}, whose hooks are code the adapter cannot read")
             yield document.where, document.values.get("hooks")
+
+
+# ── skills, commands and subagents ──
+
+def _hook_in_files(paths: Iterator[Path], tool_name: str, budget: Budget) -> str | None:
+    return next((str(path) for path in paths if _covers(declared_hooks(path, budget), str(path), tool_name)), None)
+
+
+def _hook_in_agents(options: Mapping[str, Any], extra: Mapping[str, Any], cwd: Path, tool_name: str) -> str | None:
+    """A subagent given in the ``agents`` option, or as JSON in the ``agents`` extra argument, with such a hook.
+
+    ``AgentDefinition`` has no ``hooks`` in SDK 0.2.197, but the SDK passes on
+    what a subclass adds.
+    """
+    given = [("the `agents` option", {name: agent if isinstance(agent, dict) else {"hooks": getattr(agent, "hooks", None)}
+                                      for name, agent in (options.get("agents") or {}).items()})]
+    text = str(extra.get("agents") or "").strip()
+    documents = [_parsed(text, "the `agents` extra argument")] if text.startswith("{") else _document(cwd / text) if text else ()
+    given += [(document.where, document.values) for document in documents]
+    for where, agents in given:
+        for name, agent in agents.items():
+            if not isinstance(agent, dict):
+                raise _Unclear(f"{where}, whose {name} is not a JSON object")
+            if _covers(agent.get("hooks"), where, tool_name):
+                return f"the subagent {name} in {where}"
+    return None
+
+
+def _own_definitions(sources: set, own: list[_Settings], added: list[Path], env: Mapping[str, str], config: Path,
+                     cwd: Path, home: Path, budget: Budget) -> Iterator[Path]:
+    """The user's and the project's skills, commands and subagents, for the sources the run loads.
+
+    A project subagent's hooks run only in a folder the user has trusted.
+    That is not looked up: they count either way.
+    """
+    if "user" in sources:
+        yield from definition_files(config, budget)
+    if "project" not in sources:
+        return
+    for directory in [*_project_directories(cwd, home), *added, *_listed_directories(own, cwd, home)]:
+        yield from definition_files(directory / ".claude", budget)
+    roots = _repository_roots(cwd)
+    if len(roots) == 2:
+        # A linked worktree without one of the directories uses the main checkout's.
+        missing = [kind for kind in DEFINITION_DIRECTORIES if not (roots[0] / ".claude" / kind).is_dir()]
+        yield from definition_files(roots[1] / ".claude", budget, missing)
+    yield from nested_skill_files(cwd, env, bool(roots), budget)
+
+
+def _project_directories(cwd: Path, home: Path) -> Iterator[Path]:
+    """``cwd`` and the directories above it, up to the repository's root, and always short of the home directory."""
+    root = next(iter(_repository_roots(cwd)), None)
+    for directory in (cwd, *cwd.parents):
+        if directory == home:
+            return
+        yield directory
+        if directory == root:
+            return
+
+
+def _listed_directories(own: list[_Settings], cwd: Path, home: Path) -> Iterator[Path]:
+    """What ``permissions.additionalDirectories`` lists in local settings, the only ones the CLI treats as added."""
+    for document in own:
+        permissions = document.values.get("permissions")
+        listed = permissions.get("additionalDirectories") if isinstance(permissions, dict) else None
+        if Path(document.where).name == "settings.local.json" and isinstance(listed, list):
+            for path in listed:
+                if isinstance(path, str):
+                    yield home / path[1:].lstrip("/\\") if path.startswith("~") else cwd / path

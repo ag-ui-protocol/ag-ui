@@ -1,4 +1,4 @@
-"""When a PreToolUse hook from Claude settings may match send_file, no ``path`` is offered.
+"""When a PreToolUse hook from Claude settings or frontmatter may match send_file, no ``path`` is offered.
 
 What each case expects the CLI to load was checked against the bundled one
 (2.1.350): which files, which hooks, and what turns them off.
@@ -8,13 +8,16 @@ import json
 import logging
 import os
 import plistlib
+import subprocess
 import sys
 import threading
+from dataclasses import dataclass
 
 import pytest
+from claude_agent_sdk import AgentDefinition
 
 import ag_ui_claude_sdk.adapter as adapter_module
-from ag_ui_claude_sdk import settings_hooks
+from ag_ui_claude_sdk import frontmatter_hooks, settings_hooks
 
 from .test_openbot_files import (
     RUN,
@@ -55,6 +58,9 @@ def workdir(tmp_path):
 def config(tmp_path, monkeypatch):
     directory = tmp_path / "config"
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(directory))
+    # The CLI looks for project files in the directories above, short of the home directory.
+    for home in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(home, os.path.realpath(tmp_path))
     monkeypatch.delenv("CLAUDE_CODE_PLUGIN_DIRS", raising=False)
     monkeypatch.delenv("CLAUDE_CODE_USE_COWORK_PLUGINS", raising=False)
     return directory
@@ -376,6 +382,315 @@ def test_an_enabled_marketplace_plugin_turns_path_off(why_off, tmp_path, managed
     # A plugin managed settings enable runs its hooks whatever other settings say.
     write(managed / "managed-settings.json", {"enabledPlugins": {"checks@team": True}, "allowManagedHooksOnly": True})
     assert "checks@team" in why_off(settings=json.dumps(OFF))
+
+
+# ── the frontmatter of skills, commands and subagents ──
+
+KINDS = {"skill": "skills/report/SKILL.md", "command": "commands/report.md", "nested command": "commands/a/b/report.md",
+         "subagent": "agents/report.md", "nested subagent": "agents/a/b/report.md"}
+
+
+def definition(matcher: str | None = SEND, *, event="PreToolUse", more=""):
+    """A skill, command or subagent with a hook for ``matcher``; without one when it is None."""
+    hook = "" if matcher is None else (f"hooks:\n  {event}:\n    - matcher: {json.dumps(matcher)}\n"
+                                       "      hooks:\n        - type: command\n          command: exit 2\n")
+    return f"---\nname: report\ndescription: Sends reports\n{more}{hook}---\nSend the report.\n"
+
+
+def git(directory):
+    subprocess.run(["git", "init", "-q", str(directory)], check=True)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("source, root", [("user", "config"), ("project", "work/.claude")])
+def test_a_frontmatter_hook_the_run_could_load_turns_path_off(why_off, tmp_path, source, root, kind):
+    path = write(tmp_path / root / KINDS[kind], definition())
+    assert why_off(setting_sources=[source]) == str(path)
+    assert why_off(setting_sources=[other for other in FILES if other != source]) is None
+    # The adapter's default loads neither the user's nor the project's.
+    assert why_off() is None
+    assert why_off(setting_sources=[source], settings=json.dumps(OFF)) is None
+    # A hook for another tool or event, or none, keeps path.
+    for harmless in (definition("Bash|Write"), definition(event="PostToolUse"), definition(None)):
+        write(path, harmless)
+        assert why_off(setting_sources=[source]) is None
+
+
+@pytest.mark.parametrize("rel", ["skills/report.md", "skills/a/report/SKILL.md", "commands/report.txt", "output-styles/report.md"])
+def test_files_that_are_no_skill_command_or_subagent_are_not_read(why_off, tmp_path, rel):
+    write(tmp_path / "config" / rel, definition())
+    assert why_off(setting_sources=["user"]) is None
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_project_definitions_above_the_working_directory_count_up_to_the_repositorys_root(why_off, workdir, kind):
+    repository = workdir / "repository"
+    (repository / "a" / "b").mkdir(parents=True)
+    options = {"cwd": str(repository / "a" / "b"), "setting_sources": ["project"]}
+    above = write(workdir / ".claude" / KINDS[kind], definition())
+    assert why_off(**options) == os.path.realpath(above)
+    # Outside the repository, it no longer counts.
+    git(repository)
+    assert why_off(**options) is None
+    # Nor from the home directory up.
+    path = write(repository / ".claude" / KINDS[kind], definition())
+    assert why_off(**options) == os.path.realpath(path)
+    home = "USERPROFILE" if sys.platform == "win32" else "HOME"
+    assert why_off(**options, env={home: os.path.realpath(repository)}) is None
+
+
+def test_a_git_entry_that_leads_nowhere_is_no_repository(why_off, workdir):
+    (workdir / "sub").mkdir()
+    (workdir / "sub" / ".git").symlink_to(workdir / "missing")
+    path = write(workdir / ".claude" / KINDS["skill"], definition())
+    assert why_off(cwd=str(workdir / "sub"), setting_sources=["project"]) == os.path.realpath(path)
+
+
+@pytest.mark.parametrize("kind", ["skill", "command", "subagent"])
+def test_a_linked_worktree_uses_the_main_checkouts_definitions_when_it_has_none(why_off, tmp_path, workdir, kind):
+    git_dir = workdir / ".git" / "worktrees" / "linked"
+    write(git_dir / "commondir", "../..\n")
+    write(tmp_path / "linked" / ".git", f"gitdir: {git_dir}\n")
+    path = write(workdir / ".claude" / KINDS[kind], definition())
+    options = {"cwd": str(tmp_path / "linked"), "setting_sources": ["project"]}
+    assert why_off(**options) == os.path.realpath(path)
+    (tmp_path / "linked" / ".claude" / KINDS[kind].split("/")[0]).mkdir(parents=True)
+    assert why_off(**options) is None
+
+
+@pytest.mark.parametrize("kind", ["skill", "command", "subagent"])
+def test_definitions_in_added_directories_count(why_off, tmp_path, kind):
+    path = write(tmp_path / "added" / ".claude" / KINDS[kind], definition())
+    added = str(tmp_path / "added")
+    assert why_off(add_dirs=[added], setting_sources=["project"]) == str(path)
+    assert why_off(extra_args={"add-dir": added}, setting_sources=["project"]) == str(path)
+    assert why_off(add_dirs=[added], setting_sources=["user"]) is None
+    # Listed in settings, only the project's local file adds one.
+    listed = {"permissions": {"additionalDirectories": ["../added"]}}
+    assert why_off(settings=json.dumps(listed), setting_sources=["project"]) is None
+    write(tmp_path / FILES["local"], listed)
+    assert os.path.realpath(why_off(setting_sources=["project", "local"])) == os.path.realpath(path)
+    assert why_off(setting_sources=["local"]) is None
+
+
+def test_skills_below_the_working_directory_count_unless_git_ignores_them(why_off, workdir):
+    path = write(workdir / "build" / "app" / ".claude" / KINDS["skill"], definition())
+    assert why_off(setting_sources=["project"]) == str(path)
+    assert why_off(setting_sources=["user"]) is None
+    write(workdir / ".gitignore", "build/\n")
+    assert why_off(setting_sources=["project"]) == str(path)
+    git(workdir)
+    assert why_off(setting_sources=["project"]) is None
+    # A tracked file in the ignored directory brings it back.
+    write(workdir / "build" / "app" / "notes.md", "tracked")
+    subprocess.run(["git", "add", "-f", "build/app/notes.md"], cwd=workdir, check=True)
+    assert why_off(setting_sources=["project"]) == str(path)
+    # The CLI loads no commands or subagents from there.
+    path.unlink()
+    for kind in ("command", "subagent"):
+        write(workdir / "app" / ".claude" / KINDS[kind], definition())
+    assert why_off(setting_sources=["project"]) is None
+
+
+@pytest.mark.parametrize("git_answers", ["fails", "is missing", "hangs"])
+def test_without_an_answer_from_git_ignored_directories_count(why_off, workdir, monkeypatch, git_answers):
+    path = write(workdir / "build" / ".claude" / KINDS["skill"], definition())
+    write(workdir / ".gitignore", "build/\n")
+    git(workdir)
+    assert why_off(setting_sources=["project"]) is None
+    failure = {"fails": subprocess.CalledProcessError(128, "git"), "is missing": FileNotFoundError("git"),
+               "hangs": subprocess.TimeoutExpired("git", 10)}[git_answers]
+
+    def failing(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(frontmatter_hooks.subprocess, "run", failing)
+    assert why_off(setting_sources=["project"]) == str(path)
+
+
+def test_symbolic_links_are_followed_and_loops_end(why_off, tmp_path, config, workdir):
+    path = write(tmp_path / "elsewhere" / "report" / "SKILL.md", definition())
+    (config / "commands").mkdir(parents=True)
+    (config / "commands" / "loop").symlink_to(config / "commands")
+    (workdir / "loop").symlink_to(workdir)
+    (workdir / "broken").symlink_to(workdir / "missing")
+    assert why_off(setting_sources=["user", "project"]) is None
+    (config / "skills").symlink_to(path.parent.parent)
+    assert why_off(setting_sources=["user"]) == str(config / "skills" / "report" / "SKILL.md")
+    (config / "skills").unlink()
+    (workdir / "linked").symlink_to(tmp_path / "nested")
+    nested = write(tmp_path / "nested" / ".claude" / KINDS["skill"], definition())
+    assert os.path.realpath(why_off(setting_sources=["project"])) == os.path.realpath(nested)
+
+
+def test_managed_definitions_count_whatever_the_sources(why_off, managed):
+    for kind in ("skill", "command", "subagent"):
+        path = write(managed / ".claude" / KINDS[kind], definition())
+        assert why_off() == str(path)
+        assert why_off(settings=json.dumps(OFF)) is None
+        # Under a lock to plugins' and managed hooks they still run.
+        write(managed / "managed-settings.json", {"strictPluginOnlyCustomization": ["hooks"]})
+        assert why_off() == str(path)
+        for setting in ({"allowManagedHooksOnly": True}, OFF):
+            write(managed / "managed-settings.json", setting)
+            assert why_off() is None
+        (managed / "managed-settings.json").unlink()
+        path.unlink()
+
+
+def test_a_managed_lock_on_hooks_covers_the_projects_definitions(why_off, managed, workdir):
+    path = write(workdir / ".claude" / KINDS["command"], definition())
+    write(managed / "managed-settings.json", {"strictPluginOnlyCustomization": ["skills"]})
+    assert why_off(setting_sources=["project"]) == str(path)
+    write(managed / "managed-settings.json", {"strictPluginOnlyCustomization": ["hooks"]})
+    assert why_off(setting_sources=["project"]) is None
+
+
+@pytest.mark.parametrize("rel, manifest, off", [
+    ("skills/report/SKILL.md", {}, True), ("SKILL.md", {}, True), ("commands/a/SKILL.md", {}, True),
+    ("more/report/SKILL.md", {"skills": ["./more/"]}, True), ("more/SKILL.md", {"skills": "./more"}, True),
+    ("more/report/SKILL.md", {"commands": ["./more/"]}, True), ("more/report/SKILL.md", {}, False),
+    ("skills/report/SKILL.md", {"skills": 5}, True),
+    # The CLI takes no hooks from a plugin's other commands or its subagents.
+    ("commands/report.md", {}, False), ("agents/report.md", {}, False),
+    ("more/report.md", {"commands": {"report": {"source": "./more/report.md"}}, "agents": ["./more/report.md"]}, False),
+])
+def test_a_plugins_skill_hook_turns_path_off(why_off, plugin, rel, manifest, off):
+    write(plugin / ".claude-plugin" / "plugin.json", {"name": "plugin", **manifest})
+    write(plugin / rel, definition())
+    assert (why_off(plugins=[{"type": "local", "path": str(plugin)}]) is not None) is off
+
+
+def test_a_plugin_in_the_projects_skills_directory_counts(why_off, workdir):
+    path = write(workdir / ".claude" / "skills" / "plugin" / "hooks" / "hooks.json", hooked())
+    assert why_off(setting_sources=["project"]) == str(path)
+    assert why_off(setting_sources=["user"]) is None
+
+
+def test_hooks_of_subagents_given_as_json_count(why_off, workdir):
+    agents = {"reporter": {"description": "d", "prompt": "p", "hooks": hooks()}}
+    where = "the subagent reporter in "
+    assert why_off(extra_args={"agents": json.dumps(agents)}) == where + "the `agents` extra argument"
+    assert why_off(extra_args={"agents": json.dumps(agents)}, settings=json.dumps(OFF)) is None
+    write(workdir / "agents.json", agents)
+    assert why_off(extra_args={"agents": "agents.json"}) == where + os.path.realpath(workdir / "agents.json")
+    agents["reporter"]["hooks"] = hooks("Bash")
+    assert why_off(extra_args={"agents": json.dumps(agents)}) is None
+    assert "is not a JSON object" in why_off(extra_args={"agents": '{"reporter": 5}'})
+
+
+def test_subagents_in_the_agents_option_have_no_hooks_unless_the_host_adds_them(why_off):
+    @dataclass
+    class Hooked(AgentDefinition):
+        hooks: dict | None = None
+
+    assert why_off(agents={"reporter": AgentDefinition(description="d", prompt="p")}) is None
+    assert why_off(agents={"reporter": Hooked(description="d", prompt="p", hooks=hooks())}) == \
+        "the subagent reporter in the `agents` option"
+
+
+# ── reading frontmatter ──
+
+HOOKS_FLOW = f"hooks: {json.dumps(hooks())}\n"
+
+
+@pytest.fixture
+def frontmatter(why_off, config):
+    """Why the user's skill with this content turns path off, without its path; None when it does not."""
+    def read(content):
+        path = config / KINDS["skill"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content if isinstance(content, bytes) else content.encode())
+        reason = why_off(setting_sources=["user"])
+        return reason if reason is None else reason.removeprefix(str(path))
+
+    return read
+
+
+@pytest.mark.parametrize("content", [
+    f"---\n{HOOKS_FLOW}---\n", f"\ufeff---\n{HOOKS_FLOW}---\n", definition().replace("\n", "\r\n"),
+    f"---  \n\n{HOOKS_FLOW}  ---x", f"---\nhooks: {{}}\n{HOOKS_FLOW}---\n", f"---\n'hooks' : {HOOKS_FLOW[7:]}---\n",
+    f'---\n"\\x68ooks": {HOOKS_FLOW[7:]}---\n', f"---\n? hooks\n: {HOOKS_FLOW[7:]}---\n",
+    # The frontmatter ends at the first ---, even within a line.
+    f"---\n{HOOKS_FLOW}description: a ---b\nhooks: {{}}\n---\n",
+    b"---\ndescription: \xff\n" + HOOKS_FLOW.encode() + b"---\n",
+    f"---\n{HOOKS_FLOW}---\n" + "long body " * 50_000,
+], ids=["plain", "byte-order-mark", "crlf", "blank-line-and-loose-end", "last-key-wins",
+        "quoted-key", "escaped-key", "explicit-key", "ends-within-a-line", "not-utf-8", "long-body"])
+def test_frontmatter_whose_hooks_the_cli_runs(frontmatter, content):
+    assert frontmatter(content) == ""
+
+
+@pytest.mark.parametrize("content", [
+    # The CLI quotes the value it cannot parse and runs the hook.
+    f"---\ndescription: Use when: asked\n{HOOKS_FLOW}---\n", f"---\nargument-hint: [a] [b]\n{HOOKS_FLOW}---\n",
+    f"---\ntools: @x\n{HOOKS_FLOW}---\n", definition().replace("  ", "\t"),
+    f"---\nx: &x {HOOKS_FLOW[7:]}hooks: *x\n---\n", f"---\nx: &x hooks\n*x : {HOOKS_FLOW[7:]}---\n",
+    f"---\nx: &x\n  {HOOKS_FLOW}<<: *x\n---\n", "---\nhooks: " + "[" * 10_000 + "\n---\n",
+], ids=["colon-in-value", "two-lists", "at-sign", "tabs", "alias", "alias-as-key", "merged-alias", "deep"])
+def test_frontmatter_that_may_declare_hooks_but_does_not_parse_turns_path_off(frontmatter, content):
+    assert "whose frontmatter could not be parsed" in frontmatter(content)
+
+
+@pytest.mark.parametrize("content", [
+    "", "no frontmatter", f"\n---\n{HOOKS_FLOW}---\n", f"----\n{HOOKS_FLOW}---\n", f"---\n{HOOKS_FLOW}", f"---\n---\n{HOOKS_FLOW}---\n",
+    f"---\ndescription: a --- b\n{HOOKS_FLOW}---\n", "---\n- a\n---\n", "---\nhooks:\n---\n", "---\nhooks: []\n---\n",
+    f"---\nmetadata:\n  {HOOKS_FLOW}---\n", "---\n# hooks: {}\n---\n", "---\ndescription: |\n  hooks: {PreToolUse: x}\n---\n",
+    # Not valid YAML, and no hooks.
+    "---\ndescription: Use when: webhooks arrive\n---\n", "---\nargument-hint: [a] [b]\n---\n",
+    f"---\nname: x\n---\n{HOOKS_FLOW}" + "long body " * 50_000,
+], ids=["empty", "none", "blank-first-line", "four-dashes", "no-end", "empty-block", "ends-before-hooks",
+        "a-list", "null", "no-hooks", "another-key", "comment", "block-text", "colon-in-value", "two-lists", "in-the-body"])
+def test_frontmatter_without_hooks_keeps_path(frontmatter, content):
+    assert frontmatter(content) is None
+
+
+def test_hooks_in_a_form_the_adapter_does_not_know_turn_path_off(frontmatter):
+    assert "not in a form" in frontmatter("---\nhooks: PreToolUse\n---\n")
+
+
+def test_without_a_yaml_parser_only_files_that_may_declare_hooks_turn_path_off(frontmatter, monkeypatch):
+    monkeypatch.setitem(sys.modules, "yaml", None)
+    assert frontmatter(definition(None)) is None
+    assert "could not be parsed (ModuleNotFoundError)" in frontmatter(definition("Bash"))
+
+
+def test_a_definition_that_cannot_be_read_turns_path_off(why_off, config):
+    path = config / KINDS["command"]
+    path.parent.mkdir(parents=True)
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(path)  # reading it would wait forever
+        assert "is not a regular file" in why_off(setting_sources=["user"])
+        path.unlink()
+    write(path, definition(None)).chmod(0)
+    if os.access(path, os.R_OK):
+        pytest.skip("this account reads any file")
+    assert why_off(setting_sources=["user"]) == f"{path}, which could not be read (PermissionError)"
+    path.unlink()
+    path.parent.chmod(0o100)
+    try:
+        assert why_off(setting_sources=["user"]) == f"{path.parent}, which could not be read (PermissionError)"
+        # The CLI cannot open anything in a directory it may not enter.
+        path.parent.chmod(0)
+        assert why_off(setting_sources=["user"]) is None
+    finally:
+        path.parent.chmod(0o700)
+
+
+def test_a_search_past_its_limits_turns_path_off(why_off, config, workdir, monkeypatch):
+    write(config / KINDS["skill"], "---\nx: " + "a" * frontmatter_hooks.MOST_FRONTMATTER_BYTES + "\n---\n")
+    assert "does not end within" in why_off(setting_sources=["user"])
+    for n in range(20):
+        write(workdir / "src" / f"{n}.txt", "")
+        write(workdir / ".claude" / "commands" / f"{n}.md", definition(None))
+    assert why_off(setting_sources=["project"]) is None
+    with monkeypatch.context() as patched:
+        patched.setattr(frontmatter_hooks, "MOST_ENTRIES", 30)
+        assert "where the adapter stops looking" in why_off(setting_sources=["project"])
+        assert why_off() is None
+    with monkeypatch.context() as patched:
+        patched.setattr(frontmatter_hooks, "MOST_FILES", 10)
+        assert "where the adapter stops looking" in why_off(setting_sources=["project"])
 
 
 # ── the run ──

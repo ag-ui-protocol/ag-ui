@@ -125,7 +125,7 @@ class MessagesAPI(BaseHTTPRequestHandler):
     ({"openbotRun": "signed.run-2"}, True, False, None),
     ({}, True, False, "this run carries no forwardedProps.openbotRun"),
     ({"openbotRun": "signed.run-2"}, False, False, "OpenBot is not configured"),
-    ({"openbotRun": "signed.run-2"}, True, True, "a hook in this agent's Claude settings may apply to send_file"),
+    ({"openbotRun": "signed.run-2"}, True, True, "a hook in this agent's Claude settings, skills, commands or subagents may apply to send_file"),
 ], ids=["with-run-assertion", "without-run-assertion", "openbot-off-on-resume", "settings-hook-added-before-resume"])
 async def test_bundled_cli_replays_a_send_deferred_with_a_path(tmp_path, monkeypatch, make_input,
                                                                 resumed_props, configured, hook_added, says):
@@ -408,7 +408,8 @@ def settings_hook(tmp_path, decision, matcher=SEND):
         {"type": "command", "command": shlex.join([sys.executable, str(script)])}]}]}}
 
 
-async def run_once(tmp_path, monkeypatch, make_input, *, server_class: type[ModelServer] = SchemaModelServer, **extra):
+async def run_once(tmp_path, monkeypatch, make_input, *, server_class: type[ModelServer] = SchemaModelServer,
+                   prompt="Send the report", **extra):
     config = str(tmp_path / "claude")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", config)
     work = tmp_path / "work"
@@ -425,7 +426,7 @@ async def run_once(tmp_path, monkeypatch, make_input, *, server_class: type[Mode
         adapter._openbot = dataclasses.replace(adapter._openbot, transport=StrictTransport(fake))
         try:
             events = [event async for event in adapter.run(make_input(
-                thread_id=str(uuid4()), messages=[{"id": "user", "role": "user", "content": "Send the report"}],
+                thread_id=str(uuid4()), messages=[{"id": "user", "role": "user", "content": prompt}],
                 tools=[SEND_FILE_UPLOADS], forwarded_props={"openbotRun": RUN}))]
         finally:
             await adapter.shutdown()
@@ -513,3 +514,60 @@ async def test_the_bundled_cli_defers_send_file_over_an_ask_without_asking(tmp_p
     assert pending(events) == [FIRST]
     # With the settings hook send_file takes no path, so nothing is uploaded.
     assert [body for _, body in fake.uploads] == ([b"# Report"] if asker == "sdk-hook" else [])
+
+
+# ── hooks from the frontmatter of skills, commands and subagents, which run beside the adapter's own too ──
+
+SUBAGENT_PROMPT = "You are the reporter subagent."
+
+
+class DelegatingMessagesAPI(SchemaMessagesAPI):
+    """Two models: the main one starts the reporter subagent, which sends report.md. Given a tool's result, each answers."""
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.rfile = io.BytesIO(body)
+        request = json.loads(body)
+        self.main = SUBAGENT_PROMPT not in json.dumps(request.get("system", ""))
+        self.answered = '"tool_result"' in json.dumps(request["messages"])
+        super().do_POST()
+
+    def tool_use(self, tool_use_id, tool_input):  # pyright: ignore[reportIncompatibleMethodOverride]
+        if self.answered:
+            return self.text("Done")
+        if not self.main:
+            return MessagesAPI.tool_use(tool_use_id, tool_input)
+        call = {"description": "Report", "prompt": "Send it", "subagent_type": "reporter", "run_in_background": False}
+        return ({"type": "tool_use", "id": "toolu_00StartReporter", "name": "Agent", "input": {}},
+                {"type": "input_json_delta", "partial_json": json.dumps(call)}, "tool_use")
+
+
+class DelegatingModelServer(ModelServer):
+    def __init__(self):
+        ThreadingHTTPServer.__init__(self, ("127.0.0.1", 0), DelegatingMessagesAPI)
+        self.model_requests = []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("matcher", [SEND, "Bash|Write"], ids=["send_file", "other-tools"])
+@pytest.mark.parametrize("kind", ["skill", "command", "subagent"])
+async def test_a_frontmatter_hook_that_denies_send_file_means_no_upload(tmp_path, monkeypatch, make_input, kind, matcher):
+    hooks = json.dumps(settings_hook(tmp_path, "deny", matcher=matcher)["hooks"])
+    rel = {"skill": "skills/reporter/SKILL.md", "command": "commands/reporter.md", "subagent": "agents/reporter.md"}[kind]
+    path = tmp_path / "claude" / rel
+    path.parent.mkdir(parents=True)
+    path.write_text(f"---\nname: reporter\ndescription: Reports\nhooks: {hooks}\n---\n{SUBAGENT_PROMPT}\n")
+    extra: dict = {"setting_sources": ["user"]}
+    if kind == "subagent":
+        extra.update(server_class=DelegatingModelServer, tools=["Agent"], permission_mode="bypassPermissions")
+    else:
+        extra["prompt"] = "/reporter"
+    _, fake, server = await run_once(tmp_path, monkeypatch, make_input, **extra)
+    denied = "The settings hook says deny." in json.dumps([request["messages"] for request in server.model_requests])
+    assert denied is (matcher == SEND)
+    if denied:
+        assert not offers_path(server)
+        assert fake.uploads == []
+    else:
+        assert offers_path(server)
+        assert [body for _, body in fake.uploads] == [b"# Report"]
