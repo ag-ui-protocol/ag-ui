@@ -58,7 +58,7 @@ describe("session lifecycle", () => {
         { id: "r2-text", type: "assistant.message", data: { messageId: "m2", content: "Fresh start", toolRequests: [] } },
         { id: "r2-idle", type: "session.idle", data: {} });
       client.resumeSession = async (_sessionId, config) => {
-        config.onEvent!({ id: "stale", type: "session.idle", data: {} } as never);
+        config.events!.onEvent!({ id: "stale", type: "session.idle", data: {} } as never);
         throw new Error("Session file is corrupt");
       };
       // A different tool list re-opens the session, which resumes it by id.
@@ -135,7 +135,7 @@ describe("session lifecycle", () => {
     const agent = new CopilotAgent({ client, runTimeoutMs: 500 });
     try {
       const send = vi.spyOn(FakeSession.prototype, "send").mockRejectedValueOnce(new Error("send failed"));
-      expect((await run(agent, makeInput({ runId: "rejected" }))).at(-1)).toMatchObject({ type: "RUN_ERROR", message: "send failed" });
+      expect((await run(agent, makeInput({ runId: "rejected" }))).at(-1)).toMatchObject({ type: "RUN_ERROR", message: "SDK session failed" });
       send.mockRestore();
       expect((await run(agent, makeInput({ runId: "acked" }))).at(-1)).toMatchObject({ type: "RUN_ERROR", message: "Run cancelled" });
       const acked = client.session!;
@@ -147,7 +147,7 @@ describe("session lifecycle", () => {
       expect(client.session!.prompts).toEqual([]);
 
       // An acknowledged replay is not a new turn, so a broken resume must not delete history.
-      await (agent as unknown as { dispose(threadId: string): Promise<void> }).dispose("t1");
+      await agent["dispose"](JSON.stringify([null, "t1"]));
       client.resumeSession = async () => {
         throw new Error("Session file is corrupt");
       };
@@ -197,12 +197,15 @@ describe("session lifecycle", () => {
         runId: "live", messages, resume: [{ interruptId: "call-2", status: "resolved", payload: "ok" }],
       }))).at(-1)!.type).toBe("RUN_FINISHED");
       expect(session.resolved).toEqual(["req-2"]);
-      // An acknowledged answer replayed after the session is disposed is a no-op, not a lost session.
-      await agent.close();
-      expect((await run(agent, makeInput({
+      // A transient disconnect retains replay protection. Closing forgets it.
+      await agent["dispose"](JSON.stringify([null, "t1"]));
+      const replay = makeInput({
         runId: "replay", resume: [{ interruptId: "call-2", status: "resolved", payload: "ok" }],
         messages: [...messages, { id: "r2", role: "tool", toolCallId: "call-2", content: "ok" }],
-      }))).at(-1)!.type).toBe("RUN_FINISHED");
+      });
+      expect((await run(agent, replay)).at(-1)!.type).toBe("RUN_FINISHED");
+      await agent.close();
+      expect((await run(agent, replay)).at(-1)).toMatchObject({ type: "RUN_ERROR", message: "Unknown or expired interrupt" });
     } finally {
       await agent.close();
     }
@@ -222,12 +225,14 @@ describe("session lifecycle", () => {
       expect(sessions[0]!.aborted).toBe(false);
       expect(sessions[1]!.aborted).toBe(true);
       expect(sessions[1]!.disconnected).toBe(true);
+      expect(client.deleted).toHaveLength(1);
+      expect(client.stored.size).toBe(32);
     } finally {
       await agent.close();
     }
   });
 
-  it("S6: evicts a thread awaiting an approval only as a last resort", async () => {
+  it("S6: evicts an idle thread instead of one awaiting approval", async () => {
     const script: Payload[] = [...FRONTEND_TOOL_TURN];
     const client = new FakeClient(script);
     const agent = new CopilotAgent({
@@ -248,6 +253,33 @@ describe("session lifecycle", () => {
         threadId: "a", runId: "approve", resume: [{ interruptId: "call-1", status: "resolved", payload: "ok" }],
       }))).at(-1)!.type).toBe("RUN_FINISHED");
       expect(approval.resolved).toEqual(["req-1"]);
+    } finally {
+      await agent.close();
+    }
+  });
+
+  it("refuses a new thread until one of 32 pending approvals is resolved", async () => {
+    const client = new FakeClient(FRONTEND_TOOL_TURN);
+    const agent = new CopilotAgent({
+      client, tools: TOOLS, interrupts: { change_background: (answer) => answer }, runTimeoutMs: 1_000,
+    });
+    try {
+      const pending = await Promise.all(Array.from({ length: 32 }, (_, i) =>
+        run(agent, makeInput({ threadId: `thread-${i}` }))));
+      for (const events of pending) expect(events.at(-1)).toMatchObject({ outcome: { type: "interrupt" } });
+
+      const extra = makeInput({ threadId: "extra" });
+      const refused = await run(agent, extra);
+      expect(refused.map((event) => event.type)).toEqual([E.RUN_STARTED, E.RUN_ERROR]);
+      expect(refused.at(-1)).toMatchObject({ message: expect.stringMatching(/capacity/i) });
+      expect(client.deleted).toEqual([]);
+
+      const resumed = await run(agent, makeInput({
+        threadId: "thread-0", runId: "approve", resume: [{ interruptId: "call-1", status: "resolved", payload: "ok" }],
+      }));
+      expect(resumed.at(-1)!.type).toBe(E.RUN_FINISHED);
+      expect((await run(agent, extra)).at(-1)!.type).toBe(E.RUN_FINISHED);
+      expect(client.deleted).toHaveLength(1);
     } finally {
       await agent.close();
     }
@@ -360,14 +392,14 @@ describe("tools changing between turns", () => {
     const client = new FakeClient(TEXT_TURN);
     const agent = new CopilotAgent({ client, runTimeoutMs: 1000 });
     expect((await run(agent, makeInput())).at(-1)?.type).toBe(E.RUN_FINISHED);
-    expect(client.config?.tools?.map((t) => t.name)).toEqual([]);
+    expect(client.config?.tools?.definitions?.map((t) => t.name)).toEqual([]);
     const second = [
       { id: "u1", role: "user" as const, content: "Say hello." },
       { id: "u2", role: "user" as const, content: "Now change the background." },
     ];
     const events = await run(agent, makeInput({ runId: "r2", tools: TOOLS, messages: second }));
     expect(events.at(-1)?.type).toBe(E.RUN_FINISHED);
-    expect(client.config?.tools?.map((t) => t.name)).toEqual(["change_background"]);
+    expect(client.config?.tools?.definitions?.map((t) => t.name)).toEqual(["change_background"]);
     expect(client.session?.prompts).toEqual(["Now change the background."]);
     // Same tools again: the live session is kept.
     const live = client.session;
@@ -382,7 +414,7 @@ describe("tools changing between turns", () => {
     client.session!.disconnect = () => new Promise((resolve) => setTimeout(resolve, 200));
     const second = [{ id: "u2", role: "user" as const, content: "Now change the background." }];
     const events = await run(agent, makeInput({ runId: "r2", tools: TOOLS, messages: second }));
-    expect(events.at(-1)).toMatchObject({ type: E.RUN_ERROR, message: "Session re-open timed out" });
+    expect(events.at(-1)).toMatchObject({ type: E.RUN_ERROR, message: "Run timed out" });
     expect(client.resumed).toEqual([]);
   });
 
@@ -393,7 +425,7 @@ describe("tools changing between turns", () => {
     const second = [{ id: "u2", role: "user" as const, content: "Now change the background." }];
     const tools = [{ ...TOOLS[0], name }, { ...TOOLS[0], name }];
     const events = await run(agent, makeInput({ runId: "r2", tools, messages: second }));
-    expect(events.at(-1)).toMatchObject({ type: E.RUN_ERROR, message: `Duplicate tool name: ${name}` });
+    expect(events.at(-1)).toMatchObject({ type: E.RUN_ERROR, message: "SDK session failed" });
     expect(client.resumed).toEqual([]);
     expect(client.deleted).toEqual([]);
     expect(client.stored.size).toBe(1);

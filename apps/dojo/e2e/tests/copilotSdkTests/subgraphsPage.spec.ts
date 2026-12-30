@@ -8,6 +8,32 @@ const integrationId = process.env.PLAYWRIGHT_SUITE ?? "copilot-sdk-typescript";
 const request = "Help me plan a trip to San Francisco";
 
 test.describe("Subgraphs Travel Agent Feature", () => {
+  // The shared picker only exposes selections. Exercise the protocol's cancel path directly.
+  test("[GitHub Copilot SDK] cancelling a picker keeps the thread usable", async ({ request: http }) => {
+    const server = integrationId === "copilot-sdk-python"
+      ? process.env.COPILOT_SDK_PYTHON_URL ?? "http://127.0.0.1:8034"
+      : process.env.COPILOT_SDK_TYPESCRIPT_URL ?? "http://127.0.0.1:8032";
+    const threadId = crypto.randomUUID();
+    const messages = [{ id: "u1", role: "user", content: request }];
+    async function turn(runId: string, resume?: { interruptId: string; status: "cancelled" }[]) {
+      const response = await http.post(`${server}/subgraphs`, {
+        data: { threadId, runId, messages, tools: [], context: [], state: {}, forwardedProps: {}, resume },
+        headers: { Accept: "text/event-stream" },
+      });
+      expect(response.ok()).toBe(true);
+      const body = await response.text();
+      expectRunFinished(body, runId);
+      return parseEventTraceSse(body);
+    }
+    const first = await turn("start");
+    const interruptId = first.find((event) => event.toolCallName === "choose_travel_option")?.toolCallId;
+    if (typeof interruptId !== "string") throw new Error("Missing travel picker");
+    const cancelled = await turn("cancel", [{ interruptId, status: "cancelled" }]);
+    expect(cancelled.at(-1)?.outcome).toBeUndefined();
+    messages.push({ id: "u2", role: "user", content: "Did you book anything?" });
+    expect((await turn("follow-up")).some((event) => event.type === "TEXT_MESSAGE_CONTENT")).toBe(true);
+  });
+
   for (const [flight, hotel] of [["KLM", "Hotel Zoe"], ["United", "The Ritz-Carlton"]]) {
     test(`[GitHub Copilot SDK] persists ${flight} and ${hotel} across native specialists`, async ({ page }) => {
       const travel = new SubgraphsPage(page);

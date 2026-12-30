@@ -1,7 +1,7 @@
 # AG-UI ⨯ GitHub Copilot SDK
 
 Implementation of the [AG-UI protocol](https://docs.ag-ui.com) for the native
-[GitHub Copilot SDK](https://www.npmjs.com/package/@github/copilot-sdk), in
+[GitHub Copilot SDK](https://www.npmjs.com/package/@microsoft/copilot-sdk), in
 Python and TypeScript.
 
 | SDK | Package | Port |
@@ -43,7 +43,15 @@ By default the SDK uses the machine's logged-in Copilot account. Set
 `OPENAI_BASE_URL` (and `OPENAI_API_KEY`) to route inference at any
 OpenAI-compatible endpoint through the SDK's BYOK provider instead — this is how
 the Dojo e2e suites drive both servers against the repository's pinned mock model
-server. With `OPENAI_BASE_URL` set, `OPENAI_CHAT_MODEL_ID` (if set) overrides the configured model.
+server. An explicit model wins over `OPENAI_CHAT_MODEL_ID`. Setting both
+`instructions` and a native system message is an error.
+
+Each adapter accepts up to 8 MiB of serialized run input and retains at most
+32 threads per agent. At capacity, only idle threads are evicted. If all threads
+are running or awaiting input, new threads get `RUN_ERROR` until a slot is
+available. Existing threads can still resume. Eviction and `close()` discard replay state and attempt
+to delete native history. Reusing the id starts a new conversation. A failed
+run instead keeps its replay state so a retry can resume the native session.
 
 ## Dojo
 
@@ -70,11 +78,12 @@ CopilotKit. Tool handlers commit complete state with `setState` / `set_state`.
 Subagent lifecycle and message attribution come from native SDK events, not
 synthetic activity snapshots. Reasoning and image support depend on the provider.
 
-The examples listen on all interfaces and are unauthenticated; set
-`HOST=127.0.0.1` on a shared network. On a shared host, authenticate callers and
-check they own the `threadId` before invoking the agent. Their safe sample backend
-tools explicitly opt out of native permission prompts; application tools do not
-opt out by default.
+The examples bind to `127.0.0.1` without authentication. Set `HOST=0.0.0.0`
+only behind an authenticated boundary. Check thread ownership and pass a
+server-derived caller key (`agent.run(input, userId)` in TypeScript or
+`agent.run(input_data, caller_key=user_id)` in Python). Without a key, all
+requests share one namespace. The demos explicitly opt out of native permissions
+for sample tools; application tools keep the SDK's checks by default.
 
 ```bash
 node apps/dojo/scripts/run-dojo-everything.js --only dojo,copilot-sdk-python

@@ -11,12 +11,12 @@ import {
 import { AbstractAgent, type AgentConfig } from "@ag-ui/client";
 import type {
   CopilotSession,
-  ResumeSessionConfig,
-  SessionConfig,
+  ResumeSessionOptions,
+  CreateSessionOptions,
   SessionEvent,
   Tool,
   ToolInvocation,
-} from "@github/copilot-sdk";
+} from "@microsoft/copilot-sdk";
 import { createHash, randomUUID } from "node:crypto";
 import { Observable } from "rxjs";
 import { CopilotEventMapper } from "./mapper.js";
@@ -30,8 +30,8 @@ export type CopilotSessionPort = Pick<
 };
 
 export interface CopilotClientPort {
-  createSession(config: SessionConfig): Promise<CopilotSessionPort>;
-  resumeSession(sessionId: string, config: ResumeSessionConfig): Promise<CopilotSessionPort>;
+  createSession(config: CreateSessionOptions): Promise<CopilotSessionPort>;
+  resumeSession(sessionId: string, config: ResumeSessionOptions): Promise<CopilotSessionPort>;
   getSessionMetadata(sessionId: string): Promise<unknown>;
   deleteSession(sessionId: string): Promise<void>;
 }
@@ -61,11 +61,18 @@ export interface PredictStateEntry {
 
 export interface CopilotAgentConfig extends AgentConfig {
   client: CopilotClientPort;
+  /** Authenticated identity supplied by the host, not the request body. */
+  callerKey?: string;
   model?: string;
   instructions?: string;
   /** Server-side tools the model may call directly. */
   tools?: AGUITool[];
-  sessionConfig?: Omit<SessionConfig, "onEvent" | "tools">;
+  sessionConfig?: Omit<CreateSessionOptions, "events" | "tools" | "sessionId"> & {
+    events?: Omit<NonNullable<CreateSessionOptions["events"]>, "streaming" | "onEvent">;
+    tools?: Omit<NonNullable<CreateSessionOptions["tools"]>, "definitions" | "availableTools">;
+  };
+  /** Explicit opt-out for trusted browser tools only. */
+  skipFrontendPermission?: boolean;
   /** Emitted as a `PredictState` CUSTOM event at the start of every run. */
   predictState?: PredictStateEntry[];
   /**
@@ -114,6 +121,7 @@ interface Thread {
   paused?: Set<string>;
   /** The one teardown every concurrent dispose of this thread awaits. */
   closing?: Promise<void>;
+  forget?: boolean;
   /** Server-side handlers still executing; the browser handoff waits for them. */
   running: number;
 }
@@ -124,13 +132,15 @@ type Attachment = NonNullable<Parameters<CopilotSession["send"]>[0]["attachments
 const MAX_THREADS = 32;
 /** Quiet period after a pending tool request before handing off to the browser. */
 const HANDOFF_DELAY_MS = 50;
+export const MAX_INPUT_BYTES = 8 * 1024 * 1024;
 
-function byokProvider(): Pick<SessionConfig, "provider" | "model"> | undefined {
-  const baseUrl = process.env.OPENAI_BASE_URL;
-  if (!baseUrl) return undefined;
+class RunCancelled extends Error {}
+class RunTimeout extends Error {}
+
+function newThread(delivered = new Set<string>()): Thread {
   return {
-    provider: { type: "openai", baseUrl, apiKey: process.env.OPENAI_API_KEY },
-    ...(process.env.OPENAI_CHAT_MODEL_ID ? { model: process.env.OPENAI_CHAT_MODEL_ID } : {}),
+    mapper: new CopilotEventMapper(), pending: new Map(), delivered,
+    events: [], state: undefined, busy: false, running: 0,
   };
 }
 
@@ -198,22 +208,22 @@ function userInput(content: UserMessage["content"]): { text: string; attachments
  */
 export class CopilotAgent extends AbstractAgent {
   private readonly threads = new Map<string, Thread>();
-  // ponytail: never pruned (a few ids per turn), like the native sessions it mirrors.
-  private readonly delivered = new Map<string, Set<string>>();
   /** Shared with clones so a disposed thread resumes its own native session, never another agent's. */
   private readonly sessionPrefix = randomUUID();
   private readonly config: CopilotAgentConfig;
 
   constructor(config: CopilotAgentConfig) {
     super(config);
+    if (config.instructions !== undefined && config.sessionConfig?.systemMessage !== undefined) {
+      throw new Error("Set either instructions or systemMessage, not both");
+    }
     this.config = config;
   }
 
-  override clone(): CopilotAgent {
+  override clone(callerKey = this.config.callerKey): CopilotAgent {
     return Object.assign(super.clone(), {
-      config: this.config,
+      config: { ...this.config, callerKey },
       threads: this.threads,
-      delivered: this.delivered,
       sessionPrefix: this.sessionPrefix,
     });
   }
@@ -223,15 +233,7 @@ export class CopilotAgent extends AbstractAgent {
    * history. Call at host shutdown, once the host stops admitting runs and drains them.
    */
   async close(): Promise<void> {
-    await Promise.allSettled([...this.threads.keys()].map((id) => this.dispose(id)));
-    // Best effort: the ledger names every thread this family opened; ids never stored just fail.
-    // ponytail: a run still opening its session during the sweep leaves it on disk, and every
-    // delete starts at once; gate admissions or batch the deletes if either starts to matter.
-    const { client } = this.config;
-    await Promise.allSettled(
-      [...this.delivered.keys()].map(async (id) =>
-        this.withDeadline(client.deleteSession(this.sessionId(id)), Date.now() + 5000, "")),
-    );
+    await Promise.all([...this.threads].map(([key, thread]) => this.dispose(key, thread, true)));
   }
 
   // The CLI accepts only [A-Za-z0-9_-] ids, so the thread id is hashed.
@@ -239,13 +241,14 @@ export class CopilotAgent extends AbstractAgent {
     return `${this.sessionPrefix}-${createHash("sha256").update(threadId).digest("hex")}`;
   }
 
-  private async dispose(threadId: string, thread = this.threads.get(threadId)): Promise<void> {
+  private async dispose(threadId: string, thread = this.threads.get(threadId), forget = false): Promise<void> {
     if (!thread) return;
+    thread.forget ||= forget;
+    thread.busy = true;
     thread.closing ??= (async () => {
       const session = thread.session;
       if (session) {
         // Stay reserved until closed, so a retry cannot resume the same native session mid-teardown.
-        thread.busy = true;
         for (const close of [() => session.abort(), () => session.disconnect()]) {
           // try/catch, not .catch(): a closer that throws synchronously must not skip removal.
           try {
@@ -253,17 +256,28 @@ export class CopilotAgent extends AbstractAgent {
           } catch {}
         }
       }
-      if (this.threads.get(threadId) === thread) this.threads.delete(threadId);
+      if (thread.forget) {
+        try {
+          await this.withDeadline(this.config.client.deleteSession(this.sessionId(threadId)), Date.now() + 5000, "Session deletion timed out");
+        } catch (error) {
+          console.error("[copilot-sdk] Failed to delete session", error);
+        }
+      }
+      if (this.threads.get(threadId) === thread) {
+        if (thread.forget) this.threads.delete(threadId);
+        else this.threads.set(threadId, newThread(thread.delivered));
+      }
     })();
     await thread.closing;
   }
 
-  run(input: RunAgentInput): Observable<BaseEvent> {
+  /** Supply callerKey from authenticated host context, never from browser input. */
+  run(input: RunAgentInput, callerKey = this.config.callerKey): Observable<BaseEvent> {
     return new Observable<BaseEvent>((subscriber) => {
       const controller = new AbortController();
       void (async () => {
         try {
-          for await (const event of this.stream(input, controller.signal)) subscriber.next(event);
+          for await (const event of this.stream(input, controller.signal, callerKey)) subscriber.next(event);
           subscriber.complete();
         } catch (error) {
           subscriber.error(error);
@@ -273,52 +287,45 @@ export class CopilotAgent extends AbstractAgent {
     });
   }
 
-  private async *stream(input: RunAgentInput, signal: AbortSignal): AsyncGenerator<BaseEvent> {
+  private async *stream(input: RunAgentInput, signal: AbortSignal, callerKey?: string): AsyncGenerator<BaseEvent> {
+    const key = JSON.stringify([callerKey, input.threadId]);
     const timeoutMs = this.config.runTimeoutMs ?? 120_000;
     const maxPending = this.config.maxPendingTools ?? 32;
     const deadline = Date.now() + timeoutMs;
 
-    let thread = this.threads.get(input.threadId);
+    if (Buffer.byteLength(JSON.stringify(input)) > MAX_INPUT_BYTES) {
+      yield { type: E.RUN_STARTED, threadId: input.threadId, runId: input.runId };
+      yield { type: E.RUN_ERROR, message: "Run input too large", code: "COPILOT_SDK_ERROR" };
+      return;
+    }
+    let thread = this.threads.get(key);
     // A stale answer must not take a cache slot or tear down the live session's other pending calls.
-    const delivered = this.delivered.get(input.threadId);
-    if (input.resume?.some((entry) => !thread?.pending.has(entry.interruptId) && !delivered?.has(`t:${entry.interruptId}`))) {
+    if (input.resume?.some((entry) => !thread?.pending.has(entry.interruptId) && !thread?.delivered.has(`t:${entry.interruptId}`))) {
       yield { type: E.RUN_STARTED, threadId: input.threadId, runId: input.runId };
       yield { type: E.RUN_ERROR, message: "Unknown or expired interrupt", code: "COPILOT_SDK_ERROR" };
       return;
     }
     // Re-inserting keeps the Map in least-recently-used order.
-    this.threads.delete(input.threadId);
+    this.threads.delete(key);
     while (!thread && this.threads.size >= MAX_THREADS) {
-      // Join a teardown already freeing a slot before evicting another thread,
-      // and never evict a thread mid-run: that would abort a live stream. A thread
-      // awaiting an approval goes last, so abandoned approvals cannot block admission.
+      // Join an existing teardown first. Active runs and pending calls must survive.
       const entries = [...this.threads];
       const victim = (
         entries.find(([, entry]) => entry.closing) ??
-        entries.find(([, entry]) => !entry.busy && !entry.pending.size) ??
-        entries.find(([, entry]) => !entry.busy)
+        entries.find(([, entry]) => !entry.busy && !entry.pending.size)
       )?.[0];
       if (victim === undefined) {
         yield { type: E.RUN_STARTED, threadId: input.threadId, runId: input.runId };
-        yield { type: E.RUN_ERROR, message: "Thread capacity reached; every thread has an active run", code: "COPILOT_SDK_ERROR" };
+        yield { type: E.RUN_ERROR, message: "Thread capacity reached; every thread is active or awaiting input", code: "COPILOT_SDK_ERROR" };
         return;
       }
-      await this.dispose(victim);
+      await this.dispose(victim, this.threads.get(victim), true);
       // A concurrent run for this thread may have opened it while we waited.
-      thread = this.threads.get(input.threadId);
-      this.threads.delete(input.threadId);
+      thread = this.threads.get(key);
+      this.threads.delete(key);
     }
-    if (!this.delivered.has(input.threadId)) this.delivered.set(input.threadId, new Set());
-    thread ??= {
-      mapper: new CopilotEventMapper(),
-      pending: new Map(),
-      delivered: this.delivered.get(input.threadId)!,
-      events: [],
-      state: undefined,
-      busy: false,
-      running: 0,
-    };
-    this.threads.set(input.threadId, thread);
+    thread ??= newThread();
+    this.threads.set(key, thread);
     if (thread.busy) {
       // Refuse outside the try below: its finally would release the active run's flag.
       yield { type: E.RUN_STARTED, threadId: input.threadId, runId: input.runId };
@@ -365,25 +372,17 @@ export class CopilotAgent extends AbstractAgent {
       if (!thread.session && tail && isToolMessage(tail) && !thread.delivered.has(`t:${tail.toolCallId}`)) {
         throw new Error("Pending tool session was lost; start a new thread");
       }
-      // Tools are fixed when a session opens: a new turn with a different tool list
-      // re-opens it, resuming the same native history by ID.
-      if (thread.session && newUser && !thread.pending.size && thread.tools !== JSON.stringify(input.tools)) {
-        await this.withDeadline(thread.session.disconnect(), deadline, "Session re-open timed out");
-        thread.session = undefined;
-        thread.events.length = 0;
-      }
-      if (!thread.session) {
-        thread.session = await this.withDeadline(
-          this.createSession(thread, input, () =>
-            input.messages.at(-1) === lastUser && !!newUser && !signal.aborted && Date.now() < deadline),
-          deadline,
-          "Session creation timed out",
-        );
-      }
+
+      const open = () => this.withDeadline(
+        this.createSession(key, thread, input, () =>
+          tail === lastUser && !!newUser && !signal.aborted && Date.now() < deadline),
+        deadline, "Session creation timed out",
+      );
+      if (!thread.session) thread.session = await open();
 
       // Before any native dispatch, so a cancelled run never marks its prompt delivered.
       // A no-op replay dispatches nothing, so it must not dispose a paused session.
-      if (signal.aborted && (results.length || newUser)) throw new Error("Run cancelled");
+      if (signal.aborted && (results.length || newUser)) throw new RunCancelled();
 
       if (!results.length && !newUser) {
         // Nothing new to do: a replayed transcript with no unresolved work.
@@ -392,28 +391,15 @@ export class CopilotAgent extends AbstractAgent {
         yield { type: E.RUN_FINISHED, threadId: input.threadId, runId: input.runId, ...this.interruptOutcome(thread) };
         return;
       }
+      const cancel = (toolCallId: string): ToolMessage => ({
+        id: `cancel:${toolCallId}`, role: "tool", toolCallId, content: "",
+        error: "The user sent a new message instead of answering",
+      });
       if (newUser) {
-        // Sent first: the runtime queues it behind the paused turn, so it runs once
-        // that turn's tool calls settle below.
-        const { text, attachments } = newUser;
-        await this.withDeadline(
-          thread.session.send({
-            prompt: buildPrompt(input, text || (attachments.length ? "Describe the attached media." : "")),
-            ...(attachments.length ? { attachments } : {}),
-          }),
-          deadline,
-          "Prompt dispatch timed out",
-        );
-        // After the ack, so a failed send stays retryable.
-        // ponytail: a timed-out send that did arrive is sent again on retry.
-        thread.delivered.add(`u:${lastUser!.id}`);
         // The user moved on: a call left unanswered would block the turn forever.
         for (const toolCallId of thread.pending.keys()) {
           if (results.some((result) => result.toolCallId === toolCallId)) continue;
-          results.push({
-            id: `cancel:${toolCallId}`, role: "tool", toolCallId, content: "",
-            error: "The user sent a new message instead of answering",
-          });
+          results.push(cancel(toolCallId));
         }
       }
       if (results.length) {
@@ -427,23 +413,44 @@ export class CopilotAgent extends AbstractAgent {
         if (failed) throw failed.reason;
       }
 
+      // Drain the paused turn through its own idle before dispatching the next prompt.
+      let waitingForIdle = results.length > 0;
+      let prompt = newUser;
       while (true) {
+        if (prompt && !waitingForIdle) {
+          if (thread.tools !== JSON.stringify(input.tools)) {
+            await this.withDeadline(thread.session.disconnect(), deadline, "Session re-open timed out");
+            thread.events.length = 0;
+            thread.session = undefined;
+            thread.session = await open();
+          }
+          if (signal.aborted) throw new RunCancelled();
+          const { text, attachments } = prompt;
+          await this.withDeadline(
+            thread.session.send({
+              prompt: buildPrompt(input, text || (attachments.length ? "Describe the attached media." : "")),
+              ...(attachments.length ? { attachments } : {}),
+            }),
+            deadline, "Prompt dispatch timed out",
+          );
+          thread.delivered.add(`u:${lastUser!.id}`);
+          prompt = undefined;
+        }
         const event = await this.nextEvent(thread, deadline, signal);
-        if (signal.aborted) throw new Error("Run cancelled");
+        if (signal.aborted) throw new RunCancelled();
         if (!event) {
           // Quiet with suspended tool calls: hand off to the browser and end the run.
           // A server tool still running here means the deadline hit, not a handoff.
-          if (thread.pending.size && !thread.running) break;
-          throw new Error("Run timed out");
+          if (!prompt && thread.pending.size && !thread.running) break;
+          throw new RunTimeout();
         }
         if (event.type === "agui") {
           if (event.run === thread.run) yield event.event;
           continue;
         }
         if (event.type === "session.error") throw new Error(event.data.message || "SDK session failed");
-        if (event.type === "abort") throw new Error("Run cancelled");
-        // Emitted by the runtime but missing from the SDK's SessionEvent union.
-        if ((event.type as string) === "agent.interrupted") throw new Error("Run was interrupted");
+        if (event.type === "abort" || (event.type as string) === "agent.interrupted" ||
+          (event.type === "session.idle" && !event.agentId && event.data.aborted)) throw new RunCancelled();
         if (event.type === "external_tool.requested") {
           const { toolCallId, requestId, toolName, arguments: args } = event.data;
           if (thread.paused?.has(toolName)) {
@@ -452,10 +459,17 @@ export class CopilotAgent extends AbstractAgent {
             }
             const subagentRunId = (event as { agentId?: string }).agentId;
             thread.pending.set(toolCallId, { requestId, toolName, args, subagentRunId });
+            if (prompt) {
+              await this.withDeadline(this.resolvePending(thread, cancel(toolCallId)), deadline, "Pending tool resolution timed out");
+              continue;
+            }
           }
         }
         yield* thread.mapper.mapEvent(event);
-        if (event.type === "session.idle" && !event.agentId && !thread.pending.size) break;
+        if (event.type === "session.idle" && !event.agentId && !thread.pending.size) {
+          if (!prompt) break;
+          waitingForIdle = false;
+        }
       }
 
       yield* thread.mapper.finish();
@@ -467,7 +481,9 @@ export class CopilotAgent extends AbstractAgent {
         ...this.interruptOutcome(thread),
       };
     } catch (error) {
-      failure = error instanceof Error ? error.message : String(error);
+      if (!(error instanceof RunCancelled)) console.error("[copilot-sdk] Run failed", error);
+      failure = error instanceof RunCancelled ? "Run cancelled"
+        : error instanceof RunTimeout ? "Run timed out" : "SDK session failed";
       yield* thread.mapper.finish();
       yield { type: E.RUN_ERROR, message: failure, code: "COPILOT_SDK_ERROR" };
     } finally {
@@ -476,7 +492,7 @@ export class CopilotAgent extends AbstractAgent {
       thread.run = undefined;
       // A failed run leaves the native session in an unknown state; drop it rather
       // than leaking the thread's session and its suspended RPCs.
-      if (failure !== undefined) await this.dispose(input.threadId, thread);
+      if (failure !== undefined) await this.dispose(key, thread);
     }
   }
 
@@ -510,7 +526,7 @@ export class CopilotAgent extends AbstractAgent {
   private bindTools(thread: Thread): Tool[] {
     return (this.config.tools ?? []).map((tool) => {
       const { handler } = tool;
-      if (!handler) return { ...tool, skipPermission: true } as Tool;
+      if (!handler) return { ...tool } as Tool;
       return {
         ...tool,
         handler: async (args: unknown, invocation: ToolInvocation) => {
@@ -540,18 +556,18 @@ export class CopilotAgent extends AbstractAgent {
   }
 
   private async createSession(
+    key: string,
     thread: Thread,
     input: RunAgentInput,
     canReset: () => boolean,
   ): Promise<CopilotSessionPort> {
     // Frontend tools are declared without a handler: that is what makes the
-    // runtime suspend the call instead of executing it. The browser owns the
-    // permission decision, so the runtime must not gate it.
+    // runtime suspend the call instead of executing it.
     const frontendTools = input.tools.map(({ name, description, parameters }) => ({
       name,
       description,
       parameters,
-      skipPermission: true,
+      skipPermission: this.config.skipFrontendPermission ?? false,
     }));
     const tools = [...this.bindTools(thread), ...frontendTools];
     // The runtime rejects duplicate names; failing first keeps resume recovery from deleting the history.
@@ -560,30 +576,52 @@ export class CopilotAgent extends AbstractAgent {
     if (duplicate !== undefined) throw new Error(`Duplicate tool name: ${duplicate}`);
     thread.tools = JSON.stringify(input.tools);
     thread.paused = new Set(tools.filter((tool) => !(tool as Tool).handler).map((tool) => tool.name));
-    const config = {
-      model: this.config.model ?? "gpt-5.4-mini",
-      streaming: true,
+    const options = this.config.sessionConfig;
+    const baseUrl = options?.inference?.providers ? undefined : process.env.OPENAI_BASE_URL;
+    const config: CreateSessionOptions = {
+      ...options,
+      model: this.config.model ?? options?.model ?? (baseUrl ? process.env.OPENAI_CHAT_MODEL_ID : undefined) ?? "gpt-5.4-mini",
       // Only the tools registered here, plus the `task` built-in when custom
       // agents exist (it is what dispatches them). Required by `mode: "empty"`.
-      availableTools: ["custom:*", ...(this.config.sessionConfig?.customAgents?.length ? ["builtin:task"] : [])],
+      tools: {
+        ...options?.tools,
+        definitions: tools,
+        availableTools: ["custom:*", ...(options?.agents?.definitions?.length ? ["builtin:task"] : [])],
+      },
       ...(this.config.instructions
         ? { systemMessage: { mode: "append", content: this.config.instructions } }
         : {}),
-      ...byokProvider(),
-      ...this.config.sessionConfig,
-      tools,
-      onEvent: (event: SessionEvent) => {
-        thread.events.push(event);
-        thread.wake?.();
+      ...(baseUrl && {
+        github: { ...options?.github, capi: { enabled: false } },
+        inference: {
+          ...options?.inference, defaultProvider: "gateway",
+          providers: [{ name: "gateway", type: "openai", baseUrl, apiKey: process.env.OPENAI_API_KEY }],
+        },
+      }),
+      events: {
+        ...options?.events,
+        streaming: true,
+        onEvent: (event: SessionEvent) => {
+          thread.events.push(event);
+          thread.wake?.();
+        },
       },
-    } as SessionConfig;
-    // The native session is keyed by the thread, so a thread whose in-memory
-    // entry was disposed (cancel, timeout, eviction) resumes its history.
+    };
     const { client } = this.config;
-    const sessionId = this.sessionId(input.threadId);
+    const sessionId = this.sessionId(key);
     if (await client.getSessionMetadata(sessionId)) {
       try {
-        return await client.resumeSession(sessionId, config);
+        const { name, cloud, sessionId: unused, filesystem, instructions, ...resume } = config;
+        const { refreshCustomInstructions, ...resumeInstructions } = instructions ?? {};
+        const { trustWorkingDirectory, ...resumeFilesystem } = filesystem ?? {};
+        return await client.resumeSession(sessionId, {
+          ...resume,
+          instructions: instructions && resumeInstructions,
+          filesystem: filesystem && {
+            ...resumeFilesystem,
+            trustWorkingDirectory: trustWorkingDirectory === "session" ? "session" : undefined,
+          },
+        });
       } catch (error) {
         // The SDK already tried transcript recovery; without a reset every later run
         // of this thread fails. Only a live run ending in a new user turn may reset it,
@@ -656,7 +694,7 @@ export class CopilotAgent extends AbstractAgent {
   /** Abandons the native promise on expiry instead of awaiting a stuck RPC. */
   private withDeadline<T>(work: Promise<T>, deadline: number, message: string): Promise<T> {
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(message)), Math.max(0, deadline - Date.now()));
+      const timer = setTimeout(() => reject(new RunTimeout(message)), Math.max(0, deadline - Date.now()));
       work.then(
         (value) => {
           clearTimeout(timer);

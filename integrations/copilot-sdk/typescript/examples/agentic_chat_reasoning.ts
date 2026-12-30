@@ -7,5 +7,5 @@ export const createAgenticChatReasoningAgent = (client: CopilotClientPort) =>
     agentId: "agentic_chat_reasoning",
     description: "Agentic chat that surfaces the model's reasoning",
     instructions: "You are a helpful assistant. Think carefully before you answer.",
-    sessionConfig: { reasoningEffort: "medium" },
+    sessionConfig: { inference: { reasoningEffort: "medium" } },
   });

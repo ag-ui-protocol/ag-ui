@@ -1,6 +1,6 @@
 import { firstValueFrom, toArray } from "rxjs";
 import type { BaseEvent, RunAgentInput } from "@ag-ui/core";
-import type { ResumeSessionConfig, SessionConfig } from "@github/copilot-sdk";
+import type { ResumeSessionOptions, CreateSessionOptions } from "@microsoft/copilot-sdk";
 import { CopilotAgent, type CopilotClientPort, type CopilotSessionPort } from "../src/index.js";
 
 export type Payload = { id: string; type: string; agentId?: string; data?: Record<string, unknown> };
@@ -27,7 +27,7 @@ export const FRONTEND_TOOL_TURN: Payload[] = [
 
 export class FakeClient implements CopilotClientPort {
   session?: FakeSession;
-  config?: SessionConfig;
+  config?: CreateSessionOptions;
   /** Session ids the fake runtime has persisted, as the CLI does on disk. */
   readonly stored = new Set<string>();
   readonly resumed: string[] = [];
@@ -36,11 +36,11 @@ export class FakeClient implements CopilotClientPort {
     private readonly script: Payload[],
     private readonly stall = false,
   ) {}
-  async createSession(config: SessionConfig): Promise<CopilotSessionPort> {
+  async createSession(config: CreateSessionOptions): Promise<CopilotSessionPort> {
     if (config.sessionId) this.stored.add(config.sessionId);
     return this.open(config);
   }
-  async resumeSession(sessionId: string, config: ResumeSessionConfig): Promise<CopilotSessionPort> {
+  async resumeSession(sessionId: string, config: ResumeSessionOptions): Promise<CopilotSessionPort> {
     this.resumed.push(sessionId);
     return this.open(config);
   }
@@ -53,9 +53,9 @@ export class FakeClient implements CopilotClientPort {
     if (!this.stored.delete(sessionId)) throw new Error(`Failed to delete session ${sessionId}`);
     this.deleted.push(sessionId);
   }
-  private open(config: SessionConfig | ResumeSessionConfig): CopilotSessionPort {
-    this.config = config as SessionConfig;
-    this.session = new FakeSession(config.onEvent!, this.script, this.stall);
+  private open(config: CreateSessionOptions | ResumeSessionOptions): CopilotSessionPort {
+    this.config = config as CreateSessionOptions;
+    this.session = new FakeSession(config.events!.onEvent!, this.script, this.stall);
     return this.session as unknown as CopilotSessionPort;
   }
 }

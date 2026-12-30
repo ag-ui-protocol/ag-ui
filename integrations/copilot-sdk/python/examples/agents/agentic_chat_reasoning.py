@@ -12,5 +12,5 @@ def create_agentic_chat_reasoning_agent(client: Any) -> CopilotAgent:
         client,
         name="agentic_chat_reasoning",
         instructions="You are a helpful assistant. Think carefully before you answer.",
-        session_options={"reasoning_effort": "medium"},
+        session_options={"inference": {"reasoning_effort": "medium"}},
     )

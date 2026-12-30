@@ -51,9 +51,11 @@ def travel_state(args: dict[str, Any], ctx: ToolContext) -> str:
     })
 
 
-def resume_choice(payload: Any, args: dict[str, Any]) -> dict[str, str]:
+def resume_choice(payload: Any, args: dict[str, Any]) -> dict[str, str | bool]:
     agent = args["agent"]
     answer = json.loads(payload) if isinstance(payload, str) else payload
+    if isinstance(answer, dict) and answer.get("cancelled") is True:
+        return {"agent": agent, "cancelled": True}
     key = "airline" if agent == "flights" else "name"
     if (agent not in ("flights", "hotels") or not isinstance(answer, dict)
             or not any(o[key] == answer.get(key) for o in CATALOG[agent])):
@@ -81,6 +83,7 @@ Never choose flights or hotels yourself or call their tools directly. Relay the 
             ),
             AGUITool(
                 name="choose_travel_option",
+                skip_permission=True,
                 description="Pause for the user to select a flight or hotel. Copy the search result unchanged.",
                 parameters={"type": "object", "properties": {
                     "agent": {"type": "string", "enum": ["flights", "hotels"]},
@@ -91,7 +94,7 @@ Never choose flights or hotels yourself or call their tools directly. Relay the 
             ),
         ],
         interrupts={"choose_travel_option": resume_choice},
-        session_options={"custom_agents": [
+        session_options={"agents": {"definitions": [
             {
                 "name": f"{agent}_agent", "display_name": f"{agent.title()} Agent",
                 "description": f"Handles {agent} for the travel itinerary.",
@@ -101,12 +104,12 @@ Never choose flights or hotels yourself or call their tools directly. Relay the 
                     f'First call travel_state with agent="{agent}" and no selection.\n'
                     + ("Summarize the returned activities and restaurants." if agent == "experiences" else
                        "Call choose_travel_option with the entire returned JSON unchanged.\n"
-                       "Wait for the user's decision. Then call travel_state with "
+                       "If cancelled, stop without saving. Otherwise call travel_state with "
                        f'agent="{agent}" and exactly the selection returned by the interrupt.\n'
                        "Only after saving, confirm the selection. Never choose on behalf of the user.")
                     + "\nThese are static demo options, not real bookings."
                 ),
             }
             for agent in CATALOG
-        ]},
+        ]}},
     )

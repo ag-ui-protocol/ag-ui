@@ -11,9 +11,7 @@ OpenAI-compatible endpoint through the SDK's BYOK provider — that is how the
 Dojo e2e suites drive this server against the pinned mock model server. Without
 it the SDK uses the machine's logged-in Copilot account.
 
-The example binds to all interfaces (HOST=0.0.0.0, for container deploys)
-and is unauthenticated; it is a demo, not a deployment template. Set
-HOST=127.0.0.1 on a shared network.
+This unauthenticated example binds to loopback unless HOST is set.
 """
 
 import os
@@ -23,7 +21,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import uvicorn
-from copilot import CopilotClient
+from copilot import CopilotClient, RuntimeConnection
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -65,10 +63,10 @@ async def lifespan(app: FastAPI):
     with TemporaryDirectory(prefix="copilot-sdk-dojo-") as runtime:
         client = CopilotClient(
             mode="empty",
-            log_level="error",
-            base_directory=runtime,
+            observability={"log_level": "error"},
+            runtime=RuntimeConnection.for_spawned_stdio(base_directory=runtime),
             # BYOK runs bypass Copilot API auth entirely.
-            use_logged_in_user=not os.getenv("OPENAI_BASE_URL"),
+            github={"use_logged_in_user": not os.getenv("OPENAI_BASE_URL")},
         )
         await client.start()
         agents = {name: factory(client) for name, factory in AGENT_FACTORIES.items()}
@@ -105,7 +103,7 @@ async def health():
 
 def main():
     port = int(os.getenv("PORT", "8034"))
-    host = os.getenv("HOST", "0.0.0.0")
+    host = os.getenv("HOST", "127.0.0.1")
     print(f"Starting server on {host}:{port}")
     uvicorn.run(app, host=host, port=port, log_level="info")
 

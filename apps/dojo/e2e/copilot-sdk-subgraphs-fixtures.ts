@@ -21,6 +21,9 @@ export function registerCopilotSdkSubgraphsFixtures(mockServer: LLMock): void {
       const specialist = systemText(req).match(/Copilot SDK travel specialist: (flights|hotels|experiences)\./)?.[1];
       const results = req.messages.filter((message) => message.role === "tool");
       if (!specialist) {
+        if (textOf(results.at(-1)?.content).includes("Selection cancelled")) {
+          return { content: "Selection cancelled. Nothing was booked." };
+        }
         const agent = ["flights", "hotels", "experiences"][results.length];
         return agent ? call("task", {
           agent_type: `${agent}_agent`, name: agent, description: `Plan ${agent}`,
@@ -30,6 +33,7 @@ export function registerCopilotSdkSubgraphsFixtures(mockServer: LLMock): void {
       if (!results.length) return call("travel_state", { agent: specialist });
       // The real backend generates options and validates selections; the mock only chooses the next model action.
       const result = JSON.parse(textOf(results.at(-1)?.content));
+      if (result.cancelled) return { content: "Selection cancelled." };
       if (result.saved || result.experiences) {
         return { content: result.saved ? `Selected ${result.selection}.` : "Enjoy Pier 39, Golden Gate Bridge, Swan Oyster Depot, and Tartine Bakery." };
       }

@@ -1,5 +1,5 @@
 import { EventType as E, type BaseEvent, type SubagentStartedEvent } from "@ag-ui/core";
-import type { SessionEvent } from "@github/copilot-sdk";
+import type { SessionEvent } from "@microsoft/copilot-sdk";
 
 const MAX_OUTPUT_BYTES = 64 * 1024;
 

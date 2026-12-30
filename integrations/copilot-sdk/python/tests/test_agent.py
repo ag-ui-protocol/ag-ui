@@ -118,7 +118,7 @@ class FakeClient:
 
     def _open(self, options: dict[str, Any]) -> FakeSession:
         self.options = options
-        self.session = FakeSession(options["on_event"], self._script, stall=self._stall)
+        self.session = FakeSession(options["events"]["on_event"], self._script, stall=self._stall)
         return self.session
 
 
@@ -295,6 +295,20 @@ def test_fastapi_endpoint_streams_sse():
         response = http.post("/agentic_chat", json=make_input().model_dump(by_alias=True))
         assert response.status_code == 200
         assert "RUN_FINISHED" in response.text
+
+
+def test_fastapi_scopes_identical_threads_to_the_authenticated_caller():
+    client = FakeClient(TEXT_TURN)
+    app = FastAPI()
+    identity = ""
+    add_copilot_fastapi_endpoint(app, CopilotAgent(client), caller_key=lambda request: identity)
+    body = make_input().model_dump(by_alias=True)
+    with TestClient(app) as http:
+        assert http.post("/", json=body).status_code == 401
+        for identity in ("alice", "bob"):
+            assert "TEXT_MESSAGE_CONTENT" in http.post("/", json=body).text
+        assert len(client.stored) == 2
+        assert "TEXT_MESSAGE_CONTENT" not in http.post("/", json=body).text
 
 
 def test_fastapi_health_route_at_root_path():
@@ -573,7 +587,57 @@ async def test_a_new_user_message_cancels_an_unanswered_pending_call():
     assert client.session.prompts[-1].endswith("Never mind.")
     [request] = client.session.resolved
     assert request.result.result_type == "failure"
+    assert request.result.text_result_for_llm == "The user sent a new message instead of answering"
     assert not agent._threads["t1"].pending
+
+
+async def test_followup_waits_for_paused_turn_even_if_it_requests_another_tool():
+    client = FakeClient(FRONTEND_TOOL_TURN)
+    agent = CopilotAgent(client, run_timeout=1)
+    await collect(agent, make_input(tools=FRONTEND_TOOLS))
+    assert not client.options["tools"]["definitions"][0].skip_permission
+    session = client.session
+    queued = []
+
+    async def send(prompt):
+        session.prompts.append(prompt)
+        if len(session.resolved) < 2:
+            queued.extend(TEXT_TURN)
+        else:
+            for event in TEXT_TURN:
+                session.emit(event)
+
+    async def resolve(request):
+        session.resolved.append(request)
+        if request.request_id == "req-1":
+            call = FRONTEND_TOOL_TURN[0]
+            session.emit(
+                {
+                    **call,
+                    "id": "again",
+                    "data": {
+                        **call["data"],
+                        "toolCallId": "call-2",
+                        "requestId": "req-2",
+                    },
+                }
+            )
+        else:
+            session.emit({"id": "old", "type": "session.idle", "data": {}})
+            for event in queued:
+                session.emit(event)
+        return type("Response", (), {"success": True})()
+
+    session.send = send
+    session.rpc.tools.handle_pending_tool_call = resolve
+    turn = make_input(
+        tools=FRONTEND_TOOLS, messages=[{"id": "u2", "role": "user", "content": "Next"}]
+    )
+    events = await collect(agent, turn)
+    assert [r.request_id for r in session.resolved] == ["req-1", "req-2"]
+    assert session.prompts == ["Say hello.", "Next"]
+    assert "Hello" in [e.delta for e in events if e.type == "TEXT_MESSAGE_CONTENT"]
+    assert events[-1].type == "RUN_FINISHED"
 
 
 async def test_a_user_message_sent_with_a_tool_result_reaches_the_session():
@@ -607,7 +671,7 @@ async def test_handoff_waits_for_a_slower_server_tool_in_the_same_turn(run_timeo
     async def create_with_backend(**options):
         session = await create(**options)
         send = session.send
-        [slow] = [tool for tool in options["tools"] if tool.name == "slow"]
+        [slow] = [tool for tool in options["tools"]["definitions"] if tool.name == "slow"]
 
         async def send_with_backend(prompt, **kwargs):
             invocation = ToolInvocation(
@@ -652,7 +716,7 @@ async def test_a_retained_handler_context_is_ignored_once_its_run_ended():
                 kept[0].set_state({"stale": True})
                 kept[0].emit(CustomEvent(name="stale", value=None))
             else:
-                await options["tools"][0].handler(
+                await options["tools"]["definitions"][0].handler(
                     ToolInvocation(
                         session_id=session.session_id,
                         tool_call_id="backend-1",
@@ -696,7 +760,7 @@ async def test_predict_state_and_immutable_snapshots_across_mutable_backend_hand
 
         async def send_with_backend(prompt, **kwargs):
             for theme in ("light", "contrast"):
-                await options["tools"][0].handler(
+                await options["tools"]["definitions"][0].handler(
                     ToolInvocation(
                         session_id=session.session_id,
                         tool_call_id=f"backend-{theme}",
@@ -728,7 +792,7 @@ async def test_predict_state_and_immutable_snapshots_across_mutable_backend_hand
         ],
     )
     events = await collect(agent, make_input(state={"theme": {"history": ["dark"]}}))
-    assert client.options["tools"][0].skip_permission is False
+    assert client.options["tools"]["definitions"][0].skip_permission is False
     assert seen_states == [
         {"theme": {"history": ["dark"]}},
         {"theme": {"history": ["dark", "light"]}},
@@ -770,8 +834,8 @@ async def test_failed_resolver_waits_for_sibling_acknowledgements_before_teardow
     async for event in stream:
         if event.type == "RUN_ERROR":
             # Inspect at the error, before advancing the stream into teardown.
-            assert event.message == "Native pending tool call could not be resolved"
-            assert "t:call-2" in agent._delivered["t1"]
+            assert event.message == "SDK session failed"
+            assert "t:call-2" in agent._threads["t1"].delivered
             break
     else:
         raise AssertionError("expected RUN_ERROR")
@@ -835,8 +899,8 @@ async def test_interrupt_resolves_original_native_request_and_preserves_errors(m
         run_timeout=5,
     )
     first = await collect(agent, make_input())
-    assert client.options["tools"][0].handler is None
-    assert client.options["tools"][0].skip_permission
+    assert client.options["tools"]["definitions"][0].handler is None
+    assert not client.options["tools"]["definitions"][0].skip_permission
     assert first[-1].type == "RUN_FINISHED"
     assert first[-1].outcome.type == "interrupt"
     interrupt = first[-1].outcome.interrupts[0]
@@ -884,17 +948,33 @@ if __name__ == "__main__":
 async def test_fake_client_rejects_unknown_sdk_option():
     client = FakeClient(TEXT_TURN)
     with pytest.raises(TypeError, match="streamng"):
-        await client.create_session(on_event=lambda event: None, streamng=True)
+        await client.create_session(events={"on_event": lambda event: None}, streamng=True)
 
 
-@pytest.mark.parametrize("env_model", [None, "env-model"])
-async def test_byok_keeps_the_configured_model_unless_the_env_names_one(monkeypatch, env_model):
+@pytest.mark.parametrize("model", [None, "my-model"])
+async def test_byok_env_model_is_only_a_fallback(monkeypatch, model):
     monkeypatch.setenv("OPENAI_BASE_URL", "https://example.invalid/v1")
-    if env_model:
-        monkeypatch.setenv("OPENAI_CHAT_MODEL_ID", env_model)
-    else:
-        monkeypatch.delenv("OPENAI_CHAT_MODEL_ID", raising=False)
+    monkeypatch.setenv("OPENAI_CHAT_MODEL_ID", "env-model")
     client = FakeClient(TEXT_TURN)
-    await collect(CopilotAgent(client, model="my-model", run_timeout=5), make_input())
-    assert client.options["model"] == (env_model or "my-model")
-    assert client.options["provider"]["base_url"] == "https://example.invalid/v1"
+    await collect(CopilotAgent(client, model=model, run_timeout=5), make_input())
+    assert client.options["model"] == (model or "env-model")
+    assert client.options["inference"]["providers"][0]["base_url"] == "https://example.invalid/v1"
+
+
+def test_conflicting_instructions_are_rejected():
+    with pytest.raises(ValueError, match="system_message"):
+        CopilotAgent(FakeClient([]), instructions="one", session_options={"system_message": {}})
+
+
+async def test_oversized_input_never_opens_a_session():
+    client = FakeClient([])
+    events = await collect(CopilotAgent(client), make_input(state={"text": "é" * (4 * 1024**2)}))
+    assert events[-1].type == "RUN_ERROR" and events[-1].message == "Run input too large"
+    assert not client.stored
+
+
+async def test_aborted_idle_is_not_a_success():
+    client = FakeClient([{"type": "session.idle", "data": {"aborted": True}}])
+    events = await collect(CopilotAgent(client), make_input())
+    assert [e.type for e in events] == ["RUN_STARTED", "RUN_ERROR"]
+    assert events[-1].message == "Run cancelled"

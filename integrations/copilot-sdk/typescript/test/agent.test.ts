@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { firstValueFrom, tap, toArray } from "rxjs";
 import type { BaseEvent, RunAgentInput } from "@ag-ui/core";
-import type { SessionEvent } from "@github/copilot-sdk";
+import type { SessionEvent } from "@microsoft/copilot-sdk";
 import { CopilotAgent, type CopilotSessionPort, type ToolContext } from "../src/index.js";
 import { CopilotEventMapper } from "../src/mapper.js";
 import { FakeClient, FakeSession, FRONTEND_TOOL_TURN, TEXT_TURN, TOOLS, makeInput, run, type Payload } from "./helpers.js";
@@ -131,6 +131,7 @@ describe("CopilotAgent", () => {
       expect(client.resumed).toHaveLength(0);
       expect(client.session).not.toBe(sharedSession);
       expect(client.session).not.toBe(independentSession);
+      expect(client.session!.prompts).toEqual(["Say hello."]);
     } finally {
       await Promise.all([agent.close(), cloned.close(), independent.close()]);
     }
@@ -173,6 +174,36 @@ describe("CopilotAgent", () => {
     expect(client.session!.lastResult).toMatchObject({ resultType: "failure", textResultForLlm: "The user sent a new message instead of answering" });
   });
 
+  it("waits for the paused turn even if it requests another tool before the queued reply", async () => {
+    const client = new FakeClient(FRONTEND_TOOL_TURN);
+    const agent = new CopilotAgent({ client, runTimeoutMs: 1_000 });
+    await run(agent, makeInput({ tools: TOOLS }));
+    expect(client.config!.tools!.definitions![0]!.skipPermission).toBe(false);
+    const session = client.session!;
+    const queued: Payload[] = [];
+    session.send = async ({ prompt }) => {
+      session.prompts.push(prompt);
+      if (session.resolved.length < 2) queued.push(...TEXT_TURN);
+      else TEXT_TURN.forEach((event) => session.emit(event));
+    };
+    session.rpc.tools.handlePendingToolCall = async ({ requestId }) => {
+      session.resolved.push(requestId);
+      if (requestId === "req-1") {
+        const call = FRONTEND_TOOL_TURN[0]!;
+        session.emit({ ...call, id: "again", data: { ...call.data, toolCallId: "call-2", requestId: "req-2" } });
+      } else {
+        session.emit({ id: "old", type: "session.idle", data: {} });
+        queued.forEach((event) => session.emit(event));
+      }
+      return { success: true };
+    };
+    const events = await run(agent, makeInput({ tools: TOOLS, messages: [{ id: "u2", role: "user", content: "Next" }] }));
+    expect(session.resolved).toEqual(["req-1", "req-2"]);
+    expect(session.prompts).toEqual(["Say hello.", "Next"]);
+    expect(events).toContainEqual(expect.objectContaining({ type: "TEXT_MESSAGE_CONTENT", delta: "Hello" }));
+    expect(events.at(-1)!.type).toBe("RUN_FINISHED");
+  });
+
   it("sends a user message that arrives together with a tool result", async () => {
     const client = new FakeClient(FRONTEND_TOOL_TURN);
     const agent = new CopilotAgent({ client, runTimeoutMs: 5_000 });
@@ -208,7 +239,7 @@ describe("CopilotAgent", () => {
       runId: "r2", tools: TOOLS,
       messages: [{ id: "u1", role: "user", content: "Say hello." }, { id: "u2", role: "user", content: "Never mind." }],
     }));
-    expect(events.at(-1)).toMatchObject({ type: "RUN_ERROR", message: "rpc failed" });
+    expect(events.at(-1)).toMatchObject({ type: "RUN_ERROR", message: "SDK session failed" });
     expect(settled).toBe(true);
   });
 
@@ -218,7 +249,7 @@ describe("CopilotAgent", () => {
     client.createSession = async (config) => {
       const session = await create(config);
       const send = session.send.bind(session);
-      const slow = config.tools!.find((tool) => tool.name === "slow")!;
+      const slow = config.tools!.definitions!.find((tool) => tool.name === "slow")!;
       session.send = async (options) => {
         void slow.handler!({}, { sessionId: session.sessionId, toolCallId: "b-1", toolName: "slow", arguments: {} });
         return send(options);
@@ -489,7 +520,7 @@ describe("CopilotAgent", () => {
           kept.setState({ stale: true });
           kept.emit({ type: "CUSTOM", name: "stale", value: null } as BaseEvent);
         } else {
-          await config.tools![0]!.handler!({}, {
+          await config.tools!.definitions![0]!.handler!({}, {
             sessionId: session.sessionId, toolCallId: "backend-1", toolName: "keep", arguments: {},
           });
         }
@@ -511,7 +542,7 @@ describe("CopilotAgent", () => {
       messages: [{ id: "u1", role: "user", content: "Say hello." }, { id: "u2", role: "user", content: "Again." }],
     }));
     expect(events.map((event) => event.type)).toEqual(["RUN_STARTED", "RUN_FINISHED"]);
-    expect((agent as unknown as { threads: Map<string, { state: unknown }> }).threads.get("t1")!.state)
+    expect((agent as unknown as { threads: Map<string, { state: unknown }> }).threads.values().next().value!.state)
       .toEqual({ fresh: true });
   });
 
@@ -526,7 +557,7 @@ describe("CopilotAgent", () => {
       session.send = async (options) => {
         for (const theme of ["light", "contrast"]) {
           const args = { theme };
-          await config.tools![0]!.handler!(args, {
+          await config.tools!.definitions![0]!.handler!(args, {
             sessionId: session.sessionId, toolCallId: `backend-${theme}`, toolName: "set_theme", arguments: args,
           });
         }
@@ -549,7 +580,7 @@ describe("CopilotAgent", () => {
       }],
     });
     const events = await run(agent, makeInput({ state: { theme: { history: ["dark"] } } }));
-    expect(client.config!.tools![0]!.skipPermission ?? false).toBe(false);
+    expect(client.config!.tools!.definitions![0]!.skipPermission ?? false).toBe(false);
     expect(seenStates).toEqual([
       { theme: { history: ["dark"] } },
       { theme: { history: ["dark", "light"] } },
@@ -570,8 +601,8 @@ describe("CopilotAgent", () => {
       client, tools: TOOLS, interrupts: { change_background: resume }, runTimeoutMs: 5_000,
     });
     const first = await run(agent, makeInput());
-    expect(client.config!.tools![0]!.handler).toBeUndefined();
-    expect(client.config!.tools![0]!.skipPermission).toBe(true);
+    expect(client.config!.tools!.definitions![0]!.handler).toBeUndefined();
+    expect(client.config!.tools!.definitions![0]!.skipPermission).not.toBe(true);
     expect(first.at(-1)).toMatchObject({
       type: "RUN_FINISHED",
       outcome: { type: "interrupt", interrupts: [{
@@ -605,18 +636,44 @@ describe("CopilotAgent", () => {
   });
 });
 
-it.each([undefined, "env-model"])("BYOK keeps the configured model unless the env names one (%s)", async (envModel) => {
+it.each([undefined, "my-model"])("uses the BYOK environment model only as fallback (%s)", async (model) => {
   vi.stubEnv("OPENAI_BASE_URL", "https://example.invalid/v1");
-  vi.stubEnv("OPENAI_CHAT_MODEL_ID", envModel);
+  vi.stubEnv("OPENAI_CHAT_MODEL_ID", "env-model");
   try {
     const client = new FakeClient(TEXT_TURN);
     const createSession = vi.spyOn(client, "createSession");
-    await run(new CopilotAgent({ client, model: "my-model", runTimeoutMs: 5_000 }), makeInput());
+    await run(new CopilotAgent({ client, model, runTimeoutMs: 5_000 }), makeInput());
     expect(createSession.mock.calls[0]![0]).toMatchObject({
-      model: envModel ?? "my-model",
-      provider: { baseUrl: "https://example.invalid/v1" },
+      model: model ?? "env-model",
+      inference: { defaultProvider: "gateway", providers: [{ baseUrl: "https://example.invalid/v1" }] },
     });
+
   } finally {
     vi.unstubAllEnvs();
   }
+});
+
+it("rejects conflicting instructions", () => {
+  expect(() => new CopilotAgent({
+    client: new FakeClient([]), instructions: "one", sessionConfig: { systemMessage: { mode: "append", content: "two" } },
+  })).toThrow("systemMessage");
+});
+
+it("rejects oversized UTF-8 input before opening a session", async () => {
+  const client = new FakeClient([]);
+  const events = await run(new CopilotAgent({ client }), makeInput({ state: { text: "é".repeat(4 * 1024 ** 2) } }));
+  expect(events.at(-1)).toMatchObject({ type: "RUN_ERROR", message: "Run input too large" });
+  expect(client.stored.size).toBe(0);
+});
+
+it("isolates callers using the same thread id through request clones", async () => {
+  const client = new FakeClient(TEXT_TURN);
+  const agent = new CopilotAgent({ client });
+  for (const caller of ["alice", "bob"]) {
+    const events = await run(agent.clone(caller).clone(), makeInput());
+    expect(events.some((event) => event.type === "TEXT_MESSAGE_CONTENT")).toBe(true);
+  }
+  expect(client.stored.size).toBe(2);
+  expect((await run(agent.clone("bob"), makeInput())).map((e) => e.type)).toEqual(["RUN_STARTED", "RUN_FINISHED"]);
+  await agent.close();
 });

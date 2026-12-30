@@ -73,20 +73,24 @@ def test_p2_empty_tool_name_never_emits_orphan_args_or_end(kind):
     assert mapper.finish() == []
 
 
-@pytest.mark.parametrize("overridden", ["tools", "on_event"])
+@pytest.mark.parametrize("overridden", ["tools", "events"])
 async def test_p3_session_options_cannot_replace_adapter_wiring(overridden):
     client = FakeClient(FRONTEND_TOOL_TURN)
     agent = CopilotAgent(
         client,
         session_options={
             "model": "caller-model",
-            overridden: [] if overridden == "tools" else lambda event: None,
+            overridden: {"definitions": []}
+            if overridden == "tools"
+            else {"on_event": lambda event: None},
         },
         run_timeout=0.1,
     )
     events = await collect(agent, make_input(tools=TOOLS))
     try:
-        assert [tool.name for tool in client.options["tools"]] == ["change_background"]
+        assert [tool.name for tool in client.options["tools"]["definitions"]] == [
+            "change_background"
+        ]
         assert events[-1].type == "RUN_FINISHED", events[-1]
         assert client.options["model"] == "caller-model"
         assert "call-1" in agent._threads["t1"].pending

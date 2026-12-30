@@ -12,19 +12,18 @@
  * Dojo e2e suites drive this server against the pinned mock model server.
  * Without it the SDK uses the machine's logged-in Copilot account.
  *
- * The example binds to all interfaces (HOST=0.0.0.0, for container deploys)
- * and is unauthenticated; it is a demo, not a deployment template. Set
- * HOST=127.0.0.1 on a shared network.
+ * This unauthenticated example binds to loopback unless HOST is set.
  */
 
 import http from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CopilotClient } from "@github/copilot-sdk";
+import { CopilotClient, RuntimeConnection } from "@microsoft/copilot-sdk";
 import { EventEncoder } from "@ag-ui/encoder";
-import type { RunAgentInput } from "@ag-ui/core";
-import type { CopilotAgent, CopilotClientPort } from "../dist/index.js";
+import { EventType, type RunAgentInput } from "@ag-ui/core";
+import { RunAgentInputSchema } from "@ag-ui/core/schemas";
+import { MAX_INPUT_BYTES, type CopilotAgent, type CopilotClientPort } from "../dist/index.js";
 
 import { createAgenticChatAgent } from "./agentic_chat.js";
 import { createAgenticChatReasoningAgent } from "./agentic_chat_reasoning.js";
@@ -86,7 +85,7 @@ function handleRequest(
         return;
       }
 
-      const agent = req.method === "POST" ? agents[path] : undefined;
+      const agent = req.method === "POST" && Object.hasOwn(agents, path) ? agents[path] : undefined;
       if (!agent) {
         res.writeHead(404, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Not found", availableRoutes: Object.keys(agents) }));
@@ -94,11 +93,20 @@ function handleRequest(
       }
 
       const chunks: Buffer[] = [];
-      for await (const chunk of req) chunks.push(chunk as Buffer);
+      let size = 0;
+      for await (const chunk of req) {
+        size += chunk.length;
+        if (size > MAX_INPUT_BYTES) {
+          res.writeHead(413, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Run input too large" }));
+          return;
+        }
+        chunks.push(chunk);
+      }
 
       let input: RunAgentInput;
       try {
-        input = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as RunAgentInput;
+        input = RunAgentInputSchema.parse(JSON.parse(Buffer.concat(chunks).toString("utf-8")));
       } catch {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Invalid JSON body" }));
@@ -130,8 +138,8 @@ function handleRequest(
       subscription = agent.run(input).subscribe({
         next: (event) => void send(event),
         error: (error: unknown) => {
-          const message = error instanceof Error ? error.message : String(error);
-          if (send({ type: "RUN_ERROR", message } as never)) res.end();
+          console.error("[copilot-sdk] Stream failed", error);
+          if (send({ type: EventType.RUN_ERROR, message: "SDK session failed" })) res.end();
         },
         complete: () => {
           if (!res.destroyed) res.end();
@@ -154,15 +162,15 @@ async function main(): Promise<void> {
   const baseDirectory = await mkdtemp(join(tmpdir(), "copilot-sdk-dojo-"));
   const client = new CopilotClient({
     mode: "empty",
-    baseDirectory,
+    runtime: RuntimeConnection.forSpawnedStdio({ baseDirectory }),
     // BYOK runs bypass Copilot API auth entirely.
-    useLoggedInUser: !process.env.OPENAI_BASE_URL,
+    github: { useLoggedInUser: !process.env.OPENAI_BASE_URL },
   });
   await client.start();
 
   const agents = createAgents(client);
   const port = parseInt(process.env.PORT ?? "8032", 10);
-  const host = process.env.HOST ?? "0.0.0.0";
+  const host = process.env.HOST ?? "127.0.0.1";
   const server = http.createServer(handleRequest(agents));
 
   const shutdown = async (): Promise<void> => {

@@ -17,6 +17,7 @@ For EVERY user question you MUST delegate to it: call the \`task\` tool once wit
     tools: [
       {
         name: "request_human_approval",
+        skipPermission: true,
         description:
           "Request the user's approval before finalizing your answer. Pass a one- or " +
           "two-sentence summary of the answer you intend to give. Returns the user's decision.",
@@ -35,7 +36,7 @@ For EVERY user question you MUST delegate to it: call the \`task\` tool once wit
             "'You rejected my draft answer.' and offer to revise it.",
     },
     sessionConfig: {
-      customAgents: [
+      agents: { definitions: [
         {
           name: "research_assistant",
           displayName: "Research assistant",
@@ -52,6 +53,6 @@ For EVERY user question you MUST delegate to it: call the \`task\` tool once wit
             "rejected my draft answer.' and offer to revise.\n" +
             "NEVER give a final answer without first calling `request_human_approval`.",
         },
-      ],
+      ] },
     },
   });

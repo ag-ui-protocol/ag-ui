@@ -37,6 +37,21 @@ logger = logging.getLogger(__name__)
 MAX_THREADS = 32
 #: Quiet period after a pending tool request before handing off to the browser.
 HANDOFF_DELAY = 0.05
+MAX_INPUT_BYTES = 8 * 1024 * 1024
+_ThreadKey = str | tuple[str, str]
+
+
+class _RunCancelled(Exception):
+    pass
+
+
+def _cancel(call_id: str) -> ToolMessage:
+    return ToolMessage(
+        id=f"cancel:{call_id}",
+        tool_call_id=call_id,
+        content="",
+        error="The user sent a new message instead of answering",
+    )
 
 
 @dataclass
@@ -93,24 +108,9 @@ class _Thread:
     paused: set[str] = field(default_factory=set)
     #: The one teardown every concurrent dispose of this thread awaits.
     closing: asyncio.Task | None = None
+    forget: bool = False
     #: Server-side handlers still executing; the browser handoff waits for them.
     running: int = 0
-
-
-def _byok_provider() -> dict[str, Any]:
-    """Route inference at an OpenAI-compatible endpoint when one is configured."""
-    base_url = os.getenv("OPENAI_BASE_URL")
-    if not base_url:
-        return {}
-    model = os.getenv("OPENAI_CHAT_MODEL_ID")
-    return {
-        "provider": {
-            "type": "openai",
-            "base_url": base_url,
-            "api_key": os.getenv("OPENAI_API_KEY", ""),
-        },
-        **({"model": model} if model else {}),
-    }
 
 
 def _user_input(content: Any) -> tuple[str, list[dict[str, Any]]]:
@@ -178,7 +178,7 @@ class CopilotAgent:
         client: Any,
         *,
         name: str = "copilot",
-        model: str = "gpt-5.4-mini",
+        model: str | None = None,
         instructions: str | None = None,
         tools: list[AGUITool] | None = None,
         session_options: dict[str, Any] | None = None,
@@ -186,6 +186,7 @@ class CopilotAgent:
         interrupts: dict[str, Callable[[Any, Any], Any]] | None = None,
         run_timeout: float = 120.0,
         max_pending_tools: int = 32,
+        skip_frontend_permission: bool = False,
     ):
         """
         ``predict_state`` entries (``{"state_key", "tool", "tool_argument"}``) are
@@ -201,13 +202,14 @@ class CopilotAgent:
         self.instructions = instructions
         self.tools = tools or []
         self.session_options = session_options or {}
+        if instructions is not None and self.session_options.get("system_message") is not None:
+            raise ValueError("Set either instructions or system_message, not both")
+        self.skip_frontend_permission = skip_frontend_permission
         self.predict_state = predict_state
         self.interrupts = interrupts or {}
         self.run_timeout = run_timeout
         self.max_pending_tools = max_pending_tools
-        self._threads: dict[str, _Thread] = {}
-        # ponytail: never pruned (a few ids per turn), like the native sessions it mirrors.
-        self._delivered: dict[str, set[str]] = {}
+        self._threads: dict[_ThreadKey, _Thread] = {}
         # A disposed thread resumes its own native session, never another agent's.
         self._session_prefix = str(uuid.uuid4())
 
@@ -216,28 +218,23 @@ class CopilotAgent:
 
         Call at host shutdown, once the host stops admitting runs and drains them.
         """
-        for thread_id in list(self._threads):
-            await self._dispose(thread_id)
-        # Best effort: the ledger names every thread this agent opened; ids never stored just fail.
-        # ponytail: a run still opening its session during the sweep leaves it on disk, and every
-        # delete starts at once; gate admissions or batch the deletes if either starts to matter.
         await asyncio.gather(
-            *(
-                asyncio.wait_for(self.client.delete_session(self._session_id(thread_id)), 5)
-                for thread_id in list(self._delivered)
-            ),
-            return_exceptions=True,
+            *(self._dispose(key, thread, forget=True) for key, thread in self._threads.items())
         )
 
-    def _session_id(self, thread_id: str) -> str:
+    def _session_id(self, thread_id: _ThreadKey) -> str:
         # The CLI accepts only [A-Za-z0-9_-] ids, so the thread id is hashed.
-        return f"{self._session_prefix}-{hashlib.sha256(thread_id.encode()).hexdigest()}"
+        digest = hashlib.sha256(json.dumps(thread_id).encode()).hexdigest()
+        return f"{self._session_prefix}-{digest}"
 
-    async def _dispose(self, thread_id: str, thread: _Thread | None = None) -> None:
+    async def _dispose(
+        self, thread_id: _ThreadKey, thread: _Thread | None = None, *, forget: bool = False
+    ) -> None:
         if thread is None:
             thread = self._threads.get(thread_id)
         if thread is None:
             return
+        thread.forget |= forget
         if thread.closing is None:
             # Stay reserved until closed, so a retry cannot resume the same native session
             # mid-teardown. Set before scheduling: the teardown task starts a loop step later.
@@ -246,7 +243,7 @@ class CopilotAgent:
         # Shielded so a cancelled caller cannot leave the thread reserved forever.
         await asyncio.shield(thread.closing)
 
-    async def _teardown(self, thread_id: str, thread: _Thread) -> None:
+    async def _teardown(self, thread_id: _ThreadKey, thread: _Thread) -> None:
         try:
             if thread.session is not None:
                 for closer in (thread.session.abort, thread.session.disconnect):
@@ -254,16 +251,30 @@ class CopilotAgent:
                         await asyncio.wait_for(closer(), 5)
                     except Exception:  # noqa: BLE001, S110 -- cleanup is best effort.
                         pass
+            if thread.forget:
+                try:
+                    await asyncio.wait_for(
+                        self.client.delete_session(self._session_id(thread_id)), 5
+                    )
+                except Exception:
+                    logger.exception("Failed to delete Copilot session")
         finally:
             # Even a cancelled teardown frees the slot; admissions join `closing` entries.
             if self._threads.get(thread_id) is thread:
-                self._threads.pop(thread_id, None)
+                if thread.forget:
+                    del self._threads[thread_id]
+                else:
+                    # Keep only replay protection for a retry within the same bounded LRU.
+                    self._threads[thread_id] = _Thread(delivered=thread.delivered)
 
     def _bind(self, thread: _Thread, tool: AGUITool) -> Tool:
         """Server-side handlers get the AG-UI run context; handler-less tools pause."""
         if tool.handler is None:
             return Tool(
-                tool.name, tool.description, parameters=tool.parameters, skip_permission=True
+                tool.name,
+                tool.description,
+                parameters=tool.parameters,
+                skip_permission=tool.skip_permission,
             )
 
         async def handler(invocation: ToolInvocation) -> ToolResult:
@@ -310,7 +321,7 @@ class CopilotAgent:
         )
 
     async def _create_session(
-        self, thread: _Thread, input_data: RunAgentInput, *, new_turn: bool
+        self, key: _ThreadKey, thread: _Thread, input_data: RunAgentInput, *, new_turn: bool
     ) -> Any:
         # Frontend tools are declared without a handler: that is what makes the
         # runtime suspend the call instead of executing it.
@@ -319,7 +330,7 @@ class CopilotAgent:
                 name=tool.name,
                 description=tool.description,
                 parameters=tool.parameters,
-                skip_permission=True,
+                skip_permission=self.skip_frontend_permission,
             )
             for tool in input_data.tools
         ]
@@ -332,34 +343,52 @@ class CopilotAgent:
         thread.paused = {tool.name for tool in tools if tool.handler is None}
         # Only the tools registered here, plus the `task` built-in when custom
         # agents exist (it is what dispatches them). Required by mode="empty".
-        available = ["custom:*"] + (
-            ["builtin:task"] if self.session_options.get("custom_agents") else []
-        )
-        options: dict[str, Any] = {
-            "model": self.model,
+        options = self.session_options.copy()
+        available = ["custom:*"]
+        if (options.get("agents") or {}).get("definitions"):
+            available.append("builtin:task")
+        options["events"] = {
+            **(options.get("events") or {}),
             "streaming": True,
+            "on_event": lambda event: thread.queue.put_nowait(event.to_dict()),
+        }
+        options["tools"] = {
+            **(options.get("tools") or {}),
             "available_tools": available,
+            "definitions": tools,
         }
         if self.instructions:
             options["system_message"] = {"mode": "append", "content": self.instructions}
-        options.update(_byok_provider())
-        options.update(self.session_options)
-        # Set after session_options: replacing these would silently disconnect the run.
-        options["tools"] = tools
-        options["on_event"] = lambda event: thread.queue.put_nowait(event.to_dict())
+        model = self.model or options.get("model")
+        base_url = os.getenv("OPENAI_BASE_URL")
+        if base_url and (options.get("inference") or {}).get("providers") is None:
+            options["github"] = {**(options.get("github") or {}), "capi": {"enabled": False}}
+            options["inference"] = {
+                **(options.get("inference") or {}),
+                "default_provider": "gateway",
+                "providers": [
+                    {
+                        "name": "gateway",
+                        "type": "openai",
+                        "base_url": base_url,
+                        "api_key": os.getenv("OPENAI_API_KEY", ""),
+                    }
+                ],
+            }
+            model = model or os.getenv("OPENAI_CHAT_MODEL_ID")
+        options["model"] = model or "gpt-5.4-mini"
         # A stable id lets the next run resume the on-disk history after a cancel
         # or failure disposed the live session, instead of starting empty.
-        session_id = self._session_id(input_data.thread_id)
+        session_id = self._session_id(key)
         options.pop("session_id", None)
         if await self.client.get_session_metadata(session_id):
-            # create-only in SDK 1.0.34; resume rejects them
-            create_only = (
-                "cloud",
-                "name",
-                "refresh_custom_instructions",
-                "trust_working_directory",
-            )
-            resume_options = {k: v for k, v in options.items() if k not in create_only}
+            resume_options = {k: v for k, v in options.items() if k not in ("cloud", "name")}
+            if options.get("instructions"):
+                resume_options["instructions"] = options["instructions"].copy()
+                resume_options["instructions"].pop("refresh_custom_instructions", None)
+            if (options.get("filesystem") or {}).get("trust_working_directory") == "user":
+                resume_options["filesystem"] = options["filesystem"].copy()
+                resume_options["filesystem"].pop("trust_working_directory")
             try:
                 return await self.client.resume_session(session_id, **resume_options)
             except Exception:
@@ -440,16 +469,26 @@ class CopilotAgent:
                     return None
         return None
 
-    async def run(self, input_data: RunAgentInput) -> AsyncIterator[BaseEvent]:
+    async def run(
+        self, input_data: RunAgentInput, *, caller_key: str | None = None
+    ) -> AsyncIterator[BaseEvent]:
+        """Pass the authenticated caller's key from the host, never from browser input."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.run_timeout
+        key = input_data.thread_id if caller_key is None else (caller_key, input_data.thread_id)
+        if len(input_data.model_dump_json(by_alias=True).encode()) > MAX_INPUT_BYTES:
+            yield RunStartedEvent(thread_id=input_data.thread_id, run_id=input_data.run_id)
+            yield RunErrorEvent(message="Run input too large", code="COPILOT_SDK_ERROR")
+            return
 
         # A stale answer must not take a cache slot or tear down the live session's other pending calls.
-        known = self._threads.get(input_data.thread_id)
-        delivered = self._delivered.get(input_data.thread_id, set())
+        known = self._threads.get(key)
         if any(
-            (known is None or entry.interrupt_id not in known.pending)
-            and f"t:{entry.interrupt_id}" not in delivered
+            known is None
+            or (
+                entry.interrupt_id not in known.pending
+                and f"t:{entry.interrupt_id}" not in known.delivered
+            )
             for entry in input_data.resume or []
         ):
             yield RunStartedEvent(thread_id=input_data.thread_id, run_id=input_data.run_id)
@@ -457,11 +496,9 @@ class CopilotAgent:
             return
 
         # Re-inserting keeps the dict in least-recently-used order.
-        thread = self._threads.pop(input_data.thread_id, None)
+        thread = self._threads.pop(key, None)
         while thread is None and len(self._threads) >= MAX_THREADS:
-            # Join a teardown already freeing a slot before evicting another thread,
-            # and never evict a thread mid-run: that would abort a live stream. A thread
-            # awaiting an approval goes last, so abandoned approvals cannot block admission.
+            # Join an existing teardown first. Active runs and pending calls must survive.
             entries = self._threads.items()
             victim = next((key for key, entry in entries if entry.closing), None)
             if victim is None:
@@ -469,20 +506,18 @@ class CopilotAgent:
                     (key for key, entry in entries if not (entry.busy or entry.pending)), None
                 )
             if victim is None:
-                victim = next((key for key, entry in entries if not entry.busy), None)
-            if victim is None:
                 yield RunStartedEvent(thread_id=input_data.thread_id, run_id=input_data.run_id)
                 yield RunErrorEvent(
-                    message="Thread capacity reached; every thread has an active run",
+                    message="Thread capacity reached; every thread is active or awaiting input",
                     code="COPILOT_SDK_ERROR",
                 )
                 return
-            await self._dispose(victim)
+            await self._dispose(victim, forget=True)
             # A concurrent run for this thread may have opened it while we waited.
-            thread = self._threads.pop(input_data.thread_id, None)
+            thread = self._threads.pop(key, None)
         if thread is None:
-            thread = _Thread(delivered=self._delivered.setdefault(input_data.thread_id, set()))
-        self._threads[input_data.thread_id] = thread
+            thread = _Thread()
+        self._threads[key] = thread
         if thread.busy:
             # Refuse outside the try below: its finally would release the active run's flag.
             yield RunStartedEvent(thread_id=input_data.thread_id, run_id=input_data.run_id)
@@ -543,34 +578,20 @@ class CopilotAgent:
                 and f"t:{input_data.messages[-1].tool_call_id}" not in thread.delivered
             ):
                 raise RuntimeError("Pending tool session was lost; start a new thread")
-            # Tools are fixed when a session opens: a new turn with a different tool
-            # list re-opens it, resuming the same native history by ID.
-            if (
-                thread.session is not None
-                and new_user
-                and not thread.pending
-                and thread.tools != input_data.tools
-            ):
-                # Resuming while the old connection may still deliver events could end
-                # the new run early, so a failed detach fails the run.
-                try:
-                    await asyncio.wait_for(
-                        thread.session.disconnect(), max(deadline - loop.time(), 0)
-                    )
-                except TimeoutError as exc:
-                    raise TimeoutError("Session re-open timed out") from exc
-                thread.session = None
-                thread.queue = asyncio.Queue()
-            if thread.session is None:
-                thread.session = await asyncio.wait_for(
+
+            async def open_session():
+                return await asyncio.wait_for(
                     self._create_session(
+                        key,
                         thread,
                         input_data,
-                        new_turn=bool(new_user) and input_data.messages[-1] is last_user,
+                        new_turn=new_user is not None and input_data.messages[-1] is last_user,
                     ),
                     max(deadline - loop.time(), 0),
                 )
 
+            if thread.session is None:
+                thread.session = await open_session()
             if not (results or new_user):
                 # Nothing new to do: a replayed transcript with no unresolved work.
                 for event in thread.mapper.finish():
@@ -585,33 +606,10 @@ class CopilotAgent:
                 )
                 return
             if new_user:
-                # Sent first: the runtime queues it behind the paused turn, so it runs once
-                # that turn's tool calls settle below.
-                text, attachments = new_user
-                await asyncio.wait_for(
-                    thread.session.send(
-                        _build_prompt(
-                            input_data,
-                            text or ("Describe the attached media." if attachments else ""),
-                        ),
-                        **({"attachments": attachments} if attachments else {}),
-                    ),
-                    max(deadline - loop.time(), 0),
-                )
-                # After the ack, so a failed send stays retryable.
-                # ponytail: a timed-out send that did arrive is sent again on retry.
-                thread.delivered.add(f"u:{last_user.id}")
                 # The user moved on: a call left unanswered would block the turn forever.
                 answered = {r.tool_call_id for r in results}
                 results += [
-                    ToolMessage(
-                        id=f"cancel:{call_id}",
-                        tool_call_id=call_id,
-                        content="",
-                        error="The user sent a new message instead of answering",
-                    )
-                    for call_id in thread.pending
-                    if call_id not in answered
+                    _cancel(call_id) for call_id in thread.pending if call_id not in answered
                 ]
             if results:
                 # Settle every resolver before raising, so none outlives the teardown.
@@ -625,12 +623,35 @@ class CopilotAgent:
                 if error := next((o for o in outcomes if isinstance(o, BaseException)), None):
                     raise error
 
+            # Drain the paused turn through its own idle before dispatching the next prompt.
+            waiting_for_idle = bool(results)
             while True:
+                if new_user and not waiting_for_idle:
+                    if thread.tools != input_data.tools:
+                        await asyncio.wait_for(
+                            thread.session.disconnect(), max(deadline - loop.time(), 0)
+                        )
+                        thread.session = None
+                        thread.queue = asyncio.Queue()
+                        thread.session = await open_session()
+                    text, attachments = new_user
+                    await asyncio.wait_for(
+                        thread.session.send(
+                            _build_prompt(
+                                input_data,
+                                text or ("Describe the attached media." if attachments else ""),
+                            ),
+                            **({"attachments": attachments} if attachments else {}),
+                        ),
+                        max(deadline - loop.time(), 0),
+                    )
+                    thread.delivered.add(f"u:{last_user.id}")
+                    new_user = None
                 raw = await self._next_event(thread, deadline)
                 if raw is None:
                     # Quiet with suspended tool calls: hand off to the browser. A server
                     # tool still running here means the deadline hit, not a handoff.
-                    if thread.pending and not thread.running:
+                    if not new_user and thread.pending and not thread.running:
                         break
                     raise TimeoutError("Run timed out")
                 kind, data = raw["type"], raw.get("data") or {}
@@ -640,8 +661,10 @@ class CopilotAgent:
                     continue
                 if kind == "session.error":
                     raise RuntimeError(data.get("message") or "SDK session failed")
-                if kind in ("abort", "agent.interrupted"):
-                    raise RuntimeError("Run was interrupted")
+                if kind in ("abort", "agent.interrupted") or (
+                    kind == "session.idle" and not raw.get("agentId") and data.get("aborted")
+                ):
+                    raise _RunCancelled
                 if kind == "external_tool.requested" and data["toolName"] in thread.paused:
                     call_id = data["toolCallId"]
                     if call_id not in thread.pending and (
@@ -654,9 +677,18 @@ class CopilotAgent:
                         data.get("arguments"),
                         raw.get("agentId"),
                     )
+                    if new_user:
+                        await asyncio.wait_for(
+                            self._resolve_pending(thread, _cancel(call_id)),
+                            max(deadline - loop.time(), 0),
+                        )
+                        continue
                 for event in thread.mapper.map_event(raw):
                     yield event
                 if kind == "session.idle" and not raw.get("agentId") and not thread.pending:
+                    if new_user:
+                        waiting_for_idle = False
+                        continue
                     break
 
             for event in thread.mapper.finish():
@@ -673,11 +705,19 @@ class CopilotAgent:
             # Closing after RUN_FINISHED keeps the handoff; only an unfinished run is dropped.
             failed = not finished
             raise
-        except Exception as exc:  # noqa: BLE001 -- surfaced to the client as RUN_ERROR.
+        except Exception as exc:
             failed = True
+            if isinstance(exc, _RunCancelled):
+                message = "Run cancelled"
+            elif isinstance(exc, TimeoutError):
+                logger.exception("Copilot run timed out")
+                message = "Run timed out"
+            else:
+                logger.exception("Copilot run failed")
+                message = "SDK session failed"
             for event in thread.mapper.finish():
                 yield event
-            yield RunErrorEvent(message=str(exc) or type(exc).__name__, code="COPILOT_SDK_ERROR")
+            yield RunErrorEvent(message=message, code="COPILOT_SDK_ERROR")
         finally:
             # A thread being closed stays reserved, so a retry cannot reuse its session.
             if thread.closing is None:
@@ -686,4 +726,4 @@ class CopilotAgent:
             # A failed run leaves the native session in an unknown state; drop it
             # rather than leaking the thread and its suspended RPCs.
             if failed:
-                await self._dispose(input_data.thread_id, thread)
+                await self._dispose(key, thread)

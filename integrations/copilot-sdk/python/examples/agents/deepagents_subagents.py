@@ -48,6 +48,7 @@ def create_deepagents_subagents_agent(client: Any) -> CopilotAgent:
         tools=[
             AGUITool(
                 name="request_human_approval",
+                skip_permission=True,
                 description=(
                     "Request the user's approval before finalizing your answer. Pass a one- or "
                     "two-sentence summary of the answer you intend to give. Returns the user's decision."
@@ -60,5 +61,5 @@ def create_deepagents_subagents_agent(client: Any) -> CopilotAgent:
             )
         ],
         interrupts={"request_human_approval": on_request_human_approval},
-        session_options={"custom_agents": [RESEARCH_ASSISTANT]},
+        session_options={"agents": {"definitions": [RESEARCH_ASSISTANT]}},
     )

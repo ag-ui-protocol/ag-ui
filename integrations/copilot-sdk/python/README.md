@@ -16,7 +16,7 @@ The agent owns the native SDK session lifecycle — just call `agent.run(input_d
 from copilot import CopilotClient
 from ag_ui_copilot_sdk import CopilotAgent, add_copilot_fastapi_endpoint
 
-client = CopilotClient(mode="empty", base_directory=runtime_dir)
+client = CopilotClient(mode="empty")
 await client.start()
 
 agent = CopilotAgent(client, name="agentic_chat", model="gpt-5.4-mini")
@@ -62,7 +62,10 @@ application explicitly authorizes (such as these safe sample tools).
 `predict_state=[{"state_key": ..., "tool": ..., "tool_argument": ...}]`
 emits the CopilotKit prediction mapping; `interrupts` maps a handler-less tool's
 browser answer into the original pending RPC result. Native specialists use
-`session_options={"custom_agents": [...]}`. Unsupported media retains a text
+`session_options={"agents": {"definitions": [...]}}`. Configure native approvals
+with `session_options={"permissions": {"on_request": handler}}`; otherwise the
+SDK denies requests that require permission. Only set `skip_frontend_permission=True`
+for trusted frontend tools. Unsupported media retains a text
 placeholder and logs a warning.
 
 For the repository's pinned aimock, set `OPENAI_BASE_URL=http://localhost:5555/v1`,
@@ -74,12 +77,18 @@ cd integrations/copilot-sdk/python/examples
 uv sync && uv run python server.py   # port 8034
 ```
 
-The example server listens on all interfaces (`HOST=0.0.0.0`) and is
-unauthenticated — it is a demo, not a deployment template. Without
-`OPENAI_BASE_URL` it uses your signed-in Copilot account, so set
-`HOST=127.0.0.1` when running it on a shared network. On a shared host,
-authenticate callers and check they own the `threadId` before invoking the
-agent.
+The unauthenticated demo binds to `127.0.0.1` and can use your signed-in
+account. Set `HOST=0.0.0.0` only behind authentication. Check thread ownership
+and pass `caller_key=lambda request: request.state.user_id` to the endpoint
+helper after authentication middleware sets that identity, or use
+`agent.run(input_data, caller_key=user_id)`. Unkeyed requests share a namespace.
+The adapter limits serialized runs to 8 MiB. At 32 threads, only idle threads
+can be evicted. If all are running or awaiting input, new threads get `RUN_ERROR`
+and existing threads can still resume. Eviction and `close()` clear replay
+state and delete native history on a best-effort basis.
+
+An explicit `model` wins over the BYOK fallback `OPENAI_CHAT_MODEL_ID`.
+Use either `instructions` or `session_options["system_message"]`, not both.
 
 ## Tests
 

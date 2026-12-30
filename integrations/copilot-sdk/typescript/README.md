@@ -14,10 +14,10 @@ pnpm add @ag-ui/copilot-sdk
 AG-UI host:
 
 ```ts
-import { CopilotClient } from "@github/copilot-sdk";
+import { CopilotClient } from "@microsoft/copilot-sdk";
 import { CopilotAgent } from "@ag-ui/copilot-sdk";
 
-const client = new CopilotClient({ mode: "empty", baseDirectory });
+const client = new CopilotClient({ mode: "empty" });
 await client.start();
 
 const agent = new CopilotAgent({ client, model: "gpt-5.4-mini" });
@@ -46,10 +46,12 @@ after a restart or continuation on another server process.
 | Option | Default | Purpose |
 |--------|---------|---------|
 | `client` | — | Copilot SDK client |
-| `model` | `gpt-5.4-mini` | Copilot model id |
-| `instructions` | — | Appended to the system message |
+| `model` | `gpt-5.4-mini` | Explicit model takes precedence over the BYOK fallback `OPENAI_CHAT_MODEL_ID` |
+| `instructions` | — | Appended to the system message; cannot be combined with `sessionConfig.systemMessage` |
 | `tools` | `[]` | Server-side tools the model may call directly |
-| `sessionConfig` | `{}` | Passed through to `createSession` |
+| `sessionConfig` | `{}` | Native v2 options; the adapter owns the session id, event stream and tool registration |
+| `callerKey` | — | Trusted caller identity for session isolation |
+| `skipFrontendPermission` | `false` | Bypass native checks only for trusted frontend tools |
 | `predictState` | — | `[{state_key, tool, tool_argument}]` emitted as `CUSTOM PredictState` |
 | `interrupts` | `{}` | Maps a handler-less tool's browser answer into the original pending RPC result |
 | `runTimeoutMs` | `120000` | Wall-clock budget per run; on expiry the native work is abandoned and the run ends with `RUN_ERROR` |
@@ -75,7 +77,9 @@ after a restart or continuation on another server process.
 Server-side `AGUITool` handlers receive a `ToolContext` with `state`, `emit`,
 and `setState(snapshot)`. Set `skipPermission: true` only for tools the application
 explicitly authorizes (such as these safe sample tools). Configure native
-specialists with `sessionConfig.customAgents`. Unsupported media retains a
+specialists with `sessionConfig.agents.definitions`. Configure
+`sessionConfig.permissions.onRequest` for native approvals; without it the SDK
+denies requests that require permission. Unsupported media retains a
 text placeholder and logs a warning.
 
 For the repository's pinned aimock, set `OPENAI_BASE_URL=http://localhost:5555/v1`,
@@ -87,12 +91,15 @@ pnpm nx run @ag-ui/copilot-sdk:build-example
 node dist-example/server.js   # port 8032
 ```
 
-The example server listens on all interfaces (`HOST=0.0.0.0`) and is
-unauthenticated — it is a demo, not a deployment template. Without
-`OPENAI_BASE_URL` it uses your signed-in Copilot account, so set
-`HOST=127.0.0.1` when running it on a shared network. On a shared host,
-authenticate callers and check they own the `threadId` before invoking the
-agent.
+The unauthenticated demo binds to `127.0.0.1` and can use your signed-in
+account. Set `HOST=0.0.0.0` only behind authentication. Check thread ownership
+and use `agent.clone(userId)` per request or `agent.run(input, userId)` with
+a server-derived identity. Unkeyed requests share a namespace.
+The server rejects bodies over 8 MiB with HTTP 413. The adapter also limits
+serialized runs to 8 MiB. At 32 threads, only idle threads can be evicted.
+If all are running or awaiting input, new threads get `RUN_ERROR` and existing
+threads can still resume. Eviction and `close()` clear replay state and delete
+native history on a best-effort basis.
 
 ## Tests
 

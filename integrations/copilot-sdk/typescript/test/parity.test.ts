@@ -1,14 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import type { BaseEvent } from "@ag-ui/core";
-import type { SessionEvent } from "@github/copilot-sdk";
+import type { SessionEvent } from "@microsoft/copilot-sdk";
 import { CopilotAgent } from "../src/index.js";
 import { CopilotEventMapper } from "../src/mapper.js";
 import { FakeClient, makeInput, run } from "./helpers.js";
 
 describe("TypeScript/Python adapter parity", () => {
-  it("P4: agent.interrupted terminates promptly with the Python interruption error", async () => {
+  it.each(["agent.interrupted", "session.idle"])("P4: aborted %s terminates promptly", async (type) => {
     vi.useFakeTimers();
-    const client = new FakeClient([{ id: "interrupted", type: "agent.interrupted", data: {} }]);
+    const client = new FakeClient([{ id: "interrupted", type, data: { aborted: true } }]);
     const agent = new CopilotAgent({ client, runTimeoutMs: 200 });
     let terminal: BaseEvent | undefined;
     const completion = run(agent, makeInput()).then((events) => {
@@ -17,10 +17,10 @@ describe("TypeScript/Python adapter parity", () => {
     });
     try {
       await vi.advanceTimersByTimeAsync(0);
-      expect.soft(terminal).toMatchObject({ type: "RUN_ERROR", message: "Run was interrupted" });
+      expect.soft(terminal).toMatchObject({ type: "RUN_ERROR", message: "Run cancelled" });
       await vi.advanceTimersByTimeAsync(200);
       expect((await completion).at(-1)).toMatchObject({
-        type: "RUN_ERROR", message: "Run was interrupted", code: "COPILOT_SDK_ERROR",
+        type: "RUN_ERROR", message: "Run cancelled", code: "COPILOT_SDK_ERROR",
       });
       expect(client.session!.aborted).toBe(true);
       expect(client.session!.disconnected).toBe(true);

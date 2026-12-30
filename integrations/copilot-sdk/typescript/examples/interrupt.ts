@@ -30,6 +30,7 @@ Never claim a meeting is scheduled unless the tool result says so.`,
     tools: [
       {
         name: "schedule_meeting",
+        skipPermission: true,
         description: "Ask the user to pick a meeting time, then confirm what was scheduled.",
         parameters: {
           type: "object",

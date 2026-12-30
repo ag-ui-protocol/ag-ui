@@ -45,7 +45,7 @@ RESOLVED_TRANSCRIPT = [
 ]
 
 
-async def test_handoff_drains_an_event_queued_as_the_quiet_timer_expires(monkeypatch):
+async def test_handoff_drains_an_event_queued_as_the_quiet_timer_expires(monkeypatch, caplog):
     agent = CopilotAgent(FakeClient(FRONTEND_TOOL_TURN))
     stream = agent.run(make_input(tools=TOOLS))
     assert (await anext(stream)).type == "RUN_STARTED"
@@ -63,7 +63,8 @@ async def test_handoff_drains_an_event_queued_as_the_quiet_timer_expires(monkeyp
     monkeypatch.setattr(queue, "get", get_with_last_event)
     events = [event async for event in stream]
     assert events[-1].type == "RUN_ERROR"
-    assert events[-1].message == "late failure"
+    assert events[-1].message == "SDK session failed"
+    assert "late failure" in caplog.text
 
 
 async def test_l1_resolved_tool_replay_after_timeout_accepts_new_user():
@@ -85,7 +86,7 @@ async def test_l1_resolved_tool_replay_after_timeout_accepts_new_user():
     failed = await collect(agent, make_input(runId="r3", tools=TOOLS, messages=failed_transcript))
     assert failed[-1].type == "RUN_ERROR"
     assert old_session.aborted
-    assert "t1" not in agent._threads
+    assert agent._threads["t1"].session is None
 
     client._script = TEXT_TURN
     agent.run_timeout = 1
@@ -105,16 +106,16 @@ async def test_l1_resolved_tool_replay_after_timeout_accepts_new_user():
 
 async def test_l2_failed_run_resumes_the_same_native_session():
     signature = inspect.signature(CopilotClient.resume_session)
-    signature.bind(None, "previous-session", on_event=lambda event: None, tools=[])
+    signature.bind(None, "previous-session", events={"on_event": lambda event: None}, tools={})
     assert "continue_pending_work" in signature.parameters
 
     client = FakeClient(TEXT_TURN)
-    # Create-only in SDK 1.0.34; the fake rejects them on resume like the SDK does.
+    # Create-only options must not reach the v2 resume RPC.
     create_only = {
         "cloud": None,
         "name": "chat",
-        "refresh_custom_instructions": True,
-        "trust_working_directory": "session",
+        "instructions": {"refresh_custom_instructions": True, "on_demand_discovery": False},
+        "filesystem": {"trust_working_directory": "user"},
     }
     agent = CopilotAgent(client, run_timeout=1, session_options=create_only)
     assert (await collect(agent, make_input()))[-1].type == "RUN_FINISHED"
@@ -140,7 +141,9 @@ async def test_l2_failed_run_resumes_the_same_native_session():
     assert client.session.prompts == ["Recall our earlier conversation."]
     assert len(client.stored) == 1
     assert client.resumed == list(client.stored)
-    assert not create_only.keys() & client.options.keys()
+    assert not {"name", "cloud"} & client.options.keys()
+    assert client.options["instructions"] == {"on_demand_discovery": False}
+    assert "trust_working_directory" not in client.options["filesystem"]
 
     # Another agent on the same client and threadId gets its own session.
     other = CopilotAgent(client, run_timeout=1)
@@ -152,13 +155,15 @@ async def test_l2_failed_run_resumes_the_same_native_session():
 
 async def test_s2_unresumable_session_is_deleted_and_recreated():
     client = FakeClient(TEXT_TURN)
-    create_only = {"name": "chat", "trust_working_directory": "session"}
+    create_only = {"name": "chat", "filesystem": {"trust_working_directory": "session"}}
     agent = CopilotAgent(client, run_timeout=1, session_options=create_only)
     assert (await collect(agent, make_input()))[-1].type == "RUN_FINISHED"
     (session_id,) = client.stored
 
     async def corrupt_resume(session_id, **options):
-        options["on_event"](FakeEvent({"id": "stale", "type": "session.idle", "data": {}}))
+        options["events"]["on_event"](
+            FakeEvent({"id": "stale", "type": "session.idle", "data": {}})
+        )
         raise RuntimeError("Session file is corrupt")
 
     client.resume_session = corrupt_resume
@@ -184,7 +189,7 @@ async def test_s2_unresumable_session_is_deleted_and_recreated():
     assert any(event.type == "TEXT_MESSAGE_CONTENT" for event in events)
     assert client.deleted == [session_id] and client.stored == {session_id}
     assert client.session.prompts == ["Start over"]
-    assert create_only.items() <= client.options.items()
+    assert all(client.options[k] == v for k, v in create_only.items())
     await agent.close()
 
 
@@ -230,6 +235,9 @@ async def test_s7_close_deletes_the_native_history_of_every_thread_it_opened():
     assert len(client.stored) == 2
     await agent.close()
     assert client.stored == set() and len(client.deleted) == 2
+    await collect(agent, make_input(threadId="a/b c:é"))
+    assert client.session.prompts == ["Say hello."]
+    await agent.close()
 
 
 async def test_s5_expired_interrupt_is_rejected_without_disturbing_the_live_one():
@@ -259,12 +267,13 @@ async def test_s5_expired_interrupt_is_rejected_without_disturbing_the_live_one(
     assert unknown[-1].type == "RUN_ERROR" and "t2" not in agent._threads
     assert (await collect(agent, answer("call-2", "live")))[-1].type == "RUN_FINISHED"
     assert [request.request_id for request in session.resolved] == ["req-2"]
-    # An acknowledged answer replayed after the session is disposed is a no-op, not a lost session.
-    await agent.close()
+    # A transient disconnect retains replay protection. Closing forgets it.
+    await agent._dispose("t1")
     replay = answer("call-2", "replay")
     replay.messages.append(ToolMessage(id="r2", role="tool", tool_call_id="call-2", content="ok"))
     assert (await collect(agent, replay))[-1].type == "RUN_FINISHED"
     await agent.close()
+    assert (await collect(agent, replay))[-1].message == "Unknown or expired interrupt"
 
 
 @pytest.mark.parametrize("mode", ["tool-replay", "resume-replay", "duplicate-results"])
@@ -316,14 +325,16 @@ async def test_l4a_cache_evicts_least_recently_used_not_first_inserted(monkeypat
     assert (await collect(agent, make_input(threadId="c")))[-1].type == "RUN_FINISHED"
     try:
         assert set(agent._threads) == {"a", "c"}
+        assert len(client.deleted) == 1 and len(client.stored) == 2
         assert not first_session.aborted
         assert second_session.aborted
     finally:
         await agent.close()
 
 
-async def test_s6_eviction_spares_a_thread_awaiting_an_approval(monkeypatch):
-    monkeypatch.setattr(agent_module, "MAX_THREADS", 2)
+@pytest.mark.parametrize("capacity", [1, 2], ids=["all-pending", "idle-victim"])
+async def test_s6_eviction_spares_a_thread_awaiting_an_approval(monkeypatch, capacity):
+    monkeypatch.setattr(agent_module, "MAX_THREADS", capacity)
     client = FakeClient(FRONTEND_TOOL_TURN)
     agent = CopilotAgent(
         client, interrupts={"change_background": lambda answer, args: answer}, run_timeout=1
@@ -334,13 +345,24 @@ async def test_s6_eviction_spares_a_thread_awaiting_an_approval(monkeypatch):
         ].type == "RUN_FINISHED"
         approval = client.session
         client._script = TEXT_TURN
-        for thread_id in ("b", "c"):
-            assert (await collect(agent, make_input(threadId=thread_id)))[-1].type == "RUN_FINISHED"
-        assert set(agent._threads) == {"a", "c"} and not approval.aborted
+        if capacity == 1:
+            refused = await collect(agent, make_input(threadId="c"))
+            assert [event.type for event in refused] == ["RUN_STARTED", "RUN_ERROR"]
+            assert "capacity" in refused[-1].message.lower()
+            assert client.deleted == []
+        else:
+            for thread_id in ("b", "c"):
+                events = await collect(agent, make_input(threadId=thread_id))
+                assert events[-1].type == "RUN_FINISHED"
+            assert set(agent._threads) == {"a", "c"}
+        assert not approval.aborted
         resume = [{"interruptId": "call-1", "status": "resolved", "payload": "ok"}]
         answer = make_input(threadId="a", runId="approve", tools=TOOLS, resume=resume)
         assert (await collect(agent, answer))[-1].type == "RUN_FINISHED"
         assert [request.request_id for request in approval.resolved] == ["req-1"]
+        if capacity == 1:
+            assert (await collect(agent, make_input(threadId="c")))[-1].type == "RUN_FINISHED"
+            assert len(client.deleted) == 1
     finally:
         await agent.close()
 
@@ -489,14 +511,14 @@ async def test_tools_changing_between_turns_reach_the_session():
     client = FakeClient(TEXT_TURN)
     agent = CopilotAgent(client, run_timeout=1)
     assert (await collect(agent, make_input()))[-1].type == "RUN_FINISHED"
-    assert client.options["tools"] == []
+    assert client.options["tools"]["definitions"] == []
     second = [
         {"id": "u1", "role": "user", "content": "Say hello."},
         {"id": "u2", "role": "user", "content": "Now change the background."},
     ]
     events = await collect(agent, make_input(runId="r2", tools=TOOLS, messages=second))
     assert events[-1].type == "RUN_FINISHED"
-    assert [t.name for t in client.options["tools"]] == ["change_background"]
+    assert [t.name for t in client.options["tools"]["definitions"]] == ["change_background"]
     assert client.session.prompts == ["Now change the background."]
     # Same tools again: the live session is kept.
     live = client.session
@@ -520,7 +542,7 @@ async def test_tools_changing_between_turns_reach_the_session():
 
 @pytest.mark.parametrize(
     ("detach", "message"),
-    [("stall", "Session re-open timed out"), ("fail", "detach failed")],
+    [("stall", "Run timed out"), ("fail", "SDK session failed")],
 )
 async def test_reopen_fails_the_run_when_the_old_session_does_not_detach(detach, message):
     client = FakeClient(TEXT_TURN)
@@ -549,7 +571,7 @@ async def test_duplicate_tool_names_fail_before_resume_recovery_can_delete_the_h
     tools = [{**TOOLS[0], "name": name}] * 2
     events = await collect(agent, make_input(runId="r2", tools=tools, messages=second))
     assert events[-1].type == "RUN_ERROR"
-    assert events[-1].message == f"Duplicate tool name: {name}"
+    assert events[-1].message == "SDK session failed"
     assert client.resumed == [] and client.deleted == [] and len(client.stored) == 1
     await agent.close()
 
@@ -628,4 +650,4 @@ async def test_cancelled_teardown_still_releases_the_thread():
         await first
     await asyncio.sleep(0.1)
     # Cancelling the caller mid-teardown must not leave the thread reserved forever.
-    assert agent._threads == {}
+    assert not agent._threads["t1"].busy and agent._threads["t1"].session is None

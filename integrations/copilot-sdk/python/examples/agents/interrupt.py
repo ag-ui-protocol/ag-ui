@@ -43,6 +43,7 @@ def create_interrupt_agent(client: Any) -> CopilotAgent:
         tools=[
             AGUITool(
                 name="schedule_meeting",
+                skip_permission=True,
                 description="Ask the user to pick a meeting time, then confirm what was scheduled.",
                 parameters={
                     "type": "object",

@@ -42,6 +42,7 @@ function travelState({ agent, selection }: { agent: Specialist; selection?: stri
 function resumeChoice(payload: unknown, args: unknown) {
   const { agent } = args as { agent: Specialist };
   const answer = typeof payload === "string" ? JSON.parse(payload) : payload;
+  if (answer?.cancelled === true) return { agent, cancelled: true };
   const key = agent === "flights" ? "airline" : "name";
   if (!["flights", "hotels"].includes(agent) || !answer || typeof answer !== "object"
     || !catalog[agent].some((option) => option[key] === (answer as Record<string, unknown>)[key])) {
@@ -62,21 +63,21 @@ Never choose flights or hotels yourself or call their tools directly. Relay the 
     { name: "travel_state", skipPermission: true, description: "Find demo options, or save the user's selection by airline/hotel name.",
       parameters: { type: "object", properties: { agent: { type: "string", enum: Object.keys(catalog) },
         selection: { type: "string" } }, required: ["agent"] }, handler: travelState },
-    { name: "choose_travel_option", description: "Pause for the user to select a flight or hotel. Copy the search result unchanged.",
+    { name: "choose_travel_option", skipPermission: true, description: "Pause for the user to select a flight or hotel. Copy the search result unchanged.",
       parameters: { type: "object", properties: { agent: { type: "string", enum: ["flights", "hotels"] },
         message: { type: "string" }, options: { type: "array", items: optionSchema }, recommendation: optionSchema },
         required: ["agent", "message", "options", "recommendation"] } },
   ],
   interrupts: { choose_travel_option: resumeChoice },
-  sessionConfig: { customAgents: (Object.keys(catalog) as Specialist[]).map((agent) => ({
+  sessionConfig: { agents: { definitions: (Object.keys(catalog) as Specialist[]).map((agent) => ({
     name: `${agent}_agent`, displayName: `${agent.charAt(0).toUpperCase()}${agent.slice(1)} Agent`,
     description: `Handles ${agent} for the travel itinerary.`,
     tools: agent === "experiences" ? ["travel_state"] : ["travel_state", "choose_travel_option"],
     prompt: `You are the Copilot SDK travel specialist: ${agent}.
 First call travel_state with agent="${agent}" and no selection.
 ${agent === "experiences" ? "Summarize the returned activities and restaurants." : `Call choose_travel_option with the entire returned JSON unchanged.
-Wait for the user's decision. Then call travel_state with agent="${agent}" and exactly the selection returned by the interrupt.
+If cancelled, stop without saving. Otherwise call travel_state with agent="${agent}" and exactly the selection returned by the interrupt.
 Only after saving, confirm the selection. Never choose on behalf of the user.`}
 These are static demo options, not real bookings.`,
-  })) },
+  })) } },
 });
