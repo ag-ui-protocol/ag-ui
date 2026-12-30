@@ -551,15 +551,14 @@ class ClaudeAgentAdapter:
         send_file call refused: nothing is sent after the interrupt.
         """
         reason = "The run was interrupted before the file was sent. Nothing was sent."
-        if thread_id:
+        if thread_id is not None:
             if (sender := self._file_senders.get(thread_id)) is not None:
                 sender.close(reason)
+            if (entry := self._workers.get(thread_id)) is not None:
+                await entry["worker"].interrupt()
         else:
             for sender in list(self._file_senders.values()):
                 sender.close(reason)
-        if thread_id and thread_id in self._workers:
-            await self._workers[thread_id]["worker"].interrupt()
-        else:
             for entry in self._workers.values():
                 await entry["worker"].interrupt()
 

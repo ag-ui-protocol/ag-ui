@@ -2634,6 +2634,23 @@ async def test_a_hosts_own_send_file_by_path_is_left_alone_on_resume(monkeypatch
     assert streamed_args(second) == {"path": "b.md"}
 
 
+@pytest.mark.parametrize("target, expected", [("stale", set()), ("", set()), ("a", {"a"}), (None, {"a", "b"})])
+async def test_interrupt_targets_only_the_requested_threads(target, expected):
+    from unittest.mock import AsyncMock, Mock
+
+    adapter = openbot_adapter()
+    workers = {tid: Mock(interrupt=AsyncMock()) for tid in ("a", "b")}
+    senders = {tid: Mock() for tid in workers}
+    adapter._workers.update({tid: {"worker": worker} for tid, worker in workers.items()})
+    adapter._file_senders.update(senders)
+
+    await adapter.interrupt(target)
+
+    for tid, worker in workers.items():
+        assert worker.interrupt.await_count == int(tid in expected)
+        assert senders[tid].close.call_count == int(tid in expected)
+
+
 @pytest.mark.parametrize("thread", ["thread-1", None], ids=["its-thread", "every-thread"])
 async def test_interrupting_a_run_stops_its_pending_upload(monkeypatch, make_input, workdir, thread):
     # adapter.interrupt() with the reader still attached, while the stream awaits the upload:
