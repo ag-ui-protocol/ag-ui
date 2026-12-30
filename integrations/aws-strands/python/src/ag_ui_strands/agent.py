@@ -2826,6 +2826,7 @@ def _build_strands_history(
     dropped_media: List[Dict[str, str]] | None = None,
     *,
     audio_input_supported: bool = False,
+    dropped_tool_call_ids: set[str] | None = None,
 ) -> List[Dict[str, Any]]:
     """Convert ``RunAgentInput.messages`` to Strands native ``Messages``.
 
@@ -2850,7 +2851,8 @@ def _build_strands_history(
     message without calling the model, so a replayed one would run again. A tool
     runs when the model asks for it in this run; a call parked on an interrupt
     resumes from Strands' own state, not from here.
-    An assistant message that held nothing else goes with its calls.
+    An assistant message that held nothing else goes with its calls. Pass
+    *dropped_tool_call_ids* and it is filled with the ids left out.
 
     A dropped result is also an answer this history no longer carries, so the
     caller has to know: pass *dropped_tool_result_ids* and it is filled with the
@@ -2969,6 +2971,8 @@ def _build_strands_history(
                         "answers: tool_call_id=%s",
                         tc.id,
                     )
+                    if dropped_tool_call_ids is not None:
+                        dropped_tool_call_ids.add(tc.id)
                     continue
                 fn = getattr(tc, "function", None)
                 if isinstance(fn, dict):
@@ -3004,11 +3008,9 @@ def _build_strands_history(
     return _normalize_tool_turns(out)
 
 
-def _is_tooluse_only_assistant(m):
-    return (
-        m.get("role") == "assistant"
-        and m.get("content")
-        and all("toolUse" in b for b in m["content"])
+def _is_tooluse_assistant(m):
+    return m.get("role") == "assistant" and any(
+        "toolUse" in b for b in m.get("content") or []
     )
 
 
@@ -3022,27 +3024,28 @@ def _is_toolresult_only_user(m):
 
 def _normalize_tool_turns(msgs):
     """Merge same-turn toolUse into one assistant msg and their toolResults
-    into the immediately following user msg, dropping any messages wedged
-    between a toolUse turn and its toolResults so Bedrock accepts the history.
+    into the immediately following user msg, so Bedrock accepts the history.
 
     Messages that legitimately *follow* a completed toolUse/toolResult pair are
-    preserved in place; only messages wedged *between* the toolUse turn and its
-    results are dropped.
+    preserved in place. A user message wedged *between* the toolUse turn and its
+    results moves to right after them, as does a later call with its own result;
+    assistant text wedged there is dropped.
     """
+    msgs = list(msgs)
     out = []
     i = 0
     n = len(msgs)
     while i < n:
         m = msgs[i]
-        if not _is_tooluse_only_assistant(m):
+        if not _is_tooluse_assistant(m):
             out.append(m)
             i += 1
             continue
 
-        # Collect consecutive toolUse-only assistant messages into one.
+        # Collect consecutive assistant messages that make calls into one.
         merged_tooluse = list(m["content"])
         j = i + 1
-        while j < n and _is_tooluse_only_assistant(msgs[j]):
+        while j < n and _is_tooluse_assistant(msgs[j]):
             merged_tooluse.extend(msgs[j]["content"])
             j += 1
         # Preserve first-seen order and de-duplicate ids: a repeated toolUseId
@@ -3050,36 +3053,71 @@ def _normalize_tool_turns(msgs):
         tooluse_ids = []
         seen_ids = set()
         for b in merged_tooluse:
+            if "toolUse" not in b:
+                continue
             rid = b["toolUse"]["toolUseId"]
             if rid not in seen_ids:
                 seen_ids.add(rid)
                 tooluse_ids.append(rid)
 
-        # Scan forward for the matching toolResults. Anything that is not a
-        # matching result and appears *before* results are complete is "wedged"
-        # and dropped; once every result is collected, the remaining messages
+        # Scan forward for the matching toolResults. What appears *before*
+        # results are complete is "wedged": user messages, and later calls with
+        # their results, are kept for after this turn's results; anything else
+        # is dropped. Once every result is collected, the remaining messages
         # are left untouched to be processed in place by the outer loop.
         results_by_id = {}
+        wedged = []
+        wedged_ids = set()
         k = j
         while k < n and len(results_by_id) < len(tooluse_ids):
             mk = msgs[k]
             if _is_toolresult_only_user(mk):
+                later = []
                 for b in mk["content"]:
                     rid = b["toolResult"].get("toolUseId")
                     if rid in seen_ids and rid not in results_by_id:
                         results_by_id[rid] = b
-                    # non-matching / duplicate result blocks wedged in are dropped
-            # non-toolResult messages wedged before completion are dropped
+                    elif rid in wedged_ids:
+                        later.append(b)
+                    # other non-matching / duplicate result blocks are dropped
+                if later:
+                    wedged.append({**mk, "content": later})
+            elif mk.get("role") == "user":
+                wedged.append(mk)
+            else:
+                # A repeat of an id answered here would be left without a result.
+                calls = {
+                    b["toolUse"]["toolUseId"] for b in mk["content"] if "toolUse" in b
+                } - seen_ids
+                if calls:
+                    wedged_ids |= calls
+                    wedged.append(
+                        {
+                            **mk,
+                            "content": [
+                                b
+                                for b in mk["content"]
+                                if "toolUse" not in b
+                                or b["toolUse"]["toolUseId"] in calls
+                            ],
+                        }
+                    )
             k += 1
 
-        # Emit merged assistant(toolUse) + merged user(toolResult) adjacently.
+        # Emit merged assistant(toolUse) + merged user(toolResult) adjacently,
+        # with any text the assistant wrote ahead of its calls.
+        merged_tooluse.sort(key=lambda b: "toolUse" in b)
         out.append({"role": "assistant", "content": merged_tooluse})
         ordered = [results_by_id[tid] for tid in tooluse_ids if tid in results_by_id]
         if ordered:
             out.append({"role": "user", "content": ordered})
 
-        # Continue with whatever legitimately follows, in place (no reordering).
-        i = k
+        # Continue with the wedged messages, then whatever legitimately follows.
+        if wedged:
+            msgs[i:k] = wedged
+            n = len(msgs)
+        else:
+            i = k
     return out
 
 
@@ -6690,6 +6728,7 @@ class StrandsAgent:
                 )
             dropped_replay_result_ids: set[str] = set()
             dropped_replay_media: List[Dict[str, str]] = []
+            dropped_replay_call_ids: set[str] = set()
             if replay_history:
                 native_history = await asyncio.to_thread(
                     _build_strands_history,
@@ -6698,6 +6737,7 @@ class StrandsAgent:
                     dropped_replay_result_ids,
                     dropped_replay_media,
                     audio_input_supported=self.config.audio_input_supported,
+                    dropped_tool_call_ids=dropped_replay_call_ids,
                 )
                 if dropped_replay_media:
                     # Same event the user branch publishes for a message's
@@ -6713,25 +6753,17 @@ class StrandsAgent:
                             "delivered": _replayed_tool_media_count(native_history),
                         },
                     )
-                # A request that ends on an open call leaves the model nothing
-                # to answer once the call is left out, unless a user turn is now
-                # last. Several models refuse a conversation that ends on the
-                # assistant, so the run finishes here without calling one.
-                last_turn = next(
-                    (
-                        msg
-                        for msg in reversed(input_data.messages or [])
-                        if msg.role in ("user", "assistant", "tool")
-                    ),
-                    None,
-                )
+                # Leaving an open call out can leave the model nothing to answer,
+                # unless a user turn is now last. Several models refuse a
+                # conversation that ends on the assistant, so the run finishes
+                # here without calling one.
                 if (
                     not dropped_replay_result_ids
-                    and getattr(last_turn, "tool_calls", None)
+                    and dropped_replay_call_ids
                     and (not native_history or native_history[-1]["role"] == "assistant")
                 ):
                     logger.warning(
-                        "The history ends on a tool call without a result and no "
+                        "The history has a tool call without a result and no "
                         "user turn is left to answer; finishing the run without "
                         "calling the model: thread_id=%s",
                         input_data.thread_id,

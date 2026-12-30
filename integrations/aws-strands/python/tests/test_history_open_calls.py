@@ -22,6 +22,7 @@ from ag_ui.core import (
 )
 
 from ag_ui_strands import StrandsAgent
+from tests.provider_binding import PROVIDER_FORMATTERS, bound_roles
 from tests.scripted_model import ScriptedModel, collect, has_tool_result, run_input
 
 
@@ -140,6 +141,96 @@ async def test_the_run_ends_when_no_user_turn_is_left_to_answer(history):
     assert added == []
     assert events[-1].type == EventType.RUN_FINISHED
     assert EventType.RUN_ERROR not in [event.type for event in events]
+
+
+def _answer_through_bedrock(_model, messages: list) -> str:
+    """Refuse what current Claude models on Bedrock refuse, on the real request."""
+    bedrock = next(p for p in PROVIDER_FORMATTERS if p.name == "bedrock")
+    if bound_roles(bedrock, messages)[-1:] != ["user"]:
+        raise ValueError("the conversation must end with a user message")
+    return "nothing yet"
+
+
+CALL = AssistantMessage(id="a1", tool_calls=[_call("c1", "tea")])
+TEXT = AssistantMessage(id="a2", content="one moment")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tail",
+    [
+        pytest.param([CALL, TEXT], id="call-then-text"),
+        pytest.param(
+            [
+                AssistantMessage(id="a1", tool_calls=[_call("c1", "tea"), _call("c2", "milk")]),
+                ToolMessage(id="t1", tool_call_id="c1", content="added tea"),
+                TEXT,
+            ],
+            id="partly-answered-then-text",
+        ),
+    ],
+)
+async def test_the_model_is_never_sent_a_history_ending_on_the_assistant(tail):
+    adapter, model, added = _agent(_answer_through_bedrock)
+
+    events = await collect(adapter, run_input(messages=[QUESTION, *tail]))
+
+    assert events[-1].type == EventType.RUN_FINISHED
+    assert model.calls == 0
+    assert added == []
+
+
+CANCEL = UserMessage(id="u2", content="cancel the milk")
+TEA = ToolMessage(id="t1", tool_call_id="c1", content="added tea")
+MILK = ToolMessage(id="t2", tool_call_id="c2", content="added milk")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [None, "on it"], ids=["calls-only", "calls-with-text"])
+@pytest.mark.parametrize(
+    ("tail", "answered"),
+    [
+        pytest.param([CANCEL, TEA], ["c1"], id="message-then-result"),
+        pytest.param([TEA, CANCEL, MILK], ["c1", "c2"], id="between-tea-and-milk"),
+        pytest.param([MILK, CANCEL, TEA], ["c1", "c2"], id="between-milk-and-tea"),
+    ],
+)
+async def test_a_user_message_among_the_results_is_kept_once(text, tail, answered):
+    adapter, model, added = _agent(_answer_through_bedrock)
+    calls = AssistantMessage(
+        id="a1", content=text, tool_calls=[_call("c1", "tea"), _call("c2", "milk")]
+    )
+
+    await collect(adapter, run_input(messages=[QUESTION, calls, *tail]))
+
+    assert added == []
+    _question, called, results, cancel = model.seen_messages[0]
+    assert _call_ids([called], "toolUse") == answered
+    assert _call_ids([results], "toolResult") == answered
+    assert cancel["role"] == "user"
+    assert cancel["content"] == [{"text": "cancel the milk"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [None, "on it"], ids=["calls-only", "calls-with-text"])
+async def test_a_call_made_after_the_user_message_keeps_its_own_result(text):
+    adapter, model, added = _agent(_answer_through_bedrock)
+    history = [
+        QUESTION,
+        AssistantMessage(id="a1", content=text, tool_calls=[_call("c1", "tea")]),
+        UserMessage(id="u2", content="milk too"),
+        AssistantMessage(id="a2", content=text, tool_calls=[_call("c2", "milk")]),
+        TEA,
+        MILK,
+    ]
+
+    await collect(adapter, run_input(messages=history))
+
+    assert added == []
+    _question, tea, tea_result, message, milk, milk_result = model.seen_messages[0]
+    assert _call_ids([tea], "toolUse") == _call_ids([tea_result], "toolResult") == ["c1"]
+    assert message["content"] == [{"text": "milk too"}]
+    assert _call_ids([milk], "toolUse") == _call_ids([milk_result], "toolResult") == ["c2"]
 
 
 @pytest.mark.asyncio
