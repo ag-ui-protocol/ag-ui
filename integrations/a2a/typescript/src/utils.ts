@@ -217,6 +217,9 @@ const messageContentToParts = (message: Message): A2APart[] => {
   }
 
   if (message.role === "tool") {
+    if (message.error) {
+      parts.push(createTextPart(`Error: ${message.error}`));
+    }
     const payload = typeof message.content === "string" ? safeJsonParse(message.content) : message.content;
     parts.push({
       kind: "data",
@@ -224,6 +227,7 @@ const messageContentToParts = (message: Message): A2APart[] => {
         type: TOOL_RESULT_PART_TYPE,
         toolCallId: message.toolCallId,
         payload,
+        ...(message.error ? { error: message.error } : {}),
       },
     });
   }
