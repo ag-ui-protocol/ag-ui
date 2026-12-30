@@ -220,4 +220,78 @@ describe("prepareRunInput ADK output reconciliation", () => {
       ),
     ).rejects.toMatchObject({ code: "NO_NEW_INPUT" });
   });
+
+  it("ignores activity messages during HITL interrupt resume", async () => {
+    const { runner, session } = await setupSession();
+    await runner.sessionService.appendEvent({
+      session,
+      event: createEvent({
+        author: "agent",
+        content: {
+          role: "model",
+          parts: [
+            {
+              functionCall: {
+                id: "ask-1",
+                name: "adk_request_input",
+                args: { message: "Approve?" },
+              },
+            },
+          ],
+        },
+        longRunningToolIds: ["ask-1"],
+      }),
+    });
+
+    const request: RunAgentInput = {
+      ...input([
+        {
+          id: "act-1",
+          role: "activity",
+          activityType: "PLAN",
+          content: { step: "waiting" },
+        },
+      ]),
+      resume: [
+        { interruptId: "ask-1", status: "resolved", payload: "approved" },
+      ],
+    };
+
+    await expect(
+      prepare(runner, session, {
+        ...request,
+        messages: [
+          { id: "user-2", role: "user", content: "New work" },
+          ...request.messages,
+        ],
+      }),
+    ).rejects.toMatchObject({ code: "RESUME_WITH_NEW_INPUT" });
+
+    const prepared = await prepare(runner, session, request);
+    expect(prepared).toMatchObject({
+      kind: "run",
+      content: { parts: [{ functionResponse: { id: "ask-1" } }] },
+    });
+  });
+
+  it("ignores trailing activity messages when selecting the current user message", async () => {
+    const { runner, session } = await setupSession();
+    const prepared = await prepare(
+      runner,
+      session,
+      input([
+        { id: "user-1", role: "user", content: "Hello" },
+        {
+          id: "act-1",
+          role: "activity",
+          activityType: "PROGRESS",
+          content: { percent: 50 },
+        } as any,
+      ]),
+    );
+    expect(prepared.kind).toBe("run");
+    if (prepared.kind === "run") {
+      expect(prepared.content?.parts?.[0]?.text).toBe("Hello");
+    }
+  });
 });
