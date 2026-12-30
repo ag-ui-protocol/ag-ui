@@ -250,6 +250,161 @@ class TestWorkflowRootDetection:
         adk_agent._adk_agent = wf
         assert adk_agent._root_agent_is_workflow() is True
 
+    @pytest.mark.parametrize("use_subclass", [False, True])
+    def test_llm_root_with_workflow_node_tool_is_workflow(self, use_subclass: bool) -> None:
+        """Real NodeTools, including subclasses and aliases, are discovered."""
+        try:
+            from google.adk.tools._node_tool import NodeTool
+            from google.adk.workflow import Workflow
+        except ImportError:
+            pytest.skip("NodeTool requires ADK >= 2.8")
+
+        class InstrumentedNodeTool(NodeTool):
+            pass
+
+        wf = Workflow(
+            name="hs_classifier",
+            description="Classify an item.",
+            input_schema=str,
+        )
+        tool_type = InstrumentedNodeTool if use_subclass else NodeTool
+        root_agent = Agent(
+            name="coordinator",
+            instruction="coordinate",
+            tools=[tool_type(wf, name="run_classifier")],
+        )
+        adk_agent = ADKAgent(
+            adk_agent=root_agent,
+            app_name="t",
+            user_id="u",
+            use_in_memory_services=True,
+        )
+        assert adk_agent._root_agent_is_workflow() is True
+        assert ADKAgent._collect_node_tool_names(root_agent) == {"run_classifier"}
+
+    def test_node_tool_root_keeps_pre_append_for_its_own_tools(self) -> None:
+        """A root that only exposes a Workflow NodeTool takes the Workflow
+        resume path only for calls made inside that Workflow. Its own
+        frontend tools keep the #1534 pre-append (ag-ui#2716 review)."""
+        try:
+            from google.adk.tools._node_tool import NodeTool
+            from google.adk.workflow import START, Workflow
+        except ImportError:
+            pytest.skip("NodeTool requires ADK >= 2.8")
+        from types import SimpleNamespace
+
+        def fc_event(author, call_id):
+            part = SimpleNamespace(function_call=SimpleNamespace(id=call_id))
+            return SimpleNamespace(author=author, content=SimpleNamespace(parts=[part]))
+
+        step = Agent(name="classify_step", instruction="classify")
+        wf = Workflow(
+            name="hs_classifier", description="Classify.", input_schema=str, edges=[(START, step)]
+        )
+        root_agent = Agent(
+            name="coordinator",
+            instruction="coordinate",
+            tools=[NodeTool(wf, name="run_classifier")],
+            sub_agents=[Agent(name="helper", instruction="help")],
+        )
+        adk_agent = ADKAgent(adk_agent=root_agent, app_name="t", user_id="u", use_in_memory_services=True)
+        session = SimpleNamespace(events=[
+            fc_event("coordinator", "root-call"),
+            fc_event("helper", "sub-agent-call"),
+            fc_event("classify_step", "workflow-call"),
+        ])
+
+        assert adk_agent._resume_targets_workflow(session, "root-call") is False
+        # A delegated sub-agent outside the Workflow keeps the pre-append too.
+        assert adk_agent._resume_targets_workflow(session, "sub-agent-call") is False
+        assert adk_agent._resume_targets_workflow(session, "workflow-call") is True
+        assert adk_agent._resume_targets_workflow(session, "unknown-call") is False
+
+        adk_agent._adk_agent = wf
+        assert adk_agent._resume_targets_workflow(session, "root-call") is True
+
+    def test_node_tool_walk_follows_parallel_worker_wrapper(self) -> None:
+        """node(inner_workflow, parallel_worker=True) keeps the inner Workflow
+        on _ParallelWorker._node. Its LlmAgent's calls must resume through the
+        Workflow, and a sibling sub-agent outside it must not (ag-ui#2716 review)."""
+        try:
+            from google.adk.tools._node_tool import NodeTool
+            from google.adk.workflow import START, Workflow, node
+        except ImportError:
+            pytest.skip("NodeTool requires ADK >= 2.8")
+        from types import SimpleNamespace
+
+        def fc_event(author, call_id):
+            part = SimpleNamespace(function_call=SimpleNamespace(id=call_id))
+            return SimpleNamespace(author=author, content=SimpleNamespace(parts=[part]))
+
+        step = Agent(name="fanout_step", instruction="classify one item")
+        inner_wf = Workflow(name="inner_wf", edges=[(START, step)])
+        worker = node(inner_wf, parallel_worker=True)
+        outer_wf = Workflow(name="outer_wf", input_schema=str, edges=[(START, worker)])
+        root_agent = Agent(
+            name="coordinator",
+            instruction="coordinate",
+            tools=[NodeTool(outer_wf, name="run_outer")],
+            sub_agents=[Agent(name="helper", instruction="help")],
+        )
+
+        names = ADKAgent._exposed_workflow_node_names(root_agent)
+        assert "fanout_step" in names
+        assert "helper" not in names
+        assert "coordinator" not in names
+
+        adk_agent = ADKAgent(adk_agent=root_agent, app_name="t", user_id="u", use_in_memory_services=True)
+        session = SimpleNamespace(events=[
+            fc_event("fanout_step", "worker-call"),
+            fc_event("helper", "sub-agent-call"),
+        ])
+        assert adk_agent._resume_targets_workflow(session, "worker-call") is True
+        assert adk_agent._resume_targets_workflow(session, "sub-agent-call") is False
+
+    def test_workflow_sub_agent_or_graph_node_is_not_workflow_root(self) -> None:
+        """Only a Workflow root or a NodeTool Workflow on tools disables the
+        #1534 pre-append workaround. A Workflow reachable through sub_agents
+        or graph.nodes must keep it (ag-ui#2674 review)."""
+        try:
+            from google.adk.workflow import Workflow  # type: ignore[import-not-found]
+        except ImportError:
+            pytest.skip("Workflow not available on this ADK version (1.x)")
+        from types import SimpleNamespace
+
+        wf = Workflow(name="inner_wf")
+        # Workflow is not a BaseAgent in this ADK, so a stand-in tree is used
+        # for the sub_agents shape.
+        with_sub_agent = SimpleNamespace(sub_agents=[wf], tools=[], graph=None)
+        assert ADKAgent._agent_tree_contains_workflow(with_sub_agent) is False
+
+        graph_holder = SimpleNamespace(graph=SimpleNamespace(nodes=[wf]), tools=[], sub_agents=[])
+        assert ADKAgent._agent_tree_contains_workflow(graph_holder) is False
+
+    def test_collect_node_tool_names_uses_exposed_name_only(self) -> None:
+        """NodeTool(name=classify) wrapping Workflow(check_status) must not
+        also filter a sibling LongRunningFunctionTool named check_status.
+        """
+        try:
+            from google.adk.workflow import Workflow  # type: ignore[import-not-found]
+            from google.adk.tools._node_tool import NodeTool
+        except ImportError:
+            pytest.skip("Workflow/NodeTool not available on this ADK version (1.x)")
+
+        class SubNodeTool(NodeTool):
+            def __init__(self, name, node):
+                self.name = name
+                self.node = node
+
+        wf = Workflow(name="check_status")
+        root = MagicMock()
+        root.tools = [SubNodeTool("classify", wf)]
+        root.sub_agents = []
+        root.graph = None
+        names = ADKAgent._collect_node_tool_names(root)
+        assert "classify" in names
+        assert "check_status" not in names
+
 
 # ---------------------------------------------------------------------------
 # ag-ui#1669 — End-to-end: Workflow root HITL resume carries FunctionResponse

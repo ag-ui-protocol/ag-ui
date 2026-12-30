@@ -269,6 +269,27 @@ class TestCollectOutputSchemaAgentNames:
         result = ADKAgent._collect_output_schema_agent_names(root)
         assert result == {"classifier", "scorer"}
 
+    def test_shared_node_is_walked_once(self):
+        """A node listed under several aliases is visited once, not once per path."""
+        from ag_ui_adk.adk_agent import ADKAgent
+
+        class Node:
+            def __init__(self, child):
+                self.child = child
+                self.walks = 0
+
+            @property
+            def sub_agents(self):
+                self.walks += 1
+                return [self.child, self.child] if self.child is not None else []
+
+        nodes = [Node(None)]
+        for _ in range(20):
+            nodes.append(Node(nodes[-1]))
+
+        assert ADKAgent._collect_output_schema_agent_names(nodes[-1]) == set()
+        assert [n.walks for n in nodes] == [1] * len(nodes)
+
     def test_workflow_graph_nodes_with_output_schema(self):
         """ADK Workflow graph nodes are walked in addition to sub_agents."""
         from google.adk.agents import LlmAgent, BaseAgent
@@ -291,6 +312,36 @@ class TestCollectOutputSchemaAgentNames:
 
         result = ADKAgent._collect_output_schema_agent_names(workflow)
         assert result == {"classifier"}
+
+    def test_node_tool_workflow_with_output_schema(self):
+        """A real Workflow passed through tools exposes its classifier schema."""
+        from google.adk.agents import LlmAgent
+        from pydantic import BaseModel
+        from ag_ui_adk.adk_agent import ADKAgent
+
+        try:
+            from google.adk.tools._node_tool import NodeTool
+            from google.adk.workflow import Workflow
+        except ImportError:
+            pytest.skip("NodeTool requires ADK >= 2.8")
+
+        class Classification(BaseModel):
+            category: str
+
+        classifier = LlmAgent(
+            name="hs_classifier",
+            output_schema=Classification,
+        )
+        workflow = Workflow(
+            name="hs_classifier_workflow",
+            description="Classify an item.",
+            input_schema=str,
+            edges=[("START", classifier)],
+        )
+        root = LlmAgent(name="coordinator", tools=[workflow])
+
+        assert isinstance(root.tools[0], NodeTool)
+        assert ADKAgent._collect_output_schema_agent_names(root) == {"hs_classifier"}
 
     def test_deeply_nested_agents(self):
         """output_schema agents are found at arbitrary depth."""
