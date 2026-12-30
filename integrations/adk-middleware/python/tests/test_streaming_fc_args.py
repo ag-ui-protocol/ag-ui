@@ -910,29 +910,52 @@ async def test_streaming_fc_unicode_keys_and_literal_sentinel_like_strings():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("split", [False, True])
-async def test_streaming_fc_resumes_string_after_sibling(split):
+@pytest.mark.parametrize("first_will_continue", [True, None])
+async def test_streaming_fc_resumes_string_after_sibling(split, first_will_continue):
     from google.adk.events import Event
+    from google.adk.utils.streaming_utils import StreamingResponseAggregator
     from google.genai import types
 
     translator = EventTranslator(streaming_function_call_arguments=True)
     args = [
-        types.PartialArg(json_path="$.a", string_value="x", will_continue=True),
+        types.PartialArg(json_path="$.a", string_value="x", will_continue=first_will_continue),
         types.PartialArg(json_path="$.b", string_value="y", will_continue=False),
         types.PartialArg(json_path="$.a", string_value="z", will_continue=False),
     ]
     frames = [[arg] for arg in args] if split else [args]
-    events = []
+    agg = StreamingResponseAggregator()
+    adk_events = []
     for i, frame in enumerate(frames):
-        fc = types.FunctionCall(
-            name="lookup" if i == 0 else None,
-            partial_args=frame,
-            will_continue=i < len(frames) - 1,
+        is_last = i == len(frames) - 1
+        resp = types.GenerateContentResponse(
+            candidates=[
+                types.Candidate(
+                    content=types.Content(
+                        role="model",
+                        parts=[
+                            types.Part(
+                                function_call=types.FunctionCall(
+                                    name="lookup" if i == 0 else None,
+                                    partial_args=frame,
+                                    will_continue=not is_last,
+                                )
+                            )
+                        ],
+                    ),
+                    finish_reason=types.FinishReason.STOP if is_last else None,
+                )
+            ]
         )
-        event = Event(
-            author="agent",
-            partial=True,
-            content=types.Content(role="model", parts=[types.Part(function_call=fc)]),
-        )
+        async for llm_resp in agg.process_response(resp):
+            adk_events.append(
+                Event(author="agent", content=llm_resp.content, partial=bool(llm_resp.partial))
+            )
+    final_resp = agg.close()
+    if final_resp:
+        adk_events.append(Event(author="agent", content=final_resp.content, partial=False))
+
+    events = []
+    for event in adk_events:
         events.extend(await _collect_events(translator, event))
 
     assert _event_types(events).count("TOOL_CALL_START") == 1
@@ -1120,6 +1143,300 @@ async def test_streaming_fc_ordinary_then_streamed_same_name_through_aggregator(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("middle", ["other", "lookup"])
+async def test_ordinary_call_separates_streams(middle):
+    from google.adk.events import Event
+    from google.genai import types
+
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    events = []
+    for fc, sig in (
+        (
+            types.FunctionCall(
+                id="s",
+                name="lookup",
+                will_continue=True,
+                partial_args=[types.PartialArg(json_path="$.q", string_value="a")],
+            ),
+            b"sig-s",
+        ),
+        (
+            types.FunctionCall(id="o", name=middle, args={"q": "b"}),
+            b"sig-o",
+        ),
+        (
+            types.FunctionCall(
+                id="s2",
+                name="lookup",
+                will_continue=False,
+                partial_args=[types.PartialArg(json_path="$.q", string_value="c")],
+            ),
+            b"sig-s2",
+        ),
+    ):
+        ev = Event(
+            author="agent",
+            partial=True,
+            content=types.Content(
+                role="model",
+                parts=[types.Part(function_call=fc, thought_signature=sig)],
+            ),
+        )
+        events.extend(await _collect_events(translator, ev))
+
+    confirmed_parts = [
+        types.Part(
+            function_call=types.FunctionCall(id=key, name=name, args={"q": q}),
+            thought_signature=sig,
+        )
+        for name, q, key, sig in [
+            ("lookup", "a", "s", b"sig-s"),
+            (middle, "b", "o", b"sig-o"),
+            ("lookup", "c", "s2", b"sig-s2"),
+        ]
+    ]
+    events.extend(
+        await _collect_events(
+            translator,
+            Event(
+                author="agent",
+                partial=False,
+                content=types.Content(role="model", parts=confirmed_parts),
+            ),
+        )
+    )
+    reply_parts = [
+        types.Part(
+            function_response=types.FunctionResponse(id=key, name=name, response={"q": q})
+        )
+        for name, q, key in [("lookup", "a", "s"), (middle, "b", "o"), ("lookup", "c", "s2")]
+    ]
+    events.extend(
+        await _collect_events(
+            translator,
+            Event(
+                author="agent",
+                partial=False,
+                content=types.Content(parts=reply_parts),
+            ),
+        )
+    )
+
+    ids = [e.tool_call_id for e in events if e.type == EventType.TOOL_CALL_START]
+    assert len(set(ids)) == len(ids) == 3
+    assert ids[-1] == "o"
+    assert [e.tool_call_id for e in events if e.type == EventType.TOOL_CALL_END] == ids
+    assert [
+        json.loads(
+            "".join(
+                e.delta
+                for e in events
+                if e.type == EventType.TOOL_CALL_ARGS and e.tool_call_id == key
+            )
+        )
+        for key in ids
+    ] == [{"q": "a"}, {"q": "c"}, {"q": "b"}]
+    sigs = [e.entity_id for e in events if e.type == EventType.REASONING_ENCRYPTED_VALUE]
+    results = [e.tool_call_id for e in events if e.type == EventType.TOOL_CALL_RESULT]
+    assert sigs == [ids[0], ids[2], ids[1]]
+    assert results == [ids[0], ids[2], ids[1]]
+
+
+@pytest.mark.asyncio
+async def test_empty_ordinary_call_excluded_from_stream_ids():
+    """An ordinary call with empty args={} arriving while a stream is open keeps its own ID and does not hijack the stream."""
+    from google.adk.events import Event
+    from google.genai import types
+
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    events = []
+    for part in (
+        types.Part(
+            function_call=types.FunctionCall(
+                id="s",
+                name="lookup",
+                will_continue=True,
+                partial_args=[types.PartialArg(json_path="$.q", string_value="a")],
+            ),
+            thought_signature=b"sig-s",
+        ),
+        types.Part(
+            function_call=types.FunctionCall(id="o", name="lookup", args={}),
+            thought_signature=b"sig-o",
+        ),
+    ):
+        events.extend(
+            await _collect_events(
+                translator,
+                Event(author="agent", partial=True, content=types.Content(role="model", parts=[part])),
+            )
+        )
+
+    # ADK 1.28.1 / 1.35.0 confirms o({}) ahead of s({"q": "a"}) on close.
+    confirmed = Event(
+        author="agent",
+        partial=False,
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(id="o", name="lookup", args={}),
+                    thought_signature=b"sig-o",
+                ),
+                types.Part(
+                    function_call=types.FunctionCall(id="s", name="lookup", args={"q": "a"}),
+                    thought_signature=b"sig-s",
+                ),
+            ],
+        ),
+    )
+    events.extend(await _collect_events(translator, confirmed))
+    replies = Event(
+        author="agent",
+        partial=False,
+        content=types.Content(
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(id="o", name="lookup", response={"which": "o"})
+                ),
+                types.Part(
+                    function_response=types.FunctionResponse(id="s", name="lookup", response={"which": "s"})
+                ),
+            ]
+        ),
+    )
+    events.extend(await _collect_events(translator, replies))
+
+    starts = [e for e in events if e.type == EventType.TOOL_CALL_START]
+    ends = [e for e in events if e.type == EventType.TOOL_CALL_END]
+    assert len(starts) == len(ends) == 2
+    stream_start_id, ordinary_start_id = starts[0].tool_call_id, starts[1].tool_call_id
+    assert ordinary_start_id == "o"
+    assert stream_start_id != "o"
+    s_payload = "".join(
+        e.delta for e in events if e.type == EventType.TOOL_CALL_ARGS and e.tool_call_id == stream_start_id
+    )
+    o_payload = "".join(
+        e.delta for e in events if e.type == EventType.TOOL_CALL_ARGS and e.tool_call_id == "o"
+    )
+    assert json.loads(s_payload) == {"q": "a"}
+    assert o_payload == ""
+    sigs = [e for e in events if e.type == EventType.REASONING_ENCRYPTED_VALUE]
+    results = [e for e in events if e.type == EventType.TOOL_CALL_RESULT]
+    assert [s.entity_id for s in sigs] == ["o", stream_start_id]
+    assert [(r.tool_call_id, json.loads(r.content)["which"]) for r in results] == [
+        ("o", "o"),
+        (stream_start_id, "s"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse_confirm", [False, True])
+async def test_overlapping_compatible_snapshots_reserve_unique_match(reverse_confirm):
+    """Augmenting-path matching reserves {q:'a'} for c1 even when c2={q:'a', detail:'d', extra:2} confirms first."""
+    from google.adk.events import Event
+    from google.genai import types
+
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    events = []
+    for fc_id, p_args in (
+        ("s1", [types.PartialArg(json_path="$.q", string_value="a", will_continue=False)]),
+        (
+            "s2",
+            [
+                types.PartialArg(json_path="$.q", string_value="a", will_continue=False),
+                types.PartialArg(json_path="$.detail", string_value="d", will_continue=False),
+            ],
+        ),
+    ):
+        ev = Event(
+            author="agent",
+            partial=True,
+            content=types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id=fc_id,
+                            name="lookup",
+                            will_continue=False,
+                            partial_args=p_args,
+                        )
+                    )
+                ],
+            ),
+        )
+        events.extend(await _collect_events(translator, ev))
+
+    c1_part = types.Part(
+        function_call=types.FunctionCall(id="c1", name="lookup", args={"q": "a", "extra": 1}),
+        thought_signature=b"sig-1",
+    )
+    c2_part = types.Part(
+        function_call=types.FunctionCall(
+            id="c2", name="lookup", args={"q": "a", "detail": "d", "extra": 2}
+        ),
+        thought_signature=b"sig-2",
+    )
+    confirm_parts = [c2_part, c1_part] if reverse_confirm else [c1_part, c2_part]
+    events.extend(
+        await _collect_events(
+            translator,
+            Event(
+                author="agent",
+                partial=False,
+                content=types.Content(role="model", parts=confirm_parts),
+            ),
+        )
+    )
+    events.extend(
+        await _collect_events(
+            translator,
+            Event(
+                author="agent",
+                partial=False,
+                content=types.Content(
+                    parts=[
+                        types.Part(
+                            function_response=types.FunctionResponse(
+                                id="c1", name="lookup", response={"which": 1}
+                            )
+                        ),
+                        types.Part(
+                            function_response=types.FunctionResponse(
+                                id="c2", name="lookup", response={"which": 2}
+                            )
+                        ),
+                    ]
+                ),
+            ),
+        )
+    )
+
+    starts = [e for e in events if e.type == EventType.TOOL_CALL_START]
+    ends = [e for e in events if e.type == EventType.TOOL_CALL_END]
+    assert len(starts) == len(ends) == 2
+    sigs = {
+        bytes(e.encrypted_value) if isinstance(e.encrypted_value, (bytes, bytearray)) else e.encrypted_value: e.entity_id
+        for e in events
+        if e.type == EventType.REASONING_ENCRYPTED_VALUE
+    }
+    assert len(sigs) == 2
+    sig_events = [e for e in events if e.type == EventType.REASONING_ENCRYPTED_VALUE]
+    expected_sig_targets = (
+        [starts[1].tool_call_id, starts[0].tool_call_id]
+        if reverse_confirm
+        else [starts[0].tool_call_id, starts[1].tool_call_id]
+    )
+    assert [e.entity_id for e in sig_events] == expected_sig_targets
+    results = [e for e in events if e.type == EventType.TOOL_CALL_RESULT]
+    assert [(r.tool_call_id, json.loads(r.content)["which"]) for r in results] == [
+        (starts[0].tool_call_id, 1),
+        (starts[1].tool_call_id, 2),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_streaming_fc_unmatched_entry_expires_with_originating_response():
     """A streamed call whose originating non-partial response omits confirmation cannot swallow a later response's call."""
     from google.adk.events import Event
@@ -1185,6 +1502,15 @@ async def test_streaming_fc_unmatched_entry_expires_with_originating_response():
             [("$['customer']['name']", "Bob")],
             {"customer": {"name": "Bob"}},
         ),
+        (
+            [("""$.customer["O'Brien"]""", "x"), ("$.ok", True)],
+            {"customer": {"O'Brien": "x"}, "ok": True},
+        ),
+        ([("$['']", "x")], {"": "x"}),
+        ([(r"$['O\'Reilly']", "x")], {"O'Reilly": "x"}),
+        ([(r"$['a\\b']", "x")], {"a\\b": "x"}),
+        ([(r"$['a\nb']", "x")], {"a\nb": "x"}),
+        ([(r'$["a\"b"]', "x")], {'a"b': "x"}),
     ],
 )
 async def test_streaming_fc_quoted_json_path_selectors(partial_args, expected):
@@ -1312,6 +1638,304 @@ async def test_streaming_fc_signed_part_remaps_thought_signature_and_result():
     assert sigs[0].subtype == "tool-call"
     assert sigs[0].entity_id == starts[0].tool_call_id
     assert results[0].tool_call_id == starts[0].tool_call_id
+
+
+@pytest.mark.asyncio
+async def test_changed_id_with_legacy_array_snapshot():
+    from google.adk.events import Event
+    from google.genai import types
+
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    stream = types.FunctionCall(
+        id="s",
+        name="lookup",
+        will_continue=False,
+        partial_args=[types.PartialArg(json_path="$.items[0].a", string_value="x")],
+    )
+    confirmed = types.FunctionCall(id="c", name="lookup", args={"items[0]": {"a": "x"}})
+    reply = types.FunctionResponse(id="c", name="lookup", response={"ok": True})
+    events = []
+    for partial, part in [
+        (True, types.Part(function_call=stream)),
+        (False, types.Part(function_call=confirmed, thought_signature=b"sig")),
+        (False, types.Part(function_response=reply)),
+    ]:
+        ev = Event(author="agent", partial=partial, content=types.Content(parts=[part]))
+        events.extend(await _collect_events(translator, ev))
+    assert _event_types(events) == [
+        "TOOL_CALL_START",
+        "TOOL_CALL_ARGS",
+        "TOOL_CALL_END",
+        "REASONING_ENCRYPTED_VALUE",
+        "TOOL_CALL_RESULT",
+    ]
+    start, args, end, sig, result = events
+    assert json.loads(args.delta) == {"items": [{"a": "x"}]}
+    assert start.tool_call_id == args.tool_call_id == end.tool_call_id
+    assert sig.entity_id == result.tool_call_id == start.tool_call_id
+
+
+@pytest.mark.asyncio
+async def test_legacy_array_snapshot_preserves_genuinely_quoted_bracket_keys():
+    """Canonical quoted key $['items[0]'].a takes priority over legacy $.items[0].a snapshot fallback."""
+    from google.adk.events import Event
+    from google.genai import types
+
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    events = []
+    for fc_id, path in (("s-arr", "$.items[0].a"), ("s-quoted", "$['items[0]'].a")):
+        ev = Event(
+            author="agent",
+            partial=True,
+            content=types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id=fc_id,
+                            name="lookup",
+                            will_continue=False,
+                            partial_args=[types.PartialArg(json_path=path, string_value="x")],
+                        )
+                    )
+                ],
+            ),
+        )
+        events.extend(await _collect_events(translator, ev))
+
+    confirmed = Event(
+        author="agent",
+        partial=False,
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        id="c-quoted", name="lookup", args={"items[0]": {"a": "x"}}
+                    )
+                ),
+                types.Part(
+                    function_call=types.FunctionCall(
+                        id="c-arr", name="lookup", args={"items": [{"a": "x"}]}
+                    )
+                ),
+            ],
+        ),
+    )
+    events.extend(await _collect_events(translator, confirmed))
+    replies = Event(
+        author="agent",
+        partial=False,
+        content=types.Content(
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id="c-arr", name="lookup", response={"kind": "arr"}
+                    )
+                ),
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id="c-quoted", name="lookup", response={"kind": "quoted"}
+                    )
+                ),
+            ]
+        ),
+    )
+    events.extend(await _collect_events(translator, replies))
+
+    starts = [e for e in events if e.type == EventType.TOOL_CALL_START]
+    assert len(starts) == 2
+    results = [e for e in events if e.type == EventType.TOOL_CALL_RESULT]
+    assert [(r.tool_call_id, json.loads(r.content)["kind"]) for r in results] == [
+        (starts[0].tool_call_id, "arr"),
+        (starts[1].tool_call_id, "quoted"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_parallel_branch_response_scoping_isolates_matching_and_expiry():
+    """Completed stream on branch A is neither claimed nor expired by branch B's calls or empty final event."""
+    from google.adk.events import Event
+    from google.genai import types
+
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    events = []
+    branch_a_stream = Event(
+        invocation_id="inv-1",
+        author="agent",
+        branch="A",
+        partial=True,
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        id="s",
+                        name="lookup",
+                        will_continue=False,
+                        partial_args=[types.PartialArg(json_path="$.q", string_value="a")],
+                    )
+                )
+            ],
+        ),
+    )
+    branch_b_confirmed = Event(
+        invocation_id="inv-1",
+        author="agent",
+        branch="B",
+        partial=False,
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(id="b", name="lookup", args={"q": "a"})
+                )
+            ],
+        ),
+    )
+    branch_b_empty_final = Event(
+        invocation_id="inv-1",
+        author="agent",
+        branch="B",
+        partial=False,
+        turn_complete=True,
+        content=types.Content(role="model", parts=[]),
+    )
+    branch_a_confirmed = Event(
+        invocation_id="inv-1",
+        author="agent",
+        branch="A",
+        partial=False,
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(id="s", name="lookup", args={"q": "a"}),
+                    thought_signature=b"sig-a",
+                )
+            ],
+        ),
+    )
+    branch_a_reply = Event(
+        invocation_id="inv-1",
+        author="agent",
+        branch="A",
+        partial=False,
+        content=types.Content(
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id="s", name="lookup", response={"branch": "A"}
+                    )
+                )
+            ]
+        ),
+    )
+
+    for ev in (
+        branch_a_stream,
+        branch_b_confirmed,
+        branch_b_empty_final,
+        branch_a_confirmed,
+        branch_a_reply,
+    ):
+        events.extend(await _collect_events(translator, ev))
+
+    starts = [e for e in events if e.type == EventType.TOOL_CALL_START]
+    assert len(starts) == 2
+    a_start_id, b_start_id = starts[0].tool_call_id, starts[1].tool_call_id
+    assert b_start_id == "b"
+    assert a_start_id != "b"
+    sigs = [e for e in events if e.type == EventType.REASONING_ENCRYPTED_VALUE]
+    results = [e for e in events if e.type == EventType.TOOL_CALL_RESULT]
+    assert len(sigs) == len(results) == 1
+    assert sigs[0].entity_id == results[0].tool_call_id == a_start_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inv_ids", [("inv-1", "inv-2"), ("", "")])
+async def test_unconfirmed_stream_expires_on_function_response_turn_complete(inv_ids):
+    """Skipping confirmation and ending the turn on a function_response expires the stream before the next invocation."""
+    from google.adk.events import Event
+    from google.genai import types
+
+    inv1, inv2 = inv_ids
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    turn1_events = []
+    stream_ev = Event(
+        invocation_id=inv1,
+        author="agent",
+        partial=True,
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        id="s",
+                        name="lookup",
+                        will_continue=False,
+                        partial_args=[types.PartialArg(json_path="$.q", string_value="a")],
+                    )
+                )
+            ],
+        ),
+    )
+    turn1_resp_only = Event(
+        invocation_id=inv1,
+        author="agent",
+        partial=False,
+        turn_complete=True,
+        content=types.Content(
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id="s", name="lookup", response={"turn": 1}
+                    )
+                )
+            ]
+        ),
+    )
+    turn1_events.extend(await _collect_events(translator, stream_ev))
+    turn1_events.extend(await _collect_events(translator, turn1_resp_only))
+    first_start_id = [e for e in turn1_events if e.type == EventType.TOOL_CALL_START][0].tool_call_id
+
+    turn2_events = []
+    later_call = Event(
+        invocation_id=inv2,
+        author="agent",
+        partial=False,
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(id="later", name="lookup", args={"q": "a"})
+                )
+            ],
+        ),
+    )
+    later_reply = Event(
+        invocation_id=inv2,
+        author="agent",
+        partial=False,
+        content=types.Content(
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id="later", name="lookup", response={"turn": 2}
+                    )
+                )
+            ]
+        ),
+    )
+    turn2_events.extend(await _collect_events(translator, later_call))
+    turn2_events.extend(await _collect_events(translator, later_reply))
+
+    turn2_starts = [e for e in turn2_events if e.type == EventType.TOOL_CALL_START]
+    turn2_results = [e for e in turn2_events if e.type == EventType.TOOL_CALL_RESULT]
+    assert len(turn2_starts) == len(turn2_results) == 1
+    assert turn2_starts[0].tool_call_id == "later"
+    assert turn2_results[0].tool_call_id == "later"
+    assert turn2_results[0].tool_call_id != first_start_id
 
 
 @pytest.mark.asyncio
