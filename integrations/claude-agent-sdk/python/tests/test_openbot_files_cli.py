@@ -493,7 +493,7 @@ async def test_the_bundled_cli_defers_send_file_over_an_ask_without_asking(tmp_p
                                                                           answer):
     # A frontend tool call is deferred by the adapter's hook; CLI 2.1.350 lets
     # that deferral outrank a host's "ask" and never calls can_use_tool, so no
-    # approval or refusal can happen before the call goes to the client.
+    # approval can happen before the call goes to the client: an upload is refused.
     asked: list = []
 
     async def can_use_tool(name, tool_input, context):
@@ -509,11 +509,16 @@ async def test_the_bundled_cli_defers_send_file_over_an_ask_without_asking(tmp_p
         extra["hooks"] = {"PreToolUse": [HookMatcher(matcher=SEND, hooks=[cast(Any, asks)])]}
     else:
         extra["settings"] = json.dumps(settings_hook(tmp_path, "ask"))
-    events, fake, _ = await run_once(tmp_path, monkeypatch, make_input, **extra)
+    events, fake, server = await run_once(tmp_path, monkeypatch, make_input, **extra)
     assert asked == []
-    assert pending(events) == [FIRST]
-    # With the settings hook send_file takes no path, so nothing is uploaded.
-    assert [body for _, body in fake.uploads] == ([b"# Report"] if asker == "sdk-hook" else [])
+    assert fake.requests == []
+    if asker == "sdk-hook":
+        assert offers_path(server)
+        assert not pending(events)
+        assert tool_results(server.model_requests[1])[FIRST].get("is_error")
+    else:
+        assert not offers_path(server)
+        assert pending(events) == [FIRST]
 
 
 # ── hooks from the frontmatter of skills, commands and subagents, which run beside the adapter's own too ──

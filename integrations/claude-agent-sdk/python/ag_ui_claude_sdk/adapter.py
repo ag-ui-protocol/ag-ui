@@ -1040,6 +1040,20 @@ class ClaudeAgentAdapter:
                                         and isinstance(answer['hookSpecificOutput'].get('updatedInput'), dict)), None)
                         if updated is not None:
                             upload_input = {**hook_input, 'tool_input': updated}
+                        # The CLI asks nobody about a call the adapter defers, so an
+                        # upload a host hook wants approved is refused. A replayed
+                        # call uploads nothing.
+                        if (file_sender is not None and file_sender.uploads(upload_input.get('tool_input'))
+                                and any(isinstance(answer.get('hookSpecificOutput'), dict)
+                                        and answer['hookSpecificOutput'].get('permissionDecision') == 'ask'
+                                        for answer in host_answers)):
+                            call_id = hook_input.get('tool_use_id') or tool_use_id
+                            pending = recovery.binding.pending if recovery.binding else None
+                            if not pending or pending.get('id') != call_id:
+                                reason = "This upload requires approval. Nothing was sent."
+                                if call_id:
+                                    file_sender.refuse(call_id, reason)
+                                return _denial(reason)
                     # A send_file whose file could not be sent is denied
                     # before it can be deferred (and saved) as pending.
                     refused = await self._send_file_refusal(file_sender, recovery, upload_input, tool_use_id=tool_use_id)

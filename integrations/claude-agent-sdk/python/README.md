@@ -274,10 +274,11 @@ sees it. A host hook that fails otherwise counts as no decision, as the CLI coun
 hook adds beside its decision (`systemMessage`, `additionalContext`) is passed on, and an
 `updatedInput` decides what is uploaded and what the client is sent. In a run that handles
 `send_file` calls this way, one that gives contents waits for those hooks too: they may stop it, or
-rewrite it to name a path. A host's
-`ask` (from a hook or a rule) does not stop the call: the bundled CLI (2.1.350) lets the
-deferral of a frontend tool call outrank an `ask` and never calls `can_use_tool` for it, so the
-call goes to the client, and a file it names by path is uploaded, without approval. The CLI's
+rewrite it to name a path. The bundled CLI (2.1.350) lets the deferral of a frontend tool call
+outrank an `ask` and never calls `can_use_tool` for it, so nobody is asked. A call that would
+upload a file is therefore refused, with nothing uploaded, when a host hook answers `ask`. A call
+that uploads nothing (one that gives contents, or a replayed one) still goes to the client, and an
+`ask` permission rule stops neither. The CLI's
 own hook timeout for the adapter's hook covers the host hooks it asks. A `send_file` call the CLI
 goes on from without asking the hook is refused, nothing uploaded.
 

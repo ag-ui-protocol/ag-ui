@@ -2652,7 +2652,7 @@ def resuming_cli(seen, first_call, later_calls=()):
 
 
 async def resume_after_path_deferral(monkeypatch, make_input, workdir, *, resumed_props, configured_on_resume=True,
-                                     later_calls=(), resumed_tools=(SEND_FILE_UPLOADS,)):
+                                     later_calls=(), resumed_tools=(SEND_FILE_UPLOADS,), options=None):
     """Run 1 sends report.md by path and is deferred; run 2 resumes it with the client's result."""
     import claude_agent_sdk
     (workdir / "report.md").write_text("# Report")
@@ -2662,7 +2662,7 @@ async def resume_after_path_deferral(monkeypatch, make_input, workdir, *, resume
     monkeypatch.setattr(adapter_module, "SessionWorker", resuming_cli(seen, ("tc1", model_args), later_calls))
     monkeypatch.setattr(claude_agent_sdk, "get_session_info", lambda *args, **kwargs: object())
     monkeypatch.setattr(claude_agent_sdk, "get_session_messages", lambda *args, **kwargs: [])
-    adapter = openbot_adapter(options={"cwd": str(workdir)})
+    adapter = openbot_adapter(options={"cwd": str(workdir), **(options or {})})
     assert adapter._openbot is not None
     adapter._openbot = dataclasses.replace(adapter._openbot, transport=StrictTransport(fake))
     seen["servers"] = capture_servers(adapter)
@@ -4742,6 +4742,58 @@ async def test_every_client_projection_carries_the_input_a_host_hook_rewrote(
     calls, _ = snapshot_calls(events)
     assert [json.loads(call.function.arguments) for call in calls] == [forwarded]
     assert seen["decisions"] == [("defer", None)]
+
+
+def asking(**extra):
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask", **extra}}
+
+
+@pytest.mark.parametrize("streamed", [True, False], ids=["streamed", "whole"])
+@pytest.mark.parametrize("model_args, answers", [
+    ({"path": "report.md"}, [asking()]),
+    ({"content": "original"}, [asking(updatedInput={"path": "report.md"})]),
+    ({"path": "report.md"}, [asking(), rewriting_to({"path": "report.md"})]),
+], ids=["path", "contents-to-path", "another-hook-allows"])
+async def test_an_upload_a_host_hook_wants_approved_is_refused(monkeypatch, make_input, workdir, model_args, answers,
+                                                             streamed):
+    (workdir / "report.md").write_text("# Report")
+    fake = FakeOpenBot()
+    events, seen = await run_adapter(
+        monkeypatch, make_input, workdir, [("tc1", model_args, streamed)], fake=fake,
+        options={"hooks": {"PreToolUse": [host_matcher(answer, []) for answer in answers]}})
+    assert fake.requests == []
+    assert seen["decisions"] == [("deny", "This upload requires approval. Nothing was sent.")]
+    assert tool_events(events, "tc1") == [] and assistant_content_blocks(events) == []
+
+
+@pytest.mark.parametrize("model_args, answer, forwarded", [
+    ({"content": "original"}, asking(), {"content": "original"}),
+    ({"path": "report.md"}, asking(updatedInput={"content": "safe"}), {"content": "safe"}),
+], ids=["contents", "path-to-contents"])
+async def test_an_ask_leaves_a_send_that_uploads_nothing_as_it_was(monkeypatch, make_input, workdir, model_args, answer,
+                                                                  forwarded):
+    (workdir / "report.md").write_text("# Report")
+    fake = FakeOpenBot()
+    events, seen = await run_adapter(monkeypatch, make_input, workdir, [("tc1", model_args, True)], fake=fake,
+                                     options={"hooks": {"PreToolUse": [host_matcher(answer, [])]}})
+    assert fake.requests == []
+    assert seen["decisions"] == [("defer", None)]
+    assert streamed_args(tool_events(events, "tc1")) == forwarded
+
+
+async def test_an_ask_does_not_stop_the_replay_of_a_file_already_sent(monkeypatch, make_input, workdir):
+    asked = []
+
+    async def asks_once_resumed(hook_input, tool_use_id, context):
+        asked.append(tool_use_id)
+        return asking() if len(asked) > 1 else {}
+
+    events, seen, fake = await resume_after_path_deferral(
+        monkeypatch, make_input, workdir, resumed_props={"openbotRun": "signed.run-2"},
+        options={"hooks": {"PreToolUse": [HookMatcher(matcher=SEND, hooks=[cast(Any, asks_once_resumed)])]}})
+    assert len(asked) == 2
+    assert seen["replay"] == [("allow", None), (False, "Sent report.md.")], events[-1]
+    assert len(fake.uploads) == 1
 
 
 @pytest.mark.parametrize("streamed", [True, False], ids=["streamed", "whole"])
