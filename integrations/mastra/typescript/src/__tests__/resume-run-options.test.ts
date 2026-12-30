@@ -5,7 +5,7 @@ import { MockMemory } from "@mastra/core/memory";
 import { MastraLanguageModelV2Mock } from "@mastra/core/test-utils/llm-mock";
 import { GENERATE_A2UI_TOOL_NAME } from "@ag-ui/a2ui-toolkit";
 import { MastraAgent } from "../mastra";
-import { makeInput, collectEvents } from "./helpers";
+import { makeInput, collectEvents, mastraWithPausedRun } from "./helpers";
 
 // ---------------------------------------------------------------------------
 // #2667: the resumed run has to be offered the same tools and run options as
@@ -94,6 +94,9 @@ function realLocalAgent() {
 
 function stubLocalResume(agent: Agent) {
   const calls: Array<{ resumeData: unknown; opts: any }> = [];
+  vi.spyOn(agent, "getMastraInstance").mockReturnValue(
+    mastraWithPausedRun() as any,
+  );
   vi.spyOn(agent, "resumeStream").mockImplementation((async (
     resumeData: any,
     opts: any,

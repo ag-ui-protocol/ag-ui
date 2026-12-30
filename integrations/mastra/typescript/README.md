@@ -91,8 +91,9 @@ to an `Interrupt` (`reason`, `toolCallId`, `responseSchema` parsed from
 `resumeSchema`, and `message` when the suspend payload has a string `message`);
 the Mastra payload (`toolName`, `suspendPayload`, `args`, `resumeSchema` and the
 snapshot-keying `runId`) lives under `metadata.mastra`. Its `id` is
-`` `${runId}::${toolCallId}` ``: a client only round-trips `interruptId` on
-resume, so the snapshot `runId` is encoded into the id and decoded back out.
+`` `${runId}::${toolCallId}` ``, with a unique `` `::${pauseId}` `` added for
+local agents: a client only round-trips `interruptId` on resume, so what the
+resume needs is encoded into the id. Send it back unchanged.
 
 A run reports at most one interrupt, because a resume can continue only one
 suspended call. Mastra runs suspendable and approval-gated tools one at a time,
@@ -100,10 +101,32 @@ so a later call pauses on the resumed run instead. If a stream still pauses a
 second call, the bridge logs a warning and leaves it out of the outcome.
 
 Resume with one `RunAgentInput.resume` entry for that id. A `resolved` entry
-passes its `payload` to Mastra's `resumeStream`; a `cancelled` entry declines
-the call and ends the run without resuming. This needs a client that reads the
+passes its `payload` to Mastra's `resumeStream`; a `cancelled` entry ends the
+run without resuming. This needs a client that reads the
 interrupt outcome and sends `RunAgentInput.resume`, such as CopilotKit
 `>= 1.76.0`.
+
+For local agents, an entry that doesn't match the pending interrupt of that
+thread and resource ends the run with `MASTRA_INTERRUPT_NOT_PENDING`. Requests
+for one thread should go to one server process at a time.
+
+For a suspended tool, a `cancelled` entry ends the run without resuming the
+tool. The pause stays in Mastra: while it is pending, a later `resolved` entry
+for the same interrupt id can still continue the tool. Cancelling a tool
+approval instead closes that approval.
+
+For a registered local agent, the bridge waits up to two seconds for the
+suspension to appear in storage. If none appears, for example because the call
+is already over, the cancellation finishes the run normally.
+
+Durable agents pause and resume the same way. They need a `@mastra/core` version
+whose durable agents support `closeOnSuspend` and `resumeStream()`; 1.91.0 does,
+1.47.0 does not.
+
+A local agent that isn't registered on a `Mastra` instance must pause and resume
+in the same process and on the same agent object, because its paused runs are
+kept in memory. Register it on an instance with shared storage to resume from
+another process.
 
 Remote interrupt and approval support requires an agent handle with a callable
 `resumeStream`. Older `@mastra/client-js` versions remain supported for ordinary
@@ -131,8 +154,8 @@ The bridge holds back that tool call and ends the run with an interrupt whose
 `reason` is `mastra:tool_approval`, with the call's `toolCallId`,
 `responseSchema` (Mastra's `{ approved: boolean }` schema), and `toolName`,
 `args` and the snapshot `runId` under `metadata.mastra`. Its `id` is
-`` `mastra-approval::${runId}::${toolCallId}` ``, and `metadata.mastra.type` is
-`mastra_tool_approval`.
+`mastra-approval::` followed by the id described above, and
+`metadata.mastra.type` is `mastra_tool_approval`.
 
 **Storage.** The paused call lives in Mastra's workflow snapshot until the user
 decides, and the resume run loads it from storage. Configure persistent storage
@@ -177,7 +200,7 @@ The bridge then completes the original call, keyed by the snapshot `runId` and `
 call Mastra's `approveToolCall` or `declineToolCall`, and remote agents call
 `resumeStream({ approved })`, which is what those calls do on the server. The
 resumed run streams the original call with its result: the tool's output when
-approved, or Mastra's decline message when declined, without running the tool.
+approved, or the decline reason when declined, without running the tool.
 
 ## How a run ends
 

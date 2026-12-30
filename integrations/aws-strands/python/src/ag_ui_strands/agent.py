@@ -18,6 +18,7 @@ import types
 import typing
 import uuid
 import weakref
+from collections import defaultdict, deque
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from importlib.metadata import version as distribution_version
@@ -2826,6 +2827,7 @@ def _build_strands_history(
     dropped_media: List[Dict[str, str]] | None = None,
     *,
     audio_input_supported: bool = False,
+    dropped_tool_call_ids: set[str] | None = None,
 ) -> List[Dict[str, Any]]:
     """Convert ``RunAgentInput.messages`` to Strands native ``Messages``.
 
@@ -2844,6 +2846,14 @@ def _build_strands_history(
     ``toolResult`` no ``toolUse`` in the replayed history answers is a history
     real providers reject, so replaying one turns a turn the continuation prompt
     could still have carried into a generic provider failure.
+
+    Open tool calls are left out as well: a call no later result answers.
+    Providers reject one, and Strands runs the calls of a conversation's last
+    message without calling the model, so a replayed one would run again. A tool
+    runs when the model asks for it in this run; a call parked on an interrupt
+    resumes from Strands' own state, not from here.
+    An assistant message that held nothing else goes with its calls. Pass
+    *dropped_tool_call_ids* and it is filled with the ids left out.
 
     A dropped result is also an answer this history no longer carries, so the
     caller has to know: pass *dropped_tool_result_ids* and it is filled with the
@@ -2876,7 +2886,26 @@ def _build_strands_history(
         out.append({"role": "user", "content": list(pending_tool_results)})
         pending_tool_results.clear()
 
-    for msg in input_messages or []:
+    # Which result answers which call: the first one after it, before the id is
+    # used again. Include the position within the message so the last of two
+    # calls with the same id wins even when both are in the same turn. Only
+    # the corresponding roles can supply calls and results: the input models
+    # also retain unknown fields on other messages.
+    unanswered: Dict[str, tuple[int, int]] = {}
+    answered_calls: set[tuple[int, int]] = set()
+    answer_indices: set[int] = set()
+    for index, msg in enumerate(input_messages or []):
+        role = getattr(msg, "role", None)
+        if role == "assistant":
+            for position, tc in enumerate(getattr(msg, "tool_calls", None) or []):
+                unanswered[tc.id] = (index, position)
+        elif role == "tool":
+            answered_id = getattr(msg, "tool_call_id", None)
+            if answered_id and answered_id in unanswered:
+                answered_calls.add(unanswered.pop(answered_id))
+                answer_indices.add(index)
+
+    for msg_index, msg in enumerate(input_messages or []):
         role = getattr(msg, "role", None)
         if role == "tool":
             tool_call_id = getattr(msg, "tool_call_id", "") or ""
@@ -2888,6 +2917,8 @@ def _build_strands_history(
                 )
                 if dropped_tool_result_ids is not None:
                     dropped_tool_result_ids.add(tool_call_id)
+                continue
+            if msg_index not in answer_indices:
                 continue
             pending_tool_results.append(
                 {
@@ -2947,7 +2978,16 @@ def _build_strands_history(
             if text:
                 blocks.append({"text": text})
             raw_tool_calls = getattr(msg, "tool_calls", None) or []
-            for tc in raw_tool_calls:
+            for position, tc in enumerate(raw_tool_calls):
+                if (msg_index, position) not in answered_calls:
+                    logger.warning(
+                        "History replay dropped a tool call no replayed tool result "
+                        "answers: tool_call_id=%s",
+                        tc.id,
+                    )
+                    if dropped_tool_call_ids is not None:
+                        dropped_tool_call_ids.add(tc.id)
+                    continue
                 fn = getattr(tc, "function", None)
                 if isinstance(fn, dict):
                     name = fn.get("name") or "unknown"
@@ -2968,9 +3008,10 @@ def _build_strands_history(
                         }
                     }
                 )
-                if tc.id:
-                    offered_tool_use_ids.add(tc.id)
+                offered_tool_use_ids.add(tc.id)
             if not blocks:
+                if raw_tool_calls:
+                    continue
                 blocks = [{"text": ""}]
             out.append({"role": "assistant", "content": blocks})
 
@@ -2981,11 +3022,9 @@ def _build_strands_history(
     return _normalize_tool_turns(out)
 
 
-def _is_tooluse_only_assistant(m):
-    return (
-        m.get("role") == "assistant"
-        and m.get("content")
-        and all("toolUse" in b for b in m["content"])
+def _is_tooluse_assistant(m):
+    return m.get("role") == "assistant" and any(
+        "toolUse" in b for b in m.get("content") or []
     )
 
 
@@ -2998,65 +3037,56 @@ def _is_toolresult_only_user(m):
 
 
 def _normalize_tool_turns(msgs):
-    """Merge same-turn toolUse into one assistant msg and their toolResults
-    into the immediately following user msg, dropping any messages wedged
-    between a toolUse turn and its toolResults so Bedrock accepts the history.
+    """Place each batch of calls next to its results, in call order.
 
-    Messages that legitimately *follow* a completed toolUse/toolResult pair are
-    preserved in place; only messages wedged *between* the toolUse turn and its
-    results are dropped.
+    The builder already removed open calls, orphan results and repeats. Index
+    the remaining results once so overlapping turns never rescan the history.
+    An id can be reused after its previous result, so consume answers in order.
     """
+    results = defaultdict(deque)
+    for index, msg in enumerate(msgs):
+        if _is_toolresult_only_user(msg):
+            for block in msg["content"]:
+                results[block["toolResult"]["toolUseId"]].append((index, block))
+
     out = []
+    last_result = -1
     i = 0
-    n = len(msgs)
-    while i < n:
-        m = msgs[i]
-        if not _is_tooluse_only_assistant(m):
-            out.append(m)
+    while i < len(msgs):
+        msg = msgs[i]
+        if not _is_tooluse_assistant(msg):
+            # Results travel with their calls. Keep intervening user messages
+            # in order, and omit assistant filler while a call was pending.
+            if not _is_toolresult_only_user(msg) and (
+                msg["role"] == "user" or i > last_result
+            ):
+                out.append(msg)
             i += 1
             continue
 
-        # Collect consecutive toolUse-only assistant messages into one.
-        merged_tooluse = list(m["content"])
-        j = i + 1
-        while j < n and _is_tooluse_only_assistant(msgs[j]):
-            merged_tooluse.extend(msgs[j]["content"])
-            j += 1
-        # Preserve first-seen order and de-duplicate ids: a repeated toolUseId
-        # must not later emit a duplicate toolResult (Bedrock rejects that).
-        tooluse_ids = []
-        seen_ids = set()
-        for b in merged_tooluse:
-            rid = b["toolUse"]["toolUseId"]
-            if rid not in seen_ids:
-                seen_ids.add(rid)
-                tooluse_ids.append(rid)
+        # Consecutive assistant messages issuing calls form one parallel turn.
+        text = []
+        calls = {}
+        while i < len(msgs) and _is_tooluse_assistant(msgs[i]):
+            for block in msgs[i]["content"]:
+                if "toolUse" in block:
+                    calls[block["toolUse"]["toolUseId"]] = block
+                else:
+                    text.append(block)
+            i += 1
 
-        # Scan forward for the matching toolResults. Anything that is not a
-        # matching result and appears *before* results are complete is "wedged"
-        # and dropped; once every result is collected, the remaining messages
-        # are left untouched to be processed in place by the outer loop.
-        results_by_id = {}
-        k = j
-        while k < n and len(results_by_id) < len(tooluse_ids):
-            mk = msgs[k]
-            if _is_toolresult_only_user(mk):
-                for b in mk["content"]:
-                    rid = b["toolResult"].get("toolUseId")
-                    if rid in seen_ids and rid not in results_by_id:
-                        results_by_id[rid] = b
-                    # non-matching / duplicate result blocks wedged in are dropped
-            # non-toolResult messages wedged before completion are dropped
-            k += 1
-
-        # Emit merged assistant(toolUse) + merged user(toolResult) adjacently.
-        out.append({"role": "assistant", "content": merged_tooluse})
-        ordered = [results_by_id[tid] for tid in tooluse_ids if tid in results_by_id]
-        if ordered:
-            out.append({"role": "user", "content": ordered})
-
-        # Continue with whatever legitimately follows, in place (no reordering).
-        i = k
+        uses = []
+        answers = []
+        for call_id, block in calls.items():
+            if results[call_id]:
+                index, answer = results[call_id].popleft()
+                last_result = max(last_result, index)
+                uses.append(block)
+                answers.append(answer)
+        if text or uses:
+            out.append({"role": "assistant", "content": text + uses})
+        if answers:
+            out.append({"role": "user", "content": answers})
     return out
 
 
@@ -6667,6 +6697,7 @@ class StrandsAgent:
                 )
             dropped_replay_result_ids: set[str] = set()
             dropped_replay_media: List[Dict[str, str]] = []
+            dropped_replay_call_ids: set[str] = set()
             if replay_history:
                 native_history = await asyncio.to_thread(
                     _build_strands_history,
@@ -6675,6 +6706,7 @@ class StrandsAgent:
                     dropped_replay_result_ids,
                     dropped_replay_media,
                     audio_input_supported=self.config.audio_input_supported,
+                    dropped_tool_call_ids=dropped_replay_call_ids,
                 )
                 if dropped_replay_media:
                     # Same event the user branch publishes for a message's
@@ -6690,6 +6722,28 @@ class StrandsAgent:
                             "delivered": _replayed_tool_media_count(native_history),
                         },
                     )
+                # Leaving an open call out can leave the model nothing to answer,
+                # unless a user turn is now last. Several models refuse a
+                # conversation that ends on the assistant, so the run finishes
+                # here without calling one.
+                if (
+                    not dropped_replay_result_ids
+                    and dropped_replay_call_ids
+                    and (not native_history or native_history[-1]["role"] == "assistant")
+                ):
+                    logger.warning(
+                        "The history has a tool call without a result and no "
+                        "user turn is left to answer; finishing the run without "
+                        "calling the model: thread_id=%s",
+                        input_data.thread_id,
+                    )
+                    yield RunFinishedEvent(
+                        type=EventType.RUN_FINISHED,
+                        thread_id=input_data.thread_id,
+                        run_id=input_data.run_id,
+                        outcome=RunFinishedSuccessOutcome(type="success"),
+                    )
+                    return
             if replay_history and dropped_replay_result_ids:
                 # The rebuilt history has no home for those results, so replaying
                 # it would hand the model a turn the client's answer is missing

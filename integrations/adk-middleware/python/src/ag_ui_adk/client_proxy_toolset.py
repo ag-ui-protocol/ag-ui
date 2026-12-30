@@ -16,6 +16,9 @@ from .config import PredictStateMapping
 
 logger = logging.getLogger(__name__)
 
+# ADK names its own calls to the client like this.
+_ADK_REQUEST_NAME_PREFIX = "adk_request_"
+
 
 class ClientProxyToolset(BaseToolset):
     """Dynamic toolset that creates proxy tools from AG-UI tool definitions.
@@ -35,7 +38,9 @@ class ClientProxyToolset(BaseToolset):
         """Initialize the client proxy toolset.
 
         Args:
-            ag_ui_tools: List of AG-UI tool definitions
+            ag_ui_tools: List of AG-UI tool definitions. A tool whose name, with or
+                without the prefix, starts with ``adk_request_`` is left out: ADK
+                uses these names for its own calls.
             event_queue: Queue to emit AG-UI events
             tool_filter: Filter to apply to tools.
             tool_name_prefix: The prefix to prepend to the names of the tools returned by the toolset.
@@ -43,7 +48,18 @@ class ClientProxyToolset(BaseToolset):
                 tools will emit PredictState CustomEvents before TOOL_CALL_START.
         """
         super().__init__(tool_filter=tool_filter, tool_name_prefix=tool_name_prefix)
-        self.ag_ui_tools = ag_ui_tools
+        self.ag_ui_tools = [
+            tool
+            for tool in ag_ui_tools
+            if not tool.name.startswith(_ADK_REQUEST_NAME_PREFIX)
+            and not f"{tool_name_prefix}_{tool.name}".startswith(_ADK_REQUEST_NAME_PREFIX)
+        ]
+        if len(self.ag_ui_tools) < len(ag_ui_tools):
+            logger.warning(
+                "Leaving out %d client tool(s): names starting with '%s' are used by ADK",
+                len(ag_ui_tools) - len(self.ag_ui_tools),
+                _ADK_REQUEST_NAME_PREFIX,
+            )
         self.event_queue = event_queue
         self.predict_state = list(predict_state) if predict_state else []
         # Tracking set for PredictState emissions - shared by all tools in this toolset
@@ -78,7 +94,7 @@ class ClientProxyToolset(BaseToolset):
         # partial (shared across this toolset's proxies for the run).
         self._lro_finalized_by_name: dict = {}
 
-        logger.info(f"Initialized ClientProxyToolset with {len(ag_ui_tools)} tools (all long-running)")
+        logger.info(f"Initialized ClientProxyToolset with {len(self.ag_ui_tools)} tools (all long-running)")
 
     async def get_tools(
         self,
