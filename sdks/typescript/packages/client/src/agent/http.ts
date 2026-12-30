@@ -1,5 +1,6 @@
 import { AbstractAgent, RunAgentResult } from "./agent";
 import { runHttpRequest } from "@/run/http-request";
+import { fetchWithoutRedirects } from "@/run/redirects";
 import { enforceOutgoingInput } from "@/enforce";
 import { HttpAgentConfig, HttpAgentFetchFn, RunAgentParameters } from "./types";
 import { RunAgentInput, BaseEvent } from "@ag-ui/core";
@@ -38,10 +39,20 @@ function sanitizeOutgoingInput(input: RunAgentInput): RunAgentInput {
   return changed ? { ...input, messages } : input;
 }
 
+/** Whether fetch itself rejected on a redirect, as `redirect: "error"` asks for. */
+function isRedirectRefusalError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const cause = (error as { cause?: unknown }).cause;
+  const pattern = /unexpected redirect|redirect mode/i;
+  return pattern.test(error.message) || (cause instanceof Error && pattern.test(cause.message));
+}
+
 export class HttpAgent extends AbstractAgent {
   public url: string;
   public headers: Record<string, string>;
   public fetch: HttpAgentFetchFn;
+  /** See HttpAgentConfig.fetchHonorsManualRedirect. */
+  public fetchHonorsManualRedirect: boolean;
   public abortController: AbortController = new AbortController();
 
   /**
@@ -60,6 +71,10 @@ export class HttpAgent extends AbstractAgent {
       },
       body: JSON.stringify(sanitizeOutgoingInput(input)),
       signal: this.abortController.signal,
+      // The run request carries the conversation and developer auth headers.
+      // run() enforces this through fetchWithoutRedirects. It is set here too
+      // for a subclass that passes this init to a fetch of its own.
+      redirect: "manual",
     };
   }
 
@@ -86,6 +101,8 @@ export class HttpAgent extends AbstractAgent {
     // "Illegal invocation" when not called with `window` as `this`. (Node's fetch
     // tolerates any receiver, so this only surfaces in the browser.)
     this.fetch = config.fetch ?? ((url, requestInit) => fetch(url, requestInit));
+    // Only a literal `true` opts in (see FetchWithoutRedirectsOptions).
+    this.fetchHonorsManualRedirect = config.fetchHonorsManualRedirect === true;
   }
 
   run(input: RunAgentInput): Observable<BaseEvent> {
@@ -96,12 +113,29 @@ export class HttpAgent extends AbstractAgent {
     // before requestInit, so a subclass overriding the request shape still
     // transmits enforced input. Unknown material is stripped with a warning;
     // a malformed known field fails the run before a byte leaves the process.
-    const httpEvents = runHttpRequest(() =>
-      this.fetch(
-        this.url,
-        this.requestInit(enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries })),
-      ),
-    );
+    // No redirect is followed: a 3xx fails the run, and on a runtime whose
+    // fetch follows redirects itself nothing is sent (see fetchWithoutRedirects).
+    const httpEvents = runHttpRequest(async () => {
+      try {
+        return await fetchWithoutRedirects(
+          (url: string, init: RequestInit) => this.fetch(url, init),
+          this.url,
+          this.requestInit(enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries })),
+          { fetchHonorsManualRedirect: this.fetchHonorsManualRedirect },
+        );
+      } catch (error) {
+        // A requestInit override or a configured fetch can still ask for
+        // redirect: "error". fetch then rejects by itself, in Node with a bare
+        // "fetch failed"; say what happened.
+        if (isRedirectRefusalError(error)) {
+          throw new Error(
+            "Refusing to follow redirect from agent endpoint. Configure the final URL directly.",
+            { cause: error },
+          );
+        }
+        throw error;
+      }
+    });
     return transformHttpEventStream(httpEvents, this.debugLogger);
   }
 
@@ -110,6 +144,7 @@ export class HttpAgent extends AbstractAgent {
     cloned.url = this.url;
     cloned.headers = structuredClone_(this.headers ?? {});
     cloned.fetch = this.fetch;
+    cloned.fetchHonorsManualRedirect = this.fetchHonorsManualRedirect;
 
     const newController = new AbortController();
     const originalSignal = this.abortController.signal as AbortSignal & { reason?: unknown };

@@ -1,6 +1,6 @@
 name: ag_ui
 description: Dart SDK for AG-UI protocol - standardizing agent-user interactions through event-based communication
-version: 0.3.0
+version: 0.4.0
 homepage: https://github.com/ag-ui-protocol/ag-ui
 repository: https://github.com/ag-ui-protocol/ag-ui/tree/main/sdks/community/dart
 issue_tracker: https://github.com/ag-ui-protocol/ag-ui/issues
@@ -14,10 +14,13 @@ topics:
   - streaming
 
 environment:
-  sdk: '>=3.3.0 <4.0.0'
+  sdk: '>=3.4.0 <4.0.0'
 
 dependencies:
-  http: ^1.1.0
+  # 1.3.0 is the first release whose browser client honours followRedirects = false (it uses fetch
+  # with redirect: 'error'). Earlier releases use XMLHttpRequest, which follows redirects anyway.
+  # http 1.3.0 requires Dart >=3.4.0.
+  http: ^1.3.0
   meta: ^1.16.0
 
 dev_dependencies:

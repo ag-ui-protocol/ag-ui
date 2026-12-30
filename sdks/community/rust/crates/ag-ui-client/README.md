@@ -35,4 +35,24 @@ async fn main() -> Result<(), Box<dyn Error>>{
 }
 ```
 
+`HttpAgent` does not follow redirects, so configure the final URL.
+
+## State patch limits
+
+`STATE_DELTA` patches from the server are applied within two limits. A patch
+that goes past either one is not applied, and the run fails with an
+`AgentError::Execution` whose message starts `Failed to apply state patch:`.
+
+- **Copy budget.** The `copy` operations of all the patches in a run may write
+  at most 1,000,000 JSON values and 16 MiB (16,777,216 bytes) of estimated
+  serialized size together. Each copy is charged before it is made, and a
+  number is charged the length of its JSON text, at least 8 bytes. The budget
+  starts over only when the client starts a run (`run_agent`), never on a
+  server event such as `RUN_STARTED`. The messages end with:
+  - `JSON Patch copy size budget exceeded` (size);
+  - `the copy would take the run past its copy budget of 1000000 JSON values` (values).
+- **Depth.** No operation may nest the state more than 128 levels deep (a
+  scalar is 0 levels, a container that holds only scalars is 1). The message
+  ends with `JSON Patch result exceeds the maximum JSON nesting depth of 128`.
+
 For more examples check the [examples folder](examples). 

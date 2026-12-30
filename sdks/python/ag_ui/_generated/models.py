@@ -1138,7 +1138,7 @@ class AssistantMessage(BaseMessage):
     """Extra information attached to this message."""
     content: Optional[str] = Field(default=None)
     """What the agent said, if it said anything."""
-    tool_calls: Optional[List[ToolCall]] = Field(default=None)
+    tool_calls: Optional[Annotated[List[ToolCall], Field(fail_fast=True)]] = Field(default=None)
     """The tool calls this turn made."""
 
 
@@ -1166,7 +1166,7 @@ class UserMessage(BaseMessage):
     """
     metadata: Optional[Metadata] = Field(default=None)
     """Extra information attached to this message."""
-    content: Union[str, List[ContentPart]]
+    content: Union[str, Annotated[List[ContentPart], Field(fail_fast=True)]]
     """
     What the person sent: either plain text, or an ordered list of parts for
     a multimodal message.
@@ -1191,7 +1191,7 @@ class ToolMessage(GeneratedBaseModel):
     Fixed. Declared here rather than inherited, because this message does
     not compose BaseMessage.
     """
-    content: Union[str, List[ContentPart]]
+    content: Union[str, Annotated[List[ContentPart], Field(fail_fast=True)]]
     """
     What the tool returned: either plain text, or an ordered list of parts.
     A tool returning structured data serialises it into text; media travel
@@ -1566,18 +1566,18 @@ class RunAgentInput(GeneratedBaseModel):
     """The run that spawned this one."""
     state: Optional[State] = Field(default=None)
     """The state the run starts from."""
-    messages: List[Message]
+    messages: Annotated[List[Message], Field(fail_fast=True)]
     """The conversation so far, in order."""
-    tools: Optional[List[Tool]] = Field(default=None)
+    tools: Optional[Annotated[List[Tool], Field(fail_fast=True)]] = Field(default=None)
     """The tools the agent may call. Absent means none."""
-    context: Optional[List[Context]] = Field(default=None)
+    context: Optional[Annotated[List[Context], Field(fail_fast=True)]] = Field(default=None)
     """Ambient information for the run. Absent means none."""
     forwarded_props: Optional[Any] = Field(default=None)
     """
     Application-specific values passed through to the agent untouched. Any
     JSON value.
     """
-    resume: Optional[List[ResumeEntry]] = Field(default=None)
+    resume: Optional[Annotated[List[ResumeEntry], Field(fail_fast=True)]] = Field(default=None)
     """
     Answers to the interrupts that ended a previous run, when this run
     continues from one.

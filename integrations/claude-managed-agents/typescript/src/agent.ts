@@ -35,6 +35,7 @@ import {
   BEST_EFFORT_SEND_TIMEOUT_MS,
   DEFAULT_TURN_TIMEOUT_MS,
 } from "./constants";
+import { createDefaultClient } from "./default-client";
 import { reportSwallowedFailure } from "./report";
 import { InMemorySessionStore } from "./sessions";
 import {
@@ -129,7 +130,7 @@ export class ManagedAgentsAgent extends AbstractAgent {
 
   constructor(private config: ManagedAgentsAgentConfig) {
     super(config);
-    this.client = config.client ?? new Anthropic();
+    this.client = config.client ?? createDefaultClient();
     this.store = config.sessionStore ?? new InMemorySessionStore();
     this.backendTools = new Map(
       (config.backendTools ?? []).map((tool) => [

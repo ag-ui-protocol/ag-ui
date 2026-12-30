@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.0.51 — 2026-12-21
+
+- The client `LangGraphAgent` builds follows no redirect. Every request to the deployment, including streaming runs, stream reconnects, run status checks and `client.threads.stream()`, is sent with `redirect: "manual"`, and a redirect response fails the call, or the stream it belongs to, without a retry, with an error such as `Refused a 307 redirect from <origin>: redirects are not followed; configure the final URL instead`. Configure `deploymentUrl` with its final URL.
+- Sends no request to the deployment on a runtime whose fetch follows redirects itself (React Native, or the whatwg-fetch polyfill); such a fetch would re-send the API key, the other headers and the run input to a redirect target. To send from such a runtime, install a global fetch that does not follow redirects and set `fetchHonorsManualRedirect: true` in `LangGraphAgentConfig`. Only a literal `true` opts in: `"true"`, `1` or any other value keeps the refusal.
+- A client passed as `config.client` is used as it is. Refusing redirects is up to that client. The same holds for a `fetch` or a transport object passed to `client.threads.stream()`.
+- The redirect checks use `fetchWithoutRedirects` from `@ag-ui/client`, the same check `HttpAgent` uses, so the `@ag-ui/client` peer dependency is now `>=1.0.7`.
+
+### Breaking changes
+
+- A deployment reached through a redirect (http to https, a trailing slash, a moved path) no longer works. Configure its final URL.
+- On React Native or the whatwg-fetch polyfill, `LangGraphAgent` sends nothing unless `fetchHonorsManualRedirect: true` is set.
+- `@ag-ui/client` 1.0.7 or later is required.
+
+## 0.0.50 — 2026-12-19
+
+- Confirmed stops close open text, tool-call, and reasoning spans. Check `RUN_FINISHED.outcome?.type === "cancelled"` before treating a run as successful, including stops from another run on the thread.
+- An explicit server success takes precedence over a late cancellation. A newly reached graph interrupt still uses the configured interrupt handling.
+- Streams cut short with open spans and no confirmed stop now emit `RUN_ERROR`. Server errors and timeouts also emit `RUN_ERROR`.
+- The default `streamMode` omits `"updates"` chunks, which the adapter already discarded. Custom integrations can still request them explicitly via `forwardedProps.streamMode`.
+- Added a 5-second cap on waiting for a cancel response after the stream ends; previously a run could hang 15-30 seconds or indefinitely.
+- Detached runs now stop once their cancel response arrives, so they no longer emit RUN_ERROR/RUN_FINISHED to the next run's subscriber.
+- A graph-returned AIMessage with no streaming now has its text message properly ended, avoiding "Cannot send 'RUN_FINISHED' while text messages are still active".
+- OpenAI reasoning item summary parts now stream as one continued message rather than separate messages.
+- STATE_SNAPSHOT now emitted when values change within a node, measured from the last snapshot sent.
+- When a whole reply arrives without an end event, the adapter checks the server run and selects its checkpoint. Unverified completion produces `RUN_ERROR`.
+- Fixed reasoning at index 0 never closing, recursion in getCheckpointByMessage, dropped usage data, duplicated reasoning blocks, and non-string error handling.
+- Preserve all message text blocks and join visible text blocks in the tuple fallback.
+
+### Breaking changes
+
+None.
+
+## 0.0.49 — 2026-12-14
+
+- Fixed an issue where interrupted streams could cause incomplete responses to appear finished. The adapter now automatically reconnects to active runs and resumes from the last received event.
+- Raised the minimum versions of `@langchain/langgraph-sdk` to `1.12.10` and `@langchain/core` to `1.3.2`.
+
+### Breaking changes
+
+None.
+
 ## 0.0.48 — 2026-12-08
 
 - Adapter now declares `identity.type`, so hosts can detect the LangGraph framework via `getCapabilities()`.

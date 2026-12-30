@@ -10,6 +10,7 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import type { RunAgentInput, RunFinishedOutcome } from "@ag-ui/core";
 import {
+  NATIVE_CLI_VERSION,
   NativeHistory,
   type NativeCall,
   type NativeResult,
@@ -684,9 +685,11 @@ export class NativeChildRecovery {
         if (
           message.type === "system" &&
           message.subtype === "init" &&
-          message.claude_code_version !== "2.1.306"
+          message.claude_code_version !== NATIVE_CLI_VERSION
         )
-          throw new Error("Native child recovery requires CLI 2.1.306");
+          throw new Error(
+            `Native child recovery requires CLI ${NATIVE_CLI_VERSION}`,
+          );
         if (
           !this.bridge ||
           ("parent_tool_use_id" in message && message.parent_tool_use_id)

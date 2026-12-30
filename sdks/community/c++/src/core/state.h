@@ -40,6 +40,12 @@ public:
     void setState(const nlohmann::json& state);
     void applyPatch(const nlohmann::json& patch);
     void applyPatchOp(const JsonPatchOp& op);
+    /**
+     * @brief The value at JSON Pointer @p path, resolved by the same rules as
+     *        the patch operations, or nullptr when the path does not exist.
+     * @throws AgentError for a malformed array index, as applyPatchOp does.
+     */
+    const nlohmann::json* valueAtPath(const std::string& path) const;
     bool validateState() const;
     nlohmann::json createSnapshot() const;
     void restoreFromSnapshot(const nlohmann::json& snapshot);
@@ -56,8 +62,10 @@ private:
     size_t m_maxHistorySize;
 
     void addToHistory(const nlohmann::json& state);
-    void applyAdd(const std::string& path, const nlohmann::json& value);
-    void applyRemove(const std::string& path);
+    // Takes @p value by copy, made before it walks @p path, and moves it into place.
+    void applyAdd(const std::string& path, nlohmann::json value);
+    // Returns the removed value, moved out of the document rather than copied.
+    nlohmann::json applyRemove(const std::string& path);
     void applyReplace(const std::string& path, const nlohmann::json& value);
     void applyMove(const std::string& from, const std::string& path);
     void applyCopy(const std::string& from, const std::string& path);
