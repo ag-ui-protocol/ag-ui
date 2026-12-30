@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.1 — 2026-12-21
+
+- Maintenance release; no consumer-facing changes. Released together with the hardening in `kotlin-client` 0.5.1.
+
+### Breaking changes
+
+None.
+
 ## 0.5.0 — 2026-11-05
 
 - Aligned the SDK with AG-UI 1.0, including strict event/input decoding and state patch structural checks.

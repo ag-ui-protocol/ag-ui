@@ -163,7 +163,7 @@ AG-UI is adopted by Google, Microsoft, Amazon, and Oracle, and built into most a
 </table>
 
 **Protocols:** [A2A](https://docs.copilotkit.ai/a2a-protocol) · [MCP](middlewares/mcp-middleware) · [MCP Apps](https://docs.copilotkit.ai/generative-ui-specs/mcp-apps) · [A2UI](middlewares/a2ui-middleware)\
-**Clients:** [CopilotKit](https://github.com/CopilotKit/CopilotKit) (React, Angular, Vue, React Native) · [Slack & Teams](https://github.com/CopilotKit/channels-sdk) · [Terminal](https://docs.ag-ui.com/quickstart/clients) · [OpenBot](https://open.bot/builders)
+**Clients:** [CopilotKit](https://github.com/CopilotKit/CopilotKit) (React, Angular, Vue, React Native) · [Slack & Teams](https://github.com/CopilotKit/channels-sdk) · [Terminal](https://docs.ag-ui.com/quickstart/clients) · [OpenBot](https://open.bot/builders?utm_source=ag-ui-readme&utm_medium=referral&utm_campaign=openbot&utm_content=readme-clients)
 
 Don't see your framework? [Build an integration →](https://docs.ag-ui.com/quickstart/introduction)
 

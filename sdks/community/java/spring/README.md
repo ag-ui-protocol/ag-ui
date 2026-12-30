@@ -16,18 +16,18 @@ The integration is split into two independently-released **sub-reactors**, one p
 framework line. A thin top-level aggregator (`pom.xml`) builds and tests both in one
 pass (`mvn verify`) but is not itself published.
 
-- [`spring-boot/`](spring-boot) — the **Spring Boot server** line (`ag-ui-spring-boot-parent`, tracks Spring Boot `4.1.x`).
+- [`spring-boot/`](spring-boot) — the **Spring Boot server** line (`ag-ui-spring-boot-parent`, tracks Spring Boot `4.2.x`).
 - [`spring-ai/`](spring-ai) — the **Spring AI** line (`ag-ui-spring-ai-parent`, tracks Spring AI `2.x`); its Boot starters depend on the server line.
 
 ## Modules
 
 | Module | Artifact | Version line | Description |
 |--------|----------|--------------|-------------|
-| [`spring-boot/spring-server-core`](spring-boot/spring-server-core) | `ag-ui-spring-server-core` | tracks **Spring Boot** (`4.1.x`) | Framework-agnostic code shared by both servers: the Jackson-backed `Serializer` (configured for the AG-UI sealed hierarchies) and `AgentNotFoundException`. No Spring dependency. |
-| [`spring-boot/spring-webflux-server`](spring-boot/spring-webflux-server) | `ag-ui-spring-webflux-server` | tracks **Spring Boot** (`4.1.x`) | A reactive **Spring WebFlux** endpoint that streams an `Agent`'s events as Server-Sent Events, plus Spring Boot auto-configuration. Uses the shared serializer from `spring-server-core`. |
-| [`spring-boot/spring-webmvc-server`](spring-boot/spring-webmvc-server) | `ag-ui-spring-webmvc-server` | tracks **Spring Boot** (`4.1.x`) | The Servlet (**Spring WebMVC**) equivalent, streaming an `Agent`'s events via an `SseEmitter`. Same routing and shared serializer — pick this if your app is Servlet-based rather than reactive. |
-| [`spring-boot/spring-webflux-boot-starter`](spring-boot/spring-webflux-boot-starter) | `ag-ui-spring-webflux-boot-starter` | tracks **Spring Boot** (`4.1.x`) | Drop-in starter over `spring-webflux-server`: add it and define one `Agent` bean to get a working reactive `/agent` endpoint. |
-| [`spring-boot/spring-webmvc-boot-starter`](spring-boot/spring-webmvc-boot-starter) | `ag-ui-spring-webmvc-boot-starter` | tracks **Spring Boot** (`4.1.x`) | Drop-in starter over `spring-webmvc-server`: the Servlet equivalent of the WebFlux starter. |
+| [`spring-boot/spring-server-core`](spring-boot/spring-server-core) | `ag-ui-spring-server-core` | tracks **Spring Boot** (`4.2.x`) | Framework-agnostic code shared by both servers: the Jackson-backed `Serializer` (configured for the AG-UI sealed hierarchies) and `AgentNotFoundException`. No Spring dependency. |
+| [`spring-boot/spring-webflux-server`](spring-boot/spring-webflux-server) | `ag-ui-spring-webflux-server` | tracks **Spring Boot** (`4.2.x`) | A reactive **Spring WebFlux** endpoint that streams an `Agent`'s events as Server-Sent Events, plus Spring Boot auto-configuration. Uses the shared serializer from `spring-server-core`. |
+| [`spring-boot/spring-webmvc-server`](spring-boot/spring-webmvc-server) | `ag-ui-spring-webmvc-server` | tracks **Spring Boot** (`4.2.x`) | The Servlet (**Spring WebMVC**) equivalent, streaming an `Agent`'s events via an `SseEmitter`. Same routing and shared serializer — pick this if your app is Servlet-based rather than reactive. |
+| [`spring-boot/spring-webflux-boot-starter`](spring-boot/spring-webflux-boot-starter) | `ag-ui-spring-webflux-boot-starter` | tracks **Spring Boot** (`4.2.x`) | Drop-in starter over `spring-webflux-server`: add it and define one `Agent` bean to get a working reactive `/agent` endpoint. |
+| [`spring-boot/spring-webmvc-boot-starter`](spring-boot/spring-webmvc-boot-starter) | `ag-ui-spring-webmvc-boot-starter` | tracks **Spring Boot** (`4.2.x`) | Drop-in starter over `spring-webmvc-server`: the Servlet equivalent of the WebFlux starter. |
 | [`spring-ai/spring-ai`](spring-ai/spring-ai) | `ag-ui-spring-ai` | tracks **Spring AI** (`2.x`) | Adapts a Spring AI `ChatClient` into an AG-UI `Agent`, translating its streamed response into the AG-UI event lifecycle. |
 | [`spring-ai/spring-ai-spring-boot-starter`](spring-ai/spring-ai-spring-boot-starter) | `ag-ui-spring-ai-spring-boot-starter` | tracks **Spring AI** (`2.x`) | Zero-code starter (**reactive / WebFlux**): auto-registers a `SpringAiAgent` from the auto-configured `ChatClient.Builder` and exposes it at `/agent`. |
 | [`spring-ai/spring-ai-webmvc-boot-starter`](spring-ai/spring-ai-webmvc-boot-starter) | `ag-ui-spring-ai-webmvc-boot-starter` | tracks **Spring AI** (`2.x`) | The **Servlet / WebMVC** equivalent zero-code Spring AI starter: same auto-registration, served over an `SseEmitter`-backed `/agent`. |
@@ -63,7 +63,7 @@ Central Portal rejects SNAPSHOT dependencies.
 ## Requirements
 
 - **Java 17+**
-- **Spring Boot 4.1.x** / **Spring AI 2.x**
+- **Spring Boot 4.2.x** (Spring Framework 7.1) / **Spring AI 2.1.x**
 - The `ag-ui` artifacts (`com.ag-ui.community:java-core`, `:java-server`) — resolved from
   Maven Central (currently `0.1.1`; see `ag-ui.version` in each sub-reactor POM).
 

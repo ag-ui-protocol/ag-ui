@@ -12,7 +12,7 @@ import { ADKJSProtocolError } from "./errors";
 import { errorMessage, isRecord } from "./value-utils";
 
 type RunnerRunParams = Parameters<Runner["runAsync"]>[0];
-export type AdkContent = RunnerRunParams["newMessage"];
+export type AdkContent = NonNullable<RunnerRunParams["newMessage"]>;
 type AdkPart = NonNullable<AdkContent["parts"]>[number];
 
 interface ConvertedMessage {

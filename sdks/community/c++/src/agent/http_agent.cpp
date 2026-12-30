@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 #include <set>
 
+#include "core/json_depth.h"
 #include "core/logger.h"
 #include "core/subscriber.h"
 #include "core/uuid.h"
@@ -44,6 +45,11 @@ HttpAgent::Builder& HttpAgent::Builder::withInitialMessages(const std::vector<Me
 }
 
 HttpAgent::Builder& HttpAgent::Builder::withInitialState(const nlohmann::json& state) {
+    // Copying a document recurses once per level, so the depth is checked
+    // before the builder keeps a copy. The configured limit may still change
+    // (withMaxJsonDepth), so this checks the hard cap; build() checks the
+    // configured limit.
+    validateSuppliedStateDepth(state, kMaxAllowedJsonDepth, "withInitialState()");
     m_initialState = state;
     return *this;
 }
@@ -58,8 +64,27 @@ std::unique_ptr<HttpAgent> HttpAgent::Builder::build() {
         m_headers["Content-Type"] = "application/json";
     }
 
-    return std::make_unique<HttpAgent>(ConstructorAccess{}, m_url, m_headers, m_agentId,
-                                        m_initialMessages, m_initialState, m_timeout);
+    if (m_maxJsonDepth == 0) {
+        throw AgentError(ErrorType::Validation, ErrorCode::ValidationError,
+                         "Maximum JSON nesting depth must be greater than zero");
+    }
+    if (m_maxJsonDepth > kMaxAllowedJsonDepth) {
+        throw AgentError(ErrorType::Validation, ErrorCode::ValidationError,
+                         "Maximum JSON nesting depth must be at most " + std::to_string(kMaxAllowedJsonDepth) +
+                             ", got " + std::to_string(m_maxJsonDepth));
+    }
+    validateSuppliedStateDepth(m_initialState, m_maxJsonDepth, "withInitialState()");
+
+    auto agent = std::make_unique<HttpAgent>(ConstructorAccess{}, m_url, m_headers, m_agentId,
+                                             m_initialMessages, m_initialState, m_timeout);
+    agent->m_maxJsonDepth = m_maxJsonDepth;
+    agent->m_eventHandler->setMaxJsonDepth(m_maxJsonDepth);
+    return agent;
+}
+
+HttpAgent::Builder& HttpAgent::Builder::withMaxJsonDepth(size_t depth) {
+    m_maxJsonDepth = depth;
+    return *this;
 }
 
 HttpAgent::Builder HttpAgent::builder() {
@@ -120,9 +145,12 @@ void HttpAgent::setMessages(const std::vector<Message>& messages) {
 }
 
 void HttpAgent::setState(const nlohmann::json& state) {
+    // Checked before the mutation copies the state: the copy itself recurses
+    // once per level. applyMutation checks the same limit again.
+    validateSuppliedStateDepth(state, m_maxJsonDepth, "setState()");
     AgentStateMutation mutation;
     mutation.withState(state);
-    m_eventHandler->applyMutation(mutation);
+    m_eventHandler->applyMutation(mutation, "setState()");
 
     Logger::info("State updated");
 }
@@ -171,6 +199,23 @@ void HttpAgent::cancelRun() {
 void HttpAgent::runAgent(const RunAgentParams& params, AgentSuccessCallback onSuccess, AgentErrorCallback onError) {
     Logger::info("Starting agent run");
 
+    // Checked before the state is copied into the run input: the copy itself
+    // recurses once per level. A rejected run sends no request, but its
+    // per-run subscribers still see it fail, as with any other failed run.
+    try {
+        validateSuppliedStateDepth(params.state, m_maxJsonDepth, "RunAgentParams.state");
+    } catch (const AgentError& e) {
+        Logger::errorf("Rejected run state: ", e.what());
+        addPerRunSubscribers(params.subscribers);
+        m_eventHandler->notifyRunFailed(e);
+        m_eventHandler->notifyRunFinalized();
+        cleanupPerRunSubscribers();
+        if (onError) {
+            invokeErrorCallback(onError, e.fullMessage());
+        }
+        return;
+    }
+
     m_runErrorOccurred = false;
     m_runErrorMessage.clear();
     m_runError.reset();
@@ -190,6 +235,11 @@ void HttpAgent::runAgent(const RunAgentParams& params, AgentSuccessCallback onSu
 
     // Clear streaming buffers so stale data from any previous run cannot leak into this one
     m_eventHandler->clearBuffers();
+
+    // A run gets a new copy budget (kMaxCopiedJsonNodesPerRun and kMaxCopyBytes).
+    // Only the client starts one: RUN_STARTED comes from the server, which can
+    // send it at will.
+    m_eventHandler->resetCopyBudget();
 
     // Build RunAgentInput with current messages and state
     RunAgentInput input;
@@ -239,11 +289,7 @@ void HttpAgent::runAgent(const RunAgentParams& params, AgentSuccessCallback onSu
     m_currentRunKey = input.runId;
 
     // Add per-run subscribers to EventHandler (tracked for cleanup after run)
-    m_perRunSubscribers = params.subscribers;
-    for (auto& subscriber : m_perRunSubscribers) {
-        m_eventHandler->addSubscriber(subscriber);
-    }
-    Logger::debugf("Per-run subscribers added: ", m_perRunSubscribers.size());
+    addPerRunSubscribers(params.subscribers);
 
     // Wrapped so serialisation exceptions still clean up subscribers and invoke onError.
     try {
@@ -298,6 +344,14 @@ void HttpAgent::runAgent(const RunAgentParams& params, AgentSuccessCallback onSu
     }
 }
 
+void HttpAgent::addPerRunSubscribers(const std::vector<std::shared_ptr<IAgentSubscriber>>& subscribers) {
+    m_perRunSubscribers = subscribers;
+    for (auto& subscriber : m_perRunSubscribers) {
+        m_eventHandler->addSubscriber(subscriber);
+    }
+    Logger::debugf("Per-run subscribers added: ", m_perRunSubscribers.size());
+}
+
 void HttpAgent::cleanupPerRunSubscribers() {
     for (auto& subscriber : m_perRunSubscribers) {
         m_eventHandler->removeSubscriber(subscriber);
@@ -344,7 +398,7 @@ bool HttpAgent::processSingleEvent(std::unique_ptr<Event> event, MiddlewareConte
 
     AgentStateMutation mutation = m_eventHandler->handleEvent(std::move(event));
     if (mutation.hasChanges()) {
-        m_eventHandler->applyMutation(mutation);
+        m_eventHandler->applyMutation(mutation, "a subscriber mutation");
         middlewareContext.currentMessages = &m_eventHandler->messages();
         middlewareContext.currentState = &m_eventHandler->state();
     }
@@ -384,12 +438,41 @@ bool HttpAgent::processSingleEvent(std::unique_ptr<Event> event, MiddlewareConte
 std::unique_ptr<Event> HttpAgent::parseSseEventData(const std::string& eventData) {
     // Parse raw SSE data. Any malformed JSON inside a `data:` payload is a
     // protocol error and must terminate the run instead of being skipped.
+    //
+    // Nesting depth is bounded while parsing: later stages (copies, patching,
+    // serialization) walk the document recursively, so a payload nested
+    // without limit would exhaust the stack. That bound is fixed
+    // (kEventPayloadDepthLimit). The configured depth limit applies to the
+    // state and activity content that events carry, and the EventHandler
+    // checks it there, so it never rejects an event for the data around them.
+    //
+    // Unknown event types (e.g. from a newer server) are skipped with a
+    // warning to preserve forward-compatibility. Once the type is known, any
+    // parse or validation error is fatal and must propagate.
+    const auto isUnknownEventType = [](const std::string& typeStr, const char* context) {
+        try {
+            (void)EventParser::parseEventType(typeStr);
+            return false;
+        } catch (const AgentError& e) {
+            Logger::warningf(context, e.what());
+            return true;
+        }
+    };
+
     nlohmann::json eventJson;
     try {
-        eventJson = nlohmann::json::parse(eventData);
+        eventJson = parseJsonWithDepthLimit(eventData, kEventPayloadDepthLimit, "SSE event payload");
     } catch (const nlohmann::json::parse_error& e) {
         throw AGUI_ERROR(parse, ErrorCode::ParseJsonError,
                          std::string("Malformed SSE event payload: ") + e.what());
+    } catch (const AgentError&) {
+        // Too deep to build. A well-formed event of an unknown type is still
+        // skipped; read its top-level type without building the document.
+        const std::optional<std::string> typeStr = topLevelStringMember(eventData, "type");
+        if (typeStr && isUnknownEventType(*typeStr, "skip unknown event type nested past depth limit: ")) {
+            return nullptr;
+        }
+        throw;
     }
 
     if (!eventJson.contains("type") || !eventJson["type"].is_string()) {
@@ -399,13 +482,7 @@ std::unique_ptr<Event> HttpAgent::parseSseEventData(const std::string& eventData
 
     const std::string typeStr = eventJson["type"].get<std::string>();
 
-    // Unknown event types (e.g. from a newer server) are skipped with a
-    // warning to preserve forward-compatibility. Once the type is known, any
-    // parse or validation error is fatal and must propagate.
-    try {
-        (void)EventParser::parseEventType(typeStr);
-    } catch (const AgentError& e) {
-        Logger::warningf("skip unknown event type: ", e.what());
+    if (isUnknownEventType(typeStr, "skip unknown event type: ")) {
         return nullptr;
     }
 

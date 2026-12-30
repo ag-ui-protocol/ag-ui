@@ -13,6 +13,11 @@ private val logger = Logger.withTag("StateManager")
  * event pipeline, so a failed delta leaves the previous state in place.
  * Provides reactive state management with StateFlow and handles both
  * full state snapshots and incremental JSON Patch deltas.
+ *
+ * The copy operations of all the deltas a StateManager applies may write 1,000,000 values and 16 MiB
+ * of estimated serialized size together; a delta whose copies go past either limit is rejected, and
+ * every later copy is refused too. A StateManager sees only server events, so it cannot
+ * tell where a client run starts: a new StateManager starts a new budget.
  * 
  * @property handler Optional callback handler for state change notifications
  * @param initialState The initial state as a JsonElement (defaults to empty JsonObject)
@@ -23,6 +28,7 @@ class StateManager(
 ) {
     private val _currentState = MutableStateFlow(initialState)
     val currentState: StateFlow<JsonElement> = _currentState.asStateFlow()
+    private val copyBudget = JsonPatchCopyBudget()
 
     /**
      * Processes AG-UI events and updates state.
@@ -51,7 +57,7 @@ class StateManager(
         try {
             // Unlike the event pipeline, unknown operations are not filtered out here: they make
             // applyStateDelta reject the whole delta.
-            val newState = applyStateDelta(delta, currentState.value)
+            val newState = applyStateDelta(delta, currentState.value, copyBudget)
 
             _currentState.value = newState
             handler?.onStateDelta(delta)

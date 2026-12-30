@@ -26,6 +26,9 @@ import { assertTableKeys } from "./tables";
 /** The one enum emitted as a Python Enum rather than a Literal alias. */
 const PY_ENUM = "EventType";
 
+/** The root of what a client sends; see runInputDefinitions. */
+const RUN_INPUT = "RunAgentInput";
+
 const PYTHON_KEYWORDS = new Set([
   "False",
   "None",
@@ -114,8 +117,28 @@ function docstring(description: string, indent: string): string {
   ].join("\n");
 }
 
+/**
+ * Every definition a RunAgentInput is made of. A server validates these from
+ * a client's request, so their lists stop at the first invalid item instead
+ * of reporting one error per item.
+ */
+function runInputDefinitions(model: ProtocolModel): Set<string> {
+  const byName = new Map(
+    model.definitions.map((definition) => [definition.name, definition]),
+  );
+  const reached = new Set<string>();
+  const visit = (name: string): void => {
+    const definition = byName.get(name);
+    if (definition === undefined || reached.has(name)) return;
+    reached.add(name);
+    referencesOf(definition).forEach(visit);
+  };
+  visit(RUN_INPUT);
+  return reached;
+}
+
 /** Renders a TypeExpr as a Python annotation. */
-function pyType(type: TypeExpr): string {
+function pyType(type: TypeExpr, failFast: boolean): string {
   switch (type.kind) {
     case "string":
       return "str";
@@ -144,12 +167,16 @@ function pyType(type: TypeExpr): string {
       // else carries them: Field(...) on the property constrains the LIST, so
       // a minimum on an integer item would simply be gone. zodType keeps them
       // by recursing; this is the pydantic spelling of the same thing.
-      const items = pyType(type.items);
+      const items = pyType(type.items, failFast);
       const args = constraintArguments(type.items);
-      return `List[${args.length > 0 ? `Annotated[${items}, Field(${args.join(", ")})]` : items}]`;
+      const list = `List[${args.length > 0 ? `Annotated[${items}, Field(${args.join(", ")})]` : items}]`;
+      // On the list itself rather than on the property, so a list inside a
+      // union or an Optional has it too. Field() rather than FailFast(), which
+      // is unhashable and so cannot sit inside an Optional on Python 3.9.
+      return failFast ? `Annotated[${list}, Field(fail_fast=True)]` : list;
     }
     case "union":
-      return `Union[${type.members.map(pyType).join(", ")}]`;
+      return `Union[${type.members.map((member) => pyType(member, failFast)).join(", ")}]`;
   }
 }
 
@@ -175,7 +202,7 @@ function fieldArguments(field: Field, pyName: string): string[] {
   return args;
 }
 
-function emitObject(definition: ObjectDefinition): string {
+function emitObject(definition: ObjectDefinition, failFast: boolean): string {
   // Real inheritance, because Python consumers isinstance-check against the
   // bases: events subclass BaseEvent and the name-bearing messages subclass
   // BaseMessage, each redeclaring its flattened fields (a redeclaration
@@ -201,8 +228,8 @@ function emitObject(definition: ObjectDefinition): string {
   for (const field of definition.fields) {
     const pyName = pythonName(field.name);
     const annotation = field.required
-      ? pyType(field.type)
-      : `Optional[${pyType(field.type)}]`;
+      ? pyType(field.type, failFast)
+      : `Optional[${pyType(field.type, failFast)}]`;
     const args = fieldArguments(field, pyName);
     const description =
       field.type.kind === "array" && field.type.itemsDescription !== undefined
@@ -251,17 +278,17 @@ function constraintArguments(type: TypeExpr): string[] {
 }
 
 /** An alias's annotation, keeping constraints a bare name would drop. */
-function aliasAnnotation(type: TypeExpr): string {
+function aliasAnnotation(type: TypeExpr, failFast: boolean): string {
   const args = constraintArguments(type);
   return args.length > 0
-    ? `Annotated[${pyType(type)}, Field(${args.join(", ")})]`
-    : pyType(type);
+    ? `Annotated[${pyType(type, failFast)}, Field(${args.join(", ")})]`
+    : pyType(type, failFast);
 }
 
-function emitDefinition(definition: Definition): string {
+function emitDefinition(definition: Definition, failFast: boolean): string {
   switch (definition.kind) {
     case "object":
-      return emitObject(definition);
+      return emitObject(definition, failFast);
     case "union": {
       const union = `Union[${definition.members.join(", ")}]`;
       const annotated =
@@ -295,7 +322,7 @@ function emitDefinition(definition: Definition): string {
     }
     case "alias":
       return [
-        `${definition.name} = ${aliasAnnotation(definition.type)}`,
+        `${definition.name} = ${aliasAnnotation(definition.type, failFast)}`,
         docstring(definition.description, ""),
       ].join("\n");
   }
@@ -376,6 +403,7 @@ class GeneratedBaseModel(BaseModel):
 
 export function emitModels(model: ProtocolModel): string {
   assertTableKeys("PY_ENUM", [PY_ENUM], model);
+  assertTableKeys("RUN_INPUT", [RUN_INPUT], model);
   anyAliasNames = new Set<string>();
   let grew = true;
   while (grew) {
@@ -419,7 +447,10 @@ export function emitModels(model: ProtocolModel): string {
     (definition) =>
       definition.kind === "object" && definition.composedMixins.length > 0,
   );
-  const emitted = model.definitions.map(emitDefinition);
+  const runInput = runInputDefinitions(model);
+  const emitted = model.definitions.map((definition) =>
+    emitDefinition(definition, runInput.has(definition.name)),
+  );
   const floor = firstInheritor === -1 ? emitted.length : firstInheritor;
 
   // A third bound the two above say nothing about: a mixin may annotate a
@@ -498,7 +529,7 @@ export function emitModels(model: ProtocolModel): string {
       );
     }
     placedAt.set(shape.name, at);
-    return { name: shape.name, refs, at, source: emitObject({ ...shape, composedMixins: [] }) };
+    return { name: shape.name, refs, at, source: emitObject({ ...shape, composedMixins: [] }, false) };
   });
 
   // What the ordering above buys, asserted rather than assumed: the insertion

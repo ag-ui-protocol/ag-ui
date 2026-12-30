@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { of } from "rxjs";
 import { AbstractAgent } from "../agent";
-import type { BaseEvent, RunAgentInput } from "@ag-ui/core";
+import type { BaseEvent, RunAgentInput, RunFinishedOutcome } from "@ag-ui/core";
 import { EventType } from "@ag-ui/core";
 
 class StubAgent extends AbstractAgent {
@@ -36,6 +36,49 @@ describe("AbstractAgent — interrupt lifecycle enforcement", () => {
   it("allows runAgent() when pendingInterrupts is empty", async () => {
     const agent = new StubAgent();
     await expect(agent.runAgent()).resolves.toBeDefined();
+  });
+
+  it("continues the same thread after cancelling all interrupts without an expiry", async () => {
+    const interrupts = [
+      { id: "int-1", reason: "confirmation" },
+      { id: "int-2", reason: "input_required" },
+    ];
+    const inputs: RunAgentInput[] = [];
+    class InterruptOnceAgent extends AbstractAgent {
+      run(input: RunAgentInput) {
+        inputs.push(input);
+        const { threadId, runId } = input;
+        const outcome: RunFinishedOutcome =
+          inputs.length === 1 ? { type: "interrupt", interrupts } : { type: "success" };
+        return of(
+          { type: EventType.RUN_STARTED, threadId, runId, protocolVersion: "1.0" },
+          { type: EventType.RUN_FINISHED, threadId, runId, outcome },
+        );
+      }
+    }
+
+    const agent = new InterruptOnceAgent({ threadId: "thread-1" });
+    await agent.runAgent();
+    expect(agent.pendingInterrupts).toEqual(interrupts);
+
+    const resume = agent.pendingInterrupts.map(({ id }) => ({
+      interruptId: id,
+      status: "cancelled" as const,
+    }));
+    await expect(agent.runAgent()).rejects.toThrow(/pending interrupt/i);
+    await expect(agent.runAgent({ resume: resume.slice(0, 1) })).rejects.toThrow(/int-2/);
+    expect(inputs).toHaveLength(1);
+    expect(agent.pendingInterrupts).toEqual(interrupts);
+
+    await agent.runAgent({ resume });
+    expect(inputs[1]?.resume).toEqual(resume);
+    expect(agent.pendingInterrupts).toEqual([]);
+
+    await agent.runAgent();
+    expect(inputs[2]?.resume).toBeUndefined();
+    expect(inputs.map((input) => input.threadId)).toEqual(["thread-1", "thread-1", "thread-1"]);
+    expect(new Set(inputs.map((input) => input.runId)).size).toBe(3);
+    expect(agent.pendingInterrupts).toEqual([]);
   });
 
   it("allows runAgent() when resume covers every pending interrupt", async () => {
