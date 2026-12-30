@@ -254,7 +254,7 @@ class IssuedCalls {
   /** Ids ever seen with arguments, and the first name seen per id. Only grow. */
   private readonly idsWithArguments = new Set<string>();
   private readonly firstNames = new Map<string, string>();
-  /** Calls that may be executed when the current stream ends, by id. */
+  /** Calls of the current run that may be executed when the stream ends, by id. */
   private readonly executable = new Map<string, ToolCall>();
   private readonly currentRunIds = new Set<string>();
 
@@ -264,6 +264,7 @@ class IssuedCalls {
 
   record(event: BaseEvent): void {
     if (event.type === EventType.RUN_STARTED) {
+      this.executable.clear();
       this.noteMessages((event as RunStartedEvent).input?.messages ?? []);
     } else if (event.type === EventType.MESSAGES_SNAPSHOT) {
       this.noteMessages((event as MessagesSnapshotEvent).messages);
@@ -635,7 +636,7 @@ export class MCPAppsMiddleware extends Middleware {
                 return;
               }
               const resultMessages: Message[] = [];
-              // Execute only calls issued in this stream that target our
+              // Execute only calls issued in the last run that target our
               // injected MCP tools. The messages only tell which of them are
               // still unanswered.
               const pendingIds = new Set(

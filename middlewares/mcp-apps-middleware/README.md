@@ -39,7 +39,7 @@ Tools are model-visible by default. An explicit `_meta.ui.visibility` list must 
 
 After a tool returns, including a UI tool, the middleware continues the agent with the original call ID and result. The model can finish its turn without a separate user message. It waits for unresolved frontend tool calls and preserves interrupted or cancelled runs. Tool chains are limited to ten rounds; exceeding the limit fails the stream.
 
-The name and arguments of an executed call come from the run's tool-call events. A call present only in the message history is not executed, stays open, and does not hold up the continuation. This includes a call left open by an earlier interrupted or cancelled run: it runs only if the agent issues it again.
+The name and arguments of an executed call come from the run's tool-call events. A call present only in the message history is not executed, stays open, and does not hold up the continuation. This includes a call left open by an earlier run, also when one stream carries several runs: it runs only if the agent issues it again.
 
 After an approval, the agent must issue the approved call again with its arguments: a call issued again without them stays open with a warning, because arguments are never taken from the message history or from an earlier run. This holds wherever the call appeared before: in the input, a messages snapshot, or an earlier run or continuation.
 

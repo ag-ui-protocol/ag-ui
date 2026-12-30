@@ -330,6 +330,12 @@ describe("MCPAppsMiddleware — several runs in one stream", () => {
   const play = (...runs: Run[]) => playStreams([runs]);
 
   const first = issue('{"from":"first"}');
+  const later = toolTurn(
+    { threadId: "test-thread", runId: "later" } as RunAgentInput,
+    "create_view",
+    "c2",
+    '{"from":"later"}',
+  ).slice(1, -1);
 
   it.each([
     ["an interrupted", interrupted],
@@ -369,15 +375,15 @@ describe("MCPAppsMiddleware — several runs in one stream", () => {
     },
   );
 
-  it("executes the open call of an earlier successful run", async () => {
+  it("leaves an earlier successful run’s call open when the next run issues no calls", async () => {
     expect(await play({ events: first }, { events: [] })).toEqual({
-      executedArguments: [{ from: "first" }],
-      streams: 2,
+      executedArguments: [],
+      streams: 1,
       openCallWarnings: 0,
     });
   });
 
-  it("keeps the open call of a successful run when a later run is interrupted", async () => {
+  it("leaves an earlier successful run’s call open across an interrupt", async () => {
     expect(
       await play(
         { events: first },
@@ -385,7 +391,15 @@ describe("MCPAppsMiddleware — several runs in one stream", () => {
         { events: [] },
       ),
     ).toEqual({
-      executedArguments: [{ from: "first" }],
+      executedArguments: [],
+      streams: 1,
+      openCallWarnings: 0,
+    });
+  });
+
+  it("executes only the last run’s call, once, when an earlier run left one open", async () => {
+    expect(await play({ events: first }, { events: later })).toEqual({
+      executedArguments: [{ from: "later" }],
       streams: 2,
       openCallWarnings: 0,
     });
@@ -409,13 +423,6 @@ describe("MCPAppsMiddleware — several runs in one stream", () => {
       await play({ events: [...issue(), snapshot(historyCall("c1"))] }),
     ).toEqual({ executedArguments: [], streams: 1, openCallWarnings: 1 });
   });
-
-  const later = toolTurn(
-    { threadId: "test-thread", runId: "later" } as RunAgentInput,
-    "create_view",
-    "c2",
-    '{"from":"later"}',
-  ).slice(1, -1);
 
   /**
    * Every route by which `c1` can appear with `args` before the agent issues it
