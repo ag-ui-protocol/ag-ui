@@ -1103,8 +1103,8 @@ export class MastraAgent extends AbstractAgent {
     this.tracingOptions = tracingOptions;
   }
 
-  public clone() {
-    const cloned = new MastraAgent({
+  public clone(): MastraAgent {
+    const cloned = this.constructClone({
       ...this.config,
       agentId: this.nativeAgentId,
     });
@@ -1119,6 +1119,16 @@ export class MastraAgent extends AbstractAgent {
     // registered agent never runs at all.
     cloned.middlewares = [...this.middlewares];
     return cloned;
+  }
+
+  /**
+   * Override to return a fresh subclass instance with its required arguments
+   * and any subclass state that should survive cloning. By default, keep the
+   * base agent so existing subclasses need no particular constructor shape.
+   * {@link clone} then copies the public alias, headers and middleware list.
+   */
+  protected constructClone(config: MastraAgentConfig): MastraAgent {
+    return new MastraAgent(config);
   }
 
   private async runGuidanceInputProcessors(
