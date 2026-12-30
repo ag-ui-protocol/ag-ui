@@ -80,7 +80,10 @@ describe.each(PATHS)(
           {
             type: EventType.SUBAGENT_FINISHED,
             subagentRunId: c.call,
-            outcome: { type: "suspended", interruptIds: [interruptId] },
+            outcome: {
+              type: "suspended",
+              interruptIds: [finished.outcome.interrupts[0].id],
+            },
           },
         ]);
         // The paused call is closed and left unanswered until it resumes.
@@ -218,7 +221,8 @@ describe.each(PATHS)(
         make(chunks, attributed).agent,
         FIRST_TURN,
       );
-      expect((events.at(-1) as any).outcome.interrupts).toEqual([
+      const { interrupts } = (events.at(-1) as any).outcome;
+      expect(interrupts).toEqual([
         expect.objectContaining({
           id: interruptId,
           toolCallId: "deleg-top",
@@ -230,7 +234,7 @@ describe.each(PATHS)(
         {
           type: EventType.SUBAGENT_FINISHED,
           subagentRunId: "deleg-top/mid-deleg",
-          outcome: { type: "suspended", interruptIds: [interruptId] },
+          outcome: { type: "suspended", interruptIds: [interrupts[0].id] },
         },
         {
           type: EventType.SUBAGENT_FINISHED,
