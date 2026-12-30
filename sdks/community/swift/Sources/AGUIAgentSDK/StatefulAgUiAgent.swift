@@ -601,7 +601,8 @@ public final class StatefulAgUiAgent: Sendable {
                 await self.historyManager.replace(msgSnapshot.messages, in: threadId, generation: generation)
                 // Calls the snapshot already holds keep the snapshot's entry, so they aren't
                 // recorded a second time. Their drafts continue from the snapshot's arguments, and
-                // update its entry when the call is recorded. Closed calls it omits are gone.
+                // update its entry when the call is recorded. Closed calls it omits are gone, and so
+                // are drafts it gives another tool name.
                 let restated = msgSnapshot.messages.compactMap { $0 as? AssistantMessage }
                 calls.reconcile(with: restated.flatMap { $0.toolCalls ?? [] })
                 if let text = textMessage, let message = restated.last(where: { $0.id == text.id }) {
@@ -749,14 +750,17 @@ private struct ToolCallDrafts {
         drafts[index].isComplete = true
     }
 
-    /// Marks a snapshot's calls as already in the history, with its arguments, and drops the
-    /// closed calls it omits.
+    /// Continue matching drafts from the snapshot. Discard conflicting drafts
+    /// and closed calls the snapshot omitted.
     mutating func reconcile(with snapshotCalls: [ToolCall]) {
-        let arguments = Dictionary(snapshotCalls.map { ($0.id, $0.function.arguments) }, uniquingKeysWith: { $1 })
-        drafts.removeAll { $0.isComplete && arguments[$0.id] == nil }
+        let functions = Dictionary(snapshotCalls.map { ($0.id, $0.function) }, uniquingKeysWith: { $1 })
+        drafts.removeAll { draft in
+            guard let function = functions[draft.id] else { return draft.isComplete }
+            return function.name != draft.name
+        }
         for index in drafts.indices {
-            guard let restated = arguments[drafts[index].id] else { continue }
-            drafts[index].arguments = restated
+            guard let restated = functions[drafts[index].id] else { continue }
+            drafts[index].arguments = restated.arguments
             drafts[index].isInHistory = true
         }
     }

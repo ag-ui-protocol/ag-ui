@@ -1483,6 +1483,36 @@ final class StatefulAgUiAgentToolTests: XCTestCase {
         XCTAssertEqual(replies.map(\.content), ["Hello world"])
     }
 
+    func test_snapshotChangingToolName_doesNotRunTheOriginalTool() async throws {
+        let snapshot = MessagesSnapshotEvent(messages: [
+            AssistantMessage(id: "a1", toolCalls: [
+                ToolCall(id: "c1", function: FunctionCall(name: "backendLookup", arguments: chartArgs)),
+            ]),
+        ])
+        let closed = toolCall("c1", "barChart", args: "{}", parent: "a1") + [snapshot]
+        let streaming: [any AGUIEvent] = [
+            ToolCallStartEvent(toolCallId: "c1", toolCallName: "barChart", parentMessageId: "a1"),
+            ToolCallArgsEvent(toolCallId: "c1", delta: "{"),
+            snapshot,
+            ToolCallEndEvent(toolCallId: "c1"),
+        ]
+        for events in [closed, streaming] {
+            let tool = RecordingChartTool()
+            let (agent, transport) = try await makeAgent(scripts: [run("r1", events), run("r2", [])], tool: tool)
+
+            try await drain(agent.chat(message: "Chart", threadId: "t1"))
+
+            let executed = await tool.receivedArguments
+            let inputs = await transport.inputs
+            let history = await agent.history(for: "t1")
+            XCTAssertTrue(executed.isEmpty)
+            XCTAssertEqual(inputs.count, 1)
+            let calls = history.flatMap { ($0 as? AssistantMessage)?.toolCalls ?? [] }
+            XCTAssertEqual(calls.map(\.function.name), ["backendLookup"])
+            XCTAssertTrue(history.compactMap { $0 as? ToolMessage }.isEmpty)
+        }
+    }
+
     func test_snapshotCorrectingArguments_runsTheToolWithThem() async throws {
         func snapshot(_ arguments: String) -> MessagesSnapshotEvent {
             MessagesSnapshotEvent(messages: [

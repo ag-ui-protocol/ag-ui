@@ -303,12 +303,15 @@ public actor ToolExecutionManager {
     private func reconcileCalls(of streamId: UUID, with messages: [any Message]) {
         guard var calls = toolCallBuffer[streamId] else { return }
         let restated = messages.flatMap { ($0 as? AssistantMessage)?.toolCalls ?? [] }
-        let arguments = Dictionary(restated.map { ($0.id, $0.function.arguments) }, uniquingKeysWith: { $1 })
+        let functions = Dictionary(restated.map { ($0.id, $0.function) }, uniquingKeysWith: { $1 })
         let answeredIds = Set(messages.compactMap { ($0 as? ToolMessage)?.toolCallId })
-        calls.removeAll { $0.isClosed && arguments[$0.id] == nil }
+        calls.removeAll { call in
+            guard let function = functions[call.id] else { return call.isClosed }
+            return function.name != call.name
+        }
         for index in calls.indices {
             let id = calls[index].id
-            calls[index].arguments = arguments[id] ?? calls[index].arguments
+            calls[index].arguments = functions[id]?.arguments ?? calls[index].arguments
             calls[index].isAnswered = calls[index].isAnswered || answeredIds.contains(id)
         }
         toolCallBuffer[streamId] = calls
