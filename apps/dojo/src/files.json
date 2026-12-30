@@ -1970,7 +1970,7 @@
     },
     {
       "name": "tool-based-generative-ui.ts",
-      "content": "import { Agent } from \"@mastra/core/agent\";\nimport { createTool } from \"@mastra/core/tools\";\nimport { z } from \"zod\";\n\nexport const toolBasedGenerativeUIAgent = new Agent({\n  id: 'tool_based_generative_ui',\n  name: \"tool_based_generative_ui\",\n  instructions: `\n    You are a helpful assistant for creating haikus.\n  `,\n  model: \"openai/gpt-4.1-mini\",\n  tools: {\n    generate_haiku: createTool({\n      id: \"generate_haiku\",\n      description:\n        \"Generate a haiku in Japanese and its English translation. Also select exactly 3 relevant images from the provided list based on the haiku's theme.\",\n      inputSchema: z.object({\n        japanese: z\n          .array(z.string())\n          .describe(\"An array of three lines of the haiku in Japanese\"),\n        english: z\n          .array(z.string())\n          .describe(\"An array of three lines of the haiku in English\"),\n      }),\n      outputSchema: z.string(),\n      execute: async () => {\n        return \"Haiku generated.\";\n      },\n    }),\n  },\n});\n",
+      "content": "import { Agent } from \"@mastra/core/agent\";\n\n// The page provides the generate_haiku tool, so the agent declares no tool of\n// its own: a server tool with the same name takes precedence over the page's.\nexport const toolBasedGenerativeUIAgent = new Agent({\n  id: 'tool_based_generative_ui',\n  name: \"tool_based_generative_ui\",\n  instructions: `\n    You are a helpful assistant for creating haikus.\n  `,\n  model: \"openai/gpt-4.1-mini\",\n});\n",
       "language": "ts",
       "type": "file"
     }
