@@ -43,6 +43,54 @@ REQUEST_CONFIRMATION_TOOL_NAME = "adk_request_confirmation"
 CONFIRM_CHANGES_TOOL_NAME = "confirm_changes"
 
 
+@dataclasses.dataclass
+class _CompletedStreamingFC:
+    """Metadata for a completed streamed function call awaiting confirmation."""
+
+    name: str
+    streamed_id: str
+    provider_ids: set[str]
+    args_snapshot: Optional[Dict[str, Any]] = None
+
+
+def _json_values_equal(left: Any, right: Any) -> bool:
+    """Compare JSON values while keeping booleans distinct from numbers."""
+    if isinstance(left, bool) != isinstance(right, bool):
+        return False
+    if isinstance(left, dict) and isinstance(right, dict):
+        if left.keys() != right.keys():
+            return False
+        return all(_json_values_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list) and isinstance(right, list):
+        if len(left) != len(right):
+            return False
+        return all(_json_values_equal(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def _args_snapshots_compatible(streamed: Any, confirmed: Any) -> bool:
+    """Return True when streamed arguments can describe the confirmed call."""
+    if isinstance(streamed, bool) != isinstance(confirmed, bool):
+        return False
+    if isinstance(streamed, dict) and isinstance(confirmed, dict):
+        for key, s_val in streamed.items():
+            if key not in confirmed:
+                if s_val not in ({}, [], None):
+                    return False
+                continue
+            if not _args_snapshots_compatible(s_val, confirmed[key]):
+                return False
+        return True
+    if isinstance(streamed, list) and isinstance(confirmed, list):
+        if len(streamed) != len(confirmed):
+            return False
+        return all(
+            _args_snapshots_compatible(s_item, c_item)
+            for s_item, c_item in zip(streamed, confirmed)
+        )
+    return _json_values_equal(streamed, confirmed)
+
+
 def _as_mapping(value: Any) -> Optional[Dict[str, Any]]:
     """Return ``value`` as a plain dict when it is mapping-like, else None."""
     if isinstance(value, Mapping):
@@ -393,22 +441,29 @@ class EventTranslator:
         # JSON paths that have had their opening JSON emitted (for closing at end).
         self._streaming_fc_open_paths: List[str] = []
         # JSON paths that have already had their key prefix emitted.
-        self._streaming_fc_started_paths: set[str] = set()
+        self._streaming_fc_started_paths: set[tuple[Any, ...]] = set()
+        # Parsed JSONPath tuples whose string value currently has will_continue=True.
+        self._streaming_fc_unfinished_paths: set[tuple[Any, ...]] = set()
+        # Provider function_call IDs observed on partial chunks of the active stream.
+        self._streaming_fc_provider_ids: set[str] = set()
+        # Whether any partial_args were captured for the active streamed call.
+        self._streaming_fc_has_args: bool = False
         # Reconstructed nested argument object and monotonic emitted JSON prefix.
         self._streaming_fc_args: Dict[str, Any] = {}
         self._streaming_fc_emitted_json: str = ""
         # Tool names that were fully streamed (for suppressing final aggregated event).
         self._completed_streaming_fc_names: set[str] = set()
-        # FIFO queue of completed (tool_name, streaming_fc_id) pairs so each
-        # streamed call suppresses and remaps at most one confirmed call.
-        self._completed_streaming_fc_queue: List[tuple[str, str]] = []
+        # Queue of completed streamed calls awaiting their originating response's
+        # confirmation event.
+        self._completed_streaming_fc_queue: List[_CompletedStreamingFC] = []
         # Last completed streaming FC name/id — used for one-shot suppression of
         # the next confirmed event with this name, then cleared.
         self._last_completed_streaming_fc_name: Optional[str] = None
         self._last_completed_streaming_fc_id: Optional[str] = None
         # Maps confirmed (non-partial) FC id → streaming FC id, so that
-        # TOOL_CALL_RESULT uses the same ID the client saw in TOOL_CALL_START.
+        # TOOL_CALL_RESULT and thought signatures use the same ID as TOOL_CALL_START.
         self._confirmed_to_streaming_id: Dict[str, str] = {}
+        self._confirmed_obj_to_streaming_id: Dict[int, str] = {}
         # Tool names that opted into deferred TOOL_CALL_END via stream_tool_call=True.
         self._streaming_lro_tool_names: set[str] = {
             m.tool for m in self._predict_state_mappings if m.stream_tool_call
@@ -499,6 +554,7 @@ class EventTranslator:
             # Handle complete (non-partial) function calls
             if hasattr(adk_event, 'get_function_calls') and not is_partial:
                 function_calls = adk_event.get_function_calls()
+                self._confirmed_obj_to_streaming_id.clear()
                 # Non-Gemini adapters (OpenAI, Anthropic, LiteLLM) send no end
                 # marker: the aggregated call itself closes the open stream.
                 if self._active_streaming_fc_id is not None and any(
@@ -520,7 +576,7 @@ class EventTranslator:
                     # and tool calls already emitted by ClientProxyTool
                     all_lro_ids = lro_ids | set(self.long_running_tool_ids)
 
-                    non_lro_calls = []
+                    eligible_calls: List[Any] = []
                     for fc in function_calls:
                         fc_id = getattr(fc, 'id', None)
                         fc_name = getattr(fc, 'name', None)
@@ -530,24 +586,27 @@ class EventTranslator:
                             or fc_name in self._client_tool_names
                         ):
                             continue
-                        matched_idx = next(
-                            (
-                                idx
-                                for idx, (q_name, _) in enumerate(self._completed_streaming_fc_queue)
-                                if q_name == fc_name
-                            ),
-                            None,
-                        )
-                        if matched_idx is not None:
-                            _, streamed_id = self._completed_streaming_fc_queue.pop(matched_idx)
-                            if fc_id and streamed_id:
-                                self._confirmed_to_streaming_id[fc_id] = streamed_id
+                        eligible_calls.append(fc)
+
+                    matched_fc_to_q = self._match_confirmed_to_streamed_calls(eligible_calls)
+                    non_lro_calls = []
+                    for e_idx, fc in enumerate(eligible_calls):
+                        q_idx = matched_fc_to_q.get(e_idx)
+                        if q_idx is not None:
+                            matched_entry = self._completed_streaming_fc_queue[q_idx]
+                            fc_id = getattr(fc, 'id', None)
+                            if isinstance(fc_id, str) and fc_id and matched_entry.streamed_id:
+                                self._confirmed_to_streaming_id[fc_id] = matched_entry.streamed_id
+                            if matched_entry.streamed_id:
+                                self._confirmed_obj_to_streaming_id[id(fc)] = matched_entry.streamed_id
                             continue
                         non_lro_calls.append(fc)
 
-                    if not self._completed_streaming_fc_queue:
-                        self._last_completed_streaming_fc_name = None
-                        self._last_completed_streaming_fc_id = None
+                    # Bound streamed entries to their originating non-partial response
+                    # so a missing confirmation cannot consume a later unrelated call.
+                    self._completed_streaming_fc_queue.clear()
+                    self._last_completed_streaming_fc_name = None
+                    self._last_completed_streaming_fc_id = None
 
                     if non_lro_calls:
                         logger.debug(f"ADK function calls detected (non-LRO, non-streamed): {len(non_lro_calls)} of {len(function_calls)} total")
@@ -566,6 +625,18 @@ class EventTranslator:
                     # sees it. Runs for both LRO and non-LRO calls present in this event.
                     async for event in self._translate_function_call_signatures(adk_event):
                         yield event
+                    self._confirmed_obj_to_streaming_id.clear()
+                elif self._completed_streaming_fc_queue:
+                    has_func_responses = bool(
+                        hasattr(adk_event, 'get_function_responses')
+                        and adk_event.get_function_responses()
+                    )
+                    if not has_func_responses:
+                        # The originating model response finished without confirming
+                        # the streamed call(s); expire them before later turns.
+                        self._completed_streaming_fc_queue.clear()
+                        self._last_completed_streaming_fc_name = None
+                        self._last_completed_streaming_fc_id = None
 
             # Handle function responses and yield the tool response event
             # this is essential for scenerios when user has to render function response at frontend
@@ -1096,12 +1167,18 @@ class EventTranslator:
             if func_call is None or not isinstance(sig, (bytes, bytearray)):
                 continue
 
-            tool_call_id = getattr(func_call, "id", None)
-            if (
-                not isinstance(tool_call_id, str)
-                or not tool_call_id
-                or tool_call_id in self._emitted_signature_tool_call_ids
-            ):
+            raw_tool_call_id = getattr(func_call, "id", None)
+            mapped_from_obj = self._confirmed_obj_to_streaming_id.get(id(func_call))
+            if isinstance(raw_tool_call_id, str) and raw_tool_call_id:
+                tool_call_id = self._confirmed_to_streaming_id.get(
+                    raw_tool_call_id, raw_tool_call_id
+                )
+            elif mapped_from_obj:
+                tool_call_id = mapped_from_obj
+            else:
+                continue
+
+            if tool_call_id in self._emitted_signature_tool_call_ids:
                 continue
             self._emitted_signature_tool_call_ids.add(tool_call_id)
 
@@ -1116,6 +1193,137 @@ class EventTranslator:
                 "🧠 Emitted reasoning encrypted value (tool-call signature) for %s",
                 tool_call_id,
             )
+
+    def _match_confirmed_to_streamed_calls(
+        self,
+        eligible_calls: List[Any],
+    ) -> Dict[int, int]:
+        """Match confirmed function calls to completed streamed calls.
+
+        1. Reserve exact provider-ID matches across the batch first.
+        2. Disambiguate remaining calls with exact, then compatible, argument
+           snapshots when IDs differ.
+        3. Fall back to FIFO only when either side lacks an argument snapshot.
+        """
+        queue = self._completed_streaming_fc_queue
+        if not queue or not eligible_calls:
+            return {}
+
+        matched_fc_to_q: Dict[int, int] = {}
+        used_q: set[int] = set()
+
+        # Pass 1: exact provider-ID match.
+        for e_idx, fc in enumerate(eligible_calls):
+            fc_id = getattr(fc, 'id', None)
+            fc_name = getattr(fc, 'name', None)
+            if not isinstance(fc_id, str) or not fc_id:
+                continue
+            for q_idx, entry in enumerate(queue):
+                if q_idx in used_q or entry.name != fc_name:
+                    continue
+                if fc_id in entry.provider_ids:
+                    matched_fc_to_q[e_idx] = q_idx
+                    used_q.add(q_idx)
+                    break
+
+        confirmed_args_by_idx: Dict[int, Optional[Dict[str, Any]]] = {
+            e_idx: _as_mapping(getattr(fc, 'args', None))
+            for e_idx, fc in enumerate(eligible_calls)
+            if e_idx not in matched_fc_to_q
+        }
+
+        # Pass 2a: exact argument snapshot match.
+        for e_idx, fc in enumerate(eligible_calls):
+            if e_idx in matched_fc_to_q:
+                continue
+            fc_name = getattr(fc, 'name', None)
+            c_args = confirmed_args_by_idx.get(e_idx)
+            if c_args is None:
+                continue
+            for q_idx, entry in enumerate(queue):
+                if q_idx in used_q or entry.name != fc_name or entry.args_snapshot is None:
+                    continue
+                if _json_values_equal(entry.args_snapshot, c_args):
+                    matched_fc_to_q[e_idx] = q_idx
+                    used_q.add(q_idx)
+                    break
+
+        # Pass 2b: compatible argument snapshot match.
+        for e_idx, fc in enumerate(eligible_calls):
+            if e_idx in matched_fc_to_q:
+                continue
+            fc_name = getattr(fc, 'name', None)
+            c_args = confirmed_args_by_idx.get(e_idx)
+            if c_args is None:
+                continue
+            for q_idx, entry in enumerate(queue):
+                if q_idx in used_q or entry.name != fc_name or entry.args_snapshot is None:
+                    continue
+                if _args_snapshots_compatible(entry.args_snapshot, c_args):
+                    matched_fc_to_q[e_idx] = q_idx
+                    used_q.add(q_idx)
+                    break
+
+        # Pass 3: FIFO fallback when either side lacked an argument snapshot.
+        for e_idx, fc in enumerate(eligible_calls):
+            if e_idx in matched_fc_to_q:
+                continue
+            fc_name = getattr(fc, 'name', None)
+            c_args = confirmed_args_by_idx.get(e_idx)
+            for q_idx, entry in enumerate(queue):
+                if q_idx in used_q or entry.name != fc_name:
+                    continue
+                if entry.args_snapshot is None or c_args is None:
+                    matched_fc_to_q[e_idx] = q_idx
+                    used_q.add(q_idx)
+                    break
+
+        return matched_fc_to_q
+
+    def _maybe_defer_confirm_changes(
+        self,
+        tool_name: Optional[str],
+        parent_message_id: Optional[str] = None,
+    ) -> None:
+        """Queue deferred confirm_changes events and pending interrupt once per tool."""
+        if (
+            not tool_name
+            or tool_name in self._client_tool_names
+            or tool_name not in self._predict_state_by_tool
+            or tool_name in self._emitted_confirm_for_tools
+        ):
+            return
+        mappings = self._predict_state_by_tool[tool_name]
+        if not any(m.emit_confirm_tool for m in mappings):
+            return
+
+        confirm_tool_call_id = str(uuid.uuid4())
+        logger.debug(
+            f"Deferring confirm_changes tool call events after '{tool_name}' (will emit before RUN_FINISHED)"
+        )
+
+        self._deferred_confirm_events.append(ToolCallStartEvent(
+            type=EventType.TOOL_CALL_START,
+            tool_call_id=confirm_tool_call_id,
+            tool_call_name=CONFIRM_CHANGES_TOOL_NAME,
+            parent_message_id=parent_message_id,
+        ))
+        self._deferred_confirm_events.append(ToolCallArgsEvent(
+            type=EventType.TOOL_CALL_ARGS,
+            tool_call_id=confirm_tool_call_id,
+            delta="{}",
+        ))
+        self._deferred_confirm_events.append(ToolCallEndEvent(
+            type=EventType.TOOL_CALL_END,
+            tool_call_id=confirm_tool_call_id,
+        ))
+        self._deferred_confirm_interrupts.append(Interrupt(
+            id=confirm_tool_call_id,
+            reason="confirm_changes",
+            tool_call_id=confirm_tool_call_id,
+            metadata={"predict_state": [m.to_payload() for m in mappings]},
+        ))
+        self._emitted_confirm_for_tools.add(tool_name)
 
     async def _translate_function_calls(
         self,
@@ -1203,41 +1411,7 @@ class EventTranslator:
             # If we emit them immediately, subsequent events (TOOL_CALL_RESULT, TEXT_MESSAGE, etc.)
             # can cause the frontend to transition the confirm_changes status away from "executing",
             # which disables the confirmation dialog buttons.
-            if tool_name in self._predict_state_by_tool and tool_name not in self._emitted_confirm_for_tools:
-                mappings = self._predict_state_by_tool[tool_name]
-                # Check if any mapping has emit_confirm_tool=True
-                should_emit_confirm = any(m.emit_confirm_tool for m in mappings)
-                if should_emit_confirm:
-                    confirm_tool_call_id = str(uuid.uuid4())
-                    logger.debug(f"Deferring confirm_changes tool call events after '{tool_name}' (will emit before RUN_FINISHED)")
-
-                    # Store events for later emission (right before RUN_FINISHED)
-                    self._deferred_confirm_events.append(ToolCallStartEvent(
-                        type=EventType.TOOL_CALL_START,
-                        tool_call_id=confirm_tool_call_id,
-                        tool_call_name=CONFIRM_CHANGES_TOOL_NAME,
-                        parent_message_id=parent_message_id
-                    ))
-
-                    self._deferred_confirm_events.append(ToolCallArgsEvent(
-                        type=EventType.TOOL_CALL_ARGS,
-                        tool_call_id=confirm_tool_call_id,
-                        delta="{}"
-                    ))
-
-                    self._deferred_confirm_events.append(ToolCallEndEvent(
-                        type=EventType.TOOL_CALL_END,
-                        tool_call_id=confirm_tool_call_id
-                    ))
-
-                    self._deferred_confirm_interrupts.append(Interrupt(
-                        id=confirm_tool_call_id,
-                        reason="confirm_changes",
-                        tool_call_id=confirm_tool_call_id,
-                        metadata={"predict_state": [m.to_payload() for m in mappings]},
-                    ))
-
-                    self._emitted_confirm_for_tools.add(tool_name)
+            self._maybe_defer_confirm_changes(tool_name, parent_message_id)
 
     async def _translate_streaming_function_call(
         self,
@@ -1265,13 +1439,35 @@ class EventTranslator:
         tool_name = getattr(func_call, 'name', None)
         partial_args = getattr(func_call, 'partial_args', None)
         will_continue = getattr(func_call, 'will_continue', None)
+        full_args = getattr(func_call, 'args', None)
+
+        # Ordinary non-streaming FunctionCall parts in partial events carry `args`
+        # without `partial_args` or `will_continue`; leave them for `partial=False`.
+        if full_args and not partial_args and will_continue is None:
+            return
+
+        # If a new streaming tool starts while an earlier one had no end marker,
+        # close the earlier stream first.
+        if (
+            self._active_streaming_fc_id is not None
+            and tool_name
+            and (will_continue or partial_args)
+            and tool_name != self._active_streaming_fc_name
+        ):
+            async for event in self._translate_streaming_function_call(types.FunctionCall()):
+                yield event
 
         # --- First chunk: has name + (will_continue or partial_args) ---
         if tool_name and (will_continue or partial_args) and self._active_streaming_fc_id is None:
+            if tool_name in self._client_tool_names:
+                return
             self._active_streaming_fc_id = str(uuid.uuid4())
             self._active_streaming_fc_name = tool_name
             self._streaming_fc_open_paths = []
             self._streaming_fc_started_paths = set()
+            self._streaming_fc_unfinished_paths = set()
+            self._streaming_fc_provider_ids = set()
+            self._streaming_fc_has_args = False
             self._streaming_fc_args = {}
             self._streaming_fc_emitted_json = ""
 
@@ -1309,6 +1505,9 @@ class EventTranslator:
             return
 
         tool_call_id = self._active_streaming_fc_id
+        raw_fc_id = getattr(func_call, 'id', None)
+        if isinstance(raw_fc_id, str) and raw_fc_id:
+            self._streaming_fc_provider_ids.add(raw_fc_id)
 
         # --- Continuation chunks: update JSONPath tree & emit safe monotonic JSON deltas ---
         if partial_args:
@@ -1321,13 +1520,14 @@ class EventTranslator:
                 bool_value = getattr(partial_arg, 'bool_value', None)
                 number_value = getattr(partial_arg, 'number_value', None)
                 null_value = getattr(partial_arg, 'null_value', None)
+                pa_will_continue = getattr(partial_arg, 'will_continue', None) is True
 
                 has_str = isinstance(string_value, str)
                 has_bool = isinstance(bool_value, bool)
                 has_num = isinstance(number_value, (int, float)) and not isinstance(number_value, bool)
                 has_null = str(getattr(null_value, 'value', null_value)) == 'NULL_VALUE'
 
-                empty_container = None
+                empty_container: list[Any] | dict[str, Any] | None = None
                 target_path = raw_path
                 if not (has_str or has_bool or has_num or has_null):
                     if raw_path.endswith('[]'):
@@ -1341,21 +1541,36 @@ class EventTranslator:
                 if not parsed_path:
                     continue
 
+                path_tuple = tuple(parsed_path)
+                self._streaming_fc_has_args = True
                 if empty_container is not None:
                     _set_fc_json_path(self._streaming_fc_args, parsed_path, empty_container)
+                    self._streaming_fc_unfinished_paths.discard(path_tuple)
                 elif has_str:
                     _set_fc_json_path(
                         self._streaming_fc_args,
                         parsed_path,
                         string_value,
-                        append_str=target_path in self._streaming_fc_started_paths,
+                        append_str=path_tuple in self._streaming_fc_started_paths,
                     )
+                    if pa_will_continue:
+                        self._streaming_fc_unfinished_paths.add(path_tuple)
+                    else:
+                        self._streaming_fc_unfinished_paths.discard(path_tuple)
                 else:
                     scalar_val = bool_value if has_bool else (number_value if has_num else None)
                     _set_fc_json_path(self._streaming_fc_args, parsed_path, scalar_val)
+                    self._streaming_fc_unfinished_paths.discard(path_tuple)
 
-                self._streaming_fc_started_paths.add(target_path)
-                safe_prefix = _committed_fc_json_prefix(self._streaming_fc_args, parsed_path)
+                self._streaming_fc_started_paths.add(path_tuple)
+                if not will_continue:
+                    # The final delta below covers every update in this chunk.
+                    continue
+                safe_prefix = _committed_fc_json_prefix(
+                    self._streaming_fc_args,
+                    parsed_path,
+                    self._streaming_fc_unfinished_paths,
+                )
                 if (
                     len(safe_prefix) > len(self._streaming_fc_emitted_json)
                     and safe_prefix.startswith(self._streaming_fc_emitted_json)
@@ -1371,8 +1586,10 @@ class EventTranslator:
         # --- End of stream: will_continue is False/None (even if partial_args was on this final chunk) ---
         if not will_continue:
             resolved_name = self._active_streaming_fc_name
+            clean_args: Optional[Dict[str, Any]] = None
+            emitted_full_object = True
 
-            if self._streaming_fc_args or self._streaming_fc_emitted_json:
+            if self._streaming_fc_has_args or self._streaming_fc_args or self._streaming_fc_emitted_json:
                 clean_args = _replace_unset_fc_slots(self._streaming_fc_args)
                 final_json = json.dumps(clean_args, ensure_ascii=False)
                 if final_json.startswith(self._streaming_fc_emitted_json):
@@ -1383,25 +1600,37 @@ class EventTranslator:
                             tool_call_id=tool_call_id,
                             delta=closing_delta,
                         )
+                    self._streaming_fc_emitted_json = final_json
+                else:
+                    emitted_full_object = False
 
-            # Determine if TOOL_CALL_END should be deferred (streaming LRO)
-            should_defer_end = (
-                resolved_name in self._streaming_lro_tool_names
-                if resolved_name else False
-            )
-
-            if not should_defer_end:
-                yield ToolCallEndEvent(
-                    type=EventType.TOOL_CALL_END,
-                    tool_call_id=tool_call_id,
+            if emitted_full_object:
+                # Determine if TOOL_CALL_END should be deferred (streaming LRO)
+                should_defer_end = (
+                    resolved_name in self._streaming_lro_tool_names
+                    if resolved_name else False
                 )
 
-            # Record completion for one-shot duplicate suppression & ID remapping
-            if resolved_name:
-                self._completed_streaming_fc_names.add(resolved_name)
-                self._completed_streaming_fc_queue.append((resolved_name, tool_call_id))
-                self._last_completed_streaming_fc_name = resolved_name
-                self._last_completed_streaming_fc_id = tool_call_id
+                if not should_defer_end:
+                    yield ToolCallEndEvent(
+                        type=EventType.TOOL_CALL_END,
+                        tool_call_id=tool_call_id,
+                    )
+                    self._maybe_defer_confirm_changes(resolved_name)
+
+                # Record completion for one-shot duplicate suppression & ID remapping
+                if resolved_name:
+                    self._completed_streaming_fc_names.add(resolved_name)
+                    self._completed_streaming_fc_queue.append(
+                        _CompletedStreamingFC(
+                            name=resolved_name,
+                            streamed_id=tool_call_id,
+                            provider_ids=set(self._streaming_fc_provider_ids),
+                            args_snapshot=clean_args if self._streaming_fc_has_args else None,
+                        )
+                    )
+                    self._last_completed_streaming_fc_name = resolved_name
+                    self._last_completed_streaming_fc_id = tool_call_id
 
             logger.debug(f"Streaming FC ended: tool={resolved_name}, id={tool_call_id}")
 
@@ -1410,6 +1639,9 @@ class EventTranslator:
             self._active_streaming_fc_name = None
             self._streaming_fc_open_paths = []
             self._streaming_fc_started_paths = set()
+            self._streaming_fc_unfinished_paths = set()
+            self._streaming_fc_provider_ids = set()
+            self._streaming_fc_has_args = False
             self._streaming_fc_args = {}
             self._streaming_fc_emitted_json = ""
 
@@ -1563,6 +1795,9 @@ class EventTranslator:
         self._active_streaming_fc_name = None
         self._streaming_fc_open_paths.clear()
         self._streaming_fc_started_paths.clear()
+        self._streaming_fc_unfinished_paths.clear()
+        self._streaming_fc_provider_ids.clear()
+        self._streaming_fc_has_args = False
         self._streaming_fc_args.clear()
         self._streaming_fc_emitted_json = ""
         self._completed_streaming_fc_names.clear()
@@ -1570,17 +1805,23 @@ class EventTranslator:
         self._last_completed_streaming_fc_name = None
         self._last_completed_streaming_fc_id = None
         self._confirmed_to_streaming_id.clear()
+        self._confirmed_obj_to_streaming_id.clear()
         logger.debug("Reset EventTranslator state (including streaming, thinking, and streaming FC state)")
 
 
 _UNSET_FC_ARRAY_SLOT = object()
 _FC_JSON_PATH_RE = re.compile(
-    r"""(?:\.|^)(?:([^\.\[\]'"]+)|\[['"]([^'"]+)['"]\])|\[(\d+)\]"""
+    r"""(?:\.|^)([^.\[\]'"]+)|\.?\[['"]([^'"]+)['"]\]|\[(\d+)\]"""
 )
 
 
 def _parse_fc_json_path(json_path: str) -> List[Any]:
-    path = json_path[2:] if json_path.startswith("$.") else json_path.lstrip("$")
+    if json_path.startswith("$."):
+        path = json_path[2:]
+    elif json_path.startswith("$"):
+        path = json_path[1:]
+    else:
+        path = json_path
     if not path:
         return []
     tokens: List[Any] = []
@@ -1650,29 +1891,42 @@ def _replace_unset_fc_slots(node: Any) -> Any:
 
 def _serialize_until_unset_fc_slot(
     node: Any,
-    active_path: List[Any],
-    depth: int = 0,
+    active_path: tuple[Any, ...],
+    unfinished_paths: set[tuple[Any, ...]],
+    path: tuple[Any, ...] = (),
 ) -> tuple[str, bool]:
     if node is _UNSET_FC_ARRAY_SLOT:
         return "", True
-    if active_path and depth == len(active_path):
+    if path in unfinished_paths:
         if isinstance(node, str):
             return json.dumps(node, ensure_ascii=False)[:-1], True
         return json.dumps(node, ensure_ascii=False), True
+    if active_path and path == active_path:
+        if isinstance(node, str):
+            return json.dumps(node, ensure_ascii=False)[:-1], True
+        if not isinstance(node, (dict, list)):
+            return json.dumps(node, ensure_ascii=False), True
     if isinstance(node, dict):
         parts = ["{"]
         for idx, (k, v) in enumerate(node.items()):
             prefix = ", " if idx > 0 else ""
+            if v is _UNSET_FC_ARRAY_SLOT:
+                return "".join(parts), True
+            child_path = path + (k,)
             key_json = json.dumps(k, ensure_ascii=False) + ": "
-            on_active = depth < len(active_path) and active_path[depth] == k
             val_json, halted = _serialize_until_unset_fc_slot(
                 v,
-                active_path if on_active else [],
-                depth + 1 if on_active else 0,
+                active_path,
+                unfinished_paths,
+                child_path,
             )
             parts.append(prefix + key_json + val_json)
             if halted:
                 return "".join(parts), True
+        if path:
+            # Keep nested objects open while the function call stream continues
+            # so later updates can return to an earlier ancestor (a.x -> b -> a.y).
+            return "".join(parts), True
         parts.append("}")
         return "".join(parts), False
     if isinstance(node, list):
@@ -1682,22 +1936,35 @@ def _serialize_until_unset_fc_slot(
             if item is _UNSET_FC_ARRAY_SLOT:
                 parts.append(prefix)
                 return "".join(parts), True
-            on_active = depth < len(active_path) and active_path[depth] == idx
+            child_path = path + (idx,)
             item_json, halted = _serialize_until_unset_fc_slot(
                 item,
-                active_path if on_active else [],
-                depth + 1 if on_active else 0,
+                active_path,
+                unfinished_paths,
+                child_path,
             )
             parts.append(prefix + item_json)
             if halted:
                 return "".join(parts), True
+        if path:
+            # Keep nested arrays open while the function call stream continues.
+            return "".join(parts), True
         parts.append("]")
         return "".join(parts), False
     return json.dumps(node, ensure_ascii=False), False
 
 
-def _committed_fc_json_prefix(tree: Dict[str, Any], active_path: List[Any]) -> str:
-    raw, _ = _serialize_until_unset_fc_slot(tree, active_path, 0)
+def _committed_fc_json_prefix(
+    tree: Dict[str, Any],
+    active_path: List[Any],
+    unfinished_paths: Optional[set[tuple[Any, ...]]] = None,
+) -> str:
+    raw, _ = _serialize_until_unset_fc_slot(
+        tree,
+        tuple(active_path),
+        unfinished_paths or set(),
+        (),
+    )
     return raw
 
 
