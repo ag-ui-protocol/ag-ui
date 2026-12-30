@@ -11,16 +11,15 @@
 - Local resume entries must match the pending interrupt; answers from a different thread or resource are refused with `MASTRA_INTERRUPT_NOT_PENDING`. Remote agents are not checked.
 - Cancelled resume entries are now matched to the paused call; mismatched entries end with `MASTRA_INTERRUPT_NOT_PENDING` instead of declining the current pause.
 - Server tools are kept when a client tool shares a name with an agent, memory or default toolset tool; the client tool is dropped with a warning.
-- `clone()` keeps its `MastraAgent` return type; default `constructClone()` builds a base MastraAgent and preserves subclass prototype.
+- Subclasses can override the new `constructClone(config)` to keep their own type and state in `clone()`. By default, `clone()` still returns a base `MastraAgent`.
 - Raised `fast-json-patch` requirement to `^3.2.0`.
 
 ### Breaking changes
 
-- Local resume entries must now match the pending interrupt; answers from a different thread, resource, or while paused elsewhere are rejected with `MASTRA_INTERRUPT_NOT_PENDING`.
+- For local agents, a resume entry must match the pending interrupt of the same thread and resource. Any other answer ends the run with `MASTRA_INTERRUPT_NOT_PENDING`. This includes a run that paused under one `resourceId` and is answered under another, for example a guest who signs in before answering.
+- Requests for one thread should go to one server process at a time. A local agent that isn't registered on a `Mastra` instance must pause and resume in the same process and on the same agent object.
 - Local interrupt ids now carry an extra unique suffix; clients must send the id back unchanged.
 - Client tools sharing a name with a server-side tool are now dropped with a warning instead of being offered.
-- Subclasses with required constructor arguments must override `constructClone`.
-- Requires `fast-json-patch` `^3.2.0`.
 
 ## 2.1.1 — 2026-12-08
 
