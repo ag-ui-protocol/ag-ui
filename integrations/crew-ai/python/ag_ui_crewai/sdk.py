@@ -76,6 +76,10 @@ from .utils import yield_control, convert_litellm_multimodal_to_agui
 
 _LOGGER = logging.getLogger(__name__)
 
+# Where a message model with no ``id`` field (CrewAI's ConversationMessage)
+# carries its AG-UI id, for MESSAGES_SNAPSHOT to give it back.
+AGUI_MESSAGE_ID_KEY = "ag_ui_message_id"
+
 class CopilotKitProperties(BaseModel):
     """CopilotKit properties"""
     actions: List[Any] = Field(default_factory=list)
@@ -1225,6 +1229,10 @@ def litellm_messages_to_ag_ui_messages(messages: List[LiteLLMMessage]) -> List[M
 
         if message_dict.get("role") == "reasoning":
             continue
+
+        metadata = message_dict.get("metadata")
+        if message_dict.get("id") is None and isinstance(metadata, Mapping):
+            message_dict = {**message_dict, "id": metadata.get(AGUI_MESSAGE_ID_KEY)}
 
         # whitelist the fields we want to keep
         whitelist = ["content", "role", "tool_calls", "id", "name", "tool_call_id"]

@@ -9,11 +9,12 @@ from dataclasses import dataclass, field
 import logging
 import threading
 import time
-from typing import Any, Sequence
+from typing import Any, Sequence, get_args
 
 from pydantic import BaseModel, model_serializer
 
 from ._config import resolve_max_conversation_workers
+from .sdk import AGUI_MESSAGE_ID_KEY
 from .utils import dump_agui_message
 
 
@@ -547,20 +548,40 @@ class ConversationalTurn:
     current_media: list[dict[str, Any]]
 
 
-def prepare_conversational_turn(messages: Sequence[Any]) -> ConversationalTurn:
-    """Prepare one public ``stream_turn`` invocation from AG-UI history."""
+_INSTRUCTION_ROLES = frozenset({"system", "developer"})
+
+
+def _instructions_kept(
+    messages: Sequence[dict[str, Any]], keep_instructions: bool
+) -> list[dict[str, Any]]:
+    if not keep_instructions:
+        return [m for m in messages if m.get("role") not in _INSTRUCTION_ROLES]
+    # CrewAI's conversation messages have no developer role.
+    return [
+        {**m, "role": "system"} if m.get("role") == "developer" else m
+        for m in messages
+    ]
+
+
+def prepare_conversational_turn(
+    messages: Sequence[Any], *, keep_instructions: bool = False
+) -> ConversationalTurn:
+    """Prepare one public ``stream_turn`` invocation from AG-UI history.
+
+    System and developer messages stay in the history, each in its place, only
+    with ``keep_instructions``: for a request the endpoint trusts with
+    instructions. Otherwise they are dropped.
+    """
     dumped = [dump_agui_message(message) for message in messages]
     current_index = (
         len(dumped) - 1 if dumped and dumped[-1].get("role") == "user" else None
     )
 
     if current_index is None:
-        history = [message for message in dumped if message.get("role") != "system"]
+        history = _instructions_kept(dumped, keep_instructions)
         return ConversationalTurn(message="", history=history, current_media=[])
 
-    history = [
-        message for message in dumped[:current_index] if message.get("role") != "system"
-    ]
+    history = _instructions_kept(dumped[:current_index], keep_instructions)
     content = dumped[current_index].get("content")
     if isinstance(content, str):
         return ConversationalTurn(
@@ -589,12 +610,41 @@ def prepare_conversational_turn(messages: Sequence[Any]) -> ConversationalTurn:
     )
 
 
-def _seeded_messages(turn: ConversationalTurn) -> list[dict[str, Any]]:
-    """One independent copy of the turn's history, plus its current media."""
+def _seeded_messages(
+    turn: ConversationalTurn, *, as_models: bool = False
+) -> list[dict[str, Any]]:
+    """One independent copy of the turn's history, plus its current media.
+
+    ``as_models``: for a state that validates its history into message models.
+    An assistant message that only calls tools has no ``content``, which
+    CrewAI's ``ConversationMessage`` requires, so it is given ``None``. Its
+    model has no ``id`` either, so the AG-UI id rides in its metadata, where
+    MESSAGES_SNAPSHOT reads it back; without it every snapshot renames the thread.
+    """
     seeded = copy.deepcopy(turn.history)
     if turn.current_media:
         seeded.append({"role": "user", "content": copy.deepcopy(turn.current_media)})
+    if as_models:
+        seeded = [_model_input(message) for message in seeded]
     return seeded
+
+
+def _model_input(message: dict[str, Any]) -> dict[str, Any]:
+    message = {"content": None, **message}
+    message_id = message.pop("id", None)
+    if isinstance(message_id, str):
+        message["metadata"] = {
+            **(message.get("metadata") or {}),
+            AGUI_MESSAGE_ID_KEY: message_id,
+        }
+    return message
+
+
+def _holds_message_models(state: Any) -> bool:
+    """Whether ``state`` validates ``messages`` into models, not plain dicts."""
+    field = getattr(type(state), "model_fields", {}).get("messages")
+    item = next(iter(get_args(getattr(field, "annotation", None))), None)
+    return isinstance(item, type) and issubclass(item, BaseModel)
 
 
 def hydrate_conversational_flow(
@@ -619,12 +669,13 @@ def hydrate_conversational_flow(
     ``deepcopy`` is safe on these: every message came from
     :func:`~.utils.dump_agui_message`, whose output is JSON-shaped.
     """
-    hydrated = {**inputs, "messages": _seeded_messages(turn)}
+    state = getattr(flow, "_state", None)
+    as_models = _holds_message_models(state)
+    hydrated = {**inputs, "messages": _seeded_messages(turn, as_models=as_models)}
     # The flow's own set. Validation builds a new LIST for the pydantic branch but
     # passes the dicts inside it through, so both branches need this.
-    flow_inputs = {**hydrated, "messages": _seeded_messages(turn)}
+    flow_inputs = {**hydrated, "messages": _seeded_messages(turn, as_models=as_models)}
 
-    state = getattr(flow, "_state", None)
     if isinstance(state, dict):
         state.update(flow_inputs)
         return hydrated

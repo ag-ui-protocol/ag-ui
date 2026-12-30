@@ -149,6 +149,15 @@ immediately before** the current turn, so the model still sees them in order. Ea
 HTTP request finalizes its own CrewAI trace even if the Flow's conversation config
 would normally defer finalization across turns.
 
+A turn's own words stream. What CrewAI streams from the turn's model calls (an
+`LLM(stream=True)` the Flow calls, or a standalone Agent's run) goes out as
+`TEXT_MESSAGE_START` / `TEXT_MESSAGE_CONTENT` / `TEXT_MESSAGE_END`, one message per
+model call, under the id the reply keeps in every `MESSAGES_SNAPSHOT`. A Flow that
+streams through `copilotkit_stream` calls litellm itself, so CrewAI streams nothing
+for it to send twice. A crew task's agents are not the turn's reply, so a Crew the
+Flow kicks off does not stream into the conversation. Words the model says before
+a tool call stay with that call.
+
 Conversational mode requires CrewAI's ordered `StreamFrame` transport and a Flow
 that both sets `conversational=True` and exposes `stream_turn`. If any part of
 that contract is unavailable, the endpoint emits a correlated `RUN_ERROR` with
@@ -156,6 +165,32 @@ code `AGUI_CREWAI_CONVERSATIONAL_FLOW_UNSUPPORTED`; it never silently falls back
 to a regular Flow kickoff. `get_capabilities()["conversationalFlows"]` declares
 whether the installed runtime exposes both the required transport and public
 turn API.
+
+#### Standalone Agents
+
+The same endpoint serves a standalone CrewAI `Agent` (one with `Agent.as_flow()`,
+such as a standalone agent project's) as a conversation. Pass the Agent itself:
+
+```python
+from crewai import Agent
+from crewai.project import load_agent_project
+
+agent = load_agent_project("./support_agent")  # or Agent(..., conversational=True)
+
+add_crewai_flow_fastapi_endpoint(app, agent, "/agent", conversational=True)
+```
+
+Each run gives a copy of the Agent the request's `tools` as well as its own. Those
+belong to the application: when the model calls one, the Agent's run ends and the
+call goes back as `TOOL_CALL_START` / `TOOL_CALL_ARGS` / `TOOL_CALL_END` under the
+model's own tool call id, with no `TOOL_CALL_RESULT`, and the run's last
+`MESSAGES_SNAPSHOT` ends on that call. The application's result arrives in the
+next run's messages and the Agent carries on from it. The Agent's own tools run on
+the server as before. A request tool named like one of the Agent's own is not
+given to it.
+
+A request with instruction authority keeps its system and developer messages for
+the Agent's model, as on any conversational Flow.
 
 #### Cancellation is containment, not termination
 
