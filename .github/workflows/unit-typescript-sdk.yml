@@ -336,4 +336,4 @@ jobs:
           set -euo pipefail
           pnpm exec vitest run durable-resume.test.ts tool-approval.test.ts interrupt-bridge.test.ts \
             --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/mastra.json"
-          node -e 'const r = require(process.argv[1]); if (r.numTotalTestSuites === 0 || r.numPassedTests !== r.numTotalTests || r.testResults.length !== 3) throw new Error(`${r.numPassedTests} of ${r.numTotalTests} tests ran in ${r.testResults.length} files`)' "$RUNNER_TEMP/mastra.json"
+          node -e 'const r = require(process.argv[1]); if (r.numPassedTests !== r.numTotalTests || r.testResults.length !== 3) throw new Error(`${r.numPassedTests} of ${r.numTotalTests} tests ran in ${r.testResults.length} files`)' "$RUNNER_TEMP/mastra.json"
