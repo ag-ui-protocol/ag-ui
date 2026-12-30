@@ -1,5 +1,5 @@
 import { mergeMap } from "rxjs/operators";
-import jsonpatch from "fast-json-patch";
+import { applyPatchWithinCopyBudget, createCopyBudget } from "../json-patch";
 
 import {
   BaseEvent,
@@ -108,6 +108,10 @@ export const convertToLegacyEvents =
   (threadId: string, runId: string, agentName: string) =>
   (events$: Observable<BaseEvent>): Observable<LegacyRuntimeProtocolEvent> => {
     let currentState: Record<string, unknown> = {};
+    // The copy operations of every STATE_DELTA this bridge applies share one
+    // budget (see json-patch.ts), as the state they patch does: one bridge is
+    // one run.
+    const copyBudget = createCopyBudget();
     let running = true;
     let active = true;
     let nodeName = "";
@@ -370,8 +374,7 @@ export const convertToLegacyEvents =
             // apply/default.ts does with the same failure.
             let patched: Record<string, unknown>;
             try {
-              patched = jsonpatch.applyPatch(currentState, deltaEvent.delta, true, false)
-                .newDocument;
+              patched = applyPatchWithinCopyBudget(currentState, deltaEvent.delta, copyBudget);
             } catch (error: unknown) {
               const errorMessage = error instanceof Error ? error.message : String(error);
               warnLegacy(

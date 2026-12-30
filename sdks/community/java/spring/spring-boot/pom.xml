@@ -55,7 +55,7 @@
 
         <!-- ag-ui is published to Maven Central, so resolve the release directly. -->
         <ag-ui.version>0.1.1</ag-ui.version>
-        <spring-boot.version>4.1.0</spring-boot.version>
+        <spring-boot.version>4.2.0</spring-boot.version>
         <junit.version>5.10.2</junit.version>
         <jacoco.version>0.8.13</jacoco.version>
     </properties>

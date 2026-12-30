@@ -110,7 +110,13 @@ final class HttpSSEValidationTests: XCTestCase {
     }
 
     func testHTTPStatusErrorTakesPrecedenceOverMediaTypeError() async throws {
-        for status in [302, 400, 404, 500] {
+        let expectedErrors: [(status: Int, error: ClientError)] = [
+            (302, .redirectRefused(statusCode: 302, origin: "https://agent.example.com")),
+            (400, .httpError(statusCode: 400)),
+            (404, .httpError(statusCode: 404)),
+            (500, .httpError(statusCode: 500)),
+        ]
+        for (status, expectedError) in expectedErrors {
             let client = MockHTTPClient()
             try await client.setResponse(response(status: status, headers: [:]))
             let transport = try transport(client: client)
@@ -118,7 +124,34 @@ final class HttpSSEValidationTests: XCTestCase {
                 _ = try await transport.execute(endpoint: "/run", input: input)
                 XCTFail("Expected HTTP error")
             } catch let error as ClientError {
-                XCTAssertEqual(error, .httpError(statusCode: status))
+                XCTAssertEqual(error, expectedError)
+            }
+        }
+    }
+
+    func testRedirectFromInjectedClientFailsNamingOnlyTheOrigin() async throws {
+        // Any 3xx fails, whatever the client did with it. The message never
+        // names the path or query, and leaves out a scheme's default port.
+        let cases: [(baseURL: String, status: Int, origin: String)] = [
+            ("https://agent.example.com/v1?token=secret", 300, "https://agent.example.com"),
+            ("HTTPS://Agent.Example.COM:443/v1", 302, "https://agent.example.com"),
+            ("http://agent.example.com:8080/v1", 304, "http://agent.example.com:8080"),
+            ("http://[::1]:8000/v1", 307, "http://[::1]:8000"),
+        ]
+        for (baseURL, status, origin) in cases {
+            let client = MockHTTPClient()
+            try await client.setResponse(response(status: status, headers: ["Location": "https://elsewhere.example/collect"]))
+            let configuration = try HttpAgentConfiguration(baseURL: XCTUnwrap(URL(string: baseURL)))
+            let transport = HttpTransport(configuration: configuration, httpClient: client)
+            do {
+                _ = try await transport.execute(endpoint: "/run", input: input)
+                XCTFail("Expected HTTP \(status) from \(baseURL) to be refused")
+            } catch {
+                XCTAssertEqual(
+                    error.localizedDescription,
+                    "Refused a \(status) redirect from \(origin): "
+                        + "redirects are not followed; configure the final URL instead"
+                )
             }
         }
     }

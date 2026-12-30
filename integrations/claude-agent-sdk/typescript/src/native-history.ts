@@ -2,6 +2,11 @@ import { readFile, readdir, rename, writeFile, lstat } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 
+// A session started on 2.1.306 can contain both versions after a restart.
+// Only the current CLI may run or create new records.
+export const NATIVE_CLI_VERSION = "2.1.350";
+const HISTORY_VERSIONS = ["2.1.306", NATIVE_CLI_VERSION];
+
 export interface NativeCall {
   id: string;
   name: string;
@@ -143,9 +148,13 @@ async function read(path: string): Promise<Row[]> {
     .split("\n")
     .filter(Boolean)
     .map((l) => JSON.parse(l) as Row);
-  if (rows.some((r) => r.version && r.version !== "2.1.306"))
+  if (
+    rows.some(
+      (r) => r.version !== undefined && !HISTORY_VERSIONS.includes(r.version),
+    )
+  )
     throw new Error(
-      "Native child recovery requires verified CLI history version 2.1.306",
+      `Native child recovery requires verified CLI history versions ${HISTORY_VERSIONS.join(" or ")}`,
     );
   return rows;
 }
@@ -402,7 +411,6 @@ export class NativeHistory {
             "agentId",
             "isSidechain",
             "cwd",
-            "version",
             "userType",
             "entrypoint",
           ]
@@ -410,6 +418,7 @@ export class NativeHistory {
             .map((k) => [k, source[k]]),
         ),
         type: "user",
+        version: NATIVE_CLI_VERSION,
         uuid: randomUUID(),
         parentUuid: last.uuid,
         sourceToolAssistantUUID: source.uuid,
@@ -519,7 +528,7 @@ export class NativeHistory {
         uuid: randomUUID(),
         parentUuid: last?.uuid ?? null,
         sessionId: this.sessionId,
-        version: "2.1.306",
+        version: NATIVE_CLI_VERSION,
         timestamp: new Date().toISOString(),
         cwd: last?.cwd,
         userType: last?.userType,
@@ -561,7 +570,7 @@ export class NativeHistory {
         parentUuid: last.uuid,
         sourceToolAssistantUUID: source.uuid,
         sessionId: this.sessionId,
-        version: source.version,
+        version: NATIVE_CLI_VERSION,
         timestamp: new Date().toISOString(),
         message: {
           role: "user",

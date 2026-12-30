@@ -62,6 +62,7 @@ export type ReasoningInProgress = {
   type?: LangGraphReasoning["type"];
   messageId: string;
   signature?: string;
+  summaryPart?: boolean;
 };
 
 export interface RunMetadata {
@@ -161,4 +162,7 @@ export interface LangGraphReasoning {
   // message id so the streamed message reconciles with the snapshot copy
   // emitted under the same id.
   id?: string;
+  // A summary part of an OpenAI reasoning item, where `index` is the part's
+  // index within the item.
+  summaryPart?: boolean;
 }

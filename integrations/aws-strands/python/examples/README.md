@@ -82,7 +82,10 @@ The root route lists the available demos:
 | `/multi-agent`              | Strands graph of agents, streamed as steps                      |
 
 Point the AG-UI Dojo (or any AG-UI client) at these SSE endpoints to see the
-Strands wrapper translate provider events into protocol-native messages.
+Strands wrapper translate provider events into protocol-native messages. Give the
+client the final URL, with a trailing slash, such as
+`http://localhost:8000/agentic-chat/`. Without the slash the server answers with
+a redirect, which `HttpAgent` from `@ag-ui/client` does not follow.
 
 ### The Strands harness
 

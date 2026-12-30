@@ -6,6 +6,8 @@
 - Approved commands can run within the workspace policy. Denied commands stay blocked.
 - Built-in tools retain their events. Frontend tools continue to run without a second approval prompt.
 
+Thanks to Qedix by Qohere (@qedix) for reporting an issue fixed in this release.
+
 ### Breaking changes
 
 - The minimum supported version of `google-antigravity` is now 0.1.9 for pooled connection support.

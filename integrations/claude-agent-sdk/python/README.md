@@ -30,7 +30,7 @@ add_claude_fastapi_endpoint(app=app, adapter=adapter, path="/my_agent")
 - **Context injection** - Context and state injected into prompts for agent awareness
 - **Event cleanup** - Hanging events (tool calls, reasoning blocks) automatically closed on stream end
 - **Custom tools via MCP** - Define custom tools using Claude SDK's @tool decorator
-- **Forwarded props** - Per-run option overrides with security whitelist
+- **Forwarded props** - Per-run option overrides with security whitelist (`ALLOWED_FORWARDED_PROPS`). `forwarded_props` keys starting with `openbot` (such as `openbotRun` or `openbotThreadId`) are host metadata: they are never applied to Claude options and are dropped without a warning (debug log only). Any other key not in the whitelist is dropped with a warning.
 
 ## Examples
 
@@ -61,6 +61,60 @@ pnpm dev
 ```
 
 Visit **http://localhost:3000** and select **"Claude Agent SDK (Python)"**
+
+## Keeping quiet runs alive (heartbeat)
+
+A tool that takes minutes (submitting a job to a cluster and waiting for it, say) leaves the run
+with nothing to stream. Hosts, proxies and load balancers commonly treat a silent stream as dead
+and cut it. While a run is open and no event has been sent for `heartbeat_interval` seconds, the
+adapter sends a keepalive:
+
+```json
+{ "type": "CUSTOM", "name": "claude:heartbeat", "value": {} }
+```
+
+Subscribers should ignore unrecognized `CUSTOM` event names. Treat `claude:heartbeat` as a
+transport keepalive only. It carries no information about tool progress.
+It is never sent before `RUN_STARTED` or after `RUN_FINISHED`/`RUN_ERROR`, and it never delays or
+reorders the run's own events.
+
+| Setting                                          | Effect                                                      |
+| ------------------------------------------------ | ----------------------------------------------------------- |
+| `ClaudeAgentAdapter(..., heartbeat_interval=15)` | Seconds of quiet before a keepalive. Wins over the env var. |
+| `AG_UI_HEARTBEAT_SECONDS=15`                     | Same, when the constructor does not set it.                 |
+| default                                          | 30 seconds.                                                 |
+| `0` (either way)                                 | Off.                                                        |
+
+Any other value must be at least 1 second and at most 2147483.647 seconds (about 24.8 days, the
+TypeScript adapter's limit). `heartbeat_interval` takes any real number except a `bool`.
+`AG_UI_HEARTBEAT_SECONDS` takes plain decimal seconds only (`15`, `2.5`): no sign, exponent,
+`0x`/`0b`/`0o` prefix, `_` separator or non-ASCII digit, so the TypeScript adapter reads the same
+value the same way. Surrounding whitespace is ignored, and an empty or blank variable counts as
+unset (the default applies). Anything else, a negative, non-finite or non-numeric value (a string
+or `True` included), makes the constructor raise `ValueError`. The interval is read once, when the
+adapter is constructed, so changing `AG_UI_HEARTBEAT_SECONDS` later has no effect on that adapter.
+
+Pick an interval below the shortest idle timeout between the agent and the browser. A `CUSTOM`
+event is used rather than an SSE comment (`: keep-alive`) because a comment only keeps the
+connection busy: it never reaches an AG-UI client as an event, so a host that watches for events
+rather than bytes would still see a silent run. The name is exported as
+`ag_ui_claude_sdk.HEARTBEAT_EVENT_NAME` if a frontend wants to filter it.
+
+On the legacy client bridge (`legacy_to_be_removed_runAgentBridged` in `@ag-ui/client`), every
+`CUSTOM` event becomes a `MetaEvent` with the same name and value, and heartbeats are no exception:
+legacy consumers receive `MetaEvent` `claude:heartbeat` and should ignore names they do not know.
+The bridge is shared by every integration, so it does not single heartbeats
+out.
+
+### Query timeout (`query_timeout_seconds`)
+
+`query_timeout_seconds` (default `300`) caps how long a whole query may take, from the moment the
+adapter starts reading the Claude SDK's response. It caps the query's total duration, not silence:
+heartbeats do not extend it, and a run that is still streaming is cut all the same. When the cap
+runs out the run ends with `RUN_ERROR` ("Query timed out after …s"). A deployment whose tool calls
+can take longer than that should pass a larger value, or `None` or `0` for no cap. A negative, NaN
+or infinite value, a `bool`, a non-number, or a value above 2147483.647 (the TypeScript adapter's
+maximum) raises `ValueError` when the adapter is built.
 
 ## Session Persistence
 
@@ -125,9 +179,9 @@ the SDK hook contract; cancelled responses deny the call. Existing host hooks
 still apply; avoid a second unconditional deferral hook for the same call.
 The adapter restores the original session with `fork_session=False` and uses
 `--await-initialize` so callback registration precedes automatic saved-tool replay.
-It receives that replay without sending an empty user message. Tested versions:
-Python SDK **0.2.166**, bundled CLI **2.1.299**, AG-UI **1.0**. Use the bundled CLI;
-custom binaries older than 2.1.261 lack the startup barrier. Local transcript
+It receives that replay without sending an empty user message. The pinned
+Python SDK **0.2.197** bundles CLI **2.1.350**. Custom binaries older than
+2.1.261 lack the startup barrier. Local transcript
 lookup needs matching host/query `CLAUDE_CONFIG_DIR` settings.
 
 Frontend deferrals under `mcp__ag_ui__` use an authenticated loopback HTTP
@@ -138,7 +192,11 @@ original frontend tool declarations (`frontendTools` in TypeScript,
 `ToolMessage` with `tools: []` can resume the original call after restart.
 Tool errors retain their native failure flag. Other host-provided in-process SDK
 MCP deferrals remain guarded because those servers register too late for replay.
-Durable deferral supports **one tool call at a time**, not parallel calls.
+Durable deferral keeps **one tool call pending at a time**. When several
+calls are deferred in one streamed response, the [bundled CLI](https://code.claude.com/docs/en/hooks#defer-several-tool-calls-in-one-response)
+refuses the extra calls and asks Claude to request them again. A retry has
+a new ID and needs its own authorization. Wait for the final pending IDs
+before executing frontend calls. A streamed tool call can still be refused.
 
 `PYTHONPATH=. python scripts/probe_durable_resume.py` uses a localhost fake
 provider and disposable synthetic native files. It constructs a new adapter for
@@ -178,7 +236,7 @@ SDK-error and transport-exception endings, using a JSON-serializing binding stor
 and mocked SDK workers. They verify a new user turn through a fresh adapter and do
 not call a hosted model or repair already-stale persisted bindings.
 
-If several calls are deferred before a result is available, the adapter saves
+If several calls remain unresolved at the end of the run, the adapter saves
 all observed original IDs, names and arguments in
 `SessionBinding.unsupported_pending_tools`, retains the SDK's `pending` call,
 and emits `RUN_ERROR`. Persist this optional field in custom binding stores.
@@ -206,12 +264,33 @@ session, tool configuration, result ownership and approval checks.
 
 Parent completion, an Agent launch result, and task completion notifications do
 not resolve a child's tool call. The adapter tracks observed child tool uses
-until a native result matches both the tool ID and `parent_tool_use_id`. At
-parent completion, unresolved calls are retained in `unsupported_pending_tools`
-with their original ID, name, input and `parentToolUseId`; the run emits
-`RUN_ERROR`. Persist this field unchanged. Cold continuation is rejected before
-starting the SDK, even when only one child call is unresolved. Child identities
-are never exposed as actionable parent-session approvals.
+until a native result matches both the tool ID and `parent_tool_use_id`.
+
+When the parent turn ends, only a child call the SDK genuinely deferred (by the
+deferral hook, or as the turn's pending deferral) is kept. It is saved in
+`unsupported_pending_tools` with its original ID, name, input and `parentToolUseId`, and
+marked `deferred: true`. Persist this field unchanged. Cold continuation of such
+a thread is rejected before starting the SDK, even when only one deferred child
+call is open. Child identities are never exposed as actionable parent-session
+approvals.
+
+Any other child call still open at turn end (for example under a background
+subagent, or after an error result mid-subagent) is dropped and logged; it does
+not block the thread. The parent session never resumes such a call. Child tool
+calls stream to the client live, like any other tool call. Before `RUN_FINISHED`,
+each dropped child the client saw start is closed with a `TOOL_CALL_RESULT` whose
+content is "The subagent ended before this call returned a result." (exported as
+`ag_ui_claude_sdk.ABANDONED_CHILD_TOOL_RESULT`); the `MESSAGES_SNAPSHOT` tool message carries the same text as content and
+`error`. Without it the client would report the child as pending. A late SDK answer
+for a closed child is not sent. A deferred call gets no closing result.
+
+Threads already blocked by an older release recover on the next new user
+message: a binding whose `unsupported_pending_tools` holds only child entries without
+the `deferred` marker is cleared and saved before the SDK starts. Only a request
+whose last message is a user message clears it: a resume decision, a trailing tool
+result, an assistant-last request or an empty history leaves it unchanged. Bindings saved by older
+releases carry no marker, so a genuinely deferred child saved by an older
+release is cleared too, unless that child is the binding's pending call.
 
 The SDK documents [subagent continuation](https://code.claude.com/docs/en/agent-sdk/subagents#resume-subagents)
 through a new prompt naming the agent, but this is not a verified exact-call
@@ -231,8 +310,13 @@ starting the SDK or making a model request. Answer with `resume` containing the
 original `interruptId`, `status: "resolved"`, and `payload: { behavior: "allow" }`
 (or `"deny"`). Cancellation is also treated as denial.
 
-This mode requires a local POSIX runtime and bundled CLI **2.1.306**. It
-reconstructs parallel root and child calls, including nested and background
+This mode requires a local POSIX runtime and bundled CLI **2.1.350**.
+It can resume interrupted sessions from **2.1.306** and read histories
+containing both versions. Upgrade every writer for a session together.
+Once the new connector writes a 2.1.350 record, the previous connector
+will reject that session. Other CLI history versions are unsupported.
+
+It reconstructs parallel root and child calls, including nested and background
 children linked through native `.meta.json` files. Ambiguous identities,
 remote/SessionStore, forked, and rewound sessions fail closed. Default single-call
 `defer` recovery and its safeguards remain unchanged.
@@ -310,7 +394,7 @@ as canonical calls or results. Ambiguous child identities remain unsupported.
 Pass `native_child_recovery=NativeChildRecoveryConfig(directory, tools, execute,
 acquire, timeout_seconds=10)` to `ClaudeAgentAdapter`. The timeout must be below
 50 seconds. This mode uses a version-pinned isolated subprocess transport;
-`claude-agent-sdk==0.2.170` is required.
+`claude-agent-sdk==0.2.197` is required.
 
 The standalone regression harness uses separate host processes, a localhost
 synthetic provider, and disposable native files. No paid inference or Intelligence
