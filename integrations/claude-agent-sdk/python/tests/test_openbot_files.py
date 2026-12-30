@@ -2031,7 +2031,7 @@ async def test_redirect_is_refused_naming_where_it_pointed(workdir):
     result = await download_tool(redirect, workdir).handler({"attachment_id": "att-1"})
     text = result["content"][0]["text"]
     assert result["is_error"] is True
-    assert "redirect" in text and "https://storage.example/blob?sig=1" in text
+    assert "redirect" in text and "https://storage.example/blob?***" in text
     assert len(calls) == 1
     assert not (workdir / "attachments").exists()
 
@@ -2416,6 +2416,101 @@ def test_a_url_setting_shown_in_an_error_drops_everything_before_the_at(url):
     with pytest.raises(ValueError) as raised:
         OpenBotConnection.from_settings(url=url, token=TOKEN)
     assert "TOKEN" not in str(raised.value) and "s3cret" not in str(raised.value)
+
+
+@pytest.mark.parametrize("url, shown", [
+    # A login, however the rest of the URL reads.
+    ("user:s3cret@openbot.example", "***@openbot.example"),
+    ("http:user:s3cret@openbot.example/api", "http:***@openbot.example/api"),
+    ("https:/user:s3cret@openbot.example", "https:/***@openbot.example"),
+    ("//user:s3cret@openbot.example", "//***@openbot.example"),
+    ("user://s3cret@openbot.example", "***@openbot.example"),
+    ("https://user:x/s3cret@openbot.example/api", "https://***@openbot.example/api"),
+    ("https://user:x@s3cret@openbot.example", "https://***@openbot.example"),
+    ("https://user:s3cret%40openbot.example", "https://***@openbot.example"),
+    # With a ? or # before the @, what follows may be a query as well as a host.
+    ("https://user:x?s3cret@openbot.example", "https://***"),
+    ("https://user:x#s3cret@openbot.example", "https://***"),
+    ("https://openbot.example/cb?to=a@b.example&sig=s3cret", "https://***"),
+    # No @: a port that is no number may be a password.
+    ("https://user:s3cret", "https://user:***"),
+    ("https://user:x/s3cret", "https://user:***"),
+    ("user:s3cret", "user:***"),
+    # Queries and fragments.
+    ("https://openbot.example/api?token=s3cret", "https://openbot.example/api?***"),
+    ("https://openbot.example/api#token=s3cret", "https://openbot.example/api#***"),
+    ("https://[::1?token=s3cret", "https://[::1?***"),
+    ("/login?next=s3cret", "/login?***"),
+    # Nothing to hide.
+    ("https://openbot.example:8443/api", "https://openbot.example:8443/api"),
+    ("https://openbot.example:99999", "https://openbot.example:99999"),
+    ("http://[::1]:3000/api", "http://[::1]:3000/api"),
+    ("https://[::1", "https://[::1"),
+    ("ftp://openbot.example/api", "ftp://openbot.example/api"),
+    ("openbot.example:3000", "openbot.example:3000"),
+    ("garbage-value", "garbage-value"),
+])
+def test_a_shown_url_hides_logins_queries_and_fragments(url, shown):
+    assert openbot_files._shown_setting(url) == shown
+
+
+@pytest.mark.parametrize("url", [
+    "user:s3cret@openbot.example", "http:user:s3cret@openbot.example", "https://user:x/s3cret@openbot.example",
+    "https://user:x?s3cret@openbot.example", "https://user:x#s3cret@openbot.example",
+    "https://openbot.example?token=s3cret", "https://user:s3cret",
+])
+@pytest.mark.parametrize("setting", ["OPENBOT_URL", "OPENBOT_TOOL_URL"])
+def test_no_malformed_url_setting_shows_a_secret(monkeypatch, caplog, setting, url):
+    monkeypatch.setenv(setting, url)
+    with caplog.at_level(logging.DEBUG, logger="ag_ui_claude_sdk"):
+        try:
+            OpenBotConnection.from_settings(None, TOKEN)
+        except ValueError as error:
+            assert setting in str(error) and "s3cret" not in str(error)
+        else:
+            assert setting == "OPENBOT_TOOL_URL"  # its query is dropped, so it may still name an origin
+    assert "s3cret" not in caplog.text
+
+
+def test_the_tool_url_warning_shows_no_part_of_a_login_with_a_slash(monkeypatch, caplog):
+    monkeypatch.setenv("OPENBOT_TOOL_URL", "https://s3cret/x@openbot.example/other")
+    with caplog.at_level(logging.WARNING, logger="ag_ui_claude_sdk.openbot_files"):
+        OpenBotConnection.from_settings(None, TOKEN)
+    assert "OPENBOT_TOOL_URL does not end in" in caplog.text and "s3cret" not in caplog.text
+
+
+REDIRECTS = [
+    ("https://user:s3cret@storage.example/blob", "https://***@storage.example/blob"),
+    ("https://storage.example/blob?sig=s3cret", "https://storage.example/blob?***"),
+    ("/login#token=s3cret", "/login#***"),
+]
+
+
+@pytest.mark.parametrize("location, shown", REDIRECTS)
+async def test_an_upload_redirect_is_shown_and_logged_without_secrets(workdir, caplog, location, shown):
+    (workdir / "a.txt").write_text("hi")
+
+    async def redirecting(request):
+        return httpx.Response(307, headers={"location": location})
+
+    sender = FileSender(workdir, connection(redirecting), RUN)
+    with caplog.at_level(logging.DEBUG, logger="ag_ui_claude_sdk"):
+        assert await sender.prepare("tc1", {"path": "a.txt"}) is None
+    reason = await refusal_of(sender, "tc1")
+    assert f"redirect (307) to {shown}." in reason and "s3cret" not in reason
+    assert f"(307) to {shown};" in caplog.text and "s3cret" not in caplog.text
+
+
+@pytest.mark.parametrize("location, shown", REDIRECTS)
+async def test_a_download_redirect_is_shown_and_logged_without_secrets(workdir, caplog, location, shown):
+    async def redirecting(request):
+        return httpx.Response(307, headers={"location": location})
+
+    with caplog.at_level(logging.DEBUG, logger="ag_ui_claude_sdk"):
+        result = await download_tool(redirecting, workdir).handler({"attachment_id": "att-1"})
+    text = result["content"][0]["text"]
+    assert f"redirect (307) to {shown}." in text and "s3cret" not in text
+    assert shown in caplog.text and "s3cret" not in caplog.text
 
 
 def test_the_send_file_definition_of_a_dict_keeps_its_extra_keys():

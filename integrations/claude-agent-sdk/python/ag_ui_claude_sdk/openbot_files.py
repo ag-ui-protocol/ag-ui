@@ -172,18 +172,35 @@ def _visible_ascii(value: str) -> bool:
     return bool(value) and all("\x21" <= ch <= "\x7e" for ch in value)
 
 
+#: Where a URL's login or host starts: after ``http(s):`` and any slashes, or any scheme's ``//``.
+_URL_START = re.compile(r"(?:https?:)?[/\\]*", re.IGNORECASE)
+_ANY_URL_START = re.compile(r"(?:[a-z][a-z0-9+.\-]*:(?=[/\\]{2}))?[/\\]*", re.IGNORECASE)
+#: An ``@`` as written, percent-encoded, or in a form Unicode normalises to it.
+_AT = re.compile("@|%40|\uff20|\ufe6b")
+
+
 def _shown_setting(value: str) -> str:
-    """A URL setting as an error may show it: whatever stands before an ``@`` in its
-    authority (a user name, a password, a token) replaced by ``***``."""
-    try:
-        parts = urlsplit(value)
-    except ValueError:
-        # Unparseable: hide whatever stands between ``//`` and an ``@``.
-        return re.sub(r"//[^/?#]*@", "//***@", value)
-    if "@" not in parts.netloc:
-        return value
-    host = parts.netloc.rpartition("@")[2]
-    return urlunsplit((parts.scheme, f"***@{host}", parts.path, parts.query, parts.fragment))
+    """A URL (a setting, or where a redirect points) as a message or log line may show it.
+
+    What may be a secret is replaced by ``***``: everything before the last
+    ``@``, whatever it holds (a login with a ``/`` in it, say, does not parse
+    as one), a query and a fragment. The URL may be malformed, so it is not
+    parsed, and what could be read either way is hidden: all of it, when a
+    ``?`` or ``#`` before the ``@`` may start a query or belong to a password;
+    and what follows a host's ``:`` when that is no port.
+    """
+    ats = list(_AT.finditer(value))
+    if ats:
+        start = value[:match.end()] if (match := _URL_START.match(value)) else ""
+        if re.search(r"[?#]", value[:ats[-1].start()]):
+            return f"{start}***"
+        value = f"{start}***@{value[ats[-1].end():]}"
+    else:
+        start = match.group() if (match := _ANY_URL_START.match(value)) else ""
+        host, colon, port = re.split(r"[/\\?#]", value[len(start):], maxsplit=1)[0].partition(":")
+        if colon and not host.startswith("[") and not re.fullmatch(r"[0-9]*", port):
+            return f"{start}{host}:***"
+    return re.sub(r"([?#]).+", r"\1***", value, count=1, flags=re.DOTALL)
 
 
 def _base_url(url: str, setting: str, configured: str | None = None) -> str:
@@ -229,7 +246,9 @@ def _base_of_tool_url(tool_url: str) -> str:
             logger.warning(
                 "OPENBOT_TOOL_URL does not end in %s, so OpenBot's file route is taken to be at its origin "
                 "(%s%s). Set OPENBOT_URL if OpenBot is served under a path.",
-                TOOL_CALL_PATH, _shown_setting(urlunsplit((parts.scheme, parts.netloc, "", "", ""))),
+                TOOL_CALL_PATH,
+                # Cut from the shown URL: a login with a "/" in it reaches past what parses as the origin.
+                re.sub(r"^((?:[^/?#]*//)?[^/?#]*).*", r"\1", _shown_setting(tool_url), flags=re.DOTALL),
                 FILES_PATH,
             )
     return urlunsplit((parts.scheme, parts.netloc, base_path, "", ""))
@@ -258,8 +277,8 @@ class OpenBotConnection:
         call. ``OPENBOT_TOOL_URL`` is only a fallback for the URL, and is set
         for OpenBot's ``/call`` route too: it is used, and checked, only once
         a token is set; without one it is ignored. An error names the value
-        as configured, with anything before an ``@`` in its authority (a
-        user name, a password, a token) shown as ``***``.
+        as configured, with what may be a secret in it (anything before an
+        ``@``, a query, a fragment) shown as ``***``.
         """
         url_setting = "openbot_url"
         if url is None:
@@ -1153,10 +1172,11 @@ class FileSender:
             # Redirects are not followed (the credentials stay with OpenBot):
             # usually OPENBOT_URL names http:// for an https:// OpenBot, or
             # lacks the path OpenBot is served under.
+            shown = _shown_setting(location)
             logger.warning("OpenBot answered an upload with a redirect (%d) to %s; check OPENBOT_URL (now %s)",
-                           response.status_code, location, _shown_setting(self.connection.url))
+                           response.status_code, shown, _shown_setting(self.connection.url))
             raise UploadFailed(
-                f"OpenBot answered a redirect ({response.status_code}) to {location}. The agent's credentials "
+                f"OpenBot answered a redirect ({response.status_code}) to {shown}. The agent's credentials "
                 "are not sent on to another address. Nothing was sent."
             )
         if not response.is_success:
@@ -1623,7 +1643,7 @@ async def download_attachment(
             location = response.headers.get("location")
             if 300 <= response.status_code < 400 and location:
                 raise FileRefused(
-                    f"OpenBot answered a redirect ({response.status_code}) to {location}. The agent's "
+                    f"OpenBot answered a redirect ({response.status_code}) to {_shown_setting(location)}. The agent's "
                     "credentials are not sent on to another address, so nothing was downloaded."
                 )
             raise FileRefused(_refusal_text(response, nothing="downloaded"))

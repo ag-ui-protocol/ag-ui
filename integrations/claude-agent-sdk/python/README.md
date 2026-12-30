@@ -163,8 +163,10 @@ is not printable ASCII without spaces, makes the constructor raise `ValueError` 
 setting it came from. `OPENBOT_TOOL_URL` is set for OpenBot's `/call` route as well, so it is used,
 and checked, only once a token is set: its query and fragment are dropped, and without a token it is
 ignored, so a malformed one does not fail construction. A malformed `OPENBOT_TOOL_URL` (with a token
-set) raises naming the value as configured. Anything before an `@` in a URL setting's host part (a
-user name, a password, a token) is shown as `***` in the error. With only one of URL and token set, file transfer is off and a warning is logged. A run whose `openbotRun` is missing, or is not a string of printable ASCII without
+set) raises naming the value as configured. What may be a secret in a URL setting is shown as `***`
+in errors and log lines: anything before an `@` (a user name, a password, a token), a query, a
+fragment, and what follows the host's `:` when it is no port; when a `?` or `#` comes before the `@`,
+the rest is hidden too. Where a redirect points is shown the same way. With only one of URL and token set, file transfer is off and a warning is logged. A run whose `openbotRun` is missing, or is not a string of printable ASCII without
 spaces, logs a warning for that run and gets neither `path` nor the download tool.
 
 When OpenBot is configured and a run carries `openbotRun`, that run starts a new Claude client,
