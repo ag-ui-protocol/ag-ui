@@ -572,8 +572,7 @@ export class MCPAppsMiddleware extends Middleware {
                 ),
               );
               const pendingMCPToolCalls = [...issuedCalls.values()].filter(
-                (tc) =>
-                  pendingIds.has(tc.id) && toolsMap.has(tc.function.name),
+                (tc) => pendingIds.has(tc.id) && toolsMap.has(tc.function.name),
               );
 
               // Bound all middleware-owned tool chains, including UI tools.

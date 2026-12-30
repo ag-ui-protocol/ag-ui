@@ -38,3 +38,18 @@ export function toolTurn(
     createRunFinishedEvent(input.runId, input.threadId),
   ];
 }
+
+/** Issue the given calls in the first run and finish every later run without any. */
+export function createIssuingAgent(
+  calls: { name: string; id: string; args?: Record<string, unknown> }[],
+): SequenceAgent {
+  return new SequenceAgent((input, turn) => [
+    createRunStartedEvent(input.runId, input.threadId),
+    ...(turn === 0
+      ? calls.flatMap(({ name, id, args }) =>
+          toolTurn(input, name, id, JSON.stringify(args ?? {})).slice(1, -1),
+        )
+      : []),
+    createRunFinishedEvent(input.runId, input.threadId),
+  ]);
+}

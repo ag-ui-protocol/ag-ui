@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { EventType, BaseEvent, PROTOCOL_VERSION } from "@ag-ui/client";
-import { SequenceAgent, toolTurn } from "./sequence-agent";
+import { SequenceAgent, createIssuingAgent, toolTurn } from "./sequence-agent";
 import {
   MCPAppsMiddleware,
   MCPClientConfig,
@@ -663,17 +663,10 @@ describe("MCPAppsMiddleware", () => {
       mockListTools.mockResolvedValue({
         tools: [createMCPToolWithoutUI("read_me")],
       });
-      const input = createRunAgentInput({
-        messages: [
-          createAssistantMessageWithToolCalls([
-            { name: "read_me", id: "guide" },
-            { name: "frontend", id: "frontend" },
-          ]),
-        ],
-      });
-      const agent = new MockAgent([
-        createRunStartedEvent(),
-        createRunFinishedEvent(),
+      const input = createRunAgentInput();
+      const agent = createIssuingAgent([
+        { name: "read_me", id: "guide" },
+        { name: "frontend", id: "frontend" },
       ]);
       await collectEvents(
         new MCPAppsMiddleware({ mcpServers: [httpServerConfig] }).run(
@@ -1343,21 +1336,12 @@ describe("MCPAppsMiddleware", () => {
         mcpServers: [httpServerConfig],
       });
 
-      // Create an assistant message with a tool call that won't have a result
-      const assistantMsg = createAssistantMessageWithToolCalls([
+      // The agent issues a tool call but doesn't emit a tool result
+      const agent = createIssuingAgent([
         { name: "ui-weather", args: { city: "London" }, id: "tc-1" },
       ]);
 
-      // Agent emits events but doesn't emit a tool result
-      const agent = new MockAgent([
-        createRunStartedEvent(),
-        createRunFinishedEvent(),
-      ]);
-
-      // Set up input with the assistant message containing the tool call
-      const input = createRunAgentInput({
-        messages: [assistantMsg],
-      });
+      const input = createRunAgentInput();
 
       const events = await collectEvents(middleware.run(input, agent));
 
@@ -1472,16 +1456,11 @@ describe("MCPAppsMiddleware", () => {
         mcpServers: [httpServerConfig],
       });
 
-      const assistantMsg = createAssistantMessageWithToolCalls([
+      const agent = createIssuingAgent([
         { name: "ui-weather", args: {}, id: "tc-1" },
         { name: "ui-stocks", args: {}, id: "tc-2" },
       ]);
-
-      const agent = new MockAgent([
-        createRunStartedEvent(),
-        createRunFinishedEvent(),
-      ]);
-      const input = createRunAgentInput({ messages: [assistantMsg] });
+      const input = createRunAgentInput();
 
       const events = await collectEvents(middleware.run(input, agent));
 
@@ -1515,19 +1494,14 @@ describe("MCPAppsMiddleware", () => {
         mcpServers: [httpServerConfig],
       });
 
-      const assistantMsg = createAssistantMessageWithToolCalls([
+      const agent = createIssuingAgent([
         {
           name: "ui-weather",
           args: { city: "London", units: "metric" },
           id: "tc-1",
         },
       ]);
-
-      const agent = new MockAgent([
-        createRunStartedEvent(),
-        createRunFinishedEvent(),
-      ]);
-      const input = createRunAgentInput({ messages: [assistantMsg] });
+      const input = createRunAgentInput();
 
       await collectEvents(middleware.run(input, agent));
 
@@ -1551,15 +1525,10 @@ describe("MCPAppsMiddleware", () => {
         mcpServers: [httpServerConfig],
       });
 
-      const assistantMsg = createAssistantMessageWithToolCalls([
+      const agent = createIssuingAgent([
         { name: "ui-tool", args: {}, id: "tc-1" },
       ]);
-
-      const agent = new MockAgent([
-        createRunStartedEvent(),
-        createRunFinishedEvent(),
-      ]);
-      const input = createRunAgentInput({ messages: [assistantMsg] });
+      const input = createRunAgentInput();
 
       const events = await collectEvents(middleware.run(input, agent));
 
@@ -1582,15 +1551,10 @@ describe("MCPAppsMiddleware", () => {
         mcpServers: [httpServerConfig],
       });
 
-      const assistantMsg = createAssistantMessageWithToolCalls([
+      const agent = createIssuingAgent([
         { name: "ui-tool", args: {}, id: "tc-1" },
       ]);
-
-      const agent = new MockAgent([
-        createRunStartedEvent(),
-        createRunFinishedEvent(),
-      ]);
-      const input = createRunAgentInput({ messages: [assistantMsg] });
+      const input = createRunAgentInput();
 
       const events = await collectEvents(middleware.run(input, agent));
 
@@ -1652,15 +1616,10 @@ describe("MCPAppsMiddleware", () => {
         mcpServers: [httpServerConfig],
       });
 
-      const assistantMsg = createAssistantMessageWithToolCalls([
+      const agent = createIssuingAgent([
         { name: "ui-tool", args: {}, id: "tc-1" },
       ]);
-
-      const agent = new MockAgent([
-        createRunStartedEvent(),
-        createRunFinishedEvent(),
-      ]);
-      const input = createRunAgentInput({ messages: [assistantMsg] });
+      const input = createRunAgentInput();
 
       const events = await collectEvents(middleware.run(input, agent));
 
@@ -1724,15 +1683,10 @@ describe("MCPAppsMiddleware", () => {
         mcpServers: [httpServerConfig],
       });
 
-      const assistantMsg = createAssistantMessageWithToolCalls([
+      const agent = createIssuingAgent([
         { name: "ui-tool", args: {}, id: "specific-tc-id" },
       ]);
-
-      const agent = new MockAgent([
-        createRunStartedEvent(),
-        createRunFinishedEvent(),
-      ]);
-      const input = createRunAgentInput({ messages: [assistantMsg] });
+      const input = createRunAgentInput();
 
       const events = await collectEvents(middleware.run(input, agent));
 
@@ -1756,15 +1710,10 @@ describe("MCPAppsMiddleware", () => {
         mcpServers: [httpServerConfig],
       });
 
-      const assistantMsg = createAssistantMessageWithToolCalls([
+      const agent = createIssuingAgent([
         { name: "ui-tool", args: {}, id: "tc-1" },
       ]);
-
-      const agent = new MockAgent([
-        createRunStartedEvent(),
-        createRunFinishedEvent(),
-      ]);
-      const input = createRunAgentInput({ messages: [assistantMsg] });
+      const input = createRunAgentInput();
 
       const events = await collectEvents(middleware.run(input, agent));
 
@@ -1785,15 +1734,10 @@ describe("MCPAppsMiddleware", () => {
         mcpServers: [httpServerConfig],
       });
 
-      const assistantMsg = createAssistantMessageWithToolCalls([
+      const agent = createIssuingAgent([
         { name: "ui-tool", args: {}, id: "tc-1" },
       ]);
-
-      const agent = new MockAgent([
-        createRunStartedEvent(),
-        createRunFinishedEvent(),
-      ]);
-      const input = createRunAgentInput({ messages: [assistantMsg] });
+      const input = createRunAgentInput();
 
       const events = await collectEvents(middleware.run(input, agent));
 
@@ -1817,15 +1761,10 @@ describe("MCPAppsMiddleware", () => {
         mcpServers: [httpServerConfig],
       });
 
-      const assistantMsg = createAssistantMessageWithToolCalls([
+      const agent = createIssuingAgent([
         { name: "ui-tool", args: {}, id: "tc-1" },
       ]);
-
-      const agent = new MockAgent([
-        createRunStartedEvent(),
-        createRunFinishedEvent(),
-      ]);
-      const input = createRunAgentInput({ messages: [assistantMsg] });
+      const input = createRunAgentInput();
 
       const events = await collectEvents(middleware.run(input, agent));
 
@@ -1852,15 +1791,10 @@ describe("MCPAppsMiddleware", () => {
         mcpServers: [httpServerConfig],
       });
 
-      const assistantMsg = createAssistantMessageWithToolCalls([
+      const agent = createIssuingAgent([
         { name: "ui-tool", args: {}, id: "tc-1" },
       ]);
-
-      const agent = new MockAgent([
-        createRunStartedEvent(),
-        createRunFinishedEvent(),
-      ]);
-      const input = createRunAgentInput({ messages: [assistantMsg] });
+      const input = createRunAgentInput();
 
       const events = await collectEvents(middleware.run(input, agent));
 
@@ -1882,15 +1816,10 @@ describe("MCPAppsMiddleware", () => {
         mcpServers: [httpServerConfig],
       });
 
-      const assistantMsg = createAssistantMessageWithToolCalls([
+      const agent = createIssuingAgent([
         { name: "ui-tool", args: {}, id: "tc-1" },
       ]);
-
-      const agent = new MockAgent([
-        createRunStartedEvent(),
-        createRunFinishedEvent(),
-      ]);
-      const input = createRunAgentInput({ messages: [assistantMsg] });
+      const input = createRunAgentInput();
 
       const events = await collectEvents(middleware.run(input, agent));
 
@@ -2225,15 +2154,10 @@ describe("MCPAppsMiddleware", () => {
         mcpServers: [httpServerConfig],
       });
 
-      const assistantMsg = createAssistantMessageWithToolCalls([
+      const agent = createIssuingAgent([
         { name: "ui-tool", args: {}, id: "tc-1" },
       ]);
-
-      const agent = new MockAgent([
-        createRunStartedEvent(),
-        createRunFinishedEvent(),
-      ]);
-      const input = createRunAgentInput({ messages: [assistantMsg] });
+      const input = createRunAgentInput();
 
       const events = await collectEvents(middleware.run(input, agent));
 
@@ -2271,15 +2195,10 @@ describe("MCPAppsMiddleware", () => {
         mcpServers: [httpServerConfig],
       });
 
-      const assistantMsg = createAssistantMessageWithToolCalls([
+      const agent = createIssuingAgent([
         { name: "ui-tool", args: {}, id: "tc-1" },
       ]);
-
-      const agent = new MockAgent([
-        createRunStartedEvent(),
-        createRunFinishedEvent(),
-      ]);
-      const input = createRunAgentInput({ messages: [assistantMsg] });
+      const input = createRunAgentInput();
 
       const events = await collectEvents(middleware.run(input, agent));
 
@@ -2305,15 +2224,10 @@ describe("MCPAppsMiddleware", () => {
         mcpServers: [httpServerConfig],
       });
 
-      const assistantMsg = createAssistantMessageWithToolCalls([
+      const agent = createIssuingAgent([
         { name: "ui-tool", args: {}, id: "tc-1" },
       ]);
-
-      const agent = new MockAgent([
-        createRunStartedEvent(),
-        createRunFinishedEvent(),
-      ]);
-      const input = createRunAgentInput({ messages: [assistantMsg] });
+      const input = createRunAgentInput();
 
       const events = await collectEvents(middleware.run(input, agent));
 
