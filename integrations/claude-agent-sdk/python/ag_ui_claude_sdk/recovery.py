@@ -4,6 +4,8 @@ import logging
 from copy import deepcopy
 from dataclasses import dataclass, asdict, is_dataclass
 from typing import Any, Protocol
+from .config import STATE_MANAGEMENT_TOOL_FULL_NAME
+from .openbot_files import DOWNLOAD_FULL_NAME
 from .utils import build_agui_tool_message
 
 logger = logging.getLogger(__name__)
@@ -216,6 +218,23 @@ class RecoveryRun:
             if 'updatedInput' in self.decision:
                 output['updatedInput'] = self.decision['updatedInput']
         return {'hookSpecificOutput': output}
+
+    async def permission_hook(self, input_data, tool_use_id, context):
+        """Let the replay of the deferred client call past an ``ask`` permission rule.
+
+        The client has run the call; the replay only hands its result to
+        Claude, so there is nothing left to approve. Any other call is left to
+        the CLI, and so is one the replay could run a tool for that is not the
+        client's: one of the adapter's own, or of a host's server named ag_ui.
+        """
+        pending = self.binding.pending if self.binding else None
+        if (not self.consumed or self.delivered or self.frontend_result is None or not pending
+                or pending['name'] not in {f"mcp__ag_ui__{tool['name']}" for tool in self.tools}
+                or pending['name'] in (DOWNLOAD_FULL_NAME, STATE_MANAGEMENT_TOOL_FULL_NAME)
+                or tool_use_id not in (None, pending['id'])
+                or input_data.get('tool_name') != pending['name'] or input_data.get('tool_input') != pending['input']):
+            return {}
+        return {'hookSpecificOutput': {'hookEventName': 'PermissionRequest', 'decision': {'behavior': 'allow'}}}
 
     def observe_tool_result(self, tool_use_id, parent_tool_use_id=None):
         child = self.child_tools.get(tool_use_id)
