@@ -125,23 +125,26 @@ reconnect mid-stream, or emit events after `RUN_FINISHED` — use `foldEvents`:
 
 ```ts
 const controller = new AbortController();
+// Cancel folding from an external lifecycle or shutdown handler for long-lived streams.
+const onShutdown = () => controller.abort();
+globalThis.addEventListener("beforeunload", onShutdown, { once: true });
 
-const { result, newMessages } = await agent.foldEvents(
-  pubsubEvents$, // Observable<BaseEvent> or AsyncIterable<BaseEvent>
-  {
-    onTextMessageContentEvent: ({ textMessageBuffer }) => {
-      console.log(textMessageBuffer);
+try {
+  const { result, newMessages } = await agent.foldEvents(
+    pubsubEvents$, // Observable<BaseEvent> or AsyncIterable<BaseEvent>
+    {
+      onTextMessageContentEvent: ({ event, textMessageBuffer }) => {
+        console.log(textMessageBuffer + event.delta);
+      },
     },
-  },
-  { signal: controller.signal },
-);
+    { signal: controller.signal },
+  );
+} finally {
+  globalThis.removeEventListener("beforeunload", onShutdown);
+}
 ```
 
-`foldEvents` applies inbound compatibility normalization, schema enforcement
-(`enforceEvents`), and chunk expansion (`transformChunks`), while omitting the
-single-run `verifyEvents` boundary. Each `RUN_STARTED` starts a fresh run for
-per-run state (`result`, pending tool-call tallies, and re-issued tool call
-argument replacement) while preserving accumulated `messages` and `state`.
+The returned promise settles when the source completes or errors, or when folding is aborted via `signal` or detached; `RUN_FINISHED` alone does not settle a long-lived stream, and aborting resolves with the events folded so far rather than rejecting. `foldEvents` applies inbound compatibility normalization, schema enforcement (`enforceEvents`), and chunk expansion (`transformChunks`), while omitting the single-run `verifyEvents` boundary. Each `RUN_STARTED` starts a fresh run for per-run state (`result`, pending tool-call tallies, and re-issued tool call argument replacement) while preserving accumulated `messages` and `state`.
 
 ## Documentation
 
