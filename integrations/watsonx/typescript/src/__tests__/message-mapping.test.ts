@@ -117,6 +117,30 @@ describe("Message mapping", () => {
     expect(msgs[0].content).toBe("Hello");
   });
 
+  it.each([
+    { content: "", expected: "Error: Permission denied" },
+    { content: "partial output", expected: "partial output\n\nError: Permission denied" },
+  ])("sends the error of a failed tool with content '$content'", async ({ content, expected }) => {
+    const capture = captureFetch();
+    const input: RunAgentInput = {
+      threadId: "t-1",
+      runId: "r-1",
+      messages: [
+        { id: "m-1", role: "tool", toolCallId: "tc-1", content, error: "Permission denied" },
+      ],
+      state: null,
+      tools: [],
+      context: [],
+      forwardedProps: {},
+    };
+
+    await collectEvents(makeAgent(), input);
+
+    expect(capture.getBody().messages).toEqual([
+      { role: "tool", content: expected, tool_call_id: "tc-1" },
+    ]);
+  });
+
   it("maps assistant messages with toolCalls", async () => {
     const capture = captureFetch();
     const input: RunAgentInput = {

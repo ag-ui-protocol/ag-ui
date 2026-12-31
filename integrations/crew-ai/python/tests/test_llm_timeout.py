@@ -87,7 +87,7 @@ def test_llm_timeout_disabled_for_non_positive(monkeypatch):
     assert _llm_timeout_seconds() is None
 
 
-def test_the_provider_default_the_docs_quote_is_what_the_clients_ship():
+def test_the_provider_default_the_docs_quote_is_what_the_clients_ship(monkeypatch):
     """Disabling the knob hands the bound to the provider client, so its default
     is part of the documented behaviour.
 
@@ -105,14 +105,23 @@ def test_the_provider_default_the_docs_quote_is_what_the_clients_ship():
 
     assert OPENAI_DEFAULT_TIMEOUT.read == PROVIDER_DEFAULT_TIMEOUT_SECONDS
     # litellm's own completion path: an absent timeout becomes 600 there too.
-    import inspect
-
+    # Observed where litellm hands the call to its OpenAI client, because the code
+    # that picks the default moves between the litellm versions this package supports.
     import litellm
 
-    assert (
-        'timeout = timeout or kwargs.get("request_timeout", 600) or 600'
-        in inspect.getsource(litellm.completion)
+    received = []
+
+    def capture(*args, **kwargs):
+        received.append(kwargs["timeout"])
+        return litellm.ModelResponse()
+
+    monkeypatch.setattr(litellm.main.openai_chat_completions, "completion", capture)
+    litellm.completion(
+        model="openai/gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        api_key="unused",
     )
+    assert received == [PROVIDER_DEFAULT_TIMEOUT_SECONDS]
     # The reason the disabled case warns at all.
     assert PROVIDER_DEFAULT_TIMEOUT_SECONDS >= DEFAULT_FLOW_TIMEOUT_SECONDS
 

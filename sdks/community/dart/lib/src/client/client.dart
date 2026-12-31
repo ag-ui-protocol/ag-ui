@@ -8,9 +8,11 @@ import 'package:meta/meta.dart';
 import '../encoder/client_codec.dart' as codec;
 import '../encoder/stream_adapter.dart' show EventStreamAdapter;
 import '../events/events.dart';
+import '../internal/redirects.dart';
 import '../sse/sse_client.dart';
 import '../sse/sse_message.dart';
 import '../types/types.dart';
+import 'chunk_expansion.dart';
 import 'config.dart';
 import 'errors.dart';
 import 'stream_adapter_boundary.dart';
@@ -76,7 +78,8 @@ class AgUiClient {
   /// Throws:
   /// - [ValidationError] if the input is invalid (URL, message shape, etc.)
   /// - [TransportError] if the HTTP/SSE connection fails or the server
-  ///   returns a non-success status
+  ///   returns a non-success status. A redirect (any 3xx) is never followed:
+  ///   it fails the run, so configure the final URL.
   /// - [DecodingError] if an SSE payload cannot be decoded into a
   ///   [BaseEvent]
   /// - [CancellationError] if the request is cancelled via [cancelToken]
@@ -238,9 +241,13 @@ class AgUiClient {
       final encodedRunId = body['runId'];
       final expectedRunId = encodedRunId is String ? encodedRunId : runId;
       final uri = Uri.parse(endpoint);
+      // No redirect is followed: a 3xx fails the run. In a browser,
+      // followRedirects only takes effect with package:http 1.3.0 or later
+      // (see refuseRedirect).
       final request = http.Request('POST', uri)
         ..headers.addAll(headers)
-        ..body = json.encode(body);
+        ..body = json.encode(body)
+        ..followRedirects = false;
 
       // Send with timeout and cancellation support
       final streamedResponse = await _sendWithCancellation(
@@ -248,6 +255,7 @@ class AgUiClient {
         cancelToken,
         config.requestTimeout,
       );
+      await refuseRedirect(streamedResponse, uri);
 
       // Validate response status
       if (streamedResponse.statusCode >= 400) {
@@ -479,6 +487,7 @@ class AgUiClient {
   ) async* {
     String? activeRunId;
     final subagents = SubagentSequence();
+    final chunks = ChunkExpansion(subagents);
     await for (final message in sseStream) {
       if (message.data == null || message.data!.isEmpty) {
         continue;
@@ -508,17 +517,29 @@ class AgUiClient {
             );
           }
           final wire = jsonData is List ? jsonData[index] : jsonData;
-          subagents.validate(event, wire as Map<String, dynamic>);
-          if (event is RunStartedEvent) {
-            activeRunId = event.runId;
+          for (final expanded in chunks.expand(
+            event,
+            wire as Map<String, dynamic>,
+          )) {
+            final event = expanded.event;
+            if (cancelToken.isCancelled) {
+              throw CancellationError(
+                'Request was cancelled',
+                operation: endpoint,
+              );
+            }
+            subagents.validate(event, expanded.wire);
+            if (event is RunStartedEvent) {
+              activeRunId = event.runId;
+            }
+            if ((event is RunFinishedEvent && event.runId == expectedRunId) ||
+                (event is RunErrorEvent && activeRunId == expectedRunId)) {
+              onRequestedTerminal();
+            }
+            // Keep the last started ID after RUN_FINISHED: an allowed late
+            // RUN_ERROR belongs to that run until another RUN_STARTED arrives.
+            yield event;
           }
-          if ((event is RunFinishedEvent && event.runId == expectedRunId) ||
-              (event is RunErrorEvent && activeRunId == expectedRunId)) {
-            onRequestedTerminal();
-          }
-          // Keep the last started ID after RUN_FINISHED: an allowed late
-          // RUN_ERROR belongs to that run until another RUN_STARTED arrives.
-          yield event;
         }
       } on AGUIError {
         // Throwing terminates the run even when a listener handles errors.
@@ -563,7 +584,11 @@ class AgUiClient {
         }
 
         final uri = Uri.parse(endpoint);
-        final request = http.Request(method, uri)..headers.addAll(headers);
+        // No redirect is followed: a 3xx fails without a retry (see
+        // refuseRedirect).
+        final request = http.Request(method, uri)
+          ..headers.addAll(headers)
+          ..followRedirects = false;
 
         if (body != null) {
           request.body = json.encode(body);
@@ -571,6 +596,7 @@ class AgUiClient {
 
         final streamedResponse =
             await _httpClient.send(request).timeout(config.requestTimeout);
+        await refuseRedirect(streamedResponse, uri);
 
         final response = await http.Response.fromStream(streamedResponse);
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.1 — 2026-12-21
+
+- JSON Patch `copy` operations now have a per-run budget. The copies of all `STATE_DELTA` deltas in one run may write at most 1,000,000 JSON values and 16 MiB (16,777,216 bytes) of estimated serialized size together. Each copy is charged before it is made. A number is charged the UTF-8 length of its literal, and at least 8 bytes.
+- The budget starts over only when the client starts a run (`AbstractAgent.runAgent` or `runAgentObservable`). No server event resets it, including `RUN_STARTED`. A `StateManager` has one budget for its lifetime.
+- A delta whose copies do not fit is not applied: the previous state is kept and the failure goes to `StateChangeHandler.onStateError` as a `JsonPatchApplicationException`. After the first refusal, every later copy in the same run is refused with the same message. The message is `JSON Patch copy size budget exceeded` for the size limit, and `Copy operations in this run exceed the budget of 1000000 copied JSON values` for the value limit.
+
+### Breaking changes
+
+- A run whose copies go past 1,000,000 values or 16 MiB no longer applies those deltas. Long numeric literals use up the size budget faster than short ones.
+
 ## 0.5.0 — 2026-11-05
 
 - Aligned the client with AG-UI 1.0, including run-input handling and state application.

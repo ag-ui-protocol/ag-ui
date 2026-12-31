@@ -99,6 +99,70 @@ app = FastAPI()
 add_crewai_flow_fastapi_endpoint(app, MyFlow(), "/flow")
 ```
 
+### Shared state
+
+A Flow's state is shared with the client. The client receives every field in
+state snapshots, and by default it can write every field through
+`RunAgentInput.state`, including fields that `@persist` saved on an earlier turn.
+To limit what the client can write, list the shared fields:
+
+```python
+add_crewai_flow_fastapi_endpoint(
+    app,
+    RecipeFlow(),
+    "/recipe",
+    client_state_keys=["recipe"],
+)
+```
+
+The client can then write only `recipe`; an empty list means no fields. Other
+fields keep the value the Flow saved, or their default when the Flow does not
+persist its state. Messages, tools, context and A2UI are not affected.
+
+- Keep approvals, roles and limits out of shared state, or list only the fields
+  the client should write.
+- The list limits writes, not reads. The client still sees every field.
+- A listed field is writable with everything nested in it.
+- Write list entries in snake_case: `ui_theme`, not `uiTheme`.
+- With checkpoints on, a client can go back to an earlier checkpoint of the same
+  thread, which brings back older values.
+- `forwardedProps` write a state field only when `client_state_keys` lists it.
+  Keys are converted to snake_case first, so `uiTheme` writes `ui_theme`. Setting
+  the list for a prop also limits `state`, so include the other shared fields too.
+  To read a prop without writing state, see
+  [Forwarded properties](#forwarded-properties).
+- The adapter loads the conversation named by `threadId`. Your app must check
+  that the caller may use that thread, for example with a FastAPI dependency
+  passed as `dependencies=[...]`.
+
+`add_crewai_crew_fastapi_endpoint` takes the same option.
+
+### Forwarded properties
+
+`get_forwarded_props()` returns the `forwardedProps` of the current request, with
+the keys and values the client sent. Call it from Flow methods, crews and tools:
+
+```python
+from ag_ui_crewai import get_forwarded_props
+
+class MyFlow(Flow[CopilotKitState]):
+    @start()
+    async def chat(self):
+        props = get_forwarded_props()
+        page_size = props.get("pageSize", 20) if isinstance(props, dict) else 20
+```
+
+Each call returns a copy. Reading a prop leaves Flow state unchanged. Props
+listed in `client_state_keys` can still be saved and sent in state snapshots.
+Validate client-supplied values and use server-side checks for identity and
+permissions.
+
+The getter needs the current Python context. Use `contextvars.copy_context()`
+when starting your own thread. On CrewAI 1.15.7, calling `ainvoke()` on a
+synchronous structured tool runs it without that context, so the getter returns
+`{}`. CrewAI 1.15.53 propagates the context on this path. The props end with the
+run: code that is still running afterwards also gets `{}`.
+
 ### Conversational Flows
 
 CrewAI 1.15.11's Conversational Flows use the same AG-UI event translation,

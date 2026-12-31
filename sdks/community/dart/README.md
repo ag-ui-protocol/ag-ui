@@ -14,7 +14,7 @@ Or add to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  ag_ui: ^0.3.0
+  ag_ui: ^0.4.0
 ```
 
 ## Features
@@ -117,6 +117,28 @@ sticky ID. A paused stream may also retain one byte chunk supplied by the
 producer. Transport queues and messages retained by the consumer remain under
 their respective owners.
 
+## Compact chunks in client streams
+
+`AgUiClient.runAgent` and `runAgentInput` expand `TEXT_MESSAGE_CHUNK`,
+`TOOL_CALL_CHUNK`, and `REASONING_MESSAGE_CHUNK` into start, content, and end
+events. Each producer has one pending stream. A new message or a different
+chunk kind closes that producer's previous stream. Parent and subagent streams
+can interleave without closing each other.
+
+A continuation can omit its ID and owner when the open stream is unambiguous.
+An open parent stream takes precedence over subagent streams of the same kind.
+Conflicting repeated opener fields and ambiguous continuations fail the request.
+The existing optional-null compatibility remains supported.
+
+Subagent success and error events close that invocation's pending stream before
+the terminal event. Run boundaries and message snapshots close all pending
+streams. Cancellation, source errors, and end of input discard pending state
+without generating end events.
+
+Standalone `EventDecoder` and `EventStreamAdapter` calls return one typed event
+per wire record, including compact chunks. Client expansion happens after that
+decoding boundary.
+
 ## Documentation
 
 - Concepts & architecture: [`docs/concepts`](https://docs.ag-ui.com/concepts/architecture)
@@ -137,6 +159,13 @@ final client = AgUiClient(
   ),
 );
 ```
+
+Redirects are not followed; configure the final URL. A 3xx response fails the
+request with a `TransportError` that names the status and the origin of the
+request URL. `SseClient.connect` fails the same way. In a browser, the browser
+sends the request, and a redirect fails as a network error that does not name
+the status. This needs package:http 1.3.0 or later, which the SDK requires
+(it also requires Dart 3.4.0 or later).
 
 ### Stream Agent Responses
 

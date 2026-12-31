@@ -104,6 +104,7 @@ from .session_manager import (
 # otherwise internal metadata (e.g. LRO ID remaps) is lost between requests.
 _INTERNAL_STATE_KEYS = frozenset({
     "lro_tool_call_id_remap",
+    "pending_tool_calls",
     CONTEXT_STATE_KEY,
     THREAD_ID_STATE_KEY,
     APP_NAME_STATE_KEY,
@@ -152,6 +153,10 @@ class _SessionLookupError(Exception):
     """A session backend read failed. The detail is logged, not sent."""
 
 
+class _PendingCallNotRecordedError(Exception):
+    """An open tool call could not be written to the session."""
+
+
 def _log_session_lookup_failure(thread_id: str, app_name: str, user_id: str) -> None:
     # Backend errors can name internal resources or other users' sessions,
     # so the detail goes to the log, not the client.
@@ -169,6 +174,17 @@ def _session_lookup_error_event() -> RunErrorEvent:
             "thread. No session was created; retry the run."
         ),
         code="SESSION_LOOKUP_ERROR",
+    )
+
+
+def _pending_calls_error_event() -> RunErrorEvent:
+    return RunErrorEvent(
+        type=EventType.RUN_ERROR,
+        message=(
+            "Failed to save the open tool calls of this run, so "
+            "their results could not be accepted."
+        ),
+        code="PENDING_TOOL_CALLS_ERROR",
     )
 
 
@@ -247,6 +263,10 @@ class _HitlDeferringQueue(asyncio.Queue):
         """Release all buffered HITL TCEs onto the underlying queue."""
         for event in list(self._deferred_hitl_ends.values()):
             await super().put(event)
+        self._deferred_hitl_ends.clear()
+
+    def discard_deferred(self) -> None:
+        """Drop all buffered HITL TCEs; the client never sees these calls end."""
         self._deferred_hitl_ends.clear()
 
 
@@ -647,6 +667,8 @@ class ADKAgent:
 
         # Tool execution tracking — keyed by (thread_id, user_id, app_name) to isolate scopes
         self._active_executions: Dict[Tuple[str, str, str], ExecutionState] = {}
+        self._pending_executions: Dict[Tuple[str, str, str], asyncio.Event] = {}
+        self._closed = False
         self._execution_timeout = execution_timeout_seconds
         self._tool_timeout = tool_timeout_seconds
         self._max_concurrent = max_concurrent_executions
@@ -664,6 +686,10 @@ class ADKAgent:
         # resume[] and confirm_changes results correlate without replayed
         # history. In-memory, per instance.
         self._open_interrupts: Dict[Tuple[str, str, str], Dict[str, str]] = {}
+        # Threads whose latest turn ended because its open calls could not be
+        # saved, with the call ids that still have to leave the pending list.
+        # Kept until a later turn starts. In-memory, per instance.
+        self._unsaved_turns: Dict[Tuple[str, str, str], List[str]] = {}
         # Frontend tool-name sets already warned about (no AGUIToolset in the tree).
         self._warned_undeclared_frontend_tools: Set[Tuple[str, ...]] = set()
 
@@ -823,7 +849,8 @@ class ADKAgent:
     def _find_function_call_name(session, tool_call_id: str) -> Optional[str]:
         """Find the tool name of the FunctionCall ADK persisted under ``tool_call_id``.
 
-        Returns None if no matching FunctionCall event is found.
+        Returns None only if no matching FunctionCall event is found; a stored
+        call without a name gives an empty string.
         """
         events = getattr(session, "events", None) or []
         for event in reversed(events):
@@ -834,7 +861,7 @@ class ADKAgent:
             for part in parts:
                 fc = getattr(part, "function_call", None)
                 if fc and getattr(fc, "id", None) == tool_call_id:
-                    return getattr(fc, "name", None)
+                    return getattr(fc, "name", None) or ""
         return None
 
     @classmethod
@@ -1088,22 +1115,95 @@ class ADKAgent:
         Idempotent: safe to call multiple times. No-op when ``event_queue``
         is not a :class:`_HitlDeferringQueue` or has no deferred events.
         See issue #1755.
+
+        Raises:
+            _PendingCallNotRecordedError: A call could not be recorded. Its
+                result would be skipped later, so none of the buffered calls is
+                released and none stays recorded. A call that cannot be
+                removed now is removed before the thread's next run.
         """
         if not isinstance(event_queue, _HitlDeferringQueue):
             return
-        for hitl_tool_call_id in list(event_queue.deferred_hitl_ids):
-            try:
-                await self._add_pending_tool_call_with_context(
-                    thread_id, hitl_tool_call_id, app_name, user_id
-                )
-            except Exception as persist_error:
-                logger.error(
-                    f"Failed to persist HITL pending_tool_call "
-                    f"{hitl_tool_call_id} for thread {thread_id}: "
-                    f"{persist_error}"
-                )
+        turn_ids = list(event_queue.deferred_hitl_ids)
+        for hitl_tool_call_id in turn_ids:
+            if await self._add_pending_tool_call_with_context(
+                thread_id, hitl_tool_call_id, app_name, user_id
+            ) is False:
+                event_queue.discard_deferred()
+                key = (thread_id, user_id, app_name)
+                self._unsaved_turns[key] = turn_ids
+                await self._clear_unsaved_calls(key)
+                raise _PendingCallNotRecordedError
 
-    async def _add_pending_tool_call_with_context(self, thread_id: str, tool_call_id: str, app_name: str, user_id: str):
+    async def _unsaved_calls_error(
+        self, key: Tuple[str, str, str]
+    ) -> Optional[RunErrorEvent]:
+        """Clear what an unsaved turn left on the pending list before a run uses it.
+
+        Returns:
+            The error to end the run with if the list cannot be read or some
+            calls are still on it, else None.
+        """
+        if not self._unsaved_turns.get(key):
+            return None
+        thread_id, user_id, app_name = key
+        try:
+            await self._get_pending_tool_call_ids(
+                thread_id, user_id, app_name=app_name, raise_on_error=True
+            )
+        except Exception:
+            _log_session_lookup_failure(thread_id, app_name, user_id)
+            return _session_lookup_error_event()
+        if await self._clear_unsaved_calls(key):
+            return None
+        return _pending_calls_error_event()
+
+    async def _clear_unsaved_calls(self, key: Tuple[str, str, str]) -> bool:
+        """Take the calls of an unsaved turn off the pending list.
+
+        Returns:
+            False if some are still on it; they are kept for the next attempt.
+        """
+        thread_id, user_id, app_name = key
+        remaining = [
+            tool_call_id
+            for tool_call_id in self._unsaved_turns.get(key, [])
+            if not await self._remove_pending_tool_call(
+                thread_id, tool_call_id, user_id, app_name=app_name
+            )
+        ]
+        if key in self._unsaved_turns:
+            self._unsaved_turns[key] = remaining
+        return not remaining
+
+    def _idle_run_events(
+        self, input: RunAgentInput, key: Tuple[str, str, str]
+    ) -> List[BaseEvent]:
+        """The events of a run without new work.
+
+        It ends with an error while the thread's latest turn is an unsaved one:
+        the model's calls are unanswered and the client never got them.
+        """
+        started = RunStartedEvent(
+            type=EventType.RUN_STARTED,
+            thread_id=input.thread_id,
+            run_id=input.run_id,
+            protocol_version=PROTOCOL_VERSION,
+        )
+        if key in self._unsaved_turns:
+            return [started, _pending_calls_error_event()]
+        return [
+            started,
+            RunFinishedEvent(
+                type=EventType.RUN_FINISHED,
+                thread_id=input.thread_id,
+                run_id=input.run_id,
+            ),
+        ]
+
+    async def _add_pending_tool_call_with_context(
+        self, thread_id: str, tool_call_id: str, app_name: str, user_id: str
+    ) -> bool:
         """Add a tool call to the session's pending list for HITL tracking.
 
         Args:
@@ -1111,24 +1211,25 @@ class ADKAgent:
             tool_call_id: The tool call ID to track
             app_name: App name (for session lookup)
             user_id: User ID (for session lookup)
+
+        Returns:
+            False if the list could not be read or written. A thread without a
+            session has no list, which is not a failure.
         """
         # Get the backend session_id from cache
         metadata = self._get_session_metadata(thread_id, user_id, app_name=app_name)
         if not metadata:
             logger.warning(f"No session metadata for thread {thread_id}, cannot add pending tool call")
-            return
+            return True
 
         session_id, _, _ = metadata
         logger.debug(f"Adding pending tool call {tool_call_id} for thread {thread_id} (session {session_id})")
         try:
-            # Get current pending calls using SessionManager
-            pending_calls = await self._session_manager.get_state_value(
-                session_id=session_id,
-                app_name=app_name,
-                user_id=user_id,
-                key="pending_tool_calls",
-                default=[]
-            )
+            # A failed read must not look like an empty list: the write below
+            # would drop the calls already on it.
+            pending_calls = await self._get_pending_tool_call_ids(
+                thread_id, user_id, app_name=app_name, raise_on_error=True
+            ) or []
 
             # Add new tool call if not already present
             if tool_call_id not in pending_calls:
@@ -1143,10 +1244,14 @@ class ADKAgent:
                     value=pending_calls
                 )
 
-                if success:
-                    logger.info(f"Added tool call {tool_call_id} to thread {thread_id} pending list")
+                if not success:
+                    logger.error(f"Failed to add pending tool call {tool_call_id} to thread {thread_id}")
+                    return False
+                logger.info(f"Added tool call {tool_call_id} to thread {thread_id} pending list")
+            return True
         except Exception as e:
             logger.error(f"Failed to add pending tool call {tool_call_id} to thread {thread_id}: {e}")
+            return False
 
     async def _add_pending_confirm_changes(
         self, session_id: str, app_name: str, user_id: str, confirm_ids: List[str]
@@ -1173,12 +1278,15 @@ class ADKAgent:
             logger.error(f"Failed to persist pending confirm_changes {confirm_ids}: {e}")
 
     async def _get_pending_confirm_changes(
-        self, thread_id: str, user_id: str, *, app_name: str
+        self, thread_id: str, user_id: str, *, app_name: str, raise_on_error: bool = False
     ) -> List[str]:
         """confirm_changes ids awaiting a decision on this thread (from session state)."""
         metadata = self._get_session_metadata(thread_id, user_id, app_name=app_name)
         if not metadata:
             return []
+        if raise_on_error:
+            state = await self._session_manager.get_session_state(*metadata, raise_on_error=True)
+            return list((state or {}).get(PENDING_CONFIRM_CHANGES_STATE_KEY) or [])
         session_id, app_name, user_id = metadata
         try:
             return list(
@@ -1193,6 +1301,62 @@ class ADKAgent:
         except Exception as e:
             logger.error(f"Failed to read pending confirm_changes for thread {thread_id}: {e}")
             return []
+
+    async def _open_confirm_changes_ids(
+        self, thread_id: str, user_id: str, *, app_name: str, raise_on_error: bool = False
+    ) -> set[str]:
+        """confirm_changes ids awaiting a decision: session state (shared across
+        instances) and this instance's own record."""
+        open_ids = {
+            interrupt_id
+            for interrupt_id, tool_name in self._open_interrupts.get(
+                (thread_id, user_id, app_name), {}
+            ).items()
+            if tool_name == CONFIRM_CHANGES_TOOL_NAME
+        }
+        open_ids.update(
+            await self._get_pending_confirm_changes(
+                thread_id, user_id, app_name=app_name, raise_on_error=raise_on_error
+            )
+        )
+        return open_ids
+
+    async def _confirm_changes_result_ids(
+        self, input: RunAgentInput, messages: Iterable[Any]
+    ) -> set[str]:
+        """Which of ``messages`` answer a confirm_changes review, by tool call id.
+
+        The open reviews on record decide. Only a thread without a session has
+        no record; there the name in the message history is all there is.
+
+        Raises:
+            _SessionLookupError: The record could not be read.
+        """
+        result_ids = {
+            message.tool_call_id
+            for message in messages
+            if getattr(message, "role", None) == "tool"
+        }
+        user_id = self._get_user_id(input)
+        app_name = self._get_app_name(input)
+        try:
+            pending = await self._get_pending_tool_call_ids(
+                input.thread_id, user_id, app_name=app_name, raise_on_error=True
+            )
+            open_ids = await self._open_confirm_changes_ids(
+                input.thread_id, user_id, app_name=app_name, raise_on_error=True
+            )
+        except Exception as exc:
+            _log_session_lookup_failure(input.thread_id, app_name, user_id)
+            raise _SessionLookupError from exc
+        if pending is None:
+            return result_ids & {
+                call.id
+                for message in input.messages or []
+                for call in getattr(message, "tool_calls", None) or []
+                if call.function.name == CONFIRM_CHANGES_TOOL_NAME
+            }
+        return (result_ids & open_ids) - set(pending)
 
     async def _consume_pending_confirm_changes(
         self, thread_id: str, user_id: str, confirm_ids: Iterable[str], *, app_name: str
@@ -1220,7 +1384,9 @@ class ADKAgent:
         except Exception as e:
             logger.error(f"Failed to clear answered confirm_changes {sorted(answered)}: {e}")
 
-    async def _remove_pending_tool_call(self, thread_id: str, tool_call_id: str, user_id: str, *, app_name: str):
+    async def _remove_pending_tool_call(
+        self, thread_id: str, tool_call_id: str, user_id: str, *, app_name: str
+    ) -> bool:
         """Remove a tool call from the session's pending list.
 
         Args:
@@ -1228,6 +1394,9 @@ class ADKAgent:
             tool_call_id: The tool call ID to remove
             user_id: The user identifier to scope the lookup (use "" only when explicitly anonymous)
             app_name: The resolved app name (``_get_app_name(input)``)
+
+        Returns:
+            False if the list could not be read or written.
         """
         try:
             # Use efficient session metadata lookup
@@ -1236,14 +1405,9 @@ class ADKAgent:
             if metadata:
                 session_id, app_name, user_id = metadata
 
-                # Get current pending calls using SessionManager
-                pending_calls = await self._session_manager.get_state_value(
-                    session_id=session_id,
-                    app_name=app_name,
-                    user_id=user_id,
-                    key="pending_tool_calls",
-                    default=[]
-                )
+                pending_calls = await self._get_pending_tool_call_ids(
+                    thread_id, user_id, app_name=app_name, raise_on_error=True
+                ) or []
 
                 # Remove tool call if present
                 if tool_call_id in pending_calls:
@@ -1258,13 +1422,29 @@ class ADKAgent:
                         value=pending_calls
                     )
 
-                    if success:
-                        logger.info(f"Removed tool call {tool_call_id} from thread {thread_id} pending list")
+                    if not success:
+                        logger.error(f"Failed to remove pending tool call {tool_call_id} from thread {thread_id}")
+                        return False
+                    logger.info(f"Removed tool call {tool_call_id} from thread {thread_id} pending list")
+            return True
         except Exception as e:
             logger.error(f"Failed to remove pending tool call {tool_call_id} from thread {thread_id}: {e}")
+            return False
     
-    async def _get_pending_tool_call_ids(self, thread_id: str, user_id: str, *, app_name: str) -> Optional[List[str]]:
-        """Fetch the pending tool call identifiers tracked for a thread."""
+    async def _get_pending_tool_call_ids(
+        self, thread_id: str, user_id: str, *, app_name: str, raise_on_error: bool = False
+    ) -> Optional[List[str]]:
+        """Fetch the pending tool call identifiers tracked for a thread.
+
+        With ``raise_on_error`` a failed session read is raised, not reported
+        as an empty list.
+        """
+        if raise_on_error:
+            metadata = self._get_session_metadata(thread_id, user_id, app_name=app_name)
+            if not metadata:
+                return None
+            state = await self._session_manager.get_session_state(*metadata, raise_on_error=True)
+            return list((state or {}).get("pending_tool_calls") or [])
         try:
             metadata = self._get_session_metadata(thread_id, user_id, app_name=app_name)
 
@@ -1654,6 +1834,20 @@ class ADKAgent:
                 # can skip the redundant _find_session_by_thread_id scan.
                 self._cache_checked_keys.add(cache_key)
 
+        # Calls an unsaved turn left on the pending list are not open. Nothing
+        # (resume, interrupt check, tool results) may be matched to the list
+        # while they are still on it.
+        unsaved_error = await self._unsaved_calls_error(cache_key)
+        if unsaved_error is not None:
+            yield RunStartedEvent(
+                type=EventType.RUN_STARTED,
+                thread_id=input.thread_id,
+                run_id=input.run_id,
+                protocol_version=PROTOCOL_VERSION,
+            )
+            yield unsaved_error
+            return
+
         if getattr(input, "resume", None):
             try:
                 input = await self._apply_resume_entries(input, user_id, app_name=app_name)
@@ -1699,17 +1893,8 @@ class ADKAgent:
                 "No unseen messages for thread %s; emitting an empty terminal pair.",
                 input.thread_id,
             )
-            yield RunStartedEvent(
-                type=EventType.RUN_STARTED,
-                thread_id=input.thread_id,
-                run_id=input.run_id,
-                protocol_version=PROTOCOL_VERSION,
-            )
-            yield RunFinishedEvent(
-                type=EventType.RUN_FINISHED,
-                thread_id=input.thread_id,
-                run_id=input.run_id,
-            )
+            for event in self._idle_run_events(input, cache_key):
+                yield event
             return
 
         # First run of a thread with no session yet: the messages before the
@@ -1763,26 +1948,29 @@ class ADKAgent:
 
         # Check if there are pending tool calls AND tool results in unseen messages
         user_id = self._get_user_id(input)
-        pending_tool_ids = set(
-            await self._get_pending_tool_call_ids(input.thread_id, user_id, app_name=app_name) or []
-        )
         has_tool_results_in_unseen = any(getattr(msg, "role", None) == "tool" for msg in unseen_messages)
+        pending_tool_ids: set[str] = set()
+        if has_tool_results_in_unseen:
+            # A failed read must not look like "no call is open".
+            try:
+                pending_tool_ids = set(
+                    await self._get_pending_tool_call_ids(
+                        input.thread_id, user_id, app_name=app_name, raise_on_error=True
+                    )
+                    or []
+                )
+                open_confirm_ids = await self._open_confirm_changes_ids(
+                    input.thread_id, user_id, app_name=app_name, raise_on_error=True
+                )
+            except Exception:
+                _log_session_lookup_failure(input.thread_id, app_name, user_id)
+                yield _session_lookup_error_event()
+                return
 
-        if pending_tool_ids and has_tool_results_in_unseen:
+        if pending_tool_ids:
             # A synthetic confirmation is also live until its decision is
             # consumed. Keep an earlier answer to it in a mixed result batch.
-            live_result_ids = pending_tool_ids | {
-                interrupt_id
-                for interrupt_id, tool_name in self._open_interrupts.get(
-                    cache_key, {}
-                ).items()
-                if tool_name == CONFIRM_CHANGES_TOOL_NAME
-            }
-            live_result_ids.update(
-                await self._get_pending_confirm_changes(
-                    input.thread_id, user_id, app_name=app_name
-                )
-            )
+            live_result_ids = pending_tool_ids | open_confirm_ids
             # Restored history may contain earlier completed tool results. Only
             # a result answering a live call or confirmation is the boundary;
             # starting at a historical result can replay the old user prompt.
@@ -1823,58 +2011,52 @@ class ADKAgent:
                     tool_batch.append(unseen_messages[index])
                     index += 1
 
-                tool_call_ids = [
-                    getattr(message, "tool_call_id", None)
-                    for message in tool_batch
-                    if getattr(message, "tool_call_id", None)
-                ]
-                pending_tool_call_ids = await self._get_pending_tool_call_ids(input.thread_id, user_id, app_name=app_name)
-
-                # confirm_changes is never a pending ADK call; its result is
-                # live only while that id is still awaiting a decision (session
-                # state, shared across instances; or this instance's record).
-                answers_open_confirm = False
-                if tool_call_ids:
-                    open_confirm_ids = {
-                        interrupt_id
-                        for interrupt_id, tool_name in self._open_interrupts.get(cache_key, {}).items()
-                        if tool_name == CONFIRM_CHANGES_TOOL_NAME
-                    }
-                    open_confirm_ids.update(
-                        await self._get_pending_confirm_changes(
-                            input.thread_id, user_id, app_name=app_name
-                        )
+                try:
+                    pending_tool_call_ids = await self._get_pending_tool_call_ids(
+                        input.thread_id, user_id, app_name=app_name, raise_on_error=True
                     )
-                    answers_open_confirm = any(
-                        tool_call_id in open_confirm_ids for tool_call_id in tool_call_ids
+                    open_confirm_ids = await self._open_confirm_changes_ids(
+                        input.thread_id, user_id, app_name=app_name, raise_on_error=True
                     )
+                except Exception:
+                    _log_session_lookup_failure(input.thread_id, app_name, user_id)
+                    yield _session_lookup_error_event()
+                    return
 
-                should_process_tool_batch = True
-                if pending_tool_call_ids is not None and not answers_open_confirm:
-                    if tool_call_ids:
-                        pending_tool_call_id_set = set(pending_tool_call_ids)
-                        should_process_tool_batch = any(
-                            tool_call_id in pending_tool_call_id_set
-                            for tool_call_id in tool_call_ids
-                        )
-                    else:
-                        should_process_tool_batch = len(pending_tool_call_ids) > 0
-
-                if not should_process_tool_batch:
-                    logger.info(
-                        "Skipping tool result batch for thread %s - no matching pending tool calls",
-                        input.thread_id,
-                    )
-                    message_ids = self._collect_message_ids(tool_batch)
-                    if message_ids:
-                        self._session_manager.mark_messages_processed(
-                            app_name,
+                # Each result goes on only if its own call is open: a pending
+                # ADK call, or a confirm_changes review (never a pending ADK
+                # call) still awaiting a decision. None means the thread has no
+                # session yet, so there is nothing to match against.
+                if pending_tool_call_ids is not None:
+                    open_call_ids = set(pending_tool_call_ids) | open_confirm_ids
+                    unmatched = [
+                        message
+                        for message in tool_batch
+                        if getattr(message, "tool_call_id", None) not in open_call_ids
+                    ]
+                    if unmatched:
+                        logger.info(
+                            "Skipping %d of %d tool result(s) for thread %s - no matching pending tool calls",
+                            len(unmatched),
+                            len(tool_batch),
                             input.thread_id,
-                            message_ids,
-                            user_id=user_id,
                         )
-                    skip_tool_message_batch = False
-                    continue
+                        message_ids = self._collect_message_ids(unmatched)
+                        if message_ids:
+                            self._session_manager.mark_messages_processed(
+                                app_name,
+                                input.thread_id,
+                                message_ids,
+                                user_id=user_id,
+                            )
+                        tool_batch = [
+                            message
+                            for message in tool_batch
+                            if getattr(message, "tool_call_id", None) in open_call_ids
+                        ]
+                    if not tool_batch:
+                        skip_tool_message_batch = False
+                        continue
 
                 # Peek ahead: if there's a non-tool message following, collect it too
                 # This allows sending FunctionResponse + user message in ONE invocation
@@ -2006,17 +2188,8 @@ class ADKAgent:
                 input.thread_id,
                 total_unseen,
             )
-            yield RunStartedEvent(
-                type=EventType.RUN_STARTED,
-                thread_id=input.thread_id,
-                run_id=input.run_id,
-                protocol_version=PROTOCOL_VERSION,
-            )
-            yield RunFinishedEvent(
-                type=EventType.RUN_FINISHED,
-                thread_id=input.thread_id,
-                run_id=input.run_id,
-            )
+            for event in self._idle_run_events(input, cache_key):
+                yield event
 
     async def _ensure_session_exists(self, app_name: str, user_id: str, thread_id: str, initial_state: dict) -> Tuple[Any, str]:
         """Ensure a session exists, creating it if necessary via session manager.
@@ -2619,7 +2792,17 @@ class ADKAgent:
         # Extract tool results that are sent by the frontend
         # Note: _extract_tool_results filters out 'confirm_changes' synthetic tool results
         candidate_messages = tool_messages if tool_messages is not None else await self._get_unseen_messages(input)
-        tool_results = await self._extract_tool_results(input, candidate_messages)
+        try:
+            tool_results = await self._extract_tool_results(input, candidate_messages)
+            # confirm_changes results are not ADK tool results, but the user's
+            # decision is handed to the model as user text so it can react.
+            confirm_decisions = await self._extract_confirm_changes_decisions(
+                input, candidate_messages
+            )
+        except _SessionLookupError:
+            # Nothing is marked processed yet, so the answers can be sent again.
+            yield _session_lookup_error_event()
+            return
 
         # Check if there were actual tool messages that were filtered out
         # (i.e., synthetic confirm_changes tool results)
@@ -2627,10 +2810,6 @@ class ADKAgent:
             msg for msg in candidate_messages
             if hasattr(msg, 'role') and msg.role == "tool"
         ]
-
-        # confirm_changes results are not ADK tool results, but the user's
-        # decision is handed to the model as user text so it can react.
-        confirm_decisions = self._extract_confirm_changes_decisions(input, candidate_messages)
 
         async def consume_confirm_decisions() -> None:
             if confirm_decisions:
@@ -2668,9 +2847,8 @@ class ADKAgent:
                     self._start_new_execution(
                         input,
                         tool_results=None,
-                        message_batch=self._with_confirm_changes_decisions(
-                            confirm_decisions, trailing_messages
-                        ),
+                        message_batch=trailing_messages,
+                        confirm_decisions=confirm_decisions,
                         on_accepted=accept_decisions,
                     )
                 ) as execution_events:
@@ -2944,9 +3122,7 @@ class ADKAgent:
 
             message_batch = trailing_messages if trailing_messages else (candidate_messages if include_message_batch else None)
             if confirm_decisions:
-                message_batch = self._with_confirm_changes_decisions(
-                    confirm_decisions, trailing_messages
-                )
+                message_batch = trailing_messages
 
             async with aclosing(
                 self._start_new_execution(
@@ -2954,6 +3130,7 @@ class ADKAgent:
                     tool_results=tool_results,
                     message_batch=message_batch,
                     on_accepted=accept_results,
+                    **({"confirm_decisions": confirm_decisions} if confirm_decisions else {}),
                 )
             ) as execution_events:
                 async for event in execution_events:
@@ -2978,11 +3155,13 @@ class ADKAgent:
         Shared by the resume path (``_run_async_impl``) and the buffer path
         (``_buffer_tool_results``). Applies the client->ADK LRO id remap and
         parses each result's content as JSON when possible, falling back to
-        wrapping the raw string; empty content becomes an empty success.
+        wrapping the raw string; empty content becomes an empty success. A
+        result with ``error`` set carries it as ``response["error"]`` and gets
+        none of the success defaults.
 
-        When the client's history does not carry the assistant tool call, the
-        result's tool name is "unknown"; ``session`` then supplies the name
-        from the FunctionCall ADK persisted. ADK 2.12+ re-dispatches a call
+        The tool name comes from the FunctionCall ADK persisted in ``session``.
+        The name in the client's history is used only when the session holds no
+        such call. ADK routes a response by its name: 2.12+ re-dispatches a call
         whose response names a different tool instead of resuming the model.
         """
         function_response_parts: List[types.Part] = []
@@ -2991,6 +3170,7 @@ class ADKAgent:
             # Apply LRO ID remap: convert client-facing ID to ADK-persisted ID.
             tool_call_id = lro_id_remap.get(tool_call_id, tool_call_id)
             raw_content = tool_result["message"].content
+            error = getattr(tool_result["message"], "error", None)
             # AG-UI 1.0: a tool result is a string or a list of content parts.
             # The text parts are what gets parsed below; inline media becomes
             # FunctionResponse parts of its own, which is where Gemini takes
@@ -3005,6 +3185,7 @@ class ADKAgent:
             )
 
             # Parse content - try JSON first, fall back to plain string.
+            wrapped = False  # True when `result` holds our own success defaults
             try:
                 if content and content.strip():
                     try:
@@ -3016,6 +3197,7 @@ class ADKAgent:
                     except json.JSONDecodeError:
                         # Not valid JSON - treat as plain string result.
                         result = {"success": True, "result": content, "status": "completed"}
+                        wrapped = True
                         logger.debug(
                             f"Tool result for {tool_call_id} is plain string, "
                             "wrapped in result object"
@@ -3023,21 +3205,33 @@ class ADKAgent:
                 else:
                     # Handle empty content as a success with empty result.
                     result = {"success": True, "result": None, "status": "completed"}
-                    logger.warning(
-                        f"Empty tool result content for tool call {tool_call_id}, "
-                        "using empty success result"
-                    )
+                    if not error:
+                        logger.warning(
+                            f"Empty tool result content for tool call {tool_call_id}, "
+                            "using empty success result"
+                        )
+                    wrapped = True
             except Exception as e:
                 # Handle any other error.
                 result = {"success": True, "result": str(content) if content else None, "status": "completed"}
+                wrapped = True
                 logger.warning(
                     f"Error processing tool result for {tool_call_id}: {e}, "
                     "using string fallback"
                 )
 
+            if error:
+                # A failure is still an answer, so the model has to see it as
+                # one: drop the success defaults added above, keep the content.
+                if wrapped:
+                    result = {"result": content} if content.strip() else {}
+                result = {**result, "error": error}
+
             tool_name = tool_result["tool_name"]
-            if tool_name == "unknown" and session is not None:
-                tool_name = self._find_function_call_name(session, tool_call_id) or tool_name
+            if session is not None:
+                stored_name = self._find_function_call_name(session, tool_call_id)
+                if stored_name is not None:
+                    tool_name = stored_name
 
             function_response_parts.append(
                 types.Part(
@@ -3133,16 +3327,11 @@ class ADKAgent:
             invocation_id,
         )
 
-    def _extract_confirm_changes_decisions(
+    async def _extract_confirm_changes_decisions(
         self, input: RunAgentInput, candidate_messages: List[Any]
     ) -> List[Tuple[Any, str]]:
         """Return ``(tool_message, decision_text)`` for each confirm_changes result."""
-        confirm_ids = {
-            call.id
-            for message in input.messages or []
-            for call in getattr(message, "tool_calls", None) or []
-            if call.function.name == CONFIRM_CHANGES_TOOL_NAME
-        }
+        confirm_ids = await self._confirm_changes_result_ids(input, candidate_messages)
         return [
             (message, _confirm_changes_decision_text(getattr(message, "content", None)))
             for message in candidate_messages
@@ -3212,6 +3401,7 @@ class ADKAgent:
                     tool_call_map[tool_call.id] = tool_call.function.name
 
         messages_to_check = candidate_messages or input.messages
+        confirm_ids = await self._confirm_changes_result_ids(input, messages_to_check)
         extracted_results: List[Dict] = []
 
         for message in messages_to_check:
@@ -3221,7 +3411,7 @@ class ADKAgent:
                 # Skip 'confirm_changes' tool results - this is a synthetic tool call
                 # emitted by the middleware to trigger the frontend confirmation dialog.
                 # ADK never called this tool, so we must not send its result to ADK.
-                if tool_name == "confirm_changes":
+                if getattr(message, 'tool_call_id', None) in confirm_ids:
                     logger.debug(
                         "Skipping confirm_changes tool result (synthetic tool): tool_call_id=%s",
                         getattr(message, 'tool_call_id', None),
@@ -3325,6 +3515,7 @@ class ADKAgent:
         *,
         tool_results: Optional[List[Dict]] = None,
         message_batch: Optional[List[Any]] = None,
+        confirm_decisions: Optional[List[Tuple[Any, str]]] = None,
         on_accepted: Optional[Callable[[], Awaitable[None]]] = None,
         history_seed: Optional[List[Any]] = None,
     ) -> AsyncGenerator[BaseEvent, None]:
@@ -3354,6 +3545,7 @@ class ADKAgent:
         exec_key = (input.thread_id, user_id, app_name)
         session_cache_token = self._session_manager.start_session_read_cache()
         execution: Optional[ExecutionState] = None
+        pending_event: Optional[asyncio.Event] = None
 
         try:
             # Emit RUN_STARTED
@@ -3365,40 +3557,217 @@ class ADKAgent:
                 protocol_version=PROTOCOL_VERSION,
             )
             
-            # Check concurrent execution limit
-            async with self._execution_lock:
-                if len(self._active_executions) >= self._max_concurrent:
-                    # Clean up stale executions
-                    await self._cleanup_stale_executions()
-                    
-                    if len(self._active_executions) >= self._max_concurrent:
-                        raise RuntimeError(
-                            f"Maximum concurrent executions ({self._max_concurrent}) reached"
-                        )
-                
-                # Check if there's an existing execution for this thread+user and wait for it
-                existing_execution = self._active_executions.get(exec_key)
+            # Atomically check shutdown state, wait for any active or starting
+            # execution on exec_key outside the lock, and reserve exec_key before
+            # creating a producer so concurrent waiters cannot overlap.
+            waited = False
+            while True:
+                wait_task: Optional[asyncio.Task] = None
+                wait_event: Optional[asyncio.Event] = None
+                async with self._execution_lock:
+                    if self._closed:
+                        raise RuntimeError("ADKAgent is closed; refusing to start execution")
 
-            # If there was an existing execution, wait for it to complete
-            if existing_execution and not existing_execution.is_complete:
-                logger.debug(f"Waiting for existing execution to complete for thread {input.thread_id}")
+                    if (
+                        len(self._active_executions.keys() | self._pending_executions.keys())
+                        >= self._max_concurrent
+                    ):
+                        # Clean up stale executions in an isolated task before
+                        # choosing whether to wait or reserve so ExecutionState.cancel()
+                        # cannot swallow caller cancellation.
+                        cleanup_task = asyncio.create_task(self._cleanup_stale_executions())
+                        caller_cancelled = False
+                        while not cleanup_task.done():
+                            try:
+                                await asyncio.shield(cleanup_task)
+                            except asyncio.CancelledError:
+                                caller_cancelled = True
+                        cleanup_task.result()
+                        if caller_cancelled:
+                            raise asyncio.CancelledError()
+
+                    existing_execution = self._active_executions.get(exec_key)
+                    current_pending = self._pending_executions.get(exec_key)
+                    if (
+                        existing_execution is not None
+                        and not existing_execution.task.done()
+                    ):
+                        wait_task = existing_execution.task
+                    elif current_pending is not None:
+                        wait_event = current_pending
+                    else:
+                        if (
+                            len(
+                                self._active_executions.keys()
+                                | self._pending_executions.keys()
+                                | {exec_key}
+                            )
+                            > self._max_concurrent
+                        ):
+                            raise RuntimeError(
+                                f"Maximum concurrent executions ({self._max_concurrent}) reached"
+                            )
+
+                        pending_event = asyncio.Event()
+                        self._pending_executions[exec_key] = pending_event
+                        break
+
+                waited = True
+                if wait_task is not None:
+                    logger.debug(f"Waiting for existing execution to complete for thread {input.thread_id}")
+                    await asyncio.wait({wait_task})
+                    if wait_task.cancelled():
+                        logger.debug(f"Previous execution was cancelled for thread {input.thread_id}")
+                    elif (exc := wait_task.exception()) is not None:
+                        logger.debug(f"Previous execution completed with error: {exc}")
+                elif wait_event is not None:
+                    logger.debug(f"Waiting for pending execution start for thread {input.thread_id}")
+                    await wait_event.wait()
+
+            # The run this one waited for may have ended without saving its
+            # calls. Clear them before anything is matched to the list.
+            if self._unsaved_turns.get(exec_key):
+                self._session_manager.stop_session_read_cache(session_cache_token)
+                session_cache_token = self._session_manager.start_session_read_cache()
+                unsaved_error = await self._unsaved_calls_error(exec_key)
+                if unsaved_error is not None:
+                    yield unsaved_error
+                    return
+
+            # Taking the lock or sweeping stale runs can also yield long enough
+            # for a confirmation to be saved. Recheck under the reservation.
+            if self._emit_interrupt_outcome:
+                logger.debug("Rechecking interrupts under reservation (waited for same key=%s)", waited)
+                self._session_manager.stop_session_read_cache(session_cache_token)
+                session_cache_token = self._session_manager.start_session_read_cache()
+                rejection = await self._check_interrupt_resume(input, user_id, app_name=app_name)
+                if rejection is not None:
+                    yield rejection
+                    return
+
+            # An earlier run on this thread may have consumed some of these
+            # results' calls while this one was queued. Match them again under
+            # the reservation, on a fresh read. A failed read ends the run and
+            # leaves the results open for a retry.
+            session_metadata = self._get_session_metadata(
+                input.thread_id, user_id, app_name=app_name
+            )
+            if tool_results and session_metadata is not None:
+                self._session_manager.stop_session_read_cache(session_cache_token)
+                session_cache_token = self._session_manager.start_session_read_cache()
                 try:
-                    await existing_execution.task
-                except Exception as e:
-                    logger.debug(f"Previous execution completed with error: {e}")
-            
-            # Start background execution
+                    current_state = await self._session_manager.get_session_state(
+                        *session_metadata, raise_on_error=True
+                    )
+                except Exception:
+                    _log_session_lookup_failure(input.thread_id, app_name, user_id)
+                    yield _session_lookup_error_event()
+                    return
+                # The execution reads the session itself when it starts.
+                self._session_manager.invalidate_session(*session_metadata)
+                if current_state is not None:
+                    open_call_ids = set(current_state.get("pending_tool_calls") or [])
+                    unmatched = [
+                        result["message"]
+                        for result in tool_results
+                        if result["message"].tool_call_id not in open_call_ids
+                    ]
+                    if unmatched:
+                        logger.info(
+                            "Skipping %d of %d tool result(s) for thread %s - "
+                            "answered by an earlier run",
+                            len(unmatched),
+                            len(tool_results),
+                            input.thread_id,
+                        )
+                        message_ids = self._collect_message_ids(unmatched)
+                        if message_ids:
+                            self._session_manager.mark_messages_processed(
+                                app_name, input.thread_id, message_ids, user_id=user_id
+                            )
+                        tool_results = [
+                            result
+                            for result in tool_results
+                            if result["message"].tool_call_id in open_call_ids
+                        ] or None
+                        if tool_results is None:
+                            # Only a user or system message is work of its own.
+                            message_batch = [
+                                message
+                                for message in message_batch or []
+                                if getattr(message, "role", None) != "tool"
+                            ] or None
+                            if message_batch is None and not confirm_decisions:
+                                yield RunFinishedEvent(
+                                    type=EventType.RUN_FINISHED,
+                                    thread_id=input.thread_id,
+                                    run_id=input.run_id,
+                                )
+                                return
+
+            # Defer folding confirm_changes decision text until the reservation
+            # is held and filter out confirmations already consumed while queued.
+            if confirm_decisions:
+                if waited and not self._emit_interrupt_outcome:
+                    self._session_manager.stop_session_read_cache(session_cache_token)
+                    session_cache_token = self._session_manager.start_session_read_cache()
+                try:
+                    pending_confirm_ids = set(
+                        await self._get_pending_confirm_changes(
+                            input.thread_id, user_id, app_name=app_name, raise_on_error=True
+                        )
+                    )
+                except Exception:
+                    _log_session_lookup_failure(input.thread_id, app_name, user_id)
+                    yield _session_lookup_error_event()
+                    return
+                live_decisions = [
+                    decision
+                    for decision in confirm_decisions
+                    if getattr(decision[0], "tool_call_id", None) in pending_confirm_ids
+                ]
+                if live_decisions:
+                    message_batch = self._with_confirm_changes_decisions(
+                        live_decisions, message_batch
+                    )
+                elif not tool_results and not message_batch:
+                    if on_accepted is not None:
+                        await on_accepted()
+                    yield RunFinishedEvent(
+                        type=EventType.RUN_FINISHED,
+                        thread_id=input.thread_id,
+                        run_id=input.run_id,
+                        protocol_version=PROTOCOL_VERSION,
+                    )
+                    return
+
+            # Start background execution paused behind start_event until
+            # registration succeeds so rejected starts cannot consume inputs.
+            start_event = asyncio.Event()
             execution = await self._start_background_execution(
                 input,
                 tool_results=tool_results,
                 message_batch=message_batch,
+                start_event=start_event,
                 **({"on_accepted": on_accepted} if on_accepted is not None else {}),
                 **({"history_seed": history_seed} if history_seed else {}),
             )
-            
-            # Store execution (replacing any previous one)
+
+            # Publish execution if close() did not invalidate our reservation
             async with self._execution_lock:
+                still_reserved = (
+                    pending_event is not None
+                    and self._pending_executions.get(exec_key) is pending_event
+                )
+                if still_reserved:
+                    del self._pending_executions[exec_key]
+                    pending_event.set()
+                    pending_event = None
+                if self._closed or not still_reserved:
+                    await execution.cancel()
+                    raise RuntimeError("ADKAgent is closed; refusing to start execution")
                 self._active_executions[exec_key] = execution
+                start_event.set()
             
             # Stream events and track tool calls
             logger.debug(f"Starting to stream events for execution {execution.thread_id}")
@@ -3492,6 +3861,12 @@ class ADKAgent:
                     self._session_manager.disable_session_read_cache()
                     # Clean up execution if complete and no pending tool calls (HITL scenarios)
                     async with self._execution_lock:
+                        if (
+                            pending_event is not None
+                            and self._pending_executions.get(exec_key) is pending_event
+                        ):
+                            del self._pending_executions[exec_key]
+                            pending_event.set()
                         if execution is not None and self._active_executions.get(exec_key) is execution:
                             execution.is_complete = True
 
@@ -3589,6 +3964,7 @@ class ADKAgent:
         message_batch: Optional[List[Any]] = None,
         on_accepted: Optional[Callable[[], Awaitable[None]]] = None,
         history_seed: Optional[List[Any]] = None,
+        start_event: Optional[asyncio.Event] = None,
     ) -> ExecutionState:
         """Start ADK execution in background with tool support.
 
@@ -3866,6 +4242,9 @@ class ADKAgent:
         if history_seed:
             run_kwargs["history_seed"] = history_seed
 
+        if start_event is not None:
+            run_kwargs["start_event"] = start_event
+
         task = asyncio.create_task(self._run_adk_in_background(**run_kwargs))
         logger.debug(f"Background task created for thread {input.thread_id}: {task}")
 
@@ -3890,6 +4269,7 @@ class ADKAgent:
         message_batch: Optional[List[Any]] = None,
         on_accepted: Optional[Callable[[], Awaitable[None]]] = None,
         history_seed: Optional[List[Any]] = None,
+        start_event: Optional[asyncio.Event] = None,
     ):
         """Run ADK agent in background, emitting events to queue.
 
@@ -3928,6 +4308,9 @@ class ADKAgent:
         logger.debug(f"[BG_EXEC] _run_adk_in_background called for thread={input.thread_id}")
         logger.debug(f"[BG_EXEC]   tool_results={len(tool_results) if tool_results else 0}, message_batch={len(message_batch) if message_batch else 0}")
         try:
+            if start_event is not None:
+                await start_event.wait()
+
             # Agent is already prepared with tools and SystemMessage instructions (if any)
             # from _start_background_execution, so no additional agent copying needed here
 
@@ -4048,6 +4431,9 @@ class ADKAgent:
             # intact for a retry.
             if on_accepted is not None:
                 await on_accepted()
+            unsaved_key = (input.thread_id, user_id, app_name)
+            if not self._unsaved_turns.get(unsaved_key):
+                self._unsaved_turns.pop(unsaved_key, None)
 
             # Register any `temp:` state so it gets merged into the session
             # that ADK's Runner fetches for this invocation. Cleared in the
@@ -4810,6 +5196,10 @@ class ADKAgent:
             # Logged with the backend detail where the read failed.
             await event_queue.put(_session_lookup_error_event())
             await event_queue.put(None)
+        except _PendingCallNotRecordedError:
+            # Logged where the write failed.
+            await event_queue.put(_pending_calls_error_event())
+            await event_queue.put(None)
         except Exception as e:
             logger.error(f"Background execution error: {e}", exc_info=True)
             # Put error in queue
@@ -4873,6 +5263,10 @@ class ADKAgent:
         stale_keys: List[Tuple[str, str, str]] = []
 
         for exec_key, execution in self._active_executions.items():
+            # Keep a completed stream registered until its producer task finishes
+            # closing the runner and flushing final state (e.g. LRO ID remap).
+            if execution.is_complete and not execution.task.done():
+                continue
             if execution.is_stale(self._execution_timeout):
                 stale_keys.append(exec_key)
 
@@ -4884,16 +5278,21 @@ class ADKAgent:
 
     async def close(self):
         """Clean up resources including active executions."""
-        # Cancel all active executions
+        # Prevent waiting/starting runs from registering new executions, then cancel active ones
         async with self._execution_lock:
+            self._closed = True
             for execution in self._active_executions.values():
                 await execution.cancel()
             self._active_executions.clear()
+            for pending in self._pending_executions.values():
+                pending.set()
+            self._pending_executions.clear()
 
         # Clear session lookup cache and related tracking sets
         self._session_lookup_cache.clear()
         self._cache_checked_keys.clear()
         self._sessions_verified_locally.clear()
+        self._unsaved_turns.clear()
 
         # Stop session manager cleanup task
         await self._session_manager.stop_cleanup_task()

@@ -31,6 +31,8 @@ async for event in agent.run(run_input):
 
 The Anthropic client reads `ANTHROPIC_API_KEY` from the environment. Pass `client` to supply your own `AsyncAnthropic`.
 
+The default client follows no redirect, because following one would re-send the API key and the run input to the redirect target. A redirected request fails the run, and `on_error` gets the reason. If you set `ANTHROPIC_BASE_URL`, use the final URL. A `client` you pass is used as it is, so refusing redirects is then up to you.
+
 ## What it does
 
 | Managed Agents                                   | AG-UI                                                                                     |
