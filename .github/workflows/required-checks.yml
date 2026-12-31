@@ -27,7 +27,7 @@ on:
     branches: [main]
 
 concurrency:
-  group: required-checks-${{ github.event.pull_request.number }}-${{ github.event.pull_request.draft && 'draft' || 'ready' }}
+  group: required-checks-${{ github.event.pull_request.number }}-${{ github.event.pull_request.draft && 'draft' || 'ready' }}${{ github.event_name == 'pull_request' && github.run_attempt > 1 && format('-rerun-{0}-{1}', github.run_id, github.run_attempt) || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -175,6 +175,7 @@ jobs:
           node --test .github/scripts/required-checks-areas.test.mjs
           .github/scripts/required-checks-gating.test.mjs
           .github/scripts/draft-ci.test.mjs
+          .github/scripts/pr-supersession.test.mjs
 
   lint:
     needs: changes

@@ -31,7 +31,7 @@ concurrency:
   # Literal name, not github.workflow: under workflow_call that is the
   # caller's name, so every workflow that required-checks.yml calls and
   # that declares a group would share one group.
-  group: ${{ github.repository }}-lint-typescript-${{ github.ref }}
+  group: ${{ github.repository }}-lint-typescript-${{ github.ref }}${{ github.event_name == 'pull_request' && github.run_attempt > 1 && format('-rerun-{0}-{1}', github.run_id, github.run_attempt) || '' }}
   cancel-in-progress: true
 
 permissions:
