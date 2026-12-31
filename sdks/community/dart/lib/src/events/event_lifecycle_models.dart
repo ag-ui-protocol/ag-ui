@@ -9,7 +9,9 @@ final class RunStartedEvent extends BaseEvent {
   final String threadId;
   final String runId;
 
-  /// Wire version declared by the sender, absent for a legacy peer.
+  /// The producer's wire version, or `null` if the producer omitted it.
+  ///
+  /// This can differ from the version in the [input] snapshot.
   final String? protocolVersion;
   final String? parentRunId;
 

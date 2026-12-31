@@ -37,8 +37,10 @@ class AgUiClientConfig {
   /// Maximum number of retry attempts
   final int maxRetries;
 
-  /// Declare AG-UI 1.0 on outgoing runs. Disable only for a peer known to
-  /// predate the protocolVersion input field.
+  /// By default, `runAgent` and `runAgentInput` send `"protocolVersion": "1.0"`.
+  ///
+  /// Set `declareProtocolVersion: false` to omit the field when connecting
+  /// to a server known to predate it.
   final bool declareProtocolVersion;
 
   /// Whether to include credentials in requests
