@@ -17,8 +17,10 @@ import {
 import { MCPAppsMiddleware } from "../src/index";
 import { SequenceAgent, toolTurn } from "./sequence-agent";
 import {
+  collectEvents,
   createAssistantMessageWithToolCalls,
   createMCPToolWithUI,
+  createRunAgentInput,
   createRunFinishedEvent,
   createRunStartedEvent,
   createToolCallArgsEvent,
@@ -599,5 +601,96 @@ describe("MCPAppsMiddleware — several runs in one stream", () => {
     expect(
       await play({ events: parts, outcome: interrupted }, { events: issue() }),
     ).toEqual({ executedArguments: [{}], streams: 2, openCallWarnings: 0 });
+  });
+});
+
+describe("MCPAppsMiddleware — a run that finishes with a call still open", () => {
+  /** Issue `c1` with arguments, then finish without TOOL_CALL_END. */
+  const openTurn = (input: RunAgentInput): BaseEvent[] => [
+    createRunStartedEvent(input.runId, input.threadId),
+    createToolCallStartEvent("c1", "create_view"),
+    createToolCallArgsEvent("c1", '{"from":"stream"}'),
+    createRunFinishedEvent(input.runId, input.threadId),
+  ];
+
+  const runThroughMiddleware = async (
+    eventsForRun: (input: RunAgentInput, turn: number) => BaseEvent[],
+  ) => {
+    const agent = new SequenceAgent(eventsForRun);
+    const middleware = new MCPAppsMiddleware({
+      mcpServers: [{ type: "http", url }],
+    });
+    const events = await collectEvents(
+      middleware.run(createRunAgentInput(), agent),
+    );
+    return { events, runs: agent.runCalls.length };
+  };
+
+  it("rejects the reported sequence before dispatch", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const agent = createAgent((input, turn) =>
+      turn === 0 ? openTurn(input) : emptyTurn(input),
+    );
+
+    await expect(agent.runAgent()).rejects.toThrow(
+      "Cannot send 'RUN_FINISHED' while tool calls are still active: c1",
+    );
+
+    expect({
+      executedArguments,
+      runs: agent.runCalls.length,
+      toolMessages: agent.messages.filter(({ role }) => role === "tool").length,
+    }).toEqual({
+      executedArguments: [],
+      runs: 1,
+      toolMessages: 0,
+    });
+  });
+
+  it("executes none of a batch whose other call is still open", async () => {
+    const { events, runs } = await runThroughMiddleware((input, turn) =>
+      turn === 0
+        ? [
+            createRunStartedEvent(input.runId, input.threadId),
+            createToolCallStartEvent("c1", "create_view"),
+            createToolCallArgsEvent("c1", '{"from":"closed"}'),
+            createToolCallEndEvent("c1"),
+            createToolCallStartEvent("c2", "create_view"),
+            createToolCallArgsEvent("c2", '{"from":"open"}'),
+            createRunFinishedEvent(input.runId, input.threadId),
+          ]
+        : emptyTurn(input),
+    );
+
+    expect({
+      executedArguments,
+      runs,
+      resultEvents: events.filter(
+        ({ type }) =>
+          type === EventType.TOOL_CALL_RESULT ||
+          type === EventType.ACTIVITY_SNAPSHOT,
+      ).length,
+      lastEvent: events.at(-1)?.type,
+    }).toEqual({
+      executedArguments: [],
+      runs: 1,
+      resultEvents: 0,
+      lastEvent: EventType.RUN_FINISHED,
+    });
+  });
+
+  it("executes the call once and continues when TOOL_CALL_END precedes RUN_FINISHED", async () => {
+    const agent = createAgent((input, turn) =>
+      turn === 0
+        ? toolTurn(input, "create_view", "c1", '{"from":"stream"}')
+        : emptyTurn(input),
+    );
+
+    await agent.runAgent();
+
+    expect({ executedArguments, runs: agent.runCalls.length }).toEqual({
+      executedArguments: [{ from: "stream" }],
+      runs: 2,
+    });
   });
 });

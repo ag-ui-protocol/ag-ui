@@ -9,6 +9,7 @@ import {
   MessagesSnapshotEvent,
   ToolCall,
   ToolCallArgsEvent,
+  ToolCallEndEvent,
   ToolCallResultEvent,
   ToolCallStartEvent,
   ActivitySnapshotEvent,
@@ -260,6 +261,8 @@ class IssuedCalls {
   /** Calls of the current run that may be executed when the stream ends, by id. */
   private readonly executable = new Map<string, ToolCall>();
   private readonly currentRunIds = new Set<string>();
+  /** Calls of the current run that have not reached TOOL_CALL_END, by id. */
+  private readonly openIds = new Set<string>();
 
   constructor(messages: Message[]) {
     this.noteMessages(messages);
@@ -268,6 +271,7 @@ class IssuedCalls {
   record(event: BaseEvent): void {
     if (event.type === EventType.RUN_STARTED) {
       this.executable.clear();
+      this.openIds.clear();
       this.noteMessages((event as RunStartedEvent).input?.messages ?? []);
     } else if (event.type === EventType.MESSAGES_SNAPSHOT) {
       this.noteMessages((event as MessagesSnapshotEvent).messages);
@@ -283,6 +287,9 @@ class IssuedCalls {
       this.note(call);
       this.executable.set(id, call);
       this.currentRunIds.add(id);
+      this.openIds.add(id);
+    } else if (event.type === EventType.TOOL_CALL_END) {
+      this.openIds.delete((event as ToolCallEndEvent).toolCallId);
     } else if (event.type === EventType.TOOL_CALL_ARGS) {
       const { toolCallId, delta } = event as ToolCallArgsEvent;
       const call = this.executable.get(toolCallId);
@@ -295,10 +302,13 @@ class IssuedCalls {
       this.executable.delete((event as ToolCallResultEvent).toolCallId);
     } else if (event.type === EventType.RUN_FINISHED) {
       const { outcome } = event as RunFinishedEvent;
-      if (outcome && outcome.type !== "success") {
+      // A call left open makes the run's event sequence invalid: the client
+      // rejects RUN_FINISHED, so none of the run's calls may execute.
+      if (this.openIds.size > 0 || (outcome && outcome.type !== "success")) {
         for (const id of this.currentRunIds) this.executable.delete(id);
       }
       this.currentRunIds.clear();
+      this.openIds.clear();
     }
   }
 
