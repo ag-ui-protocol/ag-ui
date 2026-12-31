@@ -123,11 +123,13 @@ When events arrive outside an HTTP request/response run — for example over a
 pub/sub channel, WebSocket, or multi-step backend pipeline that may retry runs,
 reconnect mid-stream, or emit events after `RUN_FINISHED` — use `foldEvents`:
 
+Browser-only example:
+
 ```ts
 const controller = new AbortController();
-// Cancel folding from an external lifecycle or shutdown handler for long-lived streams.
-const onShutdown = () => controller.abort();
-globalThis.addEventListener("beforeunload", onShutdown, { once: true });
+const onUnload = () => controller.abort();
+// Browser-only: cancel folding when the page unloads.
+window.addEventListener("beforeunload", onUnload, { once: true });
 
 try {
   const { result, newMessages } = await agent.foldEvents(
@@ -140,7 +142,21 @@ try {
     { signal: controller.signal },
   );
 } finally {
-  globalThis.removeEventListener("beforeunload", onShutdown);
+  window.removeEventListener("beforeunload", onUnload);
+}
+```
+
+Node.js server example (cancels folding on process shutdown without browser APIs):
+
+```ts
+const controller = new AbortController();
+const onShutdown = () => controller.abort();
+process.once("SIGTERM", onShutdown);
+
+try {
+  await agent.foldEvents(pubsubEvents$, {}, { signal: controller.signal });
+} finally {
+  process.off("SIGTERM", onShutdown);
 }
 ```
 
