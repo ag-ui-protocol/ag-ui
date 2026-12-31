@@ -284,6 +284,14 @@ const ALL_SERVICES = {
       env: { PORT: 8010 },
     },
   ],
+  "adk-go": [
+    {
+      command: "go run .",
+      name: "ADK Go",
+      cwd: path.join(integrationsRoot, "adk-middleware/go/examples"),
+      env: { PORT: 8034 },
+    },
+  ],
   antigravity: [
     {
       command: "uv run dev",
@@ -490,6 +498,7 @@ const ALL_SERVICES = {
         MASTRA_URL: "http://localhost:8008",
         PYDANTIC_AI_URL: "http://localhost:8009",
         ADK_MIDDLEWARE_URL: "http://localhost:8010",
+        ADK_GO_URL: "http://localhost:8034",
         A2A_MIDDLEWARE_BUILDINGS_MANAGEMENT_URL: "http://localhost:8011",
         A2A_MIDDLEWARE_FINANCE_URL: "http://localhost:8012",
         A2A_MIDDLEWARE_IT_URL: "http://localhost:8013",
@@ -537,6 +546,7 @@ const ALL_SERVICES = {
         MASTRA_URL: "http://localhost:8008",
         PYDANTIC_AI_URL: "http://localhost:8009",
         ADK_MIDDLEWARE_URL: "http://localhost:8010",
+        ADK_GO_URL: "http://localhost:8034",
         A2A_MIDDLEWARE_BUILDINGS_MANAGEMENT_URL: "http://localhost:8011",
         A2A_MIDDLEWARE_FINANCE_URL: "http://localhost:8012",
         A2A_MIDDLEWARE_IT_URL: "http://localhost:8013",

@@ -68,6 +68,11 @@ const LANES = {
     npm: ["@ag-ui/adk-js"],
     npmRoots: ["integrations/adk-middleware/js/examples"],
   },
+  "adk-go": {
+    // The Dojo connects with HttpAgent, and the server's go.mod points at the
+    // adapter and the Go SDK in this checkout.
+    note: "Go server builds from this checkout's adapter and Go SDK",
+  },
   agno: {
     npm: ["@ag-ui/agno"],
     python: { dir: "integrations/agno/python/examples", tool: "uv", producers: ["agno"] },

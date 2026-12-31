@@ -239,6 +239,20 @@ export const menuIntegrations = [
     ],
   },
   {
+    id: "adk-go",
+    name: "Google ADK (Go)",
+    // The example server is not deployed for the hosted Dojo yet.
+    localOnly: true,
+    features: [
+      "agentic_chat",
+      "backend_tool_rendering",
+      "human_in_the_loop",
+      "tool_based_generative_ui",
+      "shared_state",
+      "interrupt",
+    ],
+  },
+  {
     id: "microsoft-agent-framework-dotnet",
     name: "Microsoft Agent Framework (.NET)",
     features: [

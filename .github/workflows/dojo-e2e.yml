@@ -28,6 +28,7 @@ on:
       - "sdks/typescript/**"
       - "sdks/dotnet/**"
       - "sdks/community/java/spring/**"
+      - "sdks/community/go/**"
   pull_request:
     branches: [main]
     paths:
@@ -41,6 +42,7 @@ on:
       - "sdks/typescript/**"
       - "sdks/dotnet/**"
       - "sdks/community/java/spring/**"
+      - "sdks/community/go/**"
 
 permissions:
   contents: read
@@ -258,6 +260,10 @@ jobs:
             test_path: tests/adkJsTests
             services: ["dojo"]
             wait_on: http://localhost:9999
+          - suite: adk-go
+            test_path: tests/adkGoTests
+            services: ["dojo", "adk-go"]
+            wait_on: http://localhost:9999,tcp:localhost:8034
           # Both Agent Spec lanes share one example server, which mounts the
           # LangGraph runtime under /langgraph/* and WayFlow under /wayflow/*.
           - suite: agent-spec-langgraph
@@ -509,6 +515,13 @@ jobs:
           dotnet-version: |
             9.0.x
             10.0.x
+
+      - name: Set up Go
+        if: ${{ contains(join(matrix.services, ','), 'adk-go') }}
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version-file: integrations/adk-middleware/go/examples/go.mod
+          cache-dependency-path: integrations/adk-middleware/go/examples/go.sum
 
       # JDK 17 matches the Spring reactor's maven.compiler.release. Maven comes
       # from the example's wrapper (integrations/community/spring-ai/java/examples/mvnw).
