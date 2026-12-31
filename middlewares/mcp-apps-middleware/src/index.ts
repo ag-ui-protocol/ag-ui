@@ -14,6 +14,7 @@ import {
   ActivitySnapshotEvent,
   RunStartedEvent,
   RunFinishedEvent,
+  ToolMessage,
   PROTOCOL_VERSION,
 } from "@ag-ui/client";
 import { Observable, Subscription, from, switchMap } from "rxjs";
@@ -639,7 +640,7 @@ export class MCPAppsMiddleware extends Middleware {
                 subscriber.complete();
                 return;
               }
-              const resultMessages: Message[] = [];
+              const resultMessages: ToolMessage[] = [];
               // Execute only calls issued in the last run that target our
               // injected MCP tools. The messages only tell which of them are
               // still unanswered.
@@ -818,7 +819,12 @@ export class MCPAppsMiddleware extends Middleware {
                 );
                 return;
               }
-              subscriber.next(heldRunFinished.event);
+              subscriber.next(
+                this.withoutAnsweredPendingCalls(
+                  heldRunFinished.event as RunFinishedEvent,
+                  resultMessages,
+                ),
+              );
             } catch (error) {
               subscriber.error(error);
             } finally {
@@ -833,6 +839,36 @@ export class MCPAppsMiddleware extends Middleware {
       subscriptions.add(subscription);
       return () => subscriptions.unsubscribe();
     });
+  }
+
+  /**
+   * Remove the calls answered by middleware-generated results from an explicit
+   * `pendingToolCallIds` list, preserving the order of the remaining IDs. A
+   * list that is absent stays absent: the client derives the correct one from
+   * the stream.
+   */
+  private withoutAnsweredPendingCalls(
+    event: RunFinishedEvent,
+    resultMessages: ToolMessage[],
+  ): RunFinishedEvent {
+    const outcome = event.outcome;
+    if (
+      outcome?.type !== "success" ||
+      outcome.pendingToolCallIds === undefined ||
+      resultMessages.length === 0
+    ) {
+      return event;
+    }
+    const answeredIds = new Set(resultMessages.map((m) => m.toolCallId));
+    return {
+      ...event,
+      outcome: {
+        ...outcome,
+        pendingToolCallIds: outcome.pendingToolCallIds.filter(
+          (id) => !answeredIds.has(id),
+        ),
+      },
+    };
   }
 
   /**
