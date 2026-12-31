@@ -1218,12 +1218,17 @@ def litellm_messages_to_ag_ui_messages(messages: List[LiteLLMMessage]) -> List[M
     and does not persist the current turn's complete reasoning set in CrewAI
     state, so claiming the partial state is authoritative would make the client
     replace (and lose) its complete client-owned reasoning history.
+
+    Activity is omitted for the same reason, and because a replayed activity
+    message cannot survive this conversion: the whitelist below drops its
+    required ``activity_type``, so the incomplete dict would fail ``Message``
+    validation here — after the run already streamed its answer.
     """
     ag_ui_messages: List[Message] = []
     for message in messages:
         message_dict = message.model_dump() if not isinstance(message, Mapping) else message
 
-        if message_dict.get("role") == "reasoning":
+        if message_dict.get("role") in ("reasoning", "activity"):
             continue
 
         # whitelist the fields we want to keep

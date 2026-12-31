@@ -378,11 +378,13 @@ class ChatWithCrewFlow(Flow):
 
         AG-UI clients replay the reasoning this flow streamed as
         ``role="reasoning"`` messages, a role chat-completions providers reject.
+        Replayed ``role="activity"`` is the same class — rendering material a
+        client may echo back, never conversation the provider resumes from.
         """
         return [
             message
             for message in self.state["messages"]
-            if message.get("role") != "reasoning"
+            if message.get("role") not in ("reasoning", "activity")
         ]
 
     @start()

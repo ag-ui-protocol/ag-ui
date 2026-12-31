@@ -1180,9 +1180,17 @@ async def _run_flow_frame_stream(
                         current_turn_snapshot_pending
                         and event.type == EventType.RUN_STARTED
                     ):
+                        # The echo must not carry client-owned activity: a
+                        # snapshot with any activity message declares the
+                        # complete activity set, dropping every client
+                        # activity message not in it.
                         initial_messages = MessagesSnapshotEvent(
                             type=EventType.MESSAGES_SNAPSHOT,
-                            messages=input_data.messages,
+                            messages=[
+                                message
+                                for message in input_data.messages
+                                if getattr(message, "role", None) != "activity"
+                            ],
                         )
                         _stamp_correlation_ids(
                             initial_messages,
@@ -2037,6 +2045,15 @@ def crewai_prepare_inputs(  # pylint: disable=unused-argument, too-many-argument
     # Serialize messages, converting multimodal parts to LiteLLM's image_url
     # shape so litellm.acompletion does not fail on them.
     messages = [dump_agui_message(message) for message in messages]
+
+    # Activity is client-owned rendering material (AG-UI 1.0: consumers strip
+    # it before run input), not conversation the agent resumes from. Ignore
+    # replays of it instead of seeding them into the run state; filtering
+    # before the strip below keeps a reserved leading system row honored even
+    # when replayed activity precedes it.
+    messages = [
+        message for message in messages if message.get("role") != "activity"
+    ]
 
     # Legacy endpoints reserve the first system row. An enabled endpoint has
     # already extracted reserved rows and preserves other authorized history.

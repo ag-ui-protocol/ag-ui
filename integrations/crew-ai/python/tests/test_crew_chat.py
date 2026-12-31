@@ -1030,6 +1030,51 @@ def test_replayed_reasoning_messages_are_not_sent_to_the_provider(
     assert sent_roles == expected_roles
 
 
+def test_replayed_activity_messages_never_reach_the_provider_or_snapshot():
+    """A non-conforming client replays rendered activity (``role="activity"``)
+    in run input — AG-UI 1.0 clients strip it before sending, so only a custom
+    client sends one. The run must still finish: no completion may carry the
+    role, no snapshot may declare the client-owned activity set, and a
+    streamed answer cannot be followed by the snapshot validation failure
+    that turned this into a RUN_ERROR."""
+    sent_roles = []
+
+    async def _fake_acompletion(**kwargs):
+        sent_roles.append([message["role"] for message in kwargs["messages"]])
+        return object()
+
+    async def _fake_stream(_resp):
+        message = {"role": "assistant", "content": "hello"}
+        return type("_R", (), {"choices": [{"message": message}]})()
+
+    app = FastAPI()
+    with _stub_llm_network(), patch.object(
+        crews_mod, "acompletion", _fake_acompletion
+    ), patch.object(crews_mod, "copilotkit_stream", _fake_stream):
+        ep.add_crewai_crew_fastapi_endpoint(
+            app, _make_real_crewbase(cls_name="EndpointCrew"), path="/crew"
+        )
+        resp = TestClient(app).post("/crew", json={
+            "thread_id": "t-activity", "run_id": "r-activity", "state": {},
+            "messages": [
+                {"id": "a", "role": "activity", "activityType": "progress",
+                 "content": {"n": 1}},
+                {"id": "u1", "role": "user", "content": "user prompt 1"},
+            ],
+            "tools": [], "context": [], "forwarded_props": {},
+        })
+
+    assert '"type":"RUN_FINISHED"' in resp.text
+    assert '"type":"RUN_ERROR"' not in resp.text
+    assert sent_roles == [["system", "user"]]
+    snapshots = [
+        line for line in resp.text.splitlines()
+        if '"type":"MESSAGES_SNAPSHOT"' in line
+    ]
+    assert snapshots, "the run emitted no MESSAGES_SNAPSHOT"
+    assert all('"role":"activity"' not in line for line in snapshots)
+
+
 def test_unnamed_crew_raises_clear_error():
     """A crew exposing ``crew()`` but neither a non-empty ``name`` nor
     ``_crew_name`` raises a CLEAR ``ValueError`` — never ``None`` into

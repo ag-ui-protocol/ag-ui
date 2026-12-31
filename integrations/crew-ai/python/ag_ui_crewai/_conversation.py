@@ -554,12 +554,21 @@ def prepare_conversational_turn(messages: Sequence[Any]) -> ConversationalTurn:
         len(dumped) - 1 if dumped and dumped[-1].get("role") == "user" else None
     )
 
+    # Activity is rendering material, never conversation the agent resumes
+    # from (spec: consumers MUST strip it from run input), so a replayed
+    # activity message is ignored like a system row.
     if current_index is None:
-        history = [message for message in dumped if message.get("role") != "system"]
+        history = [
+            message
+            for message in dumped
+            if message.get("role") not in ("system", "activity")
+        ]
         return ConversationalTurn(message="", history=history, current_media=[])
 
     history = [
-        message for message in dumped[:current_index] if message.get("role") != "system"
+        message
+        for message in dumped[:current_index]
+        if message.get("role") not in ("system", "activity")
     ]
     content = dumped[current_index].get("content")
     if isinstance(content, str):
