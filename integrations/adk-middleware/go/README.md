@@ -61,7 +61,7 @@ func main() {
 }
 ```
 
-On the frontend, connect with `HttpAgent` from `@ag-ui/client`, or with `ADKAgent` from `@ag-ui/adk`:
+On the frontend, connect with `HttpAgent` from `@ag-ui/client`:
 
 ```ts
 import { HttpAgent } from "@ag-ui/client";
