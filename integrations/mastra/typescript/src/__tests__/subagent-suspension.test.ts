@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { EventType, type Message } from "@ag-ui/client";
-import { collectEvents, makeInput, runThroughClient } from "./helpers";
+import { collectEvents, makeInput, pauseOf, runThroughClient } from "./helpers";
 import {
   FIRST_TURN,
   PATHS,
@@ -63,12 +63,14 @@ describe.each(PATHS)(
           make(capture(c.first as CaptureName), attributed).agent,
           FIRST_TURN,
         );
+        const interruptId =
+          path === "local" ? pauseOf(c.interruptId) : c.interruptId;
         const finished = events.at(-1) as any;
         expect(finished.type).toBe(EventType.RUN_FINISHED);
         expect(finished.outcome.type).toBe("interrupt");
         expect(finished.outcome.interrupts).toEqual([
           expect.objectContaining({
-            id: c.interruptId,
+            id: interruptId,
             reason: c.reason,
             toolCallId: c.call,
             subagentRunId: c.call,
@@ -78,7 +80,10 @@ describe.each(PATHS)(
           {
             type: EventType.SUBAGENT_FINISHED,
             subagentRunId: c.call,
-            outcome: { type: "suspended", interruptIds: [c.interruptId] },
+            outcome: {
+              type: "suspended",
+              interruptIds: [finished.outcome.interrupts[0].id],
+            },
           },
         ]);
         // The paused call is closed and left unanswered until it resumes.
@@ -209,13 +214,15 @@ describe.each(PATHS)(
         viaMid(approval("mid-deleg")),
         approval("deleg-top"),
       ];
-      const interruptId = "mastra-approval::supervisor-run::deleg-top";
+      const id = "mastra-approval::supervisor-run::deleg-top";
+      const interruptId = path === "local" ? pauseOf(id) : id;
 
       const events = await collectEvents(
         make(chunks, attributed).agent,
         FIRST_TURN,
       );
-      expect((events.at(-1) as any).outcome.interrupts).toEqual([
+      const { interrupts } = (events.at(-1) as any).outcome;
+      expect(interrupts).toEqual([
         expect.objectContaining({
           id: interruptId,
           toolCallId: "deleg-top",
@@ -227,7 +234,7 @@ describe.each(PATHS)(
         {
           type: EventType.SUBAGENT_FINISHED,
           subagentRunId: "deleg-top/mid-deleg",
-          outcome: { type: "suspended", interruptIds: [interruptId] },
+          outcome: { type: "suspended", interruptIds: [interrupts[0].id] },
         },
         {
           type: EventType.SUBAGENT_FINISHED,

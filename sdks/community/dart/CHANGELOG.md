@@ -5,6 +5,16 @@ All notable changes to the AG-UI Dart SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Expand compact text, tool, and reasoning chunks in HTTP client streams.
+  Parent and subagent streams stay independent, and child terminals close their
+  own pending stream first. Standalone codecs and adapters retain one event per
+  wire record.
+  Tool results use their own owner, and reasoning span ends inherit the span
+  opener independently of reasoning message ownership.
+
 ## [0.4.0] - 2026-12-21
 
 ### Added

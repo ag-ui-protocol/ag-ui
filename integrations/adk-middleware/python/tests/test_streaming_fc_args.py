@@ -1243,6 +1243,75 @@ async def test_ordinary_call_separates_streams(middle):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("named", [False, True])
+async def test_ordinary_between_chunks_matches_aggregate(named):
+    from google.adk.events import Event
+    from google.adk.utils.streaming_utils import StreamingResponseAggregator
+    from google.genai import types
+
+    def chunk(name, key, text, more):
+        arg = types.PartialArg(json_path="$.q", string_value=text, will_continue=more)
+        return types.FunctionCall(name=name, id=key, partial_args=[arg], will_continue=more)
+
+    calls = [
+        chunk("lookup", "s", "a", True),
+        types.FunctionCall(name="other", id="o", args={"q": "b"}),
+        chunk("lookup" if named else None, "s2" if named else None, "c", False),
+    ]
+    agg = StreamingResponseAggregator()
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    events, confirmed = [], []
+
+    async def consume(response):
+        ev = Event(author="agent", partial=bool(response.partial), content=response.content)
+        if not ev.partial:
+            confirmed.extend(ev.get_function_calls())
+        events.extend(await _collect_events(translator, ev))
+
+    for i, call in enumerate(calls):
+        part = types.Part(function_call=call, thought_signature=f"sig{i}".encode())
+        candidate = types.Candidate(
+            content=types.Content(role="model", parts=[part]),
+            finish_reason=types.FinishReason.STOP if i == 2 else None,
+        )
+        chunk_response = types.GenerateContentResponse(candidates=[candidate])
+        async for response in agg.process_response(chunk_response):
+            await consume(response)
+    final = agg.close()
+    if final:
+        await consume(final)
+
+    ids = [e.tool_call_id for e in events if e.type == EventType.TOOL_CALL_START]
+    assert len(set(ids)) == len(ids) == len(confirmed)
+    assert [e.tool_call_id for e in events if e.type == EventType.TOOL_CALL_END] == ids
+    payloads = {
+        key: json.loads(
+            "".join(
+                e.delta
+                for e in events
+                if e.type == EventType.TOOL_CALL_ARGS and e.tool_call_id == key
+            )
+        )
+        for key in ids
+    }
+    replies = [
+        types.Part(
+            function_response=types.FunctionResponse(
+                id=fc.id,
+                name=fc.name,
+                response={"ok": True},
+            )
+        )
+        for fc in confirmed
+    ]
+    reply = Event(author="agent", partial=False, content=types.Content(parts=replies))
+    results = await _collect_events(translator, reply)
+    targets = [e.tool_call_id for e in results if e.type == EventType.TOOL_CALL_RESULT]
+    assert [e.entity_id for e in events if e.type == EventType.REASONING_ENCRYPTED_VALUE] == targets
+    assert [payloads[key] for key in targets] == [fc.args for fc in confirmed]
+
+
+@pytest.mark.asyncio
 async def test_empty_ordinary_call_excluded_from_stream_ids():
     """An ordinary call with empty args={} arriving while a stream is open keeps its own ID and does not hijack the stream."""
     from google.adk.events import Event
@@ -1753,6 +1822,59 @@ async def test_legacy_array_snapshot_preserves_genuinely_quoted_bracket_keys():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_legacy_array_and_quoted_key_with_changed_ids(reverse):
+    from google.adk.events import Event
+    from google.genai import types
+
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    starts = []
+    payloads = []
+    for path in ("$.items[0].a", "$['items[0]'].a"):
+        fc = _make_func_call(
+            "lookup",
+            partial_args=[_make_partial_arg(path, "x")],
+            will_continue=False,
+        )
+        events = await _collect_events(translator, _make_adk_event([fc], partial=True))
+        assert _event_types(events) == ["TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END"]
+        starts.append(events[0].tool_call_id)
+        payloads.append(json.loads(events[1].delta))
+    assert payloads == [{"items": [{"a": "x"}]}, {"items[0]": {"a": "x"}}]
+
+    keys = ["items[0]", "$['items[0]']"]
+    order = [1, 0] if reverse else [0, 1]
+    parts = [
+        types.Part(
+            function_call=types.FunctionCall(
+                id=f"c{i}",
+                name="lookup",
+                args={keys[i]: {"a": "x"}},
+            ),
+            thought_signature=f"sig{i}".encode(),
+        )
+        for i in order
+    ]
+    confirmed = Event(author="assistant", partial=False, content=types.Content(parts=parts))
+    sigs = await _collect_events(translator, confirmed)
+    assert _event_types(sigs) == ["REASONING_ENCRYPTED_VALUE"] * 2
+    assert [e.entity_id for e in sigs] == [starts[i] for i in order]
+    replies = [
+        types.Part(
+            function_response=types.FunctionResponse(
+                id=f"c{i}",
+                name="lookup",
+                response={"i": i},
+            )
+        )
+        for i in range(2)
+    ]
+    reply = Event(author="assistant", partial=False, content=types.Content(parts=replies))
+    results = await _collect_events(translator, reply)
+    assert [e.tool_call_id for e in results] == starts
+
+
+@pytest.mark.asyncio
 async def test_parallel_branch_response_scoping_isolates_matching_and_expiry():
     """Completed stream on branch A is neither claimed nor expired by branch B's calls or empty final event."""
     from google.adk.events import Event
@@ -1850,6 +1972,38 @@ async def test_parallel_branch_response_scoping_isolates_matching_and_expiry():
     results = [e for e in events if e.type == EventType.TOOL_CALL_RESULT]
     assert len(sigs) == len(results) == 1
     assert sigs[0].entity_id == results[0].tool_call_id == a_start_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suspend", [False, True])
+async def test_turn_complete_retires_unconfirmed_open_stream(suspend):
+    translator = EventTranslator(streaming_function_call_arguments=True)
+
+    async def stream(key, value, more, branch="A"):
+        fc = _make_func_call(
+            "lookup",
+            partial_args=[_make_partial_arg("$.q", value)],
+            will_continue=more,
+            fc_id=key,
+        )
+        ev = _make_adk_event([fc], partial=True)
+        ev.branch = branch
+        return await _collect_events(translator, ev)
+
+    first = await stream("s", "a", True)
+    if suspend:
+        await stream("b", "b", False, branch="B")
+    terminal = _make_adk_event()
+    terminal.branch = "A"
+    terminal.turn_complete = True
+    first.extend(await _collect_events(translator, terminal))
+    later = await stream("later", "c", False)
+    for events, value in [(first, "a"), (later, "c")]:
+        assert _event_types(events)[0] == "TOOL_CALL_START"
+        assert _event_types(events)[-1] == "TOOL_CALL_END"
+        assert {e.tool_call_id for e in events} == {events[0].tool_call_id}
+        assert json.loads("".join(e.delta for e in events[1:-1])) == {"q": value}
+    assert first[0].tool_call_id != later[0].tool_call_id
 
 
 @pytest.mark.asyncio

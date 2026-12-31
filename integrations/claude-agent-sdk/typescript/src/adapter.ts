@@ -1,10 +1,15 @@
 import { NativeChildRecovery } from "./native-recovery";
 import { startLoopbackMcp } from "./loopback-mcp";
+import { resolveHeartbeatIntervalMs, withHeartbeat } from "./heartbeat";
+import { validateQueryTimeoutMs } from "./config";
 import {
+  ABANDONED_CHILD_TOOL_RESULT,
   RecoveryRun,
+  clearStaleChildren,
   unresolvedToolUses,
   historicalToolResults,
   type SessionBinding,
+  type SessionBindingStore,
 } from "./recovery";
 import {
   getSessionInfo,
@@ -64,6 +69,70 @@ import {
 import { handleToolUseBlock } from "./handlers";
 import type { AgentCapabilities } from "@ag-ui/core";
 
+function abortableStore<T>(
+  operation: () => Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  if (signal.aborted)
+    return Promise.reject(
+      new Error("Run cancelled before recovery store completed."),
+    );
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () =>
+      reject(new Error("Run cancelled before recovery store completed."));
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve()
+      .then(operation)
+      .then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (error) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(error);
+        },
+      );
+  });
+}
+
+// A cancelled run can abandon a store write that is still in flight. Keep one
+// write chain per store and thread so a later run's checkpoint can never be
+// overwritten by an earlier, abandoned commit. The store interface has no
+// cancellation or version token, so ordering the underlying saves is the only
+// way to fence them from the adapter side.
+const storeWrites = new WeakMap<
+  SessionBindingStore,
+  Map<string, Promise<void>>
+>();
+
+function pendingStoreWrite(
+  store: SessionBindingStore,
+  threadId: string,
+): Promise<void> {
+  return storeWrites.get(store)?.get(threadId) ?? Promise.resolve();
+}
+
+function fenceStoreWrite<T>(
+  store: SessionBindingStore,
+  threadId: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const writes = storeWrites.get(store) ?? new Map<string, Promise<void>>();
+  storeWrites.set(store, writes);
+  const previous = writes.get(threadId) ?? Promise.resolve();
+  const current = previous.catch(() => undefined).then(operation);
+  const fence = current.then(
+    () => undefined,
+    () => undefined,
+  );
+  writes.set(threadId, fence);
+  fence.then(() => {
+    if (writes.get(threadId) === fence) writes.delete(threadId);
+  });
+  return current;
+}
+
 /**
  * AG-UI adapter for the Anthropic Claude Agent SDK.
  *
@@ -115,9 +184,20 @@ export class ClaudeAgentAdapter extends AbstractAgent {
     { sessionId: string; lastUsed: number; active: boolean }
   >();
 
+  /**
+   * Resolved once, here: a bad value fails construction, and an env var that
+   * changes later can never make `run()` throw. `clone()` copies it.
+   */
+  private heartbeatIntervalMs: number;
+
   constructor(config: ClaudeAgentAdapterConfig = {}) {
     super(config);
     this.config = config;
+    // Fail at construction, not on the first run, on a bad value.
+    this.heartbeatIntervalMs = resolveHeartbeatIntervalMs(
+      config.heartbeatIntervalMs,
+    );
+    validateQueryTimeoutMs(config.queryTimeoutMs);
   }
 
   private evictSessions(): void {
@@ -168,6 +248,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
     cloned.activeQueries = this.activeQueries;
     cloned.sessions = this.sessions;
     cloned.config = { ...this.config };
+    cloned.heartbeatIntervalMs = this.heartbeatIntervalMs;
     if (this.headers) {
       cloned.headers = { ...this.headers };
     }
@@ -180,7 +261,17 @@ export class ClaudeAgentAdapter extends AbstractAgent {
     }
   }
 
+  /**
+   * While the run is open and nothing has been sent for `heartbeatIntervalMs`
+   * (a long tool call, say), a keepalive `CUSTOM` event named
+   * `HEARTBEAT_EVENT_NAME` is sent so hosts and proxies do not take the quiet
+   * run for a dead connection.
+   */
   run(input: RunAgentInput): Observable<BaseEvent> {
+    return withHeartbeat(this.runEvents(input), this.heartbeatIntervalMs);
+  }
+
+  private runEvents(input: RunAgentInput): Observable<ProcessedEvent> {
     return new Observable<ProcessedEvent>((subscriber) => {
       if (this.headers && Object.keys(this.headers).length > 0) {
         console.debug(
@@ -199,17 +290,22 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       }
       this.admitted.add(threadId);
       const runInput = input;
+      const runAbort = new AbortController();
 
-      this.translateStream(runInput, subscriber).catch((error) => {
+      this.translateStream(runInput, subscriber, runAbort).catch((error) => {
         subscriber.error(error);
       });
-      return () => this.activeQueries.get(threadId)?.close?.();
+      return () => {
+        runAbort.abort();
+        this.activeQueries.get(threadId)?.close?.();
+      };
     });
   }
 
   private async translateStream(
     input: RunAgentInput,
     subscriber: Subscriber<ProcessedEvent>,
+    runAbort: AbortController,
   ): Promise<void> {
     const queryKey = input.threadId ?? "default";
     const threadId = input.threadId ?? randomUUID();
@@ -224,6 +320,20 @@ export class ClaudeAgentAdapter extends AbstractAgent {
     };
 
     try {
+      // Start the deadline before any recovery store wait so a later run cannot
+      // hang indefinitely behind an abandoned write from a previous run.
+      const timeoutMs = this.config.queryTimeoutMs;
+      const timeoutEnabled = timeoutMs != null && timeoutMs > 0;
+      const deadline = timeoutEnabled ? Date.now() + timeoutMs! : undefined;
+      const abortController = timeoutEnabled
+        ? new AbortController()
+        : undefined;
+      if (abortController) {
+        timeoutHandle = setTimeout(() => {
+          runAbort.abort();
+          abortController.abort();
+        }, timeoutMs!);
+      }
       if (input.parentRunId) {
         console.debug(
           `[ClaudeAdapter] Run ${runId.slice(0, 8)}... branched from ${input.parentRunId.slice(0, 8)}...`,
@@ -242,8 +352,26 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       const cachedSession = this.sessions.get(threadId);
       if (cachedSession) cachedSession.active = true;
       const recoveryConfig = this.config.sessionRecovery;
+      const persistBinding = async (value: SessionBinding) => {
+        if (!recoveryConfig) return;
+        const store = recoveryConfig.store;
+        const snapshot = structuredClone(value);
+        await abortableStore(
+          () =>
+            fenceStoreWrite(store, threadId, () =>
+              store.save(threadId, snapshot),
+            ),
+          runAbort.signal,
+        );
+      };
       let binding = recoveryConfig
-        ? await recoveryConfig.store.load(threadId)
+        ? await abortableStore(
+            () =>
+              pendingStoreWrite(recoveryConfig.store, threadId).then(() =>
+                recoveryConfig.store.load(threadId),
+              ),
+            runAbort.signal,
+          )
         : this.bindings.get(threadId);
       binding = binding ? structuredClone(binding) : undefined;
       const requested =
@@ -318,12 +446,16 @@ export class ClaudeAgentAdapter extends AbstractAgent {
         options.sessionId = options.resume
           ? undefined
           : (options.sessionId ?? randomUUID());
-        if (this.config.queryTimeoutMs)
+        if (deadline !== undefined) {
+          if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
           timeoutHandle = setTimeout(
-            () =>
-              native.abort("SDK query timed out; parent remains unresolved"),
-            this.config.queryTimeoutMs,
+            () => {
+              runAbort.abort();
+              native.abort("SDK query timed out; parent remains unresolved");
+            },
+            Math.max(0, deadline - Date.now()),
           );
+        }
         if (hasState(input.state))
           subscriber.next({
             type: EventType.STATE_SNAPSHOT,
@@ -352,8 +484,13 @@ export class ClaudeAgentAdapter extends AbstractAgent {
         );
         if (native.sessionId) {
           const saved = { sessionId: native.sessionId, profile };
+          await persistBinding(saved);
           this.bindings.set(threadId, saved);
-          if (recoveryConfig) await recoveryConfig.store.save(threadId, saved);
+        }
+        if (runCtx.lastResultData?.isError) {
+          throw new Error(
+            "SDK resume/run failed; check the original files, tools, credentials and execution configuration.",
+          );
         }
         subscriber.next({
           type: EventType.RUN_FINISHED,
@@ -367,6 +504,17 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       let nativeHistory:
         | Awaited<ReturnType<typeof getSessionMessages>>
         | undefined;
+      // Clear abandoned children first so a binding left with only its
+      // pending call still gets the sibling check below. Persist before the
+      // SDK starts so a failed run cannot restore the block. RecoveryRun.restore
+      // does not clear abandoned children (it rejects a binding still holding
+      // them); RecoveryRun.observe and observeToolResult update the list only
+      // from what this run sees.
+      if (clearStaleChildren(binding, input)) {
+        const snapshot = structuredClone(binding!);
+        await persistBinding(snapshot);
+        this.bindings.set(threadId, snapshot);
+      }
       if (binding?.pending && !binding.unsupportedPendingTools?.length) {
         nativeHistory = await getSessionMessages(binding.sessionId, {
           dir: options.cwd,
@@ -378,9 +526,9 @@ export class ClaudeAgentAdapter extends AbstractAgent {
           unresolved.some((call) => call.id === binding.pending!.id)
         ) {
           binding.unsupportedPendingTools = unresolved;
-          if (recoveryConfig)
-            await recoveryConfig.store.save(threadId, structuredClone(binding));
-          this.bindings.set(threadId, structuredClone(binding));
+          const snapshot = structuredClone(binding);
+          await persistBinding(snapshot);
+          this.bindings.set(threadId, snapshot);
         }
       }
       const recovery = await RecoveryRun.restore(
@@ -462,22 +610,86 @@ export class ClaudeAgentAdapter extends AbstractAgent {
           if (!recovery.binding) return;
           const snapshot = structuredClone(recovery.binding);
           if (recoveryConfig)
-            await recoveryConfig.store.save(threadId, snapshot);
+            await abortableStore(
+              () =>
+                fenceStoreWrite(recoveryConfig.store, threadId, () =>
+                  recoveryConfig.store.save(threadId, snapshot),
+                ),
+              runAbort.signal,
+            );
           this.bindings.set(threadId, snapshot);
         } finally {
           release();
         }
       };
+      const checkpointFailed = () => ({
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse" as const,
+          permissionDecision: "deny" as const,
+          permissionDecisionReason:
+            "Recovery binding could not be persisted; deferred tool call was blocked.",
+        },
+      });
       const durableHook: HookCallback = async (...args) => {
         const output = await recovery.hook(...args);
-        if (recovery.checkpointDeferred(args[0].session_id, profile))
-          await saveRecoveryBinding();
+        if (recovery.checkpointDeferred(args[0].session_id, profile)) {
+          try {
+            await saveRecoveryBinding();
+          } catch (error) {
+            console.error(
+              "[ClaudeAdapter] Failed to persist deferred tool batch:",
+              error,
+            );
+            return checkpointFailed();
+          }
+        }
         return output;
       };
       options.hooks = {
         ...options.hooks,
         PreToolUse: [
-          ...(options.hooks?.PreToolUse ?? []),
+          ...(options.hooks?.PreToolUse ?? []).map((matcher) => ({
+            ...matcher,
+            hooks: matcher.hooks.map(
+              (hook): HookCallback =>
+                async (hookInput, toolUseId, hookOptions) => {
+                  const output = await hook(hookInput, toolUseId, hookOptions);
+                  if (
+                    hookInput.hook_event_name === "PreToolUse" &&
+                    (
+                      output as {
+                        hookSpecificOutput?: {
+                          permissionDecision?: string;
+                        };
+                      }
+                    ).hookSpecificOutput?.permissionDecision === "defer"
+                  ) {
+                    try {
+                      recovery.observeHostDeferral(
+                        {
+                          id: hookInput.tool_use_id,
+                          name: hookInput.tool_name,
+                          input: hookInput.tool_input as Record<
+                            string,
+                            unknown
+                          >,
+                        },
+                        hookInput.agent_id,
+                      );
+                      recovery.observe(hookInput.session_id, profile);
+                      await saveRecoveryBinding();
+                    } catch (error) {
+                      console.error(
+                        "[ClaudeAdapter] Failed to persist host-deferred child recovery:",
+                        error,
+                      );
+                      return checkpointFailed();
+                    }
+                  }
+                  return output;
+                },
+            ),
+          })),
           { hooks: [durableHook] },
         ],
       };
@@ -525,16 +737,6 @@ export class ClaudeAgentAdapter extends AbstractAgent {
         });
       }
 
-      const abortController = this.config.queryTimeoutMs
-        ? new AbortController()
-        : undefined;
-      if (abortController) {
-        timeoutHandle = setTimeout(
-          () => abortController.abort(),
-          this.config.queryTimeoutMs!,
-        );
-      }
-
       if (subscriber.closed) return;
       const messageStream = query({
         prompt,
@@ -576,6 +778,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
         frontendToolNames,
         subscriber,
         runCtx,
+        recovery.abandonedChildren,
       );
 
       await loopback?.close();
@@ -628,16 +831,26 @@ export class ClaudeAgentAdapter extends AbstractAgent {
   ): AsyncIterable<SDKMessage> {
     for await (const message of stream) {
       if (message.type === "assistant" && message.parent_tool_use_id) {
+        let promoted = false;
         for (const block of message.message.content) {
           if (block.type === "tool_use")
-            recovery.observeChildTool(
-              {
-                id: block.id,
-                name: block.name,
-                input: block.input as Record<string, unknown>,
-              },
-              message.parent_tool_use_id,
-            );
+            promoted =
+              recovery.observeChildTool(
+                {
+                  id: block.id,
+                  name: block.name,
+                  input: block.input as Record<string, unknown>,
+                },
+                message.parent_tool_use_id,
+                message.agent_id,
+              ) || promoted;
+        }
+        if (promoted) {
+          const sessionId = message.session_id ?? recovery.binding?.sessionId;
+          if (sessionId) {
+            recovery.observe(sessionId, profile);
+            if (recovery.binding) await saveBinding();
+          }
         }
       }
       if (message.type === "user" && Array.isArray(message.message.content)) {
@@ -647,6 +860,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
             recovery.observeToolResult(
               block.tool_use_id,
               message.parent_tool_use_id,
+              "agent_id" in message ? message.agent_id : undefined,
             ) &&
             recovery.binding
           ) {
@@ -709,6 +923,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       maxSessions: _maxSessions,
       sessionTtlMs: _sessionTtlMs,
       queryTimeoutMs: _queryTimeoutMs,
+      heartbeatIntervalMs: _heartbeatIntervalMs,
       ...sdkOptions
     } = this.config;
 
@@ -834,6 +1049,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
       currentState: unknown;
       lastResultData: Record<string, unknown> | undefined;
     },
+    abandonedChildren?: ReadonlySet<string>,
   ): Promise<void> {
     // Per-run state (local to this invocation)
     let currentMessageId: string | null = null;
@@ -850,6 +1066,47 @@ export class ClaudeAgentAdapter extends AbstractAgent {
     let accumulatedToolJson = "";
 
     const processedToolIds = new Set<string>();
+
+    // Subagent child calls stream live. A child the turn abandons (see
+    // RecoveryRun.abandonedChildren) never gets a result from the SDK, and the
+    // AG-UI client counts every started call without one as pending when
+    // RUN_FINISHED names none. At turn end each such child the client saw
+    // start is closed with a result that says it did not finish; a late SDK
+    // answer for it is then not sent a second time.
+    const startedToolCalls = new Set<string>();
+    const answeredToolCalls = new Set<string>();
+    const closedChildCalls = new Set<string>();
+    const closeAbandonedChildCalls = () => {
+      for (const toolCallId of abandonedChildren ?? []) {
+        if (
+          !startedToolCalls.has(toolCallId) ||
+          answeredToolCalls.has(toolCallId) ||
+          closedChildCalls.has(toolCallId)
+        )
+          continue;
+        closedChildCalls.add(toolCallId);
+        console.info(
+          `[ClaudeAdapter] Closing abandoned subagent child tool call ${toolCallId} as not finished`,
+        );
+        const toolMsg: Message = {
+          id: `${toolCallId}-result`,
+          role: "tool",
+          toolCallId,
+          content: ABANDONED_CHILD_TOOL_RESULT,
+          error: ABANDONED_CHILD_TOOL_RESULT,
+        };
+        upsertMessage(toolMsg);
+        subscriber.next({
+          type: EventType.TOOL_CALL_RESULT,
+          threadId,
+          runId,
+          messageId: toolMsg.id,
+          toolCallId,
+          content: ABANDONED_CHILD_TOOL_RESULT,
+          role: "tool",
+        });
+      }
+    };
 
     // ── MESSAGES_SNAPSHOT accumulation ──
     const runMessages: Message[] = [];
@@ -1010,6 +1267,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
               if (currentToolCallId) {
                 currentToolDisplayName = stripMcpPrefix(currentToolCallName);
                 processedToolIds.add(currentToolCallId);
+                startedToolCalls.add(currentToolCallId);
 
                 subscriber.next({
                   type: EventType.TOOL_CALL_START,
@@ -1195,6 +1453,8 @@ export class ClaudeAgentAdapter extends AbstractAgent {
               subscriber,
             );
             if (toolBlock.id) processedToolIds.add(toolBlock.id);
+            if (toolBlock.id && !isStateManagementTool(toolBlock.name ?? ""))
+              startedToolCalls.add(toolBlock.id);
             if (updatedState !== null) runCtx.currentState = updatedState;
           }
         }
@@ -1213,6 +1473,13 @@ export class ClaudeAgentAdapter extends AbstractAgent {
               if (block.type === "tool_result" && block.tool_use_id) {
                 const toolUseId = block.tool_use_id as string;
                 const resultContent = block.content;
+                if (closedChildCalls.has(toolUseId)) {
+                  console.info(
+                    `[ClaudeAdapter] Ignoring a late result for subagent child tool call ${toolUseId}, already closed as not finished`,
+                  );
+                  continue;
+                }
+                answeredToolCalls.add(toolUseId);
 
                 const toolMsg = buildAguiToolMessage(
                   toolUseId,
@@ -1281,9 +1548,13 @@ export class ClaudeAgentAdapter extends AbstractAgent {
         // Handle result messages
         else if (message.type === "result") {
           const resultMsg = message as SDKResultMessage;
+          const isError =
+            (resultMsg as { is_error?: boolean }).is_error ?? false;
+          const resultText = (resultMsg as { result?: string }).result;
+          closeAbandonedChildCalls();
 
           runCtx.lastResultData = {
-            isError: (resultMsg as { is_error?: boolean }).is_error ?? false,
+            isError,
             durationMs: (resultMsg as { duration_ms?: number }).duration_ms,
             durationApiMs: (resultMsg as { duration_api_ms?: number })
               .duration_api_ms,
@@ -1296,8 +1567,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
               .structured_output,
           };
 
-          const resultText = (resultMsg as { result?: string }).result;
-          if (!hasStreamedText && resultText) {
+          if (!hasStreamedText && resultText && !isError) {
             // With partial streaming disabled, ResultMessage repeats the last
             // complete assistant message. Preserve its canonical identity.
             const lastAssistant = runMessages

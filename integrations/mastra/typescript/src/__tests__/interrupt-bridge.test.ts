@@ -11,6 +11,7 @@ import {
   makeInput,
   collectEvents,
   collectRunError,
+  pauseOf,
 } from "./helpers";
 import { MastraAgent } from "../mastra";
 
@@ -142,7 +143,10 @@ describe("interrupt bridge: emit path", () => {
       expect(localEvents.map((e) => e.type)).toEqual(
         remoteEvents.map((e) => e.type),
       );
-      expect(interruptsOf(remoteEvents)).toEqual(interruptsOf(localEvents));
+      const [remote] = interruptsOf(remoteEvents);
+      expect(interruptsOf(localEvents)).toEqual([
+        { ...remote, id: pauseOf(remote.id) },
+      ]);
     });
   });
 
@@ -197,9 +201,9 @@ describe("interrupt bridge: RUN_FINISHED interrupt outcome", () => {
 
     const [interrupt] = interruptsOf(events) as any[];
 
-    // id encodes the snapshot runId + tool call id (`${runId}::${toolCallId}`)
-    // so a client round-trips the runId back via interruptId.
-    expect(interrupt.id).toBe("run-42::tc-1");
+    // id encodes the snapshot runId + tool call id + pause id, so a client
+    // round-trips them back via interruptId.
+    expect(interrupt.id).toEqual(pauseOf("run-42::tc-1"));
     expect(interrupt.toolCallId).toBe("tc-1");
     expect(interrupt.reason).toBe("mastra:tool_suspend");
     // resumeSchema (a JSON string) is parsed into responseSchema.
@@ -282,7 +286,7 @@ describe("interrupt bridge: RUN_FINISHED interrupt outcome", () => {
     // Top-level RUN_FINISHED.runId stays the AG-UI run id.
     expect(finished.runId).toBe("agui-run");
     const [interrupt] = interruptsOf(events) as any[];
-    expect(interrupt.id).toBe("mastra-internal-run::tc-1");
+    expect(interrupt.id).toEqual(pauseOf("mastra-internal-run::tc-1"));
     expect(interrupt.metadata.mastra.runId).toBe("mastra-internal-run");
   });
 
@@ -308,8 +312,8 @@ describe("interrupt bridge: RUN_FINISHED interrupt outcome", () => {
       makeInput({ runId: "agui-run-1" }),
     );
 
-    expect(interruptsOf(events)[0].id).toBe(
-      "mastra-workflow-run-xyz::tc-sched",
+    expect(interruptsOf(events)[0].id).toEqual(
+      pauseOf("mastra-workflow-run-xyz::tc-sched"),
     );
   });
 
@@ -333,7 +337,7 @@ describe("interrupt bridge: RUN_FINISHED interrupt outcome", () => {
       makeInput({ runId: "agui-run-2" }),
     );
 
-    expect(interruptsOf(events)[0].id).toBe("agui-run-2::tc-sched");
+    expect(interruptsOf(events)[0].id).toEqual(pauseOf("agui-run-2::tc-sched"));
   });
 
   it("reports only the first of several suspends, warning about the rest", async () => {
@@ -365,7 +369,7 @@ describe("interrupt bridge: RUN_FINISHED interrupt outcome", () => {
 
     const interrupts = interruptsOf(events);
     // ids encode the snapshot runId (AG-UI run id here, chunks carry none).
-    expect(interrupts.map((i) => i.id)).toEqual(["run-1::tc-x"]);
+    expect(interrupts.map((i) => i.id)).toEqual([pauseOf("run-1::tc-x")]);
     expect(warnSpy).toHaveBeenCalledWith(
       expect.stringContaining("tool call tc-y (y) after tc-x"),
     );
@@ -430,7 +434,7 @@ describe("interrupt bridge: RUN_FINISHED interrupt outcome", () => {
     const [interrupt] = interruptsOf(events) as any[];
     // Chained suspend in the resumed run; chunk carries no runId, so the id
     // encodes the resumed run's AG-UI runId.
-    expect(interrupt.id).toBe("run-1::tc-chained");
+    expect(interrupt.id).toEqual(pauseOf("run-1::tc-chained"));
     expect(interrupt.toolCallId).toBe("tc-chained");
     expect(interrupt.metadata.mastra.suspendPayload).toEqual({ step: 2 });
   });
@@ -1491,6 +1495,46 @@ describe("interrupt bridge: resume path", () => {
     const types = events.map((e) => e.type);
     expect(types).toContain(EventType.RUN_STARTED);
     expect(types).toContain(EventType.RUN_FINISHED);
+  });
+
+  it("declines only the pause that is pending, not an earlier one of the same call", async () => {
+    const { agent, fakeAgent, calls } = makeFakeLocalAgentWithResumeStream([]);
+    fakeAgent.streamChunks = makeSuspendChunks("tc-1");
+    const [earlier] = interruptsOf(await collectEvents(agent, makeInput()));
+    const [pending] = interruptsOf(await collectEvents(agent, makeInput()));
+    const decline = (interrupt: Interrupt) =>
+      makeInput({
+        resume: [{ interruptId: interrupt.id, status: "cancelled" }],
+      });
+
+    const declined = await collectEvents(agent, decline(pending));
+    expect(declined.map((e) => e.type)).toEqual([
+      EventType.RUN_STARTED,
+      EventType.RUN_FINISHED,
+    ]);
+
+    const { events } = await collectRunError(agent, decline(earlier));
+    expect(events.at(-1)).toMatchObject({
+      type: EventType.RUN_ERROR,
+      code: "MASTRA_INTERRUPT_NOT_PENDING",
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("finishes a decline when nothing is paused any more", async () => {
+    const { agent, fakeAgent, calls } = makeFakeLocalAgentWithResumeStream([]);
+    const loadWorkflowSnapshot = vi.fn(async () => null);
+    (fakeAgent as any).getMastraInstance = () => ({
+      getStorage: () => ({ getStore: async () => ({ loadWorkflowSnapshot }) }),
+    });
+
+    const events = await collectEvents(
+      agent,
+      makeDeclineInput({ toolCallId: "tc-1", runId: "run-1" }),
+    );
+
+    expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+    expect(calls).toHaveLength(0);
   });
 
   it("decline path emits STATE_SNAPSHOT before RUN_FINISHED when working memory is available", async () => {

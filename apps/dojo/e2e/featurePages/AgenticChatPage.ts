@@ -36,21 +36,19 @@ export class AgenticChatPage {
   ) {
     const assistantMessageCountBefore = await this.agentMessage.count();
 
-    // Use the multi-turn-safe send. The previous `awaitLLMResponseDone`
-    // returned as soon as it saw `data-copilot-running="false"`, but on a
-    // multi-turn conversation that attribute still holds the PREVIOUS turn's
-    // finished state — so the wait could return before the new run started.
-    // The next send would then fire while the prior run was still active, the
-    // agent dropped it, and the user message never rendered (flaky timeout).
-    // `sendAndAwaitResponse` snapshots the assistant-message count and waits
-    // for a NEW response before treating the run as done, so each turn fully
-    // completes before the next send.
     await sendAndAwaitResponse(this.page, message);
 
     const assistantMessagesAdded = options.assistantMessagesAdded ?? 1;
     if (assistantMessagesAdded > 1) {
+      // A frontend tool can leave the chat briefly idle between runs. Wait
+      // for the follow-up to appear before checking idle again, otherwise
+      // the next click can hit Stop while the reply is still streaming.
       await expect(this.agentMessage).toHaveCount(
         assistantMessageCountBefore + assistantMessagesAdded,
+      );
+      await expect(CopilotSelectors.chat(this.page)).toHaveAttribute(
+        "data-copilot-running",
+        "false",
       );
     }
   }
