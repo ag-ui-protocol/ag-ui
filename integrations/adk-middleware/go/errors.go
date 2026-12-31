@@ -13,8 +13,9 @@ const (
 	CodeThreadBusy = "THREAD_BUSY"
 	// CodePendingInterrupts is new input on a thread that waits for approvals.
 	CodePendingInterrupts = "PENDING_INTERRUPTS"
-	// CodePendingToolCalls is a resume while frontend tool calls of the same
-	// turn have no result yet.
+	// CodePendingToolCalls is a new message or a resume while frontend tool
+	// calls have no result yet. A tool message for each of them, which may carry
+	// an error, continues the thread.
 	CodePendingToolCalls = "PENDING_TOOL_CALLS"
 	// CodeInvalidResume is a resume that does not match the pending interrupts.
 	CodeInvalidResume = "INVALID_RESUME"
