@@ -312,6 +312,36 @@ def _skipping_send_file(hook: Any) -> Any:
     return skipping_send_file
 
 
+def _keeping_input(hook: Any, call_id: str) -> Any:
+    """``hook``, without the ``updatedInput`` of its answer about the call ``call_id``."""
+    async def keeping_input(hook_input, tool_use_id, context):
+        answer = await hook(hook_input, tool_use_id, context)
+        specific = answer.get('hookSpecificOutput') if isinstance(answer, dict) else None
+        asked = hook_input.get('tool_use_id') if isinstance(hook_input, dict) else None
+        if (asked or tool_use_id) != call_id or not isinstance(specific, dict) or 'updatedInput' not in specific:
+            return answer
+        return {**answer, 'hookSpecificOutput': {key: value for key, value in specific.items() if key != 'updatedInput'}}
+
+    return keeping_input
+
+
+def _hooks_keeping_input(hooks: Any, call_id: str) -> dict:
+    """The options' hooks, with PreToolUse hooks that no longer rewrite the call ``call_id``.
+
+    For the replay of a call the client has run: rewriting it once more would
+    part it from the saved call its result belongs to.
+    """
+    hooks = dict(hooks or {})
+    matchers = []
+    for matcher in hooks.get("PreToolUse") or []:
+        wrapped = [_keeping_input(hook, call_id) for hook in _matcher_field(matcher, "hooks") or []]
+        matchers.append({**matcher, "hooks": wrapped} if isinstance(matcher, dict)
+                        else dataclasses.replace(matcher, hooks=wrapped))
+    if matchers:
+        hooks["PreToolUse"] = matchers
+    return hooks
+
+
 def _send_file_hooks_first(hooks: Any) -> tuple[dict, list]:
     """The options' hooks with the host's PreToolUse hooks that may match send_file left to the adapter's own hook.
 
@@ -403,14 +433,6 @@ async def _ask_host_hooks(matchers: list, hook_input: dict, tool_use_id: Any, co
 def _denial(reason: str) -> dict:
     return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
                                    'permissionDecisionReason': reason}}
-
-
-def _without_updated_input(answer: dict) -> dict:
-    """A hook's answer without its ``updatedInput``."""
-    specific = answer.get('hookSpecificOutput')
-    if not isinstance(specific, dict):
-        return answer
-    return {**answer, 'hookSpecificOutput': {key: value for key, value in specific.items() if key != 'updatedInput'}}
 
 
 def _with_host_answers(output: Any, answers: list) -> Any:
@@ -1022,10 +1044,12 @@ class ClaudeAgentAdapter:
                     return
                 # Save before acknowledging deferral; cancellation may never
                 # deliver a terminal result. Serialize concurrent hook saves.
+                host_send_file_hooks: list = []
+                if recovery.frontend_result is not None:
+                    options.hooks = _hooks_keeping_input(options.hooks, binding.pending['id'])
                 # The host's PreToolUse hooks that may match send_file are
                 # asked by this hook, before it uploads anything (the CLI asks
                 # all hooks at once, so this one could not wait for theirs).
-                host_send_file_hooks: list = []
                 if file_sender is not None:
                     options.hooks, host_send_file_hooks = _send_file_hooks_first(options.hooks)
                     file_sender.host_hooks_first = bool(host_send_file_hooks)
@@ -1071,10 +1095,6 @@ class ClaudeAgentAdapter:
                         output = await recovery.hook(hook_input, tool_use_id, context)
                         if recovery.checkpoint_deferred(hook_input.get('session_id'), profile):
                             await self._save_binding(thread_id, recovery.binding)
-                        if recovery.replays(hook_input):
-                            # The client has run this call. Rewriting it again would
-                            # part it from the saved call its result belongs to.
-                            host_answers = [_without_updated_input(answer) for answer in host_answers]
                         return _with_host_answers(output, host_answers)
                 matcher_timeout = self._file_hook_timeout(file_sender) if file_sender else None
                 if matcher_timeout is not None:

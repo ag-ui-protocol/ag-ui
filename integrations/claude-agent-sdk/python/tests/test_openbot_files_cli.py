@@ -418,7 +418,29 @@ async def test_a_send_a_host_hook_rewrote_replays_with_its_result(tmp_path, monk
     assert isinstance(events[-1], RunFinishedEvent), events[-1]
     replayed = tool_results(server.model_requests[1])[FIRST]
     assert CLIENT_RESULT in json.dumps(replayed["content"]) and not replayed.get("is_error")
-    assert [body for _, body in fake.uploads][:len(uploaded)] == uploaded
+    # The replay uploads nothing. The model's next call names a path only when it is offered one in this server.
+    following = [b"# Other"] if server_class is SchemaModelServer else []
+    assert [body for _, body in fake.uploads] == uploaded + following
+
+
+@pytest.mark.asyncio
+async def test_a_rewritten_send_replays_with_its_result_where_path_is_withheld(tmp_path, monkeypatch, make_input):
+    # Under an ask rule the adapter uploads nothing, and the CLI asks the host's hook itself.
+    async def hook(hook_input, tool_use_id, context):
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                       "updatedInput": {"name": "safe.txt", "content": "safe"}}}
+
+    config = tmp_path / "claude"
+    config.mkdir()
+    (config / "settings.json").write_text(json.dumps({"permissions": {"ask": ["mcp__ag_ui"]}}))
+    events, fake, server = await run_once(
+        tmp_path, monkeypatch, make_input, server_class=ContentsModelServer, replay=True, setting_sources=["user"],
+        hooks={"PreToolUse": [HookMatcher(matcher=SEND, hooks=[cast(Any, hook)])]})
+    assert not offers_path(server)
+    assert isinstance(events[-1], RunFinishedEvent), events[-1]
+    replayed = tool_results(server.model_requests[1])[FIRST]
+    assert CLIENT_RESULT in json.dumps(replayed["content"]) and not replayed.get("is_error")
+    assert fake.requests == []
 
 
 # ── hooks from settings, which the CLI runs beside the adapter's own ──
