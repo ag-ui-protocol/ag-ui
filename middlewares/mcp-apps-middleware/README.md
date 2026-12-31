@@ -32,12 +32,16 @@ const agent = new YourAgent().use(
 
 - Discovers model-visible tools from MCP servers, including prerequisites without UI metadata
 - Injects tools into the agent's tool list
-- Executes tool calls and returns their results; emits activity snapshots only for tools with UI resource URIs
+- Executes the tool calls issued in the current run and returns their results; emits activity snapshots only for tools with UI resource URIs
 - Supports proxied MCP requests for frontend resource fetching
 
 Tools are model-visible by default. An explicit `_meta.ui.visibility` list must include `"model"` to expose a tool to the agent; app-only tools remain available through the iframe proxy. For example, Excalidraw's `read_me` returns the format guide as a normal tool result, while `create_view` also produces a UI activity.
 
 After a tool returns, including a UI tool, the middleware continues the agent with the original call ID and result. The model can finish its turn without a separate user message. It waits for unresolved frontend tool calls and preserves interrupted or cancelled runs. Tool chains are limited to ten rounds; exceeding the limit fails the stream.
+
+The name and arguments of an executed call come from the run's tool-call events. A call present only in the message history is not executed, stays open, and does not hold up the continuation. This includes a call left open by an earlier run, also when one stream carries several runs: it runs only if the agent issues it again.
+
+After an approval, the agent must issue the approved call again with its arguments: a call issued again without them stays open with a warning, because arguments are never taken from the message history or from an earlier run. This holds wherever the call appeared before: in the input, a messages snapshot, or an earlier run or continuation.
 
 ## Configuration
 
