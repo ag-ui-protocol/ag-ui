@@ -2,11 +2,17 @@ import { AbstractAgent, RunAgentResult } from "./agent";
 import { runHttpRequest } from "@/run/http-request";
 import { fetchWithoutRedirects } from "@/run/redirects";
 import { enforceOutgoingInput } from "@/enforce";
-import { HttpAgentConfig, HttpAgentFetchFn, RunAgentParameters } from "./types";
+import {
+  HttpAgentConfig,
+  HttpAgentFetchFn,
+  RunAgentParameters,
+  resolveIdleTimeoutMs,
+} from "./types";
 import { RunAgentInput, BaseEvent } from "@ag-ui/core";
 import { structuredClone_ } from "@/utils";
 import { transformHttpEventStream } from "@/transform/http";
 import { Observable } from "rxjs";
+import { finalize, tap } from "rxjs/operators";
 import { AgentSubscriber } from "./subscriber";
 
 interface RunHttpAgentConfig extends RunAgentParameters {
@@ -47,6 +53,37 @@ function isRedirectRefusalError(error: unknown): boolean {
   return pattern.test(error.message) || (cause instanceof Error && pattern.test(cause.message));
 }
 
+/**
+ * A signal that aborts, with the same reason, as soon as either input does.
+ * `dispose` removes the listeners the manual fallback adds to the inputs.
+ */
+function anySignal(
+  first: AbortSignal,
+  second: AbortSignal,
+): { signal: AbortSignal; dispose?: () => void } {
+  // Older browsers and Node before 20.3 have no AbortSignal.any.
+  if (typeof AbortSignal.any === "function") {
+    return { signal: AbortSignal.any([first, second]) };
+  }
+  const combined = new AbortController();
+  const dispose = () => {
+    first.removeEventListener("abort", forwardAbort);
+    second.removeEventListener("abort", forwardAbort);
+  };
+  function forwardAbort() {
+    dispose();
+    combined.abort(first.aborted ? first.reason : second.reason);
+  }
+
+  if (first.aborted || second.aborted) {
+    forwardAbort();
+  } else {
+    first.addEventListener("abort", forwardAbort);
+    second.addEventListener("abort", forwardAbort);
+  }
+  return { signal: combined.signal, dispose };
+}
+
 export class HttpAgent extends AbstractAgent {
   public url: string;
   public headers: Record<string, string>;
@@ -54,6 +91,7 @@ export class HttpAgent extends AbstractAgent {
   /** See HttpAgentConfig.fetchHonorsManualRedirect. */
   public fetchHonorsManualRedirect: boolean;
   public abortController: AbortController = new AbortController();
+  public idleTimeoutMs?: number;
 
   /**
    * Returns the fetch config for the http request.
@@ -92,9 +130,11 @@ export class HttpAgent extends AbstractAgent {
   }
 
   constructor(config: HttpAgentConfig) {
+    const idleTimeoutMs = resolveIdleTimeoutMs(config.idleTimeoutMs);
     super(config);
     this.url = config.url;
     this.headers = structuredClone_(config.headers ?? {});
+    this.idleTimeoutMs = idleTimeoutMs;
     // Bind the default fetch to the global object. Storing the bare `fetch`
     // and later invoking it as `this.fetch(...)` sets the receiver to the agent
     // instance; a browser's native fetch is a checked-receiver method and throws
@@ -113,14 +153,31 @@ export class HttpAgent extends AbstractAgent {
     // before requestInit, so a subclass overriding the request shape still
     // transmits enforced input. Unknown material is stripped with a warning;
     // a malformed known field fails the run before a byte leaves the process.
+    const idleTimeoutMs = this.idleTimeoutMs;
+    // Capture this run's controller so a later reassignment of the public
+    // field cannot redirect the idle-timeout abort to a different run.
+    const abortController = this.abortController;
+    let disposeSignal: (() => void) | undefined;
     // No redirect is followed: a 3xx fails the run, and on a runtime whose
     // fetch follows redirects itself nothing is sent (see fetchWithoutRedirects).
-    const httpEvents = runHttpRequest(async () => {
+    const fetchResponse = async () => {
       try {
+        let requestInit = this.requestInit(
+          enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries }),
+        );
+        // A requestInit override can return its own signal. The idle timeout
+        // aborts this run's controller, so fetch has to listen to both.
+        if (idleTimeoutMs !== undefined && requestInit.signal !== abortController.signal) {
+          const linked = requestInit.signal
+            ? anySignal(abortController.signal, requestInit.signal)
+            : undefined;
+          disposeSignal = linked?.dispose;
+          requestInit = { ...requestInit, signal: linked?.signal ?? abortController.signal };
+        }
         return await fetchWithoutRedirects(
           (url: string, init: RequestInit) => this.fetch(url, init),
           this.url,
-          this.requestInit(enforceOutgoingInput(input, { maxEntries: this.maxEnforcedEntries })),
+          requestInit,
           { fetchHonorsManualRedirect: this.fetchHonorsManualRedirect },
         );
       } catch (error) {
@@ -135,8 +192,51 @@ export class HttpAgent extends AbstractAgent {
         }
         throw error;
       }
-    });
-    return transformHttpEventStream(httpEvents, this.debugLogger);
+    };
+    // Omit the options argument when unset so existing callers (and tests)
+    // still see a single-argument call.
+    const httpEvents =
+      idleTimeoutMs === undefined
+        ? runHttpRequest(fetchResponse)
+        : runHttpRequest(fetchResponse, {
+            idleTimeoutMs,
+            abortSignal: abortController.signal,
+            onIdleTimeout: (error) => {
+              if (!abortController.signal.aborted) {
+                abortController.abort(error);
+              }
+            },
+          }).pipe(
+            finalize(() => {
+              // Let the synchronous timeout abort reach fetch after subscriber.error().
+              if (disposeSignal) queueMicrotask(disposeSignal);
+            }),
+          );
+    const events = transformHttpEventStream(httpEvents, this.debugLogger);
+    if (idleTimeoutMs === undefined) return events;
+    // The transform keeps reading after its output is unsubscribed, so a
+    // detached run would leave the idle timer armed. Abort the request instead,
+    // which clears the timer.
+    // One HTTP request backs all observers of this run, so abort only when the
+    // last one leaves before the stream completes or errors.
+    let activeObservers = 0;
+    let settled = false;
+    const markSettled = () => {
+      settled = true;
+    };
+    return events.pipe(
+      tap({
+        subscribe: () => {
+          activeObservers++;
+        },
+        complete: markSettled,
+        error: markSettled,
+        finalize: () => {
+          activeObservers--;
+          if (activeObservers === 0 && !settled) abortController.abort();
+        },
+      }),
+    );
   }
 
   public clone(): HttpAgent {
@@ -144,6 +244,7 @@ export class HttpAgent extends AbstractAgent {
     cloned.url = this.url;
     cloned.headers = structuredClone_(this.headers ?? {});
     cloned.fetch = this.fetch;
+    cloned.idleTimeoutMs = this.idleTimeoutMs;
     cloned.fetchHonorsManualRedirect = this.fetchHonorsManualRedirect;
 
     const newController = new AbortController();

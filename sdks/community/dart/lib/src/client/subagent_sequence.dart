@@ -18,26 +18,24 @@ class SubagentSequence {
   final Set<String> _attributedBeforeStart = {};
   final Map<String, String?> _messages = {};
   final Map<String, String?> _reasoning = {};
+  final Map<String, String?> _reasoningSpans = {};
   final Map<String, String?> _tools = {};
   final Map<String, String?> _activities = {};
   final Set<(String?, String)> _steps = {};
 
-  void validate(BaseEvent event, Map<String, dynamic> wire) {
+  /// Check existing sequence/ownership constraints without recording anything.
+  /// Expansion must reject a conflicting event before synthesizing a successful
+  /// END for an unrelated lane. The same check runs on each delivered event.
+  void checkBeforeExpansion(BaseEvent event, Map<String, dynamic> wire) {
+    final owner = _owner(wire);
     switch (event) {
-      case RunStartedEvent(:final runId):
+      case RunStartedEvent():
         if (_activeRunId != null || _active.isNotEmpty) {
           throw const SubagentSequenceError(
             'Cannot start another run while the current run is active',
             field: 'runId',
           );
         }
-        _reset();
-        _activeRunId = runId;
-        final input = wire['input'];
-        if (input is Map) {
-          _seedMessages(input['messages']);
-        }
-        return;
       case SubagentStartedEvent(
           :final subagentRunId,
           :final parentSubagentRunId
@@ -61,18 +59,14 @@ class SubagentSequence {
             field: 'parentSubagentRunId',
           );
         }
-        _announced.add(subagentRunId);
-        _active.add(subagentRunId);
-        return;
       case SubagentFinishedEvent(:final subagentRunId):
       case SubagentErrorEvent(:final subagentRunId):
-        if (!_active.remove(subagentRunId)) {
+        if (!_active.contains(subagentRunId)) {
           throw SubagentSequenceError(
             'No active subagent "$subagentRunId"; announce it before its terminal',
             field: 'subagentRunId',
           );
         }
-        return;
       case RunFinishedEvent(:final runId):
         if (_activeRunId != null && runId != _activeRunId) {
           throw const SubagentSequenceError(
@@ -86,7 +80,80 @@ class SubagentSequence {
             field: 'subagentRunId',
           );
         }
+      case TextMessageStartEvent(:final messageId):
+      case TextMessageContentEvent(:final messageId):
+      case TextMessageEndEvent(:final messageId):
+        _check(_messages, messageId, owner);
+      case TextMessageChunkEvent(:final messageId):
+        if (messageId != null) {
+          _check(_messages, messageId, owner);
+        }
+      case ReasoningStartEvent(:final messageId):
+      case ReasoningEndEvent(:final messageId):
+        _check(_reasoningSpans, messageId, owner);
+      case ReasoningMessageStartEvent(:final messageId):
+      case ReasoningMessageContentEvent(:final messageId):
+      case ReasoningMessageEndEvent(:final messageId):
+        _check(_reasoning, messageId, owner);
+      case ReasoningMessageChunkEvent(:final messageId):
+        if (messageId != null) {
+          _check(_reasoning, messageId, owner);
+        }
+      case ToolCallStartEvent(
+          toolCallId: final String? toolCallId,
+          :final parentMessageId
+        ):
+      case ToolCallChunkEvent(:final toolCallId, :final parentMessageId):
+        if (toolCallId != null) {
+          toolLane(toolCallId, parentMessageId, owner);
+        }
+      case ToolCallArgsEvent(:final toolCallId):
+      case ToolCallEndEvent(:final toolCallId):
+        _check(_tools, toolCallId, owner);
+      case ActivityDeltaEvent(:final messageId):
+        _check(_activities, messageId, owner);
+      case StepFinishedEvent(:final stepName):
+        if (!_steps.contains((owner, stepName)) &&
+            _steps.any((step) => step.$2 == stepName)) {
+          throw const SubagentSequenceError(
+            'Step attribution does not match its opener',
+            field: 'subagentRunId',
+          );
+        }
+      case ReasoningEncryptedValueEvent(:final subtype, :final entityId):
+        final owners = subtype == ReasoningEncryptedValueSubtype.toolCall
+            ? _tools
+            : _messages.containsKey(entityId)
+                ? _messages
+                : _reasoning;
+        _check(owners, entityId, owner);
+      default:
+        break;
+    }
+  }
+
+  void validate(BaseEvent event, Map<String, dynamic> wire) {
+    checkBeforeExpansion(event, wire);
+    switch (event) {
+      case RunStartedEvent(:final runId):
+        _reset();
+        _activeRunId = runId;
+        final input = wire['input'];
+        if (input is Map) {
+          _seedMessages(input['messages']);
+        }
+        return;
+      case SubagentStartedEvent(:final subagentRunId):
+        _announced.add(subagentRunId);
+        _active.add(subagentRunId);
+        return;
+      case SubagentFinishedEvent(:final subagentRunId):
+      case SubagentErrorEvent(:final subagentRunId):
+        _active.remove(subagentRunId);
+        return;
+      case RunFinishedEvent():
         _activeRunId = null;
+        _reasoningSpans.clear();
         return;
       case RunErrorEvent():
         _reset();
@@ -104,70 +171,40 @@ class SubagentSequence {
 
     switch (event) {
       case TextMessageStartEvent(:final messageId):
-        _open(_messages, messageId, owner);
+        _messages.putIfAbsent(messageId, () => owner);
       case TextMessageChunkEvent(:final messageId):
         if (messageId != null) {
-          _open(_messages, messageId, owner);
+          _messages.putIfAbsent(messageId, () => owner);
         }
-      case TextMessageContentEvent(:final messageId):
-      case TextMessageEndEvent(:final messageId):
-        _check(_messages, messageId, owner);
+      case ReasoningStartEvent(:final messageId):
+        _reasoningSpans.putIfAbsent(messageId, () => owner);
+      case ReasoningEndEvent(:final messageId):
+        _reasoningSpans.remove(messageId);
       case ReasoningMessageStartEvent(:final messageId):
-        _open(_reasoning, messageId, owner);
+        _reasoning.putIfAbsent(messageId, () => owner);
       case ReasoningMessageChunkEvent(:final messageId):
         if (messageId != null) {
-          _open(_reasoning, messageId, owner);
+          _reasoning.putIfAbsent(messageId, () => owner);
         }
-      case ReasoningMessageContentEvent(:final messageId):
-      case ReasoningMessageEndEvent(:final messageId):
-        _check(_reasoning, messageId, owner);
       case ToolCallStartEvent(
           toolCallId: final String? toolCallId,
           :final parentMessageId
         ):
       case ToolCallChunkEvent(:final toolCallId, :final parentMessageId):
-        if (toolCallId == null) {
-          break;
+        if (toolCallId != null) {
+          _tools.putIfAbsent(
+            toolCallId,
+            () => toolLane(toolCallId, parentMessageId, owner).owner,
+          );
         }
-        var inherited = owner;
-        if (parentMessageId != null && _messages.containsKey(parentMessageId)) {
-          _check(_messages, parentMessageId, owner);
-          inherited = _messages[parentMessageId];
-          if (_tools.containsKey(toolCallId) &&
-              _tools[toolCallId] != inherited) {
-            throw const SubagentSequenceError(
-              'Tool call attribution does not match its parent message',
-              field: 'subagentRunId',
-            );
-          }
-        }
-        _open(_tools, toolCallId, inherited);
-      case ToolCallArgsEvent(:final toolCallId):
-      case ToolCallEndEvent(:final toolCallId):
-        _check(_tools, toolCallId, owner);
       case ActivitySnapshotEvent(:final messageId, :final replace):
         if (replace || !_activities.containsKey(messageId)) {
           _activities[messageId] = owner;
         }
-      case ActivityDeltaEvent(:final messageId):
-        _check(_activities, messageId, owner);
       case StepStartedEvent(:final stepName):
         _steps.add((owner, stepName));
       case StepFinishedEvent(:final stepName):
-        if (!_steps.remove((owner, stepName)) &&
-            _steps.any((step) => step.$2 == stepName)) {
-          throw const SubagentSequenceError(
-            'Step attribution does not match its opener',
-            field: 'subagentRunId',
-          );
-        }
-      case ReasoningEncryptedValueEvent(:final subtype, :final entityId):
-        final owners = subtype == ReasoningEncryptedValueSubtype.toolCall
-            ? _tools
-            : _messages.containsKey(entityId)
-                ? _messages
-                : _reasoning;
-        _check(owners, entityId, owner);
+        _steps.remove((owner, stepName));
       case MessagesSnapshotEvent():
         _seedMessages(wire['messages']);
       default:
@@ -175,16 +212,60 @@ class SubagentSequence {
     }
   }
 
+  /// Resolve the lane from already delivered events, without updating sequence
+  /// state. Untagged explicit events keep their original wire shape.
+  String? laneForExplicit(BaseEvent event, Map<String, dynamic> wire) {
+    final owner = _owner(wire);
+    return switch (event) {
+      ReasoningEndEvent(:final messageId) =>
+        owner ?? _reasoningSpans[messageId],
+      TextMessageContentEvent(:final messageId) ||
+      TextMessageEndEvent(:final messageId) =>
+        owner ?? _messages[messageId],
+      ReasoningMessageContentEvent(:final messageId) ||
+      ReasoningMessageEndEvent(:final messageId) =>
+        owner ?? _reasoning[messageId],
+      ToolCallStartEvent(:final toolCallId, :final parentMessageId) =>
+        toolLane(toolCallId, parentMessageId, owner).owner,
+      ToolCallArgsEvent(:final toolCallId) ||
+      ToolCallEndEvent(:final toolCallId) =>
+        owner ?? _tools[toolCallId],
+      // A result is its own message; its caller may be in a different lane.
+      ToolCallResultEvent() => owner,
+      _ => owner,
+    };
+  }
+
+  /// A known parent-owned message binds to the root lane (null); an unknown
+  /// parent leaves an untagged, ID-less continuation free to infer its lane.
+  ({String? owner, bool bound}) toolLane(
+    String? toolCallId,
+    String? parentMessageId,
+    String? owner,
+  ) {
+    if (parentMessageId != null && _messages.containsKey(parentMessageId)) {
+      _check(_messages, parentMessageId, owner);
+      final inherited = _messages[parentMessageId];
+      if (_tools.containsKey(toolCallId) && _tools[toolCallId] != inherited) {
+        throw const SubagentSequenceError(
+          'Tool call attribution does not match its parent message',
+          field: 'subagentRunId',
+        );
+      }
+      return (owner: inherited, bound: true);
+    }
+    if (toolCallId != null && _tools.containsKey(toolCallId)) {
+      _check(_tools, toolCallId, owner);
+      return (owner: _tools[toolCallId], bound: true);
+    }
+    return (owner: owner, bound: owner != null);
+  }
+
   String? _owner(Map<dynamic, dynamic> wire) {
     final owner = wire.containsKey('subagentRunId')
         ? wire['subagentRunId']
         : wire['subagent_run_id'];
     return owner is String ? owner : null;
-  }
-
-  void _open(Map<String, String?> owners, String id, String? owner) {
-    _check(owners, id, owner);
-    owners.putIfAbsent(id, () => owner);
   }
 
   void _check(Map<String, String?> owners, String id, String? owner) {
@@ -234,6 +315,7 @@ class SubagentSequence {
     _attributedBeforeStart.clear();
     _messages.clear();
     _reasoning.clear();
+    _reasoningSpans.clear();
     _tools.clear();
     _activities.clear();
     _steps.clear();
