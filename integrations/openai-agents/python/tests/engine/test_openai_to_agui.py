@@ -17,6 +17,7 @@ items use the SDK's own item classes so the isinstance dispatch is real.
 from __future__ import annotations
 
 import json
+from datetime import date
 
 import pytest
 
@@ -38,7 +39,7 @@ from openai.types.responses import (
     ResponseOutputText,
     ResponseReasoningItem,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_serializer
 from openai.types.responses.response_output_item import McpApprovalRequest
 
 from ag_ui.core import EventType, UserMessage
@@ -724,6 +725,64 @@ def test_tool_output_with_nested_pydantic_models_serializes_their_fields(wrap):
     expected = wrap({"city": "Cairo", "temp": 30})
     assert json.loads(events[0].content) == expected
     assert json.loads(engine.build_messages_snapshot().messages[-1].content) == expected
+
+
+def _assert_tool_result(output, expected):
+    engine = OpenAIToAGUITranslator()
+    item = ToolCallOutputItem(
+        agent=_AGENT,
+        raw_item={"type": "function_call_output", "call_id": "call_1", "output": "ignored"},
+        output=output,
+    )
+    [event] = _drive(engine, _run_item(item))
+    assert event.type == EventType.TOOL_CALL_RESULT
+    assert json.loads(event.content) == expected
+    assert engine.build_messages_snapshot().messages[-1].content == event.content
+
+
+def test_tool_output_keeps_excluded_fields_out_with_date_keys():
+    class Quote(BaseModel):
+        prices: dict[date, int]
+        internal: str = Field(exclude=True)
+
+    quote = Quote(prices={date(2026, 1, 2): 120}, internal="private")
+    _assert_tool_result(quote, {"prices": {"2026-01-02": 120}})
+
+
+def test_nested_tool_output_uses_json_serializers():
+    class Result(BaseModel):
+        token: str = Field(repr=False)
+        score: float
+
+        @field_serializer("token", when_used="json")
+        def mask(self, value):
+            return "masked"
+
+    result = Result(token="raw", score=float("nan"))
+    _assert_tool_result({"rows": [(result,)]}, {"rows": [[{"token": "masked", "score": None}]]})
+
+
+def test_tool_output_model_that_fails_to_serialize_does_not_show_its_fields():
+    class Secret(BaseModel):
+        token: str
+
+        @field_serializer("token")
+        def mask(self, value):
+            raise RuntimeError("no serializer")
+
+    _assert_tool_result([Secret(token="raw"), 1], ["<unserializable model>", 1])
+
+
+def test_nested_tool_output_handles_model_dump_lookup_failure():
+    class Opaque:
+        @property
+        def model_dump(self):
+            raise RuntimeError("unavailable")
+
+        def __str__(self):
+            return "opaque"
+
+    _assert_tool_result([Opaque()], ["opaque"])
 
 
 def test_reasoning_auto_closes_when_text_output_starts():

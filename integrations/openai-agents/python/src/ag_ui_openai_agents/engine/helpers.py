@@ -9,6 +9,8 @@ import logging
 import uuid
 from typing import Any
 
+from pydantic import BaseModel
+
 logger = logging.getLogger(__name__)
 
 
@@ -73,16 +75,22 @@ def read_attr(obj: Any, name: str) -> Any:
 
 
 def _json_default(value: Any) -> Any:
-    """json.dumps fallback: a pydantic model's fields, else str(value)."""
-    # Pydantic models are a common tool return type, alone or inside a list or
-    # dict; serialize their fields rather than falling through to an opaque
-    # quoted repr.
-    model_dump = getattr(value, "model_dump", None)
-    if callable(model_dump):
+    """json.dumps fallback: a pydantic model as its own JSON, else str(value)."""
+    if isinstance(value, BaseModel):
         try:
+            # Pydantic's JSON mode applies the model's serializers and handles
+            # keys json.dumps rejects. Decoded so the outer dump can embed it.
+            return json.loads(value.model_dump_json())
+        except Exception as exc:  # noqa: BLE001 — a custom serializer can raise
+            # Not str(value): a model's repr can show excluded or masked fields.
+            logger.debug("Could not serialize a tool output model: %s", type(exc).__name__)
+            return "<unserializable model>"
+    try:
+        model_dump = getattr(value, "model_dump", None)
+        if callable(model_dump):
             return model_dump()
-        except Exception as exc:  # noqa: BLE001 — never let stringification raise
-            logger.debug("model_dump() failed during stringification: %s", exc)
+    except Exception as exc:  # noqa: BLE001 — never let stringification raise
+        logger.debug("model_dump() failed during stringification: %s", type(exc).__name__)
     return str(value)
 
 
