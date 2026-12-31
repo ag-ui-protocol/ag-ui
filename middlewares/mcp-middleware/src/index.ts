@@ -63,6 +63,13 @@ export const MCP_TOOL_NAME_PREFIX = "mcp";
 export const DEFAULT_MAX_ITERATIONS = 32;
 
 /**
+ * Cap on the `tools/list` pages read from one MCP server. Listing finishes
+ * before a run starts, so a server that kept returning new cursors would
+ * otherwise hold every run.
+ */
+export const MAX_TOOL_LIST_PAGES = 100;
+
+/**
  * Options for {@link MCPMiddleware}.
  */
 export interface MCPMiddlewareOptions {
@@ -512,10 +519,29 @@ export class MCPMiddleware extends Middleware {
       let client: Client | undefined;
       try {
         client = await this.connect(serverConfig);
-        const { tools } = await client.listTools();
-        for (const mcpTool of tools) {
-          listed.push({ mcpTool, serverConfig, serverId });
-        }
+        // tools/list is paginated: follow nextCursor until the server stops
+        // returning one. A server's tools are kept only once every page is in.
+        const serverTools: ListedTool[] = [];
+        const seenCursors = new Set<string>();
+        let cursor: string | undefined;
+        let pages = 0;
+        do {
+          if (++pages > MAX_TOOL_LIST_PAGES) {
+            throw new Error(`tools/list returned more than ${MAX_TOOL_LIST_PAGES} pages`);
+          }
+          const page = await client.listTools(cursor === undefined ? undefined : { cursor });
+          for (const mcpTool of page.tools) {
+            serverTools.push({ mcpTool, serverConfig, serverId });
+          }
+          cursor = page.nextCursor;
+          if (cursor !== undefined) {
+            if (seenCursors.has(cursor)) {
+              throw new Error("tools/list returned a repeated cursor");
+            }
+            seenCursors.add(cursor);
+          }
+        } while (cursor !== undefined);
+        for (const tool of serverTools) listed.push(tool);
       } catch (error) {
         console.error(
           `[MCPMiddleware] Failed to list tools from MCP server ${serverConfig.url}:`,
