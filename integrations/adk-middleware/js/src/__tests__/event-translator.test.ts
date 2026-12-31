@@ -508,4 +508,412 @@ describe("ADKEventTranslator usage accounting", () => {
       },
     ]);
   });
+
+  it("keeps one assistant message when aggregate repeats streamed thought and text before a tool call", () => {
+    const translator = new ADKEventTranslator({});
+    const events = [
+      ...translator.translate(
+        createEvent({
+          id: "e1",
+          author: "agent",
+          partial: true,
+          content: { role: "model", parts: [{ text: "Plan", thought: true }] },
+        }),
+      ),
+      ...translator.translate(
+        createEvent({
+          id: "e2",
+          author: "agent",
+          partial: true,
+          content: { role: "model", parts: [{ text: "Checking " }] },
+        }),
+      ),
+      ...translator.translate(
+        createEvent({
+          id: "e3",
+          author: "agent",
+          partial: false,
+          content: {
+            role: "model",
+            parts: [
+              { text: "Plan", thought: true },
+              { text: "Checking now." },
+              { functionCall: { id: "call-1", name: "lookup", args: { q: "x" } } },
+            ],
+          },
+        }),
+      ),
+    ];
+
+    const textStarts = events.filter(
+      (e) => e.type === EventType.TEXT_MESSAGE_START,
+    );
+    expect(textStarts.map((e) => e.messageId)).toEqual(["e2"]);
+    const toolStart = events.find(
+      (e) => e.type === EventType.TOOL_CALL_START,
+    );
+    expect(toolStart).toMatchObject({
+      toolCallId: "call-1",
+      parentMessageId: "e2",
+    });
+  });
+
+  it("attributes parallel tool calls and progressive call chunks to the turn's streamed assistant message", () => {
+    const translator = new ADKEventTranslator({});
+    const multiToolEvents = [
+      ...translator.translate(
+        createEvent({
+          id: "e1",
+          author: "agent",
+          partial: true,
+          content: { role: "model", parts: [{ text: "Running both tools." }] },
+        }),
+      ),
+      ...translator.translate(
+        createEvent({
+          id: "e2",
+          author: "agent",
+          partial: false,
+          content: {
+            role: "model",
+            parts: [
+              { text: "Running both tools." },
+              { functionCall: { id: "fc-1", name: "toolA", args: {} } },
+              { functionCall: { id: "fc-2", name: "toolB", args: {} } },
+            ],
+          },
+        }),
+      ),
+    ];
+    expect(
+      multiToolEvents
+        .filter((e) => e.type === EventType.TEXT_MESSAGE_START)
+        .map((e) => e.messageId),
+    ).toEqual(["e1"]);
+    expect(
+      multiToolEvents
+        .filter((e) => e.type === EventType.TOOL_CALL_START)
+        .map((e) => [e.toolCallId, e.parentMessageId]),
+    ).toEqual([
+      ["fc-1", "e1"],
+      ["fc-2", "e1"],
+    ]);
+
+    const progressiveTranslator = new ADKEventTranslator({});
+    const progressiveEvents = [
+      ...progressiveTranslator.translate(
+        createEvent({
+          id: "p1",
+          author: "agent",
+          partial: true,
+          content: { role: "model", parts: [{ text: "Looking up." }] },
+        }),
+      ),
+      ...progressiveTranslator.translate(
+        createEvent({
+          id: "p2",
+          author: "agent",
+          partial: true,
+          content: {
+            role: "model",
+            parts: [{ functionCall: { id: "fc-3", name: "lookup", args: {} } }],
+          },
+        }),
+      ),
+      ...progressiveTranslator.translate(
+        createEvent({
+          id: "p3",
+          author: "agent",
+          partial: false,
+          content: {
+            role: "model",
+            parts: [
+              {
+                functionCall: {
+                  id: "fc-3",
+                  name: "lookup",
+                  args: { q: "final" },
+                },
+              },
+            ],
+          },
+        }),
+      ),
+    ];
+    expect(
+      progressiveEvents
+        .filter((e) => e.type === EventType.TEXT_MESSAGE_START)
+        .map((e) => e.messageId),
+    ).toEqual(["p1"]);
+    expect(
+      progressiveEvents.find((e) => e.type === EventType.TOOL_CALL_START),
+    ).toMatchObject({ toolCallId: "fc-3", parentMessageId: "p1" });
+  });
+
+  it("keeps parent ID across split text/function-call aggregates within a turn and clears it for later turns", () => {
+    const translator = new ADKEventTranslator({});
+    const splitTurnEvents = [
+      ...translator.translate(
+        createEvent({
+          id: "turn-text",
+          author: "agent",
+          invocationId: "inv-1",
+          content: { role: "model", parts: [{ text: "Answer" }] },
+        }),
+      ),
+      ...translator.translate(
+        createEvent({
+          id: "turn-call",
+          author: "agent",
+          invocationId: "inv-1",
+          finishReason: "STOP" as never,
+          content: {
+            role: "model",
+            parts: [{ functionCall: { id: "call-1", name: "lookup", args: {} } }],
+          },
+        }),
+      ),
+    ];
+
+    // The split aggregate produces exactly one assistant message and the tool
+    // call references that assistant message's original ID.
+    expect(
+      splitTurnEvents
+        .filter((e) => e.type === EventType.TEXT_MESSAGE_START)
+        .map((e) => e.messageId),
+    ).toEqual(["turn-text"]);
+    expect(
+      splitTurnEvents.find((e) => e.type === EventType.TOOL_CALL_START),
+    ).toMatchObject({
+      toolCallId: "call-1",
+      parentMessageId: "turn-text",
+    });
+
+    // A later, independent turn on the same stream must not inherit "turn-text".
+    const nextTurnEvents = translator.translate(
+      createEvent({
+        id: "next-turn-call",
+        author: "agent",
+        invocationId: "inv-1",
+        finishReason: "STOP" as never,
+        content: {
+          role: "model",
+          parts: [{ functionCall: { id: "call-2", name: "lookup", args: {} } }],
+        },
+      }),
+    );
+    expect(
+      nextTurnEvents
+        .filter((e) => e.type === EventType.TEXT_MESSAGE_START)
+        .map((e) => e.messageId),
+    ).toEqual(["next-turn-call"]);
+    expect(
+      nextTurnEvents.find((e) => e.type === EventType.TOOL_CALL_START),
+    ).toMatchObject({
+      toolCallId: "call-2",
+      parentMessageId: "next-turn-call",
+    });
+  });
+
+  it("does not leak lastTextId across non-partial turns when invocationId is omitted", () => {
+    const translator = new ADKEventTranslator({});
+    translator.translate(
+      createEvent({
+        id: "turn-1-text",
+        author: "agent",
+        content: { role: "model", parts: [{ text: "First turn" }] },
+      }),
+    );
+
+    const turn2Events = translator.translate(
+      createEvent({
+        id: "turn-2-call",
+        author: "agent",
+        content: {
+          role: "model",
+          parts: [{ functionCall: { id: "call-1", name: "lookup", args: {} } }],
+        },
+      }),
+    );
+
+    expect(
+      turn2Events
+        .filter((e) => e.type === EventType.TEXT_MESSAGE_START)
+        .map((e) => e.messageId),
+    ).toEqual(["turn-2-call"]);
+    expect(
+      turn2Events.find((e) => e.type === EventType.TOOL_CALL_START),
+    ).toMatchObject({
+      toolCallId: "call-1",
+      parentMessageId: "turn-2-call",
+    });
+  });
+
+  it("parents parallel tool calls to the newest assistant message after text -> thought -> text", () => {
+    const translator = new ADKEventTranslator({});
+    const events = [
+      ...translator.translate(
+        createEvent({
+          id: "m1",
+          author: "agent",
+          invocationId: "inv-1",
+          partial: true,
+          content: { role: "model", parts: [{ text: "Initial note." }] },
+        }),
+      ),
+      ...translator.translate(
+        createEvent({
+          id: "t1",
+          author: "agent",
+          invocationId: "inv-1",
+          partial: true,
+          content: {
+            role: "model",
+            parts: [{ text: "Reconsidering", thought: true }],
+          },
+        }),
+      ),
+      ...translator.translate(
+        createEvent({
+          id: "m2",
+          author: "agent",
+          invocationId: "inv-1",
+          partial: true,
+          content: { role: "model", parts: [{ text: "Calling both now." }] },
+        }),
+      ),
+      ...translator.translate(
+        createEvent({
+          id: "agg",
+          author: "agent",
+          invocationId: "inv-1",
+          partial: false,
+          finishReason: "STOP" as never,
+          content: {
+            role: "model",
+            parts: [
+              { functionCall: { id: "fc-1", name: "toolA", args: {} } },
+              { functionCall: { id: "fc-2", name: "toolB", args: {} } },
+            ],
+          },
+        }),
+      ),
+    ];
+
+    expect(
+      events
+        .filter((e) => e.type === EventType.TEXT_MESSAGE_START)
+        .map((e) => e.messageId),
+    ).toEqual(["m1", "m2"]);
+    expect(
+      events
+        .filter((e) => e.type === EventType.TOOL_CALL_START)
+        .map((e) => [e.toolCallId, e.parentMessageId]),
+    ).toEqual([
+      ["fc-1", "m2"],
+      ["fc-2", "m2"],
+    ]);
+  });
+
+  it("gives a tool call its own parent when a new iteration streams only reasoning", () => {
+    const translator = new ADKEventTranslator({});
+    const scope = { author: "agent", invocationId: "inv-1" };
+    const thought = { text: "Plan", thought: true };
+
+    // A completed answer can omit both finishReason and turnComplete.
+    translator.translate(
+      createEvent({
+        ...scope,
+        id: "old",
+        content: { role: "model", parts: [{ text: "Answer" }] },
+      }),
+    );
+    translator.translate(
+      createEvent({
+        ...scope,
+        id: "thinking",
+        partial: true,
+        content: { role: "model", parts: [thought] },
+      }),
+    );
+    const events = translator.translate(
+      createEvent({
+        ...scope,
+        id: "new",
+        finishReason: "STOP" as never,
+        content: {
+          role: "model",
+          parts: [
+            thought,
+            { functionCall: { id: "c", name: "lookup", args: {} } },
+          ],
+        },
+      }),
+    );
+
+    expect(
+      events
+        .filter((e) => e.type === EventType.TEXT_MESSAGE_START)
+        .map((e) => e.messageId),
+    ).toEqual(["new"]);
+    expect(
+      events.find((e) => e.type === EventType.TOOL_CALL_START),
+    ).toMatchObject({ toolCallId: "c", parentMessageId: "new" });
+  });
+});
+
+describe("ADK tool parents by streaming mode", () => {
+  it("only reuses a completed text event for a split SSE response", async () => {
+    const { InMemorySessionService, StreamingMode } = await import(
+      "@google/adk"
+    );
+    const { ADKJSAgent } = await import("../index");
+    const { ScriptedAgent, collect, runInput } = await import("./helpers");
+
+    for (const [streamingMode, parentMessageId] of [
+      [StreamingMode.NONE, "call-event"],
+      [StreamingMode.SSE, "answer"],
+    ] as const) {
+      const agent = new ScriptedAgent(({ invocationId }) => {
+        const scope = { author: "scripted_agent", invocationId };
+        return [
+          createEvent({
+            ...scope,
+            id: "answer",
+            content: { role: "model", parts: [{ text: "Answer" }] },
+          }),
+          createEvent({
+            ...scope,
+            id: "call-event",
+            content: {
+              role: "model",
+              parts: [
+                { functionCall: { id: "c", name: "lookup", args: {} } },
+              ],
+            },
+          }),
+        ];
+      });
+      const bridge = new ADKJSAgent({
+        agent,
+        appName: "test-app",
+        userId: "user-1",
+        sessionService: new InMemorySessionService(),
+        runConfig: { streamingMode },
+      });
+      const events = await collect(bridge, runInput());
+      expect(
+        events.find((e) => e.type === EventType.TOOL_CALL_START),
+      ).toMatchObject({ toolCallId: "c", parentMessageId });
+      expect(
+        events
+          .filter((e) => e.type === EventType.TEXT_MESSAGE_START)
+          .map((e) => e.messageId),
+      ).toEqual(
+        streamingMode === StreamingMode.NONE
+          ? ["answer", "call-event"]
+          : ["answer"],
+      );
+    }
+  });
 });

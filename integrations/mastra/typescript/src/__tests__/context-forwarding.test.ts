@@ -5,6 +5,7 @@ import {
   FakeLocalAgent,
   FakeRemoteAgent,
   makeInput,
+  mastraWithPausedRun,
   collectEvents,
 } from "./helpers";
 
@@ -126,6 +127,9 @@ describe("context forwarding: resume does not reuse a stale context", () => {
       agent: fake as any,
       resourceId: "resource-1",
     });
+
+    // The resume below answers a run paused earlier, not the one that follows.
+    fake.getMastraInstance = () => mastraWithPausedRun();
 
     // Initial run sets context A on the shared requestContext.
     await collectEvents(agent, makeInput({ context: CONTEXT_A }));
