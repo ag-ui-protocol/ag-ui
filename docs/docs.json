@@ -343,7 +343,11 @@
     }
   },
   "seo": {
-    "indexing": "navigable"
+    "indexing": "navigable",
+    "metatags": {
+      "yandex-verification": "cb57a66457d7e3cc",
+      "seznam-wmt": "191Xxnwz1AcSeShECxKyxYLPjSRRHVhD"
+    }
   },
   "integrations": {
     "posthog": {
