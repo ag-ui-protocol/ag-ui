@@ -802,6 +802,48 @@ describe("the run stream's end event", () => {
 
     expect(cancel.accepted).toEqual([SERVER_RUN_ID]);
     expect(getRun).toHaveBeenCalledWith(THREAD_ID, SERVER_RUN_ID);
+    expect(getRun).toHaveBeenCalledTimes(1);
+    expect(client.threads.getState).toHaveBeenCalledTimes(1);
+    expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+    expect(events.at(-1)).not.toHaveProperty("outcome");
+    expectSettled(agent);
+  });
+
+  it("uses the completed run's checkpoint after a successor starts", async () => {
+    const agent = createAgent(cancelSpy(), async () => ({ status: "success" }));
+    agent.emitInterruptOutcome = true;
+    const getHistory = vi.fn().mockResolvedValue([
+      {
+        ...threadState(),
+        metadata: { run_id: SERVER_RUN_ID },
+        values: { messages: [{ type: "ai", id: "msg-1", content: "Hello" }] },
+      },
+    ]);
+    Object.assign(agent.client.threads, {
+      getState: vi.fn().mockResolvedValue({
+        ...threadState(),
+        metadata: { run_id: "successor" },
+        tasks: [{ interrupts: [{ id: "next", value: "Proceed?" }] }],
+      }),
+      getHistory,
+    });
+    async function* chunks() {
+      yield modelChunk({ content: "Hello" });
+      yield modelEnd();
+      agent.abortRun();
+    }
+    useStream(agent, chunks);
+
+    const events = await run(agent);
+
+    expect(getHistory).toHaveBeenCalledWith(THREAD_ID, {
+      limit: 1,
+      metadata: { run_id: SERVER_RUN_ID },
+    });
+    expect(events.at(-2)).toMatchObject({
+      type: EventType.MESSAGES_SNAPSHOT,
+      messages: [{ content: "Hello" }],
+    });
     expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
     expect(events.at(-1)).not.toHaveProperty("outcome");
     expectSettled(agent);
@@ -900,6 +942,36 @@ describe("the run stream's end event", () => {
       null: "RUN_FINISHED cancelled",
       "an empty object": "RUN_FINISHED cancelled",
     });
+  });
+
+  it("keeps the accepted stop when the status arrives after the deadline", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    onTestFinished(() => void vi.useRealTimers());
+    const cancel = cancelSpy();
+    const getRun = vi.fn(
+      () =>
+        new Promise<{ status: string }>((resolve) => {
+          setTimeout(() => resolve({ status: "success" }), 10_000);
+        }),
+    );
+    const agent = createAgent(cancel, getRun);
+    async function* chunks() {
+      yield modelChunk({ content: "Hel" });
+      yield modelEnd();
+      agent.abortRun();
+    }
+    useStream(agent, chunks);
+
+    const pending = run(agent);
+    await vi.runAllTimersAsync();
+    const events = await pending;
+
+    expect(getRun).toHaveBeenCalledWith(THREAD_ID, SERVER_RUN_ID);
+    expect(events.at(-1)).toMatchObject({
+      type: EventType.RUN_FINISHED,
+      outcome: { type: "cancelled" },
+    });
+    expectSettled(agent);
   });
 
   it("keeps outcome cancelled when the late cancel status lookup rejects", async () => {

@@ -1738,13 +1738,24 @@ export class LangGraphAgent extends AbstractAgent {
       ) {
         // A late cancel request returns HTTP 204 even when the server already
         // finished the run. Reconcile that run's status before reporting
-        // cancellation. A failed lookup keeps the accepted cancel.
+        // cancellation. A failed or timed-out lookup keeps the accepted
+        // cancel. A response after the deadline cannot change the outcome.
+        let lookupTimer: ReturnType<typeof setTimeout> | undefined;
         try {
-          reconciledStatus = (
-            await this.client.runs.get(threadId, serverRunId)
-          ).status;
+          const result = await Promise.race([
+            this.client.runs.get(threadId, serverRunId),
+            new Promise<undefined>((resolve) => {
+              lookupTimer = setTimeout(
+                () => resolve(undefined),
+                CANCEL_RESPONSE_TIMEOUT_MS,
+              );
+            }),
+          ]);
+          reconciledStatus = result?.status;
         } catch {
-          // If status lookup fails, keep stopped = true (cancel was accepted).
+          // Keep the accepted stop if the run status is unavailable.
+        } finally {
+          clearTimeout(lookupTimer);
         }
         if (detached()) return finish();
         if (reconciledStatus === "success") {
@@ -1761,7 +1772,14 @@ export class LangGraphAgent extends AbstractAgent {
         !ended &&
         this.hasOpenSpans();
       let finalState: ThreadState<State> | undefined;
-      if (!ended && !stopped && !truncated && this.receivedWholeMessage) {
+      // A confirmed success must take this path even when the reply was
+      // streamed (receivedWholeMessage stays false) or end carried no status.
+      // The terminal decision and the snapshots below share this checkpoint.
+      // Two later live reads could otherwise publish a successor run.
+      if (
+        reconciledStatus === "success" ||
+        (!ended && !stopped && !truncated && this.receivedWholeMessage)
+      ) {
         // A checkpoint can predate this run (exit durability) or still show
         // the interrupt being resumed. Check the run first so a new interrupt
         // reached during the lookup is visible in the final state below.
