@@ -22,6 +22,7 @@ import {
   ResolvedAgentDebugConfig,
   resolveAgentDebugConfig,
 } from "./types";
+import { abortControllerOf } from "./abort-controller";
 import { DebugLogger, createDebugLogger } from "@/debug-logger";
 import { v4 as uuidv4 } from "uuid";
 import { structuredClone_ } from "@/utils";
@@ -386,7 +387,12 @@ export abstract class AbstractAgent {
                 get state() {
                   return nextAgent.state;
                 },
-              }) as AbstractAgent,
+                // Forward HttpAgent.abortController so RetryMiddleware can bind
+                // backoff cancellation to the originating run's abort signal.
+                get abortController() {
+                  return abortControllerOf(nextAgent);
+                },
+              }) as AbstractAgent & { abortController?: AbortController },
             this, // Original agent is the final 'next'
           );
 
@@ -996,7 +1002,12 @@ export abstract class AbstractAgent {
             get state() {
               return nextAgent.state;
             },
-          }) as AbstractAgent,
+            // Same forwarding as runAgent(), so an aborted bridged run does
+            // not leave a RetryMiddleware backoff pending.
+            get abortController() {
+              return abortControllerOf(nextAgent);
+            },
+          }) as AbstractAgent & { abortController?: AbortController },
         this,
       );
 
