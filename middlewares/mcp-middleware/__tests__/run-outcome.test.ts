@@ -672,6 +672,44 @@ describe("MCPMiddleware — a call started again without arguments", () => {
     });
   });
 
+  it.each([
+    ["empty object", transferCall, true],
+    ["no arguments", start(), true],
+    ["empty object, declined", transferCall, false],
+  ] as const)(
+    "leaves a restarted call open on a fresh instance (%s)",
+    async (_name, original, approved) => {
+      const first = createAgent([
+        (input) => [...original, finished(input, interrupt)],
+      ]);
+      await runAgent(first);
+
+      const resumed = createAgent([
+        (input) => [...start(), finished(input)],
+        (input) => [...text, finished(input)],
+      ]);
+      resumed.threadId = first.threadId;
+      resumed.setMessages(structuredClone(first.messages));
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        await runAgent(resumed, {
+          resume: [
+            { interruptId: "i1", status: "resolved", payload: { approved } },
+          ],
+        });
+        const warnings = warn.mock.calls.filter(([message]) =>
+          String(message).startsWith("[MCPMiddleware]"),
+        );
+        expect({ executions, warnings: warnings.length }).toEqual({
+          executions: 0,
+          warnings: 1,
+        });
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
+
   it("executes a new call without arguments", async () => {
     const agent = createAgent([
       (input) => [...start(), finished(input)],

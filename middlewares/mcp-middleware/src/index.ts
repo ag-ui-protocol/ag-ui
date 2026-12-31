@@ -217,6 +217,9 @@ class IssuedCalls {
   begin(messages: Message[]): void {
     this.calls.forEach((call) => this.see(call));
     this.calls.clear();
+    for (const { id } of getOpenToolCalls(messages)) {
+      this.needArguments.add(id);
+    }
     this.seeAll(messages);
   }
 
