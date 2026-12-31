@@ -65,6 +65,9 @@ Study the JS sibling for any page you add — `docs/sdk/js/core/overview.mdx`,
 
 ## Local preview
 
+For visual checks on Mac, establish the [isolated guest](../agui-playwright-validate/SKILL.md)
+before running the preview commands or reading its settings.
+
 ```bash
 cd docs
 npm install                       # first run only; installs Mintlify locally
@@ -80,17 +83,21 @@ Known, harmless quirks — do not chase these:
 
 ## Validation loop (Playwright MCP)
 
-Use the generic Playwright-MCP technique from the `agui-playwright-validate`
-skill; the checks below are the docs-specific assertions. Run them against the
-running dev server (e.g. `http://localhost:4000`).
+Use the isolated-guest prerequisites in [agui-playwright-validate](../agui-playwright-validate/SKILL.md).
+On Mac, check that the isolated guest is available before starting a docs server,
+reading its settings or connecting browser tools. If it is unavailable, record
+the visual checks as unverified. Run the browser checks against the docs server
+inside the guest.
 
 For **every .NET page you added or changed**:
+
 1. Navigate to its localhost URL (`/sdk/dotnet/<group>/<page>`).
 2. Assert **HTTP 200** (not a 404 / "page not found" body).
 3. Assert the rendered **H1/heading matches** the page's intended title.
 4. Assert **zero console errors** for that page load.
 
 For the **nav** (do once):
+
 5. Confirm the new page appears in the left sidebar under the right `.NET`
    subgroup, in the expected order, and that the page renders (screenshot if a
    human needs to eyeball a visual detail).

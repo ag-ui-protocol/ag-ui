@@ -149,7 +149,7 @@ class CleanReporter {
 
     if (!process.env.CI) {
       console.log(
-        `Run 'pnpm exec playwright show-report' for detailed HTML report`,
+        `Run 'pnpm report' for detailed HTML report`,
       );
     }
 

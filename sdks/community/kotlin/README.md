@@ -1,5 +1,10 @@
 # AG-UI Kotlin SDK
 
+On Mac, use `jvmTest` for local SDK checks. Kotlin/Wasm browser tasks and
+aggregates that select them are unsupported by the repository Docker fixture,
+including dry runs of those tasks. The Linux SDK workflow covers Wasm browser
+tests. Apple and Android native tests require their own platforms.
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Kotlin](https://img.shields.io/badge/kotlin-2.1.21-blue.svg?logo=kotlin)](http://kotlinlang.org)
 [![Platform](https://img.shields.io/badge/platform-Android%20%7C%20iOS%20%7C%20macOS%20%7C%20JVM%20%7C%20Wasm-lightgrey)](https://kotlinlang.org/docs/multiplatform.html)

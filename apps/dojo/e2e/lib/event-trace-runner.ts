@@ -1,3 +1,4 @@
+import { rejectMacBrowser } from "../../../../scripts/local-browser/policy.mjs";
 import { createRequire } from "node:module";
 import {
   spawnSync,
@@ -22,6 +23,7 @@ export function runEventTraceLane(
   { lane, targets, e2eRoot, stagingDirectory }: LaneOptions,
   spawn: SpawnLane = spawnSync,
 ) {
+  if (spawn === spawnSync) rejectMacBrowser();
   const require = createRequire(import.meta.url);
   const result = spawn(
     process.execPath,

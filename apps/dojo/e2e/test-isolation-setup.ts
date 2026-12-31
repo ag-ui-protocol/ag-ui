@@ -1,3 +1,6 @@
+import { rejectMacBrowser } from "../../../scripts/local-browser/policy.mjs";
+rejectMacBrowser();
+
 import { chromium, FullConfig } from "@playwright/test";
 import { setupLLMock } from "./aimock-setup";
 

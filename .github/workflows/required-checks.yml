@@ -1,4 +1,5 @@
 name: required-checks
+run-name: required-checks PR ${{ github.event.pull_request.number }} (${{ (github.event.pull_request.draft || github.event.action == 'converted_to_draft') && 'draft' || 'ready' }})
 
 # The one check main's branch protection requires. It runs on EVERY pull
 # request to main, with no path filter, so it always reports.
@@ -27,7 +28,7 @@ on:
     branches: [main]
 
 concurrency:
-  group: required-checks-${{ github.event.pull_request.number }}-${{ github.event.pull_request.draft && 'draft' || 'ready' }}${{ github.event_name == 'pull_request' && github.run_attempt > 1 && format('-rerun-{0}-{1}', github.run_id, github.run_attempt) || '' }}
+  group: required-checks-${{ github.event.pull_request.number }}-${{ (github.event.pull_request.draft || github.event.action == 'converted_to_draft') && 'draft' || 'ready' }}${{ github.event_name == 'pull_request' && github.run_attempt > 1 && format('-rerun-{0}-{1}', github.run_id, github.run_attempt) || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -78,11 +79,19 @@ jobs:
                 data.total_count > 100 || data.total_count !== data.workflow_runs.length) {
               throw new Error('Cannot establish the current required-checks run.');
             }
-            const runs = data.workflow_runs.filter(run =>
-              run.head_sha === event.head.sha && run.head_branch === event.head.ref &&
-              run.head_repository?.id === event.head.repo?.id &&
-              (run.pull_requests?.length === 0 || run.pull_requests?.some(p => p.number === event.number)));
-            if (!runs.some(run => run.id === context.runId) ||
+            // A delayed draft event can get a higher run ID after the PR is ready.
+            // Ignore only draft runs identified by this workflow's own event-based title.
+            const draftTitle = `required-checks PR ${event.number} (draft)`;
+            const readyTitle = `required-checks PR ${event.number} (ready)`;
+            const runs = data.workflow_runs.filter(run => {
+              const title = run.display_title?.match(/^required-checks PR ([0-9]+) \((ready|draft)\)$/);
+              return run.display_title !== draftTitle &&
+                (!title || Number(title[1]) === event.number) &&
+                run.head_sha === event.head.sha && run.head_branch === event.head.ref &&
+                run.head_repository?.id === event.head.repo?.id &&
+                (run.pull_requests?.length === 0 || run.pull_requests?.some(p => p.number === event.number));
+            });
+            if (!runs.some(run => run.id === context.runId && run.display_title === readyTitle) ||
                 runs.some(run => run.id > context.runId)) {
               throw new Error('A newer PR event requires its own validation.');
             }
@@ -258,11 +267,19 @@ jobs:
                 data.total_count > 100 || data.total_count !== data.workflow_runs.length) {
               throw new Error('Cannot establish the current required-checks run.');
             }
-            const runs = data.workflow_runs.filter(run =>
-              run.head_sha === event.head.sha && run.head_branch === event.head.ref &&
-              run.head_repository?.id === event.head.repo?.id &&
-              (run.pull_requests?.length === 0 || run.pull_requests?.some(p => p.number === event.number)));
-            if (!runs.some(run => run.id === context.runId) ||
+            // A delayed draft event can get a higher run ID after the PR is ready.
+            // Ignore only draft runs identified by this workflow's own event-based title.
+            const draftTitle = `required-checks PR ${event.number} (draft)`;
+            const readyTitle = `required-checks PR ${event.number} (ready)`;
+            const runs = data.workflow_runs.filter(run => {
+              const title = run.display_title?.match(/^required-checks PR ([0-9]+) \((ready|draft)\)$/);
+              return run.display_title !== draftTitle &&
+                (!title || Number(title[1]) === event.number) &&
+                run.head_sha === event.head.sha && run.head_branch === event.head.ref &&
+                run.head_repository?.id === event.head.repo?.id &&
+                (run.pull_requests?.length === 0 || run.pull_requests?.some(p => p.number === event.number));
+            });
+            if (!runs.some(run => run.id === context.runId && run.display_title === readyTitle) ||
                 runs.some(run => run.id > context.runId)) {
               throw new Error('A newer PR event requires its own validation.');
             }

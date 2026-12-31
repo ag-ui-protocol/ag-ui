@@ -18,10 +18,23 @@
 
 # Pull requests
 
+## Local browser tests
+
+Use `node scripts/local-browser/run.mjs protocol-fixture` from the repository
+root for the self-contained Chromium protocol fixture. Browser tests on Mac must
+run only in isolated Docker containers, including indirect unit-test launches;
+never launch a host browser, even headless, or use a host-browser fallback.
+This applies to MCP, raw CLI and IDE launches, nested tests, UI and report
+viewers, and browser-capable dry runs. Refuse unsupported paths before reading
+credentials or starting tools or services.
+Missing Docker and unsupported suites fail explicitly. Full Dojo matrix lanes
+and native-platform tests are not covered by this fixture command; see
+[suite coverage and limitations](scripts/local-browser/README.md).
+
 ## Drafts and CI
 
-Run applicable tests locally as you work. Avoid using GitHub Actions as an
-iterative development environment. Keep your PR in draft until ready for review.
+Run applicable tests locally as you work. Keep your PR in draft while iterating
+to defer ordinary CI checks.
 Open with `gh pr create --draft` (or `draft=true` in the creation API) and batch
 changes before pushing.
 Drafts defer ordinary TypeScript/Python checks, .NET and community SDK tests,
@@ -37,7 +50,10 @@ pushes. Reopening or editing a ready PR also revalidates it (including base
 retargeting). Returning to draft defers new ordinary PR work. The merge gate
 requires current head/base/merge-tree metadata and results from its own ready
 run; a stale or missing result fails closed. Independent SDK/Dojo workflows
-retain their existing path filters and do not become required checks.
+retain their existing path filters and do not become required checks. Ordinary ready pushes
+supersede older ready work. Draft events use a separate cancellation group so
+a delayed draft event cannot cancel current ready work. Already-running ready
+work can continue after conversion to draft until a new ready run supersedes it.
 
 ## Before and after screenshots
 
@@ -59,8 +75,8 @@ recording (GIF or MP4) as well.
 - **Layout.** A two-column table, one row per view:
 
   ```md
-  | Before | After |
-  | --- | --- |
+  | Before         | After         |
+  | -------------- | ------------- |
   | ![before](url) | ![after](url) |
   ```
 

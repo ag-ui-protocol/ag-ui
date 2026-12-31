@@ -20,6 +20,7 @@ on:
     paths:
       - "integrations/**"
       - "apps/dojo/**"
+      - "scripts/local-browser/**"
       - "middlewares/**"
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
@@ -33,6 +34,7 @@ on:
     branches: [main]
     paths:
       - "apps/dojo/**"
+      - "scripts/local-browser/**"
       - "integrations/**"
       - "middlewares/**"
       - "pnpm-lock.yaml"

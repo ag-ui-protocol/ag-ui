@@ -1,3 +1,6 @@
+import { rejectMacBrowser } from "../../../scripts/local-browser/policy.mjs";
+rejectMacBrowser();
+
 import { test as base, Page } from "@playwright/test";
 import { awaitLLMResponseDone } from "./utils/copilot-actions";
 import {
@@ -18,7 +21,12 @@ type ProtocolRecorderMessage =
   | { kind: "stream"; id: string }
   | { kind: "not-a-stream"; id: string }
   | { kind: "chunk"; id: string; text: string }
-  | { kind: "end"; id: string; outcome: "complete" | "aborted" | "failed"; error?: string };
+  | {
+      kind: "end";
+      id: string;
+      outcome: "complete" | "aborted" | "failed";
+      error?: string;
+    };
 
 /**
  * Runs in the page before any of its scripts. Wraps `fetch` so every POST on
@@ -35,11 +43,12 @@ type ProtocolRecorderMessage =
  */
 function installProtocolRecorder(bindingName: string) {
   const original = window.fetch;
-  if (!original || (original as { __aguiRecorder?: boolean }).__aguiRecorder) return;
+  if (!original || (original as { __aguiRecorder?: boolean }).__aguiRecorder)
+    return;
   const send = (message: unknown) => {
-    const binding = (window as unknown as Record<string, (m: unknown) => Promise<void>>)[
-      bindingName
-    ];
+    const binding = (
+      window as unknown as Record<string, (m: unknown) => Promise<void>>
+    )[bindingName];
     void binding?.(message);
   };
   const outcomeOf = (error: unknown) =>
@@ -52,7 +61,11 @@ function installProtocolRecorder(bindingName: string) {
     init?: RequestInit,
   ): Promise<Response> {
     const url =
-      typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
     const method = (
       init?.method ?? (input instanceof Request ? input.method : "GET")
     ).toUpperCase();
@@ -69,19 +82,35 @@ function installProtocolRecorder(bindingName: string) {
     let requestBody: string | null = null;
     if (typeof init?.body === "string") requestBody = init.body;
     else if (input instanceof Request && !init?.body) {
-      requestBody = await input.clone().text().catch(() => null);
+      requestBody = await input
+        .clone()
+        .text()
+        .catch(() => null);
     }
-    send({ kind: "request", id, url: new URL(url, location.href).href, requestBody });
+    send({
+      kind: "request",
+      id,
+      url: new URL(url, location.href).href,
+      requestBody,
+    });
     let response: Response;
     try {
       response = await original.call(this, input, init);
     } catch (error) {
       // No response at all: cancelled or failed before the stream began.
-      send({ kind: "end", id, outcome: outcomeOf(error), error: String(error) });
+      send({
+        kind: "end",
+        id,
+        outcome: outcomeOf(error),
+        error: String(error),
+      });
       throw error;
     }
     const contentType = response.headers.get("content-type") ?? "";
-    if (!contentType.toLowerCase().includes("text/event-stream") || !response.body) {
+    if (
+      !contentType.toLowerCase().includes("text/event-stream") ||
+      !response.body
+    ) {
       send({ kind: "not-a-stream", id });
       return response;
     }
@@ -92,7 +121,12 @@ function installProtocolRecorder(bindingName: string) {
     const end = (outcome: string, error?: unknown) => {
       if (ended) return;
       ended = true;
-      send({ kind: "end", id, outcome, error: error === undefined ? undefined : String(error) });
+      send({
+        kind: "end",
+        id,
+        outcome,
+        error: error === undefined ? undefined : String(error),
+      });
     };
     let downstream!: ReadableStreamDefaultController<Uint8Array>;
     let downstreamOpen = true;
@@ -111,7 +145,11 @@ function installProtocolRecorder(bindingName: string) {
         for (;;) {
           const { done, value } = await upstream.read();
           if (done) break;
-          send({ kind: "chunk", id, text: decoder.decode(value, { stream: true }) });
+          send({
+            kind: "chunk",
+            id,
+            text: decoder.decode(value, { stream: true }),
+          });
           if (downstreamOpen) downstream.enqueue(value);
         }
         end("complete");
@@ -394,7 +432,10 @@ export const test = base.extend({
         }
       },
     );
-    await page.addInitScript(installProtocolRecorder, PROTOCOL_RECORDER_BINDING);
+    await page.addInitScript(
+      installProtocolRecorder,
+      PROTOCOL_RECORDER_BINDING,
+    );
 
     // Log ALL responses from agent backends (including SSE stream starts)
     page.on("response", (response) => {
@@ -465,10 +506,14 @@ export const test = base.extend({
         .catch(() => 0);
       const allowances = new Set(
         testInfo.annotations
-          .filter((annotation) => annotation.type === PROTOCOL_ALLOWANCE_ANNOTATION)
+          .filter(
+            (annotation) => annotation.type === PROTOCOL_ALLOWANCE_ANNOTATION,
+          )
           .map(
             (annotation) =>
-              annotation.description?.split(":")[0] as ProtocolEvidenceAllowance,
+              annotation.description?.split(
+                ":",
+              )[0] as ProtocolEvidenceAllowance,
           ),
       );
       assertProtocolEvidence({
@@ -498,10 +543,7 @@ export const test = base.extend({
         networkErrors,
       );
     }
-    if (
-      testInfo.status !== testInfo.expectedStatus &&
-      agentPosts.length > 0
-    ) {
+    if (testInfo.status !== testInfo.expectedStatus && agentPosts.length > 0) {
       console.log(
         `[Test Cleanup] ${agentPosts.length} agent POST(s) during test:`,
       );

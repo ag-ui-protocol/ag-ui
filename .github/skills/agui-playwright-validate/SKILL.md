@@ -17,16 +17,16 @@ description: >
 
 # Playwright MCP Validation
 
-Technique skill for **manually** validating a live web app or docs site through
-the `playwright` MCP server (configured in this repo's `.mcp.json` as
-`@playwright/mcp@latest`). The agent calls the `browser_*` MCP tools directly —
-**never write or wrap them in scripts.** This captures the validated workflow
-used to verify the docs sidebar icon and dojo pages, including the gotchas an
-agent otherwise rediscovers slowly.
+This repository does not register a browser MCP. Use this manual procedure only
+with a separately provisioned isolated Docker guest that can reach its own
+test services. On Mac, refuse a host MCP or browser, including headless, before
+starting services, reading configuration or connecting a tool. If no suitable
+guest is available, report visual validation as unavailable. See
+[supported fixture and limits](../../../scripts/local-browser/README.md).
 
 ## When to reach for this
 
-Use Playwright-MCP validation for what a unit test *can't* give you:
+Use Playwright-MCP validation for what a unit test _can't_ give you:
 
 - Confirming something actually **renders** (layout, an icon/SVG, a color).
 - Verifying **interactive states** — hover, click, theme toggle, dialogs.
@@ -39,8 +39,7 @@ If a deterministic assertion in code would suffice, write a test instead.
 
 - The app/docs site must be **running**. If you start a dev server, note the
   port and URL; you own stopping it during cleanup.
-- The `playwright` MCP server must be connected (its `browser_*` tools appear in
-  your tool list). On first use it may install a browser — allow time.
+- Confirm that the connected `browser_*` tools run inside the isolated guest before use.
 
 ## Validation loop
 
@@ -49,7 +48,7 @@ Cheap-to-expensive. Stop as soon as you have a confident answer.
 1. **Navigate** — `browser_navigate` to the page URL.
 2. **Snapshot** — `browser_snapshot` returns the **accessibility tree** (text +
    roles + refs). This is token-cheap and the primary assertion surface. Confirm
-   the expected heading/text/landmark is present here *before* screenshotting.
+   the expected heading/text/landmark is present here _before_ screenshotting.
 3. **Console** — `browser_console_messages` and assert **0 errors** (warnings may
    be acceptable; judge by context). Do this on every page you validate.
 4. **Screenshot** — `browser_take_screenshot` only when a human needs to see it,
@@ -71,14 +70,14 @@ string (which differs across themes):
 
 ```js
 () => {
-  const icon = document.querySelector('aside a.active svg');
-  const text = document.querySelector('aside a.active span');
+  const icon = document.querySelector("aside a.active svg");
+  const text = document.querySelector("aside a.active span");
   return {
     icon: getComputedStyle(icon).color,
     text: getComputedStyle(text).color,
     matches: getComputedStyle(icon).color === getComputedStyle(text).color,
   };
-}
+};
 ```
 
 Asserting `icon.color === text.color` survives a theme change; asserting
@@ -90,7 +89,9 @@ Most frameworks toggle a `.dark` (or `data-theme`) class on `<html>`. Toggle it
 and re-check computed styles in both modes:
 
 ```js
-() => { document.documentElement.classList.toggle('dark'); }
+() => {
+  document.documentElement.classList.toggle("dark");
+};
 ```
 
 Prefer clicking the site's real theme switch when one exists (so you exercise the

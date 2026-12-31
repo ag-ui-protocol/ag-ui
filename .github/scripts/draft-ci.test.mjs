@@ -199,6 +199,7 @@ function fixture() {
   };
   const run = {
     id: 10,
+    display_title: "required-checks PR 42 (ready)",
     head_sha: "head",
     head_branch: "feature",
     head_repository: { id: 2 },
@@ -338,6 +339,19 @@ test("older same-SHA ready or draft results cannot replace the current ready val
   f.context.runId = 11;
   f.context.payload.action = "ready_for_review";
   assert.equal((await guard(f)).outputs.ready, "true");
+});
+
+test("late draft runs do not supersede current ready validation", async () => {
+  const f = fixture();
+  f.data.workflow_runs.push({ ...f.data.workflow_runs[0], id: 11, display_title: "required-checks PR 42 (draft)" });
+  f.data.workflow_runs.push({ ...f.data.workflow_runs[0], id: 12, display_title: "required-checks PR 43 (ready)" });
+  f.data.total_count = 3;
+  for (const step of [first, final]) {
+    assert.equal((await guard(f, step)).outputs.ready, "true");
+    f.pr.draft = true;
+    await assert.rejects(guard(f, step));
+    f.pr.draft = false;
+  }
 });
 
 test("absent, truncated or mismatched run metadata cannot authorize a merge", async () => {

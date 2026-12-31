@@ -9,10 +9,23 @@ that change anything visible also need before and after screenshots. Follow
 For requests to add A2UI rendering to AG-UI applications or to scaffold an
 AG-UI + A2UI quickstart, use `skills/ag-ui-a2ui-integration/SKILL.md`.
 
+## Local browser tests
+
+Use `node scripts/local-browser/run.mjs protocol-fixture` from the repository
+root for the self-contained Chromium protocol fixture. Browser tests on Mac must
+run only in isolated Docker containers, including indirect unit-test launches;
+never launch a host browser, even headless, or use a host-browser fallback.
+This applies to MCP, raw CLI and IDE launches, nested tests, UI and report
+viewers, and browser-capable dry runs. Refuse unsupported paths before reading
+credentials or starting tools or services.
+Missing Docker and unsupported suites fail explicitly. Full Dojo matrix lanes
+and native-platform tests are not covered by this fixture command; see
+[suite coverage and limitations](scripts/local-browser/README.md).
+
 ## Drafts and CI
 
-Run applicable tests locally as you work. Avoid using GitHub Actions as an
-iterative development environment. Keep your PR in draft until ready for review.
+Run applicable tests locally as you work. Keep your PR in draft while iterating
+to defer ordinary CI checks.
 Open with `gh pr create --draft` (or `draft=true` in the creation API) and batch
 changes before pushing.
 Drafts defer ordinary TypeScript/Python checks, .NET and community SDK tests,
@@ -28,11 +41,15 @@ pushes. Reopening or editing a ready PR also revalidates it (including base
 retargeting). Returning to draft defers new ordinary PR work. The merge gate
 requires current head/base/merge-tree metadata and results from its own ready
 run; a stale or missing result fails closed. Independent SDK/Dojo workflows
-retain their existing path filters and do not become required checks.
+retain their existing path filters and do not become required checks. Ordinary ready pushes
+supersede older ready work. Draft events use a separate cancellation group so
+a delayed draft event cannot cancel current ready work. Already-running ready
+work can continue after conversion to draft until a new ready run supersedes it.
 
 ## Common Development Commands
 
 ### TypeScript SDK (Main Development)
+
 ```bash
 
 # Install dependencies (using pnpm)
@@ -65,6 +82,7 @@ pnpm build:clean
 ```
 
 ### Python SDK
+
 ```bash
 # Navigate to python-sdk directory
 cd python-sdk
@@ -80,6 +98,7 @@ poetry build
 ```
 
 ### Running Specific Integration Tests
+
 ```bash
 # For TypeScript packages/integrations
 cd packages/<package-name>
@@ -95,16 +114,19 @@ pnpm test -- path/to/test.spec.ts
 AG-UI is an event-based protocol that standardizes agent-user interactions. The codebase is organized as a monorepo with the following structure:
 
 ### Core Protocol Architecture
+
 - **Event-Driven Communication**: All agent-UI communication happens through typed events (BaseEvent and its subtypes)
 - **Transport Agnostic**: Protocol supports SSE, WebSockets, HTTP binary, and custom transports
 - **Observable Pattern**: Uses RxJS Observables for streaming agent responses
 
 ### Key Abstractions
+
 1. **AbstractAgent**: Base class that all agents must implement with a `run(input: RunAgentInput) -> Observable<BaseEvent>` method
 2. **HttpAgent**: Standard HTTP client supporting SSE and binary protocols for connecting to agent endpoints
-3. **Event Types**: Lifecycle events (RUN_STARTED/FINISHED), message events (TEXT_MESSAGE_*), tool events (TOOL_CALL_*), and state management events (STATE_SNAPSHOT/DELTA)
+3. **Event Types**: Lifecycle events (`RUN_STARTED/FINISHED`), message events (`TEXT_MESSAGE_*`), tool events (`TOOL_CALL_*`), and state management events (STATE_SNAPSHOT/DELTA)
 
 ### Repository Structure
+
 - `/sdks/typescript/`: Main TypeScript implementation
   - `/packages/`: Core protocol packages (@ag-ui/core, @ag-ui/client, @ag-ui/encoder, @ag-ui/proto)
 - `/integrations/`: Framework integrations (langgraph, mastra, crew-ai, etc.)
@@ -113,18 +135,22 @@ AG-UI is an event-based protocol that standardizes agent-user interactions. The 
 - `/docs/`: Documentation site content
 
 ### Integration Pattern
+
 Each framework integration follows a similar pattern:
+
 1. Implements the AbstractAgent interface
 2. Translates framework-specific events to AG-UI protocol events
 3. Provides both TypeScript client and Python server implementations
 4. Includes examples demonstrating key AG-UI features (agentic chat, generative UI, human-in-the-loop, etc.)
 
 ### State Management
+
 - Uses STATE_SNAPSHOT for complete state representations
 - Uses STATE_DELTA with JSON Patch (RFC 6902) for efficient incremental updates
 - MESSAGES_SNAPSHOT provides conversation history
 
 ### Multiple Sequential Runs
+
 - AG-UI supports multiple sequential runs in a single event stream
 - Each run must complete (RUN_FINISHED) before a new run can start (RUN_STARTED)
 - Messages accumulate across runs (e.g., messages from run1 + messages from run2)
@@ -132,11 +158,11 @@ Each framework integration follows a similar pattern:
 - Run-specific tracking (active messages, tool calls, steps) resets between runs
 
 ### Development Workflow
+
 - Nx is used for monorepo build orchestration
 - Each package has independent versioning
 - Integration tests demonstrate protocol compliance
 - The AG-UI Dojo app showcases all protocol features with live examples
-
 
 <!-- nx configuration start-->
 <!-- Leave the start & end comments to automatically receive updates. -->

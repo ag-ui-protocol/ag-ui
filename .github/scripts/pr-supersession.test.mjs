@@ -314,3 +314,39 @@ test("required aggregate keeps all dependencies and rejects cancellation instead
     /runs.some\(run => run.id > context.runId\)/,
   );
 });
+
+test("fork preview protects ready work from late drafts, old reruns and other PRs", () => {
+  const file = "publish-commit.yml";
+  const current = context(10);
+  assert.equal(group(file, current), group(file, context(9)));
+  assert.equal(cancel(file, current), true);
+  for (const competing of [
+    context(11, 1, "pull_request", true),
+    context(9, 2),
+    context(11, 1, "pull_request", false, 43),
+    context(11, 1, "push"),
+  ]) {
+    assert.notEqual(group(file, current), group(file, competing));
+  }
+  assert.equal(group(file, context(11, 2, "push")), group(file, context(12, 1, "push")));
+  assert.equal(load(file).permissions.contents, "read");
+  assert.equal(load(file).permissions.actions, undefined);
+});
+
+test("Dojo selects runner changes on pushes and same-head ready events", () => {
+  const events = load("dojo-e2e.yml").on;
+  for (const trigger of [events.push, events.pull_request]) {
+    assert.ok(trigger.paths.includes("scripts/local-browser/**"));
+    assert.ok(trigger.paths.includes("apps/dojo/**"));
+  }
+  assert.ok(events.pull_request.types.includes("ready_for_review"));
+});
+
+test("Dart CI keeps its browser coverage behind the SDK launcher on Linux", () => {
+  const workflow = load("unit-dart-sdk.yml");
+  assert.equal(workflow.jobs.dart["runs-on"], "ubuntu-latest");
+  assert.equal(workflow.jobs.dart.steps.find(step => step.name === "Run bounded SSE browser tests").run, "node tool/test-chrome.mjs");
+  for (const trigger of [workflow.on.push, workflow.on.pull_request]) {
+    assert.ok(trigger.paths.includes("scripts/local-browser/policy.mjs"));
+  }
+});

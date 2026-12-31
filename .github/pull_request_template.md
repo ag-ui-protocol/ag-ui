@@ -1,4 +1,3 @@
-
 <!--
 
 **Please PLEASE reach out to us first before starting any significant work on new or existing features.**
@@ -17,14 +16,19 @@ https://github.com/ag-ui-protocol/ag-ui/blob/main/CONTRIBUTING.md
 
 -->
 
-Run applicable tests locally as you work. Avoid using GitHub Actions as an
-iterative development environment. Keep your PR in draft until ready for review.
+Run applicable tests locally as you work. Keep your PR in draft to avoid running
+the same CI checks on every iteration while preparing it for review.
+Run local browser tests only in isolated Docker containers; see
+[`scripts/local-browser/README.md`](../scripts/local-browser/README.md) for the
+fixture command and unsupported suites. The same boundary applies to browser
+MCP, raw CLI, IDE and nested launches, UI/report viewers, and browser-capable
+dry runs. Never fall back to a host browser.
 
 Open with `gh pr create --draft` (or `draft=true`) and batch changes before
 pushing. Security and policy checks still run; Python previews and non-PR push
-builds remain enabled. Once authorized for review, mark ready: applicable checks
-then run, including on subsequent pushes. Deferred drafts intentionally do not
-pass `required-checks`. See "Drafts and CI" in `AGENTS.md`.
+builds remain enabled. Once authorized for review, mark ready. Applicable checks
+run without another push and on subsequent pushes. Deferred drafts intentionally
+do not pass `required-checks`. See "Drafts and CI" in `AGENTS.md`.
 
 ## PMM review
 
@@ -46,5 +50,5 @@ pass `required-checks`. See "Drafts and CI" in `AGENTS.md`.
      See "Pull requests" in AGENTS.md. Otherwise write: No visual changes. -->
 
 | Before | After |
-| --- | --- |
-|  |  |
+| ------ | ----- |
+|        |       |

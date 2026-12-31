@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "sdks/community/dart/**"
+      - "scripts/local-browser/policy.mjs"
       - "spec/1.0/**"
       - ".github/workflows/unit-dart-sdk.yml"
   pull_request:
@@ -12,6 +13,7 @@ on:
     branches: [main]
     paths:
       - "sdks/community/dart/**"
+      - "scripts/local-browser/policy.mjs"
       - "spec/1.0/**"
       - ".github/workflows/unit-dart-sdk.yml"
 
@@ -122,10 +124,7 @@ jobs:
         run: dart --enable-vm-service=0 run tool/verify_sse_logging.dart
 
       - name: Run bounded SSE browser tests
-        run: >-
-          dart test --platform chrome
-          test/sse/sse_parser_test.dart
-          test/sse/sse_client_stream_test.dart
+        run: node tool/test-chrome.mjs
 
       - name: Test terminal codecs in JavaScript
         run: dart test -p node test/types/token_usage_test.dart test/encoder/batch_redaction_test.dart test/encoder/terminal_combined_codec_test.dart

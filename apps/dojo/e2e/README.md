@@ -2,20 +2,21 @@
 
 This repository houses Playwright-based smoke tests that run on a 6-hour schedule to make sure CopilotKit demo apps remain live and functional.
 
-## 🔧 Local development
+## Local browser testing
 
-```bash
-# Install deps
-npm install
+On Mac, browser tests run only in isolated Docker containers. From the repository
+root:
 
-# Install browsers once
-npx playwright install --with-deps
-
-# Run the full suite
-npm test
+```sh
+node scripts/local-browser/run.mjs protocol-fixture
 ```
 
-Playwright HTML reports are saved to `./playwright-report`.
+This runs the self-contained protocol fixture, not the full Dojo matrix.
+`pnpm test:protocol-fixture` routes to the same container on Mac. Full integration
+E2E, UI/report viewers and trace updates are explicitly unsupported on Mac until
+their guest services are provisioned. No host browser or headless fallback is
+allowed. See [coverage, isolation and limitations](../../../scripts/local-browser/README.md).
+Existing Linux CI commands and reports remain unchanged.
 
 ## ➕ Adding a new smoke test
 
@@ -31,6 +32,9 @@ Playwright HTML reports are saved to `./playwright-report`.
 - Slack alert on failure is baked into the workflow. Just add `SLACK_WEBHOOK_URL` (Incoming Webhook) in repo secrets.
 
 ## Strands event regression tests
+
+The commands below describe the existing Linux/CI service workflow. They are not
+a Mac host-browser alternative to the container policy above.
 
 The Python and TypeScript Strands journeys use `event-trace-test` to capture the
 AG-UI events that reach the browser. Each `.event-trace.ts` file is a checked-in

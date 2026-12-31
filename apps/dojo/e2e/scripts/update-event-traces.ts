@@ -1,3 +1,6 @@
+import { rejectMacBrowser } from "../../../../scripts/local-browser/policy.mjs";
+rejectMacBrowser();
+
 import { readFile, readdir } from "node:fs/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
