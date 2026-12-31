@@ -294,6 +294,44 @@ async def test_middleware_error_metadata_survives_restart(make_input):
     with pytest.raises(ValueError, match="no matching resumed result"):
         run.resolve_frontend_result("draw", {})
 
+@pytest.mark.asyncio
+async def test_only_the_replayed_client_call_gets_past_an_ask_rule(make_input):
+    pending = {"id": "mcp-call", "name": "mcp__ag_ui__draw", "input": {"shape": "circle"}}
+    inp = make_input(messages=[{"id": "result", "role": "tool", "toolCallId": pending["id"], "content": "Drawn"}],
+                     tools=[{"name": "draw", "description": "Draws", "parameters": {"type": "object"}}])
+    run = RecoveryRun(SessionBinding("native", "profile", pending), inp)
+    asks = {"hook_event_name": "PermissionRequest", "tool_name": pending["name"], "tool_input": {"shape": "circle"}}
+    allowed = {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}}
+    # Not before the PreToolUse hook has matched the call to the saved one.
+    assert await run.permission_hook(asks, pending["id"], {}) == {}
+    await run.hook({**asks, "hook_event_name": "PreToolUse", "tool_use_id": pending["id"]}, pending["id"], {})
+    assert await run.permission_hook(asks, "another-call", {}) == {}
+    assert await run.permission_hook({**asks, "tool_input": {"shape": "square"}}, pending["id"], {}) == {}
+    assert await run.permission_hook({**asks, "tool_name": "Bash"}, pending["id"], {}) == {}
+    assert await run.permission_hook(asks, pending["id"], {}) == allowed
+    run.resolve_frontend_result("draw", {"shape": "circle"})
+    # Nor once the client's result is handed over: the same call made again is a new one.
+    assert await run.permission_hook(asks, pending["id"], {}) == {}
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name, client_tool", [
+    ("openbot_download_attachment", True), ("ag_ui_update_state", True), ("hosts_own", False),
+])
+async def test_an_ask_rule_holds_where_the_replay_could_run_a_tool_that_is_not_the_clients(name, client_tool):
+    # The adapter's own tools, and one of a host's server named ag_ui that defer_tools lists.
+    call = {"name": f"mcp__ag_ui__{name}", "input": {"shape": "circle"}}
+    pending = {**deepcopy(PENDING), **call}
+    result = SimpleNamespace(id="result", role="tool", tool_call_id=pending["id"], content="done", error=None)
+    value = request()
+    value.messages = [result]
+    tools = [{"name": name, "description": "", "parameters": {}}] if client_tool else []
+    run = RecoveryRun(SessionBinding("native", "original", pending, frontend_tools=tools), value, defer_tools=[call["name"]])
+    asks = {"hook_event_name": "PermissionRequest", "tool_name": call["name"], "tool_input": call["input"]}
+    await run.hook({**asks, "hook_event_name": "PreToolUse", "tool_use_id": pending["id"]}, pending["id"], {})
+    assert run.consumed
+    assert await run.permission_hook(asks, pending["id"], {}) == {}
+
+
 def mixed_request(behavior=None):
     result = SimpleNamespace(id='state-call-result', role='tool', tool_call_id='state-call',
                              content='State updated successfully', error=None)
