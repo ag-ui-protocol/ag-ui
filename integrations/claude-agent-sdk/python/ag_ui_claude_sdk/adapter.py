@@ -405,6 +405,14 @@ def _denial(reason: str) -> dict:
                                    'permissionDecisionReason': reason}}
 
 
+def _without_updated_input(answer: dict) -> dict:
+    """A hook's answer without its ``updatedInput``."""
+    specific = answer.get('hookSpecificOutput')
+    if not isinstance(specific, dict):
+        return answer
+    return {**answer, 'hookSpecificOutput': {key: value for key, value in specific.items() if key != 'updatedInput'}}
+
+
 def _with_host_answers(output: Any, answers: list) -> Any:
     """The adapter hook's ``output`` with what the host's hooks added beside their decision.
 
@@ -1063,6 +1071,10 @@ class ClaudeAgentAdapter:
                         output = await recovery.hook(hook_input, tool_use_id, context)
                         if recovery.checkpoint_deferred(hook_input.get('session_id'), profile):
                             await self._save_binding(thread_id, recovery.binding)
+                        if recovery.replays(hook_input):
+                            # The client has run this call. Rewriting it again would
+                            # part it from the saved call its result belongs to.
+                            host_answers = [_without_updated_input(answer) for answer in host_answers]
                         return _with_host_answers(output, host_answers)
                 matcher_timeout = self._file_hook_timeout(file_sender) if file_sender else None
                 if matcher_timeout is not None:

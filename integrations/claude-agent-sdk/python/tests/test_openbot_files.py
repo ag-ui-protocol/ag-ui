@@ -1895,6 +1895,25 @@ async def test_an_unreadable_proxy_setting_stays_out_of_results_and_logs(monkeyp
         assert "proxy settings" in told and "HTTPS_PROXY" in told
 
 
+async def test_a_second_error_over_the_proxies_does_not_log_the_first(monkeypatch, workdir, caplog):
+    # The proxies are read again after httpx's first error, which quotes the login; that can fail in another way.
+    def fails():
+        raise ImportError("Using SOCKS proxy, but the 'socksio' package is not installed.")
+
+    for name in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "ftp://s3cret@proxy.example")
+    monkeypatch.setattr(openbot_files, "_proxy_mounts_unbracketed", fails)
+    bare = OpenBotConnection(url="https://openbot.test", token=TOKEN)
+    with caplog.at_level(logging.DEBUG):
+        result = await create_download_tool(bare, RUN, workdir).handler({"attachment_id": "att-1"})
+    assert result["is_error"] is True
+    shown = [logging.Formatter().format(record) for record in caplog.records]
+    assert any("socksio" in text for text in shown)
+    assert not any("s3cret" in text for text in (*shown, result["content"][0]["text"]))
+
+
 async def test_unreadable_proxy_settings_refuse_an_upload_naming_them(monkeypatch, workdir, caplog):
     monkeypatch.setenv("NO_PROXY", "http://[::1")
     (workdir / "a.txt").write_text("hi")

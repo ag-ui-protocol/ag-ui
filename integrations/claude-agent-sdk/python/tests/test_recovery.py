@@ -312,6 +312,22 @@ async def test_only_the_replayed_client_call_gets_past_an_ask_rule(make_input):
     # Nor once the client's result is handed over: the same call made again is a new one.
     assert await run.permission_hook(asks, pending["id"], {}) == {}
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["openbot_download_attachment", "ag_ui_update_state"])
+async def test_an_ask_rule_holds_for_a_client_tool_named_like_one_of_the_adapters_own(name):
+    # The replay could run the adapter's tool of that name, which nobody has approved.
+    call = {"name": f"mcp__ag_ui__{name}", "input": {"shape": "circle"}}
+    pending = {**deepcopy(PENDING), **call}
+    result = SimpleNamespace(id="result", role="tool", tool_call_id=pending["id"], content="done", error=None)
+    value = request()
+    value.messages, value.tools = [result], []
+    run = RecoveryRun(SessionBinding("native", "original", pending), value)
+    asks = {"hook_event_name": "PermissionRequest", "tool_name": call["name"], "tool_input": call["input"]}
+    await run.hook({**asks, "hook_event_name": "PreToolUse", "tool_use_id": pending["id"]}, pending["id"], {})
+    assert run.consumed
+    assert await run.permission_hook(asks, pending["id"], {}) == {}
+
+
 def mixed_request(behavior=None):
     result = SimpleNamespace(id='state-call-result', role='tool', tool_call_id='state-call',
                              content='State updated successfully', error=None)

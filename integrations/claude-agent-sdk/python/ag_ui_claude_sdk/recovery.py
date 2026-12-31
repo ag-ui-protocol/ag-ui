@@ -4,6 +4,8 @@ import logging
 from copy import deepcopy
 from dataclasses import dataclass, asdict, is_dataclass
 from typing import Any, Protocol
+from .config import STATE_MANAGEMENT_TOOL_FULL_NAME
+from .openbot_files import DOWNLOAD_FULL_NAME
 from .utils import build_agui_tool_message
 
 logger = logging.getLogger(__name__)
@@ -217,15 +219,23 @@ class RecoveryRun:
                 output['updatedInput'] = self.decision['updatedInput']
         return {'hookSpecificOutput': output}
 
+    def replays(self, input_data):
+        """Whether this hook call is the replay that hands a client's result to Claude."""
+        pending = self.binding.pending if self.binding else None
+        return bool(self.consumed and self.frontend_result is not None and pending
+                    and input_data.get('tool_use_id') == pending['id'])
+
     async def permission_hook(self, input_data, tool_use_id, context):
         """Let the replay of the deferred client call past an ``ask`` permission rule.
 
         The client has run the call; the replay only hands its result to
         Claude, so there is nothing left to approve. Any other call is left to
-        the CLI.
+        the CLI, and so is one named like a tool of the adapter's own, which
+        the replay could run instead.
         """
         pending = self.binding.pending if self.binding else None
         if (not self.consumed or self.delivered or self.frontend_result is None or not pending
+                or pending['name'] in (DOWNLOAD_FULL_NAME, STATE_MANAGEMENT_TOOL_FULL_NAME)
                 or tool_use_id not in (None, pending['id'])
                 or input_data.get('tool_name') != pending['name'] or input_data.get('tool_input') != pending['input']):
             return {}

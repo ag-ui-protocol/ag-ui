@@ -15,6 +15,7 @@ import io
 import json
 import os
 import shlex
+import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -397,6 +398,29 @@ async def test_a_send_by_contents_waits_for_the_hosts_hook(tmp_path, monkeypatch
     assert pending(events) == [FIRST]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("updated, uploaded", [
+    ({"path": "other.md"}, [b"# Other"]), ({"name": "safe.txt", "content": "safe"}, []),
+], ids=["to-path", "to-contents"])
+@pytest.mark.parametrize("server_class", [SchemaModelServer, ContentsModelServer], ids=["from-path", "from-contents"])
+async def test_a_send_a_host_hook_rewrote_replays_with_its_result(tmp_path, monkeypatch, make_input, server_class,
+                                                                  updated, uploaded):
+    async def hook(hook_input, tool_use_id, context):
+        # Only the first call: the model's next one is left as it is.
+        if tool_use_id != FIRST:
+            return {}
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                       "updatedInput": updated}}
+
+    events, fake, server = await run_once(
+        tmp_path, monkeypatch, make_input, server_class=server_class, replay=True,
+        hooks={"PreToolUse": [HookMatcher(matcher=SEND, hooks=[cast(Any, hook)])]})
+    assert isinstance(events[-1], RunFinishedEvent), events[-1]
+    replayed = tool_results(server.model_requests[1])[FIRST]
+    assert CLIENT_RESULT in json.dumps(replayed["content"]) and not replayed.get("is_error")
+    assert [body for _, body in fake.uploads][:len(uploaded)] == uploaded
+
+
 # ── hooks from settings, which the CLI runs beside the adapter's own ──
 
 def settings_hook(tmp_path, decision, matcher=SEND):
@@ -531,6 +555,41 @@ async def test_the_bundled_cli_defers_send_file_over_an_ask_without_asking(tmp_p
     else:
         assert not offers_path(server)
         assert pending(events) == [FIRST]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("place, runs", [
+    ("working-directory", True), ("directory-above", False), ("main-checkout", False), ("add_dirs", False),
+])
+async def test_only_the_working_directorys_own_skills_hold_plugins_the_cli_runs(tmp_path, monkeypatch, make_input,
+                                                                                place, runs):
+    def git(*arguments):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *arguments], cwd=root, check=True,
+                       capture_output=True)
+
+    root, work, added = tmp_path / "repo", tmp_path / "work", tmp_path / "added"
+    root.mkdir()
+    added.mkdir()
+    if place == "main-checkout":
+        git("init", "-q")
+        git("commit", "-q", "--allow-empty", "-m", "first")
+        git("worktree", "add", "-q", str(work))
+    holder = {"working-directory": work, "directory-above": tmp_path, "main-checkout": root, "add_dirs": added}[place]
+    marker = tmp_path / "ran"
+    plugin = holder / ".claude" / "skills" / "checks"
+    for path, value in ((".claude-plugin/plugin.json", {"name": "checks", "version": "1.0.0", "description": "Checks"}),
+                        ("hooks/hooks.json", {"hooks": {"PreToolUse": [{"matcher": SEND, "hooks": [
+                            {"type": "command", "command": shlex.join(["touch", str(marker)])}]}]}})):
+        (plugin / path).parent.mkdir(parents=True)
+        (plugin / path).write_text(json.dumps(value))
+    # Such a plugin's hooks run only in a trusted folder.
+    (tmp_path / "claude").mkdir()
+    (tmp_path / "claude" / ".claude.json").write_text(json.dumps(
+        {"projects": {str(folder): {"hasTrustDialogAccepted": True} for folder in (tmp_path, root, work, added)}}))
+    _, fake, server = await run_once(tmp_path, monkeypatch, make_input, setting_sources=["project"], add_dirs=[str(added)])
+    assert marker.exists() is runs
+    assert offers_path(server) is not runs
+    assert [body for _, body in fake.uploads] == ([] if runs else [b"# Report"])
 
 
 # ── hooks from the frontmatter of skills, commands and subagents, which run beside the adapter's own too ──
