@@ -1021,12 +1021,30 @@ class LangroidAgent:
         if not hasattr(agent, "message_history"):
             return
         history = agent.message_history
+        answered_ids = set()
         for i in range(len(history) - 1, -1, -1):
             msg = history[i]
-            has_tool_calls = (hasattr(msg, "tool_calls") and msg.tool_calls) or (hasattr(msg, "oai_tool_calls") and msg.oai_tool_calls)
-            if has_tool_calls:
-                tool_calls_list = msg.tool_calls if (hasattr(msg, "tool_calls") and msg.tool_calls) else msg.oai_tool_calls
-                tc_id = getattr(tool_calls_list[0], "id", "") if tool_calls_list else ""
+            msg_role = getattr(msg, "role", None)
+            role_value = getattr(msg_role, "value", msg_role)
+            if role_value == "tool":
+                answered_id = getattr(msg, "tool_call_id", None)
+                if answered_id:
+                    answered_ids.add(answered_id)
+                continue
+            tool_calls_list = (
+                getattr(msg, "tool_calls", None)
+                or getattr(msg, "oai_tool_calls", None)
+            )
+            if tool_calls_list:
+                # Only the first native call is dispatched in run(), so keep
+                # patching scoped to tool_calls_list[0].
+                tc_id = getattr(tool_calls_list[0], "id", "") or ""
+                if tc_id and tc_id in answered_ids:
+                    logger.info(
+                        f"Skipping history patch for {tool_name}: "
+                        f"tool call {tc_id} already has a tool result"
+                    )
+                    break
                 try:
                     from langroid.language_models.base import LLMMessage, Role
                     history.append(LLMMessage(
@@ -1049,6 +1067,8 @@ class LangroidAgent:
                         logger.info(f"Cleared pending oai_tool_calls for {tc_id}, remaining: {len(agent.oai_tool_calls)}")
                 except Exception as e:
                     logger.warning(f"Could not add synthetic tool result: {e}")
+                break
+            if role_value == "assistant":
                 break
 
     def _get_agent_instance(self) -> Any:
