@@ -389,15 +389,35 @@ def test_an_ask_rule_in_the_settings_options_turns_path_off(why_off, workdir):
 
 
 @pytest.mark.parametrize("lock", [
-    OFF, {"allowManagedHooksOnly": True}, {"strictPluginOnlyCustomization": True}, {"allowManagedPermissionRulesOnly": True},
+    OFF, {"allowManagedHooksOnly": True}, {"strictPluginOnlyCustomization": True}, {"allowManagedPermissionRulesOnly": False},
 ])
 def test_managed_locks_leave_ask_rules_counted(why_off, managed, lock):
-    # Under allowManagedPermissionRulesOnly the CLI drops the adapter's allowed_tools entry for send_file too.
     base = write(managed / "managed-settings.json", lock)
     assert why_off() is None
     assert why_off(settings=json.dumps(asks())) == f"the `ask` rule {SEND} in the `settings` option"
     write(base, asks(**lock))
     assert why_off() == f"the `ask` rule {SEND} in {base}"
+
+
+@pytest.mark.parametrize("source", ["file", "drop-in", "cached", "extra-argument"])
+@pytest.mark.parametrize("value, off", [(True, True), ("true", True), (1, True), (False, False), (None, False)])
+def test_managed_rules_only_turns_path_off(why_off, managed, tmp_path, source, value, off):
+    # The CLI drops the adapter's allowed_tools entry for send_file then, so the tool needs approval without any ask rule.
+    lock = {"allowManagedPermissionRulesOnly": value, "permissions": {"allow": [SEND]}, **OFF}
+    extra = {}
+    if source == "extra-argument":
+        extra["extra_args"] = {"managed-settings": json.dumps(lock)}
+        where = "the `managed-settings` extra argument"
+    else:
+        where = write({"file": managed / "managed-settings.json", "drop-in": managed / "managed-settings.d" / "10.json",
+                       "cached": tmp_path / FILES["user"].replace("settings.json", "remote-settings.json")}[source], lock)
+    assert why_off(**extra) == (f"{where}, whose allowManagedPermissionRulesOnly may leave send_file needing approval"
+                                if off else None)
+
+
+def test_managed_rules_only_counts_beside_another_managed_source_that_says_no(why_off, managed):
+    write(managed / "managed-settings.json", {"allowManagedPermissionRulesOnly": False})
+    assert why_off(extra_args={"managed-settings": json.dumps({"allowManagedPermissionRulesOnly": True})})
 
 
 @pytest.mark.parametrize("rule, off", [

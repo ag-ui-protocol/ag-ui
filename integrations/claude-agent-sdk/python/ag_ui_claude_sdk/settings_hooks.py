@@ -20,7 +20,8 @@ a hook or rule before a run starts. It reads what the CLI (checked against
   and subagents given as JSON.
 
 Rules are in the settings only, not in plugins or frontmatter, and turning
-hooks off leaves them in force.
+hooks off leaves them in force. A managed ``allowManagedPermissionRulesOnly``
+counts like an ``ask`` rule.
 
 It errs towards a match: a source that is there but cannot be read or
 understood counts as one, and a missing file is no source.
@@ -149,7 +150,8 @@ def _find(options: Mapping[str, Any], tool_name: str) -> str | None:
     own = [*_file_settings(sources, config, cwd, env), *_option_settings(options, extra, cwd)]
     # Rules apply whatever turns hooks off, and so do moved settings, which may hold rules.
     return (_hook_covering(managed, own, sources, options, extra, env, config, cwd, home, tool_name)
-            or _ask_rule_in([*documents, *own], tool_name) or _moving_in([*documents, *own]))
+            or _ask_rule_in([*documents, *own], tool_name) or _managed_rules_only_in(documents)
+            or _moving_in([*documents, *own]))
 
 
 def _hook_covering(managed: list[list[_Settings]], own: list[_Settings], sources: set, options: Mapping[str, Any],
@@ -387,12 +389,7 @@ def _moving_in(documents: list[_Settings]) -> str | None:
 # ── permission rules ──
 
 def _ask_rule_in(documents: list[_Settings], tool_name: str) -> str | None:
-    """An ``ask`` rule that may apply to ``tool_name``; one beside it that allows the tool does not outrank it.
-
-    ``allowManagedPermissionRulesOnly`` is not read. Under it the CLI drops the
-    other settings' rules, but also the adapter's ``allowed_tools`` entry for
-    the tool, which then needs approval all the same.
-    """
+    """An ``ask`` rule that may apply to ``tool_name``; one beside it that allows the tool does not outrank it."""
     for document in documents:
         permissions = document.values.get("permissions") or {}
         rules = (permissions.get("ask") or []) if isinstance(permissions, dict) else None
@@ -401,6 +398,19 @@ def _ask_rule_in(documents: list[_Settings], tool_name: str) -> str | None:
         for rule in rules:
             if rule_covers(rule, tool_name):
                 return f"the `ask` rule {rule} in {document.where}"
+    return None
+
+
+def _managed_rules_only_in(managed: list[_Settings]) -> str | None:
+    """A managed document that may leave only managed permission rules in force.
+
+    The CLI then drops the adapter's ``allowed_tools`` entry for send_file too,
+    so the tool needs approval without any ``ask`` rule. Whether a managed rule
+    allows it after all is not worked out, nor which managed source prevails.
+    """
+    for document in managed:
+        if document.values.get("allowManagedPermissionRulesOnly") not in (None, False):
+            return f"{document.where}, whose allowManagedPermissionRulesOnly may leave send_file needing approval"
     return None
 
 

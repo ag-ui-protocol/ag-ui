@@ -38,7 +38,7 @@ from .test_openbot_files import (
 FIRST, SECOND = "toolu_01ResumedSendByPath", "toolu_02NewSendByPath"
 CLIENT_RESULT = "Sent report.md to the conversation."
 HOOK = {"hooks": {"PreToolUse": [{"matcher": SEND, "hooks": [{"type": "command", "command": "exit 0"}]}]}}
-HOOK_OR_RULE = "a hook or an `ask` permission rule in this agent's Claude configuration may apply to send_file"
+HOOK_OR_RULE = "a hook or a permission rule in this agent's Claude configuration may apply to send_file"
 
 
 def pending(events):
@@ -719,5 +719,47 @@ async def test_a_send_deferred_under_an_ask_rule_replays_with_its_result(tmp_pat
     replayed = tool_results(server.model_requests[1])[FIRST]
     assert CLIENT_RESULT in json.dumps(replayed["content"]) and not replayed.get("is_error")
     # Claude's next call is deferred like the first, and nothing was uploaded.
+    assert pending(events) == [SECOND]
+    assert fake.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("only", [True, False])
+async def test_managed_rules_only_means_no_upload(tmp_path, monkeypatch, make_input, only):
+    # The CLI drops the adapter's allowed_tools entry then, and the deferral passes over the approval send_file needs.
+    asked: list = []
+
+    async def can_use_tool(name, tool_input, context):
+        from claude_agent_sdk.types import PermissionResultAllow
+        asked.append(name)
+        return PermissionResultAllow()
+
+    managed = json.dumps({"allowManagedPermissionRulesOnly": only})
+    events, fake, server = await run_once(tmp_path, monkeypatch, make_input, can_use_tool=can_use_tool,
+                                          extra_args={"managed-settings": managed})
+    assert asked == []
+    assert pending(events) == [FIRST]
+    assert offers_path(server) is not only
+    assert [body for _, body in fake.uploads] == ([] if only else [b"# Report"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asks_host", [False, True], ids=["nobody-to-ask", "can_use_tool"])
+async def test_a_send_deferred_under_managed_rules_only_replays_with_its_result(tmp_path, monkeypatch, make_input, asks_host):
+    asked: list = []
+
+    async def can_use_tool(name, tool_input, context):
+        from claude_agent_sdk.types import PermissionResultAllow
+        asked.append(name)
+        return PermissionResultAllow()
+
+    extra: dict = {"can_use_tool": can_use_tool} if asks_host else {}
+    events, fake, server = await run_once(tmp_path, monkeypatch, make_input, replay=True, extra_args={
+        "managed-settings": json.dumps({"allowManagedPermissionRulesOnly": True})}, **extra)
+    assert isinstance(events[-1], RunFinishedEvent), events[-1]
+    replayed = tool_results(server.model_requests[1])[FIRST]
+    assert CLIENT_RESULT in json.dumps(replayed["content"]) and not replayed.get("is_error")
+    # Unlike under an ask rule, the adapter's hook allowing the replay is approval enough for the CLI.
+    assert asked == []
     assert pending(events) == [SECOND]
     assert fake.requests == []

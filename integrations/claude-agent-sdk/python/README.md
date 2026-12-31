@@ -358,9 +358,11 @@ warning: once the adapter defers the call, the CLI asks nobody, so a file would 
 approval. Rules are read from the settings listed above (the files `setting_sources` loads, the
 `settings` option and managed settings). The CLI takes none from added directories, plugins or
 frontmatter. An `ask` rule outranks an `allow` rule and `allowed_tools`, and holds in
-`bypassPermissions` mode and with `disableAllHooks`. Under a managed `allowManagedPermissionRulesOnly`
-the CLI drops the rules of other settings, but also the adapter's `allowed_tools` entry for
-`send_file`, so they still count here.
+`bypassPermissions` mode and with `disableAllHooks`.
+
+`allowManagedPermissionRulesOnly` in any managed settings turns `path` off too, unless it is `false`: the
+CLI then drops the adapter's `allowed_tools` entry for `send_file`, which needs approval without any
+`ask` rule. The adapter does not work out whether a managed rule allows `send_file` after all.
 
 These apply to `send_file`: `mcp__ag_ui__send_file`, `mcp__ag_ui`, and any pattern with `*` that
 matches the whole name, such as `mcp__ag_ui__*`, `mcp__*`, `*send_file` or `*`. What a rule has in

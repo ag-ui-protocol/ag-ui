@@ -1467,8 +1467,8 @@ class ClaudeAgentAdapter:
         source = settings_hook_covering(options, SEND_FILE_FULL_NAME)
         if source is not None:
             logger.warning("send_file is offered without `path` in this run, so Claude sends a file's contents: a "
-                           "PreToolUse hook from Claude settings, a skill, a command or a subagent, or an `ask` "
-                           "permission rule, may apply to it, and an upload could not wait for the hook's answer or "
+                           "PreToolUse hook from Claude settings, a skill, a command or a subagent, or a permission "
+                           "rule or policy, may apply to it, and an upload could not wait for the hook's answer or "
                            "for approval. Found in: %s", source)
         return source
 
@@ -1514,7 +1514,7 @@ class ClaudeAgentAdapter:
         if problem:
             return _unsendable_path_reason(problem)
         if settings_hook:
-            return _unsendable_path_reason("a hook or an `ask` permission rule in this agent's Claude configuration may apply to send_file")
+            return _unsendable_path_reason("a hook or a permission rule in this agent's Claude configuration may apply to send_file")
         return _unsendable_path_reason("send_file here takes no path")
 
     def _send_file_wait_seconds(self) -> float:
