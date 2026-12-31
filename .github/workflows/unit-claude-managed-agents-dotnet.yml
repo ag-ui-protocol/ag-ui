@@ -23,6 +23,7 @@ on:
       - ".github/workflows/publish-release.yml"
       - "scripts/release/pack-dotnet-packages.sh"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
     branches: [main]
     paths:
       - "integrations/claude-managed-agents/dotnet/**"
@@ -43,11 +44,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: unit-claude-managed-agents-dotnet-${{ github.ref }}
+  group: unit-claude-managed-agents-dotnet-${{ github.ref }}-${{ github.event_name == 'pull_request' && (github.event.pull_request.draft && 'draft' || 'ready') || 'non-pr' }}
   cancel-in-progress: true
 
 jobs:
   claude-managed-agents-dotnet:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     name: claude-managed-agents-dotnet
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 20

@@ -8,8 +8,9 @@ name: required-checks
 # Instead this workflow decides which areas the PR touches (same path lists as
 # each workflow's push trigger, kept in step by required-checks-areas.test.mjs),
 # calls the matching workflows through workflow_call, and the final
-# `required-checks` job passes only when each called workflow succeeded, or was
-# skipped because the PR did not touch its paths.
+# `required-checks` job passes only for the current ready PR when each selected
+# workflow succeeded. Drafts defer ordinary lint/build/test calls and leave this
+# gate failing; release-policy checks and the classifier still run.
 #
 # A called workflow fails only when a job without continue-on-error fails. The
 # lanes that install the newest upstream release set it, so they show their own
@@ -22,10 +23,11 @@ name: required-checks
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
     branches: [main]
 
 concurrency:
-  group: required-checks-${{ github.event.pull_request.number }}
+  group: required-checks-${{ github.event.pull_request.number }}-${{ github.event.pull_request.draft && 'draft' || 'ready' }}
   cancel-in-progress: true
 
 permissions:
@@ -37,6 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      ready: ${{ steps.ready.outputs.ready }}
       lint: ${{ steps.areas.outputs.lint }}
       typecheck: ${{ steps.areas.outputs.typecheck }}
       unit_typescript: ${{ steps.areas.outputs.unit_typescript }}
@@ -44,6 +47,47 @@ jobs:
       release_scripts: ${{ steps.areas.outputs.release_scripts }}
       lint_release: ${{ steps.areas.outputs.lint_release }}
     steps:
+      - name: Check current PR readiness
+        id: ready
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const event = context.payload.pull_request;
+            if (event?.draft !== false || context.payload.action === 'converted_to_draft') {
+              core.setOutput('ready', 'false');
+              return;
+            }
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo, pull_number: event.number,
+            });
+            if (pr.state !== 'open' || pr.draft !== false ||
+                pr.head.sha !== event.head.sha || pr.head.repo?.id !== event.head.repo?.id ||
+                pr.base.ref !== event.base.ref || pr.base.sha !== event.base.sha ||
+                pr.base.repo?.id !== event.base.repo?.id || pr.merge_commit_sha !== context.sha) {
+              throw new Error('PR readiness, head, base, or merge tree changed; current validation is required.');
+            }
+            // Fork runs can have an empty pull_requests array. Match their head repository
+            // and branch as well as SHA; never accept a result from another PR or workflow.
+            // This read is bounded and fails closed if the current run is absent. It also
+            // rejects an old ready run after draft -> ready on the same commit.
+            const { data } = await github.rest.actions.listWorkflowRuns({
+              ...context.repo, workflow_id: 'required-checks.yml', event: 'pull_request',
+              head_sha: event.head.sha, per_page: 100,
+            });
+            if (!Array.isArray(data.workflow_runs) || !Number.isInteger(data.total_count) ||
+                data.total_count > 100 || data.total_count !== data.workflow_runs.length) {
+              throw new Error('Cannot establish the current required-checks run.');
+            }
+            const runs = data.workflow_runs.filter(run =>
+              run.head_sha === event.head.sha && run.head_branch === event.head.ref &&
+              run.head_repository?.id === event.head.repo?.id &&
+              (run.pull_requests?.length === 0 || run.pull_requests?.some(p => p.number === event.number)));
+            if (!runs.some(run => run.id === context.runId) ||
+                runs.some(run => run.id > context.runId)) {
+              throw new Error('A newer PR event requires its own validation.');
+            }
+            core.setOutput('ready', 'true');
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The default ref is the PR's merge commit (parents: base tip, PR
@@ -130,25 +174,26 @@ jobs:
         run: >-
           node --test .github/scripts/required-checks-areas.test.mjs
           .github/scripts/required-checks-gating.test.mjs
+          .github/scripts/draft-ci.test.mjs
 
   lint:
     needs: changes
-    if: needs.changes.outputs.lint == 'true'
+    if: needs.changes.outputs.ready == 'true' && needs.changes.outputs.lint == 'true'
     uses: ./.github/workflows/lint-typescript.yml
 
   typecheck:
     needs: changes
-    if: needs.changes.outputs.typecheck == 'true'
+    if: needs.changes.outputs.ready == 'true' && needs.changes.outputs.typecheck == 'true'
     uses: ./.github/workflows/typecheck-typescript.yml
 
   unit-typescript:
     needs: changes
-    if: needs.changes.outputs.unit_typescript == 'true'
+    if: needs.changes.outputs.ready == 'true' && needs.changes.outputs.unit_typescript == 'true'
     uses: ./.github/workflows/unit-typescript-sdk.yml
 
   unit-python:
     needs: changes
-    if: needs.changes.outputs.unit_python == 'true'
+    if: needs.changes.outputs.ready == 'true' && needs.changes.outputs.unit_python == 'true'
     uses: ./.github/workflows/unit-python-sdk.yml
 
   test-release-scripts:
@@ -176,15 +221,57 @@ jobs:
       - unit-python
       - test-release-scripts
       - lint-release-workflows
-    # Runs after skipped or failed needs, but not after a cancelled run, which
-    # would otherwise show a false red.
-    if: ${{ !cancelled() }}
+    # Never turn a missing, cancelled, or deferred dependency into success.
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Recheck current PR readiness
+        id: current
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const event = context.payload.pull_request;
+            if (event?.draft !== false || context.payload.action === 'converted_to_draft') {
+              core.setOutput('ready', 'false');
+              return;
+            }
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo, pull_number: event.number,
+            });
+            if (pr.state !== 'open' || pr.draft !== false ||
+                pr.head.sha !== event.head.sha || pr.head.repo?.id !== event.head.repo?.id ||
+                pr.base.ref !== event.base.ref || pr.base.sha !== event.base.sha ||
+                pr.base.repo?.id !== event.base.repo?.id || pr.merge_commit_sha !== context.sha) {
+              throw new Error('PR readiness, head, base, or merge tree changed; current validation is required.');
+            }
+            // Fork runs can have an empty pull_requests array. Match their head repository
+            // and branch as well as SHA; never accept a result from another PR or workflow.
+            // This read is bounded and fails closed if the current run is absent. It also
+            // rejects an old ready run after draft -> ready on the same commit.
+            const { data } = await github.rest.actions.listWorkflowRuns({
+              ...context.repo, workflow_id: 'required-checks.yml', event: 'pull_request',
+              head_sha: event.head.sha, per_page: 100,
+            });
+            if (!Array.isArray(data.workflow_runs) || !Number.isInteger(data.total_count) ||
+                data.total_count > 100 || data.total_count !== data.workflow_runs.length) {
+              throw new Error('Cannot establish the current required-checks run.');
+            }
+            const runs = data.workflow_runs.filter(run =>
+              run.head_sha === event.head.sha && run.head_branch === event.head.ref &&
+              run.head_repository?.id === event.head.repo?.id &&
+              (run.pull_requests?.length === 0 || run.pull_requests?.some(p => p.number === event.number)));
+            if (!runs.some(run => run.id === context.runId) ||
+                runs.some(run => run.id > context.runId)) {
+              throw new Error('A newer PR event requires its own validation.');
+            }
+            core.setOutput('ready', 'true');
+
       - name: Check every selected area passed
         env:
           CHANGES: ${{ needs.changes.result }}
+          READY: ${{ needs.changes.outputs.ready }}
+          CURRENT_READY: ${{ steps.current.outputs.ready }}
           LINT: ${{ needs.lint.result }}
           LINT_WANTED: ${{ needs.changes.outputs.lint }}
           TYPECHECK: ${{ needs.typecheck.result }}
@@ -201,6 +288,10 @@ jobs:
           set -euo pipefail
           if [ "${CHANGES:-}" != "success" ]; then
             echo "::error::changes: ${CHANGES:-}"
+            exit 1
+          fi
+          if [ "${READY:-}" != "true" ] || [ "${CURRENT_READY:-}" != "true" ]; then
+            echo "::error::Draft or stale validation cannot satisfy required-checks. Mark ready when authorized for review."
             exit 1
           fi
           FAIL=0

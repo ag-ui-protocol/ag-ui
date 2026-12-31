@@ -8,6 +8,7 @@ on:
       - "spec/1.0/**"
       - ".github/workflows/unit-dart-sdk.yml"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
     branches: [main]
     paths:
       - "sdks/community/dart/**"
@@ -19,6 +20,7 @@ permissions:
 
 jobs:
   consumer:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     name: Public consumer (Dart ${{ matrix.sdk }})
     runs-on: ubuntu-latest
     strategy:
@@ -45,6 +47,7 @@ jobs:
         run: dart run bin/verify.dart
 
   dart:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: ubuntu-latest
 
     defaults:

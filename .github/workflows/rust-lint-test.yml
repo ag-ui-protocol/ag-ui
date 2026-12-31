@@ -10,6 +10,7 @@ on:
       - "sdks/community/rust/.cargo/**"
       - ".github/workflows/rust-lint-test.yml"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
     branches: [ "main" ]
     paths:
       - "sdks/community/rust/crates/**"
@@ -27,6 +28,7 @@ permissions:
 
 jobs:
   rust:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     strategy:
       fail-fast: false
       matrix:

@@ -7,6 +7,7 @@ on:
       - "integrations/community/genkit/go/**"
       - ".github/workflows/unit-genkit-go.yml"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
     branches: [main]
     paths:
       - "integrations/community/genkit/go/**"
@@ -17,6 +18,7 @@ permissions:
 
 jobs:
   go-genkit:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     name: Go Genkit Integration Tests
     runs-on: ubuntu-latest
 

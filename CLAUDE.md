@@ -9,6 +9,27 @@ that change anything visible also need before and after screenshots. Follow
 For requests to add A2UI rendering to AG-UI applications or to scaffold an
 AG-UI + A2UI quickstart, use `skills/ag-ui-a2ui-integration/SKILL.md`.
 
+## Drafts and CI
+
+Run applicable tests locally as you work. Avoid using GitHub Actions as an
+iterative development environment. Keep your PR in draft until ready for review.
+Open with `gh pr create --draft` (or `draft=true` in the creation API) and batch
+changes before pushing.
+Drafts defer ordinary TypeScript/Python checks, .NET and community SDK tests,
+integration tests, Dojo, and fork npm preview builds. Security scans, policy
+checks, and lightweight merge guards still run. Python preview builds and non-PR push builds still run.
+The `required-checks` gate deliberately fails while deferred; a skipped job is
+not evidence of validation. This is guidance, not a requirement to open every
+PR as a draft, and CI never changes a PR's state.
+
+Mark ready once authorized for review. Only checks applicable to the changed
+paths run, including when marked ready without a new commit and on subsequent
+pushes. Reopening or editing a ready PR also revalidates it (including base
+retargeting). Returning to draft defers new ordinary PR work. The merge gate
+requires current head/base/merge-tree metadata and results from its own ready
+run; a stale or missing result fails closed. Independent SDK/Dojo workflows
+retain their existing path filters and do not become required checks.
+
 ## Common Development Commands
 
 ### TypeScript SDK (Main Development)

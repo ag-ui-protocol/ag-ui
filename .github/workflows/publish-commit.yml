@@ -1,8 +1,11 @@
 name: 🚀 pkg-pr-new
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
 
 concurrency:
-  group: ${{ github.repository }}-${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.repository }}-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && (github.event.pull_request.draft && 'draft' || 'ready') || 'non-pr' }}
   cancel-in-progress: true
 
 # SECURITY: Build and publish are split into separate jobs. The build job
@@ -18,7 +21,7 @@ jobs:
     # commit. The push run publishes the previews; the pull_request run would
     # then fail with a 409 because commit previews are immutable. Run on
     # pull_request only for forks, which get no push run here.
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -55,6 +58,7 @@ jobs:
           retention-days: 1
 
   publish:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     needs: build
     runs-on: ubuntu-latest
     permissions:

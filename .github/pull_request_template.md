@@ -17,6 +17,15 @@ https://github.com/ag-ui-protocol/ag-ui/blob/main/CONTRIBUTING.md
 
 -->
 
+Run applicable tests locally as you work. Avoid using GitHub Actions as an
+iterative development environment. Keep your PR in draft until ready for review.
+
+Open with `gh pr create --draft` (or `draft=true`) and batch changes before
+pushing. Security and policy checks still run; Python previews and non-PR push
+builds remain enabled. Once authorized for review, mark ready: applicable checks
+then run, including on subsequent pushes. Deferred drafts intentionally do not
+pass `required-checks`. See "Drafts and CI" in `AGENTS.md`.
+
 ## PMM review
 
 <!-- Required (the pmm-review check fails without it). Review with a product marketing hat on:

@@ -24,7 +24,7 @@ on:
 concurrency:
   # Literal name, not github.workflow: under workflow_call that is the
   # caller's name, so this would share a group with the other called workflows.
-  group: ${{ github.repository }}-test-release-scripts-${{ github.ref }}
+  group: ${{ github.repository }}-test-release-scripts-${{ github.ref }}-${{ github.event_name == 'pull_request' && (github.event.pull_request.draft && 'draft' || 'ready') || 'non-pr' }}
   cancel-in-progress: true
 
 permissions:

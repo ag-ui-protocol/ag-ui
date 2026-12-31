@@ -7,17 +7,19 @@ on:
       - "sdks/community/swift/**"
       - ".github/workflows/unit-swift-sdk.yml"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
     branches: [main]
     paths:
       - "sdks/community/swift/**"
       - ".github/workflows/unit-swift-sdk.yml"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && (github.event.pull_request.draft && 'draft' || 'ready') || 'non-pr' }}
   cancel-in-progress: true
 
 jobs:
   swift:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     name: Build and Test
     runs-on: macos-latest
 

@@ -9,6 +9,7 @@ on:
       - "scripts/release/release.config.json"
       - "scripts/release/verify-maven-artifacts.py"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
     branches: [main]
     paths:
       - "sdks/community/java/spring/**"
@@ -17,7 +18,7 @@ on:
       - "scripts/release/verify-maven-artifacts.py"
 
 concurrency:
-  group: unit-java-spring-${{ github.ref }}
+  group: unit-java-spring-${{ github.ref }}-${{ github.event_name == 'pull_request' && (github.event.pull_request.draft && 'draft' || 'ready') || 'non-pr' }}
   cancel-in-progress: true
 
 permissions:
@@ -25,6 +26,7 @@ permissions:
 
 jobs:
   java-spring:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     name: Java Spring integration unit tests
     runs-on: ubuntu-latest
 
