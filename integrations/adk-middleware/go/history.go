@@ -24,14 +24,13 @@ type toolCall struct {
 	name string
 	// client reports that the client answers the call.
 	client bool
-	// turn is every call of the same model turn that the client answers.
-	turn []string
 }
 
 // sessionIndex is what an ADK session says about the AG-UI thread.
 type sessionIndex struct {
 	messages      map[string]bool // AG-UI message IDs already stored
 	calls         map[string]toolCall
+	clientCalls   []string        // IDs of the calls that the client answers
 	answered      map[string]bool // IDs of calls that have a result
 	confirmations []*genai.FunctionCall
 }
@@ -67,10 +66,10 @@ func (idx *sessionIndex) add(event *session.Event) {
 			if call.Name == toolconfirmation.FunctionCallName {
 				idx.confirmations = append(idx.confirmations, call)
 			} else {
-				idx.calls[call.ID] = toolCall{
-					name:   call.Name,
-					client: slices.Contains(event.LongRunningToolIDs, call.ID),
-					turn:   event.LongRunningToolIDs,
+				client := slices.Contains(event.LongRunningToolIDs, call.ID)
+				idx.calls[call.ID] = toolCall{name: call.Name, client: client}
+				if client {
+					idx.clientCalls = append(idx.clientCalls, call.ID)
 				}
 			}
 		}
@@ -103,15 +102,13 @@ func (idx *sessionIndex) pendingConfirmations() []*genai.FunctionCall {
 	return pending
 }
 
-// unanswered returns the client's calls that still lack a result in the turns
-// that the calls with the given IDs belong to.
-func (idx *sessionIndex) unanswered(callIDs []string) []string {
+// openCalls returns the client's calls that still lack a result. The model must
+// not be called before they have one, because it would see an incomplete turn.
+func (idx *sessionIndex) openCalls() []string {
 	var open []string
-	for _, id := range callIDs {
-		for _, sibling := range idx.calls[id].turn {
-			if !idx.answered[sibling] && !slices.Contains(open, sibling) {
-				open = append(open, sibling)
-			}
+	for _, id := range idx.clientCalls {
+		if !idx.answered[id] && !slices.Contains(open, id) {
+			open = append(open, id)
 		}
 	}
 	return open
@@ -148,18 +145,9 @@ func (p *planner) plan() (*plan, error) {
 		return nil, err
 	}
 
-	var answeredCalls []string
-	onlyToolResults := true
-	for _, event := range fresh {
-		if event.Author != genai.RoleUser || event.Content.Parts[0].FunctionResponse == nil {
-			onlyToolResults = false
-			answeredCalls = nil
-			continue
-		}
-		for _, part := range event.Content.Parts {
-			answeredCalls = append(answeredCalls, part.FunctionResponse.ID)
-		}
-	}
+	onlyToolResults := !slices.ContainsFunc(fresh, func(event *session.Event) bool {
+		return event.Content.Parts[0].FunctionResponse == nil
+	})
 
 	if len(p.input.Resume) > 0 {
 		if !onlyToolResults {
@@ -182,10 +170,11 @@ func (p *planner) plan() (*plan, error) {
 	if last.Author != genai.RoleUser {
 		return nil, errorf(CodeInvalidInput, "the last new message must be a user or tool message")
 	}
-	if last.Content.Parts[0].FunctionResponse != nil {
-		if open := p.idx.unanswered(answeredCalls); len(open) > 0 {
-			return &plan{store: fresh, pendingCalls: open}, nil
+	if open := p.idx.openCalls(); len(open) > 0 {
+		if !onlyToolResults {
+			return nil, pendingCallsError(open)
 		}
+		return &plan{store: fresh, pendingCalls: open}, nil
 	}
 	return &plan{
 		store:      fresh[:len(fresh)-1],
@@ -199,18 +188,15 @@ func (p *planner) resume(toolResults []*session.Event, pending []*genai.Function
 	if err != nil {
 		return nil, err
 	}
-	// The confirmed tool runs before the model is called again, so the turn
-	// has to be complete by then.
-	var confirmed []string
-	for _, call := range pending {
-		if original, err := toolconfirmation.OriginalCallFrom(call); err == nil {
-			confirmed = append(confirmed, original.ID)
-		}
-	}
-	if open := p.idx.unanswered(confirmed); len(open) > 0 {
-		return nil, errorf(CodePendingToolCalls, "tool calls %s need a result before the resume", strings.Join(open, ", "))
+	if open := p.idx.openCalls(); len(open) > 0 {
+		return nil, pendingCallsError(open)
 	}
 	return &plan{store: toolResults, content: &genai.Content{Role: genai.RoleUser, Parts: parts}}, nil
+}
+
+func pendingCallsError(open []string) error {
+	return errorf(CodePendingToolCalls, "send a tool message for %s first; it may carry an error",
+		strings.Join(open, ", "))
 }
 
 // newEvents converts the messages that the session has not seen. Consecutive
@@ -220,7 +206,7 @@ func (p *planner) newEvents() ([]*session.Event, error) {
 	var toolResults *session.Event
 	for i := range p.input.Messages {
 		message := &p.input.Messages[i]
-		event, err := p.newEvent(message)
+		event, err := p.newEvent(message, p.input.Messages[i+1:])
 		if err != nil {
 			return nil, err
 		}
@@ -246,7 +232,8 @@ func (p *planner) newEvents() ([]*session.Event, error) {
 }
 
 // newEvent converts one message, or returns nil if there is nothing to store.
-func (p *planner) newEvent(message *types.Message) (*session.Event, error) {
+// later is the rest of the conversation.
+func (p *planner) newEvent(message *types.Message, later []types.Message) (*session.Event, error) {
 	var parts []*genai.Part
 	var err error
 	author, role := genai.RoleUser, genai.RoleUser
@@ -275,7 +262,7 @@ func (p *planner) newEvent(message *types.Message) (*session.Event, error) {
 			}
 		}
 		author, role = p.author(message.Name), genai.RoleModel
-		parts, clientCalls, err = assistantParts(message)
+		parts, clientCalls, err = assistantParts(message, later)
 		if err == nil && len(parts) == 0 {
 			return nil, nil
 		}
@@ -315,13 +302,21 @@ func (p *planner) author(name string) string {
 	return p.root.Name()
 }
 
-func assistantParts(message *types.Message) (parts []*genai.Part, callIDs []string, err error) {
+// assistantParts converts an assistant message that the session does not know.
+// It leaves out calls that got no result before the user went on. The session
+// that waited for them is gone, so nothing would ever answer them.
+func assistantParts(message *types.Message, later []types.Message) (parts []*genai.Part, callIDs []string, err error) {
+	wentOn := slices.ContainsFunc(later, func(m types.Message) bool { return m.Role == types.RoleUser })
+
 	if text, _ := message.ContentString(); text != "" {
 		parts = append(parts, genai.NewPartFromText(text))
 	}
 	for _, call := range message.ToolCalls {
 		if strings.HasPrefix(call.Function.Name, reservedPrefix) {
 			return nil, nil, errorf(CodeInvalidInput, "tool name %q is reserved", call.Function.Name)
+		}
+		if wentOn && !slices.ContainsFunc(later, func(m types.Message) bool { return m.ToolCallID == call.ID }) {
+			continue
 		}
 		args := map[string]any{}
 		if call.Function.Arguments != "" {

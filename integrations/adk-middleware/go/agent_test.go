@@ -170,6 +170,67 @@ func TestSeveralClientToolsWaitForAllResults(t *testing.T) {
 	})
 }
 
+func TestNewMessageWaitsForClientTools(t *testing.T) {
+	m := &scriptedModel{steps: []step{
+		responses(final(call("c1", "theme", nil), call("c2", "sound", nil))),
+		says("Done."),
+	}}
+	c := newClient(t, newTestAgent(t, m, session.InMemoryService()))
+	c.tools = clientTools("theme", "sound")
+	c.user("go").run()
+
+	// Neither without a result nor with only one of them.
+	answered := slices.Clone(c.messages)
+	c.user("never mind").run().wantError(CodePendingToolCalls)
+	c.messages = answered
+	c.toolResult("c1", "ok", "").run().want("RUN_FINISHED success c2")
+	answered = slices.Clone(c.messages)
+	refused := c.user("never mind").run().wantError(CodePendingToolCalls)
+	if !strings.Contains(refused.Message, "c2") || strings.Contains(refused.Message, "c1") {
+		t.Errorf("message = %q", refused.Message)
+	}
+	if m.calls() != 1 {
+		t.Fatal("the model was called with an incomplete turn")
+	}
+
+	// The refused message was not stored, and the missing result continues the turn.
+	c.messages = answered
+	c.toolResult("c2", "", "skipped").run().want(
+		"TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT Done.", "TEXT_MESSAGE_END", "RUN_FINISHED success")
+	equal(t, "model request", m.contents(1), []string{
+		"user: go", "model call c1 theme", "model call c2 sound",
+		`user result c1 {"result":"ok"}`, `user result c2 {"error":"skipped"}`,
+	})
+}
+
+func TestNewMessageTogetherWithTheMissingResult(t *testing.T) {
+	m := &scriptedModel{steps: []step{responses(final(call("c1", "theme", nil))), says("Done.")}}
+	c := newClient(t, newTestAgent(t, m, session.InMemoryService()))
+	c.tools = clientTools("theme")
+	c.user("go").run()
+	c.toolResult("c1", "ok", "").user("and now?").run().want(
+		"TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT Done.", "TEXT_MESSAGE_END", "RUN_FINISHED success")
+	equal(t, "model request", m.contents(1), []string{
+		"user: go", "model call c1 theme", `user result c1 {"result":"ok"}`, "user: and now?",
+	})
+}
+
+// The session is gone, and with it whatever waited for the call.
+func TestRestoredHistoryDropsAbandonedCalls(t *testing.T) {
+	m := &scriptedModel{steps: []step{
+		responses(final(text("Let me."), call("c1", "theme", nil), call("c2", "sound", nil))), says("Hi."),
+	}}
+	c := newClient(t, newTestAgent(t, m, session.InMemoryService()))
+	c.tools = clientTools("theme", "sound")
+	c.user("go").run()
+	c.toolResult("c1", "ok", "").user("hello?")
+	c.agent = newTestAgent(t, m, session.InMemoryService())
+	c.run().want("TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT Hi.", "TEXT_MESSAGE_END", "RUN_FINISHED success")
+	equal(t, "model request", m.contents(1), []string{
+		"user: go", "model: Let me.", "model call c1 theme", `user result c1 {"result":"ok"}`, "user: hello?",
+	})
+}
+
 func TestSeveralClientToolResultsInOneRun(t *testing.T) {
 	m := &scriptedModel{steps: []step{
 		responses(final(call("c1", "theme", nil), call("c2", "sound", nil))),
@@ -273,7 +334,7 @@ func TestInvalidInput(t *testing.T) {
 		"state is a list":    {Messages: []types.Message{user}, State: []any{1}},
 		"unnamed tool":       {Messages: []types.Message{user}, Tools: []types.Tool{{}}},
 		"bad base64":         {Messages: []types.Message{{ID: "u1", Role: types.RoleUser, Content: []types.InputContent{{Type: "image", Source: &types.InputContentSource{Type: "data", Value: "%"}}}}}},
-		"bad tool arguments": {Messages: []types.Message{{ID: "a1", Role: types.RoleAssistant, ToolCalls: []types.ToolCall{{ID: "c1", Function: types.FunctionCall{Name: "x", Arguments: "[]"}}}}, user}},
+		"bad tool arguments": {Messages: []types.Message{{ID: "a1", Role: types.RoleAssistant, ToolCalls: []types.ToolCall{{ID: "c1", Function: types.FunctionCall{Name: "x", Arguments: "[]"}}}}, {ID: "t1", Role: types.RoleTool, ToolCallID: "c1", Content: "ok"}, user}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := &scriptedModel{}

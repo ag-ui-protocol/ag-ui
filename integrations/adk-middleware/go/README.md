@@ -85,7 +85,7 @@ A thread runs one request at a time. A second one gets `RUN_ERROR` with the code
 
 Add `ClientToolset()` to each agent that may call the frontend's tools. A call ends the run, the client executes the tool, and its tool message continues the conversation. A `ToolMessage` with `error` set reaches the model as a failure.
 
-If the model calls several frontend tools at once, the agent waits until all of them have a result.
+The agent waits until every call has a result. Until then, a new user message gets `RUN_ERROR` with the code `PENDING_TOOL_CALLS` and is not stored. If the user moves on without answering, send a tool message with `error` set for the open calls, together with the new message.
 
 ### Tool approvals
 
