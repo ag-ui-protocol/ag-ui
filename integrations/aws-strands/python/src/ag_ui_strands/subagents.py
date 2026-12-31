@@ -37,6 +37,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import (
     Any,
+    AsyncGenerator,
     AsyncIterator,
     Callable,
     Dict,
@@ -230,7 +231,7 @@ class SubagentRuns:
         *,
         description: Optional[str] = None,
         parent_run_id: Optional[str] = None,
-    ) -> AsyncIterator[Any]:
+    ) -> AsyncGenerator[Any, None]:
         """Translate one inner-agent payload under the configured visibility."""
         if self.visibility == "hidden":
             return
