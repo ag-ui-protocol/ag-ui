@@ -1717,10 +1717,11 @@ export class LangGraphAgent extends AbstractAgent {
       }
       if (detached()) return finish();
 
-      // A cancel can be accepted while the run is already ending, so an end
-      // event that reports success wins over it.
-      const cancelAcceptedWithoutEnd =
-        !ended &&
+      // A cancel can be accepted while the run is already ending. An end
+      // event that reports success wins over it. An end event with no status
+      // does not: null or {} leaves endStatus unset, so the accepted cancel
+      // is reconciled the same way as a stream that never sent end.
+      const cancelAccepted =
         !stoppedByServer &&
         this.cancelRequested &&
         this.cancelSent &&
@@ -1728,18 +1729,20 @@ export class LangGraphAgent extends AbstractAgent {
       const serverRunId =
         streamRunId || (run.serverRunIdKnown ? run.id : undefined);
       let reconciledStatus: string | undefined;
-      let stopped = stoppedByServer || cancelAcceptedWithoutEnd;
+      let stopped = stoppedByServer || cancelAccepted;
       if (
-        cancelAcceptedWithoutEnd &&
+        cancelAccepted &&
+        endStatus === undefined &&
         serverRunId &&
         typeof this.client.runs.get === "function"
       ) {
-        // A late cancel request returns HTTP 204 even if the server already
-        // finished the run successfully; without an explicit end event,
-        // reconcile the specific run's status before reporting cancellation.
+        // A late cancel request returns HTTP 204 even when the server already
+        // finished the run. Reconcile that run's status before reporting
+        // cancellation. A failed lookup keeps the accepted cancel.
         try {
-          reconciledStatus = (await this.client.runs.get(threadId, serverRunId))
-            .status;
+          reconciledStatus = (
+            await this.client.runs.get(threadId, serverRunId)
+          ).status;
         } catch {
           // If status lookup fails, keep stopped = true (cancel was accepted).
         }
@@ -1750,8 +1753,13 @@ export class LangGraphAgent extends AbstractAgent {
       }
       // Unless the run stopped or reported its end, text, a tool call or
       // reasoning still open means the stream ended before the run did.
-      // RUN_FINISHED would report that run as a success.
-      let truncated = !stopped && !ended && this.hasOpenSpans();
+      // RUN_FINISHED would report that run as a success. A lookup that
+      // confirmed success is not that case: those spans are closed below.
+      let truncated =
+        reconciledStatus !== "success" &&
+        !stopped &&
+        !ended &&
+        this.hasOpenSpans();
       let finalState: ThreadState<State> | undefined;
       if (!ended && !stopped && !truncated && this.receivedWholeMessage) {
         // A checkpoint can predate this run (exit durability) or still show

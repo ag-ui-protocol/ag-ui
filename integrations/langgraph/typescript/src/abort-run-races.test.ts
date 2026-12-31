@@ -115,9 +115,12 @@ function cancelSpy() {
  * unmocked it throws, the agent reports the run as failed, and a test that
  * swallows run errors then asserts against a run that never really happened.
  */
-function createAgent(cancel: ReturnType<typeof cancelSpy>) {
+function createAgent(
+  cancel: ReturnType<typeof cancelSpy>,
+  get?: (threadId: string, runId: string) => Promise<{ status?: string }>,
+) {
   const client = {
-    runs: { cancel },
+    runs: { cancel, ...(get ? { get } : {}) },
     threads: { getState: vi.fn(async () => threadState()) },
   };
   const agent = new LangGraphAgent({
@@ -833,6 +836,127 @@ describe("the run stream's end event", () => {
     expect(getRun).toHaveBeenCalledWith(THREAD_ID, SERVER_RUN_ID);
     expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
     expect(events.at(-1)).toHaveProperty("outcome", { type: "cancelled" });
+    expectSettled(agent);
+  });
+
+  it("closes an open message and finishes normally when a mid-message stop is reconciled as success", async () => {
+    const cancel = cancelSpy();
+    const getRun = vi.fn(async () => ({ status: "success" }));
+    const agent = createAgent(cancel, getRun);
+    async function* chunks() {
+      yield modelChunk({ content: "Hel" });
+      agent.abortRun();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      yield modelChunk({ content: "lo" });
+    }
+    useStream(agent, chunks);
+
+    const events = await run(agent);
+
+    expect(cancel.accepted).toEqual([SERVER_RUN_ID]);
+    expect(getRun).toHaveBeenCalledWith(THREAD_ID, SERVER_RUN_ID);
+    const types = events.map((event) => event.type);
+    expect(types).toContain(EventType.TEXT_MESSAGE_END);
+    expect(types.indexOf(EventType.TEXT_MESSAGE_END)).toBeLessThan(
+      types.lastIndexOf(EventType.RUN_FINISHED),
+    );
+    expect(types).not.toContain(EventType.RUN_ERROR);
+    expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+    expect(events.at(-1)).not.toHaveProperty("outcome");
+    expectSettled(agent);
+  });
+
+  it("looks up the run when an accepted cancel is followed by an end event with no status", async () => {
+    const endings: Record<string, string> = {};
+    for (const [label, data] of [
+      ["null", null],
+      ["an empty object", {}],
+    ] as const) {
+      const cancel = cancelSpy();
+      const getRun = vi.fn(async () => ({ status: "interrupted" }));
+      const agent = createAgent(cancel, getRun);
+      async function* chunks() {
+        yield modelChunk({ content: "Hel" });
+        yield modelEnd();
+        agent.abortRun();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        yield { event: "end", data } as never;
+      }
+      useStream(agent, chunks);
+
+      const last = (await run(agent)).at(-1) as {
+        type: string;
+        outcome?: { type?: string };
+      };
+      endings[label] = [last.type, last.outcome?.type]
+        .filter(Boolean)
+        .join(" ");
+      expect(getRun).toHaveBeenCalledTimes(1);
+      expect(getRun).toHaveBeenCalledWith(THREAD_ID, SERVER_RUN_ID);
+      expectSettled(agent);
+    }
+
+    expect(endings).toEqual({
+      null: "RUN_FINISHED cancelled",
+      "an empty object": "RUN_FINISHED cancelled",
+    });
+  });
+
+  it("keeps outcome cancelled when the late cancel status lookup rejects", async () => {
+    const cancel = cancelSpy();
+    const getRun = vi.fn(async () => {
+      throw new Error("Status unavailable");
+    });
+    const agent = createAgent(cancel, getRun);
+    async function* chunks() {
+      yield modelChunk({ content: "Hel" });
+      yield modelEnd();
+      agent.abortRun();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    useStream(agent, chunks);
+
+    const events = await run(agent);
+
+    expect(getRun).toHaveBeenCalledWith(THREAD_ID, SERVER_RUN_ID);
+    expect(events.at(-1)).toMatchObject({
+      type: EventType.RUN_FINISHED,
+      outcome: { type: "cancelled" },
+    });
+    expect(events.map((event) => event.type)).not.toContain(
+      EventType.RUN_ERROR,
+    );
+    expectSettled(agent);
+  });
+
+  it("stops a run detached while the late cancel status lookup is in flight", async () => {
+    const cancel = cancelSpy();
+    let deliverStatus: (value: { status: string }) => void = () => {};
+    const getRun = vi.fn(
+      () =>
+        new Promise<{ status: string }>((resolve) => {
+          deliverStatus = resolve;
+        }),
+    );
+    const agent = createAgent(cancel, getRun);
+    async function* chunks() {
+      yield modelChunk({ content: "Hel" });
+      yield modelEnd();
+      agent.abortRun();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    useStream(agent, chunks);
+
+    const pending = agent.runAgent({ runId: CLIENT_RUN_ID });
+    await vi.waitFor(() => {
+      expect(getRun).toHaveBeenCalledWith(THREAD_ID, SERVER_RUN_ID);
+    });
+    const detach = agent.detachActiveRun();
+    deliverStatus({ status: "success" });
+    await Promise.all([detach, pending]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(agent.client.threads.getState).not.toHaveBeenCalled();
     expectSettled(agent);
   });
 
