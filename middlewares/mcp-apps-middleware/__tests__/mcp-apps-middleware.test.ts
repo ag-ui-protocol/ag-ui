@@ -1,6 +1,11 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { EventType, BaseEvent, PROTOCOL_VERSION } from "@ag-ui/client";
+import {
+  EventType,
+  BaseEvent,
+  PROTOCOL_VERSION,
+  RunAgentInput,
+} from "@ag-ui/client";
 import { SequenceAgent, createIssuingAgent, toolTurn } from "./sequence-agent";
 import {
   MCPAppsMiddleware,
@@ -1304,6 +1309,155 @@ describe("MCPAppsMiddleware", () => {
       await new Promise((resolve) => setTimeout(resolve, 200));
 
       expect(eventCount).toBe(2);
+    });
+  });
+
+  // =============================================================================
+  // RUN_FINISHED pendingToolCallIds after MCP results
+  // =============================================================================
+  describe("RUN_FINISHED pending calls after MCP results", () => {
+    const httpServerConfig: MCPClientConfig = {
+      type: "http",
+      url: "http://localhost:3000",
+    };
+
+    type SuccessOutcome = { type: "success"; pendingToolCallIds?: string[] };
+
+    /** Issue an MCP call followed by two frontend calls in one turn. */
+    const mixedTurn = (
+      input: RunAgentInput,
+      outcome?: SuccessOutcome,
+      result?: unknown,
+    ): BaseEvent[] => {
+      const events = [
+        ...toolTurn(input, "create_view", "c1", '{"from":"stream"}').slice(
+          0,
+          -1,
+        ),
+        ...toolTurn(input, "ask_user", "f1").slice(1, -1),
+        ...toolTurn(input, "ask_user", "f2").slice(1),
+      ];
+      events[events.length - 1] = {
+        ...createRunFinishedEvent(input.runId, input.threadId, result),
+        ...(outcome === undefined ? {} : { outcome }),
+      };
+      return events;
+    };
+
+    it("removes MCP calls answered by middleware from an explicit pending list", async () => {
+      mockListTools.mockResolvedValue({
+        tools: [createMCPToolWithUI("create_view", "ui://diagram")],
+      });
+      mockCallTool.mockResolvedValue(
+        createMCPToolCallResult([{ type: "text", text: "done" }]),
+      );
+      const agent = new SequenceAgent((input) =>
+        mixedTurn(
+          input,
+          { type: "success", pendingToolCallIds: ["f1", "c1", "f2"] },
+          { ok: true },
+        ),
+      );
+
+      const events = await collectEvents(
+        new MCPAppsMiddleware({ mcpServers: [httpServerConfig] }).run(
+          createRunAgentInput(),
+          agent,
+        ),
+      );
+
+      expect(mockCallTool).toHaveBeenCalledTimes(1);
+      expect(events.at(-1)).toMatchObject({
+        type: EventType.RUN_FINISHED,
+        result: { ok: true },
+        outcome: { type: "success", pendingToolCallIds: ["f1", "f2"] },
+      });
+    });
+
+    it.each([
+      ["an error result", { isError: true }],
+      ["a thrown error", new Error("mcp failed")],
+    ])(
+      "removes MCP calls answered with %s from an explicit pending list",
+      async (_name, failure) => {
+        mockListTools.mockResolvedValue({
+          tools: [createMCPToolWithUI("create_view", "ui://diagram")],
+        });
+        if (failure instanceof Error) {
+          mockCallTool.mockRejectedValueOnce(failure);
+        } else {
+          mockCallTool.mockResolvedValueOnce({
+            content: [{ type: "text", text: "failed" }],
+            ...failure,
+          });
+        }
+        const agent = new SequenceAgent((input) =>
+          mixedTurn(input, {
+            type: "success",
+            pendingToolCallIds: ["c1", "f1", "f2"],
+          }),
+        );
+
+        const events = await collectEvents(
+          new MCPAppsMiddleware({ mcpServers: [httpServerConfig] }).run(
+            createRunAgentInput(),
+            agent,
+          ),
+        );
+
+        expect(events.at(-1)).toMatchObject({
+          type: EventType.RUN_FINISHED,
+          outcome: { type: "success", pendingToolCallIds: ["f1", "f2"] },
+        });
+      },
+    );
+
+    it("leaves an absent pending list absent and derives the remaining calls", async () => {
+      mockListTools.mockResolvedValue({
+        tools: [createMCPToolWithUI("create_view", "ui://diagram")],
+      });
+      mockCallTool.mockResolvedValue(
+        createMCPToolCallResult([{ type: "text", text: "done" }]),
+      );
+      const agent = new SequenceAgent((input) => mixedTurn(input));
+      agent.use(new MCPAppsMiddleware({ mcpServers: [httpServerConfig] }));
+      const onRunFinishedEvent = vi.fn();
+
+      await agent.runAgent({}, { onRunFinishedEvent });
+
+      expect(onRunFinishedEvent).toHaveBeenCalledTimes(1);
+      expect(onRunFinishedEvent.mock.calls[0][0].pendingToolCallIds).toEqual([
+        "f1",
+        "f2",
+      ]);
+      expect(agent.messages).not.toContainEqual(
+        expect.objectContaining({ role: "tool", toolCallId: "f1" }),
+      );
+    });
+
+    it("reports only the remaining frontend calls to the subscriber", async () => {
+      mockListTools.mockResolvedValue({
+        tools: [createMCPToolWithUI("create_view", "ui://diagram")],
+      });
+      mockCallTool.mockResolvedValue(
+        createMCPToolCallResult([{ type: "text", text: "done" }]),
+      );
+      const agent = new SequenceAgent((input) =>
+        mixedTurn(input, {
+          type: "success",
+          pendingToolCallIds: ["c1", "f1", "f2"],
+        }),
+      );
+      agent.use(new MCPAppsMiddleware({ mcpServers: [httpServerConfig] }));
+      const onRunFinishedEvent = vi.fn();
+
+      await agent.runAgent({}, { onRunFinishedEvent });
+
+      expect(onRunFinishedEvent).toHaveBeenCalledTimes(1);
+      expect(onRunFinishedEvent.mock.calls[0][0].pendingToolCallIds).toEqual([
+        "f1",
+        "f2",
+      ]);
     });
   });
 
