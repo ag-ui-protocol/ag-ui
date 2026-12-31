@@ -23,8 +23,20 @@ interface HttpAgentConfig extends AgentConfig {
   headers?: Record<string, string> // Optional HTTP headers
   fetch?: (url: string, init: RequestInit) => Promise<Response> // Optional fetch
   fetchHonorsManualRedirect?: boolean // Set only for a fetch that does not follow redirects
+  idleTimeoutMs?: number // Optional idle timeout in milliseconds
 }
 ```
+
+`idleTimeoutMs` is opt-in. When set, it must be a positive number of at most
+2147483647 ms (about 24.8 days, the maximum 32-bit signed integer delay accepted
+by Node timers; larger values throw an `AGUIError`). The agent aborts the
+request if response headers do not arrive within that many milliseconds, or if
+no bytes arrive on the response body for that long. The timer resets on every
+body chunk, including SSE comment keepalives (`: ping`). The run then fails with
+`HttpAgentIdleTimeoutError` (`code: "IDLE_TIMEOUT"`). Unset, the stream waits
+indefinitely, matching previous behavior. A caller `abortRun()` during a stall
+is still reported as a user abort, not a timeout. While `idleTimeoutMs` is set,
+detaching the run or unsubscribing early also aborts the request.
 
 `HttpAgent` does not follow redirects: a redirect response fails the run, so set
 `url` to the endpoint's final URL (for example, with the trailing slash or the
@@ -77,6 +89,7 @@ const agent = new HttpAgent({
   headers: {
     Authorization: "Bearer your-api-key",
   },
+  idleTimeoutMs: 30_000,
 })
 ```
 
@@ -165,4 +178,6 @@ run(input: RunAgentInput): RunAgent
 
 - `url`: The endpoint URL for the agent service
 - `headers`: HTTP headers to include with requests
+- `idleTimeoutMs`: Optional idle timeout in milliseconds (positive, at most
+  2147483647 ms, about 24.8 days). Unset means no timeout.
 - `abortController`: AbortController instance for request cancellation
