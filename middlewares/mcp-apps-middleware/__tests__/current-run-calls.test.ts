@@ -2,6 +2,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  type AgentSubscriber,
   type BaseEvent,
   EventType,
   type Message,
@@ -18,6 +19,7 @@ import { MCPAppsMiddleware } from "../src/index";
 import { SequenceAgent, toolTurn } from "./sequence-agent";
 import {
   collectEvents,
+  createAGUITool,
   createAssistantMessageWithToolCalls,
   createMCPToolWithUI,
   createRunAgentInput,
@@ -692,5 +694,142 @@ describe("MCPAppsMiddleware — a run that finishes with a call still open", () 
       executedArguments: [{ from: "stream" }],
       runs: 2,
     });
+  });
+});
+
+describe("MCPAppsMiddleware — mixed and reopened tool calls", () => {
+  const tools = [createAGUITool("ask_user")];
+  const bothPending: RunFinishedOutcome = {
+    type: "success",
+    pendingToolCallIds: ["c1", "f1"],
+  };
+
+  const mixedTurn =
+    (frontend: "open" | "closed", outcome?: RunFinishedOutcome) =>
+    (input: RunAgentInput, turn: number): BaseEvent[] => {
+      if (turn > 0) return emptyTurn(input);
+      return [
+        ...issuedTurn(input).slice(0, -1),
+        createToolCallStartEvent("f1", "ask_user"),
+        createToolCallArgsEvent("f1", "{}"),
+        ...(frontend === "closed" ? [createToolCallEndEvent("f1")] : []),
+        {
+          ...createRunFinishedEvent(input.runId, input.threadId),
+          ...(outcome === undefined ? {} : { outcome }),
+        },
+      ];
+    };
+
+  it("rejects an open frontend call before executing the closed MCP call", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const agent = createAgent(mixedTurn("open", bothPending));
+    const onToolCallResultEvent = vi.fn();
+    const onActivitySnapshotEvent = vi.fn();
+
+    await expect(
+      agent.runAgent(
+        { tools },
+        { onToolCallResultEvent, onActivitySnapshotEvent },
+      ),
+    ).rejects.toThrow("while tool calls are still active: f1");
+
+    expect(executedArguments).toEqual([]);
+    expect(agent.runCalls).toHaveLength(1);
+    expect(onToolCallResultEvent).not.toHaveBeenCalled();
+    expect(onActivitySnapshotEvent).not.toHaveBeenCalled();
+  });
+
+  it("forwards the original finish without results or activities when the frontend call is open", async () => {
+    const agent = new SequenceAgent(mixedTurn("open", bothPending));
+    const middleware = new MCPAppsMiddleware({
+      mcpServers: [{ type: "http", url }],
+    });
+
+    const events = await collectEvents(
+      middleware.run(createRunAgentInput({ tools }), agent),
+    );
+
+    expect(events.at(-1)).toMatchObject({
+      type: EventType.RUN_FINISHED,
+      outcome: { type: "success", pendingToolCallIds: ["c1", "f1"] },
+    });
+    const types = events.map(({ type }) => type);
+    expect(types).not.toContain(EventType.TOOL_CALL_RESULT);
+    expect(types).not.toContain(EventType.ACTIVITY_SNAPSHOT);
+    expect(executedArguments).toEqual([]);
+    expect(agent.runCalls).toHaveLength(1);
+  });
+
+  const success = { type: "success" } as const;
+  it.each([
+    {
+      name: "an explicit pending list",
+      outcome: bothPending,
+      expected: { ...success, pendingToolCallIds: ["f1"] },
+    },
+    { name: "no outcome", outcome: undefined, expected: undefined },
+    { name: "no pending list", outcome: success, expected: { ...success } },
+    {
+      name: "an empty pending list",
+      outcome: { ...success, pendingToolCallIds: [] },
+      expected: { ...success, pendingToolCallIds: [] },
+    },
+  ])(
+    "waits for the frontend after both calls close with $name",
+    async ({ outcome, expected }) => {
+      const agent = createAgent(mixedTurn("closed", outcome));
+      const trace: string[] = [];
+      const onRunFinishedEvent = vi.fn<
+        NonNullable<AgentSubscriber["onRunFinishedEvent"]>
+      >(() => {
+        trace.push("finish");
+      });
+
+      await agent.runAgent(
+        { tools },
+        {
+          onToolCallResultEvent: ({ event }) => {
+            trace.push(event.toolCallId);
+          },
+          onActivitySnapshotEvent: () => {
+            trace.push("activity");
+          },
+          onRunFinishedEvent,
+        },
+      );
+
+      expect(trace).toEqual(["c1", "activity", "finish"]);
+      // The client derives pending IDs for both absent and empty lists.
+      const [finish] = onRunFinishedEvent.mock.calls[0];
+      expect(finish.event.outcome).toStrictEqual(expected);
+      expect(finish).toMatchObject({
+        outcome: "success",
+        pendingToolCallIds: ["f1"],
+      });
+      expect(executedArguments).toEqual([{ from: "stream" }]);
+      expect(agent.runCalls).toHaveLength(1);
+    },
+  );
+
+  it("requires a new TOOL_CALL_END when a closed MCP call reopens", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const agent = createAgent((input, turn) =>
+      turn === 0
+        ? [
+            createRunStartedEvent(input.runId, input.threadId),
+            createToolCallStartEvent("c1", "create_view"),
+            createToolCallEndEvent("c1"),
+            createToolCallStartEvent("c1", "create_view"),
+            createToolCallArgsEvent("c1", "{}"),
+            createRunFinishedEvent(input.runId, input.threadId),
+          ]
+        : emptyTurn(input),
+    );
+
+    await expect(agent.runAgent()).rejects.toThrow(
+      "while tool calls are still active: c1",
+    );
+    expect(executedArguments).toEqual([]);
+    expect(agent.runCalls).toHaveLength(1);
   });
 });
