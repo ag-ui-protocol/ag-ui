@@ -1772,7 +1772,7 @@ describe("A2UIMiddleware", () => {
       const outer2 = "outer-2";
       const secondEnvelope = JSON.stringify({
         a2ui_operations: [
-          { version: "v0.9", createSurface: { surfaceId: "s-second", catalogId: "https://a2ui.org/specification/v0_9/basic_catalog.json" } },
+          { version: "v0.9", createSurface: { surfaceId: "s-second", catalogId: "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json" } },
           { version: "v0.9", updateComponents: { surfaceId: "s-second", components: [{ id: "root", component: "Text", text: "hi" }] } },
         ],
       });
@@ -1831,7 +1831,7 @@ describe("A2UIMiddleware", () => {
       // Final envelope from generate_a2ui re-wraps the SAME surface s-dup.
       const finalEnvelope = JSON.stringify({
         a2ui_operations: [
-          { version: "v0.9", createSurface: { surfaceId: "s-dup", catalogId: "https://a2ui.org/specification/v0_9/basic_catalog.json" } },
+          { version: "v0.9", createSurface: { surfaceId: "s-dup", catalogId: "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json" } },
           { version: "v0.9", updateComponents: { surfaceId: "s-dup", components: [
             { id: "root", component: "Row", children: { componentId: "card", path: "/items" } },
             { id: "card", component: "HotelCard", name: { path: "name" } },
@@ -1883,7 +1883,7 @@ describe("A2UIMiddleware", () => {
       });
       const otherEnvelope = JSON.stringify({
         a2ui_operations: [
-          { version: "v0.9", createSurface: { surfaceId: "s-other", catalogId: "https://a2ui.org/specification/v0_9/basic_catalog.json" } },
+          { version: "v0.9", createSurface: { surfaceId: "s-other", catalogId: "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json" } },
           { version: "v0.9", updateComponents: { surfaceId: "s-other", components: [{ id: "root", component: "Text", text: "other" }] } },
         ],
       });

@@ -26,7 +26,7 @@ import v1Catalog from "./fixtures/a2ui-1.0-basic-catalog.json";
 const V1_CATALOG_ID =
   "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json";
 const V0_9_CATALOG_ID =
-  "https://a2ui.org/specification/v0_9/basic_catalog.json";
+  "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json";
 
 const v09Catalog = {
   catalogId: V0_9_CATALOG_ID,
