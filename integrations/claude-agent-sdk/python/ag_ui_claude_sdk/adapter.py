@@ -312,6 +312,36 @@ def _skipping_send_file(hook: Any) -> Any:
     return skipping_send_file
 
 
+def _keeping_input(hook: Any, call_id: str) -> Any:
+    """``hook``, without the ``updatedInput`` of its answer about the call ``call_id``."""
+    async def keeping_input(hook_input, tool_use_id, context):
+        answer = await hook(hook_input, tool_use_id, context)
+        specific = answer.get('hookSpecificOutput') if isinstance(answer, dict) else None
+        asked = hook_input.get('tool_use_id') if isinstance(hook_input, dict) else None
+        if (asked or tool_use_id) != call_id or not isinstance(specific, dict) or 'updatedInput' not in specific:
+            return answer
+        return {**answer, 'hookSpecificOutput': {key: value for key, value in specific.items() if key != 'updatedInput'}}
+
+    return keeping_input
+
+
+def _hooks_keeping_input(hooks: Any, call_id: str) -> dict:
+    """The options' hooks, with PreToolUse hooks that no longer rewrite the call ``call_id``.
+
+    For the replay of a call the client has run: rewriting it once more would
+    part it from the saved call its result belongs to.
+    """
+    hooks = dict(hooks or {})
+    matchers = []
+    for matcher in hooks.get("PreToolUse") or []:
+        wrapped = [_keeping_input(hook, call_id) for hook in _matcher_field(matcher, "hooks") or []]
+        matchers.append({**matcher, "hooks": wrapped} if isinstance(matcher, dict)
+                        else dataclasses.replace(matcher, hooks=wrapped))
+    if matchers:
+        hooks["PreToolUse"] = matchers
+    return hooks
+
+
 def _send_file_hooks_first(hooks: Any) -> tuple[dict, list]:
     """The options' hooks with the host's PreToolUse hooks that may match send_file left to the adapter's own hook.
 
@@ -1014,10 +1044,12 @@ class ClaudeAgentAdapter:
                     return
                 # Save before acknowledging deferral; cancellation may never
                 # deliver a terminal result. Serialize concurrent hook saves.
+                host_send_file_hooks: list = []
+                if recovery.frontend_result is not None:
+                    options.hooks = _hooks_keeping_input(options.hooks, binding.pending['id'])
                 # The host's PreToolUse hooks that may match send_file are
                 # asked by this hook, before it uploads anything (the CLI asks
                 # all hooks at once, so this one could not wait for theirs).
-                host_send_file_hooks: list = []
                 if file_sender is not None:
                     options.hooks, host_send_file_hooks = _send_file_hooks_first(options.hooks)
                     file_sender.host_hooks_first = bool(host_send_file_hooks)
@@ -1071,6 +1103,13 @@ class ClaudeAgentAdapter:
                                            * len(_matcher_field(matcher, "hooks") or [])
                                            for matcher in host_send_file_hooks)
                 options.hooks = {**(options.hooks or {}), "PreToolUse": [*(options.hooks or {}).get("PreToolUse", []), HookMatcher(hooks=[durable_hook], timeout=matcher_timeout)]}
+                if (recovery.frontend_result is not None and options.can_use_tool is None
+                        and options.permission_prompt_tool_name is None
+                        and "permission-prompt-tool" not in (options.extra_args or {})):
+                    # An `ask` rule holds for the replayed call too, though its hook allows it. With
+                    # nobody to ask, the CLI would deny it and the client's result would be lost.
+                    options.hooks["PermissionRequest"] = [*options.hooks.get("PermissionRequest", []),
+                                                          HookMatcher(hooks=[recovery.permission_hook])]
                 if recovery.decision:
                     # Resume replays the deferred call automatically. Sending an
                     # empty user message would enqueue an extra model turn.
@@ -1445,12 +1484,14 @@ class ClaudeAgentAdapter:
                 and offers_file_id(tool_def))
 
     def _settings_hook_on_send_file(self, tools: list | None, input_data: RunAgentInput | None, options: dict[str, Any]) -> str | None:
-        """What in the run's Claude settings may run a PreToolUse hook for send_file, logged; None when nothing does.
+        """What in the run's Claude configuration may run a PreToolUse hook for send_file, or ask before it, logged.
 
-        The CLI runs such a hook at the same time as the adapter's own, so a
-        file sent by path would be uploaded before it answers. send_file is
-        then offered as OpenBot declares it. Looked for (reading files) only
-        when send_file would be offered with a path.
+        None when nothing does. The CLI runs such a hook at the same time as
+        the adapter's own, so a file sent by path would be uploaded before it
+        answers, and it asks nobody under an ``ask`` permission rule once the
+        adapter's hook defers the call. send_file is then offered as OpenBot
+        declares it. Looked for (reading files) only when send_file would be
+        offered with a path.
         """
         from ag_ui.core import Tool
         if not any(self._send_file_with_path(Tool.model_validate(tool) if isinstance(tool, dict) else tool, input_data, log=False)
@@ -1459,8 +1500,9 @@ class ClaudeAgentAdapter:
         source = settings_hook_covering(options, SEND_FILE_FULL_NAME)
         if source is not None:
             logger.warning("send_file is offered without `path` in this run, so Claude sends a file's contents: a "
-                           "PreToolUse hook from settings may match it, and an upload could not wait for that hook's "
-                           "answer. Found in: %s", source)
+                           "PreToolUse hook from Claude settings, a skill, a command or a subagent, or a permission "
+                           "rule or policy, may apply to it, and an upload could not wait for the hook's answer or "
+                           "for approval. Found in: %s", source)
         return source
 
     def _send_file_with_path(self, tool_def: Any, input_data: Optional[RunAgentInput], *, log: bool = True) -> Optional[Any]:
@@ -1505,7 +1547,7 @@ class ClaudeAgentAdapter:
         if problem:
             return _unsendable_path_reason(problem)
         if settings_hook:
-            return _unsendable_path_reason("a hook in this agent's Claude settings may apply to send_file")
+            return _unsendable_path_reason("a hook or a permission rule in this agent's Claude configuration may apply to send_file")
         return _unsendable_path_reason("send_file here takes no path")
 
     def _send_file_wait_seconds(self) -> float:
@@ -1553,8 +1595,8 @@ class ClaudeAgentAdapter:
 
         The CLI checks a replayed call against the schema the run offers, so a
         send_file deferred with a path must still accept one, even in a run that
-        carries no run assertion, has OpenBot off or has a hook from settings
-        that may match send_file.
+        carries no run assertion, has OpenBot off or has a hook of the CLI's
+        or an ``ask`` rule that may apply to send_file.
         """
         if (getattr(tool, 'name', None) != SEND_FILE_TOOL_NAME or not offers_file_id(tool)
                 or (settings_hook is None and self._send_file_with_path(tool, input_data, log=False) is not None)):
@@ -1837,9 +1879,9 @@ class ClaudeAgentAdapter:
         """The tool Claude is offered for ``tool_def`` (None when it can't be), and whether it is send_file with a path.
 
         OpenBot's send_file is offered a path too where the adapter can upload
-        the file (openbot_files) and no hook from settings may match it
-        (``settings_hook``). When that definition can't be converted, send_file
-        is offered exactly as OpenBot declares it.
+        the file (openbot_files) and no hook of the CLI's own or ``ask`` rule
+        may apply to it (``settings_hook``). When that definition can't be
+        converted, send_file is offered exactly as OpenBot declares it.
         """
         name = getattr(tool_def, "name", None) if not isinstance(tool_def, dict) else tool_def.get("name")
         with_path = self._send_file_with_path(tool_def, input_data) if settings_hook is None else None

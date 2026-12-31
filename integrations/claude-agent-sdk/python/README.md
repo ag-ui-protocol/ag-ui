@@ -189,8 +189,10 @@ OpenBot declares it, and Claude sends the contents:
   `$ref`, `dependentRequired`, `propertyNames`, `enum`, `const` and the like. When the definition
   with `path` added still fails to become a tool, the failure is logged and `send_file` is offered
   as OpenBot declares it;
-- no PreToolUse hook defined in Claude settings may match `send_file` (see
-  [Hooks from settings](#hooks-from-settings));
+- no PreToolUse hook defined in Claude settings, or in the frontmatter of a skill, command or
+  subagent, may match `send_file`, and no `ask` permission rule in Claude settings may apply to it
+  (see [Hooks from settings and frontmatter](#hooks-from-settings-and-frontmatter) and
+  [Ask rules](#ask-rules));
 - the adapter does not use opt-in native child recovery. Its child run installs hooks of its own,
   but not the PreToolUse hook that reports a refused file back to Claude.
 
@@ -255,7 +257,7 @@ request carries no `openbotRun`, no longer offers `send_file` with a `fileId` (d
 only), or OpenBot is no longer configured: `send_file` keeps `path` for
 that run so the replay fits, and any new `send_file` call naming a path in it is refused, telling
 Claude why (the run carries no `openbotRun`, or one that is malformed, OpenBot is not
-configured, or a hook from settings may match `send_file`) and to give the contents instead. A refused call is held back from the client like any other
+configured, or a hook or an `ask` permission rule may apply to `send_file`) and to give the contents instead. A refused call is held back from the client like any other
 refused call, and never deferred. An empty or null `path` is dropped there too, and the call goes
 ahead with what else it carries. A host's own `send_file` that declares `path` itself is not
 OpenBot's, so its calls are left alone on resume.
@@ -274,10 +276,11 @@ hook adds beside its decision (`systemMessage`, `additionalContext`) is passed o
 `updatedInput` decides what is uploaded and what the client is sent. In a run that handles
 `send_file` calls this way, one that gives contents waits for those hooks too: they may stop it, or
 rewrite it to name a path. The bundled CLI (2.1.350) lets the deferral of a frontend tool call
-outrank an `ask` and never calls `can_use_tool` for it, so nobody is asked. A call that would
-upload a file is therefore refused, with nothing uploaded, when a host hook answers `ask`. A call
-that uploads nothing (one that gives contents, or a replayed one) still goes to the client, and an
-`ask` permission rule stops neither. The CLI's
+outrank an `ask` and does not call `can_use_tool` before the call goes to the client, so nobody is
+asked. A call that would upload a file is therefore refused, with nothing uploaded, when a host hook
+answers `ask`, and `path` is not offered at all when an `ask` permission rule may apply to
+`send_file` ([Ask rules](#ask-rules)). A call that uploads nothing (one that gives contents, or a
+replayed one) still goes to the client. The CLI's
 own hook timeout for the adapter's hook covers the host hooks it asks. A `send_file` call the CLI
 goes on from without asking the hook is refused, nothing uploaded.
 
@@ -293,9 +296,10 @@ the file was sent. Nothing was sent."). A file OpenBot stored but the
 adapter never sent is not reused: an upload that finishes after its call was refused is logged
 with its `fileId`, and OpenBot lets it expire.
 
-#### Hooks from settings
+#### Hooks from settings and frontmatter
 
-The CLI runs hooks defined in Claude settings at the same time as the adapter's own, so an upload
+The CLI runs hooks defined in Claude settings, and those in the frontmatter of skills, slash commands
+and subagents, at the same time as the adapter's own, so an upload
 could not wait for their answer. When one of them may match `send_file` (which the CLI knows as
 `mcp__ag_ui__send_file`), `path` is not offered in that run: `send_file` is offered as OpenBot
 declares it, Claude sends the contents, and a warning names where the hook was found. Each run looks
@@ -307,22 +311,71 @@ once, before it starts, in:
 - the `settings` option, a file or inline JSON;
 - managed settings: `managed-settings.json` and `managed-settings.d/*.json` in the system directory
   (`/Library/Application Support/ClaudeCode`, `/etc/claude-code` or `C:\Program Files\ClaudeCode`),
-  macOS managed preferences, the Windows registry policy, and the CLI's saved copy of server-managed
-  settings;
-- plugins: those in `plugins`, `CLAUDE_CODE_PLUGIN_DIRS` and the user's skills directory are read.
-  A marketplace plugin enabled in any of these settings counts without its hooks being looked up, as
-  does one whose hooks are code.
+  macOS managed preferences, the Windows registry policy, the CLI's saved copy of server-managed
+  settings (`remote-settings.json`), and the `managed-settings` extra argument;
+- plugins: those in `plugins`, `CLAUDE_CODE_PLUGIN_DIRS` and the user's and the project's skills
+  directories are read, with their skills. A marketplace plugin enabled in any of these settings
+  counts without its hooks being looked up, as does one whose hooks are code;
+- the frontmatter of every skill, command and subagent the CLI could load for the run, used or not:
+  - with the `user` setting source, `skills/`, `commands/` and `agents/` in `CLAUDE_CONFIG_DIR` (or
+    `~/.claude`);
+  - with the `project` source, those in `.claude/` of the working directory and of each directory
+    above it up to the repository's root (never the home directory or above it), of the main
+    checkout when a linked worktree has none, and of `add_dirs`; and skills in `.claude/skills/`
+    anywhere below the working directory, which the CLI loads when Claude reads or writes files
+    there. Directories git ignores are skipped there, as the CLI skips them;
+  - whatever the sources, managed ones (`.claude/` in the system directory above) and subagents
+    passed as JSON in the `agents` extra argument. The SDK's `AgentDefinition` has no hooks.
 
 A hook's matcher is read as the CLI reads it (its `if` is not considered). A source that exists but
-cannot be read, or whose hooks are not in the documented form, counts as a match; a missing file does
-not. `disableAllHooks`, and the managed `allowManagedHooksOnly` and `strictPluginOnlyCustomization`,
+cannot be read, or whose hooks are not in the documented form, counts as a match, and so does a
+directory that could not be checked over an I/O error. A missing file does not, nor does a link that
+loops, leads nowhere, or leads through a directory this user may not enter, as the CLI gets no further
+there. `disableAllHooks`, and the managed `allowManagedHooksOnly` and `strictPluginOnlyCustomization`,
 are followed where it is certain that the CLI follows them: outside managed settings,
 `disableAllHooks: true` covers the hooks of other sources only in a document that sets nothing else
 but a `$schema` that is text. The CLI drops a settings file whose `$schema` is anything else, its
-`disableAllHooks` included. A document holding `NaN` or `Infinity`, which JSON does not have and the
+`disableAllHooks` included. The saved copy of server-managed settings and the `managed-settings` extra
+argument turn no hooks off, as the CLI may not apply them (it does not apply the saved copy with an API
+key and an endpoint of your own, for example); the hooks they hold count. A document holding `NaN` or `Infinity`, which JSON does not have and the
 CLI rejects, counts as one that cannot be read.
-Not looked at: hooks in the frontmatter of skills, commands and subagents, server-managed settings
-the CLI has not saved yet, and settings that change during a run.
+
+A skill, command or subagent without a `hooks` field keeps `path`, even when the rest of its
+frontmatter is not valid YAML. One that may have the field, but whose frontmatter cannot be parsed or
+uses YAML aliases, turns it off: the CLI mends some such files and runs their hooks. So does a project
+subagent's hook in a folder the user has not trusted, though the CLI does not run it. The search stops
+at 100,000 files and directories, 5,000 skills, commands and subagents, or 64 KiB of frontmatter in
+one file, and `path` is then not offered. With the `project` source, a working directory above very
+large trees git does not ignore can reach that; use a narrower one, or give no `project` source.
+
+Not looked at: server-managed settings and claude.ai skills the CLI has not saved yet, and files that
+change during a run.
+
+#### Ask rules
+
+A `permissions.ask` rule that may apply to `send_file` turns `path` off in the same way, with the same
+warning: once the adapter defers the call, the CLI asks nobody, so a file would be uploaded without
+approval. Rules are read from the settings listed above (the files `setting_sources` loads, the
+`settings` option and managed settings). The CLI takes none from added directories, plugins or
+frontmatter. An `ask` rule outranks an `allow` rule and `allowed_tools`, and holds in
+`bypassPermissions` mode and with `disableAllHooks`.
+
+`allowManagedPermissionRulesOnly` in any managed settings turns `path` off too, unless it is `false`: the
+CLI then drops the adapter's `allowed_tools` entry for `send_file`, which needs approval without any
+`ask` rule. The adapter does not work out whether a managed rule allows `send_file` after all.
+
+These apply to `send_file`: `mcp__ag_ui__send_file`, `mcp__ag_ui`, and any pattern with `*` that
+matches the whole name, such as `mcp__ag_ui__*`, `mcp__*`, `*send_file` or `*`. What a rule has in
+parentheses is not considered, so `mcp__ag_ui__send_file(path:*)` counts, although CLI 2.1.350 ignores
+it. So does a rule that seems meant for `send_file` but is not in the CLI's form, and a `permissions`
+or `ask` value that is not. Rules for other tools, such as `Bash(git push:*)`, keep `path`.
+
+A deferred call that is replayed with the client's result is held to the rule as well. When the host
+gives neither `can_use_tool` nor `permission_prompt_tool_name` (or the `permission-prompt-tool` extra
+argument), the adapter lets that one call through, for any frontend tool: the client has already run it,
+and the replay only hands its result to Claude.
+Otherwise the host is asked then, and refusing ends the run with `RUN_ERROR`. In `dontAsk` mode the CLI
+denies the replay without asking.
 
 ### `openbot_download_attachment`
 

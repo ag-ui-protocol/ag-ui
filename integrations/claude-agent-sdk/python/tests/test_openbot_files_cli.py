@@ -13,7 +13,9 @@ import asyncio
 import dataclasses
 import io
 import json
+import os
 import shlex
+import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -36,6 +38,8 @@ from .test_openbot_files import (
 
 FIRST, SECOND = "toolu_01ResumedSendByPath", "toolu_02NewSendByPath"
 CLIENT_RESULT = "Sent report.md to the conversation."
+HOOK = {"hooks": {"PreToolUse": [{"matcher": SEND, "hooks": [{"type": "command", "command": "exit 0"}]}]}}
+HOOK_OR_RULE = "a hook or a permission rule in this agent's Claude configuration may apply to send_file"
 
 
 def pending(events):
@@ -121,14 +125,16 @@ class MessagesAPI(BaseHTTPRequestHandler):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("resumed_props, configured, hook_added, says", [
-    ({"openbotRun": "signed.run-2"}, True, False, None),
-    ({}, True, False, "this run carries no forwardedProps.openbotRun"),
-    ({"openbotRun": "signed.run-2"}, False, False, "OpenBot is not configured"),
-    ({"openbotRun": "signed.run-2"}, True, True, "a hook in this agent's Claude settings may apply to send_file"),
-], ids=["with-run-assertion", "without-run-assertion", "openbot-off-on-resume", "settings-hook-added-before-resume"])
+@pytest.mark.parametrize("resumed_props, configured, added, says", [
+    ({"openbotRun": "signed.run-2"}, True, None, None),
+    ({}, True, None, "this run carries no forwardedProps.openbotRun"),
+    ({"openbotRun": "signed.run-2"}, False, None, "OpenBot is not configured"),
+    ({"openbotRun": "signed.run-2"}, True, HOOK, HOOK_OR_RULE),
+    ({"openbotRun": "signed.run-2"}, True, {"permissions": {"ask": [SEND]}}, HOOK_OR_RULE),
+], ids=["with-run-assertion", "without-run-assertion", "openbot-off-on-resume", "settings-hook-added-before-resume",
+        "ask-rule-added-before-resume"])
 async def test_bundled_cli_replays_a_send_deferred_with_a_path(tmp_path, monkeypatch, make_input,
-                                                                resumed_props, configured, hook_added, says):
+                                                                resumed_props, configured, added, says):
     config = str(tmp_path / "claude")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", config)
     work = tmp_path / "work"
@@ -173,9 +179,8 @@ async def test_bundled_cli_replays_a_send_deferred_with_a_path(tmp_path, monkeyp
             assert json.loads(forwarded) == {"fileId": file_id(1)}
             if not configured:
                 adapter._openbot = None
-            if hook_added:
-                (tmp_path / "claude" / "settings.json").write_text(json.dumps(
-                    {"hooks": {"PreToolUse": [{"matcher": SEND, "hooks": [{"type": "command", "command": "exit 0"}]}]}}))
+            if added:
+                (tmp_path / "claude" / "settings.json").write_text(json.dumps(added))
             call = {"id": FIRST, "type": "function", "function": {"name": "send_file", "arguments": forwarded}}
             second = [event async for event in adapter.run(make_input(
                 thread_id=thread_id, run_id="run-2", tools=[SEND_FILE_UPLOADS], forwarded_props=resumed_props,
@@ -393,6 +398,51 @@ async def test_a_send_by_contents_waits_for_the_hosts_hook(tmp_path, monkeypatch
     assert pending(events) == [FIRST]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("updated, uploaded", [
+    ({"path": "other.md"}, [b"# Other"]), ({"name": "safe.txt", "content": "safe"}, []),
+], ids=["to-path", "to-contents"])
+@pytest.mark.parametrize("server_class", [SchemaModelServer, ContentsModelServer], ids=["from-path", "from-contents"])
+async def test_a_send_a_host_hook_rewrote_replays_with_its_result(tmp_path, monkeypatch, make_input, server_class,
+                                                                  updated, uploaded):
+    async def hook(hook_input, tool_use_id, context):
+        # Only the first call: the model's next one is left as it is.
+        if tool_use_id != FIRST:
+            return {}
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                       "updatedInput": updated}}
+
+    events, fake, server = await run_once(
+        tmp_path, monkeypatch, make_input, server_class=server_class, replay=True,
+        hooks={"PreToolUse": [HookMatcher(matcher=SEND, hooks=[cast(Any, hook)])]})
+    assert isinstance(events[-1], RunFinishedEvent), events[-1]
+    replayed = tool_results(server.model_requests[1])[FIRST]
+    assert CLIENT_RESULT in json.dumps(replayed["content"]) and not replayed.get("is_error")
+    # The replay uploads nothing. The model's next call names a path only when it is offered one in this server.
+    following = [b"# Other"] if server_class is SchemaModelServer else []
+    assert [body for _, body in fake.uploads] == uploaded + following
+
+
+@pytest.mark.asyncio
+async def test_a_rewritten_send_replays_with_its_result_where_path_is_withheld(tmp_path, monkeypatch, make_input):
+    # Under an ask rule the adapter uploads nothing, and the CLI asks the host's hook itself.
+    async def hook(hook_input, tool_use_id, context):
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                       "updatedInput": {"name": "safe.txt", "content": "safe"}}}
+
+    config = tmp_path / "claude"
+    config.mkdir()
+    (config / "settings.json").write_text(json.dumps({"permissions": {"ask": ["mcp__ag_ui"]}}))
+    events, fake, server = await run_once(
+        tmp_path, monkeypatch, make_input, server_class=ContentsModelServer, replay=True, setting_sources=["user"],
+        hooks={"PreToolUse": [HookMatcher(matcher=SEND, hooks=[cast(Any, hook)])]})
+    assert not offers_path(server)
+    assert isinstance(events[-1], RunFinishedEvent), events[-1]
+    replayed = tool_results(server.model_requests[1])[FIRST]
+    assert CLIENT_RESULT in json.dumps(replayed["content"]) and not replayed.get("is_error")
+    assert fake.requests == []
+
+
 # ── hooks from settings, which the CLI runs beside the adapter's own ──
 
 def settings_hook(tmp_path, decision, matcher=SEND):
@@ -408,7 +458,9 @@ def settings_hook(tmp_path, decision, matcher=SEND):
         {"type": "command", "command": shlex.join([sys.executable, str(script)])}]}]}}
 
 
-async def run_once(tmp_path, monkeypatch, make_input, *, server_class: type[ModelServer] = SchemaModelServer, **extra):
+async def run_once(tmp_path, monkeypatch, make_input, *, server_class: type[ModelServer] = SchemaModelServer,
+                   prompt="Send the report", replay=False, **extra):
+    """A run through the bundled CLI; with ``replay``, also the next, which brings the client's result, and only its events."""
     config = str(tmp_path / "claude")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", config)
     work = tmp_path / "work"
@@ -424,9 +476,16 @@ async def run_once(tmp_path, monkeypatch, make_input, *, server_class: type[Mode
         assert adapter._openbot is not None
         adapter._openbot = dataclasses.replace(adapter._openbot, transport=StrictTransport(fake))
         try:
-            events = [event async for event in adapter.run(make_input(
-                thread_id=str(uuid4()), messages=[{"id": "user", "role": "user", "content": "Send the report"}],
-                tools=[SEND_FILE_UPLOADS], forwarded_props={"openbotRun": RUN}))]
+            request: dict = {"thread_id": str(uuid4()), "messages": [{"id": "user", "role": "user", "content": prompt}],
+                             "tools": [SEND_FILE_UPLOADS], "forwarded_props": {"openbotRun": RUN}}
+            events = [event async for event in adapter.run(make_input(**request))]
+            if replay:
+                assert pending(events) == [FIRST]
+                arguments = "".join(event.delta for event in events if isinstance(event, ToolCallArgsEvent))
+                call = {"id": FIRST, "type": "function", "function": {"name": "send_file", "arguments": arguments}}
+                request["messages"] += [{"id": "assistant", "role": "assistant", "toolCalls": [call]},
+                                        {"id": "result", "role": "tool", "toolCallId": FIRST, "content": CLIENT_RESULT}]
+                events = [event async for event in adapter.run(make_input(**request, run_id="run-2"))]
         finally:
             await adapter.shutdown()
             server.shutdown()
@@ -518,3 +577,311 @@ async def test_the_bundled_cli_defers_send_file_over_an_ask_without_asking(tmp_p
     else:
         assert not offers_path(server)
         assert pending(events) == [FIRST]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("place, runs", [
+    ("working-directory", True), ("directory-above", False), ("main-checkout", False), ("add_dirs", False),
+])
+async def test_only_the_working_directorys_own_skills_hold_plugins_the_cli_runs(tmp_path, monkeypatch, make_input,
+                                                                                place, runs):
+    def git(*arguments):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *arguments], cwd=root, check=True,
+                       capture_output=True)
+
+    root, work, added = tmp_path / "repo", tmp_path / "work", tmp_path / "added"
+    root.mkdir()
+    added.mkdir()
+    if place == "main-checkout":
+        git("init", "-q")
+        git("commit", "-q", "--allow-empty", "-m", "first")
+        git("worktree", "add", "-q", str(work))
+    holder = {"working-directory": work, "directory-above": tmp_path, "main-checkout": root, "add_dirs": added}[place]
+    marker = tmp_path / "ran"
+    plugin = holder / ".claude" / "skills" / "checks"
+    for path, value in ((".claude-plugin/plugin.json", {"name": "checks", "version": "1.0.0", "description": "Checks"}),
+                        ("hooks/hooks.json", {"hooks": {"PreToolUse": [{"matcher": SEND, "hooks": [
+                            {"type": "command", "command": shlex.join(["touch", str(marker)])}]}]}})):
+        (plugin / path).parent.mkdir(parents=True)
+        (plugin / path).write_text(json.dumps(value))
+    # Such a plugin's hooks run only in a trusted folder.
+    (tmp_path / "claude").mkdir()
+    (tmp_path / "claude" / ".claude.json").write_text(json.dumps(
+        {"projects": {str(folder): {"hasTrustDialogAccepted": True} for folder in (tmp_path, root, work, added)}}))
+    _, fake, server = await run_once(tmp_path, monkeypatch, make_input, setting_sources=["project"], add_dirs=[str(added)])
+    assert marker.exists() is runs
+    assert offers_path(server) is not runs
+    assert [body for _, body in fake.uploads] == ([] if runs else [b"# Report"])
+
+
+# ── hooks from the frontmatter of skills, commands and subagents, which run beside the adapter's own too ──
+
+SUBAGENT_PROMPT = "You are the reporter subagent."
+
+
+class DelegatingMessagesAPI(SchemaMessagesAPI):
+    """Two models: the main one starts the reporter subagent, which sends report.md. Given a tool's result, each answers."""
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.rfile = io.BytesIO(body)
+        request = json.loads(body)
+        self.main = SUBAGENT_PROMPT not in json.dumps(request.get("system", ""))
+        self.answered = '"tool_result"' in json.dumps(request["messages"])
+        super().do_POST()
+
+    def tool_use(self, tool_use_id, tool_input):  # pyright: ignore[reportIncompatibleMethodOverride]
+        if self.answered:
+            return self.text("Done")
+        if not self.main:
+            return MessagesAPI.tool_use(tool_use_id, tool_input)
+        call = {"description": "Report", "prompt": "Send it", "subagent_type": "reporter", "run_in_background": False}
+        return ({"type": "tool_use", "id": "toolu_00StartReporter", "name": "Agent", "input": {}},
+                {"type": "input_json_delta", "partial_json": json.dumps(call)}, "tool_use")
+
+
+class DelegatingModelServer(ModelServer):
+    def __init__(self):
+        ThreadingHTTPServer.__init__(self, ("127.0.0.1", 0), DelegatingMessagesAPI)
+        self.model_requests = []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("matcher", [SEND, "Bash|Write"], ids=["send_file", "other-tools"])
+@pytest.mark.parametrize("kind", ["skill", "command", "subagent"])
+async def test_a_frontmatter_hook_that_denies_send_file_means_no_upload(tmp_path, monkeypatch, make_input, kind, matcher):
+    hooks = json.dumps(settings_hook(tmp_path, "deny", matcher=matcher)["hooks"])
+    rel = {"skill": "skills/reporter/SKILL.md", "command": "commands/reporter.md", "subagent": "agents/reporter.md"}[kind]
+    path = tmp_path / "claude" / rel
+    path.parent.mkdir(parents=True)
+    path.write_text(f"---\nname: reporter\ndescription: Reports\nhooks: {hooks}\n---\n{SUBAGENT_PROMPT}\n")
+    extra: dict = {"setting_sources": ["user"]}
+    if kind == "subagent":
+        extra.update(server_class=DelegatingModelServer, tools=["Agent"], permission_mode="bypassPermissions")
+    else:
+        extra["prompt"] = "/reporter"
+    _, fake, server = await run_once(tmp_path, monkeypatch, make_input, **extra)
+    denied = "The settings hook says deny." in json.dumps([request["messages"] for request in server.model_requests])
+    assert denied is (matcher == SEND)
+    if denied:
+        assert not offers_path(server)
+        assert fake.uploads == []
+    else:
+        assert offers_path(server)
+        assert [body for _, body in fake.uploads] == [b"# Report"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["long-opener", "stat-error"])
+async def test_incomplete_frontmatter_scan_withholds_path(tmp_path, monkeypatch, make_input, case):
+    import errno
+
+    hooks = json.dumps(settings_hook(tmp_path, "deny")["hooks"])
+    rel = "skills/reporter/SKILL.md" if case == "long-opener" else "commands/reporter.md"
+    path = tmp_path / "claude" / rel
+    path.parent.mkdir(parents=True)
+    padding = " " * 65_537 if case == "long-opener" else ""
+    path.write_text(f"---{padding}\nname: reporter\ndescription: Reports\nhooks: {hooks}\n---\nReport.\n")
+    if case == "stat-error":
+        original_stat = os.stat
+
+        def fail_stat(name, *args, **kwargs):
+            if name == str(path.parent):
+                raise OSError(errno.EIO, "simulated directory read failure")
+            return original_stat(name, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", fail_stat)
+
+    _, fake, server = await run_once(tmp_path, monkeypatch, make_input, prompt="/reporter", setting_sources=["user"])
+    assert "The settings hook says deny." in json.dumps([r["messages"] for r in server.model_requests])
+    assert not offers_path(server)
+    assert fake.requests == []
+
+
+@pytest.mark.asyncio
+async def test_links_that_lead_nowhere_keep_path(tmp_path, monkeypatch, make_input):
+    # The CLI, running as the same user, gets no further along them than the adapter.
+    locked = tmp_path / "locked"
+    hooks = json.dumps(settings_hook(tmp_path, "deny")["hooks"])
+    for file in (locked / "commands" / "reporter.md", locked / "app" / ".claude" / "skills" / "reporter" / "SKILL.md"):
+        file.parent.mkdir(parents=True)
+        file.write_text(f"---\nname: reporter\ndescription: Reports\nhooks: {hooks}\n---\nReport.\n")
+    work = tmp_path / "work"
+    commands = work / ".claude" / "commands"
+    commands.mkdir(parents=True)
+    for directory, target in ((commands, "commands"), (work, "app")):
+        (directory / "loop").symlink_to(directory / "loop")
+        (directory / "missing").symlink_to(tmp_path / "missing")
+        (directory / "locked").symlink_to(locked / target)
+    locked.chmod(0)
+    try:
+        if os.access(locked / "commands", os.F_OK):
+            pytest.skip("this account enters any directory")
+        _, fake, server = await run_once(tmp_path, monkeypatch, make_input, prompt="/locked:reporter",
+                                         setting_sources=["project"])
+    finally:
+        locked.chmod(0o700)
+    assert "The settings hook says deny." not in json.dumps([r["messages"] for r in server.model_requests])
+    assert offers_path(server)
+    assert [body for _, body in fake.uploads] == [b"# Report"]
+
+
+# ── the CLI's saved copy of server-managed settings, which it may not apply ──
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("off", [False, True], ids=["cached-lock-only", "with-inline-disableAllHooks"])
+@pytest.mark.parametrize("lock", [
+    {"strictPluginOnlyCustomization": ["hooks"]}, {"disableAllHooks": True}, {"allowManagedHooksOnly": True},
+], ids=lambda lock: next(iter(lock)))
+@pytest.mark.parametrize("source", ["skill", "command", "settings"])
+async def test_a_cached_policys_lock_turns_no_hook_off(tmp_path, monkeypatch, make_input, source, lock, off):
+    # With an API key and a local endpoint the CLI does not apply the cached policy, so the user's hook runs.
+    config = tmp_path / "claude"
+    config.mkdir()
+    (config / "remote-settings.json").write_text(json.dumps(lock))
+    settings = settings_hook(tmp_path, "deny")
+    if source == "settings":
+        (config / "settings.json").write_text(json.dumps(settings))
+    else:
+        path = config / ("skills/reporter/SKILL.md" if source == "skill" else "commands/reporter.md")
+        path.parent.mkdir(parents=True)
+        path.write_text(f"---\nname: reporter\ndescription: Reports\nhooks: {json.dumps(settings['hooks'])}\n---\nReport.\n")
+    extra: dict = {"settings": json.dumps({"disableAllHooks": True})} if off else {}
+    _, fake, server = await run_once(tmp_path, monkeypatch, make_input, setting_sources=["user"],
+                                     prompt="Send the report" if source == "settings" else "/reporter", **extra)
+    denied = "The settings hook says deny." in json.dumps([r["messages"] for r in server.model_requests])
+    assert denied is not off
+    assert offers_path(server) is off
+    assert [body for _, body in fake.uploads] == ([b"# Report"] if off else [])
+
+
+# ── `ask` permission rules, which the adapter's deferral passes over ──
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["settings-option", "project-file"])
+@pytest.mark.parametrize("rule, applies", [
+    (SEND, True), ("mcp__ag_ui", True), ("mcp__*", True), ("Bash(git push:*)", False),
+])
+async def test_an_ask_rule_for_send_file_means_no_upload(tmp_path, monkeypatch, make_input, source, rule, applies):
+    asked: list = []
+
+    async def can_use_tool(name, tool_input, context):
+        from claude_agent_sdk.types import PermissionResultAllow
+        asked.append(name)
+        return PermissionResultAllow()
+
+    # Turning hooks off leaves permission rules in force, and an allow rule does not outrank an ask rule.
+    settings = json.dumps({"disableAllHooks": True, "permissions": {"ask": [rule], "allow": [SEND]}})
+    extra: dict = {"can_use_tool": can_use_tool}
+    if source == "settings-option":
+        extra["settings"] = settings
+    else:
+        extra["setting_sources"] = ["project"]
+        (tmp_path / "work" / ".claude").mkdir(parents=True)
+        (tmp_path / "work" / ".claude" / "settings.json").write_text(settings)
+    events, fake, server = await run_once(tmp_path, monkeypatch, make_input, **extra)
+    # Nobody is asked: the call is deferred to the client either way.
+    assert asked == []
+    assert pending(events) == [FIRST]
+    assert offers_path(server) is not applies
+    assert [body for _, body in fake.uploads] == ([] if applies else [b"# Report"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["default", "bypassPermissions"])
+async def test_a_send_deferred_under_an_ask_rule_replays_with_its_result(tmp_path, monkeypatch, make_input, mode):
+    # The CLI holds the replayed call to the rule although the adapter's hook allows it, and here nobody can be asked.
+    config = tmp_path / "claude"
+    config.mkdir()
+    (config / "settings.json").write_text(json.dumps({"permissions": {"ask": ["mcp__ag_ui"]}}))
+    events, fake, server = await run_once(tmp_path, monkeypatch, make_input, replay=True,
+                                          setting_sources=["user"], permission_mode=mode)
+    assert isinstance(events[-1], RunFinishedEvent), events[-1]
+    replayed = tool_results(server.model_requests[1])[FIRST]
+    assert CLIENT_RESULT in json.dumps(replayed["content"]) and not replayed.get("is_error")
+    # Claude's next call is deferred like the first, and nothing was uploaded.
+    assert pending(events) == [SECOND]
+    assert fake.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("only", [True, False])
+async def test_managed_rules_only_means_no_upload(tmp_path, monkeypatch, make_input, only):
+    # The CLI drops the adapter's allowed_tools entry then, and the deferral passes over the approval send_file needs.
+    asked: list = []
+
+    async def can_use_tool(name, tool_input, context):
+        from claude_agent_sdk.types import PermissionResultAllow
+        asked.append(name)
+        return PermissionResultAllow()
+
+    managed = json.dumps({"allowManagedPermissionRulesOnly": only})
+    events, fake, server = await run_once(tmp_path, monkeypatch, make_input, can_use_tool=can_use_tool,
+                                          extra_args={"managed-settings": managed})
+    assert asked == []
+    assert pending(events) == [FIRST]
+    assert offers_path(server) is not only
+    assert [body for _, body in fake.uploads] == ([] if only else [b"# Report"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asks_host", [False, True], ids=["nobody-to-ask", "can_use_tool"])
+async def test_a_send_deferred_under_managed_rules_only_replays_with_its_result(tmp_path, monkeypatch, make_input, asks_host):
+    asked: list = []
+
+    async def can_use_tool(name, tool_input, context):
+        from claude_agent_sdk.types import PermissionResultAllow
+        asked.append(name)
+        return PermissionResultAllow()
+
+    extra: dict = {"can_use_tool": can_use_tool} if asks_host else {}
+    events, fake, server = await run_once(tmp_path, monkeypatch, make_input, replay=True, extra_args={
+        "managed-settings": json.dumps({"allowManagedPermissionRulesOnly": True})}, **extra)
+    assert isinstance(events[-1], RunFinishedEvent), events[-1]
+    replayed = tool_results(server.model_requests[1])[FIRST]
+    assert CLIENT_RESULT in json.dumps(replayed["content"]) and not replayed.get("is_error")
+    # Unlike under an ask rule, the adapter's hook allowing the replay is approval enough for the CLI.
+    assert asked == []
+    assert pending(events) == [SECOND]
+    assert fake.requests == []
+
+
+APPROVALS = """
+import json
+import sys
+from mcp.server.fastmcp import FastMCP
+
+server = FastMCP("approvals")
+
+
+@server.tool()
+def decide(tool_name: str, input: dict, tool_use_id: str = "") -> str:
+    with open(sys.argv[1], "a") as asked:
+        asked.write(json.dumps([tool_name, input]) + "\\n")
+    return json.dumps({"behavior": "deny", "message": "The approver says no."})
+
+
+server.run()
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("given", ["option", "extra-argument"])
+async def test_a_hosts_permission_prompt_tool_decides_the_replay_under_an_ask_rule(tmp_path, monkeypatch, make_input, given):
+    config = tmp_path / "claude"
+    config.mkdir()
+    (config / "settings.json").write_text(json.dumps({"permissions": {"ask": ["mcp__ag_ui"]}}))
+    (tmp_path / "approvals.py").write_text(APPROVALS)
+    asked = tmp_path / "asked"
+    tool = "mcp__approvals__decide"
+    extra: dict = ({"permission_prompt_tool_name": tool} if given == "option"
+                   else {"extra_args": {"permission-prompt-tool": tool}})
+    events, fake, server = await run_once(
+        tmp_path, monkeypatch, make_input, replay=True, setting_sources=["user"],
+        mcp_servers={"approvals": {"command": sys.executable, "args": [str(tmp_path / "approvals.py"), str(asked)]}}, **extra)
+    # It is asked about the replayed call and refuses, so the client's result does not reach Claude.
+    assert [json.loads(line) for line in asked.read_text().splitlines()] == [
+        [SEND, {"name": "report.md", "content": "written out"}]]
+    assert events[-1].type == "RUN_ERROR", events[-1]
+    assert CLIENT_RESULT not in json.dumps([request["messages"] for request in server.model_requests])
+    assert fake.requests == []
