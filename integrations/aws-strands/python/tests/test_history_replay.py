@@ -85,7 +85,8 @@ class TestOrphanToolResults:
 
     def test_result_ahead_of_its_call_is_dropped(self):
         # Nothing offers it a home at the point it arrives, and the forward scan
-        # that pairs calls with results never looks backwards for one.
+        # that pairs calls with results never looks backwards for one. That leaves
+        # the call open, so it is not replayed either.
         history = _build_strands_history(
             [
                 ToolMessage(id="t1", content="sunny", tool_call_id="tc1"),
@@ -94,7 +95,7 @@ class TestOrphanToolResults:
         )
 
         assert _tool_results(history) == []
-        assert _tool_use_ids(history) == ["tc1"]
+        assert _tool_use_ids(history) == []
 
     def test_a_dropped_result_is_reported(self, caplog):
         with caplog.at_level(logging.WARNING, logger="ag_ui_strands.agent"):
@@ -448,11 +449,51 @@ class TestUnansweredToolTurns:
             for block in msg["content"]
             if "text" in block
         ]
-        assert sent_texts == ["Run step 99\n\nStop, do not run step 99. What is 2 + 2?"]
+        assert sent_texts == ["Run step 99", "Stop, do not run step 99. What is 2 + 2?"]
         assert _tool_use_ids(model.calls[0]) == []
 
     @pytest.mark.asyncio
-    async def test_repeated_pending_call_executes_once(self):
+    @pytest.mark.parametrize("next_call", [False, True])
+    async def test_surplus_result_does_not_reactivate_an_older_call(self, next_call):
+        import strands
+        from ag_ui.core import Tool
+        from ag_ui_strands import StrandsAgent
+        from tests.scripted_model import ScriptedModel, collect, run_input
+
+        executed = []
+
+        @strands.tool
+        def record(step: int) -> str:
+            """Record a step locally."""
+            executed.append(step)
+            return "ok"
+
+        def call(call_id, arguments):
+            return ToolCall(
+                id=call_id, function=FunctionCall(name="record", arguments=arguments)
+            )
+
+        history = [
+            UserMessage(id="u", content="start"),
+            AssistantMessage(id="a", tool_calls=[_tool_call("x", "pick")]),
+            ToolMessage(id="t", tool_call_id="x", content="ok"),
+            AssistantMessage(id="b", content="starting", tool_calls=[call("y", '{"step":2}')]),
+            ToolMessage(id="dup", tool_call_id="x", content="ok"),
+        ]
+        if next_call:
+            history.append(AssistantMessage(id="c", tool_calls=[call("z", '{"step":3}')]))
+        core = strands.Agent(
+            model=ScriptedModel(lambda *_: "done"), tools=[record], callback_handler=None
+        )
+        pick = Tool(name="pick", description="Pick", parameters={})
+        events = await collect(
+            StrandsAgent(core, name="test"), run_input(messages=history, tools=[pick])
+        )
+        assert events[-1].type == EventType.RUN_FINISHED
+        assert 2 not in executed
+
+    @pytest.mark.asyncio
+    async def test_repeated_pending_call_does_not_execute(self):
         import strands
         from ag_ui_strands import StrandsAgent
         from tests.scripted_model import ScriptedModel, collect, run_input
@@ -475,20 +516,29 @@ class TestUnansweredToolTurns:
         )
         events = await collect(StrandsAgent(core, name="test"), run_input(messages=history))
         assert events[-1].type == EventType.RUN_FINISHED
-        assert executions == ["ran"]
+        assert executions == []
 
     @pytest.mark.asyncio
-    async def test_conflicting_repeated_pending_call_refuses_execution(self):
+    @pytest.mark.parametrize(
+        "first, second",
+        [
+            ('{"step": 1}', '{"step": 2}'),
+            ('{"step": true}', '{"step": 1}'),
+            ('{"steps": [{"ok": false}]}', '{"steps": [{"ok": 0}]}'),
+            ('{"a": 1, "b": true}', '{"b": true, "a": 1}'),
+        ],
+    )
+    async def test_conflicting_or_reordered_pending_calls_never_execute(self, first, second):
         import strands
         from ag_ui_strands import StrandsAgent
         from tests.scripted_model import ScriptedModel, collect, run_input
 
-        executions: list[int] = []
+        executions: list[object] = []
 
         @strands.tool
-        def record_step(step: int) -> str:
+        def record_step(step: object = None, **kwargs: object) -> str:
             """Record one execution."""
-            executions.append(step)
+            executions.append((step, kwargs))
             return "ok"
 
         history = [
@@ -499,7 +549,7 @@ class TestUnansweredToolTurns:
                 tool_calls=[
                     ToolCall(
                         id="x",
-                        function=FunctionCall(name="record_step", arguments='{"step": 1}'),
+                        function=FunctionCall(name="record_step", arguments=first),
                     )
                 ],
             ),
@@ -508,39 +558,45 @@ class TestUnansweredToolTurns:
                 tool_calls=[
                     ToolCall(
                         id="x",
-                        function=FunctionCall(name="record_step", arguments='{"step": 2}'),
+                        function=FunctionCall(name="record_step", arguments=second),
                     )
                 ],
             ),
         ]
+        assert _tool_use_ids(_build_strands_history(history)) == []
         core = strands.Agent(
             model=ScriptedModel(lambda *_: "ok"), tools=[record_step], callback_handler=None
         )
         events = await collect(StrandsAgent(core, name="test"), run_input(messages=history))
         assert executions == []
-        assert events[-1].type == EventType.RUN_ERROR
-        assert events[-1].code == "STRANDS_ERROR"
-        assert "x" in events[-1].message
+        assert events[-1].type == EventType.RUN_FINISHED
+        assert EventType.RUN_ERROR not in [e.type for e in events]
 
-    @pytest.mark.parametrize("first, second", [
-        ('{"step":true}', '{"step":1}'),
-        ('{"steps":[{"ok":false}]}', '{"steps":[{"ok":0}]}'),
-    ])
-    def test_pending_id_rejects_distinct_json_types(self, first, second):
-        calls = [
-            ToolCall(id="x", function=FunctionCall(name="record_step", arguments=args))
-            for args in (first, second)
+    @pytest.mark.parametrize("retry", [None, "lookup", "pick"])
+    def test_surplus_result_preserves_the_answered_call(self, retry):
+        first = ToolCall(id="y", function=FunctionCall(name="lookup", arguments='{"n":2}'))
+        messages = [
+            UserMessage(id="u", content="start"),
+            AssistantMessage(id="a", tool_calls=[_tool_call("x", "pick")]),
+            ToolMessage(id="t", tool_call_id="x", content="ok"),
+            AssistantMessage(id="b", content="starting", tool_calls=[first]),
+            ToolMessage(id="dup", tool_call_id="x", content="ok"),
         ]
-        with pytest.raises(ValueError, match="Conflicting tool calls.*'x'"):
-            _build_strands_history([AssistantMessage(id="a", tool_calls=calls)])
+        if retry:
+            second = ToolCall(id="y", function=FunctionCall(name=retry, arguments='{"n":3}'))
+            messages.append(AssistantMessage(id="c", tool_calls=[second]))
+        messages.append(ToolMessage(id="answer", tool_call_id="y", content="confirmed"))
 
-    def test_pending_id_ignores_object_key_order(self):
-        calls = [
-            ToolCall(id="x", function=FunctionCall(name="record_step", arguments=args))
-            for args in ('{"a":1,"b":true}', '{"b":true,"a":1}')
-        ]
-        history = _build_strands_history([AssistantMessage(id="a", tool_calls=calls)])
-        assert _tool_use_ids(history) == ["x"]
+        history = _build_strands_history(messages)
+        assert _tool_use_ids(history) == ["x", "y"]
+        assert [r["toolUseId"] for r in _tool_results(history)] == ["x", "y"]
+        assert history[-2]["content"][-1]["toolUse"] == {
+            "toolUseId": "y",
+            "name": retry or "lookup",
+            "input": {"n": 3 if retry else 2},
+        }
+        assert _tool_results(history)[-1]["content"] == [{"text": "confirmed"}]
+        assert all("_ag_ui_dropped_result" not in msg for msg in history)
 
     def test_repeated_paired_call_emits_single_tooluse_and_toolresult(self):
         history = _build_strands_history(
@@ -768,6 +824,8 @@ class TestUnansweredToolTurns:
         history2 = [
             UserMessage(id="u1", content="Compare"),
             AssistantMessage(id="a1", tool_calls=[_tool_call("old_ui", name="pick_city")]),
+            AssistantMessage(id="a_moved_on", content="Moving on"),
+            UserMessage(id="u2", content="Now current"),
             AssistantMessage(
                 id="a2",
                 content="Checking current",
@@ -792,7 +850,7 @@ class TestUnansweredToolTurns:
         ]
         sent2 = model2.calls[0]
         assert "tool-call adjacency=ok role alternation=ok" in describe_model_bound_history(sent2)
-        assert "Madrid" in sent2[0]["content"][0]["text"]
+        assert "Madrid" in sent2[2]["content"][0]["text"]
         assert [r["content"][0]["text"] for r in _tool_results(sent2)] == ["Berlin"]
 
         # 3) Equal-length delta payload ([ToolMessage(a), ToolMessage(b), UserMessage]) on an

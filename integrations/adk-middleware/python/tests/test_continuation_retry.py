@@ -55,6 +55,9 @@ async def _expire_pause(agent):
     # Pending answers live in session state after the completed slot expires.
     (paused,) = agent._active_executions.values()
     assert paused.is_complete
+    # ADK 2.x can still be closing toolsets when the stream completes, and the
+    # cleanup keeps the slot until the producer task is done.
+    await asyncio.wait_for(paused.task, timeout=5)
     paused.start_time -= agent._execution_timeout + 1
     await agent._cleanup_stale_executions()
     assert not agent._active_executions

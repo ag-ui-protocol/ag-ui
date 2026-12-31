@@ -41,7 +41,7 @@ vi.mock("@modelcontextprotocol/sdk/client/streamableHttp.js", () => ({
   },
 }));
 
-import { MCPMiddleware } from "../src/index";
+import { MAX_TOOL_LIST_PAGES, MCPMiddleware } from "../src/index";
 
 // --- Event builders (real streaming events; no MESSAGES_SNAPSHOT) -------------
 const THREAD = "t";
@@ -266,6 +266,50 @@ describe("MCPMiddleware — tool injection", () => {
       createRunAgentInput(),
     );
     expect(names).toEqual(["mcp__good__ok"]);
+  });
+
+  it("lists every page of a paginated tools/list", async () => {
+    mockListTools
+      .mockResolvedValueOnce({ tools: [{ name: "first", inputSchema: {} }], nextCursor: "page2" })
+      .mockResolvedValueOnce({ tools: [{ name: "second", inputSchema: {} }] });
+    const names = await injectedNames(
+      new MCPMiddleware([weatherServer()]),
+      createRunAgentInput(),
+    );
+    expect(names).toEqual(["mcp__s__first", "mcp__s__second"]);
+    expect(mockListTools).toHaveBeenCalledTimes(2);
+    expect(mockListTools).toHaveBeenNthCalledWith(2, { cursor: "page2" });
+  });
+
+  it("skips a server that returns the same tools/list cursor twice", async () => {
+    mockListTools.mockResolvedValue({
+      tools: [{ name: "loop", inputSchema: {} }],
+      nextCursor: "again",
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const names = await injectedNames(
+      new MCPMiddleware([weatherServer()]),
+      createRunAgentInput(),
+    );
+    expect(names).toEqual([]);
+    expect(mockListTools).toHaveBeenCalledTimes(2);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect((error.mock.calls[0][1] as Error).message).not.toContain("again");
+    error.mockRestore();
+  });
+
+  it("skips a server whose tools/list keeps returning new cursors", async () => {
+    let page = 0;
+    mockListTools.mockImplementation(async () => ({
+      tools: [{ name: `t${page}`, inputSchema: {} }],
+      nextCursor: `page${++page}`,
+    }));
+    const names = await injectedNames(
+      new MCPMiddleware([weatherServer()]),
+      createRunAgentInput(),
+    );
+    expect(names).toEqual([]);
+    expect(mockListTools).toHaveBeenCalledTimes(MAX_TOOL_LIST_PAGES);
   });
 });
 
