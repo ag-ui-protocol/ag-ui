@@ -425,6 +425,7 @@ describe("error handling", () => {
           .spyOn(console, "error")
           .mockImplementation(() => {});
         const agent = makeAgent();
+        agent.threadId = "thread-1";
         const failures: unknown[] = [];
 
         const rejection = await agent

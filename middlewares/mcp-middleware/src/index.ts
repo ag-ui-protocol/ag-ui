@@ -4,16 +4,29 @@ import {
   type AbstractAgent,
   type BaseEvent,
   type Message,
+  type MessagesSnapshotEvent,
   type RunAgentInput,
+  type RunFinishedEvent,
+  type RunStartedEvent,
   type Tool,
   type ToolCall,
+  type ToolCallArgsEvent,
   type ToolCallResultEvent,
+  type ToolCallStartEvent,
 } from "@ag-ui/client";
 import { Observable, type Subscription } from "rxjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 // Type-only: erased at compile time, so it never enters the runtime graph.
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import {
+  InterruptedCalls,
+  type IsApproved,
+  type MCPToolCall,
+} from "./interrupted-calls";
+import { createTrustedFetch } from "./trusted-fetch";
+
+export type { IsApproved } from "./interrupted-calls";
 
 /**
  * MCP Client configuration for HTTP (streamable) transport.
@@ -61,6 +74,13 @@ export const MCP_TOOL_NAME_PREFIX = "mcp";
 export const DEFAULT_MAX_ITERATIONS = 32;
 
 /**
+ * Cap on the `tools/list` pages read from one MCP server. Listing finishes
+ * before a run starts, so a server that kept returning new cursors would
+ * otherwise hold every run.
+ */
+export const MAX_TOOL_LIST_PAGES = 100;
+
+/**
  * Options for {@link MCPMiddleware}.
  */
 export interface MCPMiddlewareOptions {
@@ -69,6 +89,24 @@ export interface MCPMiddlewareOptions {
    * looping and lets the run finish. Defaults to {@link DEFAULT_MAX_ITERATIONS}.
    */
   maxIterations?: number;
+  /**
+   * Declares that the global fetch does not follow redirects itself. On a
+   * runtime whose fetch ignores `redirect: "manual"` (React Native, or the
+   * whatwg-fetch polyfill), no request to an MCP server is sent unless this
+   * is exactly `true`: such a fetch would follow a redirect and re-send the
+   * configured headers and the request body to its target. Set it only when
+   * the installed global fetch returns redirects instead of following them.
+   */
+  fetchHonorsManualRedirect?: boolean;
+  /**
+   * Decides whether the user's answer to an interrupt approves the MCP call
+   * the interrupted run left open. Gets the `resolved` resume entry and the
+   * interrupt it answers; `cancelled` answers are never passed in. The call is
+   * executed only if this returns exactly `true` for every interrupt of the
+   * call; a throw counts as no approval. Defaults to accepting a payload
+   * object with `approved: true`.
+   */
+  isApproved?: IsApproved;
 }
 
 /**
@@ -84,6 +122,11 @@ export interface ResolvedMCPTool {
   originalName: string;
   /** The server this tool came from. */
   serverConfig: MCPClientConfig;
+}
+
+/** Whether both are the same tool of the same configured server entry. */
+function isSameTool(a: ResolvedMCPTool, b: ResolvedMCPTool): boolean {
+  return a.serverConfig === b.serverConfig && a.originalName === b.originalName;
 }
 
 /**
@@ -127,7 +170,11 @@ function makeUniqueToolName(
 function getOpenToolCalls(messages: Message[]): ToolCall[] {
   const allToolCalls: ToolCall[] = [];
   for (const message of messages) {
-    if (message.role === "assistant" && "toolCalls" in message && message.toolCalls) {
+    if (
+      message.role === "assistant" &&
+      "toolCalls" in message &&
+      message.toolCalls
+    ) {
       allToolCalls.push(...message.toolCalls);
     }
   }
@@ -138,6 +185,108 @@ function getOpenToolCalls(messages: Message[]): ToolCall[] {
     }
   }
   return allToolCalls.filter((tc) => !resolvedIds.has(tc.id));
+}
+
+/** Whether a run ended successfully; an omitted outcome means success. */
+function isSuccess(event: BaseEvent): boolean {
+  const { outcome } = event as RunFinishedEvent;
+  return !outcome || outcome.type === "success";
+}
+
+/**
+ * The tool calls the agent issued, as streamed. One stream can carry several
+ * runs, and one `run()` of the middleware several streams.
+ */
+class IssuedCalls {
+  /** The latest run's calls, by id. A repeated START begins a call anew. */
+  private readonly calls = new Map<string, ToolCall>();
+  // The rest holds over all runs and streams and only grows.
+  /** The ids of all calls the agent started. */
+  readonly startedIds = new Set<string>();
+  private readonly answered = new Set<string>();
+  /** Ids seen with arguments, or under another name than the first one. */
+  private readonly needArguments = new Set<string>();
+  private readonly firstNames = new Map<string, string>();
+
+  /**
+   * A stream or a run in it begins. The calls of the run before are no longer
+   * ours to execute, however it ended.
+   *
+   * @param messages The messages it starts with.
+   */
+  begin(messages: Message[]): void {
+    this.calls.forEach((call) => this.see(call));
+    this.calls.clear();
+    for (const { id } of getOpenToolCalls(messages)) {
+      this.needArguments.add(id);
+    }
+    this.seeAll(messages);
+  }
+
+  /** Chunk events arrive here already expanded to START / ARGS / END. */
+  record(event: BaseEvent): void {
+    if (event.type === EventType.TOOL_CALL_START) {
+      const { toolCallId: id, toolCallName: name } =
+        event as ToolCallStartEvent;
+      const replaced = this.calls.get(id);
+      if (replaced) this.see(replaced);
+      const call: ToolCall = {
+        id,
+        type: "function",
+        function: { name, arguments: "" },
+      };
+      this.see(call);
+      this.calls.set(id, call);
+      this.startedIds.add(id);
+    } else if (event.type === EventType.TOOL_CALL_ARGS) {
+      const { toolCallId, delta } = event as ToolCallArgsEvent;
+      const call = this.calls.get(toolCallId);
+      if (call) call.function.arguments += delta;
+    } else if (event.type === EventType.TOOL_CALL_RESULT) {
+      this.answered.add((event as ToolCallResultEvent).toolCallId);
+    } else if (event.type === EventType.RUN_STARTED) {
+      this.begin((event as RunStartedEvent).input?.messages ?? []);
+    } else if (event.type === EventType.MESSAGES_SNAPSHOT) {
+      this.seeAll((event as MessagesSnapshotEvent).messages);
+    }
+  }
+
+  private seeAll(messages: Message[]): void {
+    for (const message of messages) {
+      if (message.role !== "assistant") continue;
+      message.toolCalls?.forEach((call) => this.see(call));
+    }
+  }
+
+  /**
+   * Every call passes here, wherever it appears. A streamed one passes when it
+   * starts and, with its arguments, when a new START, run or stream replaces it.
+   */
+  private see({ id, function: { name, arguments: args } }: ToolCall): void {
+    const firstName = this.firstNames.get(id) ?? name;
+    this.firstNames.set(id, firstName);
+    if (name !== firstName || !["", "{}"].includes(args.replace(/\s/g, ""))) {
+      this.needArguments.add(id);
+    }
+  }
+
+  /**
+   * The calls of the run that ended the stream: ours to execute if it
+   * succeeded, waiting for an answer if it was interrupted.
+   */
+  ofLatestRun(): ToolCall[] {
+    return [...this.calls.values()];
+  }
+
+  /** Whether the call was started without the arguments it is known to have. */
+  lacksArguments({ id, function: fn }: ToolCall): boolean {
+    return fn.arguments === "" && this.needArguments.has(id);
+  }
+
+  /** Whether a result was streamed, even if a snapshot dropped it since. */
+  wasAnswered(id: string): boolean {
+    return this.answered.has(id);
+  }
 }
 
 /**
@@ -195,8 +344,10 @@ interface ListedTool {
  * them into the agent run (namespaced as `mcp__{server}__{tool}`), and
  * executes the resulting MCP tool calls server-side.
  *
- * Loop, on each agent `RUN_FINISHED`:
- *   - Find open tool calls (assistant calls without a result message).
+ * Loop, on each agent `RUN_FINISHED` with a success (or omitted) outcome:
+ *   - Find the tool calls without a result message that the agent issued in
+ *     this run, or in an interrupted run of this instance that the user has now
+ *     approved. A call present only in the message history is never executed.
  *   - Of those, execute the ones that target our injected MCP tools and emit
  *     a `TOOL_CALL_RESULT` for each.
  *   - If no open tool calls remain afterwards, start another run with the new
@@ -210,6 +361,7 @@ interface ListedTool {
 export class MCPMiddleware extends Middleware {
   private readonly mcpServers: MCPClientConfig[];
   private readonly maxIterations: number;
+  private readonly fetchHonorsManualRedirect: boolean;
   /**
    * Lazily-populated cache of the full `listTools` result across every
    * configured server. Populated on the first `run()` and reused for the
@@ -217,6 +369,7 @@ export class MCPMiddleware extends Middleware {
    * middleware instance, no matter how many runs come through.
    */
   private listingPromise: Promise<ListedTool[]> | null = null;
+  private readonly interruptedCalls: InterruptedCalls;
 
   constructor(
     mcpServers: MCPClientConfig[] = [],
@@ -231,6 +384,8 @@ export class MCPMiddleware extends Middleware {
     this.maxIterations = Number.isFinite(requested)
       ? Math.max(1, Math.floor(requested))
       : DEFAULT_MAX_ITERATIONS;
+    this.fetchHonorsManualRedirect = options.fetchHonorsManualRedirect === true;
+    this.interruptedCalls = new InterruptedCalls(options.isApproved);
   }
 
   run(input: RunAgentInput, next: AbstractAgent): Observable<BaseEvent> {
@@ -243,6 +398,13 @@ export class MCPMiddleware extends Middleware {
       let activeSub: Subscription | undefined;
       // Number of MCP tool-execution rounds performed so far in this run.
       let toolRounds = 0;
+      // The user's answers count for the interrupts known now, not for later
+      // ones, whichever way this run ends.
+      const { remembered, approved } = this.interruptedCalls.answer(
+        input.threadId,
+        input.resume,
+      );
+      const issued = new IssuedCalls();
 
       // Run the agent once; on completion decide whether to execute MCP tool
       // calls and loop. `toolMap` (exposed name -> origin) is built once and
@@ -275,10 +437,12 @@ export class MCPMiddleware extends Middleware {
         let latestMessages: Message[] = runInput.messages;
         let errored = false;
         let bufferedRunFinished: BaseEvent | null = null;
+        issued.begin(runInput.messages);
 
         activeSub = this.runNextWithState(runInput, next).subscribe({
           next: ({ event, messages }) => {
             latestMessages = messages;
+            issued.record(event);
             if (event.type === EventType.RUN_ERROR) {
               errored = true;
               subscriber.next(event);
@@ -288,6 +452,10 @@ export class MCPMiddleware extends Middleware {
               // Always buffer; only flushed when the loop truly stops.
               bufferedRunFinished = event;
               return;
+            }
+            if (event.type === EventType.RUN_STARTED) {
+              // The stream's next run has to finish on its own.
+              bufferedRunFinished = null;
             }
             if (event.type === EventType.RUN_STARTED && isContinuation) {
               // Hide continuation run boundary — consumer sees one run.
@@ -327,8 +495,100 @@ export class MCPMiddleware extends Middleware {
           return;
         }
 
-        const openCalls = getOpenToolCalls(messages);
-        const ourCalls = openCalls.filter((tc) => toolMap.has(tc.function.name));
+        const openIds = new Set(getOpenToolCalls(messages).map((tc) => tc.id));
+        const isOpen = (tc: ToolCall) =>
+          openIds.has(tc.id) && !issued.wasAnswered(tc.id);
+
+        // The open MCP calls the latest run issued, in the form they may run
+        // or, after an interrupt, wait for an answer. Their names are those of
+        // this run's `toolMap`.
+        //
+        // A call that is remembered from an earlier interrupt runs only if this
+        // run claimed its approval (`claimed`), and only for the same tool.
+        // Without `claimed` nothing runs: a new interrupt can ask about the
+        // call as issued now, or as remembered unless it is blocked.
+        //
+        // An agent can start a call again without its arguments. Only those of
+        // the remembered call replace them, never those in the message history
+        // or of an earlier start.
+        const resolveIssued = (claimed?: MCPToolCall[]): MCPToolCall[] =>
+          issued.ofLatestRun().flatMap((call) => {
+            const tool = toolMap.get(call.function.name);
+            if (!tool || !isOpen(call)) return [];
+            const hasArguments = call.function.arguments !== "";
+            const earlier = remembered.find((e) => e.call.id === call.id);
+            if (!earlier) {
+              if (hasArguments || !issued.lacksArguments(call)) {
+                return [{ call, tool }];
+              }
+            } else if (isSameTool(earlier.tool, tool)) {
+              const usable = claimed
+                ? claimed.includes(earlier)
+                : hasArguments || !earlier.blocked;
+              if (usable) {
+                return [{ call: hasArguments ? call : earlier.call, tool }];
+              }
+            }
+            console.warn(
+              `[MCPMiddleware] Leaving tool call ${call.id} (${call.function.name}) open: ` +
+                (earlier
+                  ? `it was interrupted before, and this run has no approval for it with this tool.`
+                  : `it was started again without its arguments or under another name.`),
+            );
+            return [];
+          });
+
+        // The open ones of the remembered `calls`, each with the tool it was
+        // issued for. That tool can have another exposed name in this run, and
+        // its earlier name can mean another tool.
+        const resolveRemembered = (calls: MCPToolCall[]): MCPToolCall[] =>
+          calls.flatMap(({ call, tool: issuedFor }) => {
+            if (!isOpen(call)) return [];
+            const tool = [...toolMap.values()].find((t) =>
+              isSameTool(t, issuedFor),
+            );
+            if (tool) return [{ call, tool }];
+            console.warn(
+              `[MCPMiddleware] Leaving approved tool call ${call.id} (${call.function.name}) open: ` +
+                `the tool it was issued for is no longer listed.`,
+            );
+            return [];
+          });
+
+        // Only a run that finished successfully (an omitted outcome means
+        // success) hands its open calls to us. After an interrupt they wait
+        // for the user's answer; a cancelled or cut-off run executes nothing.
+        if (!bufferedRunFinished || !isSuccess(bufferedRunFinished)) {
+          const outcome = (bufferedRunFinished as RunFinishedEvent | null)
+            ?.outcome;
+          if (outcome?.type === "interrupt") {
+            this.interruptedCalls.remember(
+              runInput.threadId,
+              outcome.interrupts,
+              resolveIssued(),
+              issued.startedIds,
+            );
+          }
+          if (bufferedRunFinished) subscriber.next(bufferedRunFinished);
+          subscriber.complete();
+          return;
+        }
+
+        // Ours to execute are the calls issued by the run that ended the stream
+        // and those of an interrupted run that this run's input approves, with
+        // the tool and arguments they were issued with.
+        // An approved call the agent issued again counts once, as
+        // `resolveIssued` returns it.
+        const issuedCalls = issued.ofLatestRun();
+        const claimed = this.interruptedCalls.claim(approved);
+        const ourCalls = [
+          ...resolveRemembered(
+            claimed.filter(
+              (e) => !issuedCalls.some(({ id }) => id === e.call.id),
+            ),
+          ),
+          ...resolveIssued(claimed),
+        ];
 
         // Nothing for us — flush the buffered RUN_FINISHED untouched and stop.
         if (ourCalls.length === 0) {
@@ -353,11 +613,10 @@ export class MCPMiddleware extends Middleware {
         // their original order — *before* flushing the held RUN_FINISHED —
         // so the stream stays valid under AG-UI verify.
         const executed = await Promise.all(
-          ourCalls.map(async (tc) => {
-            const resolved = toolMap.get(tc.function.name)!;
-            const content = await this.executeToolCall(resolved, tc);
-            return { tc, content };
-          }),
+          ourCalls.map(async ({ call, tool }) => ({
+            tc: call,
+            content: await this.executeToolCall(tool, call),
+          })),
         );
         if (cancelled) return;
 
@@ -371,6 +630,7 @@ export class MCPMiddleware extends Middleware {
             content,
             role: "tool",
           };
+          issued.record(resultEvent);
           subscriber.next(resultEvent);
           resultMessages.push({
             id: messageId,
@@ -381,7 +641,16 @@ export class MCPMiddleware extends Middleware {
         }
 
         const updatedMessages = [...messages, ...resultMessages];
-        const stillOpen = getOpenToolCalls(updatedMessages);
+        // An MCP call that is still open here is not ours to execute. Nobody
+        // else will answer it, so it doesn't hold up the continuation. A
+        // remembered call is one too, whatever its name means in this run,
+        // unless the agent issued it again.
+        const isRemembered = (id: string) =>
+          !issued.startedIds.has(id) &&
+          remembered.some((e) => e.call.id === id);
+        const stillOpen = getOpenToolCalls(updatedMessages).filter(
+          (tc) => !toolMap.has(tc.function.name) && !isRemembered(tc.id),
+        );
 
         // Scenario 2: other (e.g. frontend) tool calls are still open — we
         // don't trigger another run. Flush the buffered RUN_FINISHED and
@@ -402,9 +671,15 @@ export class MCPMiddleware extends Middleware {
         // WITHOUT flushing RUN_FINISHED. The continuation's own RUN_STARTED
         // will be suppressed by `runOnce`, and its RUN_FINISHED will be
         // buffered (and only flushed when the loop truly stops). The
-        // consumer sees one seamless run.
+        // consumer sees one seamless run. The run that just finished already
+        // got the user's answers, so the continuation goes without `resume`.
+        const { resume: _answered, ...continuationInput } = runInput;
         runOnce(
-          { ...runInput, runId: crypto.randomUUID(), messages: updatedMessages },
+          {
+            ...continuationInput,
+            runId: crypto.randomUUID(),
+            messages: updatedMessages,
+          },
           toolMap,
           true,
         );
@@ -421,7 +696,10 @@ export class MCPMiddleware extends Middleware {
             resolved.map((r) => [r.tool.name, r]),
           );
           runOnce(
-            { ...input, tools: [...input.tools, ...resolved.map((r) => r.tool)] },
+            {
+              ...input,
+              tools: [...input.tools, ...resolved.map((r) => r.tool)],
+            },
             toolMap,
             false,
           );
@@ -489,10 +767,33 @@ export class MCPMiddleware extends Middleware {
       let client: Client | undefined;
       try {
         client = await this.connect(serverConfig);
-        const { tools } = await client.listTools();
-        for (const mcpTool of tools) {
-          listed.push({ mcpTool, serverConfig, serverId });
-        }
+        // tools/list is paginated: follow nextCursor until the server stops
+        // returning one. A server's tools are kept only once every page is in.
+        const serverTools: ListedTool[] = [];
+        const seenCursors = new Set<string>();
+        let cursor: string | undefined;
+        let pages = 0;
+        do {
+          if (++pages > MAX_TOOL_LIST_PAGES) {
+            throw new Error(
+              `tools/list returned more than ${MAX_TOOL_LIST_PAGES} pages`,
+            );
+          }
+          const page = await client.listTools(
+            cursor === undefined ? undefined : { cursor },
+          );
+          for (const mcpTool of page.tools) {
+            serverTools.push({ mcpTool, serverConfig, serverId });
+          }
+          cursor = page.nextCursor;
+          if (cursor !== undefined) {
+            if (seenCursors.has(cursor)) {
+              throw new Error("tools/list returned a repeated cursor");
+            }
+            seenCursors.add(cursor);
+          }
+        } while (cursor !== undefined);
+        for (const tool of serverTools) listed.push(tool);
       } catch (error) {
         console.error(
           `[MCPMiddleware] Failed to list tools from MCP server ${serverConfig.url}:`,
@@ -553,14 +854,21 @@ export class MCPMiddleware extends Middleware {
   /**
    * Open a connected MCP client for a server config. If `headers` is set on
    * the config, they're stamped on every outbound request via the
-   * transport's `requestInit`. This is the seam the runtime uses to forward
-   * per-request auth (e.g. `Authorization: Bearer …`, `X-Cpki-User-Id: …`):
-   * the middleware is constructed per request, so static headers in the
-   * config are effectively per-request.
+   * transport's `requestInit`, on both the streamable HTTP and the SSE
+   * transport (the event stream as well as the POSTs). This is the seam the
+   * runtime uses to forward per-request auth (e.g. `Authorization: Bearer …`,
+   * `X-Cpki-User-Id: …`): the middleware is constructed per request, so
+   * static headers in the config are effectively per-request.
    *
-   * Caveat: for the SSE transport, `requestInit.headers` only applies to
-   * the POST channel — the SSE event stream uses `eventSourceInit`. For
-   * streamable HTTP (the typical case) it covers all traffic.
+   * No request follows a redirect, or leaves the server's origin: following
+   * one would re-send those headers, and the tool arguments, to the Location
+   * URL. Every request goes through a fetch bound to the server's origin that
+   * sends it with `redirect: "manual"` and throws on any redirect response
+   * (see createTrustedFetch), so a server behind a redirect fails to connect
+   * and must be configured with its final URL. `redirect: "error"` is not
+   * used: Cloudflare Workers rejects it by default. Where fetch follows
+   * redirects itself (React Native, the whatwg-fetch polyfill), nothing is
+   * sent unless `fetchHonorsManualRedirect` was set.
    *
    * The SSE transport is imported lazily so that `eventsource` — which it
    * pulls in transitively, and which only some consumers ever need — stays out
@@ -570,9 +878,16 @@ export class MCPMiddleware extends Middleware {
    * async module back and throws.
    */
   private async connect(serverConfig: MCPClientConfig): Promise<Client> {
-    const opts = serverConfig.headers
-      ? { requestInit: { headers: serverConfig.headers } }
-      : undefined;
+    const requestInit: RequestInit = {
+      headers: serverConfig.headers,
+      redirect: "manual",
+    };
+    const opts = {
+      requestInit,
+      fetch: createTrustedFetch(new URL(serverConfig.url).origin, {
+        fetchHonorsManualRedirect: this.fetchHonorsManualRedirect,
+      }),
+    };
     let transport: Transport;
     if (serverConfig.type === "sse") {
       const { SSEClientTransport } = await import(
@@ -589,7 +904,15 @@ export class MCPMiddleware extends Middleware {
       name: "ag-ui-mcp-middleware",
       version: "0.0.1",
     });
-    await client.connect(transport);
+    try {
+      await client.connect(transport);
+    } catch (error) {
+      // A transport that failed to start is left open by the SDK: an SSE
+      // event source whose request failed (a refused redirect, a refused
+      // connection) would go on retrying it every few seconds.
+      await safeClose(client);
+      throw error;
+    }
     return client;
   }
 }

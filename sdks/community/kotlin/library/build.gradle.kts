@@ -29,7 +29,7 @@ plugins {
 //   - publish.sh script (reads dynamically)
 //   - GitHub Actions workflow (reads dynamically)
 // Only update these values here - they propagate automatically
-version = "0.5.0"
+version = "0.5.1"
 group = "com.ag-ui.community"
 
 allprojects {

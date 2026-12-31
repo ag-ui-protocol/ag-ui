@@ -5,6 +5,8 @@ import Foundation
 /// Configuration for HTTP agent client.
 public struct HttpAgentConfiguration: Sendable {
     /// Base URL for the agent endpoint.
+    ///
+    /// Redirects are not followed, so this must be the final URL.
     public var baseURL: URL
 
     /// Timeout interval for requests in seconds.

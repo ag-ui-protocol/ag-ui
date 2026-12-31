@@ -80,6 +80,9 @@ Then point a standard `HttpAgent` at `http://localhost:8000/` from your CopilotK
 | `apiKey` | `string` | One of | IBM Cloud API key — tokens are exchanged and refreshed automatically |
 | `bearerToken` | `string` | One of | Pre-exchanged IAM bearer token (expires ~1 hour) |
 | `baseUrl` | `string` | No | Instance URL to call instead of the one derived from `region` and `instanceId` (a private endpoint, or an OpenAI-compatible mock in tests) |
+| `fetchHonorsManualRedirect` | `boolean` | No | Default `false`. Declares that the global `fetch` does not follow redirects. Needed only on React Native or with the whatwg-fetch polyfill: there, `fetch` ignores `redirect: "manual"`, so the agent refuses to send requests unless this is `true`. Set it only after you replace the global `fetch` with one that returns 3xx responses instead of following them |
+
+Redirects are not followed; configure the final URL.
 
 ### Python
 
@@ -137,7 +140,7 @@ const agent = new WatsonxRunsAgent({
 
 ### Configuration
 
-`WatsonxRunsAgent` takes the same `region`, `instanceId`, `agentId`, `apiKey`, `bearerToken` and `baseUrl` options as `WatsonxAgent`, plus:
+`WatsonxRunsAgent` takes the same `region`, `instanceId`, `agentId`, `apiKey`, `bearerToken`, `baseUrl` and `fetchHonorsManualRedirect` options as `WatsonxAgent`, plus:
 
 | Option | Type | Required | Description |
 |--------|------|----------|-------------|
