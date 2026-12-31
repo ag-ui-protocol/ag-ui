@@ -1,0 +1,413 @@
+"""When a PreToolUse hook from Claude settings may match send_file, no ``path`` is offered.
+
+What each case expects the CLI to load was checked against the bundled one
+(2.1.350): which files, which hooks, and what turns them off.
+"""
+
+import json
+import logging
+import os
+import plistlib
+import sys
+import threading
+
+import pytest
+
+import ag_ui_claude_sdk.adapter as adapter_module
+from ag_ui_claude_sdk import settings_hooks
+
+from .test_openbot_files import (
+    RUN,
+    SEND,
+    SEND_FILE_UPLOADS,
+    openbot_adapter,
+    run_adapter,
+)
+
+#: The real lookup, taken before conftest points it elsewhere.
+SYSTEM_SETTINGS_DIR = settings_hooks._system_settings_dir
+OFFERED = adapter_module._SEND_FILE_PATH_OFFERED
+OFF = {"disableAllHooks": True}
+
+
+def hooks(matcher: object = SEND):
+    return {"PreToolUse": [{"matcher": matcher, "hooks": [{"type": "command", "command": "exit 2"}]}]}
+
+
+def hooked(matcher: object = SEND, **more):
+    return {"hooks": hooks(matcher), **more}
+
+
+def write(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content if isinstance(content, str) else json.dumps(content))
+    return path
+
+
+@pytest.fixture
+def workdir(tmp_path):
+    root = tmp_path / "work"
+    root.mkdir()
+    return root
+
+
+@pytest.fixture
+def config(tmp_path, monkeypatch):
+    directory = tmp_path / "config"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(directory))
+    monkeypatch.delenv("CLAUDE_CODE_PLUGIN_DIRS", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_USE_COWORK_PLUGINS", raising=False)
+    return directory
+
+
+@pytest.fixture
+def managed(tmp_path, monkeypatch):
+    directory = tmp_path / "managed"
+    monkeypatch.setattr(settings_hooks, "_system_settings_dir", lambda: directory)
+    return directory
+
+
+@pytest.fixture
+def why_off(config, workdir, make_input, caplog):
+    """Build a run's options and give the logged reason send_file got no path; None when it got one."""
+    def build(**options):
+        adapter = openbot_adapter(options={"cwd": str(workdir), **options})
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="ag_ui_claude_sdk"):
+            built = adapter.build_options(make_input(tools=[SEND_FILE_UPLOADS], forwarded_props={"openbotRun": RUN}))
+        warnings = [record.getMessage() for record in caplog.records if "without `path`" in record.getMessage()]
+        if getattr(built, OFFERED):
+            assert warnings == []
+            return None
+        [warning] = warnings
+        return warning.split("Found in: ")[1]
+
+    return build
+
+
+# ── settings files ──
+
+FILES = {"user": "config/settings.json", "project": "work/.claude/settings.json", "local": "work/.claude/settings.local.json"}
+
+
+@pytest.mark.parametrize("source", FILES)
+def test_a_hook_in_a_settings_file_the_run_loads_turns_path_off(why_off, tmp_path, source):
+    path = write(tmp_path / FILES[source], hooked())
+    others = [other for other in FILES if other != source]
+    assert why_off(setting_sources=[source]) == str(path)
+    assert why_off(setting_sources=others) is None
+    # The adapter loads no settings files unless the host asks for them.
+    assert why_off() is None
+
+
+def test_unset_setting_sources_mean_every_file(why_off, tmp_path, make_input):
+    path = write(tmp_path / FILES["user"], hooked())
+    adapter = openbot_adapter(options={"cwd": str(tmp_path / "work")})
+    inp = make_input(tools=[SEND_FILE_UPLOADS], forwarded_props={"openbotRun": RUN})
+    assert getattr(adapter.build_options(inp, profile_options={}), OFFERED)
+    assert not getattr(adapter.build_options(inp, profile_options={"setting_sources": None}), OFFERED)
+    assert why_off(extra_args={"setting-sources": "user"}) == str(path)
+
+
+def test_missing_settings_files_are_no_source(why_off):
+    assert why_off(setting_sources=["user", "project", "local"]) is None
+
+
+def test_the_users_file_follows_the_runs_environment(why_off, tmp_path):
+    elsewhere = write(tmp_path / "elsewhere" / "settings.json", hooked())
+    at_home = write(tmp_path / "home" / ".claude" / "settings.json", hooked())
+    assert why_off(setting_sources=["user"], env={"CLAUDE_CONFIG_DIR": str(elsewhere.parent)}) == str(elsewhere)
+    home = "USERPROFILE" if sys.platform == "win32" else "HOME"
+    assert why_off(setting_sources=["user"], env={"CLAUDE_CONFIG_DIR": "", home: str(tmp_path / "home")}) == str(at_home)
+
+
+def test_local_settings_at_the_repository_root_count(why_off, tmp_path, workdir):
+    (workdir / ".git").mkdir()
+    (workdir / "sub").mkdir()
+    path = write(workdir / ".claude" / "settings.local.json", hooked())
+    assert why_off(cwd=str(workdir / "sub"), setting_sources=["local"]) == os.path.realpath(path)
+    # The project file is read from the working directory only.
+    write(workdir / ".claude" / "settings.json", hooked())
+    assert why_off(cwd=str(workdir / "sub"), setting_sources=["project"]) is None
+
+
+def test_local_settings_of_a_linked_worktrees_main_checkout_count(why_off, tmp_path, workdir):
+    git_dir = workdir / ".git" / "worktrees" / "linked"
+    write(git_dir / "commondir", "../..\n")
+    write(tmp_path / "linked" / ".git", f"gitdir: {git_dir}\n")
+    path = write(workdir / ".claude" / "settings.local.json", hooked())
+    assert why_off(cwd=str(tmp_path / "linked"), setting_sources=["local"]) == os.path.realpath(path)
+
+
+@pytest.mark.parametrize("content, says", [
+    ("{not json", "could not be parsed as JSON"),
+    ("[]", "is not a JSON object"),
+    ({"hooks": []}, "not in a form"),
+    ({"hooks": {"PreToolUse": {}}}, "not in a form"),
+    ({"hooks": {"PreToolUse": ["x"]}}, "not in a form"),
+    ({"hooks": {"PreToolUse": [{"matcher": "Bash"}]}}, "not in a form"),
+    ({"env": {"CLAUDE_CONFIG_DIR": "/elsewhere"}}, "whose env sets CLAUDE_CONFIG_DIR"),
+    ({"env": {"CLAUDE_CODE_PLUGIN_DIRS": "/plugins"}}, "whose env sets CLAUDE_CODE_PLUGIN_DIRS"),
+])
+def test_a_settings_file_the_adapter_cannot_make_out_turns_path_off(why_off, tmp_path, content, says):
+    path = write(tmp_path / FILES["project"], content)
+    reason = why_off(setting_sources=["project"])
+    assert reason.startswith(str(path)) and says in reason
+
+
+def test_a_settings_file_that_cannot_be_read_turns_path_off(why_off, tmp_path):
+    path = tmp_path / FILES["project"]
+    path.mkdir(parents=True)
+    assert "is not a regular file" in why_off(setting_sources=["project"])
+    path.rmdir()
+    write(path, {}).chmod(0)
+    if os.access(path, os.R_OK):
+        pytest.skip("this account reads any file")
+    assert "could not be read (PermissionError)" in why_off(setting_sources=["project"])
+
+
+@pytest.mark.parametrize("content", [
+    "", {}, {"model": "x"}, {"hooks": {}}, {"hooks": {"PostToolUse": hooks()["PreToolUse"]}},
+    {"hooks": {"PreToolUse": [{"matcher": SEND, "hooks": []}]}}, "\ufeff{}",
+])
+def test_settings_without_a_pre_tool_use_hook_keep_path(why_off, tmp_path, content):
+    write(tmp_path / FILES["project"], content)
+    assert why_off(setting_sources=["project"]) is None
+
+
+# ── matchers ──
+
+@pytest.mark.parametrize("matcher, off", [
+    ("", True), ("*", True), (SEND, True), (f"Bash|{SEND}", True), (f"Bash, {SEND}", True), ("mcp__ag_ui__.*", True),
+    ("mcp__.*__send_file", True), ("[", True), (None, True),
+    ("Bash", False), ("Bash|Write", False), ("send_file", False), ("mcp__ag_ui", False), ("^Bash", False),
+])
+def test_which_matchers_turn_path_off(why_off, matcher, off):
+    assert (why_off(settings=json.dumps(hooked(matcher))) == "the `settings` option") is off
+
+
+def test_a_hook_without_a_matcher_turns_path_off(why_off):
+    settings = {"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "exit 2"}]}]}}
+    assert why_off(settings=json.dumps(settings)) == "the `settings` option"
+
+
+# ── the settings option ──
+
+def test_the_settings_option_counts_inline_and_as_a_file(why_off, workdir):
+    path = write(workdir / "extra.json", hooked())
+    assert why_off(settings=json.dumps(hooked())) == "the `settings` option"
+    assert why_off(settings="extra.json") == os.path.realpath(path)
+    assert why_off(settings=str(path)) == str(path)
+    assert why_off(extra_args={"settings": json.dumps(hooked())}) == "the `settings` extra argument"
+    assert why_off(settings='{"permissions": {}}') is None
+    assert "could not be parsed" in why_off(settings='{"hooks": ')
+
+
+# ── turning hooks off ──
+
+def test_disable_all_hooks_keeps_path(why_off, tmp_path):
+    write(tmp_path / FILES["user"], hooked())
+    everything = ["user", "project", "local"]
+    assert why_off(setting_sources=everything, settings=json.dumps(OFF)) is None
+    # Beside its own hooks too.
+    assert why_off(settings=json.dumps(hooked(**OFF))) is None
+
+
+def test_disable_all_hooks_that_may_not_hold_turns_path_off(why_off, tmp_path):
+    user = write(tmp_path / FILES["user"], OFF)
+    option = json.dumps(hooked())
+    assert why_off(setting_sources=["user"], settings=option) is None
+    # A file that comes later sets it back.
+    project = write(tmp_path / FILES["project"], {"disableAllHooks": False})
+    assert why_off(setting_sources=["user", "project"], settings=option) == "the `settings` option"
+    project.unlink()
+    # Not a boolean: the CLI does not take it.
+    write(user, {"disableAllHooks": "true"})
+    assert why_off(setting_sources=["user"], settings=option) == "the `settings` option"
+    # The CLI drops a whole document over a value it finds invalid.
+    write(user, {**OFF, "permissions": "nonsense"})
+    assert why_off(setting_sources=["user"], settings=option) == "the `settings` option"
+
+
+@pytest.mark.parametrize("schema, off", [
+    ('"https://json.schemastore.org/claude-code-settings.json"', False), ('"any text"', False), ('""', False),
+    ("5", True), ("null", True), ("{}", True), ("1e999", True),
+    ("NaN", True), ("Infinity", True), ("-Infinity", True),
+])
+def test_disable_all_hooks_beside_a_schema_the_cli_rejects_turns_path_off(why_off, tmp_path, schema, off):
+    user = write(tmp_path / FILES["user"], hooked())
+    write(tmp_path / FILES["project"], f'{{"$schema": {schema}, "disableAllHooks": true}}')
+    reason = why_off(setting_sources=["user", "project"])
+    assert (reason is not None) is off
+    if schema in ("5", "null", "{}", "1e999"):
+        assert reason == str(user)
+
+
+@pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity"])
+def test_a_number_json_does_not_have_turns_path_off(why_off, tmp_path, managed, number):
+    # The CLI drops such a file, or does not start over it (managed settings, the `settings` option).
+    path = write(tmp_path / FILES["project"], f'{{"cleanupPeriodDays": {number}}}')
+    assert why_off(setting_sources=["project"]) == f"{path}, which could not be parsed as JSON"
+    assert "could not be parsed" in why_off(settings=f'{{"x": {number}}}')
+    write(managed / "managed-settings.json", f'{{"x": {number}, "disableAllHooks": true}}')
+    assert "could not be parsed" in why_off()
+
+
+# ── managed settings ──
+
+def test_managed_settings_files_count(why_off, managed):
+    base = write(managed / "managed-settings.json", hooked())
+    assert why_off() == str(base)
+    base.unlink()
+    drop_in = write(managed / "managed-settings.d" / "10-hooks.json", hooked())
+    assert why_off() == str(drop_in)
+    # Only managed settings turn a managed hook off.
+    assert why_off(settings=json.dumps(OFF)) == str(drop_in)
+    write(base, OFF)
+    assert why_off(settings=json.dumps(hooked())) is None
+    drop_in.unlink()
+    write(managed / "managed-settings.d" / "ignored.txt", hooked())
+    write(managed / "managed-settings.d" / ".hidden.json", hooked())
+    write(base, {})
+    assert why_off() is None
+    write(base, "{")
+    assert "could not be parsed" in why_off()
+    write(base, {"policyHelper": {"path": "/bin/helper"}})
+    assert "policyHelper" in why_off()
+
+
+@pytest.mark.parametrize("lock, off", [
+    ({"allowManagedHooksOnly": True}, False), ({"allowManagedHooksOnly": False}, True),
+    ({"strictPluginOnlyCustomization": True}, False), ({"strictPluginOnlyCustomization": ["hooks"]}, False),
+    ({"strictPluginOnlyCustomization": ["skills"]}, True),
+])
+def test_a_managed_lock_leaves_only_managed_hooks(why_off, managed, config, lock, off):
+    settings = json.dumps(hooked())
+    write(managed / "managed-settings.json", lock)
+    assert (why_off(settings=settings) == "the `settings` option") is off
+    # Not when another managed source may be the one the CLI follows.
+    write(config / "remote-settings.json", {"model": "x"})
+    assert why_off(settings=settings) == "the `settings` option"
+    # Nor when a drop-in sets it back.
+    (config / "remote-settings.json").unlink()
+    write(managed / "managed-settings.d" / "z.json", {key: False for key in lock})
+    assert why_off(settings=settings) == "the `settings` option"
+
+
+def test_a_lock_outside_managed_settings_changes_nothing(why_off):
+    assert why_off(settings=json.dumps(hooked(allowManagedHooksOnly=True))) == "the `settings` option"
+
+
+def test_saved_server_managed_settings_count(why_off, config):
+    path = write(config / "remote-settings.json", hooked())
+    assert why_off() == str(path)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS managed preferences")
+def test_macos_managed_preferences_count(why_off, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings_hooks, "_MANAGED_PREFERENCES", tmp_path)
+    path = tmp_path / "com.anthropic.claudecode.plist"
+    path.write_bytes(plistlib.dumps(hooked()))
+    assert why_off() == str(path)
+    path.write_bytes(b"not a plist")
+    assert "could not be parsed" in why_off()
+
+
+@pytest.mark.parametrize("platform, directory", [
+    ("darwin", "/Library/Application Support/ClaudeCode"), ("linux", "/etc/claude-code"),
+])
+def test_the_managed_directory_is_the_systems(monkeypatch, platform, directory):
+    monkeypatch.setattr(sys, "platform", platform)
+    assert str(SYSTEM_SETTINGS_DIR()) == directory
+
+
+# ── plugins ──
+
+@pytest.fixture
+def plugin(tmp_path):
+    write(tmp_path / "plugin" / ".claude-plugin" / "plugin.json", {"name": "plugin"})
+    return tmp_path / "plugin"
+
+
+@pytest.mark.parametrize("given", ["option", "environment", "parent-directory", "skills-directory", "extra-argument"])
+def test_a_plugins_hook_turns_path_off(why_off, plugin, config, given):
+    path = write(plugin / "hooks" / "hooks.json", hooked())
+    options: dict = {
+        "option": {"plugins": [{"type": "local", "path": str(plugin)}]},
+        "environment": {"env": {"CLAUDE_CODE_PLUGIN_DIRS": str(plugin)}},
+        "parent-directory": {"plugins": [{"type": "local", "path": str(plugin.parent)}]},
+        "skills-directory": {"setting_sources": ["user"]},
+        "extra-argument": {"extra_args": {"plugin-dir": str(plugin)}},
+    }[given]
+    if given == "skills-directory":
+        path = config / "skills" / "plugin" / "hooks" / "hooks.json"
+        write(path, hooked())
+    assert why_off(**options) == str(path)
+    if given != "skills-directory":
+        assert why_off(settings=json.dumps(OFF), **options) is None
+    write(path, hooked("Bash"))
+    assert why_off(**options) is None
+
+
+@pytest.mark.parametrize("declared", [hooks(), "./more.json", ["./more.json"], [hooks("Bash"), hooks()]])
+def test_a_hook_a_plugins_manifest_declares_turns_path_off(why_off, plugin, declared):
+    write(plugin / "more.json", hooked())
+    write(plugin / ".claude-plugin" / "plugin.json", {"name": "plugin", "hooks": declared})
+    assert why_off(plugins=[{"type": "local", "path": str(plugin)}])
+
+
+def test_a_plugin_the_adapter_cannot_read_turns_path_off(why_off, plugin, tmp_path):
+    options = {"plugins": [{"type": "local", "path": str(plugin)}]}
+    assert why_off(**options) is None
+    write(plugin / "hooks" / "hooks.json", {"modules": ["./register.js"]})
+    assert "code the adapter cannot read" in why_off(**options)
+    archive = write(tmp_path / "plugin.zip", "zip")
+    assert "archive" in why_off(plugins=[{"type": "local", "path": str(archive)}])
+
+
+def test_an_enabled_marketplace_plugin_turns_path_off(why_off, tmp_path, managed):
+    enabled = json.dumps({"enabledPlugins": {"checks@team": True}})
+    assert "the plugin checks@team enabled in the `settings` option" in why_off(settings=enabled)
+    assert why_off(settings=json.dumps({"enabledPlugins": {"checks@team": False}})) is None
+    # An added directory's settings enable plugins, once the run loads settings files.
+    write(tmp_path / "added" / ".claude" / "settings.json", {"enabledPlugins": {"checks@team": True}, **hooked()})
+    assert why_off(add_dirs=[str(tmp_path / "added")]) is None
+    assert "checks@team" in why_off(add_dirs=[str(tmp_path / "added")], setting_sources=["project"])
+    # A plugin managed settings enable runs its hooks whatever other settings say.
+    write(managed / "managed-settings.json", {"enabledPlugins": {"checks@team": True}, "allowManagedHooksOnly": True})
+    assert "checks@team" in why_off(settings=json.dumps(OFF))
+
+
+# ── the run ──
+
+async def test_a_run_looks_once_off_the_event_loop_and_offers_send_file_as_declared(
+        monkeypatch, make_input, workdir, config, caplog):
+    looked = []
+    look = adapter_module.settings_hook_covering
+
+    def looking(options, tool_name):
+        looked.append(threading.current_thread() is threading.main_thread())
+        return look(options, tool_name)
+
+    monkeypatch.setattr(adapter_module, "settings_hook_covering", looking)
+    with caplog.at_level(logging.WARNING, logger="ag_ui_claude_sdk"):
+        _, seen = await run_adapter(monkeypatch, make_input, workdir, [("toolu_1", {"name": "a.md", "content": "A"}, True)],
+                                    options={"settings": json.dumps(hooked())})
+    assert looked == [False]
+    assert len([record for record in caplog.records if "without `path`" in record.getMessage()]) == 1
+    assert not getattr(seen["options"], OFFERED)
+    # The host's PreToolUse hooks stay with the CLI, and the adapter's own waits for no upload.
+    assert [matcher.timeout for matcher in seen["options"].hooks["PreToolUse"]] == [None]
+
+
+def test_each_run_looks_anew(why_off, config):
+    path = write(config / "settings.json", hooked("Bash"))
+    assert why_off(setting_sources=["user"]) is None
+    write(path, hooked())
+    assert why_off(setting_sources=["user"]) == str(path)
+
+
+async def test_a_run_that_would_offer_no_path_does_not_look(monkeypatch, make_input, workdir, config):
+    monkeypatch.setattr(adapter_module, "settings_hook_covering", lambda *_: pytest.fail("looked"))
+    await run_adapter(monkeypatch, make_input, workdir, [], forwarded_props={}, options={"settings": json.dumps(hooked())})
+    await run_adapter(monkeypatch, make_input, workdir, [], configured=False, options={"settings": json.dumps(hooked())})
