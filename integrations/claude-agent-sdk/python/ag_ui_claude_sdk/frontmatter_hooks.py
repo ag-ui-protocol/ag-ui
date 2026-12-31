@@ -49,25 +49,29 @@ class Budget:
 
     def __init__(self) -> None:
         self._entries = MOST_ENTRIES
-        self._files = MOST_FILES
+        self._seen_files: set[tuple[int, int] | Path] = set()
 
     def entry(self, directory: "str | Path") -> None:
         self._entries -= 1
         if self._entries < 0:
             raise Unclear(f"{directory}, reached after {MOST_ENTRIES} files and directories, where the adapter stops looking")
 
-    def file(self, path: Path) -> None:
-        self._files -= 1
-        if self._files < 0:
+    def first_read(self, path: Path, info: os.stat_result) -> bool:
+        """Whether the file at ``path`` was not read yet, under this name or another; it then counts."""
+        key = (info.st_dev, info.st_ino) if info.st_ino else path
+        if key in self._seen_files:
+            return False
+        if len(self._seen_files) >= MOST_FILES:
             raise Unclear(f"{path}, reached after {MOST_FILES} skills, commands and subagents, where the adapter stops looking")
+        self._seen_files.add(key)
+        return True
 
 
 # ── one file ──
 
 def declared_hooks(path: Path, budget: Budget) -> Any:
-    """The ``hooks`` value in the file's frontmatter; None when it has none, or there is no such file."""
-    budget.file(path)
-    text = _frontmatter(path)
+    """The ``hooks`` value in the file's frontmatter; None when it has none, there is no such file, or it was read before."""
+    text = _frontmatter(path, budget)
     if text is None or not _MAY_DECLARE_HOOKS.search(text):
         return None
     try:
@@ -78,11 +82,14 @@ def declared_hooks(path: Path, budget: Budget) -> Any:
     return (values.get("hooks") or None) if isinstance(values, dict) else None
 
 
-def _frontmatter(path: Path) -> str | None:
+def _frontmatter(path: Path, budget: Budget) -> str | None:
     """The text between the file's ``---`` markers. Only the head of the file is read."""
     try:
-        if not stat.S_ISREG(path.stat().st_mode):
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode):
             raise Unclear(f"{path}, which is not a regular file")
+        if not budget.first_read(path, info):
+            return None
         with path.open("rb") as file:
             head = file.read(MOST_FRONTMATTER_BYTES + 1)
     except (OSError, ValueError) as error:

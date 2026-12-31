@@ -1072,7 +1072,8 @@ class ClaudeAgentAdapter:
                                            for matcher in host_send_file_hooks)
                 options.hooks = {**(options.hooks or {}), "PreToolUse": [*(options.hooks or {}).get("PreToolUse", []), HookMatcher(hooks=[durable_hook], timeout=matcher_timeout)]}
                 if (recovery.frontend_result is not None and options.can_use_tool is None
-                        and options.permission_prompt_tool_name is None):
+                        and options.permission_prompt_tool_name is None
+                        and "permission-prompt-tool" not in (options.extra_args or {})):
                     # An `ask` rule holds for the replayed call too, though its hook allows it. With
                     # nobody to ask, the CLI would deny it and the client's result would be lost.
                     options.hooks["PermissionRequest"] = [*options.hooks.get("PermissionRequest", []),

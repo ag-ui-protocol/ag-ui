@@ -371,8 +371,9 @@ it. So does a rule that seems meant for `send_file` but is not in the CLI's form
 or `ask` value that is not. Rules for other tools, such as `Bash(git push:*)`, keep `path`.
 
 A deferred call that is replayed with the client's result is held to the rule as well. When the host
-gives neither `can_use_tool` nor `permission_prompt_tool_name`, the adapter lets that one call through,
-for any frontend tool: the client has already run it, and the replay only hands its result to Claude.
+gives neither `can_use_tool` nor `permission_prompt_tool_name` (or the `permission-prompt-tool` extra
+argument), the adapter lets that one call through, for any frontend tool: the client has already run it,
+and the replay only hands its result to Claude.
 Otherwise the host is asked then, and refusing ends the run with `RUN_ERROR`. In `dontAsk` mode the CLI
 denies the replay without asking.
 

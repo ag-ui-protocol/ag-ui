@@ -911,6 +911,19 @@ def test_a_search_past_its_limits_turns_path_off(why_off, config, workdir, monke
         assert "where the adapter stops looking" in why_off(setting_sources=["project"])
 
 
+def test_the_file_limit_counts_each_file_there_is_once(why_off, monkeypatch, tmp_path, workdir):
+    monkeypatch.setattr(frontmatter_hooks, "MOST_FILES", 5)
+    # The user's skills are looked at as skills and as plugins, and each has places that hold no file.
+    for n in range(5):
+        write(tmp_path / "config" / "skills" / f"skill-{n}" / "SKILL.md", definition(None))
+    (tmp_path / "config" / "skills" / "empty").mkdir()
+    (tmp_path / "config" / "commands").mkdir()
+    (tmp_path / "config" / "commands" / "again.md").symlink_to(tmp_path / "config" / "skills" / "skill-0" / "SKILL.md")
+    assert why_off(setting_sources=["user"]) is None
+    write(tmp_path / "config" / "skills" / "one-more" / "SKILL.md", definition(None))
+    assert "reached after 5 skills, commands and subagents" in why_off(setting_sources=["user"])
+
+
 # ── the run ──
 
 async def test_a_run_looks_once_off_the_event_loop_and_offers_send_file_as_declared(

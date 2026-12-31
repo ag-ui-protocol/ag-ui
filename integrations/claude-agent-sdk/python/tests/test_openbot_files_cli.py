@@ -763,3 +763,38 @@ async def test_a_send_deferred_under_managed_rules_only_replays_with_its_result(
     assert asked == []
     assert pending(events) == [SECOND]
     assert fake.requests == []
+
+
+APPROVALS = """
+import json
+from mcp.server.fastmcp import FastMCP
+
+server = FastMCP("approvals")
+
+
+@server.tool()
+def decide(tool_name: str, input: dict, tool_use_id: str = "") -> str:
+    return json.dumps({"behavior": "deny", "message": "The approver says no."})
+
+
+server.run()
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("given", ["option", "extra-argument"])
+async def test_a_hosts_permission_prompt_tool_decides_the_replay_under_an_ask_rule(tmp_path, monkeypatch, make_input, given):
+    config = tmp_path / "claude"
+    config.mkdir()
+    (config / "settings.json").write_text(json.dumps({"permissions": {"ask": ["mcp__ag_ui"]}}))
+    (tmp_path / "approvals.py").write_text(APPROVALS)
+    tool = "mcp__approvals__decide"
+    extra: dict = ({"permission_prompt_tool_name": tool} if given == "option"
+                   else {"extra_args": {"permission-prompt-tool": tool}})
+    events, fake, server = await run_once(
+        tmp_path, monkeypatch, make_input, replay=True, setting_sources=["user"],
+        mcp_servers={"approvals": {"command": sys.executable, "args": [str(tmp_path / "approvals.py")]}}, **extra)
+    # It refuses, so the client's result does not reach Claude.
+    assert events[-1].type == "RUN_ERROR", events[-1]
+    assert CLIENT_RESULT not in json.dumps([request["messages"] for request in server.model_requests])
+    assert fake.requests == []
