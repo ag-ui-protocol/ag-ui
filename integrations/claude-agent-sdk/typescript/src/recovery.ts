@@ -158,7 +158,7 @@ export class RecoveryRun {
    */
   readonly abandonedChildren = new Set<string>();
   private childTools = new Map<string, ChildTool>();
-  /** Scoped child identities a host PreToolUse hook deferred. */
+  /** Scoped child identities a PreToolUse hook deferred. */
   private hostDeferredTools = new Set<string>();
   /**
    * Parent IDs seen on results before the child's assistant record bound its
@@ -262,8 +262,12 @@ export class RecoveryRun {
       }),
     );
   }
-  checkpointDeferred(sessionId: string, profile: string): boolean {
-    if (this.deferredTools.size < 2) return false;
+  checkpointDeferred(
+    sessionId: string,
+    profile: string,
+    childDeferred = false,
+  ): boolean {
+    if (this.deferredTools.size < 2 && !childDeferred) return false;
     if (!sessionId)
       throw new Error("Deferred batch is missing its original session UUID.");
     this.observe(sessionId, profile);
@@ -470,14 +474,15 @@ export class RecoveryRun {
           Array.isArray(input.tool_input)
         )
           throw new Error("Deferred tool input must be an object.");
-        this.deferredTools.set(
-          input.tool_use_id,
-          structuredClone({
-            id: input.tool_use_id,
-            name: input.tool_name,
-            input: { ...input.tool_input },
-          }),
-        );
+        const tool: SDKDeferredToolUse = {
+          id: input.tool_use_id,
+          name: input.tool_name,
+          input: { ...input.tool_input },
+        };
+        // A child can reuse a parent's tool ID, so track it under its agent.
+        // Otherwise the parent's result would clear the child's deferral.
+        if (input.agent_id) this.observeHostDeferral(tool, input.agent_id);
+        else this.deferredTools.set(tool.id, structuredClone(tool));
       }
       return this.frontendNames.has(input.tool_name)
         ? {
