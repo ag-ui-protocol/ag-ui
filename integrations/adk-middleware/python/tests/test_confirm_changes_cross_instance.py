@@ -215,6 +215,52 @@ class TestConfirmChangesAcrossInstances:
         assert REJECTION in content_text(llm_b.last_contents[-1]).lower()
 
 
+class TestFailedSessionRead:
+    @pytest.mark.asyncio
+    async def test_one_failed_read_does_not_lose_the_decision(self):
+        """Each session read of the run fails once, in its own thread."""
+        lost = []
+        lookup_errors = 0
+        failing_read = 1
+        while True:
+            store = InMemorySessionService()
+            agent_a, _ = _instance(store)
+            _, confirm_id, history = await _propose(agent_a)
+            answered = history + [_rejection(confirm_id)]
+            agent_b, llm_b = _instance(store, proposes=False)
+            get_session = store.get_session
+            reads = 0
+
+            async def fail_once(**kwargs):
+                nonlocal reads
+                reads += 1
+                if reads == failing_read:
+                    raise RuntimeError("backend unavailable")
+                return await get_session(**kwargs)
+
+            store.get_session = fail_once
+            last = (await collect(agent_b, run_input(THREAD, "run-2", answered)))[-1]
+            store.get_session = get_session
+            if reads < failing_read:
+                break
+
+            if getattr(last, "code", None) == "SESSION_LOOKUP_ERROR":
+                lookup_errors += 1
+                assert llm_b.turn_count == 0
+                last = (await collect(agent_b, run_input(THREAD, "run-3", answered)))[-1]
+                assert last.type == EventType.RUN_FINISHED
+            # An error of the ADK run itself comes after the decision was handed on.
+            if last.type == EventType.RUN_FINISHED and not (
+                llm_b.turn_count == 1
+                and REJECTION in content_text(llm_b.last_contents[-1]).lower()
+            ):
+                lost.append(failing_read)
+            failing_read += 1
+
+        assert lost == []
+        assert lookup_errors > 0
+
+
 class TestPendingConfirmChangesStateKey:
     @pytest.mark.asyncio
     async def test_key_never_reaches_client_snapshots(self):

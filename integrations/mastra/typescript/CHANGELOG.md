@@ -4,6 +4,25 @@
 
 - Subclasses can override `constructClone(config)` to preserve their `run()` behavior and supply any required constructor arguments. By default, `clone()` still creates a base `MastraAgent`. It copies the public alias, headers and middleware list onto the fresh instance.
 - `getCapabilities()` now declares the adapter package version as `identity.metadata.adapterVersion`, so a host can tell which bridge release an app runs.
+- Durable agents registered on a `Mastra` instance accept valid approval and resume answers again.
+- Declined tool calls return a `TOOL_CALL_RESULT` with the decline reason on newer Mastra versions, which report them as `tool-output-denied`.
+- A `cancelled` entry for a suspended tool waits up to two seconds for the paused run to be stored before it is matched, so a mismatched entry ends with `MASTRA_INTERRUPT_NOT_PENDING` in that case too.
+
+## 2.2.0 — 2026-12-30
+
+- Durable agent runs now end at tool suspensions; adapter passes `closeOnSuspend` on local and remote `stream()` calls, preventing hung runs (fixes #3485).
+- Local resume entries must match the pending interrupt; answers from a different thread or resource are refused with `MASTRA_INTERRUPT_NOT_PENDING`. Remote agents are not checked.
+- Cancelled resume entries are now matched to the paused call; mismatched entries end with `MASTRA_INTERRUPT_NOT_PENDING` instead of declining the current pause.
+- Server tools are kept when a client tool shares a name with an agent, memory or default toolset tool; the client tool is dropped with a warning.
+- Subclasses can override the new `constructClone(config)` to keep their own type and state in `clone()`. By default, `clone()` still returns a base `MastraAgent`.
+- Raised `fast-json-patch` requirement to `^3.2.0`.
+
+### Breaking changes
+
+- For local agents, a resume entry must match the pending interrupt of the same thread and resource. Any other answer ends the run with `MASTRA_INTERRUPT_NOT_PENDING`. This includes a run that paused under one `resourceId` and is answered under another, for example a guest who signs in before answering.
+- Requests for one thread should go to one server process at a time. A local agent that isn't registered on a `Mastra` instance must pause and resume in the same process and on the same agent object.
+- Local interrupt ids now carry an extra unique suffix; clients must send the id back unchanged.
+- Client tools sharing a name with a server-side tool are now dropped with a warning instead of being offered.
 
 ## 2.1.1 — 2026-12-08
 

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Leave tool calls without a result out of the history rebuilt from the client's messages (`replay_history_into_strands`, no session manager). The model is called on the rest of the conversation, and a server tool runs when the model asks for it in the run. When the messages end on such a call and no user turn or tool result is left last, the run finishes without calling the model. Approval and interrupt resumes, and calls with a result, are unchanged.
 - Add `StrandsHarnessAgent`, a separate entry point that serves a Strands harness (`strands-harness`) over AG-UI, Python only. It calls `create_harness` once per thread instead of cloning a template, which a harness does not survive: its context manager, memory and background tasks stay on the template while the tools that need them are carried to every thread. Takes the `create_harness` options as a mapping or a per-thread callable; install `strands-harness` beside this package (it is not a dependency: it needs `strands-agents` 1.65+). Everything after the build is `StrandsAgent`.
 - Publish approvals raised by Strands' own `HumanInTheLoop` gate (`interventions=[HumanInTheLoop()]`, and the harness's `interventions="ask"` / `"smart"`) as `tool_call` approval interrupts, answered with `{"approved": bool}`. They were published as generic interrupts and answered with the generic envelope, which the gate reads as a denial, so no such call could ever be approved.
 - Announce background-task results. Strands hands a finished background task back by writing a tool use and its result into the conversation without streaming either; the client now receives them as a tool call with its result, in `MESSAGES_SNAPSHOT` too, and the model's answers on either side stay separate messages.
@@ -24,6 +25,18 @@
 - Deliver audio only when `StrandsAgentConfig.audio_input_supported` is `True`. It defaults to `False`: the adapter does not infer audio support from the provider class, since a Bedrock model id without audio input rejects the request at the service. Omitting the flag leaves audio disabled, and the attachment is reported in `MediaDropped` with the reason `configured model does not support audio input`, before a URL source is fetched and before anything reaches session history, on the live turn and on replayed history alike. A text turn with a dropped clip still completes, and an audio-only turn ends with `MEDIA_RESOLUTION_FAILED` without saving a turn.
 - Count delivered audio in `MediaDropped.delivered`.
 - Keep the client's original attachment filenames (`metadata.filename` or `metadata.fileName`) in native persistence: the user message records each named image, document, video and delivered audio block under `metadata.custom["ag-ui"]["attachments"]`, which Strands stores with the message and keeps out of provider requests. The model-visible document name stays neutral.
+
+## 1.2.1 — 2026-12-30
+
+- Run now finishes without calling the model when rebuilt history ends on the assistant's own text, which some models reject.
+- Tool calls without a later result are now omitted from the replayed history (no session manager); the model is called on the rest and may reissue the call.
+- Calls with results, approval/interrupt resumes, and client-answered tools are unchanged.
+- Updated vulnerable dependencies in Python lockfiles.
+- Documentation example routes now use a trailing slash.
+
+### Breaking changes
+
+- Without a session manager, a tool call lacking a later result is dropped when rebuilding history for Strands; verify flows that relied on such open calls being replayed.
 
 ## 1.2.0 — 2026-12-08
 

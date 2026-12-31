@@ -318,6 +318,8 @@ add_adk_fastapi_endpoint(app, agent, path="/chat")
 4. The middleware resumes ADK execution with the stored `invocation_id`, restoring the agent's position
 5. The agent continues from where it left off with the user's response
 
+Requests for one thread must reach one server process at a time.
+
 With `emit_interrupt_outcome=True` (default `False`), a tool confirmation (`tool_context.request_confirmation()`) additionally ends its run with an interrupt outcome on `RUN_FINISHED`. Enable it only with a frontend that resumes via `RunAgentInput.resume`; see [TOOLS.md](./TOOLS.md#interrupts-and-resume).
 
 **When to use `from_app()` vs direct `ADKAgent()`:**

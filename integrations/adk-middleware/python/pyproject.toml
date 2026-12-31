@@ -1,7 +1,7 @@
 [project]
 name = "ag_ui_adk"
 description = "ADK Middleware for AG-UI Protocol"
-version = "0.15.1"
+version = "0.16.0"
 license-files = ["LICENSE"]
 readme = "README.md"
 authors = [
@@ -93,8 +93,8 @@ dev = [
     "pytest-asyncio>=1.0.0",
     "pytest-cov>=6.2.1",
     "pytest-xdist>=3.8.0",
-    # Database fixtures need ADK's optional database dependencies on 2.x.
-    "google-adk[db]>=1.28.1,<3.0.0",
+    # Database and Vertex AI session fixtures need ADK's optional dependencies on 2.x.
+    "google-adk[db,gcp]>=1.28.1,<3.0.0",
     # SQLAlchemy's async engine (used by ADK's ``DatabaseSessionService`` in
     # several test fixtures) requires greenlet. ``google-adk[db]`` 2.0 pulls
     # aiosqlite but not greenlet, so we declare it explicitly here.
