@@ -287,3 +287,57 @@ jobs:
       - name: Run tests against the newest release
         working-directory: integrations/adk-middleware/js
         run: pnpm exec vitest run
+
+  # The lockfile pins @mastra/core 1.47.0, whose durable agents cannot resume a
+  # paused run natively, so the locked job covers them through a test subclass.
+  # This job runs the same suites on a version that can. The version is exact,
+  # so unlike the "latest" jobs above it gates merges.
+  mastra-typescript-native-durable:
+    name: mastra-typescript-native-durable
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version-file: ".node-version"
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413  # v6.1.0
+        with:
+          version: 10.33.4
+
+      - name: Install dependencies with Mastra 1.91.0
+        # This read-only job discards its lockfile changes with the runner.
+        # With the new lockfile pnpm 10.33.4 links a workspace package and a
+        # registry copy of it to the same hoisted path at once and fails with
+        # ENOENT, so workspace packages are not hoisted here.
+        run: | # zizmor: ignore[adhoc-packages]
+          set -euo pipefail
+          pnpm -C integrations/mastra/typescript add -D --save-exact --lockfile-only @mastra/core@1.91.0
+          pnpm install --frozen-lockfile --config.hoist-workspace-packages=false
+
+      - name: Build workspace dependencies
+        run: pnpm exec nx build @ag-ui/mastra
+
+      - name: Check the installed version
+        working-directory: integrations/mastra/typescript
+        run: |
+          node -e 'const { version } = require("@mastra/core/package.json"); if (version !== "1.91.0") throw new Error("Resolved @mastra/core " + version)'
+
+      - name: Typecheck
+        working-directory: integrations/mastra/typescript
+        run: pnpm exec tsc --noEmit
+
+      - name: Run the resume and approval tests, none skipped
+        working-directory: integrations/mastra/typescript
+        run: |
+          set -euo pipefail
+          pnpm exec vitest run durable-resume.test.ts tool-approval.test.ts interrupt-bridge.test.ts \
+            --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/mastra.json"
+          node -e 'const r = require(process.argv[1]); if (r.numPassedTests !== r.numTotalTests || r.testResults.length !== 3) throw new Error(r.numPassedTests + " of " + r.numTotalTests + " tests passed in " + r.testResults.length + " files")' "$RUNNER_TEMP/mastra.json"

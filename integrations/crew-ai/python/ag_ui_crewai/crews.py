@@ -373,6 +373,18 @@ class ChatWithCrewFlow(Flow):
         params.update(call_owned)  # call-owned settings win on collision.
         return params
 
+    def _provider_messages(self) -> list:
+        """Return the chat history without the client's reasoning messages.
+
+        AG-UI clients replay the reasoning this flow streamed as
+        ``role="reasoning"`` messages, a role chat-completions providers reject.
+        """
+        return [
+            message
+            for message in self.state["messages"]
+            if message.get("role") != "reasoning"
+        ]
+
     @start()
     async def chat(self):
         """Chat with the crew"""
@@ -387,7 +399,7 @@ class ChatWithCrewFlow(Flow):
                 "content": system_message,
                 "id": str(uuid.uuid4()) + "-system"
             },
-            *self.state["messages"]
+            *self._provider_messages()
         ]
 
         tools = [action for action in self.state["copilotkit"]["actions"]
@@ -475,7 +487,7 @@ class ChatWithCrewFlow(Flow):
                                                "user's request.",
                                     "id": str(uuid.uuid4()) + "-system"
                                 },
-                                *self.state["messages"]
+                                *self._provider_messages()
                             ],
                             tools=tools,
                             parallel_tool_calls=False,
@@ -504,7 +516,7 @@ class ChatWithCrewFlow(Flow):
                                     "content": "Indicate to the user that the crew has exited",
                                     "id": str(uuid.uuid4()) + "-system"
                                 },
-                                *self.state["messages"]
+                                *self._provider_messages()
                             ],
                             tools=tools,
                             parallel_tool_calls=False,
