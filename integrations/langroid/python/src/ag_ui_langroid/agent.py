@@ -38,6 +38,34 @@ from ag_ui.core import (
 from .types import LangroidAgentConfig, ToolBehavior, ToolCallContext, maybe_await
 
 
+def _extract_text_parts(content: List[Any]) -> Optional[str]:
+    text_parts: List[str] = []
+    dropped_types: List[str] = []
+    for block in content:
+        # Parsed 1.0 input carries TextPart models; raw
+        # payloads may still pass dicts or bare strings.
+        if isinstance(block, TextPart):
+            text_parts.append(block.text)
+        elif isinstance(block, str):
+            text_parts.append(block)
+        elif isinstance(block, dict):
+            if "text" in block and block.get("type", "text") == "text":
+                text_parts.append(block["text"])
+            else:
+                dropped_types.append(str(block.get("type", "unknown")))
+        else:
+            dropped_types.append(
+                str(getattr(block, "type", type(block).__name__))
+            )
+    if dropped_types:
+        logger.warning(
+            "Langroid adapter only forwards text content; dropping "
+            f"{len(dropped_types)} non-text content part(s) of type(s): "
+            f"{', '.join(sorted(set(dropped_types)))}"
+        )
+    return " ".join(text_parts) if text_parts else None
+
+
 class LangroidAgent:
     """Langroid Agent wrapper for AG-UI integration.
     
@@ -149,7 +177,11 @@ class LangroidAgent:
                 max_iterations = 20
                 iteration_count = 0
                 
-                llm_response_input = "" if has_pending_tool_result else user_message
+                if has_pending_tool_result:
+                    # Pass the frontend tool result to the LLM so it can answer from it.
+                    llm_response_input = self._extract_tool_result_content(input_data.messages)
+                else:
+                    llm_response_input = user_message
                 llm_response = actual_agent.llm_response(llm_response_input)
 
                 if llm_response is None:
@@ -1066,6 +1098,20 @@ class LangroidAgent:
         logger.warning("Agent does not support clone() — returning shared instance")
         return self._agent
 
+    @staticmethod
+    def _extract_tool_result_content(messages: Optional[List[Any]]) -> str:
+        """Join the content of the trailing ``role: "tool"`` messages."""
+        contents: List[str] = []
+        for msg in reversed(messages or []):
+            if getattr(msg, "role", None) != "tool":
+                break
+            content = getattr(msg, "content", None)
+            if isinstance(content, list):
+                content = _extract_text_parts(content)
+            if isinstance(content, str) and content:
+                contents.append(content)
+        return "\n".join(reversed(contents))
+
     def _extract_user_message(self, messages: Optional[List[Any]]) -> str:
         """Extract the latest user message from AG-UI messages."""
         if not messages:
@@ -1078,31 +1124,8 @@ class LangroidAgent:
                     if isinstance(content, str):
                         return content
                     elif isinstance(content, list):
-                        text_parts: List[str] = []
-                        dropped_types: List[str] = []
-                        for block in content:
-                            # Parsed 1.0 input carries TextPart models; raw
-                            # payloads may still pass dicts or bare strings.
-                            if isinstance(block, TextPart):
-                                text_parts.append(block.text)
-                            elif isinstance(block, str):
-                                text_parts.append(block)
-                            elif isinstance(block, dict):
-                                if "text" in block and block.get("type", "text") == "text":
-                                    text_parts.append(block["text"])
-                                else:
-                                    dropped_types.append(str(block.get("type", "unknown")))
-                            else:
-                                dropped_types.append(
-                                    str(getattr(block, "type", type(block).__name__))
-                                )
-                        if dropped_types:
-                            logger.warning(
-                                "Langroid adapter only forwards text content; dropping "
-                                f"{len(dropped_types)} non-text content part(s) of type(s): "
-                                f"{', '.join(sorted(set(dropped_types)))}"
-                            )
-                        return " ".join(text_parts) if text_parts else "Hello"
+                        text = _extract_text_parts(content)
+                        return text if text is not None else "Hello"
                 return str(msg)
 
         return "Hello"
