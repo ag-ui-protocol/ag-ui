@@ -59,3 +59,34 @@ jobs:
       - name: Run tests
         working-directory: sdks/community/go
         run: go test ./... -v
+
+  go-example-server:
+    name: go / example server
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      GOWORK: "off"
+    defaults:
+      run:
+        working-directory: sdks/community/go/example/server
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up nested module Go toolchain
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: sdks/community/go/example/server/go.mod
+          cache-dependency-path: |
+            sdks/community/go/go.sum
+            sdks/community/go/example/server/go.sum
+      - name: Verify nested server module
+        run: |
+          go mod tidy -diff
+          go mod download
+          go build ./...
+          go test ./...
+          go test -race ./...
