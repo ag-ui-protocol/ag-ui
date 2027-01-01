@@ -401,53 +401,67 @@ func TestStream(t *testing.T) {
 	})
 
 	t.Run("read timeout handling", func(t *testing.T) {
+		releaseHandler := make(chan struct{})
+		requestCanceled := make(chan struct{})
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-
-			flusher, ok := w.(http.Flusher)
-			require.True(t, ok)
-
-			// Send one message then hang
-			fmt.Fprintf(w, "data: initial\n\n")
-			flusher.Flush()
-
-			// Simulate a hung connection
-			time.Sleep(5 * time.Second)
+			if _, err := fmt.Fprint(w, "data: initial\n\n"); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+				close(requestCanceled)
+			case <-releaseHandler:
+			}
 		}))
 		defer server.Close()
+		defer close(releaseHandler)
 
-		client := NewClient(Config{
-			Endpoint:    server.URL,
-			ReadTimeout: 500 * time.Millisecond,
-		})
-
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		const readTimeout = 500 * time.Millisecond
+		client := NewClient(Config{Endpoint: server.URL, ReadTimeout: readTimeout})
+		defer client.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		frames, errors, err := client.Stream(StreamOptions{
+		frames, streamErrors, err := client.Stream(StreamOptions{
 			Context: ctx,
 			Payload: newTestRunAgentInput(),
 		})
 		require.NoError(t, err)
 
-		// Should receive initial message
 		select {
-		case frame := <-frames:
-			assert.Equal(t, "initial", string(frame.Data))
-		case <-time.After(1 * time.Second):
-			require.FailNow(t, "timeout waiting for initial frame")
+		case frame, ok := <-frames:
+			require.True(t, ok, "frames closed before the initial frame")
+			require.Equal(t, "initial", string(frame.Data))
+		case <-ctx.Done():
+			t.Fatal("caller deadline before initial frame")
 		}
-
-		// Should eventually get an error or channel closure due to read timeout
 		select {
-		case <-frames:
-			// Channel closed
-		case err := <-errors:
-			assert.NotNil(t, err)
-		case <-time.After(2 * time.Second):
-			require.FailNow(t, "timeout waiting for error or closure")
+		case err, ok := <-streamErrors:
+			require.True(t, ok, "errors closed before the read timeout")
+			require.EqualError(t, err, fmt.Sprintf("read timeout after %v", readTimeout))
+		case <-ctx.Done():
+			t.Fatal("caller deadline before SDK read timeout")
 		}
+		select {
+		case _, ok := <-frames:
+			require.False(t, ok, "unexpected frame after read timeout")
+		case <-ctx.Done():
+			t.Fatal("caller deadline before frames closed")
+		}
+		select {
+		case err, ok := <-streamErrors:
+			require.False(t, ok, "unexpected error after read timeout: %v", err)
+		case <-ctx.Done():
+			t.Fatal("caller deadline before errors closed")
+		}
+		select {
+		case <-requestCanceled:
+		case <-ctx.Done():
+			t.Fatal("caller deadline before server observed request cancellation")
+		}
+		require.NoError(t, ctx.Err(), "stream shutdown must precede caller cancellation")
 	})
 
 	t.Run("logger output", func(t *testing.T) {
@@ -484,15 +498,9 @@ func TestStream(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		// Consume all frames
-		go func() {
-			for range frames {
-			}
-		}()
-
-		time.Sleep(500 * time.Millisecond)
-		cancel()
-		time.Sleep(100 * time.Millisecond)
+		// Draining the channel also waits for the final log write in readStream.
+		for range frames {
+		}
 
 		logs := logBuffer.String()
 		assert.Contains(t, logs, "Initiating SSE connection")
@@ -708,6 +716,7 @@ func BenchmarkStream(b *testing.B) {
 			Payload: newTestRunAgentInput(),
 		})
 		if err != nil {
+			cancel()
 			b.Fatal(err)
 		}
 
@@ -715,10 +724,10 @@ func BenchmarkStream(b *testing.B) {
 		for range frames {
 			count++
 			if count >= 1000 {
-				cancel()
 				break
 			}
 		}
+		cancel()
 	}
 }
 
@@ -744,9 +753,9 @@ func BenchmarkReadStream(b *testing.B) {
 		for range frames {
 			count++
 			if count >= 1000 {
-				cancel()
 				break
 			}
 		}
+		cancel()
 	}
 }
