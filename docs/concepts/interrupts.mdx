@@ -385,6 +385,115 @@ Audit trail for `tc-42`:
 - `run-11` `RunAgentInput.resume[0].payload.editedArgs` — user edits.
 - `run-11` `ToolCallResult` — actual outcome.
 
+### Approval-bound action metadata
+
+For sensitive tool calls, an approval should be bound to the proposed action,
+not just to the conversation or run. AG-UI does not define governance semantics,
+but producers can carry action-bound metadata in the interrupt and resume
+payload so the agent or server can verify that the executed tool call still
+matches what was approved.
+
+In this pattern:
+
+1. The agent proposes a tool call and emits an interrupt.
+2. The interrupt metadata carries a fingerprint of the proposed action.
+3. The client resumes with an approval payload that echoes the approved
+   fingerprint. If another party recorded the decision, its signed receipt
+   travels in the resume `metadata`.
+4. Before the tool runs, the agent or server recomputes the fingerprint over the
+   actual execution arguments and rejects the resume if it no longer matches.
+
+Example interrupt:
+
+```json
+{
+  "type": "RUN_FINISHED",
+  "threadId": "thread-approval-bound",
+  "runId": "run-40",
+  "outcome": {
+    "type": "interrupt",
+    "interrupts": [
+      {
+        "id": "int-refund-approval",
+        "reason": "tool_call",
+        "message": "Approve issuing a refund for order ord-1042?",
+        "toolCallId": "tc-refund-1042",
+        "responseSchema": {
+          "type": "object",
+          "properties": {
+            "approved": { "type": "boolean" },
+            "approvedActionFingerprint": { "type": "string" }
+          },
+          "required": ["approved", "approvedActionFingerprint"]
+        },
+        "metadata": {
+          "governance": {
+            "actionFingerprint": "sha256:8f1b...",
+            "policyVersion": "refund-policy-v3",
+            "replayUrl": "https://example.com/replay/tc-refund-1042"
+          }
+        }
+      }
+    ]
+  }
+}
+```
+
+Client resume:
+
+```json
+{
+  "threadId": "thread-approval-bound",
+  "runId": "run-41",
+  "resume": [
+    {
+      "interruptId": "int-refund-approval",
+      "status": "resolved",
+      "payload": {
+        "approved": true,
+        "approvedActionFingerprint": "sha256:8f1b..."
+      },
+      "metadata": {
+        "verifierReceipt": {
+          "threadId": "thread-approval-bound",
+          "runId": "run-40",
+          "interruptId": "int-refund-approval",
+          "actionFingerprint": "sha256:8f1b...",
+          "decision": "approved",
+          "decidedBy": "user:alice@example.com",
+          "decidedAt": "2026-01-15T10:32:00Z",
+          "signature": "base64:MEUC..."
+        }
+      }
+    }
+  ]
+}
+```
+
+The echoed fingerprint shows which action the response is about. It does not
+show that a person approved it, because any client can copy the value from the
+interrupt. When the client is not trusted to make the decision, the agent or
+server verifies the receipt before the tool runs: the signature belongs to a
+party it already trusts, the signed content names this approval request and
+covers the same fingerprint, and `decidedBy` is allowed to approve this action.
+The approval request is the thread, the run that raised the interrupt (`run-40`
+here, not the resuming `run-41`), and the interrupt ID. With fewer of them, a
+client could reuse a receipt when another thread or a later run proposes the
+same arguments. Some client libraries can only set `payload`, so a producer may
+also accept the receipt there.
+
+The resumed run should emit `RunError`, and the tool should not run, when:
+
+- the action drifted, for example the destination, resource, or effect changed;
+- a receipt is required and is missing, or its signature cannot be verified;
+- the receipt names another thread, run, or interrupt;
+- the receipt records a denial while the payload says `approved: true`;
+- the resume arrives after the interrupt's `expiresAt` (contract rule 7).
+
+Until `expiresAt`, a repeat of a completed resume returns the recorded result
+(contract rule 5). After it, a repeat produces `RunError` like any other stale
+resume. In neither case does the tool run a second time.
+
 ### Parallel interrupts
 
 ```json
