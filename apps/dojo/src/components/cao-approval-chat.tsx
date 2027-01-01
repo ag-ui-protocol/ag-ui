@@ -114,6 +114,10 @@ export const CaoApprovalChat = () => {
         setSending(false);
       },
     );
+    // Nothing was sent or recorded. A blocked click may mean CAO changed its
+    // options since the last render, so render again from the agent's
+    // pending interrupts to show the cards as they are now.
+    if (outcome === "blocked") refresh();
     if (outcome === "locked" || outcome === "blocked") return;
     // The card keeps showing its answer until the whole batch is delivered.
     setAnswered((all) => new Map(all).set(id, approved));

@@ -13,6 +13,22 @@ export interface ApprovalRequest {
 export interface CaoApproval {
   provider: string;
   terminalId: string;
+  // The decisions CAO will accept for this prompt (`metadata.options`, a subset
+  // of approve / deny / edit). Left out when CAO sent none, which keeps every
+  // answer allowed. A malformed value is read as an empty list, which allows
+  // none.
+  options?: string[];
+}
+
+// Whether CAO offers the decision `approved` stands for. No list means CAO did
+// not restrict it.
+export function offers(
+  options: readonly string[] | undefined,
+  approved: boolean,
+): boolean {
+  return (
+    options === undefined || options.includes(approved ? "approve" : "deny")
+  );
 }
 
 // Approval details as the bridge sends them, before the type check.
@@ -43,7 +59,7 @@ const CAO_REASON = /^[a-z0-9-]+:[a-z0-9_]+$/;
 function readCaoApproval(value: object): ApprovalRequest | null {
   const { reason, metadata } = value as {
     reason?: unknown;
-    metadata?: { provider?: unknown; terminalId?: unknown };
+    metadata?: { provider?: unknown; terminalId?: unknown; options?: unknown };
   };
   if (
     typeof reason !== "string" ||
@@ -52,9 +68,22 @@ function readCaoApproval(value: object): ApprovalRequest | null {
     typeof metadata.terminalId !== "string"
   )
     return null;
+  // `options` is CAO's own list of accepted decisions. Read it defensively: a
+  // value that is not a list of strings must never enable a button.
+  const { options } = metadata;
   return {
     toolName: reason,
-    cao: { provider: metadata.provider, terminalId: metadata.terminalId },
+    cao: {
+      provider: metadata.provider,
+      terminalId: metadata.terminalId,
+      ...(options === undefined
+        ? {}
+        : {
+            options: Array.isArray(options)
+              ? options.filter((v): v is string => typeof v === "string")
+              : [],
+          }),
+    },
   };
 }
 
@@ -71,22 +100,27 @@ export interface PendingApproval {
   unsupported?: boolean;
   // The interrupt's response schema as text, for an unsupported card.
   schema?: string;
+  // CAO offers neither approve nor deny for this prompt, so the only way to
+  // answer it is in the CAO terminal. Always set together with `unsupported`.
+  resolveInTerminal?: boolean;
 }
 
 // The batch a click should resume, built from the agent's pending interrupts
 // at click time (not from a render-time snapshot). Returns undefined when the
 // clicked interrupt is no longer pending, so a click on a card whose interrupt
-// was already resolved sends nothing.
+// was already resolved sends nothing. Each entry carries the options CAO offers
+// now, so `ApprovalSession.answer` can check them at click time.
 export function batchAtClick(
   pending: readonly PendingApproval[],
   skipped: ReadonlySet<string>,
   id: string,
-): { id: string; answerable: boolean }[] | undefined {
-  const batch = pending.flatMap((entry) =>
-    entry.id === undefined || skipped.has(entry.id)
-      ? []
-      : [{ id: entry.id, answerable: !entry.unsupported }],
-  );
+): { id: string; answerable: boolean; options?: string[] }[] | undefined {
+  const batch = pending.flatMap((entry) => {
+    if (entry.id === undefined || skipped.has(entry.id)) return [];
+    const options = entry.request.cao?.options;
+    const item = { id: entry.id, answerable: !entry.unsupported };
+    return [options === undefined ? item : { ...item, options }];
+  });
   return batch.some((entry) => entry.id === id) ? batch : undefined;
 }
 
@@ -177,8 +211,19 @@ export function collectApprovals(
     const request = readApprovalRequest(interrupt);
     const hasSchema = interrupt.responseSchema !== undefined;
     if (request) {
-      if (!hasSchema || acceptsApproved(interrupt.responseSchema))
+      if (!hasSchema || acceptsApproved(interrupt.responseSchema)) {
+        // CAO listed its accepted decisions and neither is approve or deny
+        // (for example an empty list): this page has nothing to send.
+        const options = request.cao?.options;
+        if (options && !options.some((v) => v === "approve" || v === "deny"))
+          return {
+            id: interrupt.id,
+            request,
+            unsupported: true,
+            resolveInTerminal: true,
+          };
         return { id: interrupt.id, request };
+      }
     } else if (acceptsApproved(interrupt.responseSchema)) {
       const kind = [interrupt.reason, interrupt.type].find(
         (value): value is string => typeof value === "string" && value !== "",
@@ -406,11 +451,18 @@ export class ApprovalSession {
 
   // Records one answer. Returns "waiting" while other open interrupts are
   // unanswered, "blocked" if an open interrupt is one this page cannot
-  // answer, "locked" if this interrupt was already sent with the other
-  // answer, otherwise sends the resume run. A failed send keeps every answer,
-  // so the next call for the same interrupt and answer retries the same batch.
+  // answer or CAO no longer offers a decision in the batch (this one, or one
+  // queued or sent earlier), "locked" if this interrupt was already sent with
+  // the other answer, otherwise sends the resume run. A "blocked" call sends
+  // nothing, records nothing and locks nothing. A failed send keeps every
+  // answer, so the next call for the same interrupt and answer retries the
+  // same batch.
   async answer(
-    open: readonly { id: string; answerable?: boolean }[],
+    open: readonly {
+      id: string;
+      answerable?: boolean;
+      options?: readonly string[];
+    }[],
     id: string,
     approved: boolean,
   ): Promise<Delivery | "waiting" | "locked" | "blocked"> {
@@ -429,6 +481,15 @@ export class ApprovalSession {
       if (!openIds.has(known)) this.sent.delete(known);
     const already = this.sent.get(id);
     if (already !== undefined && already !== approved) return "locked";
+    // CAO refuses a decision it did not offer, and the whole resume fails with
+    // it. Check the new answer and every earlier one in the batch against the
+    // options as they are now, before anything is recorded or dispatched.
+    for (const interrupt of open) {
+      const choice =
+        interrupt.id === id ? approved : this.answers.get(interrupt.id);
+      if (choice !== undefined && !offers(interrupt.options, choice))
+        return "blocked";
+    }
     this.answers.set(id, approved);
     if (!open.every((interrupt) => this.answers.has(interrupt.id)))
       return "waiting";

@@ -1,6 +1,10 @@
 import React from "react";
 import { useTheme } from "next-themes";
-import type { PendingApproval } from "@/tool-approval";
+import {
+  offers,
+  type CaoApproval,
+  type PendingApproval,
+} from "@/tool-approval";
 
 // The approval cards for every open interrupt, plus the alert for a decision
 // that was not delivered. The page owns the state: the cards render from the
@@ -64,29 +68,34 @@ export const ApprovalPanel: React.FC<{
       </div>
     )}
     <div className="flex w-full flex-col items-center gap-2 max-h-[50vh] overflow-y-auto">
-      {approvals.map(({ id, request, generic, unsupported, schema }) => (
-        <ApprovalCard
-          key={id ?? "primary"}
-          toolName={request.toolName ?? "tool"}
-          amount={request.args?.amount}
-          description={request.args?.description}
-          cao={request.cao}
-          requestId={id}
-          note={generic ? `Interrupt ${id ?? ""}` : undefined}
-          answer={
-            id === undefined ? undefined : (locked.get(id) ?? answered.get(id))
-          }
-          locked={id !== undefined && locked.has(id)}
-          noId={id === undefined}
-          unsupported={unsupported}
-          schema={schema}
-          disabled={
-            sending || approvals.some((approval) => approval.unsupported)
-          }
-          onApprove={() => id !== undefined && onDecide(id, true)}
-          onReject={() => id !== undefined && onDecide(id, false)}
-        />
-      ))}
+      {approvals.map(
+        ({ id, request, generic, unsupported, schema, resolveInTerminal }) => (
+          <ApprovalCard
+            key={id ?? "primary"}
+            toolName={request.toolName ?? "tool"}
+            amount={request.args?.amount}
+            description={request.args?.description}
+            cao={request.cao}
+            requestId={id}
+            note={generic ? `Interrupt ${id ?? ""}` : undefined}
+            answer={
+              id === undefined
+                ? undefined
+                : (locked.get(id) ?? answered.get(id))
+            }
+            locked={id !== undefined && locked.has(id)}
+            noId={id === undefined}
+            unsupported={unsupported}
+            resolveInTerminal={resolveInTerminal}
+            schema={schema}
+            disabled={
+              sending || approvals.some((approval) => approval.unsupported)
+            }
+            onApprove={() => id !== undefined && onDecide(id, true)}
+            onReject={() => id !== undefined && onDecide(id, false)}
+          />
+        ),
+      )}
     </div>
   </div>
 );
@@ -95,7 +104,7 @@ export const ApprovalCard: React.FC<{
   toolName: string;
   amount?: number;
   description?: string;
-  cao?: { provider: string; terminalId: string };
+  cao?: CaoApproval;
   // For an interrupt the page does not recognise: what to show instead.
   note?: string;
   // The interrupt id, so two cards with the same tool name have different
@@ -107,6 +116,9 @@ export const ApprovalCard: React.FC<{
   locked?: boolean;
   // This page cannot answer the request: no buttons, show what it expects.
   unsupported?: boolean;
+  // With `unsupported`: CAO offers neither approve nor deny, so say to resolve
+  // it in the CAO terminal instead of showing a schema.
+  resolveInTerminal?: boolean;
   // The request has no id, so no answer can be sent for it from here.
   noId?: boolean;
   schema?: string;
@@ -123,6 +135,7 @@ export const ApprovalCard: React.FC<{
   answer,
   locked,
   unsupported,
+  resolveInTerminal,
   noId,
   schema,
   disabled,
@@ -136,6 +149,12 @@ export const ApprovalCard: React.FC<{
     : requestId === undefined
       ? toolName
       : `${toolName} (request ${requestId})`;
+  // The decisions CAO offers for this prompt. An answer it no longer offers
+  // cannot be sent, so its button is off and the card says why.
+  const canApprove = offers(cao?.options, true);
+  const canReject = offers(cao?.options, false);
+  const answerGone =
+    answer !== undefined && !unsupported && !offers(cao?.options, answer);
 
   return (
     <div
@@ -166,7 +185,13 @@ export const ApprovalCard: React.FC<{
           </>
         )}
       </p>
-      {unsupported && (
+      {unsupported && resolveInTerminal && (
+        <p className="text-sm mb-2" data-testid="approval-terminal-only">
+          CAO offers no approve or deny choice for this prompt. Resolve it in
+          the CAO terminal <code>{cao?.terminalId}</code>.
+        </p>
+      )}
+      {unsupported && !resolveInTerminal && (
         <div className="text-sm mb-2" data-testid="approval-unsupported">
           <p>This page can&apos;t answer this kind of request.</p>
           <p className="opacity-70">Expected answer:</p>
@@ -175,11 +200,18 @@ export const ApprovalCard: React.FC<{
           </pre>
         </div>
       )}
-      {answer !== undefined && (
+      {answer !== undefined && !resolveInTerminal && (
         <p className="text-sm mb-2" data-testid="approval-answer">
           {locked
             ? `${answer ? "Approve" : "Reject"} sent; it may already have reached the agent. Retrying sends the same answer.`
             : `${answer ? "Approved" : "Rejected"}: waiting to send with the other answers. You can still change it.`}
+        </p>
+      )}
+      {answerGone && (
+        <p className="text-sm mb-2" data-testid="approval-answer-unavailable">
+          {locked
+            ? `CAO no longer offers ${answer ? "Approve" : "Reject"} for this prompt, so the answer already sent can't be sent again from here. Resolve it in the CAO terminal ${cao?.terminalId}.`
+            : `CAO no longer offers ${answer ? "Approve" : "Reject"} for this prompt. Choose ${answer ? "Reject" : "Approve"} instead.`}
         </p>
       )}
       {noId && !unsupported && (
@@ -193,7 +225,9 @@ export const ApprovalCard: React.FC<{
             type="button"
             data-testid="approval-approve"
             aria-label={`${locked && answer === true ? "Retry: Approve" : "Approve"}: ${target}`}
-            disabled={disabled || noId || (locked && answer === false)}
+            disabled={
+              disabled || noId || (locked && answer === false) || !canApprove
+            }
             onClick={onApprove}
             className="flex-1 rounded-lg bg-emerald-600 px-3 py-2 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
           >
@@ -203,7 +237,9 @@ export const ApprovalCard: React.FC<{
             type="button"
             data-testid="approval-reject"
             aria-label={`${locked && answer === false ? "Retry: Reject" : "Reject"}: ${target}`}
-            disabled={disabled || noId || (locked && answer === true)}
+            disabled={
+              disabled || noId || (locked && answer === true) || !canReject
+            }
             onClick={onReject}
             className={`flex-1 rounded-lg border px-3 py-2 text-sm font-medium disabled:opacity-50 ${
               dark

@@ -31,6 +31,7 @@ import test from "node:test";
 
 import {
   ApprovalSession,
+  batchAtClick,
   collectApprovals,
   type ResumeHost,
 } from "./tool-approval";
@@ -177,4 +178,225 @@ test("approved is the only required field; editedArgs is optional and only valid
   );
   assert.equal(satisfies({ approved: true }, schema(true)), true);
   assert.equal(satisfies({ editedArgs: "x" }, schema(true)), false);
+});
+
+// The options CAO will accept are on the interrupt (`metadata.options`). The
+// page must not send a decision CAO has not offered.
+
+// An interrupt with `metadata.options` set to any value, valid or not, or left
+// out when `options` is undefined.
+function withOptions(id: string, reason: string, options: unknown) {
+  const { metadata, ...rest } = caoInterrupt(id, "claude_code", id, reason, []);
+  const { options: _dropped, ...bare } = metadata;
+  return {
+    ...rest,
+    metadata: options === undefined ? bare : { ...bare, options },
+  };
+}
+
+test("metadata.options is kept on the card; an omitted list stays omitted", () => {
+  const read = (options: unknown) =>
+    collectApprovals(undefined, [
+      withOptions("o", "claude-code:permission_request", options),
+    ])[0];
+  assert.deepEqual(read(["approve", "deny"]).request.cao?.options, [
+    "approve",
+    "deny",
+  ]);
+  assert.deepEqual(read(["deny"]).request.cao?.options, ["deny"]);
+  assert.equal(
+    "options" in (read(undefined).request.cao ?? {}),
+    false,
+    "an omitted list must not become an empty one",
+  );
+  assert.equal(read(undefined).unsupported, undefined);
+});
+
+test("a malformed options value never offers a choice", () => {
+  for (const options of [
+    "approve",
+    null,
+    5,
+    { approve: true },
+    [],
+    [5, null],
+  ]) {
+    const [approval] = collectApprovals(undefined, [
+      withOptions("m", "claude-code:permission_request", options),
+    ]);
+    assert.deepEqual(
+      approval.request.cao?.options,
+      [],
+      JSON.stringify(options),
+    );
+    assert.equal(approval.unsupported, true, JSON.stringify(options));
+  }
+  // Non-string entries are dropped; a valid string entry still counts.
+  const [kept] = collectApprovals(undefined, [
+    withOptions("k", "claude-code:permission_request", [5, "deny"]),
+  ]);
+  assert.deepEqual(kept.request.cao?.options, ["deny"]);
+  assert.equal(kept.unsupported, undefined);
+});
+
+test("a prompt with neither approve nor deny is unsupported and points to the CAO terminal", () => {
+  for (const options of [[], ["edit"]]) {
+    const [approval] = collectApprovals(undefined, [
+      withOptions("e", "claude-code:model_upgrade_prompt", options),
+    ]);
+    assert.equal(approval.unsupported, true, JSON.stringify(options));
+    assert.equal(approval.resolveInTerminal, true, JSON.stringify(options));
+    assert.equal(approval.request.cao?.terminalId, "e");
+  }
+  // One boolean choice is enough to answer it.
+  for (const options of [["deny"], ["approve"], ["approve", "deny", "edit"]]) {
+    const [approval] = collectApprovals(undefined, [
+      withOptions("a", "claude-code:permission_request", options),
+    ]);
+    assert.equal(approval.unsupported, undefined, JSON.stringify(options));
+    assert.equal(approval.resolveInTerminal, undefined);
+  }
+});
+
+test("the click-time batch carries each prompt's current options", () => {
+  const pending = collectApprovals(undefined, [
+    withOptions("x", "claude-code:permission_request", ["deny"]),
+    withOptions("y", "claude-code:permission_request", undefined),
+  ]);
+  const batch = batchAtClick(pending, new Set(), "x");
+  assert.deepEqual(batch, [
+    { id: "x", answerable: true, options: ["deny"] },
+    { id: "y", answerable: true },
+  ]);
+  assert.equal("options" in batch![1], false);
+});
+
+// A session whose runs finish, or fail, as the test asks.
+function sessionFor(opts: { fail?: boolean } = {}) {
+  const sent: unknown[][] = [];
+  const finishers = new Set<(runId: string) => Promise<void> | void>();
+  const agent = {
+    agentId: "tool_approval",
+    subscribe(subscriber: {
+      onRunFinishedEvent?: (p: {
+        event: { result?: unknown; runId?: string };
+        outcome?: string;
+      }) => void | Promise<void>;
+    }) {
+      const finish = (runId: string) =>
+        subscriber.onRunFinishedEvent?.({
+          event: { runId },
+          outcome: "success",
+        });
+      finishers.add(finish);
+      return { unsubscribe: () => void finishers.delete(finish) };
+    },
+  };
+  const host: ResumeHost = {
+    subscribe: () => ({ unsubscribe() {} }),
+    async runAgent({ resume, runId }) {
+      sent.push(resume.map((entry) => entry.payload));
+      if (opts.fail) throw new Error("network down");
+      for (const finish of [...finishers]) await finish(runId);
+    },
+  };
+  return { session: new ApprovalSession(host, agent), sent };
+}
+
+// The batch the page builds when the person clicks on `id`.
+const batchOf = (id: string, ...items: ReturnType<typeof withOptions>[]) =>
+  batchAtClick(collectApprovals(undefined, items), new Set(), id)!;
+
+test("CAO options constrain dispatch, and a refused click sends and locks nothing", async () => {
+  const denied = withOptions("d", "claude-code:permission_request", ["deny"]);
+  const empty = withOptions("e", "claude-code:model_upgrade_prompt", []);
+  const { session, sent } = sessionFor();
+  // A decision CAO has not offered.
+  assert.equal(
+    await session.answer(batchOf("d", denied), "d", true),
+    "blocked",
+  );
+  // A batch holding a prompt with no supported choice.
+  assert.equal(
+    await session.answer(batchOf("d", denied, empty), "d", false),
+    "blocked",
+  );
+  assert.equal(session.sentAnswers().size, 0);
+  assert.deepEqual(sent, []);
+  // Reject is still usable, and is the only thing that was sent.
+  assert.deepEqual(await session.answer(batchOf("d", denied), "d", false), {
+    ok: true,
+  });
+  assert.deepEqual(sent, [[{ approved: false }]]);
+});
+
+test("an earlier queued answer that CAO stops offering blocks the batch until it is changed", async () => {
+  const both = (id: string) =>
+    withOptions(id, "claude-code:permission_request", ["approve", "deny"]);
+  const { session, sent } = sessionFor();
+  assert.equal(
+    await session.answer(batchOf("a", both("a"), both("b")), "a", true),
+    "waiting",
+  );
+  // While the batch waits, CAO narrows prompt "a" to deny only.
+  const narrowed = withOptions("a", "claude-code:permission_request", ["deny"]);
+  assert.equal(
+    await session.answer(batchOf("b", narrowed, both("b")), "b", true),
+    "blocked",
+  );
+  assert.deepEqual(sent, []);
+  assert.equal(session.sentAnswers().size, 0);
+  // The blocked click was not recorded: "b" is still unanswered.
+  assert.equal(
+    await session.answer(batchOf("a", narrowed, both("b")), "a", false),
+    "waiting",
+  );
+  assert.deepEqual(
+    await session.answer(batchOf("b", narrowed, both("b")), "b", true),
+    { ok: true },
+  );
+  assert.deepEqual(sent, [[{ approved: false }, { approved: true }]]);
+});
+
+test("the lock after an uncertain delivery still applies when options are given", async () => {
+  const both = withOptions("a", "claude-code:permission_request", [
+    "approve",
+    "deny",
+  ]);
+  const { session, sent } = sessionFor({ fail: true });
+  const first = await session.answer(batchOf("a", both), "a", true);
+  assert.equal((first as { ok: boolean }).ok, false);
+  assert.equal(session.sentAnswers().get("a"), true);
+  // The sent answer cannot change ...
+  assert.equal(await session.answer(batchOf("a", both), "a", false), "locked");
+  // ... and the same answer can be retried.
+  const retry = await session.answer(batchOf("a", both), "a", true);
+  assert.equal((retry as { ok: boolean }).ok, false);
+  assert.deepEqual(sent, [[{ approved: true }], [{ approved: true }]]);
+});
+
+test("a sent answer that CAO no longer offers is not resent", async () => {
+  const both = withOptions("a", "claude-code:permission_request", [
+    "approve",
+    "deny",
+  ]);
+  const { session, sent } = sessionFor({ fail: true });
+  await session.answer(batchOf("a", both), "a", true);
+  const denyOnly = withOptions("a", "claude-code:permission_request", ["deny"]);
+  assert.equal(
+    await session.answer(batchOf("a", denyOnly), "a", true),
+    "blocked",
+  );
+  assert.equal(sent.length, 1);
+  // The earlier send stays locked.
+  assert.equal(session.sentAnswers().get("a"), true);
+});
+
+test("without options every answer is allowed, as before", async () => {
+  const bare = withOptions("a", "claude-code:permission_request", undefined);
+  const { session, sent } = sessionFor();
+  assert.deepEqual(await session.answer(batchOf("a", bare), "a", true), {
+    ok: true,
+  });
+  assert.deepEqual(sent, [[{ approved: true }]]);
 });

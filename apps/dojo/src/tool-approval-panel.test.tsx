@@ -243,3 +243,99 @@ test("two generic cards with the same tool name get different button names", () 
   assert.match(labels[0], /^Approve: .* \(request req-1\)$/);
   assert.match(labels[3], /^Reject: .* \(request req-2\)$/);
 });
+
+// Each button tag of a card, by test id.
+const buttonTag = (html: string, id: "approve" | "reject") =>
+  html.match(
+    new RegExp(`<button[^>]*data-testid="approval-${id}"[^>]*>`),
+  )?.[0] ?? "";
+
+// A card for a CAO prompt that offers `options` (left out when undefined).
+const caoCard = (
+  options: unknown,
+  props: Parameters<typeof render>[0] = {},
+) => {
+  const prompt = {
+    ...interrupt,
+    metadata:
+      options === undefined
+        ? interrupt.metadata
+        : { ...interrupt.metadata, options },
+    responseSchema: APPROVED_SCHEMA,
+  };
+  return render({ approvals: collectApprovals(undefined, [prompt]), ...props });
+};
+
+test("CAO cards offer only the decisions CAO accepts", () => {
+  const denyOnly = caoCard(["deny"]);
+  assert.match(buttonTag(denyOnly, "approve"), / disabled=""/);
+  assert.doesNotMatch(buttonTag(denyOnly, "reject"), / disabled=""/);
+  const approveOnly = caoCard(["approve"]);
+  assert.doesNotMatch(buttonTag(approveOnly, "approve"), / disabled=""/);
+  assert.match(buttonTag(approveOnly, "reject"), / disabled=""/);
+  for (const open of [caoCard(["approve", "deny"]), caoCard(undefined)])
+    assert.doesNotMatch(open, / disabled=""/);
+});
+
+test("a CAO prompt with no approve or deny has no buttons and says to use the CAO terminal", () => {
+  for (const options of [[], ["edit"], "approve", null]) {
+    const html = caoCard(options);
+    assert.match(
+      html,
+      /data-testid="approval-blocked"/,
+      JSON.stringify(options),
+    );
+    assert.match(
+      html,
+      /data-testid="approval-terminal-only"[^>]*>[^]*Resolve it in the CAO terminal <code>t1<\/code>/,
+      JSON.stringify(options),
+    );
+    assert.doesNotMatch(html, /<button/, JSON.stringify(options));
+    assert.doesNotMatch(html, /approval-unsupported/, JSON.stringify(options));
+  }
+});
+
+test("a prompt with no supported choice also disables the other cards in its batch", () => {
+  const empty = {
+    ...interrupt,
+    id: "int-2",
+    metadata: { ...interrupt.metadata, terminalId: "t2", options: [] },
+  };
+  const html = render({
+    approvals: collectApprovals(undefined, [interrupt, empty]),
+  });
+  assert.equal((html.match(/data-testid="approval-card"/g) ?? []).length, 2);
+  assert.equal((html.match(/<button/g) ?? []).length, 2);
+  assert.match(buttonTag(html, "approve"), / disabled=""/);
+  assert.match(buttonTag(html, "reject"), / disabled=""/);
+});
+
+test("a queued answer CAO no longer offers is flagged and can be changed", () => {
+  const html = caoCard(["deny"], { answered: new Map([["int-1", true]]) });
+  assert.match(html, /data-testid="approval-answer-unavailable"/);
+  assert.match(html, /CAO no longer offers Approve/);
+  assert.match(buttonTag(html, "approve"), / disabled=""/);
+  assert.doesNotMatch(buttonTag(html, "reject"), / disabled=""/);
+  // An answer CAO still offers carries no warning.
+  assert.doesNotMatch(
+    caoCard(["approve", "deny"], { answered: new Map([["int-1", true]]) }),
+    /approval-answer-unavailable/,
+  );
+});
+
+test("a locked answer CAO no longer offers cannot be retried and says to use the CAO terminal", () => {
+  const html = caoCard(["deny"], {
+    locked: new Map([["int-1", true]]),
+    error: "fetch failed",
+  });
+  assert.match(html, /data-testid="approval-answer-unavailable"/);
+  assert.match(html, /CAO terminal/);
+  assert.match(buttonTag(html, "approve"), / disabled=""/);
+  assert.match(buttonTag(html, "reject"), / disabled=""/);
+  // Offered: the retry lock behaves as before.
+  const offered = caoCard(["approve", "deny"], {
+    locked: new Map([["int-1", true]]),
+  });
+  assert.doesNotMatch(buttonTag(offered, "approve"), / disabled=""/);
+  assert.match(buttonTag(offered, "reject"), / disabled=""/);
+});
