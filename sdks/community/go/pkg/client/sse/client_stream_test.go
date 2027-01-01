@@ -301,6 +301,28 @@ func TestStream(t *testing.T) {
 		assert.True(t, utf8.ValidString(msg))
 	})
 
+	t.Run("large error body is read only up to the limit", func(t *testing.T) {
+		body := &countingReadCloser{r: strings.NewReader(strings.Repeat("x", 1<<20))}
+		client := NewClient(Config{
+			Endpoint: "http://agent.test",
+		})
+		client.httpClient.Transport = roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusInternalServerError,
+				Header:     http.Header{"Content-Type": []string{"text/plain"}},
+				Body:       body,
+			}, nil
+		})
+
+		_, _, err := client.Stream(StreamOptions{
+			Payload: newTestRunAgentInput(),
+		})
+		require.Error(t, err)
+		assert.True(t, strings.HasSuffix(err.Error(), " [truncated]"))
+		assert.LessOrEqual(t, body.n, maxErrorBodyBytes+1)
+		assert.True(t, body.closed)
+	})
+
 	t.Run("context cancellation", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -776,4 +798,27 @@ func BenchmarkReadStream(b *testing.B) {
 			}
 		}
 	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+type countingReadCloser struct {
+	r      io.Reader
+	n      int
+	closed bool
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error {
+	c.closed = true
+	return nil
 }
