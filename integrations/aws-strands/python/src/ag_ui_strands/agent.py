@@ -2902,10 +2902,11 @@ def _build_strands_history(
     # closes any unanswered calls before it so a late result arriving after the
     # assistant moved on does not erase that assistant reply.
     unanswered: Dict[str, tuple[int, int]] = {}
-    abandoned_call_ids: set[str] = set()
+    abandoned_unanswered: set[str] = set()
     answered_ids_since_call: set[str] = set()
     answered_calls: set[tuple[int, int]] = set()
     answer_indices: set[int] = set()
+    abandoned_answer_indices: set[int] = set()
     duplicate_result_indices: set[int] = set()
     for index, msg in enumerate(input_messages or []):
         role = getattr(msg, "role", None)
@@ -2916,15 +2917,19 @@ def _build_strands_history(
                     unanswered[tc.id] = (index, position)
                     if tc.id:
                         answered_ids_since_call.discard(tc.id)
-                        abandoned_call_ids.discard(tc.id)
+                        abandoned_unanswered.discard(tc.id)
             else:
-                abandoned_call_ids.update(cid for cid in unanswered if cid)
+                abandoned_unanswered.update(cid for cid in unanswered if cid)
                 unanswered.clear()
         elif role == "tool":
             answered_id = getattr(msg, "tool_call_id", None)
             if answered_id and answered_id in unanswered:
                 answered_calls.add(unanswered.pop(answered_id))
                 answer_indices.add(index)
+                answered_ids_since_call.add(answered_id)
+            elif answered_id and answered_id in abandoned_unanswered:
+                abandoned_unanswered.remove(answered_id)
+                abandoned_answer_indices.add(index)
                 answered_ids_since_call.add(answered_id)
             elif answered_id and answered_id in answered_ids_since_call:
                 duplicate_result_indices.add(index)
@@ -2952,9 +2957,8 @@ def _build_strands_history(
                         dropped_tool_result_indices.add(msg_index)
                     if (
                         converted_tool_result_blocks is not None
-                        and tool_call_id in abandoned_call_ids
+                        and msg_index in abandoned_answer_indices
                     ):
-                        abandoned_call_ids.remove(tool_call_id)
                         converted_tool_result_blocks[msg_index] = (
                             _tool_result_content_blocks(
                                 msg.content,
@@ -3065,7 +3069,6 @@ def _build_strands_history(
                 offered_tool_use_ids.add(tc.id)
             if not blocks:
                 if raw_tool_calls:
-                    out.append({"_ag_ui_stripped_assistant": True})
                     continue
                 blocks = [{"text": ""}]
             out.append({"role": "assistant", "content": blocks})
@@ -3091,67 +3094,6 @@ def _is_toolresult_only_user(m):
     )
 
 
-def _merge_plain_user_turns(
-    prev: Dict[str, Any], curr: Dict[str, Any]
-) -> Dict[str, Any]:
-    """Join two non-toolResult user turns left adjacent after stripping an
-    empty unanswered assistant toolUse turn, keeping each text block and
-    reindexing any named media attachment metadata.
-    """
-    named_by_key: Dict[str, List[tuple[int, Dict[str, Any]]]] = {}
-    for msg in (prev, curr):
-        content = msg.get("content") or []
-        custom_meta = (msg.get("metadata") or {}).get("custom") or {}
-        if not isinstance(custom_meta, dict):
-            continue
-        for meta_key, meta_val in custom_meta.items():
-            if not isinstance(meta_val, dict):
-                continue
-            for entry in meta_val.get("attachments") or []:
-                idx = entry.get("index")
-                if isinstance(idx, int) and 0 <= idx < len(content):
-                    named_by_key.setdefault(meta_key, []).append(
-                        (id(content[idx]), dict(entry))
-                    )
-
-    text_blocks: List[Dict[str, Any]] = []
-    other_blocks: List[Dict[str, Any]] = []
-    for msg in (prev, curr):
-        for block in msg.get("content") or []:
-            if isinstance(block, dict) and isinstance(block.get("text"), str):
-                text_blocks.append({"text": block["text"]})
-            elif isinstance(block, dict):
-                other_blocks.append(block)
-
-    non_empty = [b for b in text_blocks if b["text"]]
-    merged_content: List[Dict[str, Any]] = []
-    if non_empty:
-        merged_content.extend(non_empty)
-    elif text_blocks and not other_blocks:
-        merged_content.append({"text": ""})
-    merged_content.extend(other_blocks)
-    if not merged_content:
-        merged_content = [{"text": ""}]
-
-    merged_msg: Dict[str, Any] = {"role": "user", "content": merged_content}
-    if named_by_key:
-        positions = {
-            id(block): index for index, block in enumerate(merged_content)
-        }
-        custom_out: Dict[str, Any] = {}
-        for meta_key, entries in named_by_key.items():
-            reindexed = [
-                {**entry, "index": positions[block_id]}
-                for block_id, entry in entries
-                if block_id in positions
-            ]
-            if reindexed:
-                custom_out[meta_key] = {"attachments": reindexed}
-        if custom_out:
-            merged_msg["metadata"] = {"custom": custom_out}
-    return merged_msg
-
-
 def _normalize_tool_turns(msgs):
     """Place each batch of calls next to its results, in call order.
 
@@ -3166,35 +3108,12 @@ def _normalize_tool_turns(msgs):
                 results[block["toolResult"]["toolUseId"]].append((index, block))
 
     out: List[Dict[str, Any]] = []
-    stripped_empty_assistant = False
-
-    def append_out(msg: Dict[str, Any]) -> None:
-        nonlocal stripped_empty_assistant
-        if msg.get("_ag_ui_dropped_result"):
-            return
-        if msg.get("_ag_ui_stripped_assistant"):
-            stripped_empty_assistant = True
-            return
-        if (
-            stripped_empty_assistant
-            and out
-            and out[-1].get("role") == "user"
-            and not _carries_tool_result(out[-1])
-            and msg.get("role") == "user"
-            and not _carries_tool_result(msg)
-        ):
-            out[-1] = _merge_plain_user_turns(out[-1], msg)
-        else:
-            out.append(msg)
-        stripped_empty_assistant = False
-
     last_result = -1
     i = 0
     while i < len(msgs):
         msg = msgs[i]
         if not _is_tooluse_assistant(msg):
-            if msg.get("_ag_ui_dropped_result") or msg.get("_ag_ui_stripped_assistant"):
-                append_out(msg)
+            if msg.get("_ag_ui_dropped_result"):
                 i += 1
                 continue
             # Results travel with their calls. Keep intervening user messages
@@ -3202,7 +3121,7 @@ def _normalize_tool_turns(msgs):
             if not _is_toolresult_only_user(msg) and (
                 msg["role"] == "user" or i > last_result
             ):
-                append_out(msg)
+                out.append(msg)
             i += 1
             continue
 
@@ -3226,9 +3145,9 @@ def _normalize_tool_turns(msgs):
                 uses.append(block)
                 answers.append(answer)
         if text or uses:
-            append_out({"role": "assistant", "content": text + uses})
+            out.append({"role": "assistant", "content": text + uses})
         if answers:
-            append_out({"role": "user", "content": answers})
+            out.append({"role": "user", "content": answers})
     return out
 
 
@@ -6918,10 +6837,7 @@ class StrandsAgent:
                         _carried_name = _unanswered.pop(_tc_id, None)
                         if _idx not in dropped_replay_result_indices:
                             continue
-                        if not _carried_name or (
-                            _carried_name not in frontend_tool_names
-                            and _tc_id not in client_executed_ids
-                        ):
+                        if not _carried_name:
                             continue
                         _blocks = converted_replay_result_blocks.get(_idx)
                         if _blocks is None:
@@ -6964,19 +6880,21 @@ class StrandsAgent:
                                 getattr(_dropped_msg, "error", None),
                             )
                         )
-                    if _dropped_carry_lines:
-                        _place_user_text(
-                            native_history,
-                            "\n".join(_dropped_carry_lines),
-                            placement="prepend",
-                        )
-                    if _dropped_carry_media:
-                        _q_idx = _latest_question_index(native_history)
-                        if _q_idx >= 0 and isinstance(
-                            native_history[_q_idx].get("content"), list
+                    if _dropped_carry_lines or _dropped_carry_media:
+                        _carry_text = "\n".join(_dropped_carry_lines)
+                        if (
+                            not native_history
+                            or native_history[-1].get("role") == "assistant"
                         ):
-                            native_history[_q_idx]["content"].extend(
-                                _dropped_carry_media
+                            _tail_blocks: List[Dict[str, Any]] = []
+                            if _carry_text:
+                                _tail_blocks.append({"text": _carry_text})
+                            if _dropped_carry_media:
+                                _tail_blocks.extend(_dropped_carry_media)
+                            if not _tail_blocks:
+                                _tail_blocks = [{"text": ""}]
+                            native_history.append(
+                                {"role": "user", "content": _tail_blocks}
                             )
                             _recovered_replay_media_count = sum(
                                 1
@@ -6987,6 +6905,30 @@ class StrandsAgent:
                                     for _k in ("image", "document", "video")
                                 )
                             )
+                        else:
+                            if _carry_text:
+                                _place_user_text(
+                                    native_history,
+                                    _carry_text,
+                                    placement="prepend",
+                                )
+                            if _dropped_carry_media:
+                                _q_idx = _latest_question_index(native_history)
+                                if _q_idx >= 0 and isinstance(
+                                    native_history[_q_idx].get("content"), list
+                                ):
+                                    native_history[_q_idx]["content"].extend(
+                                        _dropped_carry_media
+                                    )
+                                    _recovered_replay_media_count = sum(
+                                        1
+                                        for _b in _dropped_carry_media
+                                        if isinstance(_b, dict)
+                                        and any(
+                                            _k in _b
+                                            for _k in ("image", "document", "video")
+                                        )
+                                    )
                 if dropped_replay_media:
                     # Same event the user branch publishes for a message's
                     # attachments. Decided after recovery so media rescued onto

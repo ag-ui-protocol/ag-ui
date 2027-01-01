@@ -742,8 +742,143 @@ class TestUnansweredToolTurns:
         assert model.calls[0] == [
             {"role": "user", "content": [{"text": "Remember Paris"}]},
             {"role": "assistant", "content": [{"text": "moving on"}]},
-            {"role": "user", "content": [{"text": "Which city?"}]},
+            {"role": "user", "content": [{"text": "get_weather returned: stale\n\nWhich city?"}]},
         ]
+
+    @pytest.mark.asyncio
+    async def test_recovered_frontend_rejection_arriving_last_reaches_model(self):
+        import strands
+        from ag_ui.core import Tool
+        from ag_ui_strands import StrandsAgent
+        from tests.scripted_model import ScriptedModel, collect, run_input
+
+        ui_tool = Tool(name="pick_city", description="Pick a city", parameters={})
+        history_with_rejection = [
+            UserMessage(id="u1", content="pick"),
+            AssistantMessage(id="a1", tool_calls=[_tool_call("x", "pick_city")]),
+            AssistantMessage(id="a2", content="moving on"),
+            ToolMessage(id="t1", tool_call_id="x", content="", error="user declined"),
+        ]
+        model = ScriptedModel(lambda *_: "acknowledged")
+        adapter = StrandsAgent(strands.Agent(model=model, callback_handler=None), name="test")
+        events = await collect(adapter, run_input(messages=history_with_rejection, tools=[ui_tool]))
+        assert events[-1].type == EventType.RUN_FINISHED
+        assert EventType.RUN_ERROR not in [e.type for e in events]
+        assert model.calls == 1
+        [sent] = model.seen_messages
+        assert [m["role"] for m in sent] == ["user", "assistant", "user"]
+        assert "pick_city failed: user declined" in sent[-1]["content"][0]["text"]
+
+        # Control: genuinely unanswered call followed by assistant text still finishes without calling the model.
+        control_model = ScriptedModel(lambda *_: "unused")
+        control_adapter = StrandsAgent(
+            strands.Agent(model=control_model, callback_handler=None), name="test"
+        )
+        control_events = await collect(
+            control_adapter,
+            run_input(messages=history_with_rejection[:-1], tools=[ui_tool]),
+        )
+        assert control_events[-1].type == EventType.RUN_FINISHED
+        assert control_model.calls == 0
+
+    @pytest.mark.asyncio
+    async def test_late_backend_confirmation_is_preserved_without_retrying_tool(self):
+        import json
+
+        import strands
+        from ag_ui_strands import StrandsAgent
+        from tests.scripted_model import ScriptedModel, collect, run_input
+
+        executed: list[str] = []
+
+        @strands.tool
+        def save_order(order_id: str = "1") -> str:
+            """Save an order."""
+            executed.append(order_id)
+            return "saved"
+
+        def retry_when_missing(_model, messages):
+            if "saved" in json.dumps(messages):
+                return "order already saved"
+            return ("save_order", {"order_id": "1"})
+
+        history = [
+            UserMessage(id="u1", content="save my order"),
+            AssistantMessage(id="a1", tool_calls=[_tool_call("x", "save_order")]),
+            AssistantMessage(id="a2", content="working on it"),
+            ToolMessage(id="t1", tool_call_id="x", content="saved"),
+            UserMessage(id="u2", content="continue"),
+        ]
+        model = ScriptedModel(retry_when_missing)
+        adapter = StrandsAgent(
+            strands.Agent(model=model, tools=[save_order], callback_handler=None),
+            name="test",
+        )
+        events = await collect(adapter, run_input(messages=history))
+        assert events[-1].type == EventType.RUN_FINISHED
+        assert EventType.RUN_ERROR not in [e.type for e in events]
+        assert executed == []
+        assert model.calls == 1
+        [sent] = model.seen_messages
+        assert "save_order returned: saved" in sent[-1]["content"][0]["text"]
+
+    @pytest.mark.asyncio
+    async def test_pre_call_orphan_image_does_not_consume_late_image_url_slot(self, monkeypatch):
+        import io
+        from unittest.mock import Mock
+
+        import strands
+        from ag_ui.core import ImageInputContent, Tool
+        from ag_ui.core.types import InputContentUrlSource
+        from ag_ui_strands import StrandsAgent, StrandsAgentConfig, UrlFetchPolicy, utils
+        from tests.media_helpers import png_bytes
+        from tests.scripted_model import ScriptedModel, collect, run_input
+
+        raw = png_bytes()
+        opened_urls: list[str] = []
+
+        def fake_open(url, *args, **kwargs):
+            opened_urls.append(url)
+            return io.BytesIO(raw)
+
+        opened = Mock(side_effect=fake_open)
+        monkeypatch.setattr(utils, "_validate_fetch_url", lambda *args, **kwargs: None)
+        monkeypatch.setattr(utils, "_open_url", opened)
+        orphan_url = InputContentUrlSource(
+            value="https://example.org/orphan.png", mime_type="image/png"
+        )
+        valid_url = InputContentUrlSource(
+            value="https://example.org/valid.png", mime_type="image/png"
+        )
+        history = [
+            UserMessage(id="u1", content="pick"),
+            ToolMessage(
+                id="t_orphan",
+                tool_call_id="x",
+                content=[ImageInputContent(source=orphan_url)],
+            ),
+            AssistantMessage(id="a1", tool_calls=[_tool_call("x", "pick_image")]),
+            AssistantMessage(id="a2", content="moving on"),
+            ToolMessage(
+                id="t_valid",
+                tool_call_id="x",
+                content=[ImageInputContent(source=valid_url)],
+            ),
+            UserMessage(id="u2", content="describe"),
+        ]
+        model = ScriptedModel(lambda *_: "ok")
+        adapter = StrandsAgent(
+            strands.Agent(model=model, callback_handler=None),
+            name="test",
+            config=StrandsAgentConfig(url_fetch_policy=UrlFetchPolicy(max_attachments=1)),
+        )
+        tool = Tool(name="pick_image", description="Pick an image", parameters={})
+        events = await collect(adapter, run_input(messages=history, tools=[tool]))
+        assert events[-1].type == EventType.RUN_FINISHED
+        assert opened_urls == ["https://example.org/valid.png"]
+        [sent] = model.seen_messages
+        image = {"image": {"format": "png", "source": {"bytes": raw}}}
+        assert [b for b in sent[-1]["content"] if "image" in b] == [image]
 
     @pytest.mark.asyncio
     async def test_e2e_dropped_frontend_results_recovered_by_occurrence_with_valid_adjacency(self):
@@ -978,8 +1113,12 @@ class TestUnansweredToolTurns:
         assert result["content"] == [{"text": "old_answer"}]
         assert sent[-1]["content"] == [{"text": "continue"}]
 
-    def test_stripped_pure_unanswered_call_binds_cleanly_across_providers(self):
-        from tests.provider_binding import PROVIDER_FORMATTERS, assert_binds_cleanly, bound_roles
+    def test_stripped_pure_unanswered_call_preserves_single_text_block_per_user_turn(self):
+        import importlib.util
+        import sys
+        import types
+
+        from tests.provider_binding import SPLITTING_FORMATTERS, assert_binds_cleanly
 
         history = _build_strands_history(
             [
@@ -988,15 +1127,33 @@ class TestUnansweredToolTurns:
                 UserMessage(id="u2", content="Stop, what is 2 + 2?"),
             ]
         )
-        by_name = {p.name: p for p in PROVIDER_FORMATTERS}
-        assert bound_roles(by_name["bedrock"], history) == ["user"]
-        assert bound_roles(by_name["openai"], history) == ["user"]
-        for provider in PROVIDER_FORMATTERS:
+        assert history == [
+            {"role": "user", "content": [{"text": "Run step 99"}]},
+            {"role": "user", "content": [{"text": "Stop, what is 2 + 2?"}]},
+        ]
+        # Non-palmyra-x5 Writer models (e.g. palmyra-x4) reject >1 text block in a single user turn.
+        stubbed_writer = importlib.util.find_spec("writerai") is None
+        try:
+            if stubbed_writer:
+                stub_mod = types.ModuleType("writerai")
+                stub_mod.AsyncClient = object  # type: ignore[attr-defined]
+                sys.modules["writerai"] = stub_mod
+            from strands.models.writer import WriterModel
+
+            writer_x4 = WriterModel.__new__(WriterModel)
+            writer_x4.config = {"model_id": "palmyra-x4"}
+            formatted = writer_x4._format_request_messages(history, None)
+        finally:
+            if stubbed_writer:
+                sys.modules.pop("strands.models.writer", None)
+                sys.modules.pop("writerai", None)
+        assert [m["content"] for m in formatted] == ["Run step 99", "Stop, what is 2 + 2?"]
+        for provider in SPLITTING_FORMATTERS:
             try:
                 roles = provider.bind(list(history))
             except ImportError:
                 continue
-            assert roles == ["user"]
+            assert roles == ["user", "user"]
             assert_binds_cleanly(provider, history)
 
     def test_wedged_user_text_preserves_splitting_adjacency_and_keeps_text_out_of_tool_result(self):
