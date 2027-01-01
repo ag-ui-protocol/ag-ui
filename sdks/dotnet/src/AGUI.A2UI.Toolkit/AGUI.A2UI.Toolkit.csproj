@@ -8,7 +8,7 @@
     <PackageTags>$(PackageTags);a2ui;generative-ui;validation;streaming</PackageTags>
   </PropertyGroup>
 
-  <ItemGroup Condition="'$(SignAssembly)' != 'true'">
+  <ItemGroup>
     <!-- AGUI.A2UI (the adapter) calls the internal recovery helpers; the unit tests
          exercise both the public surface and those internals directly. -->
     <InternalsVisibleTo Include="AGUI.A2UI" />
