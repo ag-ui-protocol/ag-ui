@@ -61,10 +61,28 @@ them, such as parsing the transport stream, are not counted, and opaque fields
 are not limited at all: a huge `state` passes enforcement and is cloned and
 applied downstream at full cost.
 
+## HTTP error response limits
+
+For non-success HTTP responses, the client streams at most 64 KiB of body bytes
+into a diagnostic preview before UTF-8 decoding. Once the budget is reached it
+cancels the reader without waiting for another chunk or EOF. It omits any
+incomplete UTF-8 character at the boundary. The payload remains a string with a
+` [truncated]` suffix, including when the body is exactly 64 KiB.
+
+For complete JSON bodies below the limit, the client parses `error.payload`
+only when the `Content-Type` header includes `application/json`. Bodies with
+`application/problem+json` remain strings. The HTTP status remains available
+as `error.status`.
+
+The body detail embedded in `error.message` is independently limited to 4,096
+characters plus a truncation marker. Large error responses previously retained
+in full are now previews. The byte budget bounds retained content. A single
+chunk supplied by the underlying stream can already exceed that budget.
+
 ## Using Middleware
 
 ```ts
-import { HttpAgent, FilterToolCallsMiddleware } from "@ag-ui/client";
+import { HttpAgent, FilterToolCallsMiddleware, RetryMiddleware } from "@ag-ui/client";
 
 const agent = new HttpAgent({
   url: "https://api.example.com/agent",
@@ -72,6 +90,18 @@ const agent = new HttpAgent({
 
 // Add middleware to transform or filter events
 agent.use(
+  // Opt-in retries for transient network / 5xx / 429 failures.
+  // Each retry resends the same run request with the same runId. The receiving
+  // endpoint must be idempotent / replay-safe for that repeated POST; that is
+  // separate from `retryAfterEvents`, which only controls whether events
+  // already forwarded locally may be replayed to the subscriber.
+  // By default a run is never retried once any event has been emitted, so a
+  // partial stream cannot be duplicated. Pass `retryAfterEvents: true` only if
+  // the caller can tolerate a replayed stream (the failed attempt is closed
+  // with RUN_ERROR so runAgent() lifecycle verification accepts the next
+  // RUN_STARTED). abortRun() during backoff cancels the pending retry.
+  new RetryMiddleware({ maxRetries: 3 }),
+
   // Function middleware for logging
   (input, next) => {
     console.log("Starting run:", input.runId);
@@ -80,8 +110,8 @@ agent.use(
 
   // Class middleware for filtering tool calls
   new FilterToolCallsMiddleware({
-    allowedToolCalls: ["search", "calculate"]
-  })
+    allowedToolCalls: ["search", "calculate"],
+  }),
 );
 
 await agent.runAgent();

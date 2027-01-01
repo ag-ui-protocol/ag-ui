@@ -261,6 +261,7 @@ describe.each([
       });
       const events = await collectEvents(agent, makeInput());
       await verified(events);
+      const pausedOpts = (agent.agent as any).lastStreamOpts;
       const [interrupt] = ofType(events, EventType.RUN_FINISHED)[0].outcome
         .interrupts;
       const id = interrupt.toolCallId;
@@ -284,11 +285,14 @@ describe.each([
         `TOOL_CALL_END ${id}`,
         `TOOL_CALL_RESULT ${id}`,
       ]);
+      // Another handle on the same agent: it finds the run paused above.
+      const other = makeAgent({
+        resumeChunks: [resumeChunks[0], ...finish],
+        streamServerToolCalls: enabled,
+      });
+      Object.assign(other.agent, { lastStreamOpts: pausedOpts });
       const carried = await collectEvents(
-        makeAgent({
-          resumeChunks: [resumeChunks[0], ...finish],
-          streamServerToolCalls: enabled,
-        }),
+        other,
         makeInput({
           messages: [
             userTurn,
@@ -455,6 +459,32 @@ describe.each([
   });
 });
 
+it("resumes a reused approval on an agent without a Mastra instance", async () => {
+  const call = { toolCallId: CALL_ID, toolName: "send_email", args: ARGS };
+  const agent = makeLocalMastraAgent({
+    streamChunks: [
+      ...weatherCall("Paris"),
+      ...stepBoundary,
+      chunk("tool-call", call),
+      chunk("tool-call-approval", call),
+    ],
+    resumeChunks: [resumeChunks[0], ...finish],
+  });
+  Object.assign(agent.agent, { getMastraInstance: undefined });
+  await agent.runAgent({ runId: "first" });
+  const [interrupt] = agent.pendingInterrupts;
+  expect(interrupt.toolCallId).not.toBe(CALL_ID);
+  await agent.runAgent({
+    runId: "second",
+    resume: [{ ...resume[0], interruptId: interrupt.id }],
+  });
+  expect(agent.messages.at(-1)).toMatchObject({
+    role: "tool",
+    toolCallId: interrupt.toolCallId,
+    content: JSON.stringify({ sent: true }),
+  });
+});
+
 describe.each(PATHS)("an attributed delegation (%s)", (_kind, make) => {
   it("omits a successful result even if an earlier call with the same ID failed", async () => {
     const chunks = capture("a-single");
@@ -515,10 +545,8 @@ describe.each(PATHS)("an attributed delegation (%s)", (_kind, make) => {
       ),
     );
     chunks.splice(at("tool-call-input-streaming-start"), 0, ...earlier, answer);
-    const events = await collectEvents(
-      make(chunks, attributed).agent,
-      FIRST_TURN,
-    );
+    const paused = make(chunks, attributed);
+    const events = await collectEvents(paused.agent, FIRST_TURN);
     await verified(events);
     const started = ofType(events, EventType.TOOL_CALL_START).filter(
       (e) => e.subagentRunId,
@@ -529,6 +557,8 @@ describe.each(PATHS)("an attributed delegation (%s)", (_kind, make) => {
       .interrupts;
 
     const { agent, fake } = make([], attributed);
+    // Another handle on the same agent: it finds the run paused above.
+    Object.assign(fake, { lastStreamOpts: paused.fake.lastStreamOpts });
     fake.resumeChunks = capture("e2-suspend-resume");
     const resumed = await collectEvents(agent, {
       ...FIRST_TURN,

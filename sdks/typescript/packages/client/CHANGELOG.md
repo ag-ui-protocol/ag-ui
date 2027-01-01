@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.9 — 2026-12-28
+
+- For HTTP errors, the client now keeps at most 64 KiB of response bytes for diagnostics and cancels the reader at that limit.
+- For bodies of 64 KiB or more, `error.payload` is a string ending in ` [truncated]`, even for valid JSON.
+- Below the limit, valid JSON still parses when `Content-Type` includes `application/json`. The HTTP status remains available as `error.status`.
+- The response detail in `error.message` is limited separately to 4,096 UTF-16 code units, plus ` [truncated]` when shortened.
+
+### Breaking changes
+
+- Large JSON errors now return a string preview in `error.payload`. Check its type before accessing fields and avoid relying on the full text of `error.message`.
+
 ## 1.0.8 — 2026-12-24
 
 - `fast-json-patch` 3.2.0 or later is now required (was 3.1.1).
