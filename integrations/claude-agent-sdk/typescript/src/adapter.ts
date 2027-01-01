@@ -888,7 +888,9 @@ export class ClaudeAgentAdapter extends AbstractAgent {
         if (recovery.binding) {
           await saveBinding();
         }
-        recovery.assertSupported();
+        // A child deferred while the init save was pending can still get its
+        // result, so only the end of the turn decides.
+        if (message.type === "result") recovery.assertSupported();
         if (message.type === "result" && message.is_error)
           throw new Error(
             "SDK resume/run failed; check the original files, tools, credentials and execution configuration.",

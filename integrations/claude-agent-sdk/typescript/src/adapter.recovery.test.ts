@@ -2628,11 +2628,15 @@ it("bounds a direct native-history save with queryTimeoutMs and releases admissi
 });
 
 it.each([
-  { childResult: false, blocks: true },
-  { childResult: true, blocks: false },
+  { childResult: false, blocks: true, duringInit: false },
+  { childResult: true, blocks: false, duringInit: false },
+  { childResult: false, blocks: true, duringInit: true },
+  { childResult: true, blocks: false, duringInit: true },
 ])(
-  "keeps a child deferral when a parent result with the same ID arrives first (child result=$childResult)",
-  async ({ childResult, blocks }) => {
+  "keeps a child deferral when a parent result with the same ID arrives first (child result=$childResult, during init save=$duringInit)",
+  async ({ childResult, blocks, duringInit }) => {
+    let deferChild!: () => Promise<void>;
+    let queued: Promise<void> | undefined;
     let saved: SessionBinding | undefined;
     let savedByHook: SessionBinding | undefined;
     const child = {
@@ -2652,13 +2656,7 @@ it.each([
     });
     sdk.query.mockImplementation(({ options }) =>
       (async function* () {
-        yield {
-          type: "system",
-          subtype: "init",
-          session_id: "original-session",
-        };
-        if (sdk.query.mock.calls.length === 1) {
-          // The SDK runs the child's hook while the parent's result is buffered.
+        deferChild = async () => {
           for (const matcher of options.hooks.PreToolUse)
             for (const hook of matcher.hooks)
               await hook(
@@ -2673,6 +2671,15 @@ it.each([
                 child.id,
                 { signal: new AbortController().signal },
               );
+        };
+        yield {
+          type: "system",
+          subtype: "init",
+          session_id: "original-session",
+        };
+        if (sdk.query.mock.calls.length === 1) {
+          // The SDK runs the child's hook while the parent's result is buffered.
+          await (queued ?? deferChild());
           savedByHook = structuredClone(saved);
           yield result(null);
           yield {
@@ -2706,6 +2713,12 @@ it.each([
             store: {
               load: async () => structuredClone(saved),
               save: async (_id: string, binding: SessionBinding) => {
+                if (duringInit && !saved) {
+                  // The hook's own save waits for this one, so the stream
+                  // awaits the hook after this write has finished.
+                  queued = deferChild();
+                  await new Promise<void>((resolve) => setImmediate(resolve));
+                }
                 saved = structuredClone(binding);
               },
             },
