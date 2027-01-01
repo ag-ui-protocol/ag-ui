@@ -311,8 +311,10 @@ func (c *Client) readStream(ctx context.Context, resp *http.Response, frames cha
 			continue
 		}
 
-		if bytes.HasPrefix(line, []byte("data: ")) {
-			data := bytes.TrimPrefix(line, []byte("data: "))
+		if bytes.HasPrefix(line, []byte("data:")) {
+			// The space after the colon is optional; strip at most one.
+			data := bytes.TrimPrefix(line, []byte("data:"))
+			data = bytes.TrimPrefix(data, []byte(" "))
 			if buffer.Len() > 0 {
 				buffer.WriteByte('\n')
 			}
