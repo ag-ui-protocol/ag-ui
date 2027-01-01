@@ -29,6 +29,7 @@ messages and options, calls your chat client, then converts the streamed
 - [AG-UI protocol types](/sdk/dotnet/abstractions/events) from
   `AGUI.Abstractions`
 - `Microsoft.Extensions.AI.Abstractions`
+- `System.Diagnostics.DiagnosticSource` for tracing on .NET Standard 2.0 and .NET Framework 4.7.2
 
 It is framework-agnostic: it does not depend on ASP.NET Core or any web
 framework. You host the adapter inside the web framework of your choice (the
@@ -37,7 +38,7 @@ client package. The server and client packages share protocol types, but remain
 independent.
 
 <Note>
-  The server package targets `net10.0`, `net9.0`, and `net8.0`.
+  The server package targets `net10.0`, `net9.0`, `net8.0`, `netstandard2.0`, and `net472`.
 </Note>
 
 ## What the hosting layer handles
