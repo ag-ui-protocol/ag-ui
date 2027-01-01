@@ -170,7 +170,12 @@ const unrecognisedChunkProperties = (
   let remainder: Record<string, unknown> | undefined;
   for (const key of Object.keys(chunk)) {
     if (described.has(key)) continue;
-    (remainder ??= {})[key] = (chunk as unknown as Record<string, unknown>)[key];
+    // Null-prototype: a plain `{}` assignment for an own `__proto__` key
+    // invokes the prototype setter and stores nothing, so that remainder
+    // would never ride through to enforcement to be stripped and named.
+    (remainder ??= Object.create(null) as Record<string, unknown>)[key] = (
+      chunk as unknown as Record<string, unknown>
+    )[key];
   }
   return remainder;
 };

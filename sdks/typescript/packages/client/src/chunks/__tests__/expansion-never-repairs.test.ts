@@ -297,4 +297,19 @@ describe.each(PATHS)("an OPENING chunk carrying an unrecognised property, %s", (
     // It went the ordinary way instead: carried, then stripped and named.
     expect(result.warnings.join("\n")).toContain("toString");
   });
+
+  it("warns about an own __proto__ remainder instead of swallowing it", async () => {
+    // JSON.parse makes `__proto__` an own enumerable property. Collecting the
+    // remainder with a plain assignment invokes the prototype setter instead
+    // of storing the key, so the spread onto the opener never carried it and
+    // enforcement had nothing to strip or name.
+    const chunk = JSON.parse(
+      '{"type":"TEXT_MESSAGE_CHUNK","messageId":"m1","role":"assistant","__proto__":{"polluted":true}}',
+    ) as Record<string, unknown>;
+    const result = await replay([STARTED, chunk, FINISHED], pinned);
+
+    expect(result.failed, result.error).toBe(false);
+    expect(result.warnings.join("\n")).toContain("__proto__");
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
 });
