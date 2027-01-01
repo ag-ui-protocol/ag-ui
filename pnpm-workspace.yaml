@@ -46,3 +46,6 @@ overrides:
   "@earendil-works/pi-coding-agent@1.5.0>cross-spawn": 7.1.1
   "@earendil-works/pi-coding-agent@1.5.0>minimatch": 11.0.25
   "@earendil-works/pi-mcp@1.5.0>cross-spawn": 7.1.1
+  # nx 22.7.12 pins these two exactly. Drop once an nx release pins newer versions.
+  "nx@22.7.12>axios": 1.21.0
+  "nx@22.7.12>smol-toml": 1.9.0
