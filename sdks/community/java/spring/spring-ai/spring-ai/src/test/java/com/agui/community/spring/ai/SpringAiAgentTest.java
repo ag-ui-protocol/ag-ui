@@ -149,6 +149,381 @@ class SpringAiAgentTest {
     }
 
     @Test
+    void rejectsAnUnansweredInterruptToolCallFromHistory() {
+        // History carries the assistant's call to a configured interrupt tool, with no
+        // tool result and no resume entry answering it. The model must not be consulted:
+        // the run is rejected before it starts instead of reporting success.
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicInteger modelCalls = new AtomicInteger();
+        ChatModel model = new ChatModel() {
+            @Override
+            public ChatResponse call(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return new ChatResponse(List.of());
+            }
+
+            @Override
+            public Flux<ChatResponse> stream(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return Flux.just(chunk("ok"));
+            }
+        };
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund ORD-1001"),
+                        assistantToolCallMessage("a1", "c1", "request_approval", "{\"approved\":true}")),
+                List.of(), List.of(), null, List.of());
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(model))
+                .messageIdGenerator(sequentialIds())
+                .interruptTools(List.of(approval))
+                .build();
+
+        List<Event> events = collect(agent.run(input));
+
+        assertEquals(1, events.size(), events.toString());
+        RunErrorEvent error = assertInstanceOf(RunErrorEvent.class, events.get(0));
+        assertEquals("uncovered_interrupt", error.code());
+        assertTrue(error.message().contains("c1"), error.message());
+        assertEquals(0, modelCalls.get(), "the model must not run while an approval stands open");
+    }
+
+    @Test
+    void rejectsAPartialResumeNamingTheUncoveredInterrupt() {
+        // Resuming only one of two trailing interrupt calls is an uncovered interrupt, not
+        // a licence to drop the answer that was supplied. Reject and let the consumer retry
+        // with full coverage instead of silently discarding the resolved entry.
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicInteger modelCalls = new AtomicInteger();
+        ChatModel model = new ChatModel() {
+            @Override
+            public ChatResponse call(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return new ChatResponse(List.of());
+            }
+
+            @Override
+            public Flux<ChatResponse> stream(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return Flux.just(chunk("ok"));
+            }
+        };
+        var assistant = new com.agui.community.core.message.AssistantMessage("a1", "", null,
+                List.of(
+                        new com.agui.community.core.message.ToolCall("c1",
+                                new com.agui.community.core.message.FunctionCall("request_approval", "{}")),
+                        new com.agui.community.core.message.ToolCall("c2",
+                                new com.agui.community.core.message.FunctionCall("request_approval", "{}"))));
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund"), assistant), List.of(), List.of(), null,
+                List.of(new Resume("c1", ResumeStatus.RESOLVED, Map.of("approved", true))));
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(model))
+                .messageIdGenerator(sequentialIds())
+                .interruptTools(List.of(approval))
+                .build();
+
+        List<Event> events = collect(agent.run(input));
+
+        assertEquals(1, events.size(), events.toString());
+        RunErrorEvent error = assertInstanceOf(RunErrorEvent.class, events.get(0));
+        assertTrue(error.message().contains("c2"), error.message());
+        assertFalse(error.message().contains("c1"), error.message());
+        assertEquals(0, modelCalls.get());
+    }
+
+    @Test
+    void proceedsWhenTheResumeCoversEveryTrailingInterrupt() {
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicReference<Prompt> captured = new AtomicReference<>();
+        var assistant = new com.agui.community.core.message.AssistantMessage("a1", "", null,
+                List.of(
+                        new com.agui.community.core.message.ToolCall("c1",
+                                new com.agui.community.core.message.FunctionCall("request_approval", "{}")),
+                        new com.agui.community.core.message.ToolCall("c2",
+                                new com.agui.community.core.message.FunctionCall("request_approval", "{}"))));
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund"), assistant), List.of(), List.of(), null,
+                List.of(new Resume("c1", ResumeStatus.RESOLVED, Map.of("approved", true)),
+                        new Resume("c2", ResumeStatus.CANCELLED, null)));
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(capturingModel(captured)))
+                .messageIdGenerator(() -> "msg-1")
+                .interruptTools(List.of(approval))
+                .build();
+
+        List<Event> events = collect(agent.run(input));
+
+        RunFinishedEvent finished = (RunFinishedEvent) events.get(events.size() - 1);
+        assertNull(finished.outcome());
+        assertNotNull(captured.get(), "the model should have run");
+        List<String> answered = captured.get().getInstructions().stream()
+                .filter(ToolResponseMessage.class::isInstance)
+                .map(ToolResponseMessage.class::cast)
+                .flatMap(message -> message.getResponses().stream())
+                .map(ToolResponseMessage.ToolResponse::id)
+                .toList();
+        assertTrue(answered.containsAll(List.of("c1", "c2")), answered.toString());
+        List<String> toolResults = events.stream()
+                .filter(e -> e.type() == EventType.TOOL_CALL_RESULT)
+                .map(e -> ((ToolCallResultEvent) e).toolCallId())
+                .toList();
+        assertTrue(toolResults.containsAll(List.of("c1", "c2")), toolResults.toString());
+    }
+
+    @Test
+    void doesNotRejectWhenAResumeEntryAnswersTheInterrupt() {
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicReference<Prompt> captured = new AtomicReference<>();
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund ORD-1001"),
+                        assistantToolCallMessage("a1", "c1", "request_approval", "{\"approved\":true}")),
+                List.of(), List.of(), null,
+                List.of(new Resume("c1", ResumeStatus.RESOLVED, Map.of("approved", true))));
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(capturingModel(captured)))
+                .messageIdGenerator(() -> "msg-1")
+                .interruptTools(List.of(approval))
+                .build();
+
+        List<Event> events = collect(agent.run(input));
+
+        RunFinishedEvent finished = (RunFinishedEvent) events.get(events.size() - 1);
+        assertNull(finished.outcome(), "an explicitly resolved interrupt must not be rejected");
+        assertTrue(captured.get().getInstructions().stream()
+                        .filter(ToolResponseMessage.class::isInstance)
+                        .map(ToolResponseMessage.class::cast)
+                        .flatMap(message -> message.getResponses().stream())
+                        .anyMatch(response -> "c1".equals(response.id())),
+                "the resolved answer must be folded back in as a tool result");
+    }
+
+    @Test
+    void doesNotRejectWhenAResumeEntryCancelsTheInterrupt() {
+        // Cancellation is an explicit answer: never reject it as open.
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicReference<Prompt> captured = new AtomicReference<>();
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund ORD-1001"),
+                        assistantToolCallMessage("a1", "c1", "request_approval", "{}")),
+                List.of(), List.of(), null,
+                List.of(new Resume("c1", ResumeStatus.CANCELLED, null)));
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(capturingModel(captured)))
+                .messageIdGenerator(() -> "msg-1")
+                .interruptTools(List.of(approval))
+                .build();
+
+        List<Event> events = collect(agent.run(input));
+
+        RunFinishedEvent finished = (RunFinishedEvent) events.get(events.size() - 1);
+        assertNull(finished.outcome(), "an explicitly cancelled interrupt must not be rejected");
+        assertTrue(captured.get().getInstructions().stream()
+                        .filter(ToolResponseMessage.class::isInstance)
+                        .map(ToolResponseMessage.class::cast)
+                        .flatMap(message -> message.getResponses().stream())
+                        .anyMatch(response -> "c1".equals(response.id())
+                                && response.responseData().contains("cancelled")),
+                "the cancelled answer must be folded back in as a tool result");
+    }
+
+    @Test
+    void doesNotRejectWhenAToolResultAnswersTheInterrupt() {
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicReference<Prompt> captured = new AtomicReference<>();
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund ORD-1001"),
+                        assistantToolCallMessage("a1", "c1", "request_approval", "{}"),
+                        new com.agui.community.core.message.ToolMessage("tr1", "approved", "c1")),
+                List.of(), List.of(), null, List.of());
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(capturingModel(captured)))
+                .messageIdGenerator(() -> "msg-1")
+                .interruptTools(List.of(approval))
+                .build();
+
+        List<Event> events = collect(agent.run(input));
+
+        RunFinishedEvent finished = (RunFinishedEvent) events.get(events.size() - 1);
+        assertNull(finished.outcome(), "a tool result answers the interrupt");
+        assertNotNull(captured.get(), "the model should have run");
+    }
+
+    @Test
+    void rejectsEvenWhenAnEarlierTurnAnsweredAReusedToolCallId() {
+        // Providers reuse tool-call ids such as `call_0`. A result from an earlier turn
+        // must not mask a still-open call in the trailing turn that reuses the same id.
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicInteger modelCalls = new AtomicInteger();
+        ChatModel model = new ChatModel() {
+            @Override
+            public ChatResponse call(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return new ChatResponse(List.of());
+            }
+
+            @Override
+            public Flux<ChatResponse> stream(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return Flux.just(chunk("ok"));
+            }
+        };
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund"),
+                        assistantToolCallMessage("a1", "call_0", "request_approval", "{}"),
+                        new com.agui.community.core.message.ToolMessage("tr1", "approved", "call_0"),
+                        new UserMessage("u2", "refund another"),
+                        assistantToolCallMessage("a2", "call_0", "request_approval", "{}")),
+                List.of(), List.of(), null, List.of());
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(model))
+                .messageIdGenerator(sequentialIds())
+                .interruptTools(List.of(approval))
+                .build();
+
+        List<Event> events = collect(agent.run(input));
+
+        assertEquals(1, events.size(), events.toString());
+        RunErrorEvent error = assertInstanceOf(RunErrorEvent.class, events.get(0));
+        assertTrue(error.message().contains("call_0"), error.message());
+        assertEquals(0, modelCalls.get());
+    }
+
+    @Test
+    void rejectsAnUnansweredInterruptCallInAnEarlierAssistantTurn() {
+        // The scan covers the whole history, not just the trailing assistant turn. An
+        // interrupt-tool call with neither a result nor a resume entry stays open however
+        // many assistant turns follow it — an answered call leaves a tool result behind
+        // (see emitsToolCallResultForAnInterruptAnswer).
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicInteger modelCalls = new AtomicInteger();
+        ChatModel model = new ChatModel() {
+            @Override
+            public ChatResponse call(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return new ChatResponse(List.of());
+            }
+
+            @Override
+            public Flux<ChatResponse> stream(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return Flux.just(chunk("ok"));
+            }
+        };
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund ORD-1001"),
+                        assistantToolCallMessage("a1", "c1", "request_approval", "{}"),
+                        new com.agui.community.core.message.AssistantMessage(
+                                "a2", "Approved and refunded.")),
+                List.of(), List.of(), null, List.of());
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(model))
+                .messageIdGenerator(sequentialIds())
+                .interruptTools(List.of(approval))
+                .build();
+
+        List<Event> events = collect(agent.run(input));
+
+        assertEquals(1, events.size(), events.toString());
+        RunErrorEvent error = assertInstanceOf(RunErrorEvent.class, events.get(0));
+        assertTrue(error.message().contains("c1"), error.message());
+        assertEquals(0, modelCalls.get());
+    }
+
+    @Test
+    void emitsToolCallResultForAnInterruptAnswer() {
+        // A resume answer must leave a tool result in the transcript, so a later run can
+        // tell the answered call apart from one that is still open.
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicReference<Prompt> captured = new AtomicReference<>();
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund ORD-1001"),
+                        assistantToolCallMessage("a1", "c1", "request_approval", "{}")),
+                List.of(), List.of(), null,
+                List.of(new Resume("c1", ResumeStatus.RESOLVED, Map.of("approved", true))));
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(capturingModel(captured)))
+                .messageIdGenerator(() -> "msg-1")
+                .interruptTools(List.of(approval))
+                .build();
+
+        List<Event> events = collect(agent.run(input));
+
+        ToolCallResultEvent result = (ToolCallResultEvent) events.stream()
+                .filter(e -> e.type() == EventType.TOOL_CALL_RESULT)
+                .findFirst()
+                .orElseThrow();
+        assertEquals("c1", result.toolCallId());
+        assertEquals(Role.TOOL, result.role());
+        assertEquals("{\"approved\":true}", result.content());
+        assertNotNull(captured.get(), "the model should have run");
+    }
+
+    @Test
+    void doesNotRejectAfterARecordedInterruptAnswer() {
+        // The emitted TOOL_CALL_RESULT, fed back as the next run's history, answers the
+        // call — so a follow-up run is not mistaken for one with an open approval.
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicReference<Prompt> firstCaptured = new AtomicReference<>();
+        var assistant = assistantToolCallMessage("a1", "c1", "request_approval", "{}");
+        RunAgentInput first = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund ORD-1001"), assistant),
+                List.of(), List.of(), null,
+                List.of(new Resume("c1", ResumeStatus.RESOLVED, Map.of("approved", true))));
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(capturingModel(firstCaptured)))
+                .messageIdGenerator(sequentialIds())
+                .interruptTools(List.of(approval))
+                .build();
+        List<Event> firstEvents = collect(agent.run(first));
+
+        ToolCallResultEvent result = (ToolCallResultEvent) firstEvents.stream()
+                .filter(e -> e.type() == EventType.TOOL_CALL_RESULT)
+                .findFirst()
+                .orElseThrow();
+
+        AtomicReference<Prompt> secondCaptured = new AtomicReference<>();
+        RunAgentInput second = new RunAgentInput("t1", "r2", null,
+                List.of(new UserMessage("u1", "refund ORD-1001"), assistant,
+                        new com.agui.community.core.message.ToolMessage(
+                                result.messageId(), result.content(), result.toolCallId()),
+                        new UserMessage("u2", "thanks")),
+                List.of(), List.of(), null, List.of());
+        SpringAiAgent secondAgent = SpringAiAgent.builder(ChatClient.create(capturingModel(secondCaptured)))
+                .messageIdGenerator(sequentialIds())
+                .interruptTools(List.of(approval))
+                .build();
+        List<Event> secondEvents = collect(secondAgent.run(second));
+
+        assertTrue(secondEvents.stream().noneMatch(e -> e.type() == EventType.RUN_ERROR),
+                secondEvents.toString());
+        assertEquals(EventType.RUN_FINISHED, secondEvents.get(secondEvents.size() - 1).type());
+        assertNotNull(secondCaptured.get(), "the follow-up run should reach the model");
+    }
+
+    @Test
+    void doesNotRejectUnansweredCallsToNonInterruptTools() {
+        // A plain (client) tool call left without a result is the ordinary frontend-tool
+        // path, not an interrupt; it must be forwarded, not turned into an interrupt.
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicReference<Prompt> captured = new AtomicReference<>();
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "weather?"),
+                        assistantToolCallMessage("a1", "c1", "get_weather", "{\"city\":\"Paris\"}")),
+                List.of(), List.of(), null, List.of());
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(capturingModel(captured)))
+                .messageIdGenerator(() -> "msg-1")
+                .interruptTools(List.of(approval))
+                .build();
+
+        List<Event> events = collect(agent.run(input));
+
+        RunFinishedEvent finished = (RunFinishedEvent) events.get(events.size() - 1);
+        assertNull(finished.outcome());
+        assertNotNull(captured.get(), "the model should have run");
+    }
+
+    @Test
     void wrapsTheModelResponseInTheRunLifecycle() {
         ChatClient chatClient = ChatClient.create(streaming(chunk("hello")));
         SpringAiAgent agent = new SpringAiAgent(chatClient, () -> "msg-1");
@@ -808,9 +1183,204 @@ class SpringAiAgentTest {
         assertTrue(hasFinalText, messages.toString());
     }
 
+    @Test
+    void rejectsAnUnansweredInterruptCallInAConsecutiveAssistantMessage() {
+        // One assistant turn can be persisted as consecutive assistant messages (text,
+        // then a tool-call message). The scan walks the whole history, so a call in the
+        // earlier message of the trailing turn is still seen.
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicInteger modelCalls = new AtomicInteger();
+        ChatModel model = new ChatModel() {
+            @Override
+            public ChatResponse call(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return new ChatResponse(List.of());
+            }
+
+            @Override
+            public Flux<ChatResponse> stream(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return Flux.just(chunk("ok"));
+            }
+        };
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund"),
+                        new com.agui.community.core.message.AssistantMessage("a1", "Let me check."),
+                        assistantToolCallMessage("a2", "c1", "request_approval", "{}")),
+                List.of(), List.of(), null, List.of());
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(model))
+                .messageIdGenerator(sequentialIds())
+                .interruptTools(List.of(approval))
+                .build();
+
+        List<Event> events = collect(agent.run(input));
+
+        assertEquals(1, events.size(), events.toString());
+        RunErrorEvent error = assertInstanceOf(RunErrorEvent.class, events.get(0));
+        assertTrue(error.message().contains("c1"), error.message());
+        assertEquals(0, modelCalls.get());
+    }
+
+    @Test
+    void aSingleResumeEntryDoesNotAnswerTwoCallsThatReuseAnId() {
+        // Two distinct interrupt calls with the same id are two calls. One resume entry
+        // answers one of them; the other stays open and the run is rejected.
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicInteger modelCalls = new AtomicInteger();
+        ChatModel model = new ChatModel() {
+            @Override
+            public ChatResponse call(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return new ChatResponse(List.of());
+            }
+
+            @Override
+            public Flux<ChatResponse> stream(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return Flux.just(chunk("ok"));
+            }
+        };
+        var assistant = new com.agui.community.core.message.AssistantMessage("a1", "", null,
+                List.of(
+                        new com.agui.community.core.message.ToolCall("call_0",
+                                new com.agui.community.core.message.FunctionCall("request_approval", "{}")),
+                        new com.agui.community.core.message.ToolCall("call_0",
+                                new com.agui.community.core.message.FunctionCall("request_approval", "{}"))));
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund"), assistant), List.of(), List.of(), null,
+                List.of(new Resume("call_0", ResumeStatus.RESOLVED, Map.of("approved", true))));
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(model))
+                .messageIdGenerator(sequentialIds())
+                .interruptTools(List.of(approval))
+                .build();
+
+        List<Event> events = collect(agent.run(input));
+
+        assertEquals(1, events.size(), events.toString());
+        RunErrorEvent error = assertInstanceOf(RunErrorEvent.class, events.get(0));
+        assertTrue(error.message().contains("call_0"), error.message());
+        assertEquals(0, modelCalls.get());
+    }
+
+    @Test
+    void resubscribingDoesNotAccumulateMessagesInTheSnapshot() {
+        // The produced-message list is per subscription, so a second subscription must not
+        // see resume-result messages the first one appended.
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicReference<Prompt> captured = new AtomicReference<>();
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund"),
+                        assistantToolCallMessage("a1", "c1", "request_approval", "{}")),
+                List.of(), List.of(), null,
+                List.of(new Resume("c1", ResumeStatus.RESOLVED, Map.of("approved", true))));
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(capturingModel(captured)))
+                .messageIdGenerator(sequentialIds())
+                .interruptTools(List.of(approval))
+                .emitMessagesSnapshot(true)
+                .build();
+        var publisher = agent.run(input);
+
+        List<Event> first = collect(publisher);
+        List<Event> second = collect(publisher);
+
+        MessagesSnapshotEvent firstSnapshot = (MessagesSnapshotEvent) first.stream()
+                .filter(e -> e.type() == EventType.MESSAGES_SNAPSHOT)
+                .findFirst()
+                .orElseThrow();
+        MessagesSnapshotEvent secondSnapshot = (MessagesSnapshotEvent) second.stream()
+                .filter(e -> e.type() == EventType.MESSAGES_SNAPSHOT)
+                .findFirst()
+                .orElseThrow();
+        // Message ids are generated per subscription, so compare the produced shape
+        // rather than the exact messages: a doubled list would show up as a size mismatch.
+        assertEquals(4, firstSnapshot.messages().size(), firstSnapshot.messages().toString());
+        assertEquals(firstSnapshot.messages().size(), secondSnapshot.messages().size(),
+                secondSnapshot.messages().toString());
+    }
+
+    @Test
+    void aResultForALaterNonInterruptCallDoesNotClearAnInterruptThatReusesTheId() {
+        // An unanswered request_approval with id call_0, then an ordinary get_weather call
+        // with the same id and a result meant for it. The result must not clear the
+        // approval, which is still open.
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicInteger modelCalls = new AtomicInteger();
+        ChatModel model = new ChatModel() {
+            @Override
+            public ChatResponse call(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return new ChatResponse(List.of());
+            }
+
+            @Override
+            public Flux<ChatResponse> stream(Prompt prompt) {
+                modelCalls.incrementAndGet();
+                return Flux.just(chunk("ok"));
+            }
+        };
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund"),
+                        assistantToolCallMessage("a1", "call_0", "request_approval", "{}"),
+                        assistantToolCallMessage("a2", "call_0", "get_weather", "{\"city\":\"Paris\"}"),
+                        new com.agui.community.core.message.ToolMessage("tr1", "sunny", "call_0")),
+                List.of(), List.of(), null, List.of());
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(model))
+                .messageIdGenerator(sequentialIds())
+                .interruptTools(List.of(approval))
+                .build();
+
+        List<Event> events = collect(agent.run(input));
+
+        assertEquals(1, events.size(), events.toString());
+        RunErrorEvent error = assertInstanceOf(RunErrorEvent.class, events.get(0));
+        assertTrue(error.message().contains("call_0"), error.message());
+        assertEquals(0, modelCalls.get());
+    }
+
+    @Test
+    void doesNotDuplicateAResumeAnswerAlreadyRecordedInHistory() {
+        // A retry may carry the answer both in history (as a tool message) and in resume.
+        // The model prompt must contain a single response for the call, not two.
+        Tool approval = new Tool("request_approval", "Ask the human to approve",
+                new ToolParameters(Map.of("approved", Map.of("type", "boolean")), List.of("approved")));
+        AtomicReference<Prompt> captured = new AtomicReference<>();
+        RunAgentInput input = new RunAgentInput("t1", "r1", null,
+                List.of(new UserMessage("u1", "refund"),
+                        assistantToolCallMessage("a1", "c1", "request_approval", "{}"),
+                        new com.agui.community.core.message.ToolMessage(
+                                "tr1", "{\"approved\":true}", "c1")),
+                List.of(), List.of(), null,
+                List.of(new Resume("c1", ResumeStatus.RESOLVED, Map.of("approved", true))));
+        SpringAiAgent agent = SpringAiAgent.builder(ChatClient.create(capturingModel(captured)))
+                .messageIdGenerator(() -> "msg-1")
+                .interruptTools(List.of(approval))
+                .build();
+
+        collect(agent.run(input));
+
+        long responsesForC1 = captured.get().getInstructions().stream()
+                .filter(ToolResponseMessage.class::isInstance)
+                .map(ToolResponseMessage.class::cast)
+                .flatMap(message -> message.getResponses().stream())
+                .filter(response -> "c1".equals(response.id()))
+                .count();
+        assertEquals(1, responsesForC1, "the answer must reach the prompt once");
+    }
+
     private static Supplier<String> sequentialIds() {
         AtomicInteger counter = new AtomicInteger();
         return () -> "m" + counter.incrementAndGet();
+    }
+
+    private static com.agui.community.core.message.AssistantMessage assistantToolCallMessage(
+            String messageId, String toolCallId, String toolName, String arguments) {
+        return new com.agui.community.core.message.AssistantMessage(messageId, "", null,
+                List.of(new com.agui.community.core.message.ToolCall(toolCallId,
+                        new com.agui.community.core.message.FunctionCall(toolName, arguments))));
     }
 
     private static ToolCallback backendTool(String name, String result) {
