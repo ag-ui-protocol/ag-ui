@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from ag_ui.core import (
+    ActivityMessage,
     AssistantMessage,
     ImageInputContent,
     InputContentUrlSource,
@@ -130,6 +131,33 @@ def test_prepare_conversational_turn_splits_history_from_latest_user_text():
     ]
     assert turn.current_media == []
     assert messages[-1].content == "second"
+
+
+def test_prepare_conversational_turn_drops_activity_from_history():
+    """Activity is rendering material, never conversation the agent resumes
+    from (spec: consumers MUST strip it from run input). A client that
+    replays it anyway must not seed it into the flow state; the last user
+    message still drives the turn, and an activity-only replay is an empty
+    turn, not a crash."""
+    from ag_ui_crewai._conversation import prepare_conversational_turn
+
+    turn = prepare_conversational_turn([
+        ActivityMessage(
+            id="a", role="activity", activity_type="progress", content={"n": 1}
+        ),
+        UserMessage(id="u1", role="user", content="prompt"),
+    ])
+    assert [message["role"] for message in turn.history] == []
+    assert turn.message == "prompt"
+
+    activity_only = prepare_conversational_turn([
+        ActivityMessage(
+            id="a", role="activity", activity_type="progress", content={"n": 1}
+        ),
+    ])
+    assert activity_only.history == []
+    assert activity_only.message == ""
+    assert activity_only.current_media == []
 
 
 def test_prepare_conversational_turn_keeps_media_out_of_text_argument():
@@ -630,6 +658,69 @@ async def _run_conversational_turn(flow, input_data):
                 conversational_turn=prepare_conversational_turn(input_data.messages),
             )
         ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_conversational_turn_ignores_replayed_activity():
+    """A non-conforming client replays rendered activity (``role="activity"``)
+    in run input. The turn must still finish: no MESSAGES_SNAPSHOT — neither
+    the post-RUN_STARTED echo of the request nor a method-finish snapshot —
+    may declare the client-owned activity set (a snapshot carrying any
+    activity message drops every client activity message not in it), and the
+    seeded history the flow resumes from carries none either."""
+    from ag_ui_crewai import endpoint
+    from ag_ui_crewai._conversation import prepare_conversational_turn
+
+    flow = _conversational_bridge_flow_type()()
+    input_data = RunAgentInput(
+        thread_id="thread-activity",
+        run_id="run-activity",
+        state={},
+        messages=[
+            ActivityMessage(
+                id="a", role="activity", activity_type="progress", content={"n": 1}
+            ),
+            UserMessage(id="u1", role="user", content="user prompt 1"),
+        ],
+        tools=[],
+        context=[],
+        forwarded_props={},
+    )
+    turn = prepare_conversational_turn(input_data.messages)
+
+    chunks = [
+        chunk
+        async for chunk in endpoint._run_flow_frame_stream(
+            flow_copy=flow,
+            encoder=EventEncoder(),
+            input_data=input_data,
+            inputs={"id": "thread-activity", "messages": []},
+            timeout=30,
+            conversational_turn=turn,
+        )
+    ]
+    events = _decode_sse(chunks)
+
+    assert events[0]["type"] == "RUN_STARTED"
+    assert events[-1]["type"] == "RUN_FINISHED"
+    assert [event for event in events if event["type"] == "RUN_ERROR"] == []
+    assert [
+        event["delta"] for event in events if event["type"] == "TEXT_MESSAGE_CONTENT"
+    ] == ["hello back"]
+    for event in events:
+        if event["type"] == "MESSAGES_SNAPSHOT":
+            assert all(
+                message.get("role") != "activity" for message in event["messages"]
+            )
+    assert all(
+        (
+            message.get("role")
+            if isinstance(message, dict)
+            else getattr(message, "role", None)
+        )
+        != "activity"
+        for message in flow.state.messages
     )
 
 

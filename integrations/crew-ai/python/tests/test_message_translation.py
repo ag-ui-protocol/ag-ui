@@ -1,7 +1,7 @@
 """Message/input translation: ``litellm_messages_to_ag_ui_messages`` (outbound)
 and ``crewai_prepare_inputs`` (inbound). No network."""
 
-from ag_ui.core import Context, SystemMessage, Tool, UserMessage
+from ag_ui.core import ActivityMessage, Context, SystemMessage, Tool, UserMessage
 from ag_ui_crewai import endpoint as ep
 from ag_ui_crewai.sdk import litellm_messages_to_ag_ui_messages
 
@@ -109,6 +109,29 @@ def test_litellm_conversion_omits_client_owned_reasoning_from_snapshot():
 
     assert [message.id for message in out] == ["u1", "a1"]
     assert all(message.role != "reasoning" for message in out)
+
+
+def test_litellm_conversion_omits_client_owned_activity_from_snapshot():
+    """A client replaying rendered activity comes back as ``role="activity"``.
+
+    The whitelist below drops ``activity_type``, so keeping the message would
+    fail ``Message`` validation at snapshot time — after the run already
+    streamed its answer, which turns a successful run into a RUN_ERROR. Like
+    reasoning, activity is client-owned material the adapter never persists,
+    so it never belongs in the snapshot this adapter emits.
+    """
+    out = litellm_messages_to_ag_ui_messages([
+        {"role": "activity", "id": "act1",
+         "activity_type": "progress", "content": {"n": 1}},
+        {"role": "user", "id": "u1", "content": "question"},
+        {"role": "reasoning", "id": "rs_1", "content": "thinking"},
+        {"role": "tool", "id": "tl1", "content": "result", "tool_call_id": "call-1"},
+    ])
+
+    assert [(message.role, message.id) for message in out] == [
+        ("user", "u1"),
+        ("tool", "tl1"),
+    ]
 
 
 # --------------------------------------------------------------------------
@@ -311,3 +334,22 @@ def test_prepare_inputs_ignores_non_dict_forwarded_props():
         )
         assert out["keep"] == 1
         assert out["messages"] == []
+
+
+def test_prepare_inputs_ignores_client_owned_activity():
+    """Activity messages are client-owned rendering material (AG-UI 1.0:
+    consumers strip them before run input). They are not conversation the
+    crew resumes from, so replayed activity must never enter the run state;
+    ordinary conversation around it is preserved untouched."""
+    out = ep.crewai_prepare_inputs(
+        state={},
+        messages=[
+            ActivityMessage(
+                id="a", role="activity", activity_type="progress", content={"n": 1}
+            ),
+            UserMessage(id="u", role="user", content="hello"),
+        ],
+        tools=[],
+    )
+    assert [message["role"] for message in out["messages"]] == ["user"]
+    assert out["messages"][0]["content"] == "hello"
