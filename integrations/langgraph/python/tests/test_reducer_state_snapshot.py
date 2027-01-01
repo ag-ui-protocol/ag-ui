@@ -7,6 +7,7 @@ still hold the previous value when ``on_chain_end`` fires, which would undo
 the node's write.
 """
 
+import asyncio
 import operator
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -242,6 +243,50 @@ class TestRealGraphReducerSnapshots(unittest.IsolatedAsyncioTestCase):
             any(seq in ([1], [2]) for seq in id_seqs),
             f"a single-worker snapshot must appear before the merge, got {id_seqs!r}",
         )
+
+    async def test_stream_local_reducer_failure_recovers_from_real_checkpoint(self):
+        from typing import Annotated, TypedDict
+
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import END, START, StateGraph
+
+        from ag_ui_langgraph.agent import LangGraphAgent
+
+        def merge(old, new):
+            if not old and new == [{"id": 2}]:
+                raise ValueError("missing initial result")
+            return old + new
+
+        class State(TypedDict):
+            plan_results: Annotated[list, merge]
+            status: str
+
+        builder = StateGraph(State)
+        builder.add_node("worker", lambda _: {"plan_results": [{"id": 2}]})
+        builder.add_node("done", lambda _: {"status": "done"})
+        builder.add_edge(START, "worker")
+        builder.add_edge("worker", "done")
+        builder.add_edge("done", END)
+        graph = builder.compile(checkpointer=InMemorySaver())
+        agent = LangGraphAgent(name="recovery", graph=graph, emit_raw_events=False)
+        # Forwarded graph inputs seed the real reducer, while the stream-local
+        # accumulator starts from the state supplied by the client.
+        input_data = RunAgentInput(
+            thread_id="thread-recovery",
+            run_id="run-recovery",
+            messages=[],
+            state={"status": "running"},
+            tools=[],
+            context=[],
+            forwarded_props={"plan_results": [{"id": 1}]},
+        )
+        with self.assertLogs("ag_ui_langgraph.agent", level="WARNING") as logs:
+            events = [event async for event in agent.run(input_data)]
+
+        self.assertIn("missing initial result", "\n".join(logs.output))
+        self.assertEqual(events[-1].type, EventType.RUN_FINISHED)
+        snapshots = [event.snapshot for event in events if event.type == EventType.STATE_SNAPSHOT]
+        self.assertEqual([(_ids(snap), snap["status"]) for snap in snapshots], [([1, 2], "done")])
 
     async def test_nested_runnable_does_not_duplicate_reducer_write(self):
         try:
@@ -593,10 +638,14 @@ class TestRealGraphReducerSnapshots(unittest.IsolatedAsyncioTestCase):
         self.assertIn((saved, "done"), intermediate)
 
 
-async def _stream_state_snapshots(agent, stream_events, initial_state):
+async def _stream_state_snapshots(
+    agent, stream_events, initial_state, *, final_state=None, intermediate_state=None, cancel=False
+):
     async def fake_stream():
         for ev in stream_events:
             yield ev
+        if cancel:
+            raise asyncio.CancelledError
 
     async def fake_prepare(*_args, **_kwargs):
         return {
@@ -611,13 +660,18 @@ async def _stream_state_snapshots(agent, stream_events, initial_state):
         return getattr(state, "values", {}) or {}
 
     final = MagicMock()
-    final.values = dict(initial_state)
+    final.values = dict(initial_state if final_state is None else final_state)
     final.tasks = []
     final.next = []
     final.metadata = {"writes": {}}
 
+    get_checkpoint = AsyncMock(return_value=final)
+    if intermediate_state is not None:
+        intermediate = MagicMock(values=intermediate_state)
+        get_checkpoint.side_effect = [final, intermediate, final, final]
+
     with patch.object(agent, "prepare_stream", AsyncMock(side_effect=fake_prepare)), \
-         patch.object(agent.graph, "aget_state", AsyncMock(return_value=final)), \
+         patch.object(agent.graph, "aget_state", get_checkpoint), \
          patch.object(agent, "get_state_snapshot", side_effect=fake_get_state_snapshot):
         input_data = RunAgentInput(
             thread_id="thread-1",
@@ -628,11 +682,20 @@ async def _stream_state_snapshots(agent, stream_events, initial_state):
             context=[],
             forwarded_props={},
         )
-        return [
-            ev.model_copy(deep=True).snapshot
-            async for ev in agent._handle_stream_events(input_data)
-            if ev is not None and getattr(ev, "type", None) == EventType.STATE_SNAPSHOT
-        ]
+        snapshots = []
+        try:
+            async for ev in agent._handle_stream_events(input_data):
+                if ev is not None and getattr(ev, "type", None) == EventType.STATE_SNAPSHOT:
+                    snapshots.append(ev.model_copy(deep=True).snapshot)
+        except asyncio.CancelledError:
+            if not cancel:
+                raise
+        else:
+            if cancel:
+                raise AssertionError("expected stream cancellation")
+        if intermediate_state is not None and get_checkpoint.await_count != 4:
+            raise AssertionError(f"Expected four checkpoint reads, got {get_checkpoint.await_count}")
+        return snapshots
 
 
 class TestReducerLoopEdges(unittest.IsolatedAsyncioTestCase):
@@ -661,25 +724,163 @@ class TestReducerLoopEdges(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m.id for m in snapshots[0]["messages"]], ["m-new"])
         self.assertEqual(snapshots[0]["plan_results"], [{"id": 1}, {"id": 2}])
 
-    async def test_reducer_failure_logs_warning_and_overwrites(self):
-        def boom(_old, _new):
-            raise ValueError("bad reducer")
+    async def _failed_reducer_snapshots(
+        self, later_events, *, cancel=False, error=False, final_ids=(1, 2)
+    ):
+        # Model a stream-local reducer failure only. The graph can still
+        # produce an authoritative checkpoint after the stream.
+        def merge(old, new):
+            if new == [{"id": 2}]:
+                raise ValueError("bad reducer")
+            return old + new
 
         agent = make_agent(emit_raw_events=False)
-        agent.graph.channels = {"plan_results": MagicMock(operator=boom)}
+        agent.graph.channels = {"plan_results": MagicMock(operator=merge)}
+        events = [
+            _chain_start("worker"),
+            _chain_end("worker", {"plan_results": [{"id": 2}]}),
+            *later_events,
+        ]
+        if error:
+            events.append({"event": "error", "data": {"message": "stream failed"}})
+        final = {"plan_results": [{"id": i} for i in final_ids]}
         with self.assertLogs("ag_ui_langgraph.agent", level="WARNING") as logs:
             snapshots = await _stream_state_snapshots(
                 agent,
-                [
-                    _chain_start("worker"),
-                    _chain_end("worker", {"plan_results": [{"id": 2}]}),
-                ],
+                events,
                 {"plan_results": [{"id": 1}]},
+                final_state=final,
+                cancel=cancel,
             )
-        self.assertEqual(snapshots[0]["plan_results"], [{"id": 2}])
         joined = "\n".join(logs.output)
         self.assertIn("plan_results", joined)
         self.assertIn("bad reducer", joined)
+        # Assert the complete client event sequence, not an internal flag:
+        # no state snapshot based on the broken accumulator may escape.
+        self.assertEqual(
+            [_ids(snap) for snap in snapshots],
+            [] if cancel or error else [list(final_ids)],
+        )
+
+    async def test_reducer_failure_logs_warning_and_recovers_at_checkpoint(self):
+        await self._failed_reducer_snapshots([])
+
+    async def test_reducer_failure_survives_scalar_update_and_early_cancellation(self):
+        events = [
+            _chain_start("status"),
+            _chain_end("status", {"status": "done"}),
+        ]
+        await self._failed_reducer_snapshots(events, cancel=True)
+
+    async def test_reducer_failure_survives_scalar_update_and_stream_error(self):
+        events = [
+            _chain_start("status"),
+            _chain_end("status", {"status": "done"}),
+        ]
+        await self._failed_reducer_snapshots(events, error=True)
+
+    async def test_reducer_failure_survives_later_successful_merge(self):
+        events = [
+            _chain_start("worker2"),
+            _chain_end("worker2", {"plan_results": [{"id": 3}]}),
+        ]
+        await self._failed_reducer_snapshots(events, final_ids=(1, 2, 3))
+
+    async def test_only_checkpoint_snapshots_stream_after_repeated_failures(self):
+        def merge(old, new):
+            if new in ([{"id": 2}], [{"id": 4}]):
+                raise ValueError("bad reducer")
+            return old + new
+
+        agent = make_agent(subgraph_names=["child"], emit_raw_events=False)
+        agent.graph.channels = {"plan_results": MagicMock(operator=merge)}
+        events = [
+            _chain_start("worker"),
+            _chain_end("worker", {"plan_results": [{"id": 2}]}),
+            _chain_start("child"),
+            _chain_end("child", {"plan_results": [{"id": 3}]}),
+            _chain_start("child"),
+            _chain_end("child", {"plan_results": [{"id": 4}], "status": "done"}),
+        ]
+        intermediate = {"plan_results": [{"id": 1}, {"id": 2}]}
+        final = {"plan_results": [{"id": i} for i in range(1, 5)], "status": "done"}
+
+        with self.assertLogs("ag_ui_langgraph.agent", level="WARNING") as logs:
+            snapshots = await _stream_state_snapshots(
+                agent, events, {"plan_results": [{"id": 1}]},
+                final_state=final, intermediate_state=intermediate,
+            )
+
+        warnings = [line for line in logs.output if "bad reducer" in line]
+        self.assertEqual(len(warnings), 2)
+        self.assertEqual(snapshots, [intermediate, final])
+
+    async def test_manual_state_still_streams_after_reducer_failure(self):
+        def merge(_old, _new):
+            raise ValueError("bad reducer")
+
+        agent = make_agent(emit_raw_events=False)
+        agent.graph.channels = {"plan_results": MagicMock(operator=merge)}
+        emitted_state = {"plan_results": [{"id": 1}, {"id": 2}], "status": "manual"}
+        events = [
+            _chain_start("worker"),
+            _chain_end("worker", {"plan_results": [{"id": 2}]}),
+            {"event": "on_custom_event", "name": "manually_emit_state", "data": emitted_state},
+            {"event": "on_custom_event", "name": "progress", "data": {}},
+        ]
+
+        with self.assertLogs("ag_ui_langgraph.agent", level="WARNING"):
+            snapshots = await _stream_state_snapshots(
+                agent, events, {"plan_results": [{"id": 1}]}, cancel=True,
+            )
+
+        # The explicit event and the existing non-exit diff both have the
+        # manually supplied payload as their source.
+        self.assertEqual(snapshots, [emitted_state, emitted_state])
+
+    async def test_reducer_failure_survives_tool_resets(self):
+        from langchain_core.messages import AIMessageChunk, ToolMessage
+        from langgraph.types import Command
+
+        tool_message = ToolMessage(content="Done", tool_call_id="tc1", name="tool")
+        prediction = _chain_start("model")
+        prediction["event"] = "on_chat_model_stream"
+        prediction["metadata"]["predict_state"] = [
+            {"tool": "tool", "state_key": "plan_results", "tool_argument": "results"},
+        ]
+        prediction["data"]["chunk"] = AIMessageChunk(
+            id="prediction", content="",
+            tool_call_chunks=[{"name": "tool", "args": "", "id": "tc1", "index": 0}],
+        )
+        for event_type, data in (
+            ("on_tool_end", {"output": Command(update={"messages": [tool_message]})}),
+            ("on_tool_end", {"output": tool_message}),
+            ("on_tool_error", {"error": RuntimeError("tool failed")}),
+        ):
+            for cancel in (False, True):
+                with self.subTest(
+                    event_type=event_type, output_type=type(data.get("output")), cancel=cancel
+                ):
+                    # The model exit suppresses snapshots for predict_state.
+                    # The tool event re-enables them before a messages-only exit.
+                    tool_event = {
+                        "event": event_type,
+                        "name": "tool",
+                        "run_id": "tool-run",
+                        "metadata": {"langgraph_node": "tools"},
+                        "data": data,
+                    }
+                    await self._failed_reducer_snapshots(
+                        [
+                            _chain_start("model"),
+                            prediction,
+                            _chain_end("model", {"messages": []}),
+                            _chain_start("tools"),
+                            tool_event,
+                            _chain_end("tools", {"messages": []}),
+                        ],
+                        cancel=cancel,
+                    )
 
     async def test_named_runnable_node_write_is_not_dropped(self):
         """Node name differs from the run name (named runnable as a node)."""
