@@ -12,6 +12,9 @@ import {
 import type { Tool as AguiTool } from "@ag-ui/core";
 
 import { DEFAULT_LOGGER, type Logger } from "./logger";
+import { PROXY_MARKER, isProxyTool } from "./pure-utils";
+
+export { isProxyTool };
 
 const LOG_PREFIX = "[@ag-ui/aws-strands]";
 
@@ -25,9 +28,6 @@ export const PROXY_RESULT_PLACEHOLDER = "Forwarded to client";
 
 /** Derived from `Agent.toolRegistry` because Strands doesn't re-export the type. */
 export type StrandsToolRegistry = Agent["toolRegistry"];
-
-// Symbol set on proxy tools so we can distinguish them from native tools.
-const PROXY_MARKER = Symbol.for("@ag-ui/aws-strands.proxyTool");
 
 interface ProxyTool extends Tool {
   readonly [PROXY_MARKER]: true;
@@ -74,15 +74,6 @@ export function createProxyTool(tool: AguiTool): Tool {
     },
   };
   return proxy;
-}
-
-/** Returns `true` if `tool` was created by `createProxyTool`. */
-export function isProxyTool(tool: unknown): boolean {
-  return (
-    typeof tool === "object" &&
-    tool !== null &&
-    (tool as { [PROXY_MARKER]?: boolean })[PROXY_MARKER] === true
-  );
 }
 
 /**

@@ -252,6 +252,17 @@ describe("buildSnapshotMessages — standalone helper", () => {
     expect((out[0] as { id: string }).id.length).toBeGreaterThan(0);
   });
 
+  it("retains UUID generation when options.generateId is explicitly undefined", () => {
+    const out = buildSnapshotMessages(
+      [{ id: "", role: "user", content: "hi" } as never],
+      { generateId: undefined },
+    );
+    expect(out).toHaveLength(1);
+    expect((out[0] as { id: string }).id).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+    );
+  });
+
   it("preserves error and encryptedValue on the tool echo", () => {
     // This is an AG-UI -> AG-UI rebuild of the client's own message, so
     // dropping its own fields loses the failure signal a MESSAGES_SNAPSHOT is

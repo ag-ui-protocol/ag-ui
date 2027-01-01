@@ -81,6 +81,10 @@
       "require": "./dist/index.js",
       "import": "./dist/index.mjs"
     },
+    "./mapping": {
+      "require": "./dist/mapping.js",
+      "import": "./dist/mapping.mjs"
+    },
     "./server": {
       "require": "./dist/server.js",
       "import": "./dist/server.mjs"
@@ -91,6 +95,9 @@
     "*": {
       "server": [
         "dist/server.d.ts"
+      ],
+      "mapping": [
+        "dist/mapping.d.ts"
       ]
     }
   },
