@@ -340,6 +340,9 @@ export function convertJsonSchemaToZodSchema(
   } else if (jsonSchema.type === "number") {
     let schema = z.number().describe(jsonSchema.description);
     return required ? schema : schema.optional();
+  } else if (jsonSchema.type === "integer") {
+    let schema = z.number().int().describe(jsonSchema.description);
+    return required ? schema : schema.optional();
   } else if (jsonSchema.type === "boolean") {
     let schema = z.boolean().describe(jsonSchema.description);
     return required ? schema : schema.optional();
