@@ -41,11 +41,11 @@ and input types, client configuration, validation, and error handling.
 local fixtures or synthesized payloads and need no external server.
 
 ## SSE byte-bound verification
+
 Run these checks from `sdks/community/dart`:
 
 ```bash
 dart test test/sse/sse_parser_test.dart test/sse/sse_client_stream_test.dart test/sse/sse_client_basic_test.dart test/sse/sse_byte_bounds_http_test.dart test/client/http_endpoints_test.dart
-dart test --platform chrome test/sse/sse_parser_test.dart test/sse/sse_client_stream_test.dart
 dart run tool/verify_sse_byte_bounds.dart
 dart --enable-vm-service=0 run tool/verify_sse_logging.dart
 AGUI_SKIP_DOJO=1 dart test
@@ -56,9 +56,11 @@ dart format --output=none --set-exit-if-changed lib test tool
 ```
 
 The focused VM tests, both public probes, and the full non-server VM suite are
-required. The Chrome command verifies JavaScript-safe limit validation and
-stream lifecycle behavior. A local Chrome run may be unavailable when no
-Chrome executable is installed; the dedicated Dart workflow runs it in CI.
+required. The Dart CI workflow uses `node tool/test-chrome.mjs` to verify JavaScript-safe
+limit validation and stream lifecycle behavior in Chrome. This launcher refuses
+Mac before starting Dart. Dart Chrome is unsupported by the repository
+Docker fixture. On Mac keep local Dart tests on the VM and do not run Chrome
+through Dart, IDE launch profiles, or the raw test runner.
 
 The repository contains inherited analyzer and formatter findings. New and
 changed files must add no diagnostics and must be formatted. Do not treat an

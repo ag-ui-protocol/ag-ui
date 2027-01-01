@@ -356,12 +356,14 @@ test("the workflow's classify step selects areas for awkward file names", () => 
 // the `changes` job's `outputs`. A result or output left out renders as ''.
 function runGate({ changes = "success", results = {}, outputs = {} }) {
   const job = callerWf.jobs["required-checks"];
-  const needs = { changes: { result: changes, outputs } };
+  const needs = {
+    changes: { result: changes, outputs: { ready: "true", ...outputs } },
+  };
   for (const name of Object.values(calledJobs()))
     needs[name] = { result: results[name] };
   return runStep(
     stepNamed(job, "Check every selected area passed"),
-    { needs },
+    { needs, steps: { current: { outputs: { ready: "true" } } } },
     {
       workflow: callerWf,
       job,
@@ -412,10 +414,10 @@ test("verdict: an empty, missing or unknown area output is red", () => {
   }
 });
 
-test("verdict job runs unless the run was cancelled", () => {
+test("verdict job runs even after a dependency was cancelled", () => {
   const caller = readFileSync(".github/workflows/required-checks.yml", "utf8");
   const job = caller.split("\n  required-checks:\n")[1];
-  assert.match(job, /^    if: \$\{\{ !cancelled\(\) \}\}$/m);
+  assert.match(job, /^    if: \$\{\{ always\(\) \}\}$/m);
 });
 
 // The classifier must run however it is invoked and never throw on import.
@@ -688,16 +690,20 @@ function caller() {
   return { lines, jobs };
 }
 
-// The `run: |` script and `env:` of the final job's single step.
+// The `run: |` script and `env:` of the final job's result-checking step.
 function finalStep(jobs) {
   const job = jobs.get("required-checks");
   assert.ok(job, "no required-checks job");
   const steps = block(job, "steps", 4);
   const starts = steps.flatMap((l, i) => (/^      - /.test(l) ? [i] : []));
-  assert.equal(starts.length, 1, "required-checks must have exactly one step");
-  const step = steps.map((l, i) =>
-    i === starts[0] ? l.replace("- ", "  ") : l,
+  assert.equal(
+    starts.length,
+    2,
+    "required-checks has a metadata guard and result check",
   );
+  const step = steps
+    .slice(starts[1])
+    .map((l, i) => (i === 0 ? l.replace("- ", "  ") : l));
   const env = pairs(block(step, "env", 8), 10);
   const run = block(step, "run", 8);
   assert.equal(
@@ -718,7 +724,9 @@ function areaJobs(jobs) {
   for (const [name, body] of jobs) {
     const m = pairs(body, 4)
       .get("if")
-      ?.match(/^needs\.changes\.outputs\.(\w+) == 'true'$/);
+      ?.match(
+        /^(?:needs\.changes\.outputs\.ready == 'true' && )?needs\.changes\.outputs\.(\w+) == 'true'$/,
+      );
     if (m) {
       assert.ok(!(m[1] in out), `area ${m[1]} is called by two jobs`);
       out[m[1]] = name;
@@ -730,13 +738,17 @@ function areaJobs(jobs) {
 test("required-checks.yml runs on every pull request to main, unfiltered", () => {
   const { lines } = caller();
   assert.ok(lines.includes("on:"), "trigger must be a block `on:` mapping");
-  // Any other key here (paths, paths-ignore, branches-ignore, types) or any
-  // other event can stop the one required check from reporting.
+  // No path filter may stop the required gate from reporting. Readiness and
+  // edits (including retargeting) explicitly trigger current validation.
   assert.deepEqual(
     block(lines, "on", 0)
       .filter((l) => !isBlankOrComment(l))
       .map((l) => l.trim()),
-    ["pull_request:", "branches: [main]"],
+    [
+      "pull_request:",
+      "types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]",
+      "branches: [main]",
+    ],
   );
 });
 
@@ -747,7 +759,12 @@ test("every area has an output, a job, a needs entry, env and a check", () => {
   assert.ok(changes, "no changes job");
 
   const outputs = pairs(block(changes, "outputs", 4), 6);
-  assert.deepEqual([...outputs.keys()].sort(), areas, "changes.outputs");
+  assert.deepEqual(
+    [...outputs.keys()].sort(),
+    [...areas, "ready"].sort(),
+    "changes.outputs",
+  );
+  assert.equal(outputs.get("ready"), "${{ steps.ready.outputs.ready }}");
   for (const area of areas) {
     assert.equal(
       outputs.get(area),
@@ -772,9 +789,9 @@ test("every area has an output, a job, a needs entry, env and a check", () => {
   const final = pairs(jobs.get("required-checks"), 4);
   assert.equal(final.get("name"), "required-checks");
   // Without an always-style condition, a failed area skips this job, and a
-  // skipped required check counts as passing. !cancelled() runs it after
-  // failed or skipped needs, but not after a cancelled run.
-  assert.equal(final.get("if"), "${{ !cancelled() }}");
+  // skipped required check counts as passing. always() runs it after
+  // failed, skipped, or cancelled needs.
+  assert.equal(final.get("if"), "${{ always() }}");
   // needs is a block list of `- job` items.
   assert.equal(final.get("needs"), "", "needs must be a block list");
   const needs = block(jobs.get("required-checks"), "needs", 4)
@@ -791,7 +808,11 @@ test("every area has an output, a job, a needs entry, env and a check", () => {
   );
 
   const { env, script } = finalStep(jobs);
-  const expected = new Map([["CHANGES", "${{ needs.changes.result }}"]]);
+  const expected = new Map([
+    ["CHANGES", "${{ needs.changes.result }}"],
+    ["READY", "${{ needs.changes.outputs.ready }}"],
+    ["CURRENT_READY", "${{ steps.current.outputs.ready }}"],
+  ]);
   const checks = [];
   for (const [area, name] of Object.entries(called)) {
     const v = area.toUpperCase();
@@ -952,7 +973,12 @@ function jobOutputs(stepOutputs) {
   return Object.fromEntries(
     Object.entries(callerWf.jobs.changes.outputs).map(([k, v]) => [
       k,
-      render(v, { steps: { areas: { outputs: stepOutputs } } }),
+      render(v, {
+        steps: {
+          areas: { outputs: stepOutputs },
+          ready: { outputs: { ready: "true" } },
+        },
+      }),
     ]),
   );
 }
@@ -967,7 +993,7 @@ test("classify step writes each area to GITHUB_OUTPUT for the changed file", () 
   assert.match(r.stderr, /^Changed files: 1$/m);
   const want = only("typecheck", "unit_typescript", "unit_python");
   assert.deepEqual(r.outputs, want);
-  assert.deepEqual(jobOutputs(r.outputs), want);
+  assert.deepEqual(jobOutputs(r.outputs), { ready: "true", ...want });
 });
 
 test("classify step lists both sides of a rename across areas", () => {
@@ -1026,17 +1052,16 @@ function gateAfter({ changes = "success", stepOutputs, results = {} }) {
   return runGate({ changes, results: byJob, outputs });
 }
 
-test("the gate job waits for every area and reports unless cancelled", () => {
+test("the gate job waits for every area and fails closed after cancellation", () => {
   const job = callerWf.jobs["required-checks"];
   assert.deepEqual(
     [...job.needs].sort(),
     ["changes", ...Object.values(calledJobs())].sort(),
   );
-  // It reports after failed or skipped needs; a cancelled run reports nothing
-  // rather than a false red.
+  // The job still checks dependency results after failure or cancellation.
   for (const status of ["success", "failure"])
     assert.equal(condition(job.if, { status }), true, status);
-  assert.equal(condition(job.if, { status: "cancelled" }), false, "cancelled");
+  assert.equal(condition(job.if, { status: "cancelled" }), true, "cancelled");
 });
 
 test("the gate passes only when each selected area succeeded and the rest skipped", () => {
@@ -1183,7 +1208,7 @@ test("one area list: the step's AREAS, changes.outputs, the checks and AREAS", (
   const stepList = lists[0].slice("AREAS=(".length, -1).split(" ");
   assert.deepEqual(stepList, NAMES, "classify step AREAS vs classifier AREAS");
   assert.deepEqual(
-    Object.keys(callerWf.jobs.changes.outputs),
+    Object.keys(callerWf.jobs.changes.outputs).filter((k) => k !== "ready"),
     NAMES,
     "changes.outputs vs classifier AREAS",
   );

@@ -20,6 +20,7 @@ on:
     paths:
       - "integrations/**"
       - "apps/dojo/**"
+      - "scripts/local-browser/**"
       - "middlewares/**"
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
@@ -29,9 +30,11 @@ on:
       - "sdks/dotnet/**"
       - "sdks/community/java/spring/**"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
     branches: [main]
     paths:
       - "apps/dojo/**"
+      - "scripts/local-browser/**"
       - "integrations/**"
       - "middlewares/**"
       - "pnpm-lock.yaml"
@@ -53,11 +56,34 @@ env:
   UV_VERSION: "0.12.1"
   PYTHON_VERSION: "3.12"
 
+concurrency:
+  # Cancel older ordinary PR revisions as one unit, including every matrix lane.
+  # Reruns and non-PR calls have isolated groups; published/manual runs keep running.
+  group: dojo-e2e-${{ github.event_name == 'pull_request' && format('pr-{0}-{1}-{2}', github.event.pull_request.number, github.event.pull_request.draft && 'draft' || 'ready', github.run_attempt > 1 && format('rerun-{0}-{1}', github.run_id, github.run_attempt) || 'latest') || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 jobs:
   check-generated-files:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     name: dojo / check-generated-files
     runs-on: ubuntu-latest
     steps:
+      - name: Reject an obsolete PR checkout
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const event = context.payload.pull_request;
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo, pull_number: event.number,
+            });
+            if (pr.state !== 'open' || pr.draft !== false ||
+                pr.head.sha !== event.head.sha || pr.head.repo?.id !== event.head.repo?.id ||
+                pr.base.ref !== event.base.ref || pr.base.sha !== event.base.sha ||
+                pr.base.repo?.id !== event.base.repo?.id || pr.merge_commit_sha !== context.sha) {
+              throw new Error('Obsolete PR checkout: stop before setup; current validation is required.');
+            }
+
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -121,9 +147,25 @@ jobs:
   a2ui-config-unit:
     name: dojo / a2ui-config-unit
     # Source-only unit checks; published mode is about the e2e lanes.
-    if: ${{ !inputs.published }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (!inputs.published) }}
     runs-on: ubuntu-latest
     steps:
+      - name: Reject an obsolete PR checkout
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const event = context.payload.pull_request;
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo, pull_number: event.number,
+            });
+            if (pr.state !== 'open' || pr.draft !== false ||
+                pr.head.sha !== event.head.sha || pr.head.repo?.id !== event.head.repo?.id ||
+                pr.base.ref !== event.base.ref || pr.base.sha !== event.base.sha ||
+                pr.base.repo?.id !== event.base.repo?.id || pr.merge_commit_sha !== context.sha) {
+              throw new Error('Obsolete PR checkout: stop before setup; current validation is required.');
+            }
+
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -160,9 +202,25 @@ jobs:
 
   event-trace-unit:
     name: dojo / event-trace-unit
-    if: ${{ !inputs.published }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (!inputs.published) }}
     runs-on: ubuntu-latest
     steps:
+      - name: Reject an obsolete PR checkout
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const event = context.payload.pull_request;
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo, pull_number: event.number,
+            });
+            if (pr.state !== 'open' || pr.draft !== false ||
+                pr.head.sha !== event.head.sha || pr.head.repo?.id !== event.head.repo?.id ||
+                pr.base.ref !== event.base.ref || pr.base.sha !== event.base.sha ||
+                pr.base.repo?.id !== event.base.repo?.id || pr.merge_commit_sha !== context.sha) {
+              throw new Error('Obsolete PR checkout: stop before setup; current validation is required.');
+            }
+
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -230,6 +288,7 @@ jobs:
         run: pnpm check:adk-js-e2e-types
 
   dojo:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     name: dojo / ${{ matrix.suite }}
     needs: check-generated-files
     runs-on: depot-ubuntu-24.04

@@ -6,14 +6,14 @@
   "description": "Scheduled Playwright smoke tests for CopilotKit demo apps",
   "scripts": {
     "postinstall": "playwright install chromium",
-    "test": "playwright test",
+    "test": "node ../../../scripts/local-browser/cli.mjs test",
     "check:event-trace-types": "tsc -p tsconfig.event-trace.json",
     "check:adk-js-e2e-types": "tsc -p tsconfig.adk-js-e2e.json",
     "test:event-trace-unit": "tsx --test lib/event-trace-*.test.ts",
     "test:protocol-fixture": "tsx --test fixture-tests/protocol-check.test.ts",
     "event-trace:update": "tsx scripts/update-event-traces.ts",
-    "test:ui": "playwright test --ui",
-    "report": "playwright show-report"
+    "test:ui": "node ../../../scripts/local-browser/cli.mjs test --ui",
+    "report": "node ../../../scripts/local-browser/cli.mjs show-report"
   },
   "devDependencies": {
     "@playwright/test": "1.61.1",

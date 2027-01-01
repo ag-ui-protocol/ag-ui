@@ -33,15 +33,36 @@ test("the matrix workflow selects only its requested Playwright suite through pn
     .trim();
   assert.match(invocation, /^pnpm test\b/);
 
-  const root = mkdtempSync(path.join(os.tmpdir(), "dojo-suite-filter-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
   const manifest = JSON.parse(
     readFileSync(path.join(e2eRoot, "package.json"), "utf8"),
   ) as { scripts: { test: string } };
-  assert.equal(manifest.scripts.test, "playwright test");
+  assert.equal(
+    manifest.scripts.test,
+    "node ../../../scripts/local-browser/cli.mjs test",
+  );
+  if (process.platform === "darwin") {
+    t.skip(
+      "Repository Playwright wrapper refuses host execution on Mac, including discovery",
+    );
+    return;
+  }
+
+  const root = mkdtempSync(path.join(os.tmpdir(), "dojo-suite-filter-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+  const wrapper = path.resolve(
+    e2eRoot,
+    "../../../scripts/local-browser/cli.mjs",
+  );
+  // The synthetic package runs outside the checkout. Use the real wrapper
+  // while keeping its cwd and Playwright config in the temporary package.
+  const testScript = manifest.scripts.test.replace(
+    "../../../scripts/local-browser/cli.mjs",
+    () => shellQuote(wrapper),
+  );
   writeFileSync(
     path.join(root, "package.json"),
-    JSON.stringify({ private: true, scripts: { test: manifest.scripts.test } }),
+    JSON.stringify({ private: true, scripts: { test: testScript } }),
   );
   symlinkSync(
     path.join(e2eRoot, "node_modules"),
@@ -74,7 +95,6 @@ test("the matrix workflow selects only its requested Playwright suite through pn
   // pnpm supplies its installed entry point when running the unit-test script.
   // Other local runners can use the pnpm already available on PATH.
   const pnpmEntry = process.env.npm_execpath;
-  const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
   const pnpm =
     pnpmEntry && /pnpm\.(?:c?js|mjs)$/.test(pnpmEntry)
       ? `${shellQuote(process.execPath)} ${shellQuote(pnpmEntry)}`

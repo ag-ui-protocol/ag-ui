@@ -1,8 +1,11 @@
 name: 🚀 pkg-pr-new
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
 
 concurrency:
-  group: ${{ github.repository }}-${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.repository }}-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && (github.event.pull_request.draft && 'draft' || 'ready') || 'non-pr' }}${{ github.event_name == 'pull_request' && github.run_attempt > 1 && format('-rerun-{0}-{1}', github.run_id, github.run_attempt) || '' }}
   cancel-in-progress: true
 
 # SECURITY: Build and publish are split into separate jobs. The build job
@@ -18,12 +21,28 @@ jobs:
     # commit. The push run publishes the previews; the pull_request run would
     # then fail with a 409 because commit previews are immutable. Run on
     # pull_request only for forks, which get no push run here.
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
 
     steps:
+      - name: Reject an obsolete PR checkout
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const event = context.payload.pull_request;
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo, pull_number: event.number,
+            });
+            if (pr.state !== 'open' || pr.draft !== false ||
+                pr.head.sha !== event.head.sha || pr.head.repo?.id !== event.head.repo?.id ||
+                pr.base.ref !== event.base.ref || pr.base.sha !== event.base.sha ||
+                pr.base.repo?.id !== event.base.repo?.id || pr.merge_commit_sha !== context.sha) {
+              throw new Error('Obsolete PR checkout: stop before setup; current validation is required.');
+            }
+
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,6 +74,7 @@ jobs:
           retention-days: 1
 
   publish:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     needs: build
     runs-on: ubuntu-latest
     permissions:

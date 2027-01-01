@@ -1,3 +1,6 @@
+import { rejectMacBrowser } from "../../../scripts/local-browser/policy.mjs";
+rejectMacBrowser();
+
 import { defineConfig, devices, ReporterDescription } from "@playwright/test";
 import { generateSimpleLayout } from "./slack-layout-simple";
 
