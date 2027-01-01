@@ -150,6 +150,8 @@ const PAUSED_CALLS = [
   "deleg-e2",
   "tc-A",
   "tc-sched",
+  "call_0",
+  "call_1",
 ];
 
 /**

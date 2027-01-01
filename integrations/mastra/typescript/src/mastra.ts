@@ -19,6 +19,7 @@ import type {
   RunStartedEvent,
   StateDeltaEvent,
   StateSnapshotEvent,
+  SubagentStartedEvent,
   TextMessageChunkEvent,
   ToolCallArgsEvent,
   ToolCallEndEvent,
@@ -341,6 +342,25 @@ interface RemoteResumableAgent {
 // prefix, since a ResumeEntry round-trips nothing but the id.
 const TOOL_APPROVAL_TYPE = "mastra_tool_approval";
 const TOOL_APPROVAL_ID_PREFIX = "mastra-approval::";
+const REUSED_ID_PREFIX = "mastra-reused::";
+
+/** Reads the `[providerId, publicId]` pairs RunLifecycle.suspend encoded. */
+function parseReusedIds(encoded: string): Map<string, string> | undefined {
+  try {
+    const pairs: unknown = JSON.parse(decodeURIComponent(encoded));
+    const valid =
+      Array.isArray(pairs) &&
+      pairs.every(
+        (pair) =>
+          Array.isArray(pair) &&
+          pair.length === 2 &&
+          pair.every((id) => typeof id === "string" && id.length > 0),
+      );
+    return valid ? new Map(pairs as [string, string][]) : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Reads a tool approval answer: `true` or `{ approved: true }` approves,
@@ -374,6 +394,8 @@ function describeResumeValue(value: unknown): string {
  * rejects any other payload.
  */
 interface ResumeDirective {
+  /** The AG-UI ids of the run's open calls that differ from Mastra's. */
+  publicIds: Map<string, string>;
   interruptId: string;
   toolCallId: string;
   /** The id Mastra keys the suspended snapshot by. */
@@ -532,6 +554,9 @@ class RunLifecycle implements EventSink {
    */
   private readonly startedToolCalls = new Map<string, string>();
   private readonly answeredToolCalls = new Set<string>();
+  private readonly publicIds = new Map<string, string>();
+  /** Ids the client's history already holds a result for. */
+  private readonly reservedIds = new Set<string>();
   /** The message each started call belongs to, as the client sees it. */
   private readonly toolCallParents = new Map<string, string>();
   /** The run's sub-agent invocations (`subagentVisibility: "attributed"`). */
@@ -556,10 +581,105 @@ class RunLifecycle implements EventSink {
 
   /** The message this run put `toolCallId` under, if it started it. */
   parentMessageOf(toolCallId: string): string | undefined {
-    return this.toolCallParents.get(toolCallId);
+    return this.toolCallParents.get(this.publicId(toolCallId));
   }
 
-  readonly next = (event: BaseEvent): void => {
+  restoreCalls(publicIds: Map<string, string>): void {
+    for (const [providerId, publicId] of publicIds) {
+      this.publicIds.set(providerId, publicId);
+    }
+  }
+
+  reserveAnswered(messages: Message[], pausedToolCallId?: string): void {
+    for (const message of messages) {
+      if (message.role === "tool") this.reservedIds.add(message.toolCallId);
+    }
+    // A client may answer the paused call itself before resuming it.
+    if (pausedToolCallId) {
+      this.reservedIds.delete(this.publicId(pausedToolCallId));
+    }
+  }
+
+  publicId(providerId: string): string {
+    return this.publicIds.get(providerId) ?? providerId;
+  }
+
+  private startCall(providerId: string): string {
+    const id = this.publicId(providerId);
+    if (!this.answeredToolCalls.has(id) && !this.reservedIds.has(id)) return id;
+    // Reopening an AG-UI ID would append to the old call, even for a different tool.
+    const fresh = randomUUID();
+    this.publicIds.set(providerId, fresh);
+    return fresh;
+  }
+
+  suspend(interrupt: Interrupt): Interrupt {
+    if (!interrupt.toolCallId) return interrupt;
+    // A buffered call can pause before Mastra emits its start.
+    const toolCallId = this.startCall(interrupt.toolCallId);
+    // Calls open beside the paused one answer on the resumed run, and only the
+    // interrupt id reaches it.
+    const open = [...this.publicIds].filter(
+      ([, publicId]) => !this.answeredToolCalls.has(publicId),
+    );
+    if (open.length === 0) return interrupt;
+    const encoded = encodeURIComponent(JSON.stringify(open));
+    return {
+      ...interrupt,
+      toolCallId,
+      id: `${REUSED_ID_PREFIX}${encoded}::${interrupt.id}`,
+    };
+  }
+
+  private publicEvent(event: BaseEvent): BaseEvent {
+    switch (event.type) {
+      case EventType.TOOL_CALL_START:
+      case EventType.TOOL_CALL_ARGS:
+      case EventType.TOOL_CALL_END:
+      case EventType.TOOL_CALL_RESULT: {
+        const call = event as
+          | ToolCallStartEvent
+          | ToolCallArgsEvent
+          | ToolCallEndEvent
+          | ToolCallResultEvent;
+        const toolCallId =
+          event.type === EventType.TOOL_CALL_START
+            ? this.startCall(call.toolCallId)
+            : this.publicId(call.toolCallId);
+        return toolCallId === call.toolCallId
+          ? event
+          : ({ ...call, toolCallId } as BaseEvent);
+      }
+      case EventType.ACTIVITY_SNAPSHOT: {
+        const task = event as ActivitySnapshotEvent;
+        if (task.activityType !== MASTRA_BACKGROUND_TASK_ACTIVITY_TYPE)
+          return event;
+        const id = task.content.toolCallId;
+        if (typeof id !== "string") return event;
+        const key = task.subagentRunId ? `${task.subagentRunId}/${id}` : id;
+        const toolCallId = this.publicIds.get(key);
+        if (!toolCallId || this.answeredToolCalls.has(toolCallId)) return event;
+        return {
+          ...task,
+          content: { ...task.content, toolCallId },
+        } as ActivitySnapshotEvent;
+      }
+      case EventType.SUBAGENT_STARTED: {
+        const start = event as SubagentStartedEvent;
+        return start.parentToolCallId
+          ? ({
+              ...start,
+              parentToolCallId: this.publicId(start.parentToolCallId),
+            } as SubagentStartedEvent)
+          : event;
+      }
+      default:
+        return event;
+    }
+  }
+
+  readonly next = (source: BaseEvent): void => {
+    const event = this.publicEvent(source);
     switch (event.type) {
       case EventType.REASONING_START:
         this.openReasoningSpans.add((event as ReasoningStartEvent).messageId);
@@ -596,8 +716,7 @@ class RunLifecycle implements EventSink {
         this.openToolCalls.delete((event as ToolCallEndEvent).toolCallId);
         break;
       case EventType.TOOL_CALL_RESULT: {
-        const { toolCallId, subagentRunId } = event as ToolCallResultEvent;
-        if (subagentRunId === undefined) this.answeredToolCalls.add(toolCallId);
+        this.answeredToolCalls.add((event as ToolCallResultEvent).toolCallId);
         break;
       }
       case EventType.RUN_FINISHED:
@@ -1029,6 +1148,8 @@ interface MastraAgentStreamOptions {
     /** The tool's model output (`toModelOutput`), when Mastra stored one. */
     modelOutput?: unknown;
   }) => void;
+  /** Answer a call whose own result will never reach it. */
+  onToolCallDetached?: (streamPart: { toolCallId: string }) => void;
   onError: (error: Error) => void;
   /** Mastra reported the run stopped (an `abort` chunk). */
   onAbort?: () => void;
@@ -1353,7 +1474,9 @@ export class MastraAgent extends AbstractAgent {
                 (input.messages ?? []).find(
                   (m) =>
                     m.role === "assistant" &&
-                    m.toolCalls?.some((tc) => tc.id === toolCallId),
+                    m.toolCalls?.some(
+                      (tc) => tc.id === lifecycle.publicId(toolCallId),
+                    ),
                 )?.id,
               createProcessor: (lane) =>
                 this.createLaneProcessor(lane, input.runId),
@@ -1502,6 +1625,8 @@ export class MastraAgent extends AbstractAgent {
           });
           unregisteredPausedCalls.set(localAgent, pausedCalls);
         }
+        // After the record above, which matches answers by Mastra's own id.
+        if (paused) pendingInterrupts[0] = lifecycle.suspend(paused);
         let traceId: string | undefined;
         let usage: TokenUsage[] | undefined;
         let finishReason: string | undefined;
@@ -1583,6 +1708,9 @@ export class MastraAgent extends AbstractAgent {
           );
           return;
         }
+
+        if (directive) lifecycle.restoreCalls(directive.publicIds);
+        lifecycle.reserveAnswered(input.messages ?? [], directive?.toolCallId);
 
         // A cancelled entry means the user declined the tool call. Close the
         // run without calling resumeStream. A pending approval is completed by
@@ -1750,7 +1878,9 @@ export class MastraAgent extends AbstractAgent {
             historyMessageId: (input.messages ?? []).find(
               (m) =>
                 m.role === "assistant" &&
-                m.toolCalls?.some((tc) => tc.id === resumeReplayCallId),
+                m.toolCalls?.some(
+                  (tc) => tc.id === lifecycle.publicId(resumeReplayCallId),
+                ),
             )?.id,
           };
 
@@ -2294,10 +2424,27 @@ export class MastraAgent extends AbstractAgent {
         "Invalid resume entry: expected a non-empty interruptId and a status of resolved or cancelled",
       );
     }
-    const approval = entry.interruptId.startsWith(TOOL_APPROVAL_ID_PREFIX);
+    // ResumeEntry only returns the interrupt ID. Keep the original Mastra key intact.
+    let key = entry.interruptId;
+    let publicIds = new Map<string, string>();
+    if (key.startsWith(REUSED_ID_PREFIX)) {
+      const end = key.indexOf("::", REUSED_ID_PREFIX.length);
+      const reused =
+        end < 0
+          ? undefined
+          : parseReusedIds(key.slice(REUSED_ID_PREFIX.length, end));
+      if (!reused) {
+        throw new ResumeRequestError(
+          `Invalid resume entry: interrupt ${entry.interruptId} has unreadable tool call ids`,
+        );
+      }
+      publicIds = reused;
+      key = key.slice(end + 2);
+    }
+    const approval = key.startsWith(TOOL_APPROVAL_ID_PREFIX);
     const encodedId = approval
-      ? entry.interruptId.slice(TOOL_APPROVAL_ID_PREFIX.length)
-      : entry.interruptId;
+      ? key.slice(TOOL_APPROVAL_ID_PREFIX.length)
+      : key;
     const sep = encodedId.indexOf("::");
     const callId = sep >= 0 ? encodedId.slice(sep + 2) : encodedId;
     const [, toolCallId = callId, pauseId] =
@@ -2310,6 +2457,7 @@ export class MastraAgent extends AbstractAgent {
     }
     return {
       interruptId: entry.interruptId,
+      publicIds,
       toolCallId,
       snapshotRunId: sep > 0 ? encodedId.slice(0, sep) : input.runId,
       pauseId,
@@ -3011,6 +3159,15 @@ export class MastraAgent extends AbstractAgent {
           role: "tool",
         } as ToolCallResultEvent);
       },
+      onToolCallDetached: ({ toolCallId }) => {
+        subscriber.next({
+          type: EventType.TOOL_CALL_RESULT,
+          toolCallId,
+          content: NO_TOOL_RESULT,
+          messageId: randomUUID(),
+          role: "tool",
+        } as ToolCallResultEvent);
+      },
       onToolSuspended: (payload) => {
         // A client must answer every reported interrupt, and one resume can
         // continue only one suspended call, so a run reports only its first.
@@ -3241,7 +3398,21 @@ export class MastraAgent extends AbstractAgent {
       console.warn(`[MastraAgent] ${message}: type=${key}`);
     };
 
+    // Streamed calls that went to the background. The run's end answers them,
+    // unless a later call reuses the id first.
+    const detachedToolCalls = new Set<string>();
+    const settleDetachedToolCall = (toolCallId: string) => {
+      if (!detachedToolCalls.delete(toolCallId)) return;
+      callbacks.onToolCallDetached?.({ toolCallId });
+      forgetAnsweredToolCall(toolCallId);
+    };
+    const detachToolCall = (toolCallId: string) => {
+      backgroundToolCalls.delete(toolCallId);
+      if (streamedStarted.has(toolCallId)) detachedToolCalls.add(toolCallId);
+    };
+
     const startStreamedToolCall = (toolCallId: string, toolName: string) => {
+      settleDetachedToolCall(toolCallId);
       if (!streamedStarted.has(toolCallId)) {
         streamedStarted.add(toolCallId);
         callbacks.onToolCallStart?.({ toolCallId, toolName });
@@ -3253,6 +3424,12 @@ export class MastraAgent extends AbstractAgent {
         streamedEnded.add(toolCallId);
         callbacks.onToolCallEnd?.({ toolCallId });
       }
+    };
+
+    // Keep deduplicating chunks until the result, even after TOOL_CALL_END.
+    const forgetAnsweredToolCall = (toolCallId: string) => {
+      streamedStarted.delete(toolCallId);
+      streamedEnded.delete(toolCallId);
     };
 
     // Whether this stream has announced the native message id yet. Until it
@@ -3313,6 +3490,7 @@ export class MastraAgent extends AbstractAgent {
       deferredReplay = null;
       emitReplayedToolCall(toolCallId, toolName, args);
       callbacks.onToolResultPart?.({ toolCallId, result, modelOutput });
+      forgetAnsweredToolCall(toolCallId);
       const chunks = deferredChunks;
       deferredChunks = [];
       return chunks.some((chunk) => processChunk(chunk));
@@ -3946,6 +4124,7 @@ export class MastraAgent extends AbstractAgent {
             emitWorkingMemoryState(parseWorkingMemoryUpdate(args));
             break;
           }
+          if (toolCallId) settleDetachedToolCall(toolCallId);
           if (toolCallId && streamedStarted.has(toolCallId)) {
             // Args were already streamed live via deltas — close
             // the call (the streaming-end chunk may have been absent) and don't
@@ -3982,7 +4161,7 @@ export class MastraAgent extends AbstractAgent {
           // its "running" state. Real completion arrives via the
           // background-task-completed / -failed chunks handled below.
           if (backgroundToolCalls.has(chunk.payload.toolCallId)) {
-            backgroundToolCalls.delete(chunk.payload.toolCallId);
+            detachToolCall(chunk.payload.toolCallId);
             break;
           }
           flush();
@@ -4044,6 +4223,7 @@ export class MastraAgent extends AbstractAgent {
             result: chunk.payload.result,
             modelOutput: readModelOutput(chunk.payload.providerMetadata),
           });
+          forgetAnsweredToolCall(chunk.payload.toolCallId);
           break;
         }
         case "tool-output-denied": {
@@ -4066,7 +4246,7 @@ export class MastraAgent extends AbstractAgent {
           // -> mark the activity failed.
           const bgError = backgroundToolCalls.get(chunk.payload.toolCallId);
           if (bgError) {
-            backgroundToolCalls.delete(chunk.payload.toolCallId);
+            detachToolCall(chunk.payload.toolCallId);
             knownTasks.delete(bgError.taskId);
             emitTaskDelta(bgError.taskId, [
               { op: "add", path: "/status", value: "failed" },
