@@ -2828,6 +2828,10 @@ def _build_strands_history(
     *,
     audio_input_supported: bool = False,
     dropped_tool_call_ids: set[str] | None = None,
+    dropped_tool_result_indices: set[int] | None = None,
+    unoffered_tool_result_ids: set[str] | None = None,
+    converted_tool_result_blocks: Dict[int, List[Dict[str, Any]]] | None = None,
+    fetch_budget: "_FetchBudget | None" = None,
 ) -> List[Dict[str, Any]]:
     """Convert ``RunAgentInput.messages`` to Strands native ``Messages``.
 
@@ -2870,7 +2874,11 @@ def _build_strands_history(
     turn, so a rebuilt history never carries a clip the model cannot take.
     """
     out: List[Dict[str, Any]] = []
-    fetch_budget = _FetchBudget(url_fetch_policy)
+    budget = (
+        fetch_budget
+        if fetch_budget is not None
+        else _FetchBudget(url_fetch_policy)
+    )
     # One list either way, so the conversion below does not branch on whether a
     # caller asked for the report.
     media_report: List[Dict[str, str]] = (
@@ -2890,52 +2898,100 @@ def _build_strands_history(
     # used again. Include the position within the message so the last of two
     # calls with the same id wins even when both are in the same turn. Only
     # the corresponding roles can supply calls and results: the input models
-    # also retain unknown fields on other messages.
+    # also retain unknown fields on other messages. A plain-text assistant turn
+    # closes any unanswered calls before it so a late result arriving after the
+    # assistant moved on does not erase that assistant reply.
     unanswered: Dict[str, tuple[int, int]] = {}
+    abandoned_unanswered: set[str] = set()
+    answered_ids_since_call: set[str] = set()
     answered_calls: set[tuple[int, int]] = set()
     answer_indices: set[int] = set()
+    abandoned_answer_indices: set[int] = set()
+    duplicate_result_indices: set[int] = set()
     for index, msg in enumerate(input_messages or []):
         role = getattr(msg, "role", None)
         if role == "assistant":
-            for position, tc in enumerate(getattr(msg, "tool_calls", None) or []):
-                unanswered[tc.id] = (index, position)
+            raw_tcs = getattr(msg, "tool_calls", None) or []
+            if raw_tcs:
+                for position, tc in enumerate(raw_tcs):
+                    unanswered[tc.id] = (index, position)
+                    if tc.id:
+                        answered_ids_since_call.discard(tc.id)
+                        abandoned_unanswered.discard(tc.id)
+            else:
+                abandoned_unanswered.update(cid for cid in unanswered if cid)
+                unanswered.clear()
         elif role == "tool":
             answered_id = getattr(msg, "tool_call_id", None)
             if answered_id and answered_id in unanswered:
                 answered_calls.add(unanswered.pop(answered_id))
                 answer_indices.add(index)
+                answered_ids_since_call.add(answered_id)
+            elif answered_id and answered_id in abandoned_unanswered:
+                abandoned_unanswered.remove(answered_id)
+                abandoned_answer_indices.add(index)
+                answered_ids_since_call.add(answered_id)
+            elif answered_id and answered_id in answered_ids_since_call:
+                duplicate_result_indices.add(index)
 
+    seen_assistant_call_ids: set[str] = set()
     for msg_index, msg in enumerate(input_messages or []):
         role = getattr(msg, "role", None)
         if role == "tool":
             tool_call_id = getattr(msg, "tool_call_id", "") or ""
-            if tool_call_id not in offered_tool_use_ids:
-                logger.warning(
-                    "History replay dropped a tool result no replayed tool call "
-                    "answers: tool_call_id=%s",
-                    tool_call_id,
-                )
-                if dropped_tool_result_ids is not None:
-                    dropped_tool_result_ids.add(tool_call_id)
-                continue
             if msg_index not in answer_indices:
+                if msg_index not in duplicate_result_indices:
+                    logger.warning(
+                        "History replay dropped a tool result no replayed tool call "
+                        "answers: tool_call_id=%s",
+                        tool_call_id,
+                    )
+                    if dropped_tool_result_ids is not None:
+                        dropped_tool_result_ids.add(tool_call_id)
+                    if (
+                        unoffered_tool_result_ids is not None
+                        and tool_call_id not in seen_assistant_call_ids
+                    ):
+                        unoffered_tool_result_ids.add(tool_call_id)
+                    if dropped_tool_result_indices is not None:
+                        dropped_tool_result_indices.add(msg_index)
+                    if (
+                        converted_tool_result_blocks is not None
+                        and msg_index in abandoned_answer_indices
+                    ):
+                        converted_tool_result_blocks[msg_index] = (
+                            _tool_result_content_blocks(
+                                msg.content,
+                                url_fetch_policy,
+                                budget,
+                                getattr(msg, "id", None),
+                                media_report,
+                            )
+                        )
+                # A discarded result still separates assistant turns and can
+                # be the last message. Keep its position without fetching it.
+                if not pending_tool_results and out and _is_tooluse_assistant(out[-1]):
+                    out.append({"_ag_ui_dropped_result": True})
                 continue
+            result_blocks = _tool_result_content_blocks(
+                msg.content,
+                url_fetch_policy,
+                budget,
+                getattr(msg, "id", None),
+                media_report,
+            )
+            if converted_tool_result_blocks is not None:
+                converted_tool_result_blocks[msg_index] = result_blocks
             pending_tool_results.append(
                 {
                     "toolResult": {
                         "toolUseId": tool_call_id,
-                        "content": _tool_result_content_blocks(
-                            msg.content,
-                            url_fetch_policy,
-                            fetch_budget,
-                            getattr(msg, "id", None),
-                            media_report,
-                        ),
+                        "content": result_blocks,
                         # Carry the AG-UI failure signal onto Bedrock's toolResult status,
                         # so a client-reported tool failure is not asserted to the model as
                         # a success.
                         "status": "error" if getattr(msg, "error", None) else "success",
-                    }
+                    },
                 }
             )
             continue
@@ -2956,7 +3012,7 @@ def _build_strands_history(
                     # publish two ``MediaDropped`` events for one attachment.
                     filenames: List[tuple[Dict[str, Any], str]] = []
                     blocks = convert_agui_content_to_strands(
-                        content, url_fetch_policy, fetch_budget,
+                        content, url_fetch_policy, budget,
                         message_id=getattr(msg, "id", None),
                         audio_input_supported=audio_input_supported,
                         filenames=filenames,
@@ -2979,6 +3035,8 @@ def _build_strands_history(
                 blocks.append({"text": text})
             raw_tool_calls = getattr(msg, "tool_calls", None) or []
             for position, tc in enumerate(raw_tool_calls):
+                if tc.id:
+                    seen_assistant_call_ids.add(tc.id)
                 if (msg_index, position) not in answered_calls:
                     logger.warning(
                         "History replay dropped a tool call no replayed tool result "
@@ -3049,12 +3107,15 @@ def _normalize_tool_turns(msgs):
             for block in msg["content"]:
                 results[block["toolResult"]["toolUseId"]].append((index, block))
 
-    out = []
+    out: List[Dict[str, Any]] = []
     last_result = -1
     i = 0
     while i < len(msgs):
         msg = msgs[i]
         if not _is_tooluse_assistant(msg):
+            if msg.get("_ag_ui_dropped_result"):
+                i += 1
+                continue
             # Results travel with their calls. Keep intervening user messages
             # in order, and omit assistant filler while a call was pending.
             if not _is_toolresult_only_user(msg) and (
@@ -6696,8 +6757,13 @@ class StrandsAgent:
                     "Strands agent does not expose a hook registry for transient context"
                 )
             dropped_replay_result_ids: set[str] = set()
+            dropped_replay_result_indices: set[int] = set()
+            unoffered_replay_result_ids: set[str] = set()
             dropped_replay_media: List[Dict[str, str]] = []
             dropped_replay_call_ids: set[str] = set()
+            converted_replay_result_blocks: Dict[int, List[Dict[str, Any]]] = {}
+            replay_fetch_budget = _FetchBudget(self.config.url_fetch_policy)
+            native_history: List[Dict[str, Any]] = []
             if replay_history:
                 native_history = await asyncio.to_thread(
                     _build_strands_history,
@@ -6707,19 +6773,175 @@ class StrandsAgent:
                     dropped_replay_media,
                     audio_input_supported=self.config.audio_input_supported,
                     dropped_tool_call_ids=dropped_replay_call_ids,
+                    dropped_tool_result_indices=dropped_replay_result_indices,
+                    unoffered_tool_result_ids=unoffered_replay_result_ids,
+                    converted_tool_result_blocks=converted_replay_result_blocks,
+                    fetch_budget=replay_fetch_budget,
                 )
+            is_partial_replay_payload = (
+                is_delta_payload
+                or not native_history
+                or (bool(session_msgs) and bool(unoffered_replay_result_ids))
+            )
+            if replay_history and dropped_replay_result_ids and is_partial_replay_payload:
+                # The rebuilt history has no home for those results, so replaying
+                # a delta-only (or empty) payload would replace the whole cached
+                # conversation with what little the payload rebuilt. The legacy
+                # continuation path says the answer instead, over a history this
+                # run leaves alone.
+                logger.warning(
+                    "History replay would drop the client's answer for tool_call_ids "
+                    "%s, so this turn carries it in the continuation prompt and "
+                    "leaves the existing history in place",
+                    sorted(dropped_replay_result_ids),
+                )
+                uncarried_result_ids = [
+                    result["tool_call_id"] for result in frontend_results
+                ]
                 if dropped_replay_media:
-                    # Same event the user branch publishes for a message's
-                    # attachments. A replayed turn can lose media too — a video
-                    # a tool returned has no home in a ``toolResult`` — and the
-                    # client is told rather than left to infer it from a reply
-                    # that never mentions the attachment.
                     yield CustomEvent(
                         type=EventType.CUSTOM,
                         name="MediaDropped",
                         value={
                             "dropped": dropped_replay_media,
-                            "delivered": _replayed_tool_media_count(native_history),
+                            "delivered": 0,
+                        },
+                    )
+            elif replay_history:
+                _recovered_replay_media_count = 0
+                if dropped_replay_result_indices:
+                    _dropped_carry_lines: list[str] = []
+                    _dropped_carry_media: list[Dict[str, Any]] = []
+                    # A result consumes its preceding call even when it was
+                    # retained in native history. A retry can open the ID again.
+                    _unanswered: Dict[str, str] = {}
+                    for _idx, _dropped_msg in enumerate(input_messages):
+                        _role = getattr(_dropped_msg, "role", None)
+                        if _role == "assistant":
+                            for _tc in getattr(_dropped_msg, "tool_calls", None) or []:
+                                _tc_open_id = getattr(_tc, "id", None)
+                                if not _tc_open_id:
+                                    continue
+                                _fn = getattr(_tc, "function", None)
+                                _tc_name = (
+                                    _fn.get("name")
+                                    if isinstance(_fn, dict)
+                                    else getattr(_fn, "name", None)
+                                )
+                                if _tc_name:
+                                    _unanswered[_tc_open_id] = _tc_name
+                            continue
+                        if _role != "tool":
+                            continue
+                        _tc_id = getattr(_dropped_msg, "tool_call_id", None) or ""
+                        _carried_name = _unanswered.pop(_tc_id, None)
+                        if _idx not in dropped_replay_result_indices:
+                            continue
+                        if not _carried_name:
+                            continue
+                        _blocks = converted_replay_result_blocks.get(_idx)
+                        if _blocks is None:
+                            _blocks = await asyncio.to_thread(
+                                _tool_result_content_blocks,
+                                getattr(_dropped_msg, "content", ""),
+                                self.config.url_fetch_policy,
+                                replay_fetch_budget,
+                                getattr(_dropped_msg, "id", None),
+                                dropped_replay_media,
+                            )
+                        _msg_media_blocks = [
+                            _b for _b in _blocks if "text" not in _b
+                        ]
+                        _text_parts = [
+                            _b["text"]
+                            for _b in _blocks
+                            if isinstance(_b.get("text"), str)
+                        ]
+                        if _msg_media_blocks:
+                            _non_blank = [_t for _t in _text_parts if _t.strip()]
+                            _text = (
+                                "\n".join(_non_blank)
+                                if _non_blank
+                                else "[attached media]"
+                            )
+                            _dropped_carry_media.extend(_msg_media_blocks)
+                        else:
+                            _text = "\n".join(_text_parts)
+                            _parts = getattr(_dropped_msg, "content", None)
+                            if not _text.strip() and isinstance(_parts, list) and any(
+                                getattr(part, "type", None) in ("image", "document", "audio", "video")
+                                for part in _parts
+                            ):
+                                _text = "[media unavailable]"
+                        _dropped_carry_lines.append(
+                            _continuation_result_line(
+                                _carried_name,
+                                _text,
+                                getattr(_dropped_msg, "error", None),
+                            )
+                        )
+                    if _dropped_carry_lines or _dropped_carry_media:
+                        _carry_text = "\n".join(_dropped_carry_lines)
+                        if (
+                            not native_history
+                            or native_history[-1].get("role") == "assistant"
+                        ):
+                            _tail_blocks: List[Dict[str, Any]] = []
+                            if _carry_text:
+                                _tail_blocks.append({"text": _carry_text})
+                            if _dropped_carry_media:
+                                _tail_blocks.extend(_dropped_carry_media)
+                            if not _tail_blocks:
+                                _tail_blocks = [{"text": ""}]
+                            native_history.append(
+                                {"role": "user", "content": _tail_blocks}
+                            )
+                            _recovered_replay_media_count = sum(
+                                1
+                                for _b in _dropped_carry_media
+                                if isinstance(_b, dict)
+                                and any(
+                                    _k in _b
+                                    for _k in ("image", "document", "video")
+                                )
+                            )
+                        else:
+                            if _carry_text:
+                                _place_user_text(
+                                    native_history,
+                                    _carry_text,
+                                    placement="prepend",
+                                )
+                            if _dropped_carry_media:
+                                _q_idx = _latest_question_index(native_history)
+                                if _q_idx >= 0 and isinstance(
+                                    native_history[_q_idx].get("content"), list
+                                ):
+                                    native_history[_q_idx]["content"].extend(
+                                        _dropped_carry_media
+                                    )
+                                    _recovered_replay_media_count = sum(
+                                        1
+                                        for _b in _dropped_carry_media
+                                        if isinstance(_b, dict)
+                                        and any(
+                                            _k in _b
+                                            for _k in ("image", "document", "video")
+                                        )
+                                    )
+                if dropped_replay_media:
+                    # Same event the user branch publishes for a message's
+                    # attachments. Decided after recovery so media rescued onto
+                    # the question turn counts as delivered.
+                    yield CustomEvent(
+                        type=EventType.CUSTOM,
+                        name="MediaDropped",
+                        value={
+                            "dropped": dropped_replay_media,
+                            "delivered": (
+                                _replayed_tool_media_count(native_history)
+                                + _recovered_replay_media_count
+                            ),
                         },
                     )
                 # Leaving an open call out can leave the model nothing to answer,
@@ -6727,8 +6949,7 @@ class StrandsAgent:
                 # conversation that ends on the assistant, so the run finishes
                 # here without calling one.
                 if (
-                    not dropped_replay_result_ids
-                    and dropped_replay_call_ids
+                    dropped_replay_call_ids
                     and (not native_history or native_history[-1]["role"] == "assistant")
                 ):
                     logger.warning(
@@ -6744,24 +6965,6 @@ class StrandsAgent:
                         outcome=RunFinishedSuccessOutcome(type="success"),
                     )
                     return
-            if replay_history and dropped_replay_result_ids:
-                # The rebuilt history has no home for those results, so replaying
-                # it would hand the model a turn the client's answer is missing
-                # from -- and on a delta-only payload, which carries the result
-                # without the assistant message that opened the call, it would
-                # replace the whole cached conversation with what little the
-                # payload rebuilt. The legacy continuation path says the answer
-                # instead, over a history this run leaves alone.
-                logger.warning(
-                    "History replay would drop the client's answer for tool_call_ids "
-                    "%s, so this turn carries it in the continuation prompt and "
-                    "leaves the existing history in place",
-                    sorted(dropped_replay_result_ids),
-                )
-                uncarried_result_ids = [
-                    result["tool_call_id"] for result in frontend_results
-                ]
-            elif replay_history:
                 # Apply ``state_context_builder`` to the last user-text
                 # message in the reconciled history rather than to the
                 # synthetic ``user_message`` string. This matches what the

@@ -218,6 +218,10 @@ def test_strands_history_keeps_tooluse_and_results_adjacent():
     assert all("toolResult" in b for b in following["content"])
     result_ids = [b["toolResult"]["toolUseId"] for b in following["content"]]
     assert result_ids == ["tooluse_1", "tooluse_2"]
+    assert native[tooluse_idx + 2] == {
+        "role": "user",
+        "content": [{"text": "wait, interrupting"}],
+    }
 
 
 # ---------------------------------------------------------------------------
