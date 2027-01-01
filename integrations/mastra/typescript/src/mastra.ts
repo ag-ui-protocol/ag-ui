@@ -1148,6 +1148,8 @@ interface MastraAgentStreamOptions {
     /** The tool's model output (`toModelOutput`), when Mastra stored one. */
     modelOutput?: unknown;
   }) => void;
+  /** Answer a call whose own result will never reach it. */
+  onToolCallDetached?: (streamPart: { toolCallId: string }) => void;
   onError: (error: Error) => void;
   /** Mastra reported the run stopped (an `abort` chunk). */
   onAbort?: () => void;
@@ -3157,6 +3159,15 @@ export class MastraAgent extends AbstractAgent {
           role: "tool",
         } as ToolCallResultEvent);
       },
+      onToolCallDetached: ({ toolCallId }) => {
+        subscriber.next({
+          type: EventType.TOOL_CALL_RESULT,
+          toolCallId,
+          content: NO_TOOL_RESULT,
+          messageId: randomUUID(),
+          role: "tool",
+        } as ToolCallResultEvent);
+      },
       onToolSuspended: (payload) => {
         // A client must answer every reported interrupt, and one resume can
         // continue only one suspended call, so a run reports only its first.
@@ -3387,7 +3398,21 @@ export class MastraAgent extends AbstractAgent {
       console.warn(`[MastraAgent] ${message}: type=${key}`);
     };
 
+    // Streamed calls that went to the background. The run's end answers them,
+    // unless a later call reuses the id first.
+    const detachedToolCalls = new Set<string>();
+    const settleDetachedToolCall = (toolCallId: string) => {
+      if (!detachedToolCalls.delete(toolCallId)) return;
+      callbacks.onToolCallDetached?.({ toolCallId });
+      forgetAnsweredToolCall(toolCallId);
+    };
+    const detachToolCall = (toolCallId: string) => {
+      backgroundToolCalls.delete(toolCallId);
+      if (streamedStarted.has(toolCallId)) detachedToolCalls.add(toolCallId);
+    };
+
     const startStreamedToolCall = (toolCallId: string, toolName: string) => {
+      settleDetachedToolCall(toolCallId);
       if (!streamedStarted.has(toolCallId)) {
         streamedStarted.add(toolCallId);
         callbacks.onToolCallStart?.({ toolCallId, toolName });
@@ -4099,6 +4124,7 @@ export class MastraAgent extends AbstractAgent {
             emitWorkingMemoryState(parseWorkingMemoryUpdate(args));
             break;
           }
+          if (toolCallId) settleDetachedToolCall(toolCallId);
           if (toolCallId && streamedStarted.has(toolCallId)) {
             // Args were already streamed live via deltas — close
             // the call (the streaming-end chunk may have been absent) and don't
@@ -4135,7 +4161,7 @@ export class MastraAgent extends AbstractAgent {
           // its "running" state. Real completion arrives via the
           // background-task-completed / -failed chunks handled below.
           if (backgroundToolCalls.has(chunk.payload.toolCallId)) {
-            backgroundToolCalls.delete(chunk.payload.toolCallId);
+            detachToolCall(chunk.payload.toolCallId);
             break;
           }
           flush();
@@ -4220,7 +4246,7 @@ export class MastraAgent extends AbstractAgent {
           // -> mark the activity failed.
           const bgError = backgroundToolCalls.get(chunk.payload.toolCallId);
           if (bgError) {
-            backgroundToolCalls.delete(chunk.payload.toolCallId);
+            detachToolCall(chunk.payload.toolCallId);
             knownTasks.delete(bgError.taskId);
             emitTaskDelta(bgError.taskId, [
               { op: "add", path: "/status", value: "failed" },

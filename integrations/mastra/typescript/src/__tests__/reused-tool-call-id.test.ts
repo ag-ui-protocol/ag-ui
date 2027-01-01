@@ -459,6 +459,90 @@ describe.each([
   });
 });
 
+const background = {
+  toolCallId: CALL_ID,
+  toolName: "deep_research",
+  args: { topic: "Rome" },
+};
+const inBackground = (deltas: boolean, last: Record<string, unknown>) => [
+  ...(deltas
+    ? [
+        chunk("tool-call-input-streaming-start", background),
+        chunk("tool-call-delta", {
+          ...background,
+          argsTextDelta: JSON.stringify(background.args),
+        }),
+        chunk("tool-call-input-streaming-end", background),
+      ]
+    : []),
+  chunk("tool-call", background),
+  chunk("background-task-started", { ...background, taskId: "task-1" }),
+  last,
+];
+
+describe.each([
+  ["local", makeLocalMastraAgent],
+  ["remote", makeRemoteMastraAgent],
+] as const)("%s: a backgrounded call's ID used again", (_kind, makeAgent) => {
+  const outcomes = [
+    ["accepted", "tool-result", { result: "Running in the background" }],
+    ["refused", "tool-error", { error: "No worker" }],
+  ] as const;
+
+  it.each(
+    outcomes.flatMap((outcome) =>
+      [true, false].map((deltas) => [...outcome, deltas] as const),
+    ),
+  )(
+    "opens the next call (%s by %s, %o, next call streamed=%s)",
+    async (_outcome, type, payload, deltas) => {
+      const next = weatherCall("Paris");
+      const agent = makeAgent({
+        streamServerToolCalls: true,
+        streamChunks: [
+          ...inBackground(true, chunk(type, { ...background, ...payload })),
+          ...stepBoundary,
+          ...(deltas ? next : next.slice(-2)),
+          ...finish,
+        ],
+      });
+
+      const events = await collectEvents(agent, makeInput());
+
+      expect(toolCallEvents(events)).toEqual([
+        `TOOL_CALL_START ${CALL_ID} deep_research`,
+        `TOOL_CALL_ARGS ${CALL_ID} ${JSON.stringify(background.args)}`,
+        `TOOL_CALL_END ${CALL_ID}`,
+        `TOOL_CALL_RESULT ${CALL_ID}`,
+        ...weather(freshId(events)),
+      ]);
+      const contents = ofType(events, EventType.TOOL_CALL_RESULT).map(
+        (e) => e.content,
+      );
+      expect(contents).toEqual([
+        "The tool call ended without a result.",
+        JSON.stringify({ city: "Paris", tempC: 21 }),
+      ]);
+      await verified(events);
+    },
+  );
+
+  it("does not answer a background call the client never saw", async () => {
+    const agent = makeAgent({
+      streamServerToolCalls: true,
+      streamChunks: [
+        ...inBackground(false, chunk("tool-result", background)),
+        ...stepBoundary,
+        ...weatherCall("Paris"),
+        ...finish,
+      ],
+    });
+    const events = await collectEvents(agent, makeInput());
+    expect(toolCallEvents(events)).toEqual(weather(CALL_ID));
+    await verified(events);
+  });
+});
+
 it("resumes a reused approval on an agent without a Mastra instance", async () => {
   const call = { toolCallId: CALL_ID, toolName: "send_email", args: ARGS };
   const agent = makeLocalMastraAgent({
@@ -486,6 +570,25 @@ it("resumes a reused approval on an agent without a Mastra instance", async () =
 });
 
 describe.each(PATHS)("an attributed delegation (%s)", (_kind, make) => {
+  it("keeps the ID of a parent call that matches a sub-agent's", async () => {
+    const chunks = capture("a-single");
+    const id = chunks.find((c) => c.payload?.output?.type === "tool-call")
+      .payload.output.payload.toolCallId;
+    const own = weatherCall("Paris").map((c) => ({
+      ...c,
+      payload: { ...c.payload, toolCallId: id },
+    }));
+    const end = chunks.map((c) => c.type).lastIndexOf("step-finish");
+    chunks.splice(end, 0, ...own);
+    const events = await collectEvents(
+      make(chunks, attributed).agent,
+      FIRST_TURN,
+    );
+    const parents = events.filter((e: any) => !e.subagentRunId);
+    expect(toolCallEvents(parents).slice(-4)).toEqual(weather(id));
+    await verified(events);
+  });
+
   it("omits a successful result even if an earlier call with the same ID failed", async () => {
     const chunks = capture("a-single");
     const call = chunks.find((c) => c.payload?.output?.type === "tool-call");

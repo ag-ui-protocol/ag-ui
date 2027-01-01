@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- When a provider reuses a tool-call ID after a result, Mastra gives the next call a fresh AG-UI ID and emits its full lifecycle. A frontend call stays in `pendingToolCallIds` until its own result arrives (#3599). The fresh IDs of calls still open carry over when a run pauses and resumes, and an ID with a result in the incoming messages is not used again.
+- When a provider reuses a tool-call ID after a result, Mastra gives the next call a fresh AG-UI ID and emits its full lifecycle. A frontend call stays in `pendingToolCallIds` until its own result arrives (#3599). The fresh IDs of calls still open carry over when a run pauses and resumes, and an ID with a result in the incoming messages is not used again. With `streamServerToolCalls`, a call that reuses the ID of a backgrounded call now starts on its own, and the backgrounded call is answered first.
 - Subclasses can override `constructClone(config)` to preserve their `run()` behavior and supply any required constructor arguments. By default, `clone()` still creates a base `MastraAgent`. It copies the public alias, headers and middleware list onto the fresh instance.
 - `getCapabilities()` now declares the adapter package version as `identity.metadata.adapterVersion`, so a host can tell which bridge release an app runs.
 - Durable agents registered on a `Mastra` instance accept valid approval and resume answers again.
