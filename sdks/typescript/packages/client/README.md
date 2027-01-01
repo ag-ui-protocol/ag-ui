@@ -117,6 +117,51 @@ agent.use(
 await agent.runAgent();
 ```
 
+## Folding external event streams
+
+When events arrive outside an HTTP request/response run — for example over a
+pub/sub channel, WebSocket, or multi-step backend pipeline that may retry runs,
+reconnect mid-stream, or emit events after `RUN_FINISHED` — use `foldEvents`:
+
+Browser-only example:
+
+```ts
+const controller = new AbortController();
+const onUnload = () => controller.abort();
+// Browser-only: cancel folding when the page unloads.
+window.addEventListener("beforeunload", onUnload, { once: true });
+
+try {
+  const { result, newMessages } = await agent.foldEvents(
+    pubsubEvents$, // Observable<BaseEvent> or AsyncIterable<BaseEvent>
+    {
+      onTextMessageContentEvent: ({ event, textMessageBuffer }) => {
+        console.log(textMessageBuffer + event.delta);
+      },
+    },
+    { signal: controller.signal },
+  );
+} finally {
+  window.removeEventListener("beforeunload", onUnload);
+}
+```
+
+Node.js server example (cancels folding on process shutdown without browser APIs):
+
+```ts
+const controller = new AbortController();
+const onShutdown = () => controller.abort();
+process.once("SIGTERM", onShutdown);
+
+try {
+  await agent.foldEvents(pubsubEvents$, {}, { signal: controller.signal });
+} finally {
+  process.off("SIGTERM", onShutdown);
+}
+```
+
+The returned promise settles when the source completes or errors, or when folding is aborted via `signal` or detached; `RUN_FINISHED` alone does not settle a long-lived stream, and aborting resolves with the events folded so far rather than rejecting. `foldEvents` applies inbound compatibility normalization, schema enforcement (`enforceEvents`), and chunk expansion (`transformChunks`), while omitting the single-run `verifyEvents` boundary. Each `RUN_STARTED` starts a fresh run for per-run state (`result`, pending tool-call tallies, and re-issued tool call argument replacement) while preserving accumulated `messages` and `state`.
+
 ## Documentation
 
 - Concepts & architecture: [`docs/concepts`](https://docs.ag-ui.com/concepts/architecture)

@@ -4,6 +4,8 @@ export { HttpAgent } from "./http";
 export { HttpAgentIdleTimeoutError } from "../run/http-request";
 export type {
   AgentConfig,
+  EventStreamInput,
+  FoldEventsOptions,
   HttpAgentConfig,
   HttpAgentFetchFn,
   RunAgentParameters,
