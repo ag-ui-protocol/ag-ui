@@ -1044,29 +1044,30 @@ class LangroidAgent:
                         f"Skipping history patch for {tool_name}: "
                         f"tool call {tc_id} already has a tool result"
                     )
-                    break
-                try:
-                    from langroid.language_models.base import LLMMessage, Role
-                    history.append(LLMMessage(
-                        role=Role.TOOL,
-                        content="Done",
-                        tool_call_id=tc_id,
-                    ))
-                    logger.info(f"Patched history: added synthetic tool result for {tool_name} (call_id={tc_id})")
-                    # Also clear Langroid's pending tool call tracking.
-                    # Langroid uses agent.oai_tool_calls to decide whether
-                    # the next llm_response() input should be converted to
-                    # role=TOOL instead of role=USER.  Without clearing this
-                    # list, subsequent user messages get mis-classified as
-                    # tool results.
-                    if hasattr(agent, "oai_tool_calls"):
-                        agent.oai_tool_calls = [
-                            t for t in agent.oai_tool_calls
-                            if getattr(t, "id", None) != tc_id
-                        ]
-                        logger.info(f"Cleared pending oai_tool_calls for {tc_id}, remaining: {len(agent.oai_tool_calls)}")
-                except Exception as e:
-                    logger.warning(f"Could not add synthetic tool result: {e}")
+                else:
+                    try:
+                        from langroid.language_models.base import LLMMessage, Role
+                        history.append(LLMMessage(
+                            role=Role.TOOL,
+                            content="Done",
+                            tool_call_id=tc_id,
+                        ))
+                        logger.info(f"Patched history: added synthetic tool result for {tool_name} (call_id={tc_id})")
+                    except Exception as e:
+                        logger.warning(f"Could not add synthetic tool result: {e}")
+                        break
+                # Also clear Langroid's pending tool call tracking.
+                # Langroid uses agent.oai_tool_calls to decide whether
+                # the next llm_response() input should be converted to
+                # role=TOOL instead of role=USER.  Without clearing this
+                # list, subsequent user messages get mis-classified as
+                # tool results.
+                if hasattr(agent, "oai_tool_calls") and agent.oai_tool_calls:
+                    agent.oai_tool_calls = [
+                        t for t in agent.oai_tool_calls
+                        if getattr(t, "id", None) != tc_id
+                    ]
+                    logger.info(f"Cleared pending oai_tool_calls for {tc_id}, remaining: {len(agent.oai_tool_calls)}")
                 break
             if role_value == "assistant":
                 break

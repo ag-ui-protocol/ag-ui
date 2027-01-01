@@ -708,7 +708,7 @@ class TestLangroidAgentPatchPendingToolCall(unittest.TestCase):
                 )
                 LangroidAgent._patch_pending_tool_call(backend, "show_b")
                 self.assertEqual(self._tool_result_ids(backend.message_history), ["A"])
-                self.assertEqual(backend.oai_tool_calls, [call_a])
+                self.assertEqual(backend.oai_tool_calls, [])
 
         with self.subTest(case="roleless_followup_message"), patch.dict(sys.modules, modules):
             backend = SimpleNamespace(
@@ -721,7 +721,7 @@ class TestLangroidAgentPatchPendingToolCall(unittest.TestCase):
             )
             LangroidAgent._patch_pending_tool_call(backend, "show_b")
             self.assertEqual(self._tool_result_ids(backend.message_history), ["A"])
-            self.assertEqual(backend.oai_tool_calls, [call_a])
+            self.assertEqual(backend.oai_tool_calls, [])
 
     def test_tool_calls_attr_and_oai_tool_calls_fallback(self):
         import sys
@@ -801,7 +801,7 @@ class TestLangroidAgentPatchPendingToolCall(unittest.TestCase):
                     LLMMessage(role=Role.ASSISTANT, oai_tool_calls=[call_a, call_b]),
                     LLMMessage(role=Role.TOOL, content="Done", tool_call_id="A"),
                 ],
-                oai_tool_calls=[call_b],
+                oai_tool_calls=[call_a, call_b],
             )
             LangroidAgent._patch_pending_tool_call(backend, "show_c")
             self.assertEqual(self._tool_result_ids(backend.message_history), ["A"])
