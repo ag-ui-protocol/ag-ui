@@ -53,7 +53,7 @@ describe("HttpAgent fetch receiver binding", () => {
 
     const agent = new HttpAgent({ url: "https://api.example.com/agent" });
 
-    agent.run(minimalInput());
+    agent.run(minimalInput()).subscribe({ error: () => {} });
 
     const thunk = (runHttpRequest as Mock).mock.calls[0][0] as () => Promise<Response>;
     await expect(thunk()).resolves.toBeInstanceOf(Response);

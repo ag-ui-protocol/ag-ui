@@ -1,5 +1,5 @@
 import { Middleware } from "./middleware";
-import { AbstractAgent } from "@/agent";
+import { AbstractAgent } from "@/agent/agent";
 import {
   RunAgentInput,
   BaseEvent,

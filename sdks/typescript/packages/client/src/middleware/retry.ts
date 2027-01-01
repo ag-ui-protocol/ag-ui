@@ -1,4 +1,4 @@
-import { AbstractAgent } from "@/agent";
+import { AbstractAgent } from "@/agent/agent";
 import { abortControllerOf } from "@/agent/abort-controller";
 import { RunAgentInput, BaseEvent, EventType } from "@ag-ui/core";
 import { defer, Observable, Subscription, isObservable, timer, type SchedulerLike } from "rxjs";

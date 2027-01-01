@@ -17,6 +17,13 @@
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
+  "typesVersions": {
+    "*": {
+      "sse": [
+        "./dist/sse.d.ts"
+      ]
+    }
+  },
   "sideEffects": false,
   "files": [
     "dist/**",
@@ -65,6 +72,10 @@
     ".": {
       "require": "./dist/index.js",
       "import": "./dist/index.mjs"
+    },
+    "./sse": {
+      "require": "./dist/sse.js",
+      "import": "./dist/sse.mjs"
     },
     "./package.json": "./package.json"
   },

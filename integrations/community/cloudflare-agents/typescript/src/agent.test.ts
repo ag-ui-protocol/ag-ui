@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { of } from "rxjs";
 import { EventType, type BaseEvent, type Message, type RunAgentInput } from "@ag-ui/client";
 import { withAGUI, type AGUIConnection } from "./agent";
 import { CloudflareAgentsClient, CloudflareAgentsHttpAgent } from "./client";
@@ -578,5 +579,72 @@ describe("withAGUI over WebSocket", () => {
         event: { type: EventType.RUN_ERROR, message: "runId is required", code: "INVALID_INPUT" },
       },
     ]);
+  });
+});
+
+describe("CloudflareAgentsHttpAgent streamParser", () => {
+  const runInput = (): RunAgentInput => ({
+    threadId: "thread-1",
+    runId: "run-1",
+    tools: [],
+    context: [],
+    forwardedProps: {},
+    state: {},
+    messages: [],
+  });
+
+  it("uses a custom streamParser instead of auto-detect", () => {
+    const customEvent: BaseEvent = {
+      type: EventType.CUSTOM,
+      name: "from-parser",
+      value: 1,
+    };
+    const streamParser = vi.fn(() => of(customEvent));
+    const agent = new CloudflareAgentsHttpAgent({
+      url: "https://worker.example/agents/todo-agent",
+      streamParser,
+      fetch: async () => new Response("unused"),
+    });
+
+    const seen: BaseEvent[] = [];
+    agent.run(runInput()).subscribe((event) => seen.push(event));
+
+    expect(streamParser).toHaveBeenCalled();
+    expect(seen).toEqual([customEvent]);
+  });
+
+  it("uses the default parser when streamParser is omitted", async () => {
+    const agent = new TodoAgent({ todos: [] });
+    const urls: string[] = [];
+    const client = new CloudflareAgentsHttpAgent({
+      url: "https://worker.example/agents/todo-agent",
+      fetch: async (url, init) => {
+        urls.push(String(url));
+        return agent.onRequest(new Request(url, init));
+      },
+    });
+    client.threadId = "thread/parser-default";
+    client.messages = [user("Hi")];
+
+    await client.runAgent();
+
+    expect(urls).toEqual(["https://worker.example/agents/todo-agent/thread%2Fparser-default"]);
+    expect(client.messages.at(-1)).toMatchObject({ role: "assistant", content: "Hello!" });
+  });
+
+  it("falls back to auto-detect on client peers without resolveStreamParser", async () => {
+    const agent = new TodoAgent({ todos: [] });
+    const client = new CloudflareAgentsHttpAgent({
+      url: "https://worker.example/agents/todo-agent",
+      fetch: async (url, init) => agent.onRequest(new Request(url, init)),
+    });
+    // Shadow the inherited method to look like an older `HttpAgent`.
+    Object.assign(client, { resolveStreamParser: undefined });
+    client.threadId = "thread-older-peer";
+    client.messages = [user("Hi")];
+
+    await client.runAgent();
+
+    expect(client.messages.at(-1)).toMatchObject({ role: "assistant", content: "Hello!" });
   });
 });

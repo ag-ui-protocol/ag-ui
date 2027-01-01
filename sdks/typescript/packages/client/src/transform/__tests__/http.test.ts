@@ -124,6 +124,36 @@ describe("transformHttpEventStream", () => {
     });
   });
 
+  test("should not call parseProtoStream for SSE content types", () => {
+    const mockHttpSource = new Subject<HttpEvent>();
+    (parseProtoStream as Mock).mockReturnValue(of());
+
+    const receivedEvents: BaseEvent[] = [];
+    transformHttpEventStream(mockHttpSource).subscribe((event) => receivedEvents.push(event));
+
+    mockHttpSource.next({
+      type: HttpEventType.HEADERS,
+      status: 200,
+      headers: new Headers([["content-type", "text/event-stream"]]),
+    });
+    mockHttpSource.next({
+      type: HttpEventType.DATA,
+      data: new TextEncoder().encode(
+        'data: {"type": "TEXT_MESSAGE_CONTENT", "messageId": "1", "delta": "hi"}\n\n',
+      ),
+    });
+    mockHttpSource.complete();
+
+    expect(parseProtoStream).not.toHaveBeenCalled();
+    expect(receivedEvents).toEqual([
+      {
+        type: EventType.TEXT_MESSAGE_CONTENT,
+        messageId: "1",
+        delta: "hi",
+      },
+    ]);
+  });
+
   test("should error if DATA received before HEADERS", () => {
     return new Promise<void>((resolve, reject) => {
       // Given

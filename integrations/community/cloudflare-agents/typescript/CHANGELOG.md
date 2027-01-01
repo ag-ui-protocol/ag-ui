@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `CloudflareAgentsHttpAgent` now uses `streamParser` from `HttpAgentConfig` when set; omitted, it still auto-detects SSE vs protobuf. `@ag-ui/client` versions without `streamParser` support ignore the option and keep auto-detecting.
+
+### Breaking changes
+
+None.
+
 ## 0.2.2 — 2026-12-21
 
 - `CloudflareAgentsHttpAgent.run()` now passes the `fetchHonorsManualRedirect` option it inherits from `HttpAgentConfig`. On React Native, and wherever the whatwg-fetch polyfill is installed, a run is refused before it is sent unless the agent has a `fetch` that does not follow redirects and `fetchHonorsManualRedirect: true`. Only a literal `true` opts in; any other value keeps the refusal. See the `@ag-ui/client` changelog.

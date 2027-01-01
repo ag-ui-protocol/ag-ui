@@ -64,7 +64,7 @@ describe("HttpAgent cloning", () => {
 
     httpAgent.abortController.abort("cancelled");
 
-    const cloned = httpAgent.clone() as HttpAgent;
+    const cloned: HttpAgent = httpAgent.clone();
 
     expect(cloned).toBeInstanceOf(HttpAgent);
     expect(cloned).not.toBe(httpAgent);
@@ -80,6 +80,17 @@ describe("HttpAgent cloning", () => {
     expect(cloned.abortController).toBeInstanceOf(AbortController);
     expect(cloned.abortController.signal.aborted).toBe(true);
     expect(cloned.abortController.signal.reason).toBe("cancelled");
+    expect(cloned.streamParser).toBe(httpAgent.streamParser);
+  });
+
+  it("copies a custom streamParser onto the clone", () => {
+    const streamParser: NonNullable<HttpAgent["streamParser"]> = (source$) => source$ as never;
+    const httpAgent = new HttpAgent({
+      url: "https://example.com/agent",
+      streamParser,
+    });
+    const cloned = httpAgent.clone();
+    expect(cloned.streamParser).toBe(streamParser);
   });
 });
 
