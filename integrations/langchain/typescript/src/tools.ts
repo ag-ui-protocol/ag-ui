@@ -1,5 +1,6 @@
 import { DynamicStructuredTool } from "@langchain/core/tools";
-import { z } from "zod";
+// zod/v3: @langchain/core 0.3.x reads only zod 3 schemas, 1.x reads both; zod 3.25+ and 4.x ship this subpath.
+import { z } from "zod/v3";
 
 /**
  * JSON Schema type definition
