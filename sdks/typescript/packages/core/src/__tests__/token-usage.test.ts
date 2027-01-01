@@ -148,6 +148,27 @@ describe("aggregateTokenUsage", () => {
     expect(agg[0]).toMatchObject({ inputTokens: 30, cachedInputTokens: 10, cacheWriteInputTokens: 5 });
   });
 
+  it("does not merge distinct pairs whose names contain spaces", () => {
+    const agg = aggregateTokenUsage([
+      { provider: "a b", model: "c", inputTokens: 1 },
+      { provider: "a", model: "b c", inputTokens: 2 },
+    ]);
+    expect(agg).toEqual([
+      { provider: "a b", model: "c", inputTokens: 1 },
+      { provider: "a", model: "b c", inputTokens: 2 },
+    ]);
+  });
+
+  it("keeps a missing label distinct from an empty-string label", () => {
+    const agg = aggregateTokenUsage([
+      { model: "m", inputTokens: 4 },
+      { provider: "", model: "m", inputTokens: 8 },
+    ]);
+    expect(agg).toHaveLength(2);
+    expect(agg[0].inputTokens).toBe(4);
+    expect(agg[1].inputTokens).toBe(8);
+  });
+
   it("leaves a count undefined when no group member reported it", () => {
     const agg = aggregateTokenUsage([
       { provider: "p", model: "m", inputTokens: 1 },
