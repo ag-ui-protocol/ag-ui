@@ -9,6 +9,35 @@ import {
 const createMessage = (message: Partial<Message>): Message => message as Message;
 
 describe("convertAGUIMessagesToA2A", () => {
+  it.each([
+    { content: "", texts: ["Error: Permission denied"] },
+    { content: "partial output", texts: ["partial output", "Error: Permission denied"] },
+  ])("sends the error of a failed tool with content '$content'", ({ content, texts }) => {
+    const { history } = convertAGUIMessagesToA2A([
+      createMessage({
+        id: "tool-1",
+        role: "tool",
+        toolCallId: "tool-call-1",
+        content,
+        error: "Permission denied",
+      }),
+    ]);
+
+    expect(history).toHaveLength(1);
+    expect(history[0].parts).toEqual([
+      ...texts.map((text) => ({ kind: "text", text })),
+      {
+        kind: "data",
+        data: {
+          type: "tool-result",
+          toolCallId: "tool-call-1",
+          payload: content,
+          error: "Permission denied",
+        },
+      },
+    ]);
+  });
+
   it("converts AG-UI messages into A2A format while skipping system messages", () => {
     const systemMessage = createMessage({
       id: "sys-1",
