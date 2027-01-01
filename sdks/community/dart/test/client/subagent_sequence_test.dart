@@ -166,10 +166,15 @@ void main() {
 
     test('entity continuations accept omitted tags and reject conflicting tags',
         () async {
-      final families = <(Map<String, dynamic>, Map<String, dynamic>)>[
+      final families = <(
+        Map<String, dynamic>,
+        Map<String, dynamic>,
+        Map<String, dynamic>?,
+      )>[
         (
           {'type': 'TEXT_MESSAGE_START', 'messageId': 'm', 'role': 'assistant'},
-          {'type': 'TEXT_MESSAGE_CONTENT', 'messageId': 'm', 'delta': 'text'}
+          {'type': 'TEXT_MESSAGE_CONTENT', 'messageId': 'm', 'delta': 'text'},
+          {'type': 'TEXT_MESSAGE_END', 'messageId': 'm'},
         ),
         (
           {
@@ -181,7 +186,8 @@ void main() {
             'type': 'REASONING_MESSAGE_CONTENT',
             'messageId': 'm',
             'delta': 'reason',
-          }
+          },
+          {'type': 'REASONING_MESSAGE_END', 'messageId': 'm'},
         ),
         (
           {
@@ -189,7 +195,8 @@ void main() {
             'toolCallId': 'tc',
             'toolCallName': 'lookup',
           },
-          {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'tc', 'delta': '{}'}
+          {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'tc', 'delta': '{}'},
+          {'type': 'TOOL_CALL_END', 'toolCallId': 'tc'},
         ),
         (
           {
@@ -203,19 +210,23 @@ void main() {
             'messageId': 'm',
             'activityType': 'card',
             'patch': <Map<String, dynamic>>[],
-          }
+          },
+          // Activities have no close event; the delta is the last frame.
+          null,
         ),
       ];
-      for (final (opener, continuation) in families) {
+      for (final (opener, continuation, closer) in families) {
         final accepted = await _consume([
           {...opener, 'subagentRunId': 'unannounced'},
           continuation,
+          if (closer != null) closer,
           _runFinished,
         ]);
         expect(accepted.errors, isEmpty, reason: opener['type'] as String);
         final rejected = await _consume([
           {...opener, 'subagentRunId': 'one'},
           {...continuation, 'subagentRunId': 'two'},
+          if (closer != null) closer,
           _runFinished,
         ]);
         expect(rejected.errors, hasLength(1), reason: opener['type'] as String);
@@ -310,12 +321,17 @@ void main() {
             },
           ],
         },
+        // Probe that 'ghost' was NOT seeded with owner 'one': a
+        // differently-tagged TOOL_CALL_START for it must open cleanly.
+        // (A bare TOOL_CALL_ARGS here would violate sequence rules, so the
+        // opener carries the probe instead.)
         {
-          'type': 'TOOL_CALL_ARGS',
+          'type': 'TOOL_CALL_START',
           'toolCallId': 'ghost',
-          'delta': '{}',
+          'toolCallName': 'lookup',
           'subagentRunId': 'two',
         },
+        {'type': 'TOOL_CALL_END', 'toolCallId': 'ghost'},
         _runFinished,
       ]);
       expect(result.errors, isEmpty);
@@ -354,14 +370,19 @@ void main() {
     test(
         'encrypted reasoning values check known targets without rejecting unknown ones',
         () async {
-      final openers = <(Map<String, dynamic>, String)>[
+      final openers = <(
+        Map<String, dynamic>,
+        String,
+        Map<String, dynamic>,
+      )>[
         (
           {
             'type': 'TEXT_MESSAGE_START',
             'messageId': 'target',
             'role': 'assistant',
           },
-          'message'
+          'message',
+          {'type': 'TEXT_MESSAGE_END', 'messageId': 'target'},
         ),
         (
           {
@@ -369,7 +390,8 @@ void main() {
             'messageId': 'target',
             'role': 'reasoning',
           },
-          'message'
+          'message',
+          {'type': 'REASONING_MESSAGE_END', 'messageId': 'target'},
         ),
         (
           {
@@ -377,10 +399,11 @@ void main() {
             'toolCallId': 'target',
             'toolCallName': 'lookup',
           },
-          'tool-call'
+          'tool-call',
+          {'type': 'TOOL_CALL_END', 'toolCallId': 'target'},
         ),
       ];
-      for (final (opener, subtype) in openers) {
+      for (final (opener, subtype, closer) in openers) {
         for (final tag in <String?>['other', null, 'one']) {
           final result = await _consume([
             {...opener, 'subagentRunId': 'one'},
@@ -391,6 +414,7 @@ void main() {
               'encryptedValue': 'cipher',
               if (tag != null) 'subagentRunId': tag,
             },
+            closer,
             _runFinished,
           ]);
           if (tag == 'other') {
@@ -416,6 +440,7 @@ void main() {
             'encryptedValue': 'cipher',
             'subagentRunId': 'other',
           },
+          closer,
           _runFinished,
         ]);
         expect(unknown.errors, isEmpty);
@@ -551,10 +576,23 @@ void main() {
         final missing = await _consume([opener, continuation, _runFinished]);
         expect(missing.errors.single, isA<ValidationError>());
         expect(missing.events, isEmpty);
+        // Sequence verification rejects a bare 'ghost' continuation with
+        // no START, so probe ownership with an explicit opener instead:
+        // it opens cleanly under 'two' only if the null-alias chunk
+        // recorded no owner for 'ghost'.
+        final isText = key == 'messageId';
+        final endType = isText ? 'TEXT_MESSAGE_END' : 'TOOL_CALL_END';
         final result = await _consume([
           {...opener, key: 'existing'},
           opener,
-          continuation,
+          {
+            'type': isText ? 'TEXT_MESSAGE_START' : 'TOOL_CALL_START',
+            key: 'ghost',
+            if (isText) 'role': 'assistant',
+            if (!isText) 'toolCallName': 'lookup',
+            'subagentRunId': 'two',
+          },
+          {'type': endType, key: 'ghost'},
           _runFinished,
         ]);
         expect(result.errors, isEmpty);
@@ -562,8 +600,8 @@ void main() {
         expect(
             result.events
                 .where((event) => event.type.endsWith('_START'))
-                .any((event) => event.toJson()[key] == 'ghost'),
-            isFalse);
+                .map((event) => event.toJson()[key]),
+            ['existing', 'ghost']);
       }
       final attribution = await _consume([
         {

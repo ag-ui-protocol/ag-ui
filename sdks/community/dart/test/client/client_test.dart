@@ -204,6 +204,10 @@ void main() {
         mockHttpClient = MockStreamingClient((request) async {
           // Use async generator for lazy evaluation that respects cancellation
           Stream<List<int>> generateEvents() async* {
+            yield utf8.encode(
+                'data: {"type":"RUN_STARTED","threadId":"t1","runId":"r1"}\n\n');
+            yield utf8.encode(
+                'data: {"type":"TEXT_MESSAGE_START","messageId":"msg1","role":"assistant"}\n\n');
             for (int i = 0; i < 10; i++) {
               await Future.delayed(Duration(milliseconds: 100));
               if (cancelToken.isCancelled) break;

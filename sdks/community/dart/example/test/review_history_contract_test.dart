@@ -330,6 +330,11 @@ void main() {
     await check(
       [
         {
+          'type': 'REASONING_MESSAGE_START',
+          'messageId': 'reason',
+          'role': 'reasoning',
+        },
+        {
           'type': 'MESSAGES_SNAPSHOT',
           'messages': [
             {

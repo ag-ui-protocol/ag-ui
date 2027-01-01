@@ -641,6 +641,9 @@ void main() {
       },
       chunk('TEXT_MESSAGE', null, 's'),
       finish('s'),
+      // Sequence verification rejects RUN_FINISHED while the parent text
+      // message is still open, so close it explicitly.
+      {'type': 'TEXT_MESSAGE_END', 'messageId': 'parent'},
       runFinish,
     ]);
     expect(result.errors, isEmpty);

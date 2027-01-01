@@ -15,6 +15,7 @@ import '../types/types.dart';
 import 'chunk_expansion.dart';
 import 'config.dart';
 import 'errors.dart';
+import 'sequence_verifier.dart';
 import 'stream_adapter_boundary.dart';
 import 'subagent_sequence.dart';
 import 'validators.dart';
@@ -488,6 +489,13 @@ class AgUiClient {
     String? activeRunId;
     final subagents = SubagentSequence();
     final chunks = ChunkExpansion(subagents);
+    // Per-stream sequence state (open/close discipline + run lifecycle).
+    // Created here, not on the client, so an abruptly-ended stream cannot
+    // leak open entities into the next run on this client. Verification
+    // runs per emitted event, after chunk expansion, the cancellation
+    // check, and subagent attribution, so a violation in any stage
+    // rejects the event before delivery.
+    final sequence = SequenceVerifier();
     await for (final message in sseStream) {
       if (message.data == null || message.data!.isEmpty) {
         continue;
@@ -529,6 +537,7 @@ class AgUiClient {
               );
             }
             subagents.validate(event, expanded.wire);
+            sequence.verify(event);
             if (event is RunStartedEvent) {
               activeRunId = event.runId;
             }

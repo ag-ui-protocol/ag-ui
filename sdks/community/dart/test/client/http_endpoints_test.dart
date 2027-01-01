@@ -541,7 +541,7 @@ void main() {
         };
         final observed = <BaseEvent>[];
         final next = <Completer<void>>[
-          for (var i = 0; i < 6; i++) Completer<void>(),
+          for (var i = 0; i < 8; i++) Completer<void>(),
         ];
         mockHttpClient = MockStreamingClient(
           (request) async => http.StreamedResponse(
@@ -559,14 +559,13 @@ void main() {
         );
         final done = client
             .runAgent(
-              'subagents',
-              const SimpleRunAgentInput(threadId: 't', runId: 'r', messages: []),
-            )
+          'subagents',
+          const SimpleRunAgentInput(threadId: 't', runId: 'r', messages: []),
+        )
             .listen((event) {
-              observed.add(event);
-              next[observed.length - 1].complete();
-            })
-            .asFuture<void>();
+          observed.add(event);
+          next[observed.length - 1].complete();
+        }).asFuture<void>();
         final frames = <Map<String, dynamic>>[
           {
             'type': 'SUBAGENT_STARTED',
@@ -589,17 +588,23 @@ void main() {
             'outcome': {'type': 'suspended', 'interruptIds': <String>[]},
           },
           {
+            'type': 'TEXT_MESSAGE_START',
+            'messageId': 'parent-message',
+            'role': 'assistant',
+          },
+          {
             'type': 'TEXT_MESSAGE_CONTENT',
             'messageId': 'parent-message',
             'delta': 'parent continues',
           },
+          {'type': 'TEXT_MESSAGE_END', 'messageId': 'parent-message'},
           {'type': 'RUN_FINISHED', 'threadId': 't', 'runId': 'r'},
         ];
         try {
           for (var index = 0; index < frames.length; index++) {
             body.add(utf8.encode('data: ${jsonEncode(frames[index])}\n\n'));
             await next[index].future.timeout(const Duration(seconds: 5));
-            if (index < 5) {
+            if (index < 7) {
               expect(bodyCancelled, isFalse);
             }
           }
@@ -612,7 +617,9 @@ void main() {
           SubagentStartedEvent,
           SubagentErrorEvent,
           SubagentFinishedEvent,
+          TextMessageStartEvent,
           TextMessageContentEvent,
+          TextMessageEndEvent,
           RunFinishedEvent,
         ]);
       },
