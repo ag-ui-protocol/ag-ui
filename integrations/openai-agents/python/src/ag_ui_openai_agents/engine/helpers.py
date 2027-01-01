@@ -94,6 +94,18 @@ def _json_default(value: Any) -> Any:
     return str(value)
 
 
+def _with_json_keys(value: Any) -> Any:
+    """Copy nested containers, turning dict keys json.dumps rejects into strings."""
+    if isinstance(value, dict):
+        return {
+            k if k is None or isinstance(k, (str, int, float)) else str(k): _with_json_keys(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_with_json_keys(v) for v in value]
+    return value
+
+
 def to_string(value: Any) -> str:
     """Best-effort stringification for tool outputs and content payloads.
 
@@ -109,7 +121,13 @@ def to_string(value: Any) -> str:
         return value
     try:
         return json.dumps(value, default=_json_default)
-    except (TypeError, ValueError):
+    except TypeError:
+        # default= is not called for dict keys, so a date key lands here.
+        try:
+            return json.dumps(_with_json_keys(value), default=_json_default)
+        except (TypeError, ValueError, RecursionError):
+            return str(value)
+    except ValueError:
         return str(value)
 
 

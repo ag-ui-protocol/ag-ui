@@ -749,6 +749,15 @@ def test_tool_output_keeps_excluded_fields_out_with_date_keys():
     _assert_tool_result(quote, {"prices": {"2026-01-02": 120}})
 
 
+def test_tool_output_dict_with_date_keys_serializes_its_models():
+    class Quote(BaseModel):
+        price: int
+        internal: str = Field(exclude=True)
+
+    output = [{date(2026, 1, 2): [Quote(price=120, internal="private")]}]
+    _assert_tool_result(output, [{"2026-01-02": [{"price": 120}]}])
+
+
 def test_nested_tool_output_uses_json_serializers():
     class Result(BaseModel):
         token: str = Field(repr=False)
