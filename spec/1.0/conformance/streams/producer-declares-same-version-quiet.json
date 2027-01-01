@@ -35,5 +35,13 @@
     "messages": [
       { "id": "m-same-version-1", "role": "assistant", "content": "same version" }
     ]
+  },
+  "expectOverrides": {
+    "java": {
+      "intentional": "Check the protocolVersion delivered to Java applications, which do not receive version warnings.",
+      "eventPaths": {
+        "0.protocolVersion": "1.0"
+      }
+    }
   }
 }

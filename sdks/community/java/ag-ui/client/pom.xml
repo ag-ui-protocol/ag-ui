@@ -20,5 +20,45 @@
             <groupId>com.ag-ui.community</groupId>
             <artifactId>java-core</artifactId>
         </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+            <version>2.21.4</version>
+            <scope>test</scope>
+        </dependency>
+        <!-- The shared conformance reducer applies RFC 6902 at test scope only. -->
+        <dependency>
+            <groupId>com.github.java-json-tools</groupId>
+            <artifactId>json-patch</artifactId>
+            <version>1.13</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
+
+    <!-- Exercise the actual wire adapter without a runtime dependency or a
+         cycle between the independently published SDK and Spring reactors. -->
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>default-testCompile</id>
+                        <configuration>
+                            <compileSourceRoots>
+                                <compileSourceRoot>${project.basedir}/src/test/java</compileSourceRoot>
+                                <compileSourceRoot>${project.basedir}/../../spring/spring-boot/spring-server-core/src/main/java</compileSourceRoot>
+                            </compileSourceRoots>
+                            <testIncludes>
+                                <testInclude>com/agui/community/client/**/*.java</testInclude>
+                                <testInclude>**/JacksonSerializer.java</testInclude>
+                                <testInclude>**/jackson/*.java</testInclude>
+                            </testIncludes>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
 </project>

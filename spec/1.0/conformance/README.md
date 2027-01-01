@@ -2,11 +2,12 @@
 
 A fixture is one event stream, replayed into a client exactly as a producer
 would have sent it, together with the outcome the specification requires of any
-client that consumes it. The same files run in two lanes:
+client that consumes it. The same files run in three lanes:
 
 | Lane | Where | How the stream arrives |
 | --- | --- | --- |
 | TypeScript | `sdks/typescript/packages/client/src/conformance/__tests__/streams.test.ts` | aimock serves it over real HTTP as SSE frames into an `HttpAgent` |
+| Java | `sdks/community/java/ag-ui/client` and Spring server core | A JDK HTTP server sends SSE to `HttpAgent`. The tests check requests, delivered events and failures, then use a test-only reducer to check messages and state. The client skips legacy translation and emits no protocol warnings. |
 | .NET | `sdks/dotnet/tests/AGUI.Client.UnitTests` | the same bytes are served through the real SSE formatter and event converter |
 
 They exist because the rules in the specification were, until now, only ever

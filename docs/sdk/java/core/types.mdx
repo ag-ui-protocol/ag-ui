@@ -5,7 +5,7 @@ description: "Run input, messages, tools, and interrupt types in the AG-UI Java 
 
 # Types
 
-All core types are immutable Java records. Required fields are null-checked in the constructor. List fields are copied into unmodifiable lists, and a `null` list becomes an empty one.
+The protocol models use Java records. Optional lists can be absent on the wire. After deserialization, check for `null` before iterating over tools, context, resume entries or assistant tool calls.
 
 ## RunAgentInput
 
@@ -20,7 +20,8 @@ public record RunAgentInput(
         List<Tool> tools,
         List<Context> context,
         Object forwardedProps,  // free-form, or null
-        List<Resume> resume)    // answers to interrupts from the previous run
+        List<Resume> resume,    // answers to interrupts from the previous run
+        String protocolVersion, String parentRunId)
 ```
 
 Convenience constructors:
@@ -52,9 +53,21 @@ public record Context(String description, String value)  // both required
 | `SystemMessage` | `system` | `id`, `content` (required), `name` |
 | `DeveloperMessage` | `developer` | `id`, `content` (required), `name` |
 | `ToolMessage` | `tool` | `id`, `content`, `toolCallId` (required), `error` |
-| `ReasoningMessage` | `reasoning` | `id`, `content` (required), `name`, `encryptedValue` |
+| `ReasoningMessage` | `reasoning` | `id`, `content` (required), `encryptedValue` |
+| `ActivityMessage` | `activity` | `id`, `activityType`, `content` (object) |
 
-Each record has short constructors that skip the optional fields:
+Messages can carry `metadata` and `subagentRunId`. All roles except activity can carry opaque `encryptedValue`. User and tool content can be a string or an array of parts. The same applies to tool result events.
+
+```java
+Content content = new Content.Parts(List.of(
+        new TextPart("Summarize this report", null, null),
+        new DocumentPart(new FileSource("file-123", "provider", "application/pdf"), null, null)));
+UserMessage request = new UserMessage("u1", content, null, null);
+```
+
+Use `DataSource` for base64 data with a MIME type, `UrlSource` for a URL, and `FileSource` for an opaque provider file handle. Image, audio, video and document parts accept these sources. Keep the optional part ID and metadata when replaying history.
+
+String constructors remain available.
 
 ```java
 List<Message> conversation = List.of(
@@ -75,6 +88,7 @@ String render(Message message) {
         case SystemMessage m    -> "system: " + m.content();
         case DeveloperMessage m -> "developer: " + m.content();
         case ToolMessage m      -> "tool(" + m.toolCallId() + "): " + m.content();
+        case ActivityMessage m  -> m.activityType();
         case ReasoningMessage m -> "reasoning: " + m.content();
     };
 }
@@ -84,12 +98,12 @@ String render(Message message) {
 
 ### Role
 
-`Role` is an enum with the constants `DEVELOPER`, `SYSTEM`, `ASSISTANT`, `USER`, `TOOL` and `REASONING`. `role.value()` returns the wire value (`"assistant"`), and `Role.fromValue("assistant")` converts back.
+`Role` is an enum with the constants `DEVELOPER`, `SYSTEM`, `ASSISTANT`, `USER`, `TOOL`, `REASONING` and `ACTIVITY`. `role.value()` returns the wire value (`"assistant"`), and `Role.fromValue("assistant")` converts back.
 
 ### ToolCall and FunctionCall
 
 ```java
-public record ToolCall(String id, FunctionCall function)      // type() is always "function"
+public record ToolCall(String id, FunctionCall function, Map<String, Object> metadata, String encryptedValue)      // type() is always "function"
 public record FunctionCall(String name, String arguments)     // arguments is a JSON string
 ```
 
@@ -98,11 +112,11 @@ public record FunctionCall(String name, String arguments)     // arguments is a 
 `com.agui.community.core.tool.Tool` describes a tool the agent may call. The front end supplies tools on `RunAgentInput.tools`.
 
 ```java
-public record Tool(String name, String description, ToolParameters parameters)  // all required
+public record Tool(String name, String description, Object parameters, Map<String, Object> metadata)
 public record ToolParameters(String type, Map<String, Object> properties, List<String> required)
 ```
 
-`ToolParameters` is a JSON Schema `object`. `type` defaults to `"object"`, and each value in `properties` is a JSON Schema fragment:
+The optional parameters field carries opaque JSON. `ToolParameters` is a convenience record for a JSON Schema `object`. `type` defaults to `"object"`, and each value in `properties` is a JSON Schema fragment:
 
 ```java
 Tool weather = new Tool(
@@ -127,6 +141,9 @@ When the agent calls a tool, it emits `TOOL_CALL_START` / `TOOL_CALL_ARGS` / `TO
 |--------|-----------|---------|
 | `SuccessOutcome` | `{"type":"success"}` | The run completed normally |
 | `InterruptOutcome` | `{"type":"interrupt","interrupts":[...]}` | The run paused for input |
+| `CancelledOutcome` | `{"type":"cancelled"}` | The run stopped without success or failure |
+
+`SuccessOutcome` may carry `pendingToolCallIds`. A null list means the producer omitted the list. An empty list explicitly names no calls.
 
 A `null` outcome means the run completed normally. Runs from before interrupts were added have no outcome.
 
@@ -138,7 +155,7 @@ public record Interrupt(
         String toolCallId,     // optional
         Object responseSchema, // optional JSON Schema for the Resume payload
         String expiresAt,      // optional ISO-8601
-        Object metadata)       // optional
+        Object metadata, String subagentRunId) // optional
 
 new Interrupt("int-1", "confirmation", "Delete 3 files?");  // short form
 ```
@@ -148,7 +165,7 @@ new Interrupt("int-1", "confirmation", "Delete 3 files?");  // short form
 The client answers interrupts with `Resume` entries on the next `RunAgentInput`:
 
 ```java
-public record Resume(String interruptId, ResumeStatus status, Object payload)
+public record Resume(String interruptId, ResumeStatus status, Object payload, Map<String, Object> metadata)
 
 RunAgentInput next = new RunAgentInput(
         threadId, UUID.randomUUID().toString(), state, messages, tools, context, null,

@@ -71,6 +71,38 @@
     }
   },
   "expectOverrides": {
+    "java": {
+      "intentional": "Java speaks 1.0 without peer pinning or legacy translation. Retired event and content types are dropped.",
+      "eventTypes": [
+        "RUN_STARTED",
+        "TEXT_MESSAGE_START",
+        "TEXT_MESSAGE_CONTENT",
+        "TEXT_MESSAGE_END",
+        "RUN_FINISHED"
+      ],
+      "request": {
+        "messages": [
+          {
+            "id": "era39-u1",
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "What is in this picture?"
+              },
+              {
+                "type": "image",
+                "source": {
+                  "type": "url",
+                  "value": "https://example.com/cat.png",
+                  "mimeType": "image/png"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
     "dotnet": {
       "intentional": "The compatibility shims are TypeScript client middleware; the .NET client has no equivalent, so nothing flattens the content and nothing warns. The image part is described 1.0 material, so \u2014 unlike the retired binary part in era-0-0-47 \u2014 it deserializes cleanly and is sent to the 0.0.39 peer verbatim, which is exactly the loss this shim exists to prevent; the request below pins that unflattened shape. `warnings` is emptied only to displace the base expectation, since an override replaces a key rather than removing it; `noWarnings` is what actually asserts the silence. Alignment is tracked separately.",
       "warnings": [],

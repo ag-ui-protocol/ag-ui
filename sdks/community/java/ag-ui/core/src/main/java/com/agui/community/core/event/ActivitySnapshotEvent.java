@@ -1,5 +1,6 @@
 package com.agui.community.core.event;
 
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -18,12 +19,21 @@ import java.util.Objects;
  *                     {@code null} (optional)
  * @param subagentRunId the producing subagent invocation, or {@code null} for
  *                       output from the parent agent (optional)
+ * @param metadata open application metadata, or null when omitted
  * @see <a href="https://docs.ag-ui.com/concepts/events">AG-UI Events</a>
  */
 public record ActivitySnapshotEvent(String messageId, String activityType, Object content,
                                     Boolean replace, Long timestamp, Object rawEvent,
-                                    String subagentRunId)
+                                    String subagentRunId,
+                                    Map<String, Object> metadata)
         implements Event {
+
+    /** Retains the previous constructor for callers omitting metadata. */
+    public ActivitySnapshotEvent(String messageId, String activityType, Object content,
+                                 Boolean replace, Long timestamp, Object rawEvent,
+                                 String subagentRunId) {
+        this(messageId, activityType, content, replace, timestamp, rawEvent, subagentRunId, null);
+    }
 
     public ActivitySnapshotEvent {
         Objects.requireNonNull(messageId, "messageId must not be null");
@@ -33,7 +43,7 @@ public record ActivitySnapshotEvent(String messageId, String activityType, Objec
 
     /** Creates an event without subagent attribution using the original signature. */
     public ActivitySnapshotEvent(String messageId, String activityType, Object content, Boolean replace,
-            Long timestamp, Object rawEvent) {
+                                 Long timestamp, Object rawEvent) {
         this(messageId, activityType, content, replace, timestamp, rawEvent, null);
     }
 

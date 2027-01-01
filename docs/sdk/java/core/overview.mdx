@@ -41,7 +41,7 @@ The contract is:
 
 - Each subscription to the returned publisher is **one run**.
 - The publisher emits the run's events in order, then calls `onComplete`.
-- If the run fails, the publisher calls `onError`. The server modules convert this into a terminal `RUN_ERROR` event for the client.
+- A producer can deliver a `RunErrorEvent` in `onNext`. Server adapters also map publisher failures to `RUN_ERROR`. A client that rejects a malformed stream signals `onError`.
 
 Because `Flow.Publisher` is the JDK's copy of the Reactive Streams interface, you can convert it at the edges of your application:
 
@@ -63,7 +63,8 @@ Agent agent = input -> subscriber -> {
     publisher.subscribe(subscriber);
     CompletableFuture.runAsync(() -> {
         try {
-            publisher.submit(new RunStartedEvent(input.threadId(), input.runId()));
+            publisher.submit(new RunStartedEvent(input.threadId(), input.runId(), input.parentRunId(),
+                    null, null, null, com.agui.community.core.Protocol.PROTOCOL_VERSION));
             // ... emit text, tool call, or state events
             publisher.submit(new RunFinishedEvent(input.threadId(), input.runId()));
             publisher.close();
@@ -79,11 +80,12 @@ With Project Reactor you can build the stream as a `Flux` and convert it once:
 ```java
 Agent agent = input -> JdkFlowAdapter.publisherToFlowPublisher(
         Flux.just(
-                new RunStartedEvent(input.threadId(), input.runId()),
+                new RunStartedEvent(input.threadId(), input.runId(), input.parentRunId(),
+                    null, null, null, com.agui.community.core.Protocol.PROTOCOL_VERSION),
                 new RunFinishedEvent(input.threadId(), input.runId())));
 ```
 
-A well-formed run starts with `RUN_STARTED` and ends with `RUN_FINISHED` or `RUN_ERROR`. See [Events](/sdk/java/core/events) for the full set of events.
+A run normally starts with `RUN_STARTED` and ends with `RUN_FINISHED` or `RUN_ERROR`. A producer can also report `RUN_ERROR` before starting. See [Events](/sdk/java/core/events) for the full set of events.
 
 ## Serialization
 
@@ -97,9 +99,11 @@ public interface Serializer {
 }
 ```
 
+Two default methods support the client. `parseTree(String)` returns ordered maps, lists, scalars or null. `bind(Object, Class<T>)` binds a checked tree without converting between strings, numbers and booleans. The defaults delegate to your existing serializer. Run `SerializerContractTest` in the Java client test sources with your adapter to check strictness and preservation of nulls.
+
 An implementation must:
 
-- Handle the sealed hierarchies polymorphically: `Event` uses the `type` discriminator (`"RUN_STARTED"`, …), `Message` uses `role` (`"user"`, …), and `RunOutcome` uses `type` (`"success"`, `"interrupt"`).
+- Handle the sealed hierarchies polymorphically: `Event` uses the `type` discriminator (`"RUN_STARTED"`, …), `Message` uses `role` (`"user"`, …), and `RunOutcome` uses `type` (`"success"`, `"interrupt"`, `"cancelled"`).
 - Write enums (`Role`, `EventType`, `OutcomeType`, `ResumeStatus`) by their wire value.
 - Be thread-safe.
 - Wrap library-specific failures in `SerializationException`. The server modules map this exception to `400 Bad Request`.

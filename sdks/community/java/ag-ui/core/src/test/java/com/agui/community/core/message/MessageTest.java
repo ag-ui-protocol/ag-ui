@@ -12,7 +12,7 @@ class MessageTest {
     void userMessageExposesUserRole() {
         UserMessage message = new UserMessage("m1", "hello");
         assertEquals(Role.USER, message.role());
-        assertEquals("hello", message.content());
+        assertEquals(List.of(new TextPart("hello", null, null)), message.content().parts());
         assertNull(message.name());
     }
 

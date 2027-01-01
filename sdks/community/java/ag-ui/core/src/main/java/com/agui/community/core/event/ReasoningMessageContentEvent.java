@@ -1,5 +1,6 @@
 package com.agui.community.core.event;
 
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -7,25 +8,31 @@ import java.util.Objects;
  *
  * @param messageId the message identifier, matching the
  *                  {@link ReasoningMessageStartEvent} (required)
- * @param delta     a non-empty chunk of reasoning text (required)
+ * @param delta     a chunk of reasoning text (required)
  * @param timestamp the event creation time in epoch milliseconds, or
  *                  {@code null} (optional)
  * @param rawEvent  the original event this was transformed from, or
  *                  {@code null} (optional)
  * @param subagentRunId the producing subagent invocation, or {@code null} for
  *                       output from the parent agent (optional)
+ * @param metadata open application metadata, or null when omitted
  * @see <a href="https://docs.ag-ui.com/concepts/events">AG-UI Events</a>
  */
 public record ReasoningMessageContentEvent(String messageId, String delta, Long timestamp,
                                            Object rawEvent,
-                                           String subagentRunId) implements Event {
+                                           String subagentRunId,
+                                           Map<String, Object> metadata) implements Event {
+
+    /** Retains the previous constructor for callers omitting metadata. */
+    public ReasoningMessageContentEvent(String messageId, String delta, Long timestamp,
+                                        Object rawEvent,
+                                        String subagentRunId) {
+        this(messageId, delta, timestamp, rawEvent, subagentRunId, null);
+    }
 
     public ReasoningMessageContentEvent {
         Objects.requireNonNull(messageId, "messageId must not be null");
         Objects.requireNonNull(delta, "delta must not be null");
-        if (delta.isEmpty()) {
-            throw new IllegalArgumentException("delta must not be empty");
-        }
     }
 
     /** Creates an event without subagent attribution using the original signature. */
@@ -37,7 +44,7 @@ public record ReasoningMessageContentEvent(String messageId, String delta, Long 
      * Creates a reasoning-message-content event with the required fields.
      *
      * @param messageId the message identifier
-     * @param delta     a non-empty chunk of reasoning text
+     * @param delta     a chunk of reasoning text
      */
     public ReasoningMessageContentEvent(String messageId, String delta) {
         this(messageId, delta, null, null);

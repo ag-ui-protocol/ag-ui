@@ -57,15 +57,10 @@ final class SseEventParser {
         return Optional.empty();
     }
 
-    /**
-     * Flushes any pending event that was not terminated by a trailing blank
-     * line, for use when the underlying stream ends.
-     *
-     * @return the combined {@code data} payload if one was pending, otherwise
-     *         empty
-     */
-    Optional<String> flush() {
-        return dispatch();
+    /** EOF never dispatches a frame without its final blank line. */
+    void endOfStream() {
+        data.setLength(0);
+        hasData = false;
     }
 
     private Optional<String> dispatch() {

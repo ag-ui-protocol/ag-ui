@@ -30,5 +30,22 @@
   "expect": {
     "outcome": "failed",
     "errorContains": "role"
+  },
+  "expectOverrides": {
+    "java": {
+      "intentional": "Java strips an unknown optional role under the processing rules.",
+      "outcome": "completed",
+      "errorContains": "",
+      "eventTypes": [
+        "RUN_STARTED",
+        "TEXT_MESSAGE_START",
+        "TEXT_MESSAGE_CONTENT",
+        "TEXT_MESSAGE_END",
+        "RUN_FINISHED"
+      ],
+      "eventAbsentPaths": [
+        "1.role"
+      ]
+    }
   }
 }

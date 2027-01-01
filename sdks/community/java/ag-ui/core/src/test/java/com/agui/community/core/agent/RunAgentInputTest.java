@@ -25,6 +25,13 @@ class RunAgentInputTest {
     }
 
     @Test
+    void recordsClientVersionAndParent() {
+        var input = new RunAgentInput("t", "r", null, List.of(), null, null, null, null, "1.0", "p");
+        assertEquals("1.0", input.protocolVersion());
+        assertEquals("p", input.parentRunId());
+    }
+
+    @Test
     void requiresThreadAndRunId() {
         assertThrows(NullPointerException.class,
                 () -> new RunAgentInput(null, "r1", List.of(), List.of()));

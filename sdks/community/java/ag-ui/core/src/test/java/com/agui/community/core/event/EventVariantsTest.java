@@ -57,8 +57,7 @@ class EventVariantsTest {
                 Arguments.of(new ActivitySnapshotEvent("m", "PLAN", new Object()), EventType.ACTIVITY_SNAPSHOT),
                 Arguments.of(new ActivityDeltaEvent("m", "PLAN", List.of(PATCH)), EventType.ACTIVITY_DELTA),
                 Arguments.of(new RawEvent(new Object()), EventType.RAW),
-                Arguments.of(new CustomEvent("name", new Object()), EventType.CUSTOM),
-                Arguments.of(new MetaEvent("feedback", new Object()), EventType.META_EVENT));
+                Arguments.of(new CustomEvent("name", new Object()), EventType.CUSTOM));
     }
 
     @ParameterizedTest(name = "{1}")
@@ -99,7 +98,7 @@ class EventVariantsTest {
         ToolCallResultEvent event = new ToolCallResultEvent("m1", "c1", "output");
         assertEquals("m1", event.messageId());
         assertEquals("c1", event.toolCallId());
-        assertEquals("output", event.content());
+        assertEquals(new com.agui.community.core.message.Content.Text("output"), event.content());
         assertNull(event.role());
     }
 
@@ -119,8 +118,8 @@ class EventVariantsTest {
     }
 
     @Test
-    void reasoningMessageContentRejectsEmptyAndNullDelta() {
-        assertThrows(IllegalArgumentException.class, () -> new ReasoningMessageContentEvent("m", ""));
+    void reasoningMessageContentAllowsEmptyButRejectsNullDelta() {
+        assertEquals("", new ReasoningMessageContentEvent("m", "").delta());
         assertThrows(NullPointerException.class, () -> new ReasoningMessageContentEvent("m", null));
         assertThrows(NullPointerException.class, () -> new ReasoningMessageContentEvent(null, "x"));
     }
@@ -202,7 +201,6 @@ class EventVariantsTest {
                 () -> new StepStartedEvent(null),
                 () -> new StepFinishedEvent(null),
                 () -> new TextMessageStartEvent(null, Role.ASSISTANT),
-                () -> new TextMessageStartEvent("m", null),
                 () -> new TextMessageEndEvent(null),
                 () -> new ToolCallStartEvent(null, "search"),
                 () -> new ToolCallStartEvent("c", null),
@@ -216,11 +214,9 @@ class EventVariantsTest {
                 () -> new ReasoningEndEvent(null),
                 () -> new ReasoningMessageStartEvent(null),
                 () -> new ReasoningMessageEndEvent(null),
-                () -> new ReasoningMessageChunkEvent(null, "x"),
                 () -> new ReasoningEncryptedValueEvent(null, "e", "v"),
                 () -> new ReasoningEncryptedValueEvent("s", null, "v"),
                 () -> new ReasoningEncryptedValueEvent("s", "e", null),
-                () -> new StateSnapshotEvent(null),
                 () -> new StateDeltaEvent(null),
                 () -> new MessagesSnapshotEvent(null),
                 () -> new ActivitySnapshotEvent(null, "PLAN", new Object()),
@@ -229,11 +225,7 @@ class EventVariantsTest {
                 () -> new ActivityDeltaEvent(null, "PLAN", List.of()),
                 () -> new ActivityDeltaEvent("m", null, List.of()),
                 () -> new ActivityDeltaEvent("m", "PLAN", null),
-                () -> new RawEvent(null),
-                () -> new CustomEvent(null, new Object()),
-                () -> new CustomEvent("name", null),
-                () -> new MetaEvent(null, new Object()),
-                () -> new MetaEvent("type", null));
+                () -> new CustomEvent(null, new Object()));
     }
 
     @ParameterizedTest

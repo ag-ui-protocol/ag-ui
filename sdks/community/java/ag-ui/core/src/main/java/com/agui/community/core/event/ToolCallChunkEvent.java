@@ -1,5 +1,7 @@
 package com.agui.community.core.event;
 
+import java.util.Map;
+
 /**
  * A self-contained chunk of a tool call that combines start, args and end
  * semantics. {@link #toolCallId()} and {@link #toolCallName()} are required on
@@ -19,15 +21,24 @@ package com.agui.community.core.event;
  *                        {@code null} (optional)
  * @param subagentRunId the producing subagent invocation, or {@code null} for
  *                       output from the parent agent (optional)
+ * @param metadata open application metadata, or null when omitted
  * @see <a href="https://docs.ag-ui.com/concepts/events">AG-UI Events</a>
  */
 public record ToolCallChunkEvent(String toolCallId, String toolCallName, String parentMessageId,
                                  String delta, Long timestamp, Object rawEvent,
-                                 String subagentRunId) implements Event {
+                                 String subagentRunId,
+                                 Map<String, Object> metadata) implements Event {
+
+    /** Retains the previous constructor for callers omitting metadata. */
+    public ToolCallChunkEvent(String toolCallId, String toolCallName, String parentMessageId,
+                              String delta, Long timestamp, Object rawEvent,
+                              String subagentRunId) {
+        this(toolCallId, toolCallName, parentMessageId, delta, timestamp, rawEvent, subagentRunId, null);
+    }
 
     /** Creates an event without subagent attribution using the original signature. */
     public ToolCallChunkEvent(String toolCallId, String toolCallName, String parentMessageId, String delta,
-            Long timestamp, Object rawEvent) {
+                              Long timestamp, Object rawEvent) {
         this(toolCallId, toolCallName, parentMessageId, delta, timestamp, rawEvent, null);
     }
 

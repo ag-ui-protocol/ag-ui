@@ -1,5 +1,6 @@
 package com.agui.community.spring.ai;
 
+import com.agui.community.core.Protocol;
 import com.agui.community.core.agent.Agent;
 import com.agui.community.core.agent.RunAgentInput;
 import com.agui.community.core.event.Event;
@@ -15,8 +16,11 @@ import com.agui.community.core.interrupt.InterruptOutcome;
 import com.agui.community.core.interrupt.Resume;
 import com.agui.community.core.interrupt.ResumeStatus;
 import com.agui.community.core.interrupt.RunOutcome;
+import com.agui.community.core.interrupt.SuccessOutcome;
+import com.agui.community.core.message.Content;
 import com.agui.community.core.message.Message;
 import com.agui.community.core.message.Role;
+import com.agui.community.core.message.TextPart;
 import com.agui.community.core.tool.Tool;
 import com.agui.community.core.tool.ToolParameters;
 import java.util.ArrayList;
@@ -90,14 +94,8 @@ import reactor.core.publisher.Flux;
  * backend results are emitted and the run then stops so the front end can handle the
  * client calls.
  *
- * <p>With {@link Builder#emitInterruptOutcome(boolean)} enabled, a run that pauses
- * with pending client tool calls finishes with an
- * {@link com.agui.community.core.interrupt.InterruptOutcome} on the
- * {@code RunFinishedEvent} (human-in-the-loop). The front end answers those
- * interrupts on the next run via {@link RunAgentInput#resume()}, which the agent
- * folds back in as tool results. Backend-declared interrupt tools (see
- * {@link Builder#interruptTools(java.util.List)}) are advertised but never executed;
- * a call to one always pauses the run this way, whatever the flag.
+ * <p>Unanswered frontend calls finish successfully with pending tool call IDs.
+ * Backend interrupt tools pause the run and accept answers via {@link RunAgentInput#resume()}.
  *
  * <p>When state sharing is enabled (see {@link #builder(ChatClient)}), the agent
  * advertises an {@code update_state} tool and injects the current state into the
@@ -147,7 +145,6 @@ public final class SpringAiAgent implements Agent {
     private final Function<Object, String> statePrompt;
     private final StateUpdates stateUpdates;
     private final List<ToolCallback> backendTools;
-    private final boolean emitInterruptOutcome;
     // Backend-declared interrupt tools: advertised to the model but never executed;
     // a call to one pauses the run as an interrupt (answered via resume), like the
     // state tool but yielding an InterruptOutcome instead of a STATE_SNAPSHOT.
@@ -177,7 +174,7 @@ public final class SpringAiAgent implements Agent {
      */
     public SpringAiAgent(ChatClient chatClient) {
         this(chatClient, defaultMessageIds(), false, SpringAiAgent::defaultStatePrompt, StateUpdates.SNAPSHOT,
-                List.of(), false, List.of(), false);
+                List.of(), List.of(), false);
     }
 
     /**
@@ -190,12 +187,12 @@ public final class SpringAiAgent implements Agent {
      */
     public SpringAiAgent(ChatClient chatClient, Supplier<String> messageIdGenerator) {
         this(chatClient, messageIdGenerator, false, SpringAiAgent::defaultStatePrompt, StateUpdates.SNAPSHOT,
-                List.of(), false, List.of(), false);
+                List.of(), List.of(), false);
     }
 
     private SpringAiAgent(ChatClient chatClient, Supplier<String> messageIdGenerator, boolean shareState,
                           Function<Object, String> statePrompt, StateUpdates stateUpdates,
-                          List<ToolCallback> backendTools, boolean emitInterruptOutcome,
+                          List<ToolCallback> backendTools,
                           List<Tool> interruptTools, boolean emitMessagesSnapshot) {
         this.chatClient = Objects.requireNonNull(chatClient, "chatClient must not be null");
         this.messageIdGenerator =
@@ -204,7 +201,6 @@ public final class SpringAiAgent implements Agent {
         this.statePrompt = Objects.requireNonNull(statePrompt, "statePrompt must not be null");
         this.stateUpdates = Objects.requireNonNull(stateUpdates, "stateUpdates must not be null");
         this.backendTools = List.copyOf(Objects.requireNonNull(backendTools, "backendTools must not be null"));
-        this.emitInterruptOutcome = emitInterruptOutcome;
         this.interruptTools =
                 List.copyOf(Objects.requireNonNull(interruptTools, "interruptTools must not be null"));
         Set<String> names = new LinkedHashSet<>();
@@ -253,7 +249,6 @@ public final class SpringAiAgent implements Agent {
         private Function<Object, String> statePrompt = SpringAiAgent::defaultStatePrompt;
         private StateUpdates stateUpdates = StateUpdates.SNAPSHOT;
         private List<ToolCallback> backendTools = List.of();
-        private boolean emitInterruptOutcome;
         private List<Tool> interruptTools = List.of();
         private boolean emitMessagesSnapshot;
 
@@ -335,20 +330,11 @@ public final class SpringAiAgent implements Agent {
         }
 
         /**
-         * When enabled, a run that pauses with outstanding <strong>client</strong> tool
-         * calls finishes with a {@code RunFinishedEvent} carrying an
-         * {@link com.agui.community.core.interrupt.InterruptOutcome} — one
-         * {@link com.agui.community.core.interrupt.Interrupt} per pending client tool call
-         * (reason {@code "tool_call"}, bound by {@code toolCallId}). The front end answers
-         * them on the next run via {@code RunAgentInput.resume()}. This is additive — the
-         * {@code TOOL_CALL_*} events are still emitted, so clients that ignore the outcome
-         * are unaffected. Disabled by default.
-         *
-         * @param emitInterruptOutcome whether to emit interrupt outcomes
-         * @return this builder
+         * @deprecated AG-UI 1.0 requires success for frontend tools. This flag has no effect.
+         * Use {@link #interruptTools(List)} for backend interrupts.
          */
+        @Deprecated
         public Builder emitInterruptOutcome(boolean emitInterruptOutcome) {
-            this.emitInterruptOutcome = emitInterruptOutcome;
             return this;
         }
 
@@ -394,7 +380,7 @@ public final class SpringAiAgent implements Agent {
          */
         public SpringAiAgent build() {
             return new SpringAiAgent(chatClient, messageIdGenerator, shareState, statePrompt, stateUpdates,
-                    backendTools, emitInterruptOutcome, interruptTools, emitMessagesSnapshot);
+                    backendTools, interruptTools, emitMessagesSnapshot);
         }
     }
 
@@ -457,7 +443,8 @@ public final class SpringAiAgent implements Agent {
 
         // Deferred so each subscription runs its own tool loop.
         Flux<Event> events = Flux.<Event>defer(() -> Flux.concat(
-                        Flux.<Event>just(new RunStartedEvent(input.threadId(), input.runId())),
+                        Flux.<Event>just(new RunStartedEvent(input.threadId(), input.runId(),
+                                input.parentRunId(), null, null, null, Protocol.PROTOCOL_VERSION)),
                         stateAvailable
                                 ? Flux.<Event>just(new StateSnapshotEvent(input.state()))
                                 : Flux.<Event>empty(),
@@ -509,8 +496,8 @@ public final class SpringAiAgent implements Agent {
                 .toList();
         if (backendCalls.isEmpty() || depth >= MAX_TOOL_ITERATIONS) {
             // No backend work (only client tools, the state tool, or plain text): the run
-            // ends. Client tools are executed by the front end, and become interrupts.
-            recordInterrupts(outcome, pausingCalls(calls, backendToolNames, stateToolName));
+            // ends. Client tools are executed by the front end.
+            recordPendingCalls(outcome, pausingCalls(calls, backendToolNames, stateToolName));
             return Flux.empty();
         }
 
@@ -527,8 +514,8 @@ public final class SpringAiAgent implements Agent {
 
         if (calls.size() > backendCalls.size()) {
             // Option A: a client tool was also called this turn — surface the backend
-            // results, then stop for the client tool calls (which become interrupts).
-            recordInterrupts(outcome, pausingCalls(calls, backendToolNames, stateToolName));
+            // results, then stop for the client tool calls.
+            recordPendingCalls(outcome, pausingCalls(calls, backendToolNames, stateToolName));
             return Flux.fromIterable(resultEvents);
         }
 
@@ -579,7 +566,7 @@ public final class SpringAiAgent implements Agent {
         for (Event event : resultEvents) {
             if (event instanceof ToolCallResultEvent result) {
                 produced.add(new com.agui.community.core.message.ToolMessage(
-                        result.messageId(), result.content(), result.toolCallId()));
+                        result.messageId(), result.content(), result.toolCallId(), null, result.metadata()));
             }
         }
     }
@@ -604,20 +591,15 @@ public final class SpringAiAgent implements Agent {
                 .toList();
     }
 
-    /**
-     * Records an interrupt outcome for the pending calls that paused the run. Emitted when
-     * interrupt outcomes are enabled, or whenever a backend interrupt tool is among them
-     * (interrupt tools always interrupt).
-     */
-    private void recordInterrupts(AtomicReference<RunOutcome> outcome,
+    /** Backend interrupts take precedence. Frontend calls remain unanswered in either case. */
+    private void recordPendingCalls(AtomicReference<RunOutcome> outcome,
             List<AssistantMessage.ToolCall> pendingCalls) {
-        if (pendingCalls.isEmpty()) {
-            return;
-        }
-        boolean hasInterruptTool = pendingCalls.stream()
-                .anyMatch(call -> interruptToolNames.contains(call.name()));
-        if (emitInterruptOutcome || hasInterruptTool) {
-            outcome.set(new InterruptOutcome(pendingCalls.stream().map(this::toInterrupt).toList()));
+        var interrupts = pendingCalls.stream().filter(call -> interruptToolNames.contains(call.name()))
+                .map(this::toInterrupt).toList();
+        if (!interrupts.isEmpty()) {
+            outcome.set(new InterruptOutcome(interrupts));
+        } else if (!pendingCalls.isEmpty()) {
+            outcome.set(new SuccessOutcome(pendingCalls.stream().map(AssistantMessage.ToolCall::id).toList()));
         }
     }
 
@@ -636,6 +618,7 @@ public final class SpringAiAgent implements Agent {
      */
     private static void appendResumeResponses(List<org.springframework.ai.chat.messages.Message> messages,
             List<Resume> resume) {
+        if (resume == null) return;
         for (Resume entry : resume) {
             messages.add(org.springframework.ai.chat.messages.ToolResponseMessage.builder()
                     .responses(List.of(new org.springframework.ai.chat.messages.ToolResponseMessage.ToolResponse(
@@ -746,6 +729,7 @@ public final class SpringAiAgent implements Agent {
     }
 
     private static List<ToolCallback> toToolCallbacks(List<Tool> tools) {
+        if (tools == null) return List.of();
         List<ToolCallback> toolCallbacks = new ArrayList<>();
         for (Tool tool : tools) {
             ToolDefinition definition = ToolDefinition.builder()
@@ -758,7 +742,9 @@ public final class SpringAiAgent implements Agent {
         return toolCallbacks;
     }
 
-    private static Object toSchema(ToolParameters parameters) {
+    private static Object toSchema(Object schema) {
+        if (schema == null) return Map.of();
+        if (!(schema instanceof ToolParameters parameters)) return schema;
         // A JSON-Schema object: {"type":"object","properties":{...},"required":[...]}.
         return java.util.Map.of(
                 "type", parameters.type(),
@@ -784,7 +770,14 @@ public final class SpringAiAgent implements Agent {
 
     private static org.springframework.ai.chat.messages.Message toSpringAiMessage(
             Message message, Map<String, String> toolCallNames) {
-        String content = Objects.nonNull(message.content()) ? message.content() : "";
+        // This adapter builds text prompts. Keep media handles opaque and out of model text.
+        String content = "";
+        if (message.content() instanceof Content structured) {
+            content = structured.parts().stream().filter(TextPart.class::isInstance)
+                    .map(TextPart.class::cast).map(TextPart::text).collect(java.util.stream.Collectors.joining());
+        } else if (message.content() instanceof String text) {
+            content = text;
+        }
         if (message instanceof com.agui.community.core.message.AssistantMessage assistant
                 && hasToolCalls(assistant)) {
             // Preserve the assistant's tool calls so the model sees the calls it has

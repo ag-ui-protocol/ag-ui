@@ -1,5 +1,6 @@
 package com.agui.community.core.event;
 
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -12,10 +13,18 @@ import java.util.Objects;
  * @param result a JSON-compatible return value, or {@code null} (optional)
  * @param timestamp the creation time in epoch milliseconds, or {@code null} (optional)
  * @param rawEvent the original provider event, or {@code null} (optional)
+ * @param metadata open application metadata, or null when omitted
  * @see <a href="https://docs.ag-ui.com/concepts/events">AG-UI Events</a>
  */
 public record SubagentFinishedEvent(String subagentRunId, SubagentFinishedOutcome outcome,
-                                    Object result, Long timestamp, Object rawEvent) implements Event {
+                                    Object result, Long timestamp, Object rawEvent,
+                                    Map<String, Object> metadata) implements Event {
+
+    /** Retains the previous constructor for callers omitting metadata. */
+    public SubagentFinishedEvent(String subagentRunId, SubagentFinishedOutcome outcome,
+                                 Object result, Long timestamp, Object rawEvent) {
+        this(subagentRunId, outcome, result, timestamp, rawEvent, null);
+    }
 
     public SubagentFinishedEvent {
         Objects.requireNonNull(subagentRunId, "subagentRunId must not be null");

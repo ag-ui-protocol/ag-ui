@@ -1,6 +1,7 @@
 package com.agui.community.core.message;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -11,16 +12,31 @@ import java.util.Objects;
  * @param id        the unique identifier of this message (required)
  * @param content   the textual content of this message, or {@code null}
  * @param name      an optional name for the participant, or {@code null}
- * @param toolCalls the tool calls requested by the assistant; never
- *                  {@code null} (defaults to an empty, unmodifiable list)
+ * @param toolCalls the tool calls requested by the assistant, or null when omitted
+ * @param metadata open application metadata, or null when omitted
+ * @param subagentRunId the producing subagent invocation, if any
+ * @param encryptedValue opaque provider data for replay, if present
  * @see <a href="https://docs.ag-ui.com/concepts/messages">AG-UI Messages</a>
  */
-public record AssistantMessage(String id, String content, String name, List<ToolCall> toolCalls)
+public record AssistantMessage(String id, String content, String name, List<ToolCall> toolCalls,
+                               Map<String, Object> metadata,
+                               String encryptedValue, String subagentRunId)
         implements Message {
+
+    /** Retains the previous constructor for callers omitting additional wire fields. */
+    public AssistantMessage(String id, String content, String name, List<ToolCall> toolCalls,
+                            Map<String, Object> metadata) {
+        this(id, content, name, toolCalls, metadata, null, null);
+    }
+
+    /** Retains the previous constructor for callers omitting metadata. */
+    public AssistantMessage(String id, String content, String name, List<ToolCall> toolCalls) {
+        this(id, content, name, toolCalls == null ? List.of() : toolCalls, null);
+    }
 
     public AssistantMessage {
         Objects.requireNonNull(id, "id must not be null");
-        toolCalls = Objects.isNull(toolCalls) ? List.of() : List.copyOf(toolCalls);
+        toolCalls = toolCalls == null ? null : List.copyOf(toolCalls);
     }
 
     /**

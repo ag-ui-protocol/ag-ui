@@ -20,9 +20,9 @@ description: "Connect to remote AG-UI agents from Java"
 | Type | Purpose |
 |------|---------|
 | `HttpAgent` | An `Agent` that POSTs a `RunAgentInput` as JSON and decodes the Server-Sent Events response into a `Flow.Publisher<Event>`. |
-| `HttpAgentException` | Passed to `onError` when the endpoint returns an HTTP error status. |
+| `HttpAgentException` | Passed to `onError` for HTTP errors, invalid event sequences or truncated runs. |
 
-The client keeps no state. It does not store messages or state between runs. Each call to `run` sends the `RunAgentInput` you give it, so your application decides how to keep the conversation history. One approach is to collect `TEXT_MESSAGE_*` events into an `AssistantMessage` and append it to the list for the next run.
+The client keeps no state. It does not store messages or state between runs. Each subscription sends a checked copy of your input with activity messages removed, so your application decides how to keep the conversation history. One approach is to collect `TEXT_MESSAGE_*` events into an `AssistantMessage` and append it to the list for the next run.
 
 ## Example
 

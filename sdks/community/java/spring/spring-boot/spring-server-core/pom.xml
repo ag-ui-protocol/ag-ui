@@ -37,5 +37,45 @@
             <version>2.0.8</version>
             <scope>test</scope>
         </dependency>
+        <dependency>
+            <groupId>com.ag-ui.community</groupId>
+            <artifactId>java-client</artifactId>
+            <version>${ag-ui.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <!-- The shared conformance reducer applies RFC 6902 at test scope only. -->
+        <dependency>
+            <groupId>com.github.java-json-tools</groupId>
+            <artifactId>json-patch</artifactId>
+            <version>1.13</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
+
+    <!-- Run the same HTTP lane against the Spring-managed Jackson version. -->
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>default-testCompile</id>
+                        <configuration>
+                            <compileSourceRoots>
+                                <compileSourceRoot>${project.basedir}/src/test/java</compileSourceRoot>
+                                <compileSourceRoot>${project.basedir}/../../../ag-ui/client/src/test/java</compileSourceRoot>
+                            </compileSourceRoots>
+                            <testIncludes>
+                                <testInclude>com/agui/community/spring/**/*.java</testInclude>
+                                <testInclude>**/ConformanceTest.java</testInclude>
+                                <testInclude>**/ConformanceReducer.java</testInclude>
+                                <testInclude>**/SerializerContractTest.java</testInclude>
+                            </testIncludes>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
 </project>

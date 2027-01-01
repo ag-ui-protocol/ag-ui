@@ -2,6 +2,7 @@ package com.agui.community.core.event;
 
 import com.agui.community.core.message.Message;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -13,10 +14,17 @@ import java.util.Objects;
  *                  {@code null} (optional)
  * @param rawEvent  the original event this was transformed from, or
  *                  {@code null} (optional)
+ * @param metadata open application metadata, or null when omitted
  * @see <a href="https://docs.ag-ui.com/concepts/events">AG-UI Events</a>
  */
-public record MessagesSnapshotEvent(List<Message> messages, Long timestamp, Object rawEvent)
+public record MessagesSnapshotEvent(List<Message> messages, Long timestamp, Object rawEvent,
+                                    Map<String, Object> metadata)
         implements Event {
+
+    /** Retains the previous constructor for callers omitting metadata. */
+    public MessagesSnapshotEvent(List<Message> messages, Long timestamp, Object rawEvent) {
+        this(messages, timestamp, rawEvent, null);
+    }
 
     public MessagesSnapshotEvent {
         Objects.requireNonNull(messages, "messages must not be null");

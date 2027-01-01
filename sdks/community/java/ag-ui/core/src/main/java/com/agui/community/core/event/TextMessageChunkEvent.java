@@ -1,6 +1,7 @@
 package com.agui.community.core.event;
 
 import com.agui.community.core.message.Role;
+import java.util.Map;
 
 /**
  * A self-contained chunk of a text message that combines start, content and end
@@ -18,11 +19,30 @@ import com.agui.community.core.message.Role;
  *                  {@code null} (optional)
  * @param subagentRunId the producing subagent invocation, or {@code null} for
  *                       output from the parent agent (optional)
+ * @param metadata open application metadata, or null when omitted
+ * @param name optional participant name
  * @see <a href="https://docs.ag-ui.com/concepts/events">AG-UI Events</a>
  */
 public record TextMessageChunkEvent(String messageId, Role role, String delta, Long timestamp,
                                     Object rawEvent,
-                                    String subagentRunId) implements Event {
+                                    String subagentRunId,
+                                    Map<String, Object> metadata,
+                                    String name) implements Event {
+
+    /** Retains the previous constructor for callers omitting the participant name. */
+    public TextMessageChunkEvent(String messageId, Role role, String delta, Long timestamp,
+                                 Object rawEvent,
+                                 String subagentRunId,
+                                 Map<String, Object> metadata) {
+        this(messageId, role, delta, timestamp, rawEvent, subagentRunId, metadata, null);
+    }
+
+    /** Retains the previous constructor for callers omitting metadata. */
+    public TextMessageChunkEvent(String messageId, Role role, String delta, Long timestamp,
+                                 Object rawEvent,
+                                 String subagentRunId) {
+        this(messageId, role, delta, timestamp, rawEvent, subagentRunId, null);
+    }
 
     /** Creates an event without subagent attribution using the original signature. */
     public TextMessageChunkEvent(String messageId, Role role, String delta, Long timestamp, Object rawEvent) {

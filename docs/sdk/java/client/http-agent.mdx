@@ -7,10 +7,12 @@ description: "Run a remote AG-UI agent over HTTP and Server-Sent Events (Java)"
 
 `com.agui.community.client.HttpAgent` is an `Agent` backed by a remote AG-UI endpoint. When a subscriber subscribes, it:
 
-1. Serializes the `RunAgentInput` to JSON.
+1. Checks the run input, removes activity messages and unknown fields, and declares `protocolVersion: "1.0"`.
 2. Sends a `POST` to the endpoint with `Content-Type: application/json` and `Accept: text/event-stream`.
-3. Reads the SSE response line by line and deserializes each `data:` payload into an `Event`.
-4. Publishes the events in order, then completes when the response ends.
+3. Decodes SSE frames, drops unknown event types and strips unknown fields and union variants. Open metadata and patch extensions are preserved.
+4. Expands text, reasoning and tool chunks, checks ordering and ownership, and publishes verified events.
+
+The Java client does not apply legacy version translations, emit protocol warnings or maintain a message or state store. Apply patches in your application if it owns state.
 
 ## Constructors
 
@@ -44,7 +46,43 @@ Agent agent = new HttpAgent(
 
 ## Runs and subscriptions
 
-`run(input)` itself sends nothing. Each `subscribe` call on the returned publisher starts a separate HTTP request, so if you subscribe twice the agent runs twice. Events are delivered through a `SubmissionPublisher`, which respects the subscriber's `request(n)` demand.
+`run(input)` itself sends nothing. Each `subscribe` call on the returned publisher starts a separate HTTP request, so if you subscribe twice the agent runs twice. The reader delivers events in order on the executor thread and waits for demand from `request(n)`. A single worker can run one subscription at a time. Request more events from `onNext` or another thread. Queuing the request behind the reader on the same single-thread executor would stall delivery.
+
+Calling `cancel()` stops delivery and closes the response body, including when the response arrives after cancellation. The subscriber receives no completion or error signal for cancellation. Closing the connection does not guarantee that a remote agent stops its work.
+
+## Before continuing a thread
+
+`HttpAgent` keeps no history between runs. Your application must check the next
+input **before** calling `run`. Keep the events delivered for the previous run
+in order through its `RunFinishedEvent`. Here `previousRun` is that list,
+`finished` is its last event and `next` is the proposed `RunAgentInput`.
+
+```java
+import com.agui.community.client.PendingToolCalls;
+import com.agui.community.client.ResumeCoverage;
+import com.agui.community.core.interrupt.InterruptOutcome;
+
+// In your continuation handler
+if (finished.outcome() instanceof InterruptOutcome interrupts) {
+    ResumeCoverage.require(interrupts, next.resume());
+}
+var pending = PendingToolCalls.from(previousRun);
+PendingToolCalls.requireAnswered(pending, next.messages());
+var publisher = agent.run(next);
+```
+
+- [Interrupts](/spec/1.0/basic/patterns/interrupt-resume#resuming) need one
+  `Resume` entry each. Use `ResumeStatus.CANCELLED` to abandon a decision.
+  An omitted entry leaves it uncovered. The helper rejects missing, repeated
+  and unknown IDs. Your application still checks expiry and answer validity.
+- [Frontend calls](/spec/1.0/events/tool-calls#frontend-tools) need a
+  `ToolMessage` each, keyed by `toolCallId`. A decline or failure also needs
+  an answer. `PendingToolCalls.from` uses a nonempty `pendingToolCallIds`
+  list. If it is absent or empty, the helper finds calls started without a
+  result, including on interrupted runs. A cancelled run waits for nothing.
+
+Both checks throw `IllegalArgumentException` if coverage is incomplete.
+Correct the input before subscribing to a new run.
 
 ## Errors
 
@@ -55,9 +93,19 @@ These failures are delivered to the subscriber's `onError`:
 | The endpoint returns HTTP status 400 or higher | `HttpAgentException` ("AG-UI endpoint returned HTTP 404") |
 | A connection failure or timeout | `IOException` / `HttpTimeoutException` |
 | An SSE payload that cannot be deserialized | `SerializationException` |
+| An invalid sequence, conflicting chunk or stream cut short before a terminal event | `HttpAgentException` |
 | The thread is interrupted | `InterruptedException` (the interrupt flag is restored) |
 
-A failure inside the agent is not reported this way. Once the server has started streaming, an agent failure arrives as a normal `RunErrorEvent` and the stream then completes, so handle `RunErrorEvent` in `onNext`.
+Handle a producer's `RunErrorEvent` in `onNext`. The same connection may carry a new run after the error. A `RunFinishedEvent` with `CancelledOutcome` reports cancellation. Use the terminal events to decide the run outcome. `onComplete` signals the end of the transport.
+
+### Optional nulls from 0.x producers
+
+An explicit `null` for a whole optional field can fail the Java run. This
+includes `rawEvent`, `subagentRunId` where optional, `RUN_STARTED.parentRunId`,
+`RUN_STARTED.input`, `RUN_FINISHED.result`, `RUN_FINISHED.outcome.pendingToolCallIds`
+and `TOOL_CALL_RESULT.role`. The TypeScript client tolerates these legacy nulls
+and warns. Java delivers an error to `onError`. Producers must omit these fields
+when absent. A null value inside an open metadata object remains valid.
 
 ## Authentication and headers
 
@@ -69,4 +117,4 @@ A failure inside the agent is not reported this way. Once the server has started
 
 ## SSE parsing
 
-The internal parser follows the SSE format. It joins multi-line `data:` fields with `\n`, ignores comment lines (`:`), and ignores the `event`, `id` and `retry` fields. If the stream ends without a final blank line, it still dispatches the last pending event.
+The internal parser follows the SSE format. It joins multi-line `data:` fields with `\n`, ignores comment lines (`:`), and ignores the `event`, `id` and `retry` fields. Only a blank line dispatches an event. At EOF the parser discards any incomplete frame. If that frame contained the only terminal event for the current run, the subscriber receives the earlier events followed by a truncation error.

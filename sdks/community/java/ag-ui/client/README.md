@@ -15,6 +15,20 @@ agnostic to the concrete JSON library you use.
 | [`SseEventParser`](src/main/java/com/agui/community/client/SseEventParser.java) | Parses a Server-Sent Events byte/line stream into AG-UI events. |
 | [`HttpAgentException`](src/main/java/com/agui/community/client/HttpAgentException.java) | Raised (via `onError`) when a request fails or returns an error status. |
 
+## Protocol 1.0
+
+`HttpAgent` checks outgoing requests, strips activity messages and declares
+the client version. Incoming events pass through strict field checks, chunk
+expansion and ordering checks. Unknown types are dropped. Open metadata and
+JSON Patch fields survive. Malformed known fields and truncation fail the
+subscription. Handle producer `RunErrorEvent` and `CancelledOutcome` in
+`onNext`. A connection may carry another run after a terminal event.
+
+Run `mvn -B verify` from the SDK root to replay the shared 1.0 SSE streams.
+The tests use the Spring Jackson adapter at test scope. To check a different
+serializer, subclass `SerializerContractTest` and override `serializer()`.
+Applications own message history, state reduction and any legacy translation.
+
 ## Usage
 
 ```java
@@ -67,7 +81,7 @@ Agent agent = new HttpAgent(
 <dependency>
     <groupId>com.ag-ui.community</groupId>
     <artifactId>java-client</artifactId>
-    <version>0.2.0</version>
+    <version>${ag-ui.version}</version>
 </dependency>
 ```
 

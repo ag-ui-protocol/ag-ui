@@ -47,6 +47,6 @@ class ToolTest {
         ToolParameters params = new ToolParameters(Map.of(), List.of());
         assertThrows(NullPointerException.class, () -> new Tool(null, "desc", params));
         assertThrows(NullPointerException.class, () -> new Tool("name", null, params));
-        assertThrows(NullPointerException.class, () -> new Tool("name", "desc", null));
+        org.junit.jupiter.api.Assertions.assertNull(new Tool("name", "desc", null).parameters());
     }
 }

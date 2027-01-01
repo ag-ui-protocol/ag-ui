@@ -17,29 +17,41 @@ import java.util.Objects;
  *                       {@code null} (optional)
  * @param messages       the conversation messages; never {@code null}
  *                       (copied to an unmodifiable list)
- * @param tools          the tools available to the agent; never {@code null}
+ * @param tools          the tools available to the agent; optional
  *                       (copied to an unmodifiable list)
- * @param context        additional context entries; never {@code null}
+ * @param context        additional context entries; optional
  *                       (copied to an unmodifiable list)
  * @param forwardedProps free-form properties forwarded to the agent, or
  *                       {@code null} (optional)
  * @param resume         responses to interrupts raised by the previous run,
- *                       resuming a human-in-the-loop pause; never {@code null}
+ *                       resuming a human-in-the-loop pause; optional
  *                       (copied to an unmodifiable list)
+ * @param protocolVersion client protocol version, if declared
+ * @param parentRunId prior run for a branch, if present
  * @see <a href="https://docs.ag-ui.com/concepts/agents">AG-UI Agents</a>
  * @see <a href="https://docs.ag-ui.com/concepts/interrupts">AG-UI Interrupts</a>
  */
 public record RunAgentInput(String threadId, String runId, Object state, List<Message> messages,
                             List<Tool> tools, List<Context> context, Object forwardedProps,
-                            List<Resume> resume) {
+                            List<Resume> resume,
+                            String protocolVersion, String parentRunId) {
+
+    /** Retains the previous constructor for callers omitting version and parent run. */
+    public RunAgentInput(String threadId, String runId, Object state, List<Message> messages,
+                         List<Tool> tools, List<Context> context, Object forwardedProps,
+                         List<Resume> resume) {
+        this(threadId, runId, state, messages,
+                tools == null ? List.of() : tools, context == null ? List.of() : context,
+                forwardedProps, resume == null ? List.of() : resume, null, null);
+    }
 
     public RunAgentInput {
         Objects.requireNonNull(threadId, "threadId must not be null");
         Objects.requireNonNull(runId, "runId must not be null");
         messages = Objects.isNull(messages) ? List.of() : List.copyOf(messages);
-        tools = Objects.isNull(tools) ? List.of() : List.copyOf(tools);
-        context = Objects.isNull(context) ? List.of() : List.copyOf(context);
-        resume = Objects.isNull(resume) ? List.of() : List.copyOf(resume);
+        tools = tools == null ? null : List.copyOf(tools);
+        context = context == null ? null : List.copyOf(context);
+        resume = resume == null ? null : List.copyOf(resume);
     }
 
     /**

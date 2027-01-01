@@ -13,6 +13,12 @@ today and another protocol (such as WebSocket) later by swapping the encoder. A
 single JDK-based SSE adapter is included so you can run a real endpoint with no
 third-party dependencies.
 
+## Producing 1.0 events
+
+Set `RunStartedEvent.protocolVersion` to `Protocol.PROTOCOL_VERSION` for a new
+run. Forwarders preserve the upstream declaration. Use a strict serializer
+that checks incoming run inputs and preserves required JSON null values.
+
 ## What's inside
 
 ### Transport-neutral core (`com.agui.community.server`)
@@ -103,7 +109,7 @@ AgentRunHandler handler = new AgentRunHandler(agent, serializer, encoder);
 <dependency>
     <groupId>com.ag-ui.community</groupId>
     <artifactId>java-server</artifactId>
-    <version>0.2.0</version>
+    <version>${ag-ui.version}</version>
 </dependency>
 ```
 

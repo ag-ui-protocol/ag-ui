@@ -2,6 +2,7 @@ package com.agui.community.core.event;
 
 import com.agui.community.core.interrupt.RunOutcome;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -9,7 +10,7 @@ import java.util.Objects;
  *
  * @param threadId  the conversation thread id (required)
  * @param runId     the agent run id (required)
- * @param outcome   the run outcome ({@code success} or {@code interrupt}), or
+ * @param outcome   the run outcome ({@code success}, {@code cancelled} or {@code interrupt}), or
  *                  {@code null} for a normal completion (optional)
  * @param result    a free-form completion payload, or {@code null} (optional)
  * @param usage     token usage for this run, including subagents, or {@code null}
@@ -18,11 +19,19 @@ import java.util.Objects;
  *                  {@code null} (optional)
  * @param rawEvent  the original event this was transformed from, or
  *                  {@code null} (optional)
+ * @param metadata open application metadata, or null when omitted
  * @see <a href="https://docs.ag-ui.com/concepts/events">AG-UI Events</a>
  * @see <a href="https://docs.ag-ui.com/concepts/interrupts">AG-UI Interrupts</a>
  */
 public record RunFinishedEvent(String threadId, String runId, RunOutcome outcome, Object result,
-                               List<TokenUsage> usage, Long timestamp, Object rawEvent) implements Event {
+                               List<TokenUsage> usage, Long timestamp, Object rawEvent,
+                               Map<String, Object> metadata) implements Event {
+
+    /** Retains the previous constructor for callers omitting metadata. */
+    public RunFinishedEvent(String threadId, String runId, RunOutcome outcome, Object result,
+                            List<TokenUsage> usage, Long timestamp, Object rawEvent) {
+        this(threadId, runId, outcome, result, usage, timestamp, rawEvent, null);
+    }
 
     public RunFinishedEvent {
         Objects.requireNonNull(threadId, "threadId must not be null");

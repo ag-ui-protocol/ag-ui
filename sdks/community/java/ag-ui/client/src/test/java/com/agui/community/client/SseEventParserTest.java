@@ -65,14 +65,19 @@ class SseEventParserTest {
     }
 
     @Test
-    void flushEmitsPendingEventWithoutTrailingBlankLine() {
+    void eofDiscardsEventWithoutTrailingBlankLine() {
         assertTrue(parser.feed("data: dangling").isEmpty());
-        assertEquals(Optional.of("dangling"), parser.flush());
+        // 1.0 basic/transports/http-sse adopts SSE dispatch only on an empty line.
+        parser.endOfStream();
+        assertTrue(parser.feed("").isEmpty());
     }
 
     @Test
-    void flushWithoutPendingDataEmitsNothing() {
-        assertTrue(parser.flush().isEmpty());
+    void eofAfterDispatchLeavesNoPendingEvent() {
+        parser.feed("data: first");
+        assertEquals(Optional.of("first"), parser.feed(""));
+        parser.endOfStream();
+        assertTrue(parser.feed("").isEmpty());
     }
 
     @Test

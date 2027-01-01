@@ -11,6 +11,7 @@ All events live in `com.agui.community.core.event`. `Event` is a sealed interfac
 |----------|------|-------------|
 | `type()` | `EventType` | The discriminator, for example `EventType.RUN_STARTED`. `type().value()` returns the wire string. |
 | `timestamp()` | `Long` | Creation time in epoch milliseconds, or `null` |
+| `metadata()` | `Map<String, Object>` | Optional open object. The `ag-ui` key is reserved. |
 | `rawEvent()` | `Object` | The original upstream event, or `null` |
 
 Each record has a short constructor that leaves out `timestamp` and `rawEvent`, and usually other optional fields too. Use the canonical constructor when you need them.
@@ -42,22 +43,24 @@ Pattern matching for `switch` requires Java 21. On Java 17, use `instanceof` pat
 
 | Record | Fields | Short constructor |
 |--------|--------|-------------------|
-| `RunStartedEvent` | `threadId`, `runId`, `parentRunId`, `input` | `(threadId, runId)` |
-| `RunFinishedEvent` | `threadId`, `runId`, `outcome`, `result` | `(threadId, runId)` |
-| `RunErrorEvent` | `message`, `code` | `(message)` |
+| `RunStartedEvent` | `threadId`, `runId`, `parentRunId`, `input`, `protocolVersion` | `(threadId, runId)` |
+| `RunFinishedEvent` | `threadId`, `runId`, `outcome`, `result`, `usage` | `(threadId, runId)` |
+| `RunErrorEvent` | `message`, `code`, `usage` | `(message)` |
 | `StepStartedEvent` | `stepName` | `(stepName)` |
 | `StepFinishedEvent` | `stepName` | `(stepName)` |
 
-`RunFinishedEvent.outcome` is a `RunOutcome` (`SuccessOutcome` or `InterruptOutcome`). See [Interrupts](/sdk/java/core/types#interrupts).
+`RunFinishedEvent.outcome` is a `RunOutcome` (`SuccessOutcome`, `CancelledOutcome` or `InterruptOutcome`). See [Interrupts](/sdk/java/core/types#interrupts).
+
+`SubagentStartedEvent`, `SubagentFinishedEvent` and `SubagentErrorEvent` describe one invocation identified by `subagentRunId`. Attributable events carry the same ID. A suspended subagent can supply `interruptIds`. Only the run terminal reports token usage.
 
 ## Text message events
 
 | Record | Fields | Short constructor |
 |--------|--------|-------------------|
-| `TextMessageStartEvent` | `messageId`, `role` | `(messageId, role)` |
+| `TextMessageStartEvent` | `messageId`, `role`, `name` | `(messageId, role)` |
 | `TextMessageContentEvent` | `messageId`, `delta` | `(messageId, delta)` |
 | `TextMessageEndEvent` | `messageId` | `(messageId)` |
-| `TextMessageChunkEvent` | `messageId`, `role`, `delta` (all optional) | `(messageId, role, delta)` |
+| `TextMessageChunkEvent` | `messageId`, `role`, `name`, `delta` (all optional) | `(messageId, role, delta)` |
 
 ```java
 String id = UUID.randomUUID().toString();
@@ -104,7 +107,7 @@ publisher.submit(new TextMessageEndEvent(id));
 `StateDeltaEvent` carries an [RFC 6902](https://datatracker.ietf.org/doc/html/rfc6902) JSON Patch:
 
 ```java
-public record JsonPatchOperation(String op, String path, String from, Object value)
+public record JsonPatchOperation(String op, String path, String from, Object value, Map<String, Object> extensions)
 
 publisher.submit(new StateDeltaEvent(List.of(
         new JsonPatchOperation("replace", "/counter", 43),
@@ -124,11 +127,10 @@ publisher.submit(new StateDeltaEvent(List.of(
 |--------|--------|-------------------|
 | `RawEvent` | `event`, `source` | `(event)` |
 | `CustomEvent` | `name`, `value` | `(name, value)` |
-| `MetaEvent` | `metaType`, `payload` | `(metaType, payload)` |
 
 ## EventType
 
-`EventType` lists every type: `RUN_STARTED`, `RUN_FINISHED`, `RUN_ERROR`, `STEP_STARTED`, `STEP_FINISHED`, `TEXT_MESSAGE_START`, `TEXT_MESSAGE_CONTENT`, `TEXT_MESSAGE_END`, `TEXT_MESSAGE_CHUNK`, `TOOL_CALL_START`, `TOOL_CALL_ARGS`, `TOOL_CALL_END`, `TOOL_CALL_CHUNK`, `TOOL_CALL_RESULT`, `REASONING_START`, `REASONING_END`, `REASONING_MESSAGE_START`, `REASONING_MESSAGE_CONTENT`, `REASONING_MESSAGE_END`, `REASONING_MESSAGE_CHUNK`, `REASONING_ENCRYPTED_VALUE`, `STATE_SNAPSHOT`, `STATE_DELTA`, `MESSAGES_SNAPSHOT`, `ACTIVITY_SNAPSHOT`, `ACTIVITY_DELTA`, `RAW`, `CUSTOM` and `META_EVENT`.
+`EventType` lists every type: `RUN_STARTED`, `RUN_FINISHED`, `RUN_ERROR`, `STEP_STARTED`, `STEP_FINISHED`, `TEXT_MESSAGE_START`, `TEXT_MESSAGE_CONTENT`, `TEXT_MESSAGE_END`, `TEXT_MESSAGE_CHUNK`, `TOOL_CALL_START`, `TOOL_CALL_ARGS`, `TOOL_CALL_END`, `TOOL_CALL_CHUNK`, `TOOL_CALL_RESULT`, `REASONING_START`, `REASONING_END`, `REASONING_MESSAGE_START`, `REASONING_MESSAGE_CONTENT`, `REASONING_MESSAGE_END`, `REASONING_MESSAGE_CHUNK`, `REASONING_ENCRYPTED_VALUE`, `STATE_SNAPSHOT`, `STATE_DELTA`, `MESSAGES_SNAPSHOT`, `ACTIVITY_SNAPSHOT`, `ACTIVITY_DELTA`, `RAW`, `CUSTOM`, `SUBAGENT_STARTED`, `SUBAGENT_FINISHED` and `SUBAGENT_ERROR`.
 
 The wire value of each constant is its name. `EventType.fromValue("RUN_STARTED")` converts a wire value back to the constant.
 

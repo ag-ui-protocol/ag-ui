@@ -18,6 +18,13 @@ Each server module adds its own transport-specific controller and auto-configura
 on top of this. You normally depend on one of the server modules (or its starter)
 rather than on `spring-server-core` directly.
 
+## Wire contract
+
+`JacksonSerializer` rejects scalar coercion, checks incoming run inputs and
+supports multipart content, cancelled outcomes and subagent events. It keeps
+null values in open JSON objects and omits absent optional record fields.
+The tests replay the same SSE streams as `java-client` against this adapter.
+
 ## Dependency
 
 ```xml

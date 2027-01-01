@@ -4,8 +4,8 @@ description: "What changes for an application or integration moving to AG-UI 1.0
 ---
 
 AG-UI 1.0 is the first release with a specification behind it: the
-[schema](/spec/1.0/schema) is the single source of truth, every SDK's
-protocol types are generated from it, and the behavioural rules that used to
+[schema](/spec/1.0/schema) defines the protocol types. SDKs use it to generate or check their models.
+The behavioural rules that used to
 live only in the TypeScript client are [written down](/spec/1.0). Most of
 what changed is additive. This page is the part that is not — what you have to
 touch, per SDK, and what keeps working on its own.
@@ -98,7 +98,7 @@ different version declares the version it emits.
 
 ## TypeScript
 
-The TypeScript SDK takes the most change of the three, because it is where the
+The TypeScript SDK changes the most, because it is where the
 protocol's behaviour was previously defined.
 
 ### Omit whole optional null fields
@@ -390,7 +390,7 @@ is a model.
 
 ## .NET
 
-The .NET SDK jumps furthest, because it was the last still hand-writing its
+The .NET SDK jumps furthest, because it previously hand-wrote its
 protocol types and because it gains a feature the other two already had.
 
 ### Generated models replace ~60 hand-written classes
@@ -464,6 +464,82 @@ and a result of a type the context does not register throws
 previously been present only by accident.
 
 ---
+
+## Java
+
+These changes are in the community SDK source tree. Build the Java and Spring
+modules together until matching releases are available. The Maven artifact
+version and the wire version are independent.
+
+### Updating records and content
+
+Existing constructors still work for retained types. Recompile consumers and
+update record patterns, equality checks and exhaustive switches. Handle
+`ActivityMessage` and `CancelledOutcome`. Replace `MetaEvent` with `CustomEvent`
+for application events or use `metadata` to annotate another event. Reserve
+the `ag-ui` metadata key for the protocol.
+
+`Message.content()` now returns `Object`. For `UserMessage`, `ToolMessage` and
+`ToolCallResultEvent`, the accessor returns `Content`. String constructors
+still produce a `Content.Text`. Use `parts()` for a uniform view of strings
+and arrays, and retain the original content when replaying history.
+
+```java
+if (message instanceof UserMessage user) {
+    for (ContentPart part : user.content().parts()) {
+        if (part instanceof TextPart text) System.out.println(text.text());
+        // Route media parts to a provider that supports their source.
+    }
+}
+```
+
+`Tool.parameters()` returns an opaque JSON value. You can still construct a
+tool with `ToolParameters`. Test for missing optional lists before iterating
+over deserialized tools, context, resume entries or assistant tool calls.
+Preserve `encryptedValue` unchanged on messages and tool calls.
+
+### Running and consuming agents
+
+Declare `Protocol.PROTOCOL_VERSION` when originating a `RunStartedEvent`.
+Keep the original value when relaying another producer's event. `HttpAgent`
+declares its own version on requests and removes display-only activities.
+
+Your application must [check the next input](/sdk/java/client/http-agent#before-continuing-a-thread)
+before calling `run`. Save the previous run's events through its
+`RunFinishedEvent` and use the helpers in `com.agui.community.client`.
+
+```java
+if (finished.outcome() instanceof InterruptOutcome interrupts) {
+    ResumeCoverage.require(interrupts, next.resume());
+}
+var pending = PendingToolCalls.from(previousRun);
+PendingToolCalls.requireAnswered(pending, next.messages());
+var publisher = agent.run(next);
+```
+
+Answer each interrupt or explicitly abandon it with `ResumeStatus.CANCELLED`.
+For each unanswered frontend call include a `ToolMessage` in the next input.
+An absent or empty `SuccessOutcome.pendingToolCallIds()` means you must
+derive pending calls from the stream, which `PendingToolCalls.from` does.
+A cancelled run waits for nothing.
+Spring AI reserves interrupts for backend interrupt tools. The deprecated
+`emitInterruptOutcome` flag no longer turns frontend calls into interrupts.
+
+Custom serializers must implement strict tree binding. See
+[Serialization](/sdk/java/core/overview#serialization). Handle producer errors
+in `onNext` and rejected or truncated streams in `onError`. The client now
+expands chunk events before delivery. Remove any duplicate expansion in your
+subscriber.
+
+### Omit optional fields with no value
+
+A 0.x producer can work with the TypeScript client and still fail a Java run.
+TypeScript tolerates [certain explicit nulls](#omit-whole-optional-null-fields)
+by dropping the field and warning. Java rejects them. Omit absent `rawEvent`,
+optional `subagentRunId`, `RUN_STARTED.parentRunId`, `RUN_STARTED.input`,
+`RUN_FINISHED.result`, `RUN_FINISHED.outcome.pendingToolCallIds` and
+`TOOL_CALL_RESULT.role` instead of serializing them as `null`. Keep meaningful
+nulls inside metadata objects.
 
 ## Where to look next
 

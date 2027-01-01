@@ -4,17 +4,23 @@ import com.agui.community.core.agent.Agent;
 import com.agui.community.core.agent.RunAgentInput;
 import com.agui.community.core.event.Event;
 import com.agui.community.core.serialization.Serializer;
+import com.agui.community.core.serialization.WireChecks;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Flow;
-import java.util.concurrent.SubmissionPublisher;
-import java.util.stream.Stream;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * An {@link Agent} that runs against a remote AG-UI endpoint over HTTP. It
@@ -72,8 +78,9 @@ public final class HttpAgent implements Agent {
      * @param serializer     the serializer used to encode the input and decode
      *                       events
      * @param httpClient     the HTTP client to use
-     * @param executor       the executor on which the (blocking) response stream
-     *                       is consumed and events are published
+     * @param executor       runs one blocking task per subscription. The reader delivers
+     *                       events directly and waits for demand. One thread suffices
+     *                       for one run. Concurrent runs need separate workers.
      * @param requestTimeout the per-request timeout
      */
     public HttpAgent(URI endpoint, Serializer serializer, HttpClient httpClient, Executor executor,
@@ -89,48 +96,163 @@ public final class HttpAgent implements Agent {
     public Flow.Publisher<Event> run(RunAgentInput input) {
         Objects.requireNonNull(input, "input must not be null");
         return subscriber -> {
-            SubmissionPublisher<Event> publisher = new SubmissionPublisher<>(executor, Flow.defaultBufferSize());
-            publisher.subscribe(subscriber);
-            executor.execute(() -> stream(input, publisher));
+            var subscription = new RunSubscription(Objects.requireNonNull(subscriber));
+            subscriber.onSubscribe(subscription);
+            try {
+                executor.execute(() -> stream(input, subscription));
+            } catch (RejectedExecutionException rejected) {
+                subscription.finish(rejected);
+            }
         };
     }
 
-    private void stream(RunAgentInput input, SubmissionPublisher<Event> publisher) {
-        try {
-            HttpRequest request = HttpRequest.newBuilder(endpoint)
-                    .timeout(requestTimeout)
-                    .header("Content-Type", "application/json")
-                    .header("Accept", "text/event-stream")
-                    .POST(HttpRequest.BodyPublishers.ofString(serializer.serialize(input)))
-                    .build();
+    // One reader owns delivery. It never queues work behind itself, and an error
+    // cannot overtake an already verified event waiting for demand.
+    private final class RunSubscription implements Flow.Subscription {
+        private final Flow.Subscriber<? super Event> subscriber;
+        private long demand;
+        private boolean cancelled;
+        private boolean finished;
+        private IllegalArgumentException invalidDemand;
+        private InputStream body;
 
-            HttpResponse<Stream<String>> response =
-                    httpClient.send(request, HttpResponse.BodyHandlers.ofLines());
+        RunSubscription(Flow.Subscriber<? super Event> subscriber) {
+            this.subscriber = subscriber;
+        }
 
-            if (response.statusCode() >= 400) {
-                publisher.closeExceptionally(new HttpAgentException(
-                        "AG-UI endpoint returned HTTP " + response.statusCode()));
+        @Override
+        public void request(long n) {
+            if (n <= 0) {
+                stop(new IllegalArgumentException("Demand must be positive"));
                 return;
             }
-
-            SseEventParser parser = new SseEventParser();
-            try (Stream<String> lines = response.body()) {
-                lines.forEach(line ->
-                        parser.feed(line).ifPresent(data -> publisher.submit(decode(data))));
+            synchronized (this) {
+                if (stopped()) return;
+                demand = n >= Long.MAX_VALUE - demand ? Long.MAX_VALUE : demand + n;
+                notifyAll();
             }
-            parser.flush().ifPresent(data -> publisher.submit(decode(data)));
-            publisher.close();
-        } catch (InterruptedException e) {
-            // Restore the interrupt status before surfacing the failure, so callers
-            // up the stack can still observe that this thread was interrupted.
-            Thread.currentThread().interrupt();
-            publisher.closeExceptionally(e);
-        } catch (Exception e) {
-            publisher.closeExceptionally(e);
+        }
+
+        @Override
+        public void cancel() {
+            stop(null);
+        }
+
+        private void stop(IllegalArgumentException error) {
+            InputStream response;
+            synchronized (this) {
+                if (finished || cancelled) return;
+                if (error == null) cancelled = true;
+                else if (invalidDemand == null) invalidDemand = error;
+                response = body;
+                notifyAll();
+            }
+            // Close the underlying stream directly to unblock a concurrent readLine().
+            if (response != null) {
+                try {
+                    response.close();
+                } catch (IOException ignored) {
+                    // Cancellation has no terminal signal. Invalid demand takes precedence.
+                }
+            }
+        }
+
+        synchronized boolean stopped() {
+            return cancelled || finished || invalidDemand != null;
+        }
+
+        synchronized boolean attach(InputStream response) {
+            if (stopped()) return false;
+            body = response;
+            return true;
+        }
+
+        void deliver(Map<String, Object> frame) {
+            synchronized (this) {
+                while (demand == 0 && !stopped()) {
+                    try {
+                        wait();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new HttpAgentException("Interrupted waiting for demand", e);
+                    }
+                }
+                if (stopped()) return;
+                if (demand != Long.MAX_VALUE) demand--;
+            }
+            Event event = serializer.bind(frame, Event.class);
+            if (stopped()) return;
+            try {
+                subscriber.onNext(event);
+            } catch (RuntimeException failure) {
+                cancel();
+                throw failure;
+            }
+        }
+
+        void finish(Throwable failure) {
+            synchronized (this) {
+                body = null;
+                if (finished || cancelled) return;
+                finished = true;
+                if (invalidDemand != null) failure = invalidDemand;
+            }
+            if (failure == null) subscriber.onComplete();
+            else subscriber.onError(failure);
         }
     }
 
-    private Event decode(String data) {
-        return serializer.deserialize(data, Event.class);
+    private void stream(RunAgentInput input, RunSubscription subscription) {
+        try {
+            if (!subscription.stopped()) readResponse(input, subscription);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            subscription.finish(e);
+            return;
+        } catch (Exception e) {
+            subscription.finish(e);
+            return;
+        }
+        subscription.finish(null);
+    }
+
+    private void readResponse(RunAgentInput input, RunSubscription subscription)
+            throws IOException, InterruptedException {
+        var outgoing = WireChecks.outgoing(serializer.parseTree(serializer.serialize(input)));
+        HttpRequest request = HttpRequest.newBuilder(endpoint)
+                .timeout(requestTimeout)
+                .header("Content-Type", "application/json")
+                .header("Accept", "text/event-stream")
+                .POST(HttpRequest.BodyPublishers.ofString(serializer.serialize(outgoing)))
+                .build();
+
+        var response = httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        try (var body = response.body()) {
+            // Cancellation can race send(), before a response exists to close.
+            if (!subscription.attach(body)) return;
+            if (response.statusCode() >= 400) {
+                throw new HttpAgentException("AG-UI endpoint returned HTTP " + response.statusCode());
+            }
+
+            RunVerifier verifier = new RunVerifier();
+            ChunkExpander chunks = new ChunkExpander(verifier, frame -> {
+                verifier.accept(frame);
+                subscription.deliver(frame);
+            });
+            SseEventParser parser = new SseEventParser();
+            var reader = new BufferedReader(new InputStreamReader(body, StandardCharsets.UTF_8));
+            String line;
+            while (!subscription.stopped() && (line = reader.readLine()) != null) {
+                parser.feed(line).ifPresent(data -> decode(data, chunks));
+            }
+            if (subscription.stopped()) return;
+            parser.endOfStream();
+            verifier.endOfStream();
+        }
+    }
+
+    private void decode(String data, ChunkExpander chunks) {
+        var checked = WireChecks.event(serializer.parseTree(data));
+        if (checked != null) chunks.accept(checked);
     }
 }

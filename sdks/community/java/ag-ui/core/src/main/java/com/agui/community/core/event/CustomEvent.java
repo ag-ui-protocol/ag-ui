@@ -1,5 +1,6 @@
 package com.agui.community.core.event;
 
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -13,15 +14,22 @@ import java.util.Objects;
  *                  {@code null} (optional)
  * @param subagentRunId the producing subagent invocation, or {@code null} for
  *                       output from the parent agent (optional)
+ * @param metadata open application metadata, or null when omitted
  * @see <a href="https://docs.ag-ui.com/concepts/events">AG-UI Events</a>
  */
 public record CustomEvent(String name, Object value, Long timestamp, Object rawEvent,
-                          String subagentRunId)
+                          String subagentRunId,
+                          Map<String, Object> metadata)
         implements Event {
+
+    /** Retains the previous constructor for callers omitting metadata. */
+    public CustomEvent(String name, Object value, Long timestamp, Object rawEvent,
+                       String subagentRunId) {
+        this(name, value, timestamp, rawEvent, subagentRunId, null);
+    }
 
     public CustomEvent {
         Objects.requireNonNull(name, "name must not be null");
-        Objects.requireNonNull(value, "value must not be null");
     }
 
     /** Creates an event without subagent attribution using the original signature. */

@@ -24,7 +24,10 @@ public enum Role {
     TOOL("tool"),
 
     /** A reasoning (chain-of-thought) message produced by the assistant. */
-    REASONING("reasoning");
+    REASONING("reasoning"),
+
+    /** Display-only activity. */
+    ACTIVITY("activity");
 
     private final String value;
 

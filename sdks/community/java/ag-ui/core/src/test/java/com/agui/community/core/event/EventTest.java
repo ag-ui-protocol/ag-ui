@@ -43,8 +43,8 @@ class EventTest {
     }
 
     @Test
-    void textMessageContentRejectsEmptyDelta() {
-        assertThrows(IllegalArgumentException.class, () -> new TextMessageContentEvent("m1", ""));
+    void textMessageContentAllowsEmptyDelta() {
+        assertEquals("", new TextMessageContentEvent("m1", "").delta());
     }
 
     @Test

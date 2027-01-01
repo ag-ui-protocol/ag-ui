@@ -1,5 +1,6 @@
 package com.agui.community.core.event;
 
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -16,11 +17,20 @@ import java.util.Objects;
  *                       {@code null} (optional)
  * @param subagentRunId the producing subagent invocation, or {@code null} for
  *                       output from the parent agent (optional)
+ * @param metadata open application metadata, or null when omitted
  * @see <a href="https://docs.ag-ui.com/concepts/events">AG-UI Events</a>
  */
 public record ReasoningEncryptedValueEvent(String subtype, String entityId, String encryptedValue,
                                            Long timestamp, Object rawEvent,
-                                           String subagentRunId) implements Event {
+                                           String subagentRunId,
+                                           Map<String, Object> metadata) implements Event {
+
+    /** Retains the previous constructor for callers omitting metadata. */
+    public ReasoningEncryptedValueEvent(String subtype, String entityId, String encryptedValue,
+                                        Long timestamp, Object rawEvent,
+                                        String subagentRunId) {
+        this(subtype, entityId, encryptedValue, timestamp, rawEvent, subagentRunId, null);
+    }
 
     public ReasoningEncryptedValueEvent {
         Objects.requireNonNull(subtype, "subtype must not be null");
@@ -30,7 +40,7 @@ public record ReasoningEncryptedValueEvent(String subtype, String entityId, Stri
 
     /** Creates an event without subagent attribution using the original signature. */
     public ReasoningEncryptedValueEvent(String subtype, String entityId, String encryptedValue, Long timestamp,
-            Object rawEvent) {
+                                        Object rawEvent) {
         this(subtype, entityId, encryptedValue, timestamp, rawEvent, null);
     }
 

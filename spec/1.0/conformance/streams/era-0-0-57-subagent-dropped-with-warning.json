@@ -62,6 +62,19 @@
     ]
   },
   "expectOverrides": {
+    "java": {
+      "intentional": "Java speaks 1.0 without peer pinning or legacy translation. Retired event and content types are dropped.",
+      "eventTypes": [
+        "RUN_STARTED",
+        "SUBAGENT_STARTED",
+        "TEXT_MESSAGE_START",
+        "TEXT_MESSAGE_CONTENT",
+        "TEXT_MESSAGE_END",
+        "SUBAGENT_FINISHED",
+        "RUN_FINISHED"
+      ],
+      "eventTypesAbsent": []
+    },
     "dotnet": {
       "intentional": "the .NET client has no era shims, so nothing drops the subagent lifecycle events or warns about the loss: they are delivered to application code, which this list pins positively \u2014 lifting the base prohibition alone would have asserted nothing, and a silent .NET drop would have looked identical to the pass-through this override describes",
       "warnings": [],
