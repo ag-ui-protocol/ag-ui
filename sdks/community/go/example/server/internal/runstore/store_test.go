@@ -1,21 +1,56 @@
 package runstore
 
 import (
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
 
+	aguitypes "github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
 	"github.com/cloudwego/eino/schema"
 )
 
 func testSaved(content string) *Saved {
 	return &Saved{
-		Messages: []*schema.Message{schema.UserMessage(content)},
+		Messages:     []*schema.Message{schema.UserMessage(content)},
+		WireMessages: []aguitypes.Message{{ID: "wire-1", Role: aguitypes.RoleUser, Content: content}},
 		Pending: []schema.ToolCall{{
 			ID:       "c1",
 			Function: schema.FunctionCall{Name: "file_read", Arguments: `{}`},
 		}},
 		State: map[string]any{"status": "awaiting_approval"},
+	}
+}
+
+func TestWireMessagesHaveIndependentSaveAndLoadOwnership(t *testing.T) {
+	s := New()
+	saved := testSaved("hi")
+	source := &aguitypes.InputContentSource{Type: "data", Value: "original"}
+	metadata := map[string]any{"nested": []any{map[string]any{"value": "original"}}}
+	saved.WireMessages[0].Content = []aguitypes.InputContent{{Type: "image", Source: source, Metadata: metadata}}
+	s.Save("k", saved)
+	saved.WireMessages[0].ID = "caller-mutated"
+	source.Value = "caller-mutated"
+	metadata["nested"].([]any)[0].(map[string]any)["value"] = "caller-mutated"
+
+	first, _ := s.Load("k")
+	if first.WireMessages[0].ID != "wire-1" {
+		t.Fatalf("save aliased caller wire transcript: %q", first.WireMessages[0].ID)
+	}
+	firstPart := first.WireMessages[0].Content.([]aguitypes.InputContent)[0]
+	if firstPart.Source.Value != "original" || firstPart.Metadata.(map[string]any)["nested"].([]any)[0].(map[string]any)["value"] != "original" {
+		t.Fatalf("save aliased nested wire content: %#v", firstPart)
+	}
+	first.WireMessages[0].ID = "load-mutated"
+	firstPart.Source.Value = "load-mutated"
+	firstPart.Metadata.(map[string]any)["nested"].([]any)[0].(map[string]any)["value"] = "load-mutated"
+	second, _ := s.Load("k")
+	if second.WireMessages[0].ID != "wire-1" {
+		t.Fatalf("load exposed stored wire transcript: %q", second.WireMessages[0].ID)
+	}
+	secondPart := second.WireMessages[0].Content.([]aguitypes.InputContent)[0]
+	if secondPart.Source.Value != "original" || secondPart.Metadata.(map[string]any)["nested"].([]any)[0].(map[string]any)["value"] != "original" {
+		t.Fatalf("load exposed nested stored content: %#v", secondPart)
 	}
 }
 
@@ -155,4 +190,99 @@ func TestConcurrentAccess(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestPausedWireMetadataHasIndependentSaveAndLoadOwnership(t *testing.T) {
+	s := New()
+	saved := testSaved("hi")
+	newMetadata := func() aguitypes.Metadata {
+		return aguitypes.Metadata{"items": []any{map[string]any{"nested": aguitypes.Metadata{"value": "original", "null": nil}}}}
+	}
+	saved.WireMessages[0].Metadata = newMetadata()
+	saved.WireMessages = append(saved.WireMessages, aguitypes.Message{
+		ID: "owner", Role: aguitypes.RoleAssistant,
+		ToolCalls: []aguitypes.ToolCall{{ID: "c1", Metadata: newMetadata()}},
+	})
+	nested := func(m aguitypes.Metadata) aguitypes.Metadata {
+		return m["items"].([]any)[0].(map[string]any)["nested"].(aguitypes.Metadata)
+	}
+	mutate := func(wire []aguitypes.Message) {
+		for _, m := range []aguitypes.Metadata{wire[0].Metadata, wire[1].ToolCalls[0].Metadata} {
+			m["extra"] = true
+			nested(m)["value"] = "changed"
+			delete(nested(m), "null")
+		}
+	}
+	check := func(wire []aguitypes.Message, step string) {
+		t.Helper()
+		for i, m := range []aguitypes.Metadata{wire[0].Metadata, wire[1].ToolCalls[0].Metadata} {
+			value := nested(m)
+			null, hasNull := value["null"]
+			if len(m) != 1 || value["value"] != "original" || !hasNull || null != nil {
+				t.Errorf("%s metadata %d leaked a mutation: %#v", step, i, m)
+			}
+		}
+	}
+	s.Save("k", saved)
+	mutate(saved.WireMessages)
+	first, ok := s.Load("k")
+	if !ok {
+		t.Fatal("missing paused run")
+	}
+	check(first.WireMessages, "save")
+	mutate(first.WireMessages)
+	second, ok := s.Load("k")
+	if !ok {
+		t.Fatal("missing paused run")
+	}
+	check(second.WireMessages, "load")
+}
+
+func TestPausedWireMetadataPreservesJSONNullAndEmptyArrays(t *testing.T) {
+	metadata := aguitypes.Metadata{
+		"nullArray":  []any(nil),
+		"emptyArray": []any{},
+		"nested":     []any{map[string]any{"nullArray": []any(nil), "emptyArray": []any{}}},
+	}
+	for _, field := range []string{"message", "tool call", "input content"} {
+		t.Run(field, func(t *testing.T) {
+			saved := testSaved("hi")
+			switch field {
+			case "message":
+				saved.WireMessages[0].Metadata = metadata
+			case "tool call":
+				saved.WireMessages[0] = aguitypes.Message{ID: "owner", Role: aguitypes.RoleAssistant,
+					ToolCalls: []aguitypes.ToolCall{{ID: "call", Type: aguitypes.ToolCallTypeFunction,
+						Function: aguitypes.FunctionCall{Name: "file_read", Arguments: `{}`}, Metadata: metadata}}}
+			case "input content":
+				saved.WireMessages[0].Content = []aguitypes.InputContent{{Type: aguitypes.InputContentTypeText, Text: "hi", Metadata: metadata}}
+			}
+			encode := func(wire []aguitypes.Message) string {
+				t.Helper()
+				encoded, err := json.Marshal(wire)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(encoded)
+			}
+			want := encode(saved.WireMessages)
+			store := New()
+			store.Save("paused", saved)
+			for _, claim := range []bool{false, true} {
+				var got *Saved
+				var ok bool
+				if claim {
+					got, ok = store.LoadAndDelete("paused")
+				} else {
+					got, ok = store.Load("paused")
+				}
+				if !ok {
+					t.Fatal("missing paused run")
+				}
+				if actual := encode(got.WireMessages); actual != want {
+					t.Errorf("claim=%v changed wire JSON: got %s, want %s", claim, actual, want)
+				}
+			}
+		})
+	}
 }
