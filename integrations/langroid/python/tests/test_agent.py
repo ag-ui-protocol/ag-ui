@@ -530,5 +530,389 @@ class TestLangroidAgentBackendToolDemoCoupling(unittest.TestCase):
         )
 
 
+class TestLangroidAgentPatchPendingToolCall(unittest.TestCase):
+    """Regression tests for _patch_pending_tool_call (#3706)."""
+
+    @staticmethod
+    def _fake_langroid_modules():
+        import enum
+        import types
+        from dataclasses import dataclass
+        from typing import Any
+
+        class Role(str, enum.Enum):
+            SYSTEM = "system"
+            USER = "user"
+            ASSISTANT = "assistant"
+            TOOL = "tool"
+
+        @dataclass
+        class LLMMessage:
+            role: Any = Role.USER
+            content: str = ""
+            tool_call_id: str = ""
+            tool_calls: Any = None
+            oai_tool_calls: Any = None
+
+        base_mod = types.ModuleType("langroid.language_models.base")
+        base_mod.LLMMessage = LLMMessage
+        base_mod.Role = Role
+
+        lm_mod = types.ModuleType("langroid.language_models")
+        lm_mod.base = base_mod
+
+        root_mod = types.ModuleType("langroid")
+        root_mod.language_models = lm_mod
+
+        modules = {
+            "langroid": root_mod,
+            "langroid.language_models": lm_mod,
+            "langroid.language_models.base": base_mod,
+        }
+        return modules, Role, LLMMessage
+
+    @staticmethod
+    def _make_oai_call(call_id, name="show_a", arguments="{}"):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            id=call_id,
+            function=SimpleNamespace(name=name, arguments=arguments),
+        )
+
+    @staticmethod
+    def _tool_result_ids(history):
+        ids = []
+        for msg in history:
+            role = getattr(msg, "role", None)
+            if getattr(role, "value", role) == "tool":
+                ids.append(getattr(msg, "tool_call_id", None))
+        return ids
+
+    def test_json_turn_after_answered_native_call_does_not_duplicate_result(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        modules, Role, LLMMessage = self._fake_langroid_modules()
+        call_a = self._make_oai_call("A", name="show_a")
+
+        class ScriptedAgent:
+            def __init__(self):
+                self.message_history = []
+                self.oai_tool_calls = []
+                self.turn = 0
+
+            def llm_response(self, msg):
+                self.turn += 1
+                self.message_history.append(LLMMessage(role=Role.USER, content=msg))
+                if self.turn == 1:
+                    self.message_history.append(
+                        LLMMessage(role=Role.ASSISTANT, content="", oai_tool_calls=[call_a])
+                    )
+                    self.oai_tool_calls = [call_a]
+                    return SimpleNamespace(content="", oai_tool_calls=[call_a])
+                payload = '{"request":"show_b"}'
+                self.message_history.append(LLMMessage(role=Role.ASSISTANT, content=payload))
+                return FakeLLMResponse(payload)
+
+        tools = [
+            Tool(name="show_a", description="Show A", parameters={}),
+            Tool(name="show_b", description="Show B", parameters={}),
+        ]
+
+        with patch.dict(sys.modules, modules):
+            backend = ScriptedAgent()
+            agent = LangroidAgent(agent=backend, name="test")
+
+            events1 = _collect_events(
+                agent,
+                _make_input(messages=[_make_user_message("first", "u1")], tools=tools),
+            )
+            self.assertEqual(
+                next(e for e in events1 if e.type == EventType.TOOL_CALL_START).tool_call_name,
+                "show_a",
+            )
+            self.assertEqual(self._tool_result_ids(backend.message_history), ["A"])
+            self.assertEqual(backend.oai_tool_calls, [])
+
+            events2 = _collect_events(
+                agent,
+                _make_input(messages=[_make_user_message("second", "u2")], tools=tools),
+            )
+            self.assertEqual(
+                next(e for e in events2 if e.type == EventType.TOOL_CALL_START).tool_call_name,
+                "show_b",
+            )
+            self.assertEqual(self._tool_result_ids(backend.message_history), ["A"])
+
+            events3 = _collect_events(
+                agent,
+                _make_input(messages=[_make_user_message("third", "u3")], tools=tools),
+            )
+            self.assertEqual(
+                next(e for e in events3 if e.type == EventType.TOOL_CALL_START).tool_call_name,
+                "show_b",
+            )
+            self.assertEqual(self._tool_result_ids(backend.message_history), ["A"])
+
+    def test_native_call_on_later_turn_patches_only_new_call(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        modules, Role, LLMMessage = self._fake_langroid_modules()
+        call_a = self._make_oai_call("A", name="show_a")
+        call_b = self._make_oai_call("B", name="show_b")
+
+        with patch.dict(sys.modules, modules):
+            backend = SimpleNamespace(
+                message_history=[
+                    LLMMessage(role=Role.USER, content="one"),
+                    LLMMessage(role=Role.ASSISTANT, oai_tool_calls=[call_a]),
+                    LLMMessage(role=Role.TOOL, content="Done", tool_call_id="A"),
+                    LLMMessage(role=Role.USER, content="two"),
+                    LLMMessage(role=Role.ASSISTANT, oai_tool_calls=[call_b]),
+                ],
+                oai_tool_calls=[call_b],
+            )
+            LangroidAgent._patch_pending_tool_call(backend, "show_b")
+            self.assertEqual(self._tool_result_ids(backend.message_history), ["A", "B"])
+            self.assertEqual(backend.oai_tool_calls, [])
+
+    def test_already_answered_call_is_skipped_for_enum_and_string_tool_roles(self):
+        import enum
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        class PlainToolRole(enum.Enum):
+            TOOL = "tool"
+
+        modules, Role, LLMMessage = self._fake_langroid_modules()
+        call_a = self._make_oai_call("A", name="show_a")
+
+        for label, tool_role in [
+            ("str_enum", Role.TOOL),
+            ("literal_str", "tool"),
+            ("plain_enum", PlainToolRole.TOOL),
+        ]:
+            with self.subTest(role=label), patch.dict(sys.modules, modules):
+                backend = SimpleNamespace(
+                    message_history=[
+                        LLMMessage(role=Role.USER, content="one"),
+                        LLMMessage(role=Role.ASSISTANT, oai_tool_calls=[call_a]),
+                        LLMMessage(role=tool_role, content="real result", tool_call_id="A"),
+                    ],
+                    oai_tool_calls=[call_a],
+                )
+                LangroidAgent._patch_pending_tool_call(backend, "show_b")
+                self.assertEqual(self._tool_result_ids(backend.message_history), ["A"])
+                self.assertEqual(backend.oai_tool_calls, [])
+
+        with self.subTest(case="roleless_followup_message"), patch.dict(sys.modules, modules):
+            backend = SimpleNamespace(
+                message_history=[
+                    SimpleNamespace(oai_tool_calls=[call_a]),
+                    SimpleNamespace(role=Role.TOOL, content="real result", tool_call_id="A"),
+                    SimpleNamespace(content='{"request":"show_b"}'),
+                ],
+                oai_tool_calls=[call_a],
+            )
+            LangroidAgent._patch_pending_tool_call(backend, "show_b")
+            self.assertEqual(self._tool_result_ids(backend.message_history), ["A"])
+            self.assertEqual(backend.oai_tool_calls, [])
+
+    def test_tool_calls_attr_and_oai_tool_calls_fallback(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        modules, Role, LLMMessage = self._fake_langroid_modules()
+        call_a = self._make_oai_call("A", name="show_a")
+
+        cases = [
+            ("tool_calls_answered", [call_a], None, True, ["A"]),
+            ("tool_calls_unanswered", [call_a], None, False, ["A"]),
+            ("empty_tool_calls_oai_answered", [], [call_a], True, ["A"]),
+            ("empty_tool_calls_oai_unanswered", [], [call_a], False, ["A"]),
+        ]
+        for label, tc, oai_tc, answered, expected_ids in cases:
+            with self.subTest(case=label), patch.dict(sys.modules, modules):
+                history = [
+                    LLMMessage(role=Role.USER, content="one"),
+                    LLMMessage(role=Role.ASSISTANT, tool_calls=tc, oai_tool_calls=oai_tc),
+                ]
+                if answered:
+                    history.append(
+                        LLMMessage(role=Role.TOOL, content="Done", tool_call_id="A")
+                    )
+                backend = SimpleNamespace(message_history=history, oai_tool_calls=[call_a])
+                LangroidAgent._patch_pending_tool_call(backend, "show_a")
+                self.assertEqual(self._tool_result_ids(backend.message_history), expected_ids)
+
+    def test_unanswered_earlier_call_not_patched_on_json_assistant_turn(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        modules, Role, LLMMessage = self._fake_langroid_modules()
+        call_a = self._make_oai_call("A", name="show_a")
+
+        with patch.dict(sys.modules, modules):
+            backend = SimpleNamespace(
+                message_history=[
+                    LLMMessage(role=Role.USER, content="one"),
+                    LLMMessage(role=Role.ASSISTANT, oai_tool_calls=[call_a]),
+                    LLMMessage(role=Role.USER, content="two"),
+                    LLMMessage(role=Role.ASSISTANT, content='{"request":"show_b"}'),
+                ],
+                oai_tool_calls=[call_a],
+            )
+            LangroidAgent._patch_pending_tool_call(backend, "show_b")
+            self.assertEqual(self._tool_result_ids(backend.message_history), [])
+            self.assertEqual(backend.oai_tool_calls, [call_a])
+
+    def test_multi_tool_call_message_keeps_first_call_only_semantics(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        modules, Role, LLMMessage = self._fake_langroid_modules()
+        call_a = self._make_oai_call("A", name="show_a")
+        call_b = self._make_oai_call("B", name="show_b")
+
+        with self.subTest(case="both_unanswered"), patch.dict(sys.modules, modules):
+            backend = SimpleNamespace(
+                message_history=[
+                    LLMMessage(role=Role.USER, content="one"),
+                    LLMMessage(role=Role.ASSISTANT, oai_tool_calls=[call_a, call_b]),
+                ],
+                oai_tool_calls=[call_a, call_b],
+            )
+            LangroidAgent._patch_pending_tool_call(backend, "show_a")
+            self.assertEqual(self._tool_result_ids(backend.message_history), ["A"])
+            self.assertEqual([t.id for t in backend.oai_tool_calls], ["B"])
+
+        with self.subTest(case="first_answered_no_later_assistant"), patch.dict(sys.modules, modules):
+            backend = SimpleNamespace(
+                message_history=[
+                    LLMMessage(role=Role.USER, content="one"),
+                    LLMMessage(role=Role.ASSISTANT, oai_tool_calls=[call_a, call_b]),
+                    LLMMessage(role=Role.TOOL, content="Done", tool_call_id="A"),
+                ],
+                oai_tool_calls=[call_a, call_b],
+            )
+            LangroidAgent._patch_pending_tool_call(backend, "show_c")
+            self.assertEqual(self._tool_result_ids(backend.message_history), ["A"])
+            self.assertEqual([t.id for t in backend.oai_tool_calls], ["B"])
+
+        with self.subTest(case="first_answered_then_json_turn"), patch.dict(sys.modules, modules):
+            backend = SimpleNamespace(
+                message_history=[
+                    LLMMessage(role=Role.USER, content="one"),
+                    LLMMessage(role=Role.ASSISTANT, oai_tool_calls=[call_a, call_b]),
+                    LLMMessage(role=Role.TOOL, content="Done", tool_call_id="A"),
+                    LLMMessage(role=Role.USER, content="two"),
+                    LLMMessage(role=Role.ASSISTANT, content='{"request":"show_c"}'),
+                ],
+                oai_tool_calls=[call_b],
+            )
+            LangroidAgent._patch_pending_tool_call(backend, "show_c")
+            self.assertEqual(self._tool_result_ids(backend.message_history), ["A"])
+            self.assertEqual([t.id for t in backend.oai_tool_calls], ["B"])
+
+        with self.subTest(case="both_answered"), patch.dict(sys.modules, modules):
+            backend = SimpleNamespace(
+                message_history=[
+                    LLMMessage(role=Role.USER, content="one"),
+                    LLMMessage(role=Role.ASSISTANT, oai_tool_calls=[call_a, call_b]),
+                    LLMMessage(role=Role.TOOL, content="Done", tool_call_id="A"),
+                    LLMMessage(role=Role.TOOL, content="Done", tool_call_id="B"),
+                    LLMMessage(role=Role.USER, content="two"),
+                    LLMMessage(role=Role.ASSISTANT, content='{"request":"show_c"}'),
+                ],
+                oai_tool_calls=[],
+            )
+            LangroidAgent._patch_pending_tool_call(backend, "show_c")
+            self.assertEqual(self._tool_result_ids(backend.message_history), ["A", "B"])
+
+    def test_empty_or_missing_tool_call_id_is_not_wildcard_answered(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        modules, Role, LLMMessage = self._fake_langroid_modules()
+
+        cases = [
+            ("real_id_with_empty_result", "A", "", ["", "A"]),
+            ("real_id_with_none_result", "A", None, [None, "A"]),
+            ("real_id_with_other_result", "A", "OTHER", ["OTHER", "A"]),
+            ("empty_id_with_empty_result", "", "", ["", ""]),
+            ("empty_id_with_other_result", "", "X", ["X", ""]),
+            ("none_id_with_none_result", None, None, [None, ""]),
+        ]
+        for label, call_id, existing_id, expected_ids in cases:
+            with self.subTest(case=label), patch.dict(sys.modules, modules):
+                call = self._make_oai_call(call_id, name="show_a")
+                backend = SimpleNamespace(
+                    message_history=[
+                        LLMMessage(role=Role.USER, content="one"),
+                        LLMMessage(role=Role.ASSISTANT, oai_tool_calls=[call]),
+                        LLMMessage(role=Role.TOOL, content="other", tool_call_id=existing_id),
+                    ],
+                    oai_tool_calls=[call],
+                )
+                LangroidAgent._patch_pending_tool_call(backend, "show_a")
+                self.assertEqual(self._tool_result_ids(backend.message_history), expected_ids)
+
+        with self.subTest(case="none_id_does_not_clear_idless_pending_call"), patch.dict(sys.modules, modules):
+            call_none = self._make_oai_call(None, name="show_a")
+            call_other_none = self._make_oai_call(None, name="show_b")
+            backend = SimpleNamespace(
+                message_history=[
+                    LLMMessage(role=Role.USER, content="one"),
+                    LLMMessage(role=Role.ASSISTANT, oai_tool_calls=[call_none]),
+                ],
+                oai_tool_calls=[call_none, call_other_none],
+            )
+            LangroidAgent._patch_pending_tool_call(backend, "show_a")
+            self.assertEqual(self._tool_result_ids(backend.message_history), [""])
+            self.assertEqual(len(backend.oai_tool_calls), 2)
+
+        with self.subTest(case="empty_id_not_repatched_on_json_assistant_turn"), patch.dict(sys.modules, modules):
+            call_empty = self._make_oai_call("", name="show_a")
+            backend = SimpleNamespace(
+                message_history=[
+                    LLMMessage(role=Role.USER, content="one"),
+                    LLMMessage(role=Role.ASSISTANT, oai_tool_calls=[call_empty]),
+                    LLMMessage(role=Role.TOOL, content="Done", tool_call_id=""),
+                    LLMMessage(role=Role.USER, content="two"),
+                    LLMMessage(role=Role.ASSISTANT, content='{"request":"show_b"}'),
+                ],
+                oai_tool_calls=[],
+            )
+            LangroidAgent._patch_pending_tool_call(backend, "show_b")
+            self.assertEqual(self._tool_result_ids(backend.message_history), [""])
+
+    def test_fresh_json_only_turn_adds_no_tool_result(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        modules, Role, LLMMessage = self._fake_langroid_modules()
+
+        with patch.dict(sys.modules, modules):
+            backend = SimpleNamespace(
+                message_history=[
+                    LLMMessage(role=Role.USER, content="one"),
+                    LLMMessage(role=Role.ASSISTANT, content='{"request":"show_a"}'),
+                ],
+                oai_tool_calls=[],
+            )
+            LangroidAgent._patch_pending_tool_call(backend, "show_a")
+            self.assertEqual(self._tool_result_ids(backend.message_history), [])
+
+
 if __name__ == "__main__":
     unittest.main()
