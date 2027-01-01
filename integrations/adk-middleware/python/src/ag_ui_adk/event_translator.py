@@ -469,6 +469,7 @@ class EventTranslator:
         self._streaming_fc_provider_ids: set[str] = set()
         # Whether any partial_args were captured for the active streamed call.
         self._streaming_fc_has_args: bool = False
+        self._streaming_fc_rejected_path: bool = False
         # Reconstructed nested argument object, ADK 1.x dotted legacy snapshot, and monotonic emitted JSON prefix.
         self._streaming_fc_args: Dict[str, Any] = {}
         self._streaming_fc_legacy_args: Dict[str, Any] = {}
@@ -477,8 +478,11 @@ class EventTranslator:
         self._streaming_fc_pre_ordinary_snapshot: Optional[Dict[str, Any]] = None
         self._streaming_fc_post_ordinary: Optional[Dict[str, Any]] = None
         self._streaming_fc_intervening_ordinary_ids: set[str] = set()
-        self._streaming_fc_intervening_ordinary_calls: List[tuple[Optional[str], Optional[Dict[str, Any]]]] = []
+        self._streaming_fc_intervening_ordinary_calls: List[
+            tuple[Optional[str], Optional[Dict[str, Any]], Optional[str]]
+        ] = []
         self._streaming_fc_deferred_close: bool = False
+        self._pending_ordinary_splits_by_scope: Dict[ResponseScope, List[tuple[str, Any]]] = {}
         # Tool names that were fully streamed (for suppressing final aggregated event).
         self._completed_streaming_fc_names: set[str] = set()
         # Queue of completed streamed calls awaiting their originating response's
@@ -590,7 +594,15 @@ class EventTranslator:
                             func_call,
                             response_scope=response_scope,
                         ):
-                            yield event
+                            if (
+                                response_scope in self._pending_ordinary_splits_by_scope
+                                and event.type != EventType.TEXT_MESSAGE_END
+                            ):
+                                self._pending_ordinary_splits_by_scope[
+                                    response_scope
+                                ].append(("event", event))
+                            else:
+                                yield event
 
             # Handle complete (non-partial) function calls
             if hasattr(adk_event, 'get_function_calls') and not is_partial:
@@ -600,9 +612,13 @@ class EventTranslator:
                 # marker, intervened streams defer split resolution until the
                 # aggregate arrives, and interrupted turns retire open streams.
                 if (
-                    self._active_streaming_fc_id is not None
-                    and self._active_streaming_fc_scope == response_scope
-                ) or response_scope in self._suspended_streaming_fcs_by_scope:
+                    (
+                        self._active_streaming_fc_id is not None
+                        and self._active_streaming_fc_scope == response_scope
+                    )
+                    or response_scope in self._suspended_streaming_fcs_by_scope
+                    or response_scope in self._pending_ordinary_splits_by_scope
+                ):
                     async for event in self._resolve_active_stream_on_non_partial(
                         function_calls,
                         turn_complete,
@@ -1257,6 +1273,24 @@ class EventTranslator:
         ]
         self._sync_last_completed_streaming_fc()
 
+    def _reset_active_streaming_fc_fields(self) -> None:
+        self._active_streaming_fc_id = None
+        self._active_streaming_fc_name = None
+        self._streaming_fc_open_paths = []
+        self._streaming_fc_started_paths = set()
+        self._streaming_fc_unfinished_paths = set()
+        self._streaming_fc_provider_ids = set()
+        self._streaming_fc_has_args = False
+        self._streaming_fc_rejected_path = False
+        self._streaming_fc_args = {}
+        self._streaming_fc_legacy_args = {}
+        self._streaming_fc_emitted_json = ""
+        self._streaming_fc_pre_ordinary_snapshot = None
+        self._streaming_fc_post_ordinary = None
+        self._streaming_fc_intervening_ordinary_ids = set()
+        self._streaming_fc_intervening_ordinary_calls = []
+        self._streaming_fc_deferred_close = False
+
     def _activate_streaming_fc_scope(self, response_scope: ResponseScope) -> None:
         if self._active_streaming_fc_scope == response_scope:
             return
@@ -1269,6 +1303,7 @@ class EventTranslator:
                 "unfinished_paths": self._streaming_fc_unfinished_paths,
                 "provider_ids": self._streaming_fc_provider_ids,
                 "has_args": self._streaming_fc_has_args,
+                "rejected_path": self._streaming_fc_rejected_path,
                 "args": self._streaming_fc_args,
                 "legacy_args": self._streaming_fc_legacy_args,
                 "emitted_json": self._streaming_fc_emitted_json,
@@ -1288,6 +1323,7 @@ class EventTranslator:
             self._streaming_fc_unfinished_paths = saved["unfinished_paths"]
             self._streaming_fc_provider_ids = saved["provider_ids"]
             self._streaming_fc_has_args = saved["has_args"]
+            self._streaming_fc_rejected_path = saved.get("rejected_path", False)
             self._streaming_fc_args = saved["args"]
             self._streaming_fc_legacy_args = saved["legacy_args"]
             self._streaming_fc_emitted_json = saved["emitted_json"]
@@ -1297,21 +1333,48 @@ class EventTranslator:
             self._streaming_fc_intervening_ordinary_calls = saved["intervening_ordinary_calls"]
             self._streaming_fc_deferred_close = saved["deferred_close"]
         else:
-            self._active_streaming_fc_id = None
-            self._active_streaming_fc_name = None
-            self._streaming_fc_open_paths = []
-            self._streaming_fc_started_paths = set()
-            self._streaming_fc_unfinished_paths = set()
-            self._streaming_fc_provider_ids = set()
-            self._streaming_fc_has_args = False
-            self._streaming_fc_args = {}
-            self._streaming_fc_legacy_args = {}
-            self._streaming_fc_emitted_json = ""
-            self._streaming_fc_pre_ordinary_snapshot = None
-            self._streaming_fc_post_ordinary = None
-            self._streaming_fc_intervening_ordinary_ids = set()
-            self._streaming_fc_intervening_ordinary_calls = []
-            self._streaming_fc_deferred_close = False
+            self._reset_active_streaming_fc_fields()
+
+    def _pop_active_ordinary_split_record(self) -> Dict[str, Any]:
+        record: Dict[str, Any] = {
+            "id": self._active_streaming_fc_id,
+            "name": self._active_streaming_fc_name,
+            "scope": self._active_streaming_fc_scope,
+            "started_paths": set(self._streaming_fc_started_paths),
+            "emitted_json": self._streaming_fc_emitted_json,
+            "pre": self._streaming_fc_pre_ordinary_snapshot,
+            "post": self._streaming_fc_post_ordinary,
+            "merged": {
+                "args": self._streaming_fc_args,
+                "legacy_args": self._streaming_fc_legacy_args,
+                "provider_ids": set(self._streaming_fc_provider_ids),
+                "has_args": self._streaming_fc_has_args,
+                "rejected_path": self._streaming_fc_rejected_path,
+            },
+            "ord_ids": set(self._streaming_fc_intervening_ordinary_ids),
+            "ord_calls": list(self._streaming_fc_intervening_ordinary_calls),
+        }
+        self._reset_active_streaming_fc_fields()
+        return record
+
+    def _load_split_side_into_active(
+        self,
+        split_rec: Dict[str, Any],
+        side: Dict[str, Any],
+        *,
+        keep_name: bool = True,
+    ) -> None:
+        self._reset_active_streaming_fc_fields()
+        self._active_streaming_fc_id = split_rec["id"]
+        self._active_streaming_fc_name = split_rec["name"] if keep_name else None
+        self._active_streaming_fc_scope = split_rec["scope"]
+        self._streaming_fc_started_paths = set(split_rec["started_paths"])
+        self._streaming_fc_provider_ids = set(side["provider_ids"])
+        self._streaming_fc_has_args = bool(side["has_args"])
+        self._streaming_fc_rejected_path = bool(side.get("rejected_path", False))
+        self._streaming_fc_args = side["args"]
+        self._streaming_fc_legacy_args = side["legacy_args"]
+        self._streaming_fc_emitted_json = split_rec["emitted_json"]
 
     async def _emit_completed_post_ordinary_stream(
         self,
@@ -1324,17 +1387,16 @@ class EventTranslator:
         async for event in self.force_close_streaming_message():
             yield event
         post_id = str(uuid.uuid4())
+        self._reset_active_streaming_fc_fields()
         self._active_streaming_fc_id = post_id
         self._active_streaming_fc_name = post_name
         self._active_streaming_fc_scope = response_scope
-        self._streaming_fc_open_paths = []
         self._streaming_fc_started_paths = set(post["started_paths"])
-        self._streaming_fc_unfinished_paths = set()
         self._streaming_fc_provider_ids = set(post["provider_ids"])
         self._streaming_fc_has_args = bool(post["has_args"])
+        self._streaming_fc_rejected_path = bool(post.get("rejected_path", False))
         self._streaming_fc_args = post["args"]
         self._streaming_fc_legacy_args = post["legacy_args"]
-        self._streaming_fc_emitted_json = ""
 
         if post_name in self._predict_state_by_tool:
             self._predictive_state_tool_call_ids.add(post_id)
@@ -1360,6 +1422,139 @@ class EventTranslator:
         ):
             yield event
 
+    async def _resolve_ordinary_split_record(
+        self,
+        split_rec: Dict[str, Any],
+        function_calls: Optional[List[Any]],
+        response_scope: ResponseScope,
+        remaining_extra_completed: Optional[List[_CompletedStreamingFC]] = None,
+    ) -> AsyncGenerator[BaseEvent, None]:
+        pre = split_rec["pre"]
+        post = split_rec["post"]
+        merged = split_rec["merged"]
+        ord_ids = split_rec["ord_ids"] - pre["provider_ids"]
+        ord_calls = split_rec["ord_calls"]
+
+        if not function_calls:
+            use_nameless_merged = bool(
+                post is not None and post["seen_chunks"] and post["name"] is None
+            )
+            self._load_split_side_into_active(
+                split_rec,
+                merged if use_nameless_merged else pre,
+                keep_name=False,
+            )
+            async for event in self._translate_streaming_function_call(
+                types.FunctionCall(),
+                response_scope=response_scope,
+            ):
+                yield event
+            return
+
+        non_ord_calls: List[Any] = []
+        matched_ord_by_id = False
+        for fc in function_calls:
+            fc_id = getattr(fc, 'id', None)
+            if isinstance(fc_id, str) and fc_id in ord_ids:
+                matched_ord_by_id = True
+                continue
+            non_ord_calls.append(fc)
+
+        if not matched_ord_by_id and ord_calls:
+            for ord_name, ord_args, ord_id in ord_calls:
+                if ord_args is None or (
+                    isinstance(ord_id, str) and ord_id in pre["provider_ids"]
+                ):
+                    continue
+                for idx, fc in enumerate(non_ord_calls):
+                    if getattr(fc, 'name', None) != ord_name:
+                        continue
+                    c_args = _as_mapping(getattr(fc, 'args', None))
+                    if c_args is not None and _json_values_equal(ord_args, c_args):
+                        non_ord_calls.pop(idx)
+                        break
+
+        active_name = split_rec["name"]
+        prior_matches = self._match_confirmed_to_streamed_calls(
+            non_ord_calls,
+            response_scope,
+            extra_entries=remaining_extra_completed,
+        )
+        unmatched_non_ord = [
+            fc for i, fc in enumerate(non_ord_calls) if i not in prior_matches
+        ]
+        same_name_non_ord = [
+            fc for fc in unmatched_non_ord if getattr(fc, 'name', None) == active_name
+        ]
+        if not same_name_non_ord:
+            self._load_split_side_into_active(split_rec, pre, keep_name=False)
+            async for event in self._translate_streaming_function_call(
+                types.FunctionCall(),
+                response_scope=response_scope,
+            ):
+                yield event
+            return
+
+        split_with_post = (
+            post is not None
+            and post["name"] is not None
+            and (
+                len(same_name_non_ord) >= 2
+                if post["name"] == active_name
+                else any(
+                    getattr(fc, 'name', None) == post["name"]
+                    for fc in unmatched_non_ord
+                )
+            )
+        )
+        pre_clean = _replace_unset_fc_slots(pre["args"])
+        merged_clean = _replace_unset_fc_slots(merged["args"])
+        use_merged = False
+        if not split_with_post and post is not None and post["seen_chunks"]:
+            for fc in same_name_non_ord:
+                fc_id = getattr(fc, 'id', None)
+                if (
+                    isinstance(fc_id, str)
+                    and fc_id in post["provider_ids"]
+                    and fc_id not in pre["provider_ids"]
+                ):
+                    use_merged = True
+                    break
+                c_args = _as_mapping(getattr(fc, 'args', None))
+                if (
+                    c_args is not None
+                    and not _json_values_equal(pre_clean, c_args)
+                    and not _json_values_equal(pre["legacy_args"], c_args)
+                    and (
+                        _args_snapshots_compatible(merged_clean, c_args)
+                        or _args_snapshots_compatible(merged["legacy_args"], c_args)
+                    )
+                ):
+                    use_merged = True
+                    break
+
+        if use_merged:
+            self._load_split_side_into_active(split_rec, merged, keep_name=True)
+            async for event in self._translate_streaming_function_call(
+                types.FunctionCall(),
+                response_scope=response_scope,
+            ):
+                yield event
+            return
+
+        self._load_split_side_into_active(split_rec, pre, keep_name=True)
+        async for event in self._translate_streaming_function_call(
+            types.FunctionCall(),
+            response_scope=response_scope,
+        ):
+            yield event
+        if split_with_post and post is not None:
+            async for event in self._emit_completed_post_ordinary_stream(
+                post,
+                response_scope,
+            ):
+                yield event
+
     async def _resolve_active_stream_on_non_partial(
         self,
         function_calls: Optional[List[Any]],
@@ -1367,10 +1562,11 @@ class EventTranslator:
         response_scope: ResponseScope,
     ) -> AsyncGenerator[BaseEvent, None]:
         self._activate_streaming_fc_scope(response_scope)
-        if self._active_streaming_fc_id is None:
+        has_pending_timeline = response_scope in self._pending_ordinary_splits_by_scope
+        if self._active_streaming_fc_id is None and not has_pending_timeline:
             return
 
-        if self._streaming_fc_pre_ordinary_snapshot is None:
+        if not has_pending_timeline and self._streaming_fc_pre_ordinary_snapshot is None:
             confirmed_active = any(
                 getattr(fc, 'name', None) == self._active_streaming_fc_name
                 for fc in function_calls or []
@@ -1391,127 +1587,55 @@ class EventTranslator:
         if not function_calls and turn_complete is not True:
             return
 
-        pre = self._streaming_fc_pre_ordinary_snapshot
-        post = self._streaming_fc_post_ordinary
-        ord_ids = set(self._streaming_fc_intervening_ordinary_ids)
-        ord_calls = list(self._streaming_fc_intervening_ordinary_calls)
-        self._streaming_fc_pre_ordinary_snapshot = None
-        self._streaming_fc_post_ordinary = None
-        self._streaming_fc_intervening_ordinary_ids = set()
-        self._streaming_fc_intervening_ordinary_calls = []
-        self._streaming_fc_deferred_close = False
+        if self._active_streaming_fc_id is not None:
+            if self._streaming_fc_pre_ordinary_snapshot is not None:
+                self._pending_ordinary_splits_by_scope.setdefault(
+                    response_scope, []
+                ).append(("split", self._pop_active_ordinary_split_record()))
+            else:
+                confirmed_active = any(
+                    getattr(fc, 'name', None) == self._active_streaming_fc_name
+                    for fc in function_calls or []
+                )
+                if confirmed_active or turn_complete is True:
+                    if not confirmed_active:
+                        self._active_streaming_fc_name = None
+                    async for event in self._translate_streaming_function_call(
+                        types.FunctionCall(),
+                        response_scope=response_scope,
+                    ):
+                        self._pending_ordinary_splits_by_scope[response_scope].append(
+                            ("event", event)
+                        )
 
-        if not function_calls:
-            if not (post is not None and post["seen_chunks"] and post["name"] is None):
-                self._streaming_fc_args = pre["args"]
-                self._streaming_fc_legacy_args = pre["legacy_args"]
-                self._streaming_fc_provider_ids = pre["provider_ids"]
-                self._streaming_fc_has_args = pre["has_args"]
-            self._active_streaming_fc_name = None
-            async for event in self._translate_streaming_function_call(
-                types.FunctionCall(),
-                response_scope=response_scope,
-            ):
-                yield event
-            return
-
-        non_ord_calls: List[Any] = []
-        matched_ord_by_id = False
-        for fc in function_calls:
-            fc_id = getattr(fc, 'id', None)
-            if isinstance(fc_id, str) and fc_id in ord_ids:
-                matched_ord_by_id = True
-                continue
-            non_ord_calls.append(fc)
-
-        if not matched_ord_by_id and ord_calls:
-            for ord_name, ord_args in ord_calls:
-                if ord_args is None:
-                    continue
-                for idx, fc in enumerate(non_ord_calls):
-                    if getattr(fc, 'name', None) != ord_name:
-                        continue
-                    c_args = _as_mapping(getattr(fc, 'args', None))
-                    if c_args is not None and _json_values_equal(ord_args, c_args):
-                        non_ord_calls.pop(idx)
-                        break
-
-        active_name = self._active_streaming_fc_name
-        same_name_non_ord = [
-            fc for fc in non_ord_calls if getattr(fc, 'name', None) == active_name
+        timeline = self._pending_ordinary_splits_by_scope.pop(response_scope, [])
+        remaining_extra_completed = [
+            item[1] for item in timeline if item[0] == "completed"
         ]
-        if not same_name_non_ord:
-            self._streaming_fc_args = pre["args"]
-            self._streaming_fc_legacy_args = pre["legacy_args"]
-            self._streaming_fc_provider_ids = pre["provider_ids"]
-            self._streaming_fc_has_args = pre["has_args"]
-            self._active_streaming_fc_name = None
-            async for event in self._translate_streaming_function_call(
-                types.FunctionCall(),
-                response_scope=response_scope,
-            ):
-                yield event
-            return
-
-        split_with_post = (
-            post is not None
-            and post["name"] is not None
-            and (
-                len(same_name_non_ord) >= 2
-                if post["name"] == active_name
-                else any(getattr(fc, 'name', None) == post["name"] for fc in non_ord_calls)
-            )
-        )
-        pre_clean = _replace_unset_fc_slots(pre["args"])
-        merged_clean = _replace_unset_fc_slots(self._streaming_fc_args)
-        use_merged = False
-        if not split_with_post and post is not None and post["seen_chunks"]:
-            for fc in same_name_non_ord:
-                fc_id = getattr(fc, 'id', None)
-                if isinstance(fc_id, str) and fc_id in post["provider_ids"]:
-                    use_merged = True
-                    break
-                c_args = _as_mapping(getattr(fc, 'args', None))
-                if (
-                    c_args is not None
-                    and not _json_values_equal(pre_clean, c_args)
-                    and not _json_values_equal(pre["legacy_args"], c_args)
-                    and (
-                        _args_snapshots_compatible(merged_clean, c_args)
-                        or _args_snapshots_compatible(self._streaming_fc_legacy_args, c_args)
-                    )
+        for kind, payload in timeline:
+            if kind == "event":
+                yield payload
+            elif kind == "completed":
+                if remaining_extra_completed:
+                    remaining_extra_completed.pop(0)
+                if function_calls:
+                    self._completed_streaming_fc_names.add(payload.name)
+                    self._completed_streaming_fc_queue.append(payload)
+                    self._sync_last_completed_streaming_fc()
+            elif kind == "split":
+                async for event in self._resolve_ordinary_split_record(
+                    payload,
+                    function_calls,
+                    response_scope,
+                    remaining_extra_completed,
                 ):
-                    use_merged = True
-                    break
-
-        if use_merged:
-            async for event in self._translate_streaming_function_call(
-                types.FunctionCall(),
-                response_scope=response_scope,
-            ):
-                yield event
-            return
-
-        self._streaming_fc_args = pre["args"]
-        self._streaming_fc_legacy_args = pre["legacy_args"]
-        self._streaming_fc_provider_ids = pre["provider_ids"]
-        self._streaming_fc_has_args = pre["has_args"]
-        async for event in self._translate_streaming_function_call(
-            types.FunctionCall(),
-            response_scope=response_scope,
-        ):
-            yield event
-        if split_with_post and post is not None:
-            async for event in self._emit_completed_post_ordinary_stream(
-                post,
-                response_scope,
-            ):
-                yield event
+                    yield event
 
     def _match_confirmed_to_streamed_calls(
         self,
         eligible_calls: List[Any],
         response_scope: ResponseScope = (None, None, None),
+        extra_entries: Optional[List[_CompletedStreamingFC]] = None,
     ) -> Dict[int, int]:
         """Match confirmed function calls to completed streamed calls.
 
@@ -1521,7 +1645,11 @@ class EventTranslator:
            dotted legacy snapshots after canonical matching.
         3. Fall back to FIFO only when either side lacks an argument snapshot.
         """
-        queue = self._completed_streaming_fc_queue
+        queue = (
+            [*self._completed_streaming_fc_queue, *extra_entries]
+            if extra_entries
+            else self._completed_streaming_fc_queue
+        )
         if not queue or not eligible_calls:
             return {}
 
@@ -1782,12 +1910,14 @@ class EventTranslator:
         # continues the open stream across it, whereas ADK 2.x splits) until the
         # non-partial aggregate establishes ownership.
         if tool_name and full_args is not None and not partial_args and will_continue is None:
+            ord_id = getattr(func_call, 'id', None)
+            ord_id_str = ord_id if isinstance(ord_id, str) and ord_id else None
+            mapped_args = _as_mapping(full_args)
             if self._active_streaming_fc_id is not None:
-                ord_id = getattr(func_call, 'id', None)
-                if isinstance(ord_id, str) and ord_id:
-                    self._streaming_fc_intervening_ordinary_ids.add(ord_id)
+                if ord_id_str:
+                    self._streaming_fc_intervening_ordinary_ids.add(ord_id_str)
                 self._streaming_fc_intervening_ordinary_calls.append(
-                    (tool_name, _as_mapping(full_args))
+                    (tool_name, mapped_args, ord_id_str)
                 )
                 if self._streaming_fc_pre_ordinary_snapshot is None:
                     self._streaming_fc_pre_ordinary_snapshot = {
@@ -1795,45 +1925,31 @@ class EventTranslator:
                         "legacy_args": _clone_fc_tree(self._streaming_fc_legacy_args),
                         "provider_ids": set(self._streaming_fc_provider_ids),
                         "has_args": self._streaming_fc_has_args,
+                        "rejected_path": self._streaming_fc_rejected_path,
                     }
+            if response_scope in self._pending_ordinary_splits_by_scope:
+                for kind, item in self._pending_ordinary_splits_by_scope[response_scope]:
+                    if kind == "split":
+                        if ord_id_str:
+                            item["ord_ids"].add(ord_id_str)
+                        item["ord_calls"].append((tool_name, mapped_args, ord_id_str))
             return
 
-        # If a deferred post-ordinary stream already saw will_continue=False and
-        # another named stream starts before confirmation, finalize the deferred one.
+        # Keep an unresolved ordinary-call split pending in the response scope
+        # when another stream starts before the non-partial aggregate arrives.
         if (
             self._active_streaming_fc_id is not None
-            and self._streaming_fc_deferred_close
+            and self._streaming_fc_pre_ordinary_snapshot is not None
             and tool_name
             and (will_continue or partial_args)
+            and (
+                self._streaming_fc_deferred_close
+                or tool_name != self._active_streaming_fc_name
+            )
         ):
-            pre = self._streaming_fc_pre_ordinary_snapshot
-            post = self._streaming_fc_post_ordinary
-            self._streaming_fc_pre_ordinary_snapshot = None
-            self._streaming_fc_post_ordinary = None
-            self._streaming_fc_intervening_ordinary_ids = set()
-            self._streaming_fc_intervening_ordinary_calls = []
-            self._streaming_fc_deferred_close = False
-            if post is not None and post.get("name") and pre is not None:
-                self._streaming_fc_args = pre["args"]
-                self._streaming_fc_legacy_args = pre["legacy_args"]
-                self._streaming_fc_provider_ids = pre["provider_ids"]
-                self._streaming_fc_has_args = pre["has_args"]
-                async for event in self._translate_streaming_function_call(
-                    types.FunctionCall(),
-                    response_scope=response_scope,
-                ):
-                    yield event
-                async for event in self._emit_completed_post_ordinary_stream(
-                    post,
-                    response_scope,
-                ):
-                    yield event
-            else:
-                async for event in self._translate_streaming_function_call(
-                    types.FunctionCall(),
-                    response_scope=response_scope,
-                ):
-                    yield event
+            self._pending_ordinary_splits_by_scope.setdefault(
+                response_scope, []
+            ).append(("split", self._pop_active_ordinary_split_record()))
 
         # If a new streaming tool starts while an earlier one had no end marker,
         # close the earlier stream first.
@@ -1843,17 +1959,6 @@ class EventTranslator:
             and (will_continue or partial_args)
             and tool_name != self._active_streaming_fc_name
         ):
-            if self._streaming_fc_pre_ordinary_snapshot is not None:
-                pre = self._streaming_fc_pre_ordinary_snapshot
-                self._streaming_fc_pre_ordinary_snapshot = None
-                self._streaming_fc_post_ordinary = None
-                self._streaming_fc_intervening_ordinary_ids = set()
-                self._streaming_fc_intervening_ordinary_calls = []
-                self._streaming_fc_deferred_close = False
-                self._streaming_fc_args = pre["args"]
-                self._streaming_fc_legacy_args = pre["legacy_args"]
-                self._streaming_fc_provider_ids = pre["provider_ids"]
-                self._streaming_fc_has_args = pre["has_args"]
             async for event in self._translate_streaming_function_call(
                 types.FunctionCall(),
                 response_scope=response_scope,
@@ -1864,22 +1969,10 @@ class EventTranslator:
         if tool_name and (will_continue or partial_args) and self._active_streaming_fc_id is None:
             if tool_name in self._client_tool_names:
                 return
+            self._reset_active_streaming_fc_fields()
             self._active_streaming_fc_id = str(uuid.uuid4())
             self._active_streaming_fc_name = tool_name
             self._active_streaming_fc_scope = response_scope
-            self._streaming_fc_open_paths = []
-            self._streaming_fc_started_paths = set()
-            self._streaming_fc_unfinished_paths = set()
-            self._streaming_fc_provider_ids = set()
-            self._streaming_fc_has_args = False
-            self._streaming_fc_args = {}
-            self._streaming_fc_legacy_args = {}
-            self._streaming_fc_emitted_json = ""
-            self._streaming_fc_pre_ordinary_snapshot = None
-            self._streaming_fc_post_ordinary = None
-            self._streaming_fc_intervening_ordinary_ids = set()
-            self._streaming_fc_intervening_ordinary_calls = []
-            self._streaming_fc_deferred_close = False
 
             # Close any active text message stream before tool calls
             async for event in self.force_close_streaming_message():
@@ -1927,6 +2020,7 @@ class EventTranslator:
                     "provider_ids": set(),
                     "started_paths": set(),
                     "has_args": False,
+                    "rejected_path": False,
                     "args": {},
                     "legacy_args": {},
                     "seen_chunks": False,
@@ -1949,7 +2043,8 @@ class EventTranslator:
                 bool_value = getattr(partial_arg, 'bool_value', None)
                 number_value = getattr(partial_arg, 'number_value', None)
                 null_value = getattr(partial_arg, 'null_value', None)
-                pa_will_continue = getattr(partial_arg, 'will_continue', None) is not False
+                hint = getattr(partial_arg, 'will_continue', None)
+                pa_will_continue = hint is True or (hint is None and string_value != '')
 
                 has_str = isinstance(string_value, str)
                 has_bool = isinstance(bool_value, bool)
@@ -1964,6 +2059,10 @@ class EventTranslator:
                     elif raw_path.endswith('{}'):
                         target_path, empty_container = raw_path[:-2], {}
                     else:
+                        if hint is not True:
+                            self._streaming_fc_unfinished_paths.discard(
+                                tuple(_parse_fc_json_path(raw_path))
+                            )
                         continue
 
                 parsed_path = _parse_fc_json_path(target_path)
@@ -1971,11 +2070,12 @@ class EventTranslator:
                     continue
 
                 path_tuple = tuple(parsed_path)
-                self._streaming_fc_has_args = True
-                if post_ordinary is not None:
-                    post_ordinary["has_args"] = True
                 if empty_container is not None:
-                    _set_fc_json_path(self._streaming_fc_args, parsed_path, empty_container)
+                    if not _set_fc_json_path(self._streaming_fc_args, parsed_path, empty_container):
+                        self._streaming_fc_rejected_path = True
+                        if post_ordinary is not None:
+                            post_ordinary["rejected_path"] = True
+                        continue
                     if post_ordinary is not None:
                         _set_fc_json_path(
                             post_ordinary["args"],
@@ -1984,12 +2084,16 @@ class EventTranslator:
                         )
                     self._streaming_fc_unfinished_paths.discard(path_tuple)
                 elif has_str:
-                    _set_fc_json_path(
+                    if not _set_fc_json_path(
                         self._streaming_fc_args,
                         parsed_path,
                         string_value,
                         append_str=path_tuple in self._streaming_fc_started_paths,
-                    )
+                    ):
+                        self._streaming_fc_rejected_path = True
+                        if post_ordinary is not None:
+                            post_ordinary["rejected_path"] = True
+                        continue
                     _set_legacy_fc_json_path(
                         self._streaming_fc_legacy_args,
                         raw_path,
@@ -2015,13 +2119,20 @@ class EventTranslator:
                         self._streaming_fc_unfinished_paths.discard(path_tuple)
                 else:
                     scalar_val = bool_value if has_bool else (number_value if has_num else None)
-                    _set_fc_json_path(self._streaming_fc_args, parsed_path, scalar_val)
+                    if not _set_fc_json_path(self._streaming_fc_args, parsed_path, scalar_val):
+                        self._streaming_fc_rejected_path = True
+                        if post_ordinary is not None:
+                            post_ordinary["rejected_path"] = True
+                        continue
                     _set_legacy_fc_json_path(self._streaming_fc_legacy_args, raw_path, scalar_val)
                     if post_ordinary is not None:
                         _set_fc_json_path(post_ordinary["args"], parsed_path, scalar_val)
                         _set_legacy_fc_json_path(post_ordinary["legacy_args"], raw_path, scalar_val)
                     self._streaming_fc_unfinished_paths.discard(path_tuple)
 
+                self._streaming_fc_has_args = True
+                if post_ordinary is not None:
+                    post_ordinary["has_args"] = True
                 self._streaming_fc_started_paths.add(path_tuple)
                 if post_ordinary is not None:
                     post_ordinary["started_paths"].add(path_tuple)
@@ -2085,44 +2196,34 @@ class EventTranslator:
                     self._maybe_defer_confirm_changes(resolved_name)
 
                 # Record completion for one-shot duplicate suppression & ID remapping
-                if resolved_name:
+                if resolved_name and not self._streaming_fc_rejected_path:
                     legacy_snapshot = (
                         dict(self._streaming_fc_legacy_args)
                         if self._streaming_fc_has_args and self._streaming_fc_legacy_args
                         else None
                     )
-                    self._completed_streaming_fc_names.add(resolved_name)
-                    self._completed_streaming_fc_queue.append(
-                        _CompletedStreamingFC(
-                            name=resolved_name,
-                            streamed_id=tool_call_id,
-                            provider_ids=set(self._streaming_fc_provider_ids),
-                            args_snapshot=clean_args if self._streaming_fc_has_args else None,
-                            legacy_args_snapshot=legacy_snapshot,
-                            response_scope=self._active_streaming_fc_scope,
-                        )
+                    completed_entry = _CompletedStreamingFC(
+                        name=resolved_name,
+                        streamed_id=tool_call_id,
+                        provider_ids=set(self._streaming_fc_provider_ids),
+                        args_snapshot=clean_args if self._streaming_fc_has_args else None,
+                        legacy_args_snapshot=legacy_snapshot,
+                        response_scope=self._active_streaming_fc_scope,
                     )
-                    self._last_completed_streaming_fc_name = resolved_name
-                    self._last_completed_streaming_fc_id = tool_call_id
+                    if self._active_streaming_fc_scope in self._pending_ordinary_splits_by_scope:
+                        self._pending_ordinary_splits_by_scope[
+                            self._active_streaming_fc_scope
+                        ].append(("completed", completed_entry))
+                    else:
+                        self._completed_streaming_fc_names.add(resolved_name)
+                        self._completed_streaming_fc_queue.append(completed_entry)
+                        self._last_completed_streaming_fc_name = resolved_name
+                        self._last_completed_streaming_fc_id = tool_call_id
 
             logger.debug(f"Streaming FC ended: tool={resolved_name}, id={tool_call_id}")
 
             # Reset active streaming state
-            self._active_streaming_fc_id = None
-            self._active_streaming_fc_name = None
-            self._streaming_fc_open_paths = []
-            self._streaming_fc_started_paths = set()
-            self._streaming_fc_unfinished_paths = set()
-            self._streaming_fc_provider_ids = set()
-            self._streaming_fc_has_args = False
-            self._streaming_fc_args = {}
-            self._streaming_fc_legacy_args = {}
-            self._streaming_fc_emitted_json = ""
-            self._streaming_fc_pre_ordinary_snapshot = None
-            self._streaming_fc_post_ordinary = None
-            self._streaming_fc_intervening_ordinary_ids = set()
-            self._streaming_fc_intervening_ordinary_calls = []
-            self._streaming_fc_deferred_close = False
+            self._reset_active_streaming_fc_fields()
 
     async def _translate_function_response(
         self,
@@ -2270,23 +2371,10 @@ class EventTranslator:
         self._current_reasoning_text = ""
         self._current_reasoning_message_id = None
         # Reset streaming FC args state
-        self._active_streaming_fc_id = None
-        self._active_streaming_fc_name = None
-        self._streaming_fc_open_paths.clear()
-        self._streaming_fc_started_paths.clear()
-        self._streaming_fc_unfinished_paths.clear()
-        self._streaming_fc_provider_ids.clear()
+        self._reset_active_streaming_fc_fields()
         self._active_streaming_fc_scope = (None, None, None)
         self._suspended_streaming_fcs_by_scope.clear()
-        self._streaming_fc_has_args = False
-        self._streaming_fc_args.clear()
-        self._streaming_fc_legacy_args.clear()
-        self._streaming_fc_emitted_json = ""
-        self._streaming_fc_pre_ordinary_snapshot = None
-        self._streaming_fc_post_ordinary = None
-        self._streaming_fc_intervening_ordinary_ids.clear()
-        self._streaming_fc_intervening_ordinary_calls.clear()
-        self._streaming_fc_deferred_close = False
+        self._pending_ordinary_splits_by_scope.clear()
         self._completed_streaming_fc_names.clear()
         self._completed_streaming_fc_queue.clear()
         self._last_completed_streaming_fc_name = None
@@ -2377,19 +2465,44 @@ def _set_fc_json_path(
     value: Any,
     *,
     append_str: bool = False,
-) -> None:
+) -> bool:
+    if not parsed_path:
+        return False
+    for part in parsed_path:
+        if isinstance(part, int) and (part < 0 or part > 10000):
+            return False
+
+    probe = target
+    for part in parsed_path[:-1]:
+        if isinstance(part, str):
+            if not isinstance(probe, dict):
+                return False
+            if part not in probe or probe[part] is _UNSET_FC_ARRAY_SLOT:
+                break
+            probe = probe[part]
+        elif isinstance(part, int):
+            if not isinstance(probe, list):
+                return False
+            if part >= len(probe) or probe[part] is _UNSET_FC_ARRAY_SLOT or probe[part] is None:
+                break
+            probe = probe[part]
+        else:
+            return False
+    else:
+        last_check = parsed_path[-1]
+        if isinstance(last_check, str) and not isinstance(probe, dict):
+            return False
+        if isinstance(last_check, int) and not isinstance(probe, list):
+            return False
+
     cur = target
     for idx, part in enumerate(parsed_path[:-1]):
         nxt = parsed_path[idx + 1]
         if isinstance(part, str):
-            if not isinstance(cur, dict):
-                return
             if part not in cur or cur[part] is _UNSET_FC_ARRAY_SLOT:
                 cur[part] = [] if isinstance(nxt, int) else {}
             cur = cur[part]
         elif isinstance(part, int):
-            if not isinstance(cur, list) or part < 0 or part > 10000:
-                return
             while len(cur) <= part:
                 cur.append(_UNSET_FC_ARRAY_SLOT)
             if cur[part] is _UNSET_FC_ARRAY_SLOT or cur[part] is None:
@@ -2402,13 +2515,16 @@ def _set_fc_json_path(
             cur[last] = cur[last] + value
         else:
             cur[last] = value
-    elif isinstance(last, int) and isinstance(cur, list) and 0 <= last <= 10000:
+        return True
+    if isinstance(last, int) and isinstance(cur, list):
         while len(cur) <= last:
             cur.append(_UNSET_FC_ARRAY_SLOT)
         if append_str and isinstance(cur[last], str) and isinstance(value, str):
             cur[last] = cur[last] + value
         else:
             cur[last] = value
+        return True
+    return False
 
 
 def _replace_unset_fc_slots(node: Any) -> Any:

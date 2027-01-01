@@ -965,6 +965,32 @@ async def test_streaming_fc_resumes_string_after_sibling(split, first_will_conti
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("marker", ["", None])
+async def test_terminator_unblocks_next_string(marker):
+    from google.genai import types
+
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    args = [
+        types.PartialArg(json_path="$.title", string_value="T", will_continue=True),
+        types.PartialArg(json_path="$.title", string_value=marker),
+        types.PartialArg(json_path="$.document", string_value="A", will_continue=True),
+        types.PartialArg(json_path="$.document", string_value="B", will_continue=True),
+        types.PartialArg(json_path="$.document", string_value="C", will_continue=False),
+    ]
+    payload = ""
+    for i, arg in enumerate(args):
+        last = i == len(args) - 1
+        if last:
+            assert "AB" in payload
+        fc = types.FunctionCall(
+            name="write" if i == 0 else None, partial_args=[arg], will_continue=not last
+        )
+        events = await _collect_events(translator, _make_adk_event([fc], partial=True))
+        payload += "".join(e.delta for e in events if e.type == EventType.TOOL_CALL_ARGS)
+    assert json.loads(payload) == {"title": "T", "document": "ABC"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("split", [False, True])
 @pytest.mark.parametrize("shape", ["nested_object", "array_element"])
 async def test_streaming_fc_returns_to_earlier_object_or_array_element(split, shape):
@@ -1243,8 +1269,16 @@ async def test_ordinary_call_separates_streams(middle):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("named", [False, True])
-async def test_ordinary_between_chunks_matches_aggregate(named):
+@pytest.mark.parametrize(
+    "named, neighbor",
+    [
+        (False, None), (True, None),
+        (False, "before"), (True, "before"),
+        (False, "after"), (True, "after"),
+        (False, "shared_id"),
+    ],
+)
+async def test_ordinary_between_chunks_matches_aggregate(named, neighbor):
     from google.adk.events import Event
     from google.adk.utils.streaming_utils import StreamingResponseAggregator
     from google.genai import types
@@ -1258,6 +1292,12 @@ async def test_ordinary_between_chunks_matches_aggregate(named):
         types.FunctionCall(name="other", id="o", args={"q": "b"}),
         chunk("lookup" if named else None, "s2" if named else None, "c", False),
     ]
+    if neighbor == "before":
+        calls.insert(0, chunk("lookup", "z", "z", False))
+    elif neighbor == "after":
+        calls.append(chunk("third", "d", "d", False))
+    elif neighbor == "shared_id":
+        calls[-1].id = "s"
     agg = StreamingResponseAggregator()
     translator = EventTranslator(streaming_function_call_arguments=True)
     events, confirmed = [], []
@@ -1272,7 +1312,7 @@ async def test_ordinary_between_chunks_matches_aggregate(named):
         part = types.Part(function_call=call, thought_signature=f"sig{i}".encode())
         candidate = types.Candidate(
             content=types.Content(role="model", parts=[part]),
-            finish_reason=types.FinishReason.STOP if i == 2 else None,
+            finish_reason=types.FinishReason.STOP if i == len(calls) - 1 else None,
         )
         chunk_response = types.GenerateContentResponse(candidates=[candidate])
         async for response in agg.process_response(chunk_response):
@@ -1309,6 +1349,35 @@ async def test_ordinary_between_chunks_matches_aggregate(named):
     targets = [e.tool_call_id for e in results if e.type == EventType.TOOL_CALL_RESULT]
     assert [e.entity_id for e in events if e.type == EventType.REASONING_ENCRYPTED_VALUE] == targets
     assert [payloads[key] for key in targets] == [fc.args for fc in confirmed]
+
+
+@pytest.mark.asyncio
+async def test_empty_marker_keeps_stream_id():
+    from google.adk.events import Event
+    from google.genai import types
+
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    arg = types.PartialArg(json_path="$.q", string_value="a", will_continue=True)
+    start = types.FunctionCall(id="s", name="lookup", partial_args=[arg], will_continue=True)
+    marker = types.FunctionCall(id="s", name="lookup", args={})
+    final = types.FunctionCall(id="s", name="lookup", args={"q": "a"})
+    reply = types.FunctionResponse(id="s", name="lookup", response={"ok": True})
+    events = []
+    for partial, part in [
+        (True, types.Part(function_call=start)),
+        (True, types.Part(function_call=marker)),
+        (False, types.Part(function_call=final, thought_signature=b"sig")),
+        (False, types.Part(function_response=reply)),
+    ]:
+        event = Event(author="agent", partial=partial, content=types.Content(parts=[part]))
+        events.extend(await _collect_events(translator, event))
+
+    key, = [e.tool_call_id for e in events if e.type == EventType.TOOL_CALL_START]
+    assert [e.tool_call_id for e in events if e.type == EventType.TOOL_CALL_END] == [key]
+    payload = "".join(e.delta for e in events if e.type == EventType.TOOL_CALL_ARGS)
+    assert json.loads(payload) == {"q": "a"}
+    assert [e.entity_id for e in events if e.type == EventType.REASONING_ENCRYPTED_VALUE] == [key]
+    assert [e.tool_call_id for e in events if e.type == EventType.TOOL_CALL_RESULT] == [key]
 
 
 @pytest.mark.asyncio
@@ -2163,3 +2232,69 @@ async def test_streaming_fc_preserves_configured_post_call_confirm_changes(emit_
     else:
         assert deferred == []
         assert translator.pending_interrupts == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["leaf", "nested"])
+@pytest.mark.parametrize("index", [10000, 10001])
+async def test_streaming_fc_array_index_allocation_cap(shape, index):
+    """Index 10000 streams and suppresses confirmation; index 10001 rejects without leaving empty [] or suppressing ADK 1.x literal confirmation."""
+    from google.adk.events import Event
+    from google.genai import types
+
+    path = f"$.items[{index}]" if shape == "leaf" else f"$.items[{index}].a"
+    expected_leaf = "x" if shape == "leaf" else {"a": "x"}
+    legacy_confirmed_args = {f"items[{index}]": expected_leaf}
+
+    translator = EventTranslator(streaming_function_call_arguments=True)
+    partial_fc = types.FunctionCall(
+        id="p1",
+        name="bulk_write",
+        partial_args=[
+            types.PartialArg(json_path=path, string_value="x", will_continue=False)
+        ],
+        will_continue=False,
+    )
+    confirmed_fc = types.FunctionCall(
+        id="c1",
+        name="bulk_write",
+        args=legacy_confirmed_args,
+    )
+    reply_fr = types.FunctionResponse(id="c1", name="bulk_write", response={"ok": True})
+
+    partial_events = await _collect_events(
+        translator,
+        Event(author="agent", partial=True, content=types.Content(parts=[types.Part(function_call=partial_fc)])),
+    )
+    confirmed_events = await _collect_events(
+        translator,
+        Event(author="agent", partial=False, content=types.Content(parts=[types.Part(function_call=confirmed_fc)])),
+    )
+    result_events = await _collect_events(
+        translator,
+        Event(author="agent", partial=False, content=types.Content(parts=[types.Part(function_response=reply_fr)])),
+    )
+
+    partial_starts = [e.tool_call_id for e in partial_events if e.type == EventType.TOOL_CALL_START]
+    partial_ends = [e.tool_call_id for e in partial_events if e.type == EventType.TOOL_CALL_END]
+    assert len(partial_starts) == 1
+    assert partial_ends == partial_starts
+
+    if index == 10000:
+        streamed_json = "".join(
+            e.delta for e in partial_events if e.type == EventType.TOOL_CALL_ARGS
+        )
+        parsed = json.loads(streamed_json)
+        assert len(parsed["items"]) == 10001
+        assert parsed["items"][10000] == expected_leaf
+        assert [e for e in confirmed_events if e.type == EventType.TOOL_CALL_START] == []
+        assert [e.tool_call_id for e in result_events if e.type == EventType.TOOL_CALL_RESULT] == partial_starts
+    else:
+        assert [e for e in partial_events if e.type == EventType.TOOL_CALL_ARGS] == []
+        confirmed_starts = [e.tool_call_id for e in confirmed_events if e.type == EventType.TOOL_CALL_START]
+        assert confirmed_starts == ["c1"]
+        confirmed_json = "".join(
+            e.delta for e in confirmed_events if e.type == EventType.TOOL_CALL_ARGS
+        )
+        assert json.loads(confirmed_json) == legacy_confirmed_args
+        assert [e.tool_call_id for e in result_events if e.type == EventType.TOOL_CALL_RESULT] == ["c1"]
