@@ -199,6 +199,12 @@ def test_plan_config_override_and_explicit_false():
         existing_tool_names=[], config={"inject_a2ui_tool": True},
     )
     assert off is None
+    # Explicit backend false wins over a forwarded true (client input).
+    refused = a2.plan_a2ui_injection(
+        model="m", state={"messages": [], "ag-ui": {"inject_a2ui_tool": True}},
+        existing_tool_names=[], config={"inject_a2ui_tool": False},
+    )
+    assert refused is None
 
 
 def test_plan_user_prevails():

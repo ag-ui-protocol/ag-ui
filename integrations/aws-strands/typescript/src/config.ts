@@ -330,7 +330,8 @@ export interface StrandsAgentConfig {
    * recovery tool and infers the model from the wrapped agent — no manual
    * `getA2UITools()` needed. Knobs:
    *   - `injectA2UITool` — opt in without the runtime flag; a string also names
-   *     the injected render tool to drop.
+   *     the injected render tool to drop. `false` turns auto-injection off even
+   *     when a request forwards the flag.
    *   - `defaultCatalogId` — catalog id stamped into auto-injected surfaces
    *     (must match the host renderer's catalog).
    *   - `guidelines.compositionGuide` — teaches the sub-agent the catalog's

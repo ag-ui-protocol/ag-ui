@@ -85,6 +85,29 @@ describe("A2UIMiddleware", () => {
       expect(mockAgent.runCalls[0].forwardedProps?.injectA2UITool).toBeUndefined();
     });
 
+    it.each([
+      { config: false, forwarded: true, expected: { other: 1 } },
+      { config: false, forwarded: "custom_render", expected: { other: 1 } },
+      { config: false, forwarded: false, expected: { other: 1, injectA2UITool: false } },
+      { config: undefined, forwarded: true, expected: { other: 1, injectA2UITool: true } },
+    ])(
+      "should resolve a client-sent flag $forwarded with config $config",
+      async ({ config, forwarded, expected }) => {
+        const middleware = new A2UIMiddleware({ injectA2UITool: config });
+        const mockAgent = new MockAgent([
+          { type: EventType.RUN_STARTED, runId: "test", threadId: "test" },
+          { type: EventType.RUN_FINISHED, runId: "test", threadId: "test" },
+        ]);
+
+        const input = createRunAgentInput({
+          forwardedProps: { other: 1, injectA2UITool: forwarded },
+        });
+        await collectEvents(middleware.run(input, mockAgent));
+
+        expect(mockAgent.runCalls[0].forwardedProps).toEqual(expected);
+      },
+    );
+
     it("should not duplicate tool if already present", async () => {
       const middleware = new A2UIMiddleware({ injectA2UITool: true });
       const mockAgent = new MockAgent([
