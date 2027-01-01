@@ -13,7 +13,7 @@ test("outside development, CAO is served only when CAO_URL is set", () => {
     assert.equal(isIntegrationAvailable(CAO, { NODE_ENV, CAO_URL: "" }), false, `${NODE_ENV}: empty`);
     assert.equal(isIntegrationAvailable(CAO, { NODE_ENV, CAO_URL: "  " }), false, `${NODE_ENV}: blank`);
     assert.equal(
-      isIntegrationAvailable(CAO, { NODE_ENV, CAO_URL: "http://127.0.0.1:8032" }),
+      isIntegrationAvailable(CAO, { NODE_ENV, CAO_URL: "http://127.0.0.1:8034" }),
       true,
       `${NODE_ENV}: set (CI's Dojo end-to-end run sets it for its stub)`,
     );
@@ -37,7 +37,7 @@ test("it reads the process environment when none is passed", () => {
     delete process.env.CAO_URL;
     Object.assign(process.env, { NODE_ENV: "production" });
     assert.equal(isIntegrationAvailable(CAO), false);
-    process.env.CAO_URL = "http://127.0.0.1:8032";
+    process.env.CAO_URL = "http://127.0.0.1:8034";
     assert.equal(isIntegrationAvailable(CAO), true);
   } finally {
     for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];

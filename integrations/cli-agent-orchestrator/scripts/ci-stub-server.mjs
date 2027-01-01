@@ -12,7 +12,7 @@
 // cao-server and Claude Code is scripts/e2e-local.sh.
 //
 //   HOST  default 0.0.0.0
-//   PORT  default 8032
+//   PORT  default 8034
 //
 // A user message containing "nothing pending" gets a run with no interrupt, to
 // show the page with no approval waiting. Any other message gets the interrupt.
@@ -20,7 +20,7 @@ import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
 
 const HOST = process.env.HOST || "0.0.0.0";
-const PORT = Number(process.env.PORT) || 8032;
+const PORT = Number(process.env.PORT) || 8034;
 
 const INTERRUPT = {
   id: "cao-stub-interrupt-1",

@@ -281,7 +281,7 @@ jobs:
           - suite: cli-agent-orchestrator
             test_path: tests/cliAgentOrchestratorTests
             services: ["dojo", "cli-agent-orchestrator"]
-            wait_on: http://localhost:9999,http-get://localhost:8032/health
+            wait_on: http://localhost:9999,http-get://localhost:8034/health
           - suite: crew-ai
             test_path: tests/crewAITests
             services: ["dojo", "crew-ai"]
