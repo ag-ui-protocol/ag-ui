@@ -132,6 +132,11 @@ const ALL_TARGETS = {
     name: "ADK Middleware",
     cwd: path.join(integrationsRoot, "adk-middleware/python/examples"),
   },
+  "adk-go": {
+    command: "go mod download && go build ./...",
+    name: "ADK Go",
+    cwd: path.join(integrationsRoot, "adk-middleware/go/examples"),
+  },
   antigravity: {
     command: "uv sync",
     name: "Antigravity",

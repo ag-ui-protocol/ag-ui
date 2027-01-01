@@ -486,6 +486,21 @@ const agentFilesMapper: Record<
       {},
     );
   },
+  "adk-go": (agentKeys: string[]) => {
+    return agentKeys.reduce(
+      (acc, agentId) => ({
+        ...acc,
+        [agentId]: [
+          path.join(
+            __dirname,
+            integrationsFolderPath,
+            `/adk-middleware/go/examples/${agentId}.go`,
+          ),
+        ],
+      }),
+      {},
+    );
+  },
   "aws-strands": (agentKeys: string[]) => {
     return agentKeys.reduce(
       (acc, agentId) => ({

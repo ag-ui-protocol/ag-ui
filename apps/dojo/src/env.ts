@@ -13,6 +13,7 @@ type envVars = {
   agentSpecUrl: string;
   pydanticAIUrl: string;
   adkMiddlewareUrl: string;
+  adkGoUrl: string;
   antigravityUrl: string;
   agentFrameworkPythonUrl: string;
   a2aUrl: string;
@@ -76,6 +77,7 @@ export default function getEnvVars(): envVars {
     agentSpecUrl: process.env.AGENT_SPEC_URL || "http://localhost:9003",
     pydanticAIUrl: process.env.PYDANTIC_AI_URL || "http://localhost:9000",
     adkMiddlewareUrl: process.env.ADK_MIDDLEWARE_URL || "http://localhost:8000",
+    adkGoUrl: process.env.ADK_GO_URL || "http://localhost:8034",
     antigravityUrl: process.env.ANTIGRAVITY_URL || "http://localhost:8029",
     agentFrameworkPythonUrl:
       process.env.AGENT_FRAMEWORK_PYTHON_URL || "http://localhost:8015",
