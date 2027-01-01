@@ -1700,27 +1700,80 @@ export class LangGraphAgent extends AbstractAgent {
       }
       if (detached()) return finish();
 
-      // A cancel can be accepted while the run is already ending, so an end
-      // event that reports success wins over it.
-      let stopped =
-        stoppedByServer ||
-        (this.cancelRequested && this.cancelSent && endStatus !== "success");
+      // A cancel can be accepted while the run is already ending. An end
+      // event that reports success wins over it. An end event with no status
+      // does not: null or {} leaves endStatus unset, so the accepted cancel
+      // is reconciled the same way as a stream that never sent end.
+      const cancelAccepted =
+        !stoppedByServer &&
+        this.cancelRequested &&
+        this.cancelSent &&
+        endStatus !== "success";
+      const serverRunId =
+        streamRunId || (run.serverRunIdKnown ? run.id : undefined);
+      let reconciledStatus: string | undefined;
+      let stopped = stoppedByServer || cancelAccepted;
+      if (
+        cancelAccepted &&
+        endStatus === undefined &&
+        serverRunId &&
+        typeof this.client.runs.get === "function"
+      ) {
+        // A late cancel request returns HTTP 204 even when the server already
+        // finished the run. Reconcile that run's status before reporting
+        // cancellation. A failed or timed-out lookup keeps the accepted
+        // cancel. A response after the deadline cannot change the outcome.
+        let lookupTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const result = await Promise.race([
+            this.client.runs.get(threadId, serverRunId),
+            new Promise<undefined>((resolve) => {
+              lookupTimer = setTimeout(
+                () => resolve(undefined),
+                CANCEL_RESPONSE_TIMEOUT_MS,
+              );
+            }),
+          ]);
+          reconciledStatus = result?.status;
+        } catch {
+          // Keep the accepted stop if the run status is unavailable.
+        } finally {
+          clearTimeout(lookupTimer);
+        }
+        if (detached()) return finish();
+        if (reconciledStatus === "success") {
+          stopped = false;
+        }
+      }
       // Unless the run stopped or reported its end, text, a tool call or
       // reasoning still open means the stream ended before the run did.
-      // RUN_FINISHED would report that run as a success.
-      let truncated = !stopped && !ended && this.hasOpenSpans();
+      // RUN_FINISHED would report that run as a success. A lookup that
+      // confirmed success is not that case: those spans are closed below.
+      let truncated =
+        reconciledStatus !== "success" &&
+        !stopped &&
+        !ended &&
+        this.hasOpenSpans();
       let finalState: ThreadState<State> | undefined;
-      if (!ended && !stopped && !truncated && this.receivedWholeMessage) {
+      // A confirmed success must take this path even when the reply was
+      // streamed (receivedWholeMessage stays false) or end carried no status.
+      // The terminal decision and the snapshots below share this checkpoint.
+      // Two later live reads could otherwise publish a successor run.
+      if (
+        reconciledStatus === "success" ||
+        (!ended && !stopped && !truncated && this.receivedWholeMessage)
+      ) {
         // A checkpoint can predate this run (exit durability) or still show
         // the interrupt being resumed. Check the run first so a new interrupt
         // reached during the lookup is visible in the final state below.
-        const serverRunId =
-          streamRunId || (run.serverRunIdKnown ? run.id : undefined);
         // Without a server ID or an explicit end, even an empty checkpoint
         // can belong to a previous run.
-        const status = serverRunId
-          ? (await this.client.runs.get(threadId, serverRunId)).status
-          : undefined;
+        const status =
+          reconciledStatus !== undefined
+            ? reconciledStatus
+            : serverRunId
+              ? (await this.client.runs.get(threadId, serverRunId)).status
+              : undefined;
         if (detached()) return finish();
         stopped = status === "interrupted";
         truncated = !stopped && status !== "success";
