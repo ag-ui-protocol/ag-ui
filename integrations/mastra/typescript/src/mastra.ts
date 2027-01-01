@@ -338,6 +338,25 @@ interface RemoteResumableAgent {
 // prefix, since a ResumeEntry round-trips nothing but the id.
 const TOOL_APPROVAL_TYPE = "mastra_tool_approval";
 const TOOL_APPROVAL_ID_PREFIX = "mastra-approval::";
+const REUSED_ID_PREFIX = "mastra-reused::";
+
+/** Reads the `[providerId, publicId]` pairs RunLifecycle.suspend encoded. */
+function parseReusedIds(encoded: string): Map<string, string> | undefined {
+  try {
+    const pairs: unknown = JSON.parse(decodeURIComponent(encoded));
+    const valid =
+      Array.isArray(pairs) &&
+      pairs.every(
+        (pair) =>
+          Array.isArray(pair) &&
+          pair.length === 2 &&
+          pair.every((id) => typeof id === "string" && id.length > 0),
+      );
+    return valid ? new Map(pairs as [string, string][]) : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Reads a tool approval answer: `true` or `{ approved: true }` approves,
@@ -371,7 +390,8 @@ function describeResumeValue(value: unknown): string {
  * rejects any other payload.
  */
 interface ResumeDirective {
-  publicId?: string;
+  /** The AG-UI ids of the run's open calls that differ from Mastra's. */
+  publicIds: Map<string, string>;
   interruptId: string;
   toolCallId: string;
   /** The id Mastra keys the suspended snapshot by. */
@@ -409,6 +429,8 @@ class RunLifecycle implements EventSink {
   private readonly startedToolCalls = new Map<string, string>();
   private readonly answeredToolCalls = new Set<string>();
   private readonly publicIds = new Map<string, string>();
+  /** Ids the client's history already holds a result for. */
+  private readonly reservedIds = new Set<string>();
   /** The message each started call belongs to, as the client sees it. */
   private readonly toolCallParents = new Map<string, string>();
   /** The run's sub-agent invocations (`subagentVisibility: "attributed"`). */
@@ -436,17 +458,29 @@ class RunLifecycle implements EventSink {
     return this.toolCallParents.get(this.publicId(toolCallId));
   }
 
-  restoreCall(providerId: string, publicId: string): void {
-    this.publicIds.set(providerId, publicId);
+  restoreCalls(publicIds: Map<string, string>): void {
+    for (const [providerId, publicId] of publicIds) {
+      this.publicIds.set(providerId, publicId);
+    }
   }
 
-  private publicId(providerId: string): string {
+  reserveAnswered(messages: Message[], pausedToolCallId?: string): void {
+    for (const message of messages) {
+      if (message.role === "tool") this.reservedIds.add(message.toolCallId);
+    }
+    // A client may answer the paused call itself before resuming it.
+    if (pausedToolCallId) {
+      this.reservedIds.delete(this.publicId(pausedToolCallId));
+    }
+  }
+
+  publicId(providerId: string): string {
     return this.publicIds.get(providerId) ?? providerId;
   }
 
   private startCall(providerId: string): string {
     const id = this.publicId(providerId);
-    if (!this.answeredToolCalls.has(id)) return id;
+    if (!this.answeredToolCalls.has(id) && !this.reservedIds.has(id)) return id;
     // Reopening an AG-UI ID would append to the old call, even for a different tool.
     const fresh = randomUUID();
     this.publicIds.set(providerId, fresh);
@@ -456,12 +490,18 @@ class RunLifecycle implements EventSink {
   suspend(interrupt: Interrupt): Interrupt {
     if (!interrupt.toolCallId) return interrupt;
     // A buffered call can pause before Mastra emits its start.
-    const id = this.startCall(interrupt.toolCallId);
-    if (id === interrupt.toolCallId) return interrupt;
+    const toolCallId = this.startCall(interrupt.toolCallId);
+    // Calls open beside the paused one answer on the resumed run, and only the
+    // interrupt id reaches it.
+    const open = [...this.publicIds].filter(
+      ([, publicId]) => !this.answeredToolCalls.has(publicId),
+    );
+    if (open.length === 0) return interrupt;
+    const encoded = encodeURIComponent(JSON.stringify(open));
     return {
       ...interrupt,
-      toolCallId: id,
-      id: `mastra-reused::${id}::${interrupt.id}`,
+      toolCallId,
+      id: `${REUSED_ID_PREFIX}${encoded}::${interrupt.id}`,
     };
   }
 
@@ -483,6 +523,20 @@ class RunLifecycle implements EventSink {
         return toolCallId === call.toolCallId
           ? event
           : ({ ...call, toolCallId } as BaseEvent);
+      }
+      case EventType.ACTIVITY_SNAPSHOT: {
+        const task = event as ActivitySnapshotEvent;
+        if (task.activityType !== MASTRA_BACKGROUND_TASK_ACTIVITY_TYPE)
+          return event;
+        const id = task.content.toolCallId;
+        if (typeof id !== "string") return event;
+        const key = task.subagentRunId ? `${task.subagentRunId}/${id}` : id;
+        const toolCallId = this.publicIds.get(key);
+        if (!toolCallId || this.answeredToolCalls.has(toolCallId)) return event;
+        return {
+          ...task,
+          content: { ...task.content, toolCallId },
+        } as ActivitySnapshotEvent;
       }
       case EventType.SUBAGENT_STARTED: {
         const start = event as SubagentStartedEvent;
@@ -1277,7 +1331,9 @@ export class MastraAgent extends AbstractAgent {
                 (input.messages ?? []).find(
                   (m) =>
                     m.role === "assistant" &&
-                    m.toolCalls?.some((tc) => tc.id === toolCallId),
+                    m.toolCalls?.some(
+                      (tc) => tc.id === lifecycle.publicId(toolCallId),
+                    ),
                 )?.id,
               createProcessor: (lane) =>
                 this.createLaneProcessor(lane, input.runId),
@@ -1474,6 +1530,9 @@ export class MastraAgent extends AbstractAgent {
           return;
         }
 
+        if (directive) lifecycle.restoreCalls(directive.publicIds);
+        lifecycle.reserveAnswered(input.messages ?? [], directive?.toolCallId);
+
         // A cancelled entry means the user declined the tool call. Close the
         // run without calling resumeStream. A pending approval is completed by
         // Mastra either way: a decline has to reach declineToolCall, so it
@@ -1492,8 +1551,6 @@ export class MastraAgent extends AbstractAgent {
         }
 
         if (directive) {
-          if (directive.publicId)
-            lifecycle.restoreCall(directive.toolCallId, directive.publicId);
           // Checked before any Mastra call so a malformed answer leaves the
           // approval pending in Mastra, still answerable.
           const approved = directive.approval
@@ -1584,8 +1641,7 @@ export class MastraAgent extends AbstractAgent {
               (m) =>
                 m.role === "assistant" &&
                 m.toolCalls?.some(
-                  (tc) =>
-                    tc.id === (directive.publicId ?? directive.toolCallId),
+                  (tc) => tc.id === lifecycle.publicId(directive.toolCallId),
                 ),
             )?.id,
           };
@@ -2116,10 +2172,22 @@ export class MastraAgent extends AbstractAgent {
       );
     }
     // ResumeEntry only returns the interrupt ID. Keep the original Mastra key intact.
-    const alias = /^mastra-reused::([0-9a-f-]{36})::/.exec(entry.interruptId);
-    const key = alias
-      ? entry.interruptId.slice(alias[0].length)
-      : entry.interruptId;
+    let key = entry.interruptId;
+    let publicIds = new Map<string, string>();
+    if (key.startsWith(REUSED_ID_PREFIX)) {
+      const end = key.indexOf("::", REUSED_ID_PREFIX.length);
+      const reused =
+        end < 0
+          ? undefined
+          : parseReusedIds(key.slice(REUSED_ID_PREFIX.length, end));
+      if (!reused) {
+        throw new ResumeRequestError(
+          `Invalid resume entry: interrupt ${entry.interruptId} has unreadable tool call ids`,
+        );
+      }
+      publicIds = reused;
+      key = key.slice(end + 2);
+    }
     const approval = key.startsWith(TOOL_APPROVAL_ID_PREFIX);
     const encodedId = approval
       ? key.slice(TOOL_APPROVAL_ID_PREFIX.length)
@@ -2133,7 +2201,7 @@ export class MastraAgent extends AbstractAgent {
     }
     return {
       interruptId: entry.interruptId,
-      publicId: alias?.[1],
+      publicIds,
       toolCallId,
       snapshotRunId: sep > 0 ? encodedId.slice(0, sep) : input.runId,
       approval,

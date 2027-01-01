@@ -530,6 +530,12 @@ export class SubagentLane {
           return;
         }
         break;
+      case "tool-call":
+        // A suppressed failure leaves its flag behind for a reused id.
+        if (typeof payload?.toolCallId === "string") {
+          this.failedCalls.delete(payload.toolCallId);
+        }
+        break;
       case "tool-error":
         if (typeof payload?.toolCallId === "string") {
           this.failedCalls.add(payload.toolCallId);

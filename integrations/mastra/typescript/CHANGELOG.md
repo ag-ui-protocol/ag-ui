@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- When a provider reuses a tool-call ID after a result, Mastra gives the next call a fresh AG-UI ID and emits its full lifecycle. A frontend call stays in `pendingToolCallIds` until its own result arrives (#3599).
+- When a provider reuses a tool-call ID after a result, Mastra gives the next call a fresh AG-UI ID and emits its full lifecycle. A frontend call stays in `pendingToolCallIds` until its own result arrives (#3599). The fresh IDs of calls still open carry over when a run pauses and resumes, and an ID with a result in the incoming messages is not used again.
 - `getCapabilities()` now declares the adapter package version as `identity.metadata.adapterVersion`, so a host can tell which bridge release an app runs.
 
 ## 2.1.1 — 2026-12-08

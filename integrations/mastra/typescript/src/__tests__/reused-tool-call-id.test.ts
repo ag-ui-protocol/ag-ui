@@ -314,6 +314,65 @@ describe.each([
       await verified(carried);
     });
 
+    it.each([true, false])(
+      "keeps both weather calls across approval (parallel=%s)",
+      async (parallel) => {
+        const email = {
+          toolCallId: "call_1",
+          toolName: "send_email",
+          args: ARGS,
+        };
+        const rome = weatherCall("Rome");
+        const agent = makeAgent({
+          streamServerToolCalls: enabled,
+          streamChunks: [
+            ...weatherCall("Paris"),
+            ...stepBoundary,
+            chunk("tool-call", email),
+            ...(parallel ? rome.slice(0, -1) : []),
+            chunk("tool-call-approval", email),
+          ],
+          resumeChunks: [
+            chunk("tool-result", { ...email, result: { sent: true } }),
+            ...(parallel ? rome.slice(-1) : [...stepBoundary, ...rome]),
+            ...finish,
+          ],
+        });
+        await agent.runAgent({ runId: "first" });
+        await agent.runAgent({
+          runId: "second",
+          resume: [
+            { ...resume[0], interruptId: agent.pendingInterrupts[0].id },
+          ],
+        });
+        const calls = agent.messages
+          .flatMap((m) => (m.role === "assistant" ? (m.toolCalls ?? []) : []))
+          .filter((c) => c.function.name === "get_weather");
+        expect(calls).toHaveLength(2);
+        expect(calls[1].id).not.toBe(calls[0].id);
+        const result = agent.messages.find(
+          (m) =>
+            m.role === "tool" &&
+            m.content === JSON.stringify({ city: "Rome", tempC: 21 }),
+        );
+        expect(result).toMatchObject({ toolCallId: calls[1].id });
+      },
+    );
+
+    it.each(["%", "%5B1%5D", "%5B%5B%22call_0%22%5D%5D"])(
+      "rejects an interrupt with unreadable call IDs (%s)",
+      async (encoded) => {
+        const agent = makeAgent({ resumeChunks });
+        const interruptId = `mastra-reused::${encoded}::${resume[0].interruptId}`;
+        await expect(
+          collectEvents(
+            agent,
+            makeInput({ resume: [{ ...resume[0], interruptId }] }),
+          ),
+        ).rejects.toThrow("unreadable tool call ids");
+      },
+    );
+
     it.each([false, true])(
       "tracks the frontend call separately (answered=%s)",
       async (answered) => {
@@ -419,6 +478,74 @@ describe.each(PATHS)("an attributed delegation (%s)", (_kind, make) => {
     await verified(events);
   });
 
+  it("omits a result after a hidden call with the same ID failed", async () => {
+    const chunks = capture("a-single");
+    const at = (type: string) =>
+      chunks.findIndex((c) => c.payload?.output?.type === type);
+    const hidden = ["tool-call", "tool-result"].map((type) => {
+      const copy = structuredClone(chunks[at(type)]);
+      copy.payload.output.payload.toolName = "updateWorkingMemory";
+      return copy;
+    });
+    hidden[1].payload.output.type = "tool-error";
+    hidden[1].payload.output.payload.error = { message: "memory failed" };
+    chunks.splice(at("tool-call-input-streaming-start"), 0, ...hidden);
+    const { agent } = make(chunks, {
+      ...attributed,
+      subagentToolResults: "omit",
+    });
+    const events = await collectEvents(agent, FIRST_TURN);
+    const results = ofType(events, EventType.TOOL_CALL_RESULT).filter(
+      (e) => e.subagentRunId,
+    );
+    expect(results.map((e) => e.content)).toEqual([""]);
+    await verified(events);
+  });
+
+  it("answers the sub-agent's reused call on the run that resumes it", async () => {
+    const chunks = capture("e2-suspend");
+    const at = (type: string) =>
+      chunks.findIndex((c) => c.payload?.output?.type === type);
+    const earlier = structuredClone(
+      chunks.slice(at("tool-call-input-streaming-start"), at("tool-call") + 1),
+    );
+    const answer = structuredClone(
+      capture("e2-suspend-resume").find(
+        (c) => c.payload?.output?.type === "tool-result",
+      ),
+    );
+    chunks.splice(at("tool-call-input-streaming-start"), 0, ...earlier, answer);
+    const events = await collectEvents(
+      make(chunks, attributed).agent,
+      FIRST_TURN,
+    );
+    await verified(events);
+    const started = ofType(events, EventType.TOOL_CALL_START).filter(
+      (e) => e.subagentRunId,
+    );
+    expect(started).toHaveLength(2);
+    expect(started[1].toolCallId).not.toBe(started[0].toolCallId);
+    const [interrupt] = ofType(events, EventType.RUN_FINISHED)[0].outcome
+      .interrupts;
+
+    const { agent, fake } = make([], attributed);
+    fake.resumeChunks = capture("e2-suspend-resume");
+    const resumed = await collectEvents(agent, {
+      ...FIRST_TURN,
+      resume: [
+        {
+          interruptId: interrupt.id,
+          status: "resolved",
+          payload: { answer: "yes" },
+        },
+      ],
+    });
+    const [result] = ofType(resumed, EventType.TOOL_CALL_RESULT).filter(
+      (e) => e.subagentRunId,
+    );
+    expect(result.toolCallId).toBe(started[1].toolCallId);
+  });
+
   it("answers a backgrounded call that reused a completed call's ID", async () => {
     const chunks = capture("a-single");
     const index = chunks.findIndex(
@@ -464,6 +591,10 @@ describe.each(PATHS)("an attributed delegation (%s)", (_kind, make) => {
         .at(-1).toolCallId,
       content: "The tool call ended without a result.",
     });
+    const task = ofType(events, EventType.ACTIVITY_SNAPSHOT).find(
+      (event) => event.content.taskId === "task-1",
+    );
+    expect(task?.content.toolCallId).toBe(results[1].toolCallId);
     await verified(events);
   });
 });
