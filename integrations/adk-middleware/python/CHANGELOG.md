@@ -272,6 +272,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Reconstruct valid incremental JSON across multi-argument, nested JSONPath
+  (`$.a.b`, `$.items[0].qty`), quoted selectors, non-string scalar (`bool`,
+  `number`, `null`), empty-container (`[]`, `{}`), out-of-order array index,
+  and final-chunk `partial_args` + `will_continue=False` streams in
+  `EventTranslator._translate_streaming_function_call`, and match completed
+  streamed calls one-for-one scoped to their originating response so parallel
+  same-name confirmed calls are not suppressed (#3748).
 - A `ToolMessage` with `error` set now reaches the model as a failure (#3800).
   The `FunctionResponse` carries the text as `error`, next to any `content`,
   and no longer gets the `success` and `status` defaults. Before, `error` was
