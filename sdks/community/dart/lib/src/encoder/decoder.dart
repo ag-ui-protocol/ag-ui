@@ -395,8 +395,9 @@ class EventDecoder {
         Validators.requireNonEmpty(event.messageId, 'messageId');
         Validators.requireNonEmpty(event.toolCallId, 'toolCallId');
       // `content` may be empty per canonical TS/Python schemas
-      // (`ToolCallResultEventSchema.content: z.string()` / pydantic
-      // `content: str`). Do not enforce non-empty here.
+      // (`ToolCallResultEventSchema.content: string | ContentPart[]` /
+      // pydantic `content: str | list[ContentPart]`). Do not enforce
+      // non-empty here.
       case ThinkingStartEvent():
         break;
       // ignore: deprecated_member_use_from_same_package

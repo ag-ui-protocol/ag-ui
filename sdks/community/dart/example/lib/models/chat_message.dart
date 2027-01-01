@@ -95,6 +95,17 @@ class ChatMessage {
     );
   }
 
+  /// Projects a tool result to display text: plain text as-is, multipart
+  /// content as its text parts joined (mirrors canonical TS `contentToText`).
+  static String toolResultText(ToolResultContent content) =>
+      switch (content) {
+        TextToolResultContent(:final text) => text,
+        PartsToolResultContent(:final parts) => parts
+            .whereType<TextInputContent>()
+            .map((part) => part.text)
+            .join('\n'),
+      };
+
   static ChatMessage fromUserMessage(UserMessage message) {
     return ChatMessage(
       id: message.id ?? 'user_${DateTime.now().millisecondsSinceEpoch}',
@@ -140,7 +151,7 @@ class ChatMessage {
         content: 'Tool Result',
         timestamp: timestamp,
         toolName: 'Tool',
-        toolResult: event.content,
+        toolResult: toolResultText(event.content),
       );
     }
 

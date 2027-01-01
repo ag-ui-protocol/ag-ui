@@ -143,7 +143,7 @@ void main() {
     expect(toolResult.messageId, 'result');
     expect(toolResult.toolCallId, 'c');
     expect(toolResult.subagentRunId, isNull);
-    expect(toolResult.content, 'found');
+    expect(toolResult.content.toJson(), 'found');
     final continuation = result.events[11] as TextMessageContentEvent;
     expect(continuation.messageId, 'child');
     expect(continuation.subagentRunId, 's');

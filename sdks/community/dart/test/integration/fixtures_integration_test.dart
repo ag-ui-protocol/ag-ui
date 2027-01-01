@@ -71,7 +71,7 @@ void main() {
         expect(toolArgs.delta, contains('AG-UI protocol'));
 
         final toolResult = decodedEvents.whereType<ToolCallResultEvent>().first;
-        expect(toolResult.content, contains('event-based protocol'));
+        expect(toolResult.content.toJson(), contains('event-based protocol'));
       });
 
       test('processes state management events', () {

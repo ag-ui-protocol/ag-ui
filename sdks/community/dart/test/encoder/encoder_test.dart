@@ -238,7 +238,7 @@ void main() {
         final result = decodedEvent as ToolCallResultEvent;
         expect(result.messageId, equals(originalEvent.messageId));
         expect(result.toolCallId, equals(originalEvent.toolCallId));
-        expect(result.content, equals(originalEvent.content));
+        expect(result.content.toJson(), equals(originalEvent.content.toJson()));
         expect(result.role, equals(originalEvent.role));
       });
 

@@ -332,7 +332,7 @@ void main() {
         expect(startEvent.parentMessageId, equals('msg-1'));
 
         final resultEvent = decodedEvents[3] as ToolCallResultEvent;
-        expect(resultEvent.content, equals('Found 5 results'));
+        expect(resultEvent.content.toJson(), equals('Found 5 results'));
         expect(resultEvent.role, equals(ToolCallResultRole.tool));
       });
 
