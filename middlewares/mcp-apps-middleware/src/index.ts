@@ -6,11 +6,16 @@ import {
   Tool,
   EventType,
   Message,
+  MessagesSnapshotEvent,
   ToolCall,
+  ToolCallArgsEvent,
+  ToolCallEndEvent,
   ToolCallResultEvent,
+  ToolCallStartEvent,
   ActivitySnapshotEvent,
   RunStartedEvent,
   RunFinishedEvent,
+  ToolMessage,
   PROTOCOL_VERSION,
 } from "@ag-ui/client";
 import { Observable, Subscription, from, switchMap } from "rxjs";
@@ -236,6 +241,110 @@ function convertMCPToolToAGUITool(mcpTool: {
 }
 
 /**
+ * Whether serialized tool-call arguments are something other than "" or {}.
+ * A lone "{" is the first streamed part of {}.
+ */
+function hasArguments(serialized: string): boolean {
+  return !["", "{", "{}"].includes(serialized.replace(/\s/g, ""));
+}
+
+/**
+ * Tracks the calls of one middleware run(), across all its runs, streams and
+ * continuations. Chunk events arrive already expanded to START / ARGS / END.
+ */
+class IssuedCalls {
+  /**
+   * Ids ever seen with arguments or under a second name, which may not run
+   * without arguments, and the first name seen per id. Both only grow.
+   */
+  private readonly needArguments = new Set<string>();
+  private readonly firstNames = new Map<string, string>();
+  /** Calls of the current run that may be executed when the stream ends, by id. */
+  private readonly executable = new Map<string, ToolCall>();
+  private readonly currentRunIds = new Set<string>();
+  /** Calls of the current run that have not reached TOOL_CALL_END, by id. */
+  private readonly openIds = new Set<string>();
+
+  constructor(messages: Message[]) {
+    this.noteMessages(messages);
+  }
+
+  record(event: BaseEvent): void {
+    if (event.type === EventType.RUN_STARTED) {
+      this.executable.clear();
+      this.openIds.clear();
+      this.noteMessages((event as RunStartedEvent).input?.messages ?? []);
+    } else if (event.type === EventType.MESSAGES_SNAPSHOT) {
+      this.noteMessages((event as MessagesSnapshotEvent).messages);
+    } else if (event.type === EventType.TOOL_CALL_START) {
+      const { toolCallId: id, toolCallName: name } =
+        event as ToolCallStartEvent;
+      // A repeated START begins the call anew.
+      const call: ToolCall = {
+        id,
+        type: "function",
+        function: { name, arguments: "" },
+      };
+      this.note(call);
+      this.executable.set(id, call);
+      this.currentRunIds.add(id);
+      this.openIds.add(id);
+    } else if (event.type === EventType.TOOL_CALL_END) {
+      this.openIds.delete((event as ToolCallEndEvent).toolCallId);
+    } else if (event.type === EventType.TOOL_CALL_ARGS) {
+      const { toolCallId, delta } = event as ToolCallArgsEvent;
+      const call = this.executable.get(toolCallId);
+      if (call) {
+        call.function.arguments += delta;
+        this.note(call);
+      }
+    } else if (event.type === EventType.TOOL_CALL_RESULT) {
+      // The agent answered the call itself.
+      this.executable.delete((event as ToolCallResultEvent).toolCallId);
+    } else if (event.type === EventType.RUN_FINISHED) {
+      const { outcome } = event as RunFinishedEvent;
+      // A call left open makes the run's event sequence invalid: the client
+      // rejects RUN_FINISHED, so none of the run's calls may execute.
+      if (this.openIds.size > 0 || (outcome && outcome.type !== "success")) {
+        for (const id of this.currentRunIds) this.executable.delete(id);
+      }
+      this.currentRunIds.clear();
+      this.openIds.clear();
+    }
+  }
+
+  /** Hand over the executable calls of a stream that ended. */
+  take(): ToolCall[] {
+    const calls = [...this.executable.values()];
+    this.executable.clear();
+    return calls;
+  }
+
+  /** Whether a call was issued without the arguments or name it was seen with. */
+  lacksArguments({ id, function: fn }: ToolCall): boolean {
+    return fn.arguments === "" && this.needArguments.has(id);
+  }
+
+  private noteMessages(messages: Message[]): void {
+    for (const message of messages) {
+      if (message.role === "assistant") message.toolCalls?.forEach(this.note);
+    }
+  }
+
+  private readonly note = ({ id, function: fn }: ToolCall): void => {
+    const firstName = this.firstNames.get(id) ?? fn.name;
+    this.firstNames.set(id, firstName);
+    // Checking the set first avoids rescanning long arguments on every delta.
+    if (
+      !this.needArguments.has(id) &&
+      (fn.name !== firstName || hasArguments(fn.arguments))
+    ) {
+      this.needArguments.add(id);
+    }
+  };
+}
+
+/**
  * MCP Apps middleware - executes model-visible tools and renders UI resources.
  */
 export class MCPAppsMiddleware extends Middleware {
@@ -288,7 +397,11 @@ export class MCPAppsMiddleware extends Middleware {
 
     // If no MCP servers configured, pass through using runNextWithState
     if (!this.config.mcpServers?.length) {
-      return this.processStream(this.runNextWithState(input, next), new Map());
+      return this.processStream(
+        this.runNextWithState(input, next),
+        new Map(),
+        new IssuedCalls(input.messages),
+      );
     }
 
     // Fetch model-visible tools from MCP servers and inject them
@@ -310,6 +423,7 @@ export class MCPAppsMiddleware extends Middleware {
         return this.processStream(
           this.runNextWithState(enhancedInput, next),
           toolsMap,
+          new IssuedCalls(enhancedInput.messages),
           { input: enhancedInput, next, rounds: 0 },
         );
       }),
@@ -483,6 +597,7 @@ export class MCPAppsMiddleware extends Middleware {
   private processStream(
     source: Observable<EventWithState>,
     toolsMap: Map<string, MCPToolInfo>,
+    issuedCalls: IssuedCalls,
     continuation?: {
       input: RunAgentInput;
       next: AbstractAgent;
@@ -499,6 +614,7 @@ export class MCPAppsMiddleware extends Middleware {
         next: (eventWithState) => {
           const event = eventWithState.event;
           if (event.type === EventType.RUN_ERROR) errored = true;
+          issuedCalls.record(event);
 
           // If we have a held RunFinished and a new event comes, flush it first
           if (heldRunFinished) {
@@ -534,16 +650,32 @@ export class MCPAppsMiddleware extends Middleware {
                 subscriber.complete();
                 return;
               }
-              const resultMessages: Message[] = [];
-              // Find tool calls that don't have a corresponding result message
-              const pendingToolCalls = this.findPendingToolCalls(
-                heldRunFinished.messages,
+              const resultMessages: ToolMessage[] = [];
+              // Execute only calls issued in the last run that target our
+              // injected MCP tools. The messages only tell which of them are
+              // still unanswered.
+              const pendingIds = new Set(
+                this.findPendingToolCalls(heldRunFinished.messages).map(
+                  (tc) => tc.id,
+                ),
               );
-
-              // Filter for MCP tool calls (tools we injected from MCP servers)
-              const pendingMCPToolCalls = pendingToolCalls.filter((tc) =>
-                toolsMap.has(tc.function.name),
-              );
+              // A call issued again without the arguments it had before stays
+              // open: they are never taken from the history or an earlier run,
+              // and {} is not what the agent asked for.
+              const withheldIds = new Set<string>();
+              const pendingMCPToolCalls = issuedCalls.take().filter((tc) => {
+                if (!pendingIds.has(tc.id) || !toolsMap.has(tc.function.name)) {
+                  return false;
+                }
+                if (issuedCalls.lacksArguments(tc)) {
+                  withheldIds.add(tc.id);
+                  console.warn(
+                    `MCP tool call ${tc.function.name} (${tc.id}) was issued again without its arguments and is left open`,
+                  );
+                  return false;
+                }
+                return true;
+              });
 
               // Bound all middleware-owned tool chains, including UI tools.
               if (
@@ -648,7 +780,12 @@ export class MCPAppsMiddleware extends Middleware {
                 continuation &&
                 resultMessages.length > 0 &&
                 !subscriber.closed &&
-                this.findPendingToolCalls(messages).length === 0
+                // An MCP call present only in the history will not be answered,
+                // so it doesn't hold up the continuation. A withheld call does.
+                this.findPendingToolCalls(messages).every(
+                  (tc) =>
+                    toolsMap.has(tc.function.name) && !withheldIds.has(tc.id),
+                )
               ) {
                 // The outer event subscriber may still be applying earlier events.
                 // Seed the next reducer with the complete resolved history, not just
@@ -670,6 +807,7 @@ export class MCPAppsMiddleware extends Middleware {
                   this.processStream(
                     this.runNextWithState(nextInput, continuation.next),
                     toolsMap,
+                    issuedCalls,
                     {
                       ...continuation,
                       input: nextInput,
@@ -691,7 +829,12 @@ export class MCPAppsMiddleware extends Middleware {
                 );
                 return;
               }
-              subscriber.next(heldRunFinished.event);
+              subscriber.next(
+                this.withoutAnsweredPendingCalls(
+                  heldRunFinished.event as RunFinishedEvent,
+                  resultMessages,
+                ),
+              );
             } catch (error) {
               subscriber.error(error);
             } finally {
@@ -706,6 +849,36 @@ export class MCPAppsMiddleware extends Middleware {
       subscriptions.add(subscription);
       return () => subscriptions.unsubscribe();
     });
+  }
+
+  /**
+   * Remove the calls answered by middleware-generated results from an explicit
+   * `pendingToolCallIds` list, preserving the order of the remaining IDs. A
+   * list that is absent stays absent: the client derives the correct one from
+   * the stream.
+   */
+  private withoutAnsweredPendingCalls(
+    event: RunFinishedEvent,
+    resultMessages: ToolMessage[],
+  ): RunFinishedEvent {
+    const outcome = event.outcome;
+    if (
+      outcome?.type !== "success" ||
+      outcome.pendingToolCallIds === undefined ||
+      resultMessages.length === 0
+    ) {
+      return event;
+    }
+    const answeredIds = new Set(resultMessages.map((m) => m.toolCallId));
+    return {
+      ...event,
+      outcome: {
+        ...outcome,
+        pendingToolCallIds: outcome.pendingToolCallIds.filter(
+          (id) => !answeredIds.has(id),
+        ),
+      },
+    };
   }
 
   /**

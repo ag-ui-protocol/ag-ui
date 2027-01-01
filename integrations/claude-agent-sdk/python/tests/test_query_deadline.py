@@ -200,3 +200,101 @@ async def test_native_deadline_stops_execution_while_reader_is_paused(make_input
     terminals = [e for e in rest if e.type in (EventType.RUN_ERROR, EventType.RUN_FINISHED)]
     assert [(e.type, e.message) for e in terminals] == [(EventType.RUN_ERROR, "Query timed out after 0.2s")]
     assert rest[-1].type == EventType.RUN_ERROR
+
+
+class _StartsAToolCallThenFailsWorker:
+    """Starts streaming a tool call, then hangs (``hang``) or fails."""
+
+    hang = True
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def start(self):
+        pass
+
+    def is_alive(self):
+        return True
+
+    def query(self, prompt, session_id="default"):
+        hang = self.hang
+
+        async def _gen():
+            yield stream_event({"type": "message_start", "message": {"id": "m1"}})
+            yield stream_event({"type": "content_block_start",
+                                "content_block": {"type": "tool_use", "id": "call-1", "name": "Bash"}})
+            yield stream_event({"type": "content_block_delta",
+                                "delta": {"type": "input_json_delta", "partial_json": '{"command": "sl'}})
+            if hang:
+                await asyncio.sleep(3600)
+            raise RuntimeError("the CLI went away")
+
+        return _gen()
+
+    async def abandon_inflight(self, timeout):
+        return True
+
+    async def stop(self, timeout=None):
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hang", [True, False], ids=["deadline", "error"])
+async def test_a_tool_call_open_when_the_run_fails_is_ended_before_the_run_error(make_input, monkeypatch, hang):
+    # AG-UI pairs every TOOL_CALL_START with a TOOL_CALL_END; a run cut off
+    # mid-call (its deadline, or an error) still ends the call it started.
+    worker = type("Worker", (_StartsAToolCallThenFailsWorker,), {"hang": hang})
+    monkeypatch.setattr("ag_ui_claude_sdk.adapter.SessionWorker", worker)
+    adapter = ClaudeAgentAdapter(name="t", query_timeout_seconds=0.2, heartbeat_interval=0)
+    try:
+        events = await asyncio.wait_for(_collect(adapter.run(_input(make_input))), timeout=5.0)
+    finally:
+        await adapter.shutdown()
+    types = [(e.type, getattr(e, "tool_call_id", None)) for e in events]
+    assert (EventType.TOOL_CALL_START, "call-1") in types
+    assert types.count((EventType.TOOL_CALL_END, "call-1")) == 1
+    assert types.index((EventType.TOOL_CALL_END, "call-1")) < types.index((EventType.RUN_ERROR, None))
+    assert types[-1] == (EventType.RUN_ERROR, None)
+
+
+class _StartsAToolCallThenFailsNative:
+    """Stand-in for ``NativeChildRecovery``: starts streaming a tool call, then
+    hangs until ``stop()`` (``hang``) or fails at once."""
+
+    hang = True
+
+    def __init__(self, config, automatic=None):
+        self.outcome = None
+        self.session_id = None
+        self.stopped = asyncio.Event()
+
+    async def run(self, input_data, options, prompt):
+        yield stream_event({"type": "message_start", "message": {"id": "m1"}})
+        yield stream_event({"type": "content_block_start",
+                            "content_block": {"type": "tool_use", "id": "call-1", "name": "Bash"}})
+        yield stream_event({"type": "content_block_delta",
+                            "delta": {"type": "input_json_delta", "partial_json": '{"command": "sl'}})
+        if self.hang:
+            await self.stopped.wait()
+        raise RuntimeError("native process killed")
+
+    def stop(self):
+        self.stopped.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hang", [True, False], ids=["deadline", "error"])
+async def test_a_tool_call_open_when_a_native_run_fails_is_ended_before_the_run_error(make_input, monkeypatch, hang):
+    native = type("Native", (_StartsAToolCallThenFailsNative,), {"hang": hang})
+    monkeypatch.setattr("ag_ui_claude_sdk.native_recovery.NativeChildRecovery", native)
+    adapter = ClaudeAgentAdapter(name="t", query_timeout_seconds=0.2, heartbeat_interval=0,
+                                 native_child_recovery=object())
+    try:
+        events = await asyncio.wait_for(_collect(adapter.run(_input(make_input))), timeout=5.0)
+    finally:
+        await adapter.shutdown()
+    types = [(e.type, getattr(e, "tool_call_id", None)) for e in events]
+    assert (EventType.TOOL_CALL_START, "call-1") in types
+    assert types.count((EventType.TOOL_CALL_END, "call-1")) == 1
+    assert types.index((EventType.TOOL_CALL_END, "call-1")) < types.index((EventType.RUN_ERROR, None))
+    assert types[-1] == (EventType.RUN_ERROR, None)

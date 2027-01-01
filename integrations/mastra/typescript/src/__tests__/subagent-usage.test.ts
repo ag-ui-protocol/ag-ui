@@ -223,6 +223,10 @@ describe.each(VISIBILITIES)("run usage with sub-agents (%s)", (_v, options) => {
 
         const second =
           path === "local" ? local([], options) : remoteAgent([], options);
+        // Another handle on the same agent: it finds the run paused above.
+        Object.assign(second.fake, {
+          lastStreamOpts: paused.fake.lastStreamOpts,
+        });
         second.fake.resumeChunks = withUsage(resume, {
           researcher: usage(107, 13),
         });

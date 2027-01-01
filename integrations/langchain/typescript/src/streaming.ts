@@ -7,7 +7,12 @@ import {
   ToolCallResultEvent,
   BaseEvent,
 } from "@ag-ui/client";
-import { TokenUsage, tokenUsageFromLangChainMetadata } from "@ag-ui/core";
+import {
+  ContentPart,
+  TokenUsage,
+  contentToText,
+  tokenUsageFromLangChainMetadata,
+} from "@ag-ui/core";
 import {
   AIMessage,
   AIMessageChunk,
@@ -62,6 +67,15 @@ function isStream(obj: any): obj is IterableReadableStream<any> {
 }
 
 /**
+ * The text of a complete message. Providers such as Anthropic return content
+ * as an array of blocks when a reply holds more than plain text; tool calls
+ * are read from `tool_calls`, so only the text blocks count here.
+ */
+function messageText(message: AIMessage | BaseMessageChunk): string {
+  return contentToText(message.content as string | ContentPart[]);
+}
+
+/**
  * Converts LangChain response to AG-UI events
  */
 export async function* streamLangChainResponse(
@@ -97,12 +111,13 @@ export async function* streamLangChainResponse(
     const messageId = randomUUID();
 
     // Emit text content if present
-    if (response.content) {
+    const text = messageText(response);
+    if (text) {
       yield {
         type: EventType.TEXT_MESSAGE_CHUNK,
         role: "assistant",
         messageId,
-        delta: String(response.content),
+        delta: text,
       } as TextMessageChunkEvent;
     }
 
@@ -135,13 +150,14 @@ export async function* streamLangChainResponse(
 
   // 3. Handle BaseMessageChunk (single chunk)
   if (isBaseMessageChunk(response)) {
-    if (response.content) {
+    const text = messageText(response);
+    if (text) {
       const messageId = randomUUID();
       yield {
         type: EventType.TEXT_MESSAGE_CHUNK,
         role: "assistant",
         messageId,
-        delta: String(response.content),
+        delta: text,
       } as TextMessageChunkEvent;
     }
     return;

@@ -431,6 +431,11 @@ export class WatsonxAgent extends AbstractAgent {
       if ("toolCallId" in m && m.toolCallId) {
         base.tool_call_id = m.toolCallId;
       }
+      if (m.role === "tool" && m.error) {
+        // watsonx has no error field, so the failure goes into the text.
+        const error = `Error: ${m.error}`;
+        base.content = base.content ? `${base.content}\n\n${error}` : error;
+      }
       if ("toolCalls" in m && m.toolCalls) {
         base.tool_calls = m.toolCalls.map((tc) => ({
           id: tc.id,

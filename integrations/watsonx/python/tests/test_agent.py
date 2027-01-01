@@ -506,6 +506,34 @@ class TestRequestConstruction:
         assert body["messages"][0]["content"] == "Test msg"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "content, expected",
+        [
+            ("", "Error: Permission denied"),
+            ("partial output", "partial output\n\nError: Permission denied"),
+        ],
+    )
+    async def test_sends_error_of_failed_tool(self, content, expected):
+        agent = _make_agent()
+        response = _mock_stream_response(_sse_lines(_text_chunk("Hi")))
+        client_ctx = _mock_httpx_client(response)
+        message = AGUIToolMessage(
+            id="m-1",
+            role="tool",
+            tool_call_id="tc-1",
+            content=content,
+            error="Permission denied",
+        )
+
+        with patch("ag_ui_watsonx.agent.httpx.AsyncClient", return_value=client_ctx):
+            await _collect_events(agent, _make_input(messages=[message]))
+
+        body = client_ctx._value.stream.call_args[1]["json"]
+        assert body["messages"] == [
+            {"role": "tool", "content": expected, "tool_call_id": "tc-1"}
+        ]
+
+    @pytest.mark.asyncio
     async def test_correct_endpoint_url(self):
         agent = _make_agent(region="us-south", instance_id="my-inst", agent_id="my-agent")
         response = _mock_stream_response(_sse_lines(_text_chunk("Hi")))
