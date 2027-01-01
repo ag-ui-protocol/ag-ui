@@ -37,6 +37,12 @@ class AgUiClientConfig {
   /// Maximum number of retry attempts
   final int maxRetries;
 
+  /// By default, `runAgent` and `runAgentInput` send `"protocolVersion": "1.0"`.
+  ///
+  /// Set `declareProtocolVersion: false` to omit the field when connecting
+  /// to a server known to predate it.
+  final bool declareProtocolVersion;
+
   /// Whether to include credentials in requests
   final bool withCredentials;
 
@@ -48,6 +54,7 @@ class AgUiClientConfig {
     BackoffStrategy? backoffStrategy,
     this.maxRetries = 3,
     this.withCredentials = false,
+    this.declareProtocolVersion = true,
   }) : backoffStrategy = backoffStrategy ?? ExponentialBackoff();
 
   /// Create a copy with modified fields
@@ -59,6 +66,7 @@ class AgUiClientConfig {
     BackoffStrategy? backoffStrategy,
     int? maxRetries,
     bool? withCredentials,
+    bool? declareProtocolVersion,
   }) {
     return AgUiClientConfig(
       baseUrl: baseUrl ?? this.baseUrl,
@@ -68,6 +76,8 @@ class AgUiClientConfig {
       backoffStrategy: backoffStrategy ?? this.backoffStrategy,
       maxRetries: maxRetries ?? this.maxRetries,
       withCredentials: withCredentials ?? this.withCredentials,
+      declareProtocolVersion:
+          declareProtocolVersion ?? this.declareProtocolVersion,
     );
   }
 }
