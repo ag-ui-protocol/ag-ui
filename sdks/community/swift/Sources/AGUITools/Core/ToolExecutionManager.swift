@@ -9,8 +9,11 @@ import Foundation
 /// `ToolExecutionManager` acts as middleware in the event pipeline:
 /// - All events from the upstream source are forwarded unchanged.
 /// - Tool call events (`ToolCallStartEvent`, `ToolCallArgsEvent`, `ToolCallEndEvent`) are
-///   intercepted and used to drive tool execution.
-/// - Tool execution happens concurrently with event forwarding.
+///   intercepted and used to drive tool execution — but only for tools registered in the
+///   ``ToolRegistry``. Calls to any other tool are the agent's own (server-side) tools and
+///   are left alone: they are forwarded like every other event and never executed here.
+/// - A call runs once, when its run closes (`RUN_FINISHED`, `RUN_ERROR` or the end of the
+///   stream): until then a new `TOOL_CALL_START` can reopen it and add arguments.
 /// - Execution lifecycle notifications are published via `executionEvents`.
 ///
 /// ## Usage
@@ -42,8 +45,11 @@ public actor ToolExecutionManager {
     /// Per-tool error handlers, keyed by tool name.
     /// Each tool gets its own circuit breaker so one tool's failures don't block others.
     private var errorHandlers: [String: ToolErrorHandler] = [:]
-    private var activeExecutions: [String: Task<Void, Never>] = [:]
-    private var toolCallBuffer: [String: ToolCallBuilder] = [:]
+    /// Calls being received, in start order, keyed by the stream that started them, so two
+    /// streams (for example two threads) that reuse a tool call ID don't mix.
+    private var toolCallBuffer: [UUID: [ToolCallBuilder]] = [:]
+    /// Executions in progress, each under its own ID, so one that ends removes only itself.
+    private var activeExecutions: [UUID: ActiveExecution] = [:]
 
     // Continuation for the execution events stream
     private var eventsContinuation: AsyncStream<ToolExecutionEvent>.Continuation?
@@ -92,7 +98,8 @@ public actor ToolExecutionManager {
     ///
     /// All events are passed through unchanged. Tool execution happens as a side
     /// effect of consuming the returned stream. The manager awaits any in-flight
-    /// tool executions before the stream terminates.
+    /// tool executions before the stream terminates, also when `events` throws: the
+    /// original error is then rethrown once they are done.
     ///
     /// - Parameters:
     ///   - events: The upstream event sequence to process.
@@ -104,16 +111,18 @@ public actor ToolExecutionManager {
         threadId: String?,
         runId: String?
     ) -> AsyncThrowingStream<any AGUIEvent, Error> where S.Element == any AGUIEvent {
-        AsyncThrowingStream { continuation in
+        let streamId = UUID()
+        return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
                     for try await event in events {
                         continuation.yield(event)
-                        await self.handleEvent(event, threadId: threadId, runId: runId)
+                        await self.handleEvent(event, streamId: streamId, threadId: threadId, runId: runId)
                     }
-                    await self.awaitAllExecutions()
+                    await self.settleCalls(of: streamId, threadId: threadId, runId: runId)
                     continuation.finish()
                 } catch {
+                    await self.settleCalls(of: streamId, threadId: threadId, runId: runId)
                     continuation.finish(throwing: error)
                 }
             }
@@ -123,8 +132,10 @@ public actor ToolExecutionManager {
 
     /// Cancels all active tool execution tasks.
     public func cancelAllExecutions() {
-        activeExecutions.values.forEach { $0.cancel() }
+        activeExecutions.values.forEach { $0.task.cancel() }
         activeExecutions.removeAll()
+        // Closed calls waiting for their run to close are not started either.
+        toolCallBuffer = toolCallBuffer.mapValues { $0.filter { !$0.isClosed } }
     }
 
     /// Returns the count of currently executing tool calls.
@@ -134,42 +145,64 @@ public actor ToolExecutionManager {
 
     /// Returns true if a specific tool call is still executing.
     public func isExecuting(toolCallId: String) -> Bool {
-        activeExecutions[toolCallId] != nil
+        activeExecutions.values.contains { $0.toolCallId == toolCallId }
+    }
+
+    package func executingCallIds(runId: String) -> Set<String> {
+        Set(activeExecutions.values.filter { $0.runId == runId }.map(\.toolCallId))
+    }
+
+    package func waitForExecution(toolCallId: String, runId: String) async {
+        for execution in activeExecutions.values where execution.runId == runId && execution.toolCallId == toolCallId {
+            await execution.task.value
+        }
     }
 
     // MARK: - Private helpers
 
-    private func handleEvent(_ event: any AGUIEvent, threadId: String?, runId: String?) async {
+    private func handleEvent(_ event: any AGUIEvent, streamId: UUID, threadId: String?, runId: String?) async {
         switch event {
         case let e as ToolCallStartEvent:
-            toolCallBuffer[e.toolCallId] = ToolCallBuilder(id: e.toolCallId, name: e.toolCallName)
+            // Only calls to tools this client registered are client-side (frontend) tools.
+            // Any other name belongs to a tool the agent runs itself (a backend tool, whose
+            // result arrives as TOOL_CALL_RESULT): ignore it entirely — no buffering, no
+            // execution, no lifecycle event and no response sent back to the agent.
+            // Its ARGS/END events are then ignored too, because nothing is buffered for its id.
+            // A start for a call this run already made reopens it: its arguments continue.
+            if updateCall(e.toolCallId, of: streamId, { $0.isClosed = false }) {
+                return
+            }
+            guard await toolRegistry.isToolRegistered(toolName: e.toolCallName) else { return }
+            toolCallBuffer[streamId, default: []].append(ToolCallBuilder(id: e.toolCallId, name: e.toolCallName))
             eventsContinuation?.yield(.started(toolCallId: e.toolCallId, toolName: e.toolCallName))
 
         case let e as ToolCallArgsEvent:
-            toolCallBuffer[e.toolCallId]?.appendArguments(e.delta)
+            updateCall(e.toolCallId, of: streamId) { $0.appendArguments(e.delta) }
 
         case let e as ToolCallEndEvent:
-            guard let builder = toolCallBuffer.removeValue(forKey: e.toolCallId) else { return }
-            let toolCall = builder.build()
-            let execTask = Task {
-                await self.executeToolCall(toolCall, threadId: threadId, runId: runId)
-            }
-            activeExecutions[e.toolCallId] = execTask
+            updateCall(e.toolCallId, of: streamId) { $0.isClosed = true }
 
-        case is RunFinishedEvent, is RunErrorEvent:
-            // Tool execution tasks will be awaited in processEventStream after the loop
-            break
+        case let e as ToolCallResultEvent:
+            updateCall(e.toolCallId, of: streamId) { $0.isAnswered = true }
+
+        case let e as MessagesSnapshotEvent:
+            reconcileCalls(of: streamId, with: e.messages)
+
+        case is RunStartedEvent, is RunFinishedEvent, is RunErrorEvent:
+            // The run closed (or a new one starts): its calls can't be reopened any more. The
+            // executions are awaited in processEventStream after the loop.
+            startClosedCalls(of: streamId, threadId: threadId, runId: runId)
 
         default:
             break
         }
     }
 
-    private func executeToolCall(_ toolCall: ToolCall, threadId: String?, runId: String?) async {
+    private func executeToolCall(_ toolCall: ToolCall, executionId: UUID, threadId: String?, runId: String?) async {
         let toolCallId = toolCall.id
         let toolName = toolCall.function.name
 
-        defer { activeExecutions.removeValue(forKey: toolCallId) }
+        defer { activeExecutions.removeValue(forKey: executionId) }
 
         eventsContinuation?.yield(.executing(toolCallId: toolCallId, toolName: toolName))
 
@@ -182,19 +215,11 @@ public actor ToolExecutionManager {
                 let result = try await toolRegistry.execute(context: context)
                 await handler.recordSuccess()
 
-                let content: String
-                if let data = result.result, let decoded = String(data: data, encoding: .utf8), !decoded.isEmpty {
-                    content = decoded
-                } else if let msg = result.message, !msg.isEmpty {
-                    content = msg
-                } else {
-                    content = result.success ? "true" : "false"
-                }
-
                 let toolMessage = ToolMessage(
                     id: "msg_\(UUID().uuidString)",
-                    content: content,
-                    toolCallId: toolCallId
+                    content: result.responseContent,
+                    toolCallId: toolCallId,
+                    error: result.success ? nil : (result.message ?? result.responseContent)
                 )
                 // Issue 26: surface delivery failures instead of silently discarding them.
                 do {
@@ -222,7 +247,8 @@ public actor ToolExecutionManager {
                     let errorMessage = ToolMessage(
                         id: "msg_\(UUID().uuidString)",
                         content: "Error: \(message)",
-                        toolCallId: toolCallId
+                        toolCallId: toolCallId,
+                        error: message
                     )
                     do {
                         try await responseHandler.sendToolResponse(errorMessage, threadId: threadId, runId: runId)
@@ -238,10 +264,12 @@ public actor ToolExecutionManager {
 
                 case .circuitOpen:
                     let circuitError = "Circuit breaker open"
+                    let unavailable = "Tool '\(toolName)' is temporarily unavailable"
                     let errorMessage = ToolMessage(
                         id: "msg_\(UUID().uuidString)",
-                        content: "Error: Tool '\(toolName)' is temporarily unavailable",
-                        toolCallId: toolCallId
+                        content: "Error: \(unavailable)",
+                        toolCallId: toolCallId,
+                        error: unavailable
                     )
                     do {
                         try await responseHandler.sendToolResponse(errorMessage, threadId: threadId, runId: runId)
@@ -259,23 +287,88 @@ public actor ToolExecutionManager {
         }
     }
 
-    private func awaitAllExecutions() async {
-        let tasks = Array(activeExecutions.values)
-        for task in tasks {
-            await task.value
+    /// Changes a call `streamId` is receiving. Returns `false` when it has no such call.
+    @discardableResult
+    private func updateCall(
+        _ toolCallId: String, of streamId: UUID, _ change: (inout ToolCallBuilder) -> Void
+    ) -> Bool {
+        guard var calls = toolCallBuffer[streamId],
+              let index = calls.firstIndex(where: { $0.id == toolCallId })
+        else { return false }
+        change(&calls[index])
+        toolCallBuffer[streamId] = calls
+        return true
+    }
+
+    private func reconcileCalls(of streamId: UUID, with messages: [any Message]) {
+        guard var calls = toolCallBuffer[streamId] else { return }
+        let restated = messages.flatMap { ($0 as? AssistantMessage)?.toolCalls ?? [] }
+        let functions = Dictionary(restated.map { ($0.id, $0.function) }, uniquingKeysWith: { $1 })
+        let answeredIds = Set(messages.compactMap { ($0 as? ToolMessage)?.toolCallId })
+        calls.removeAll { call in
+            guard let function = functions[call.id] else { return call.isClosed }
+            return function.name != call.name
+        }
+        for index in calls.indices {
+            let id = calls[index].id
+            calls[index].arguments = functions[id]?.arguments ?? calls[index].arguments
+            calls[index].isAnswered = calls[index].isAnswered || answeredIds.contains(id)
+        }
+        toolCallBuffer[streamId] = calls
+    }
+
+    /// Starts the stream's closed calls, once each. A call left open is discarded: its
+    /// arguments were cut off. So is a call the server answered. A cancelled stream starts nothing.
+    private func startClosedCalls(of streamId: UUID, threadId: String?, runId: String?) {
+        let calls = toolCallBuffer.removeValue(forKey: streamId) ?? []
+        guard !Task.isCancelled else { return }
+        for builder in calls where builder.isClosed && !builder.isAnswered {
+            let executionId = UUID()
+            let task = Task {
+                await self.executeToolCall(
+                    builder.build(), executionId: executionId, threadId: threadId, runId: runId
+                )
+            }
+            activeExecutions[executionId] = ActiveExecution(
+                streamId: streamId, runId: runId, toolCallId: builder.id, task: task
+            )
         }
     }
+
+    /// Runs what a stream that ended or failed left to run, and waits for it, so every started
+    /// tool has delivered its result. A cancelled stream starts nothing and doesn't wait.
+    private func settleCalls(of streamId: UUID, threadId: String?, runId: String?) async {
+        guard !Task.isCancelled else {
+            toolCallBuffer.removeValue(forKey: streamId)
+            return
+        }
+        startClosedCalls(of: streamId, threadId: threadId, runId: runId)
+        for execution in activeExecutions.values.filter({ $0.streamId == streamId }) {
+            await execution.task.value
+        }
+    }
+}
+
+/// A tool execution in progress, and the stream, run and call it belongs to.
+private struct ActiveExecution {
+    let streamId: UUID
+    let runId: String?
+    let toolCallId: String
+    let task: Task<Void, Never>
 }
 
 // MARK: - ToolCallBuilder
 
 /// Builds a `ToolCall` from streaming events by accumulating argument deltas.
 ///
-/// Value type: all mutation happens inside the `ToolExecutionManager` actor,
+/// Value type: all mutation happens inside the `ToolExecutionManager` actor.
 private struct ToolCallBuilder {
     let id: String
     let name: String
-    private(set) var arguments: String = ""
+    var arguments: String = ""
+    /// Whether `TOOL_CALL_END` arrived, and no later start reopened the call.
+    var isClosed = false
+    var isAnswered = false
 
     init(id: String, name: String) {
         self.id = id
@@ -283,6 +376,7 @@ private struct ToolCallBuilder {
     }
 
     mutating func appendArguments(_ delta: String) {
+        guard !isClosed else { return }
         arguments += delta
     }
 
