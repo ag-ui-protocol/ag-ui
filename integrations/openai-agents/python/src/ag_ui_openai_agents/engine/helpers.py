@@ -9,6 +9,8 @@ import logging
 import uuid
 from typing import Any
 
+from pydantic import BaseModel
+
 logger = logging.getLogger(__name__)
 
 
@@ -72,6 +74,38 @@ def read_attr(obj: Any, name: str) -> Any:
     return getattr(obj, name, None)
 
 
+def _json_default(value: Any) -> Any:
+    """json.dumps fallback: a pydantic model as its own JSON, else str(value)."""
+    if isinstance(value, BaseModel):
+        try:
+            # Pydantic's JSON mode applies the model's serializers and handles
+            # keys json.dumps rejects. Decoded so the outer dump can embed it.
+            return json.loads(value.model_dump_json())
+        except Exception as exc:  # noqa: BLE001 — a custom serializer can raise
+            # Not str(value): a model's repr can show excluded or masked fields.
+            logger.debug("Could not serialize a tool output model: %s", type(exc).__name__)
+            return "<unserializable model>"
+    try:
+        model_dump = getattr(value, "model_dump", None)
+        if callable(model_dump):
+            return model_dump()
+    except Exception as exc:  # noqa: BLE001 — never let stringification raise
+        logger.debug("model_dump() failed during stringification: %s", type(exc).__name__)
+    return str(value)
+
+
+def _with_json_keys(value: Any) -> Any:
+    """Copy nested containers, turning dict keys json.dumps rejects into strings."""
+    if isinstance(value, dict):
+        return {
+            k if k is None or isinstance(k, (str, int, float)) else str(k): _with_json_keys(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_with_json_keys(v) for v in value]
+    return value
+
+
 def to_string(value: Any) -> str:
     """Best-effort stringification for tool outputs and content payloads.
 
@@ -85,17 +119,15 @@ def to_string(value: Any) -> str:
         return ""
     if isinstance(value, str):
         return value
-    # Pydantic models are a common tool return type; serialize their fields
-    # rather than falling through to an opaque quoted repr via default=str.
-    model_dump = getattr(value, "model_dump", None)
-    if callable(model_dump):
-        try:
-            value = model_dump()
-        except Exception as exc:  # noqa: BLE001 — never let stringification raise
-            logger.debug("model_dump() failed during stringification: %s", exc)
     try:
-        return json.dumps(value, default=str)
-    except (TypeError, ValueError):
+        return json.dumps(value, default=_json_default)
+    except TypeError:
+        # default= is not called for dict keys, so a date key lands here.
+        try:
+            return json.dumps(_with_json_keys(value), default=_json_default)
+        except (TypeError, ValueError, RecursionError):
+            return str(value)
+    except ValueError:
         return str(value)
 
 
