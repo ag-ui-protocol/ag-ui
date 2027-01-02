@@ -468,7 +468,8 @@ final class SseReconnectionTests: XCTestCase {
     }
 
     func testEventStream_lastEventIdIsSetEvenWhenEventFailsToDecode() async throws {
-        // The id: field must be captured even if the data: JSON is undecodable
+        // The id: field must be captured even if the data: JSON is undecodable,
+        // so it is available as the resume cursor after the stream fails.
         let sseData = """
         id: orphan-id
         data: this-is-not-valid-json
@@ -478,7 +479,12 @@ final class SseReconnectionTests: XCTestCase {
         let bytes = asyncBytes(from: sseData)
         let stream = EventStream(bytes: bytes, decoder: AGUIEventDecoder())
 
-        for try await _ in stream {}
+        do {
+            for try await _ in stream {}
+            XCTFail("Expected stream to throw EventDecodingError.invalidJSON")
+        } catch let error as EventDecodingError {
+            XCTAssertEqual(error, .invalidJSON)
+        }
 
         let lastId = await stream.lastEventId
         XCTAssertEqual(
