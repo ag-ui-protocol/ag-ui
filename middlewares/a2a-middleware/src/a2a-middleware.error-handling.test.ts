@@ -1711,4 +1711,254 @@ describe("A2A v1.0 and v0.3 wire interoperability", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("preserves replacement runs started synchronously inside an abort complete callback", async () => {
+    const agent = new A2AMiddlewareAgent({
+      agentUrls: [],
+      orchestrationAgent: new StubOrchestrationAgent([]),
+    });
+    // Replace orchestrationAgent with a stream that stays open until cancelled.
+    agent.orchestrationAgent = {
+      clone: () => agent.orchestrationAgent,
+      addMessage: () => {},
+      run: () => new Observable<BaseEvent>(() => {}),
+    } as unknown as AbstractAgent;
+
+    let replacementCompleted = false;
+    const replacementEvents: BaseEvent[] = [];
+
+    agent.run(makeInput()).subscribe({
+      complete: () => {
+        agent.run(makeInput()).subscribe({
+          next: (event) => replacementEvents.push(event),
+          complete: () => {
+            replacementCompleted = true;
+          },
+        });
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    agent.abortRun();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(replacementCompleted).toBe(false);
+
+    agent.abortRun();
+    expect(replacementCompleted).toBe(true);
+    expect(replacementEvents).toContainEqual(
+      expect.objectContaining({ type: EventType.RUN_ERROR, code: "abort" }),
+    );
+  });
+
+  it("aborts sibling parallel delegated requests when one delegation fails", async () => {
+    const siblingSignals: AbortSignal[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url, init) => {
+        const href = String(url);
+        if (!init?.method || init.method === "GET") {
+          return Promise.resolve(
+            Response.json({
+              name: "Parallel Dept",
+              description: "Handles parallel delegations",
+              version: "1.0.0",
+              supportedInterfaces: [
+                {
+                  url: "https://parallel.example/rpc",
+                  protocolBinding: "JSONRPC",
+                  protocolVersion: "1.0",
+                  tenant: "",
+                },
+              ],
+              capabilities: {},
+              defaultInputModes: ["text/plain"],
+              defaultOutputModes: ["text/plain"],
+              skills: [],
+            }),
+          );
+        }
+        const body = JSON.parse(String(init.body));
+        const text = body.params?.message?.parts?.[0]?.text ?? "";
+        if (text === "fail-fast") {
+          return Promise.resolve(
+            new Response("Internal Error", { status: 500 }),
+          );
+        }
+        const signal = init.signal as AbortSignal;
+        siblingSignals.push(signal);
+        return new Promise<Response>((_resolve, reject) => {
+          signal.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true },
+          );
+        });
+      }),
+    );
+
+    try {
+      const orchestrationAgent = new StubOrchestrationAgent([
+        { type: EventType.RUN_STARTED, threadId: "t1", runId: "r1" } as BaseEvent,
+        {
+          type: EventType.TOOL_CALL_START,
+          toolCallId: "call-fail",
+          toolCallName: TOOL_NAME,
+        } as BaseEvent,
+        {
+          type: EventType.TOOL_CALL_ARGS,
+          toolCallId: "call-fail",
+          delta: JSON.stringify({ agentName: "Parallel Dept", task: "fail-fast" }),
+        } as BaseEvent,
+        {
+          type: EventType.TOOL_CALL_END,
+          toolCallId: "call-fail",
+        } as BaseEvent,
+        {
+          type: EventType.TOOL_CALL_START,
+          toolCallId: "call-slow",
+          toolCallName: TOOL_NAME,
+        } as BaseEvent,
+        {
+          type: EventType.TOOL_CALL_ARGS,
+          toolCallId: "call-slow",
+          delta: JSON.stringify({ agentName: "Parallel Dept", task: "slow-sibling" }),
+        } as BaseEvent,
+        {
+          type: EventType.TOOL_CALL_END,
+          toolCallId: "call-slow",
+        } as BaseEvent,
+        { type: EventType.RUN_FINISHED, threadId: "t1", runId: "r1" } as BaseEvent,
+      ]);
+
+      const agent = new A2AMiddlewareAgent({
+        agentUrls: ["https://parallel.example"],
+        orchestrationAgent,
+      });
+
+      const result = await collect(agent);
+      expect(result.completed).toBe(false);
+      expect(result.events).toContainEqual(
+        expect.objectContaining({ type: EventType.RUN_ERROR }),
+      );
+      expect(siblingSignals).toHaveLength(1);
+      expect(siblingSignals[0].aborted).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("forwards cancellation when a caller invokes abortRun() directly on the HttpAgent orchestrator", async () => {
+    const observedSignals: AbortSignal[] = [];
+    const httpOrchestrator = new HttpAgent({
+      url: "https://orchestrator-direct-abort.example/run",
+      fetch: vi.fn((_url, init) => {
+        const signal = init?.signal as AbortSignal | undefined;
+        if (signal) {
+          observedSignals.push(signal);
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true },
+          );
+        });
+      }),
+    });
+
+    const middleware = new A2AMiddlewareAgent({
+      agentUrls: [],
+      orchestrationAgent: httpOrchestrator,
+    });
+
+    const runPromise = middleware.runAgent();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(observedSignals).toHaveLength(1);
+    expect(observedSignals[0].aborted).toBe(false);
+
+    httpOrchestrator.abortRun();
+    await expect(runPromise).resolves.toBeDefined();
+    expect(observedSignals[0].aborted).toBe(true);
+  });
+
+  it("does not overwrite caller-supplied agentCards/agentClients after discovery fails or rejects late", async () => {
+    let fetchCalls = 0;
+    let rejectPendingDiscovery!: (reason?: unknown) => void;
+    const pendingFetch = new Promise<Response>((_resolve, reject) => {
+      rejectPendingDiscovery = reject;
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => {
+        fetchCalls += 1;
+        if (fetchCalls === 1) {
+          return Promise.reject(new Error("initial discovery down"));
+        }
+        return pendingFetch;
+      }),
+    );
+
+    const injectedCard = {
+      name: "Injected Dept",
+      description: "Provided directly by caller",
+      version: "1.0.0",
+      provider: undefined,
+      supportedInterfaces: [],
+      capabilities: { extensions: [] },
+      defaultInputModes: ["text/plain"],
+      defaultOutputModes: ["text/plain"],
+      skills: [],
+      securitySchemes: {},
+      securityRequirements: [],
+      signatures: [],
+    };
+
+    try {
+      // Case 1: discovery already failed, then caller replaces promises.
+      const agentAfterFail = new A2AMiddlewareAgent({
+        agentUrls: ["https://override-after-fail.example"],
+        orchestrationAgent: new StubOrchestrationAgent([
+          { type: EventType.RUN_STARTED, threadId: "t1", runId: "r1" } as BaseEvent,
+          { type: EventType.RUN_FINISHED, threadId: "t1", runId: "r1" } as BaseEvent,
+        ]),
+      });
+      await expect(agentAfterFail.agentCards).rejects.toThrow();
+
+      const customCards = Promise.resolve([injectedCard]);
+      const customClients = Promise.resolve([]);
+      agentAfterFail.agentCards = customCards;
+      agentAfterFail.agentClients = customClients;
+
+      const res1 = await collect(agentAfterFail);
+      expect(res1.completed).toBe(true);
+      expect(agentAfterFail.agentCards).toBe(customCards);
+      expect(agentAfterFail.agentClients).toBe(customClients);
+      expect(fetchCalls).toBe(1);
+
+      // Case 2: discovery is still pending, caller replaces promises, then stale discovery rejects late.
+      const agentLateReject = new A2AMiddlewareAgent({
+        agentUrls: ["https://override-late-reject.example"],
+        orchestrationAgent: new StubOrchestrationAgent([
+          { type: EventType.RUN_STARTED, threadId: "t1", runId: "r2" } as BaseEvent,
+          { type: EventType.RUN_FINISHED, threadId: "t1", runId: "r2" } as BaseEvent,
+        ]),
+      });
+      const customCards2 = Promise.resolve([injectedCard]);
+      const customClients2 = Promise.resolve([]);
+      agentLateReject.agentCards = customCards2;
+      agentLateReject.agentClients = customClients2;
+
+      rejectPendingDiscovery(new Error("late stale failure"));
+      await new Promise((r) => setTimeout(r, 15));
+
+      const res2 = await collect(agentLateReject);
+      expect(res2.completed).toBe(true);
+      expect(agentLateReject.agentCards).toBe(customCards2);
+      expect(agentLateReject.agentClients).toBe(customClients2);
+      expect(fetchCalls).toBe(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

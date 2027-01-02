@@ -1,5 +1,5 @@
-import type { Message } from "@ag-ui/client";
-import { PROTOCOL_VERSION } from "@ag-ui/client";
+import type { BaseEvent, Message, RunAgentInput } from "@ag-ui/client";
+import { EventType, PROTOCOL_VERSION } from "@ag-ui/client";
 import { Role } from "@a2a-js/sdk";
 import type {
   SendMessageRequest,
@@ -1482,6 +1482,104 @@ describe("A2AAgent", () => {
           content: "v0.3 REST fallback ok",
         }),
       ]),
+    );
+  });
+
+  it("preserves replacement runs started synchronously inside an abort complete callback", async () => {
+    const signals: AbortSignal[] = [];
+    const customFetch: typeof fetch = vi.fn((_input, init) => {
+      if (!init?.method || init.method === "GET") {
+        return Promise.resolve(
+          Response.json({
+            name: "Re-entrant Abort Agent",
+            description: "Hangs until aborted",
+            version: "1.0.0",
+            supportedInterfaces: [
+              {
+                url: "https://reentrant.example/rpc",
+                protocolBinding: "JSONRPC",
+                protocolVersion: "1.0",
+                tenant: "",
+              },
+            ],
+            capabilities: { streaming: false },
+            defaultInputModes: ["text/plain"],
+            defaultOutputModes: ["text/plain"],
+            skills: [],
+          }),
+        );
+      }
+      const signal = init.signal as AbortSignal;
+      signals.push(signal);
+      return new Promise<Response>((_resolve, reject) => {
+        signal.addEventListener(
+          "abort",
+          () => reject(new DOMException("Aborted", "AbortError")),
+          { once: true },
+        );
+      });
+    });
+
+    const agent = new A2AAgent({
+      agentUrl: "https://reentrant.example",
+      clientFactory: createA2AClientFactory({ fetchImpl: customFetch }),
+    });
+
+    const input1: RunAgentInput = {
+      threadId: "t-re",
+      runId: "r-re-1",
+      state: {},
+      messages: [
+        createMessage({ id: "u-re-1", role: "user", content: "First" }),
+      ],
+      tools: [],
+      context: [],
+      forwardedProps: {},
+    };
+    const input2: RunAgentInput = {
+      threadId: "t-re",
+      runId: "r-re-2",
+      state: {},
+      messages: [
+        createMessage({ id: "u-re-2", role: "user", content: "Replacement" }),
+      ],
+      tools: [],
+      context: [],
+      forwardedProps: {},
+    };
+
+    let replacementCompleted = false;
+    let replacementEvents: BaseEvent[] = [];
+
+    agent.run(input1).subscribe({
+      complete: () => {
+        agent.run(input2).subscribe({
+          next: (event) => replacementEvents.push(event),
+          complete: () => {
+            replacementCompleted = true;
+          },
+        });
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(signals).toHaveLength(1);
+    expect(signals[0].aborted).toBe(false);
+
+    // First abort cancels run 1 and synchronously starts run 2.
+    agent.abortRun();
+    expect(signals[0].aborted).toBe(true);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(signals).toHaveLength(2);
+    expect(signals[1].aborted).toBe(false);
+    expect(replacementCompleted).toBe(false);
+
+    // Second abort must still reach the replacement run.
+    agent.abortRun();
+    expect(signals[1].aborted).toBe(true);
+    expect(replacementCompleted).toBe(true);
+    expect(replacementEvents).toContainEqual(
+      expect.objectContaining({ type: EventType.RUN_ERROR, code: "abort" }),
     );
   });
 });

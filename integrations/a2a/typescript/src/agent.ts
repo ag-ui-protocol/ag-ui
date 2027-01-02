@@ -213,9 +213,9 @@ export class A2AAgent extends AbstractAgent {
    */
   public override abortRun(): void {
     for (const controller of [...this.activeAbortControllers]) {
+      this.activeAbortControllers.delete(controller);
       controller.abort();
     }
-    this.activeAbortControllers.clear();
     super.abortRun();
   }
 
