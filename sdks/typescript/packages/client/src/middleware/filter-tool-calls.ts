@@ -454,8 +454,13 @@ export class FilterToolCallsMiddleware extends Middleware {
     }
 
     const strippedResults = new Set<Message>();
+    let turnStart = -1;
     event.messages.forEach((message, messageIndex) => {
-      if (message.role !== "tool") {
+      const { role } = message;
+      if (role === "user") {
+        turnStart = messageIndex;
+      }
+      if (role !== "tool") {
         return;
       }
       // Omitted as ambiguous earlier in this run: stays omitted however
@@ -485,13 +490,6 @@ export class FilterToolCallsMiddleware extends Middleware {
       if (byMessageId) {
         call = calls.find((candidate) => candidate.occurrence === byMessageId);
       } else {
-        let turnStart = -1;
-        for (let index = messageIndex - 1; index >= 0; index--) {
-          if (event.messages[index].role === "user") {
-            turnStart = index;
-            break;
-          }
-        }
         const unansweredInTurn = calls.filter(
           (candidate) =>
             !candidate.resultAssigned &&

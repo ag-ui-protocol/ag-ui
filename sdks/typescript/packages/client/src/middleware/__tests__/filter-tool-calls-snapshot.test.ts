@@ -710,6 +710,50 @@ describe("FilterToolCallsMiddleware - MESSAGES_SNAPSHOT", () => {
     }
   });
 
+  it("avoids rescanning the turn for every tool result", async () => {
+    const countRoleReads = async (pairs: number) => {
+      const snapshot: MessagesSnapshotEvent = {
+        type: EventType.MESSAGES_SNAPSHOT,
+        messages: [{ id: "user", role: "user", content: "hi" }],
+      };
+      for (let i = 0; i < pairs; i++) {
+        const id = `call-${i}`;
+        snapshot.messages.push(
+          {
+            id: `assistant-${i}`,
+            role: "assistant",
+            toolCalls: [{ id, type: "function", function: { name: "weather", arguments: "{}" } }],
+          },
+          { id: `result-${i}`, role: "tool", toolCallId: id, content: "sunny" },
+        );
+      }
+
+      let reads = 0;
+      for (const message of snapshot.messages) {
+        const { role } = message;
+        Object.defineProperty(message, "role", {
+          get() {
+            reads++;
+            return role;
+          },
+        });
+      }
+
+      const middleware = new FilterToolCallsMiddleware({ allowedToolCalls: ["weather"] });
+      const events = await middleware
+        .run(makeInput(), new SnapshotAgent([snapshot]))
+        .pipe(toArray())
+        .toPromise();
+
+      expect(events?.[0]).toBe(snapshot);
+      return reads;
+    };
+
+    // Allow some headroom above linear growth when the turn doubles in size.
+    const reads = await countRoleReads(32);
+    expect(await countRoleReads(64)).toBeLessThan(3 * reads);
+  });
+
   it("keeps a snapshot with no filtered tool calls untouched", async () => {
     const middleware = new FilterToolCallsMiddleware({
       disallowedToolCalls: ["secret_tool"],
