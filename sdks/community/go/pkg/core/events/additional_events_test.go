@@ -249,9 +249,9 @@ func TestToolCallResultEvent(t *testing.T) {
 		event = NewToolCallResultEvent("msg-456", "", "Result")
 		assert.Error(t, event.Validate())
 
-		// Invalid - empty content
+		// Empty content is a valid tool result.
 		event = NewToolCallResultEvent("msg-456", "tool-123", "")
-		assert.Error(t, event.Validate())
+		assert.NoError(t, event.Validate())
 	})
 
 	t.Run("ToJSON", func(t *testing.T) {
