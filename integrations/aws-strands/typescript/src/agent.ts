@@ -4954,6 +4954,10 @@ export class StrandsAgent {
                 );
               }
             } else if (data && typeof data === "object" && "state" in data) {
+              // Kept so the final snapshot does not roll it back.
+              if (_isPlainStateObject(data.state)) {
+                Object.assign(currentState, data.state);
+              }
               yield {
                 type: EventType.STATE_SNAPSHOT,
                 snapshot: (data as { state: Record<string, unknown> }).state,

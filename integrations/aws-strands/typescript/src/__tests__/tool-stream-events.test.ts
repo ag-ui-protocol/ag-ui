@@ -14,10 +14,13 @@
  */
 
 import { describe, it, expect } from "vitest";
-import type { AgentStreamEvent } from "@strands-agents/sdk";
+import { Agent, tool, type AgentStreamEvent } from "@strands-agents/sdk";
 import { EventType } from "@ag-ui/core";
+import { z } from "zod";
 
-import { collect, scriptedStrandsAgent } from "./helpers";
+import { StrandsAgent } from "../agent";
+import { collect, minimalRunInput, scriptedStrandsAgent } from "./helpers";
+import { ScriptedModel } from "./strands-sdk-harness";
 
 describe("tool_stream_event handling", () => {
   it("emits STATE_SNAPSHOT for each { state } yielded by an async-generator tool", async () => {
@@ -69,6 +72,48 @@ describe("tool_stream_event handling", () => {
     expect(statuses).toContain("pending");
     expect(statuses).toContain("in_progress");
     expect(statuses).toContain("completed");
+  });
+
+  it("keeps the state a real tool streamed in the run's final snapshot", async () => {
+    const walkPlan = tool({
+      name: "walk_plan",
+      description: "Walk the plan",
+      inputSchema: z.object({}),
+      callback: async function* () {
+        yield { state: { step: "in_progress" } };
+        yield { state: { step: "completed" } };
+        return "done";
+      },
+    });
+    const agent = new StrandsAgent({
+      agent: new Agent({
+        model: new ScriptedModel([
+          { kind: "toolUse", name: "walk_plan", toolUseId: "tu-1", input: {} },
+          { kind: "text", text: "All done." },
+        ]),
+        tools: [walkPlan],
+        printer: false,
+      }),
+      name: "test-agent",
+    });
+
+    const events = await collect(
+      agent,
+      minimalRunInput({
+        state: { step: "pending", theme: "dark" },
+        messages: [{ id: "u1", role: "user", content: "go" }],
+      }),
+    );
+
+    const snapshots = events
+      .filter((e) => e.type === EventType.STATE_SNAPSHOT)
+      .map((e) => (e as unknown as { snapshot: unknown }).snapshot);
+    expect(snapshots).toEqual([
+      { step: "pending", theme: "dark" },
+      { step: "in_progress" },
+      { step: "completed" },
+      { step: "completed", theme: "dark" },
+    ]);
   });
 
   it("ignores toolStreamUpdateEvent whose inner event carries no { state }", async () => {

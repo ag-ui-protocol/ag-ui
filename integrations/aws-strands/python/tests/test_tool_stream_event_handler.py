@@ -19,10 +19,12 @@ from unittest.mock import MagicMock
 
 import pytest
 from ag_ui.core import EventType, StateSnapshotEvent
+from strands import Agent, tool
 from strands.tools.registry import ToolRegistry
 
 from ag_ui_strands.agent import StrandsAgent
 from ag_ui_strands.config import StrandsAgentConfig, ToolBehavior, ToolStreamEventContext
+from tests.scripted_model import ScriptedModel, collect, has_tool_result, run_input
 
 
 # ---------------------------------------------------------------------------
@@ -180,9 +182,36 @@ async def test_default_state_snapshot_emitted_when_no_handler():
     events = [e async for e in agent.run(_make_input())]
 
     snapshots = [e for e in events if e.type == EventType.STATE_SNAPSHOT]
-    # At least one snapshot must carry the tool-streamed state
+    # Once as the tool streams it, once in the run's final snapshot
     tool_snapshots = [s for s in snapshots if s.snapshot == {"counter": 7}]
-    assert len(tool_snapshots) == 1
+    assert len(tool_snapshots) == 2
+
+
+@pytest.mark.asyncio
+async def test_final_snapshot_keeps_state_streamed_by_a_real_tool():
+    """The run's closing snapshot must not roll back what the tool streamed."""
+
+    @tool
+    async def walk_plan():
+        """Walk the plan."""
+        yield {"state": {"step": "in_progress"}}
+        yield {"state": {"step": "completed"}}
+        yield "done"
+
+    model = ScriptedModel(
+        lambda _model, messages: "All done."
+        if has_tool_result(messages)
+        else ("walk_plan", {})
+    )
+    agent = StrandsAgent(Agent(model=model, tools=[walk_plan]), name="test-agent")
+    events = await collect(agent, run_input(state={"step": "pending", "theme": "dark"}))
+
+    assert [e.snapshot for e in events if e.type == EventType.STATE_SNAPSHOT] == [
+        {"step": "pending", "theme": "dark"},
+        {"step": "in_progress"},
+        {"step": "completed"},
+        {"step": "completed", "theme": "dark"},
+    ]
 
 
 # ---------------------------------------------------------------------------

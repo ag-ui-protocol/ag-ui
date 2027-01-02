@@ -7500,6 +7500,9 @@ class StrandsAgent:
                                         )
                             elif isinstance(stream_data, dict) and "state" in stream_data:
                                 # Default behaviour: emit state snapshot when tool yields {"state": ...}
+                                # and keep it, so the final snapshot does not roll it back.
+                                if isinstance(stream_data["state"], dict):
+                                    current_state.update(stream_data["state"])
                                 yield StateSnapshotEvent(
                                     type=EventType.STATE_SNAPSHOT,
                                     snapshot=stream_data["state"],
