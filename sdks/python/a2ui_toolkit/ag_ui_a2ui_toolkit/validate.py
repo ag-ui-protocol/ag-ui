@@ -42,6 +42,24 @@ def _absolute_path_resolves(path: str, data: Any) -> bool:
     return True
 
 
+def _required_properties(schema: Optional[dict]) -> list[str]:
+    """Collect required prop names from a catalog component schema.
+
+    ``allOf`` constraints are cumulative (a real A2UI 1.0 catalog puts most
+    required props there, next to a ``$ref`` mixin); ``anyOf``/``oneOf``
+    alternatives are not. Mirrors ``requiredProperties`` in the TypeScript
+    toolkit so both validators accept and reject the same surfaces.
+    """
+    if not _is_object(schema):
+        return []
+    raw_required = schema.get("required")
+    required = [key for key in raw_required if isinstance(key, str)] if isinstance(raw_required, list) else []
+    branches = schema.get("allOf")
+    for branch in branches if isinstance(branches, list) else []:
+        required.extend(_required_properties(branch) if _is_object(branch) else [])
+    return list(dict.fromkeys(required))
+
+
 def _collect_child_refs(children: Any) -> list[str]:
     refs: list[str] = []
 
@@ -265,7 +283,7 @@ def validate_a2ui_components(
             if schema is None:
                 errors.append({"code": "unknown_component", "path": f"components[{i}].component", "message": f"Component type '{ctype}' is not in the catalog"})
             else:
-                for req in schema.get("required", []) or []:
+                for req in _required_properties(schema):
                     if not _is_object(comp) or req not in comp:
                         errors.append({"code": "missing_required_prop", "path": f"components[{i}].{req}", "message": f"Component '{ctype}' (index {i}) is missing required prop '{req}'"})
 
