@@ -1,6 +1,6 @@
 # AGUISwift
 
-[![CI](https://github.com/paduh/ag-ui/actions/workflows/ci.yml/badge.svg)](https://github.com/paduh/ag-ui/actions/workflows/ci.yml)
+[![CI](https://github.com/ag-ui-protocol/ag-ui/actions/workflows/unit-swift-sdk.yml/badge.svg)](https://github.com/ag-ui-protocol/ag-ui/actions/workflows/unit-swift-sdk.yml)
 
 The AG-UI Swift SDK is a Swift library for building AI agent user interfaces that implement the Agent User Interaction Protocol (AG-UI). It provides real-time streaming communication between Swift applications and AI agents.
 
