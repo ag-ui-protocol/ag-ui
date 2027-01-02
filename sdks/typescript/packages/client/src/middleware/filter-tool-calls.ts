@@ -401,6 +401,13 @@ export class FilterToolCallsMiddleware extends Middleware {
         occurrence.parentMessageId ??= call.message.id;
       };
 
+      // Two occurrences with known, different assistant message IDs cannot
+      // be the same call, even if they share a reused tool-call ID.
+      const parentCompatible = (call: SnapshotCall, candidate: ToolCallOccurrence) =>
+        !candidate.parentMessageId ||
+        !call.message.id ||
+        candidate.parentMessageId === call.message.id;
+
       // 1. The assistant message that issued the call.
       for (const call of calls) {
         const occurrence = ledger.find(
@@ -416,7 +423,12 @@ export class FilterToolCallsMiddleware extends Middleware {
       if (calls.length >= 2) {
         calls.forEach((call, index) => {
           const occurrence = ledger[index];
-          if (!matched.has(call.occurrence) && occurrence && !matched.has(occurrence)) {
+          if (
+            !matched.has(call.occurrence) &&
+            occurrence &&
+            !matched.has(occurrence) &&
+            parentCompatible(call, occurrence)
+          ) {
             assign(call, occurrence);
           }
         });
@@ -426,7 +438,9 @@ export class FilterToolCallsMiddleware extends Middleware {
         if (matched.has(call.occurrence)) {
           continue;
         }
-        const unmatched = ledger.filter((candidate) => !matched.has(candidate));
+        const unmatched = ledger.filter(
+          (candidate) => !matched.has(candidate) && parentCompatible(call, candidate),
+        );
         const occurrence = nameFiltered(call)
           ? unmatched.find((candidate) => candidate.blocked)
           : (unmatched.find((candidate) => !candidate.blocked) ??
