@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:ag_ui/ag_ui.dart';
@@ -58,6 +59,11 @@ class ClientToolsPageView extends StatelessWidget {
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: 'New conversation',
+            onPressed: state.busy ? null : state.newConversation,
+            icon: const Icon(Icons.add_comment_outlined),
+          ),
           if (state.isApproval)
             Row(
               children: [
@@ -127,7 +133,9 @@ class _EmptyState extends StatelessWidget {
           Text(
             endpoint.featureKind == FeatureKind.approval
                 ? 'Ask the agent to do something consequential'
-                : 'Ask the agent something it can use a tool for',
+                : endpoint.tools.isEmpty
+                    ? 'Start a conversation with the agent'
+                    : 'Ask the agent something it can use a tool for',
             style: theme.textTheme.titleMedium
                 ?.copyWith(color: theme.colorScheme.outline),
           ),
@@ -140,7 +148,15 @@ class _EmptyState extends StatelessWidget {
 class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
   final EndpointConfig endpoint;
   final AgUiService _service;
-  final String _threadId = 'thread_${DateTime.now().millisecondsSinceEpoch}';
+  String _threadId = _newThreadId();
+
+  static String _newThreadId() {
+    final random = Random.secure();
+    return List.generate(
+      16,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+  }
 
   /// Conversation history sent on every run, replaced by full snapshots.
   final List<Message> _history = [];
@@ -173,6 +189,22 @@ class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
   ClientToolsPageState({required this.endpoint, AgUiService? service})
       : _service = service ?? AgUiService();
 
+  void newConversation() {
+    if (_busy || _resolving || disposed) return;
+    finishStreaming();
+    _threadId = _newThreadId();
+    _history.clear();
+    messages.clear();
+    _priorRunMessageIds = const {};
+    _snapshotCoveredMessageIds.clear();
+    _pendingCalls = const [];
+    _pendingAssistant = null;
+    _pendingResults = const [];
+    _runCompleted = false;
+    _aborted = false;
+    _notify();
+  }
+
   bool get busy => _busy;
   bool get isApproval => endpoint.featureKind == FeatureKind.approval;
   bool get approvalGate => _approvalGate;
@@ -189,14 +221,13 @@ class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
 
   @override
   void onRunReset() {
-    // Called by the mixin on RUN_ERROR. Mark aborted and clear pending work, but do NOT
-    // touch _busy/_resolving while a resolve loop owns them — its finally tears down.
+    // The request/resolve loop retains loading ownership until its cancelled
+    // subscription settles.
     _aborted = true;
     _runCompleted = false;
     _pendingCalls = const [];
     _pendingAssistant = null;
     _pendingResults = const [];
-    if (!_resolving) _busy = false;
   }
 
   void sendMessage(String text) async {
@@ -224,6 +255,7 @@ class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
       await for (final event in _run()) {
         if (disposed || _aborted) return;
         _handleEvent(event);
+        if (_aborted) return;
       }
     } catch (e) {
       if (!disposed) _addError(e);
@@ -374,6 +406,7 @@ class ClientToolsPageState extends ChangeNotifier with AgUiEventHandling {
         await for (final event in _run()) {
           if (disposed || _aborted) return; // stop consuming a post-error stream
           _handleEvent(event);
+          if (_aborted) return;
         }
       }
     } catch (e) {

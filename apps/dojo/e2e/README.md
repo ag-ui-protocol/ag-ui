@@ -112,3 +112,5 @@ A forced termination can leave a partially updated batch, recovery files, and
 `.event-trace-update/publish.lock`. Confirm no update is still publishing, restore
 the originals using that run's `recovery.json` if publication began, and remove
 the stale lock before retrying. Do not delete recovery files before restoring.
+
+Codex browser fixtures require `CODEX_TEST_MODE=1` for both the standalone server and the Playwright command. Run the Codex suite with this explicit setting; its error-trigger assertions do not run against a native provider.
