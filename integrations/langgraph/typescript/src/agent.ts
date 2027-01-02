@@ -23,6 +23,7 @@ import {
   ReasoningInProgress,
   SchemaKeys,
   MessageInProgress,
+  OpenToolCall,
   RunMetadata,
   PredictStateTool,
   LangGraphReasoning,
@@ -88,7 +89,7 @@ import {
   resolveEncryptedReasoningContent,
   toolMessageMetadata,
 } from "@/utils";
-import { ToolMessage } from "@langchain/core/messages";
+import { ToolMessage, type ToolCallChunk } from "@langchain/core/messages";
 
 type ToolMessageFieldsWithToolCallId = {
   type?: string;
@@ -509,13 +510,18 @@ export class LangGraphAgent extends AbstractAgent {
   private hasOpenSpans() {
     const inProgress = this.getMessageInProgress(this.activeRun!.id);
     return Boolean(
-      inProgress?.id || inProgress?.toolCallId || this.reasoningProcess,
+      inProgress?.id ||
+        inProgress?.toolCallId ||
+        this.activeRun!.openToolCalls?.length ||
+        this.reasoningProcess,
     );
   }
 
   // A stop, or events a gap dropped, can leave the text, tool call or
   // reasoning in flight open. RUN_FINISHED is invalid while any of them is.
   private closeOpenSpans() {
+    // Text of one reply can be open beside the calls of another.
+    this.endTupleToolCalls(() => true);
     const inProgress = this.getMessageInProgress(this.activeRun!.id);
     if (inProgress?.toolCallId) {
       this.dispatchEvent({
@@ -1981,6 +1987,7 @@ export class LangGraphAgent extends AbstractAgent {
     // Track if events-mode streaming is producing data — when it does,
     // messages-tuple events are skipped to avoid duplicate streaming.
     if (event.event === LangGraphEventTypes.OnChatModelStream) {
+      if (!this.eventsStreamActive) this.handTupleToolCallsToEvents();
       this.eventsStreamActive = true;
     }
 
@@ -2206,6 +2213,9 @@ export class LangGraphAgent extends AbstractAgent {
         this.recordToolCallOwners(event.data?.output);
         // A call that ends in reasoning sends no later chunk to close it.
         this.closeReasoning();
+        this.endTupleToolCallsOfReply(event);
+        // What is left belongs to replies that are still streaming.
+        if (this.activeRun!.openToolCalls?.length) break;
         if (this.getMessageInProgress(this.activeRun!.id)?.toolCallId) {
           const resolved = this.dispatchEvent({
             type: EventType.TOOL_CALL_END,
@@ -2476,6 +2486,10 @@ export class LangGraphAgent extends AbstractAgent {
       chunk.type !== "AIMessageChunk" &&
       chunk.type !== "generic"
     ) {
+      // A call with a result is over, even if its reply had no finish chunk.
+      if (chunk.tool_call_id) {
+        this.endTupleToolCalls((call) => call.id === chunk.tool_call_id);
+      }
       return;
     }
 
@@ -2504,52 +2518,24 @@ export class LangGraphAgent extends AbstractAgent {
 
     // Handle tool call chunks
     if (toolCallChunks?.length > 0) {
-      const tc = toolCallChunks[0];
-      if (tc.name) {
-        // End any text message in progress
-        if (currentStream?.id && !currentStream?.toolCallId) {
-          this.dispatchEvent({
-            type: EventType.TEXT_MESSAGE_END,
-            messageId: currentStream.id,
-          });
-          this.messagesInProcess[this.activeRun!.id] = null;
-        }
-        // Start new tool call
-        this.dispatchEvent({
-          type: EventType.TOOL_CALL_START,
-          toolCallId: tc.id || chunk.id,
-          toolCallName: tc.name,
-          parentMessageId: chunk.id,
-        });
-        this.setMessageInProgress(this.activeRun!.id, {
-          id: chunk.id,
-          toolCallId: tc.id || chunk.id,
-          toolCallName: tc.name,
-        });
-        this.activeRun!.hasFunctionStreaming = true;
-      } else if (tc.args && currentStream?.toolCallId) {
-        this.dispatchEvent({
-          type: EventType.TOOL_CALL_ARGS,
-          toolCallId: currentStream.toolCallId,
-          delta: tc.args,
-        });
+      for (const tc of toolCallChunks) this.handleTupleToolCall(tc, chunk.id);
+      // The chunk with the last args can also be the one that finishes.
+      if (isFinished) {
+        this.endTupleToolCalls((call) => call.messageId === chunk.id);
       }
       return;
     }
 
     // Handle finish
     if (isFinished) {
-      if (currentStream?.toolCallId) {
-        this.dispatchEvent({
-          type: EventType.TOOL_CALL_END,
-          toolCallId: currentStream.toolCallId,
-        });
-      } else if (currentStream?.id) {
+      if (currentStream?.id && !currentStream.toolCallId) {
         this.dispatchEvent({
           type: EventType.TEXT_MESSAGE_END,
           messageId: currentStream.id,
         });
       }
+      // Another reply of the run can still be streaming its own calls.
+      this.endTupleToolCalls((call) => call.messageId === chunk.id);
       this.messagesInProcess[this.activeRun!.id] = null;
       return;
     }
@@ -2586,6 +2572,122 @@ export class LangGraphAgent extends AbstractAgent {
         this.dispatchEvent({ type: EventType.TEXT_MESSAGE_END, messageId });
       }
     }
+  }
+
+  /**
+   * One entry of `tool_call_chunks`. A reply can hold several calls, and only
+   * the chunk that opens a call carries its name. The args that follow name
+   * their call by id or index.
+   */
+  private handleTupleToolCall(tc: ToolCallChunk, messageId: string) {
+    const openCalls = (this.activeRun!.openToolCalls ??= []);
+    const opensCall =
+      tc.name && !openCalls.some((call) => tc.id && call.id === tc.id);
+
+    if (opensCall) {
+      const currentStream = this.getMessageInProgress(this.activeRun!.id);
+      // End any text message in progress
+      if (currentStream?.id && !currentStream.toolCallId) {
+        this.dispatchEvent({
+          type: EventType.TEXT_MESSAGE_END,
+          messageId: currentStream.id,
+        });
+      }
+      // Without an index of its own, an earlier call of this reply can't get
+      // more args: they would be taken for the new call's.
+      this.endTupleToolCalls(
+        (call) =>
+          call.messageId === messageId &&
+          (call.index == null || tc.index == null || call.index === tc.index),
+      );
+      const toolCallId = tc.id || this.nextTupleToolCallId(messageId);
+      this.dispatchEvent({
+        type: EventType.TOOL_CALL_START,
+        toolCallId,
+        toolCallName: tc.name!,
+        parentMessageId: messageId,
+      });
+      this.activeRun!.openToolCalls!.push({
+        id: toolCallId,
+        messageId,
+        index: tc.index,
+      });
+      this.setMessageInProgress(this.activeRun!.id, {
+        id: messageId,
+        toolCallId,
+        toolCallName: tc.name,
+      });
+      this.activeRun!.hasFunctionStreaming = true;
+    }
+
+    if (!tc.args) return;
+    const calls = this.activeRun!.openToolCalls!.filter(
+      (open) => open.messageId === messageId,
+    );
+    const call =
+      calls.find((open) => tc.id && open.id === tc.id) ??
+      calls.find((open) => tc.index != null && open.index === tc.index) ??
+      calls.at(-1);
+    if (!call) return;
+    this.dispatchEvent({
+      type: EventType.TOOL_CALL_ARGS,
+      toolCallId: call.id,
+      delta: tc.args,
+    });
+  }
+
+  /** An id for a call that came without one, distinct within its reply. */
+  private nextTupleToolCallId(messageId: string) {
+    const counts = (this.activeRun!.toolCallsWithoutId ??= {});
+    const earlier = counts[messageId] ?? 0;
+    counts[messageId] = earlier + 1;
+    return earlier ? `${messageId}-${earlier}` : messageId;
+  }
+
+  /**
+   * `on_chat_model_end` can arrive before the finish chunk of its reply, or
+   * instead of it. Without a matching message id, it ends the latest call's
+   * reply, as it did when a run kept one open call.
+   */
+  private endTupleToolCallsOfReply(event: any) {
+    const calls = this.activeRun!.openToolCalls;
+    if (!calls?.length) return;
+    const output = event.data?.output;
+    const outputId = output?.kwargs?.id ?? output?.id;
+    const inProgress = this.getMessageInProgress(this.activeRun!.id);
+    const messageId = calls.some((call) => call.messageId === outputId)
+      ? outputId
+      : inProgress?.toolCallId && inProgress.id;
+    this.endTupleToolCalls((call) => call.messageId === messageId, event);
+  }
+
+  /**
+   * Events mode tracks one call, the one in messagesInProcess, and closes it
+   * itself. Tuples are skipped from here on, so nothing would end the others.
+   */
+  private handTupleToolCallsToEvents() {
+    const inProgress = this.getMessageInProgress(this.activeRun!.id);
+    this.endTupleToolCalls((call) => call.id !== inProgress?.toolCallId);
+    this.activeRun!.openToolCalls = [];
+  }
+
+  private endTupleToolCalls(
+    ended: (call: OpenToolCall) => boolean,
+    rawEvent?: any,
+  ) {
+    const calls = this.activeRun!.openToolCalls ?? [];
+    for (const call of calls.filter(ended)) {
+      this.dispatchEvent({
+        type: EventType.TOOL_CALL_END,
+        toolCallId: call.id,
+        ...(rawEvent ? { rawEvent } : {}),
+      });
+      const runId = this.activeRun!.id;
+      if (this.getMessageInProgress(runId)?.toolCallId === call.id) {
+        this.messagesInProcess[runId] = null;
+      }
+    }
+    this.activeRun!.openToolCalls = calls.filter((call) => !ended(call));
   }
 
   protected interruptsToAGUI(

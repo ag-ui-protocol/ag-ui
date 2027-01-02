@@ -97,6 +97,16 @@ export interface RunMetadata {
   // replaced. Not used by ManuallyEmitMessage events: those carry their
   // own messageId and bypass this field entirely.
   currentTextMessageId?: string;
+  // Tool calls a messages-tuple reply has started and not ended yet.
+  openToolCalls?: OpenToolCall[];
+  // How many calls without an id each messages-tuple reply has started.
+  toolCallsWithoutId?: Record<string, number>;
+}
+
+export interface OpenToolCall {
+  id: string;
+  messageId: string;
+  index?: number;
 }
 
 export type MessagesInProgressRecord = Record<string, MessageInProgress | null>;
