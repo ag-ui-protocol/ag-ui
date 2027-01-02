@@ -22,7 +22,7 @@ The other standard Dojo features are left out because CAO can't genuinely back t
    "Delivery unconfirmed" notice, and answering again resumes the same interrupt.
 
 > The Dojo message does **not** instruct the agent. CAO's run endpoint does not route chat text
-> to agents; the agent's task is started from the command line (step 4 below). The message only
+> to agents; the agent's task is started from the command line (step 2 below). The message only
 > collects the approval that is waiting.
 
 The card shows the prompt type, the CLI and the terminal id, but not the prompt's text. CAO
@@ -52,7 +52,7 @@ answer was ignored.
 
 ## Run it
 
-1. **Install CAO.** The demo needs CAO 2.7.0, the newest release on PyPI (released 2026-12-24).
+1. **Install CAO.** The demo needs CAO 2.7.0 (released 2026-12-24).
    This integration was checked with CAO 2.7.0 and Claude Code 2.1.358 on 2026-12-25:
 
    ```bash
@@ -89,7 +89,7 @@ answer was ignored.
 
    The script also writes `.claude/settings.local.json` in the agent's temp directory with
    `{"preferredNotifChannel":"notifications_disabled"}`, so Claude Code sends no desktop
-   notification while the prompt waits (see the last troubleshooting entry below). Your own
+   notification while the prompt waits (see the troubleshooting entry "the cursor is not on a 'Yes' option" below). Your own
    settings are not touched, and teardown removes it.
 
 3. **Watch the agent** (optional, in another terminal):

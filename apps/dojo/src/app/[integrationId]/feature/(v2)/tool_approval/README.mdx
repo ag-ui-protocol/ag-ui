@@ -46,8 +46,8 @@ do not instruct that agent: it is started by a script with one task, to write
    interrupt, and answers each by its id in one resume run. The card names the terminal to look
    at; CAO sends no prompt text.
 4. Approve presses Enter in that terminal, so the CLI writes the file. Reject
-   presses Escape, and no file is written. If the resume run fails, the card
-   stays, shows "Delivery unconfirmed", and Approve or Reject resumes the same
-   interrupt again.
+   presses Escape, and no file is written. If sending the answer fails, the
+   card stays, shows "Delivery unconfirmed", and Retry sends the same answer
+   again.
 
 See the integration README for setup.

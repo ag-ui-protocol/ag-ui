@@ -188,7 +188,8 @@ export const ApprovalCard: React.FC<{
       {unsupported && resolveInTerminal && (
         <p className="text-sm mb-2" data-testid="approval-terminal-only">
           CAO offers no approve or deny choice for this prompt. Resolve it in
-          the CAO terminal <code>{cao?.terminalId}</code>.
+          the CAO terminal <code>{cao?.terminalId}</code>, then reload this
+          page.
         </p>
       )}
       {unsupported && !resolveInTerminal && (
@@ -210,7 +211,7 @@ export const ApprovalCard: React.FC<{
       {answerGone && (
         <p className="text-sm mb-2" data-testid="approval-answer-unavailable">
           {locked
-            ? `CAO no longer offers ${answer ? "Approve" : "Reject"} for this prompt, so the answer already sent can't be sent again from here. Resolve it in the CAO terminal ${cao?.terminalId}.`
+            ? `CAO no longer offers ${answer ? "Approve" : "Reject"} for this prompt, so the answer already sent can't be sent again from here. Resolve it in the CAO terminal ${cao?.terminalId}, then reload this page.`
             : `CAO no longer offers ${answer ? "Approve" : "Reject"} for this prompt. Choose ${answer ? "Reject" : "Approve"} instead.`}
         </p>
       )}

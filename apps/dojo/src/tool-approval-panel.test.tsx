@@ -287,7 +287,7 @@ test("a CAO prompt with no approve or deny has no buttons and says to use the CA
     );
     assert.match(
       html,
-      /data-testid="approval-terminal-only"[^>]*>[^]*Resolve it in the CAO terminal <code>t1<\/code>/,
+      /data-testid="approval-terminal-only"[^>]*>[^]*Resolve it in the CAO terminal <code>t1<\/code>, then reload this page\./,
       JSON.stringify(options),
     );
     assert.doesNotMatch(html, /<button/, JSON.stringify(options));
@@ -329,7 +329,10 @@ test("a locked answer CAO no longer offers cannot be retried and says to use the
     error: "fetch failed",
   });
   assert.match(html, /data-testid="approval-answer-unavailable"/);
-  assert.match(html, /CAO terminal/);
+  assert.match(
+    html,
+    /Resolve it in the CAO terminal t1, then reload this page\./,
+  );
   assert.match(buttonTag(html, "approve"), / disabled=""/);
   assert.match(buttonTag(html, "reject"), / disabled=""/);
   // Offered: the retry lock behaves as before.
