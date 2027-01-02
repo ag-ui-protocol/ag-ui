@@ -1877,6 +1877,7 @@ jobs:
       (needs.publish.result == 'success' || needs.publish.result == 'skipped') &&
       (needs['build-dotnet'].result == 'success' || needs['build-dotnet'].result == 'skipped') &&
       (needs['publish-dotnet'].result == 'success' || needs['publish-dotnet'].result == 'skipped') &&
+      github.ref == 'refs/heads/main' &&
       needs.build.outputs.mode == 'stable' &&
       needs.build.outputs.java_count != '0' &&
       (github.event_name != 'workflow_dispatch' || inputs.dry_run != true)
@@ -2079,6 +2080,7 @@ jobs:
       (needs['build-dotnet'].result == 'success' || needs['build-dotnet'].result == 'skipped') &&
       (needs['publish-dotnet'].result == 'success' || needs['publish-dotnet'].result == 'skipped') &&
       (needs['publish-maven'].result == 'success' || needs['publish-maven'].result == 'skipped') &&
+      github.ref == 'refs/heads/main' &&
       needs.build.outputs.mode == 'stable' &&
       needs.build.outputs.kotlin_count != '0' &&
       (github.event_name != 'workflow_dispatch' || inputs.dry_run != true)
