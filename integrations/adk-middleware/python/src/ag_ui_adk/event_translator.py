@@ -271,6 +271,23 @@ def _serialize_tool_response(response: Any) -> str:
             logger.warning("Failed to stringify tool response; returning empty string.")
             return json.dumps("", ensure_ascii=False)
 
+@dataclasses.dataclass
+class _ClosedReasoningSegment:
+    """Partial reasoning block closed before its response's final aggregate."""
+
+    text: str
+    message_id: str
+    emitted_signatures: set[str]
+
+
+def _encode_thought_signature(sig: Any) -> str:
+    return (
+        base64.b64encode(sig).decode("ascii")
+        if isinstance(sig, (bytes, bytearray))
+        else str(sig)
+    )
+
+
 class EventTranslator:
     """Translates Google ADK events to AG-UI protocol events.
 
@@ -350,6 +367,11 @@ class EventTranslator:
         self._is_streaming_reasoning: bool = False  # Whether we're streaming reasoning content
         self._current_reasoning_text: str = ""  # Accumulates reasoning text for the active stream
         self._current_reasoning_message_id: Optional[str] = None  # Current reasoning message ID
+        self._current_reasoning_emitted_signatures: set[str] = set()  # Signatures already emitted on active reasoning message
+        self._current_reasoning_author: Optional[str] = None  # Author of active partial reasoning stream
+        self._reasoning_streamed_via_partial: bool = False  # True when current reasoning opened via partial=True
+        self._pending_partial_reasoning_segments: List[_ClosedReasoningSegment] = []  # Ordered partial thoughts awaiting this response's aggregate
+        self._pending_partial_reasoning_author: Optional[str] = None  # Author that produced pending partial thoughts
 
         # Predictive state configuration
         self._predict_state_mappings = normalize_predict_state(predict_state)
@@ -473,6 +495,9 @@ class EventTranslator:
                     adk_event, thread_id, run_id
                 ):
                     yield event
+            elif not is_partial and is_final_response:
+                self._reasoning_streamed_via_partial = False
+                self._clear_pending_partial_reasoning()
             
             # Handle streaming function calls from partial events (Mode A)
             if self._streaming_fc_args_enabled and is_partial and hasattr(adk_event, 'get_function_calls'):
@@ -672,9 +697,83 @@ class EventTranslator:
         # yields a single partial=False event that carries the only copy.
         was_already_reasoning = self._is_streaming_reasoning
         is_partial = getattr(adk_event, 'partial', False)
-        if thought_parts and not (was_already_reasoning and not is_partial):
-            async for event in self._translate_reasoning_content(thought_parts, thought_signatures):
-                yield event
+        raw_author = getattr(adk_event, 'author', None)
+        event_author = raw_author if isinstance(raw_author, str) else None
+        if thought_parts:
+            combined_thought = "".join(thought_parts)
+            if is_partial:
+                if (
+                    self._pending_partial_reasoning_author is not None
+                    and event_author is not None
+                    and event_author != self._pending_partial_reasoning_author
+                ):
+                    self._clear_pending_partial_reasoning()
+                self._reasoning_streamed_via_partial = True
+                self._current_reasoning_author = event_author
+                async for event in self._translate_reasoning_content(thought_parts, thought_signatures):
+                    yield event
+            elif was_already_reasoning and (
+                self._current_reasoning_author is None
+                or event_author is None
+                or event_author == self._current_reasoning_author
+            ):
+                # This aggregate already accounts for the streamed thought(s).
+                # Attach any signature that arrived only on the aggregate, and
+                # ensure closing the message below does not cache it again.
+                segments: List[_ClosedReasoningSegment] = []
+                if (
+                    self._pending_partial_reasoning_segments
+                    and (
+                        self._pending_partial_reasoning_author is None
+                        or event_author is None
+                        or event_author == self._pending_partial_reasoning_author
+                    )
+                ):
+                    segments.extend(self._pending_partial_reasoning_segments)
+                if self._current_reasoning_message_id:
+                    segments.append(
+                        _ClosedReasoningSegment(
+                            text=self._current_reasoning_text,
+                            message_id=self._current_reasoning_message_id,
+                            emitted_signatures=self._current_reasoning_emitted_signatures,
+                        )
+                    )
+                self._reasoning_streamed_via_partial = False
+                self._clear_pending_partial_reasoning()
+                if segments and combined_thought == "".join(s.text for s in segments):
+                    async for event in self._emit_matched_segment_signatures(
+                        segments, thought_parts, thought_signatures
+                    ):
+                        yield event
+                elif self._current_reasoning_message_id:
+                    async for event in self._emit_thought_signatures(
+                        self._current_reasoning_message_id,
+                        self._current_reasoning_emitted_signatures,
+                        thought_signatures,
+                    ):
+                        yield event
+            elif not was_already_reasoning and self._matches_pending_partial_reasoning(
+                combined_thought, event_author
+            ):
+                segments = self._pending_partial_reasoning_segments
+                self._clear_pending_partial_reasoning()
+                async for event in self._emit_matched_segment_signatures(
+                    segments, thought_parts, thought_signatures
+                ):
+                    yield event
+            else:
+                if was_already_reasoning:
+                    self._reasoning_streamed_via_partial = False
+                    async for event in self._close_reasoning_stream():
+                        yield event
+                self._clear_pending_partial_reasoning()
+                async for event in self._translate_reasoning_content(thought_parts, thought_signatures):
+                    yield event
+        elif not is_partial:
+            # Originating response ended without a matching thought: expire any
+            # pending partial replay so a later response's thought is not dropped.
+            self._reasoning_streamed_via_partial = False
+            self._clear_pending_partial_reasoning()
 
         # Suppress user-visible text from agents with output_schema configured.
         # Their text content is structured output intended for inter-agent data
@@ -840,6 +939,74 @@ class EventTranslator:
             self._is_streaming = False
             logger.info("🏁 Streaming completed, state reset")
 
+    def _clear_pending_partial_reasoning(self) -> None:
+        self._pending_partial_reasoning_segments = []
+        self._pending_partial_reasoning_author = None
+
+    def _matches_pending_partial_reasoning(
+        self,
+        combined_thought: str,
+        event_author: Optional[str],
+    ) -> bool:
+        if not self._pending_partial_reasoning_segments:
+            return False
+        if (
+            self._pending_partial_reasoning_author is not None
+            and event_author is not None
+            and event_author != self._pending_partial_reasoning_author
+        ):
+            return False
+        return combined_thought == "".join(
+            seg.text for seg in self._pending_partial_reasoning_segments
+        )
+
+    async def _emit_thought_signatures(
+        self,
+        message_id: str,
+        emitted_signatures: set[str],
+        thought_signatures: Optional[Iterable[Optional[Any]]],
+    ) -> AsyncGenerator[BaseEvent, None]:
+        if not thought_signatures or not message_id:
+            return
+        for sig in thought_signatures:
+            if sig is None:
+                continue
+            encrypted_value = _encode_thought_signature(sig)
+            if encrypted_value in emitted_signatures:
+                continue
+            emitted_signatures.add(encrypted_value)
+            yield ReasoningEncryptedValueEvent(
+                type=EventType.REASONING_ENCRYPTED_VALUE,
+                subtype="message",
+                entity_id=message_id,
+                encrypted_value=encrypted_value,
+            )
+            logger.debug("🧠 Emitted reasoning encrypted value (thought signature)")
+
+    async def _emit_matched_segment_signatures(
+        self,
+        segments: List[_ClosedReasoningSegment],
+        thought_parts: List[str],
+        thought_signatures: List[Optional[bytes]],
+    ) -> AsyncGenerator[BaseEvent, None]:
+        if not segments or not thought_signatures:
+            return
+        seg_idx = 0
+        seg_end = len(segments[0].text)
+        offset = 0
+        for part_text, sig in zip(thought_parts, thought_signatures):
+            offset += len(part_text)
+            if sig is None:
+                continue
+            while seg_idx + 1 < len(segments) and offset > seg_end:
+                seg_idx += 1
+                seg_end += len(segments[seg_idx].text)
+            target = segments[seg_idx]
+            async for event in self._emit_thought_signatures(
+                target.message_id, target.emitted_signatures, [sig]
+            ):
+                yield event
+
     async def _translate_reasoning_content(
         self,
         thought_parts: List[str],
@@ -881,6 +1048,7 @@ class EventTranslator:
         if not self._is_streaming_reasoning:
             self._is_streaming_reasoning = True
             self._current_reasoning_text = ""
+            self._current_reasoning_emitted_signatures = set()
             if not self._current_reasoning_message_id:
                 self._current_reasoning_message_id = str(uuid.uuid4())
             yield ReasoningMessageStartEvent(
@@ -901,17 +1069,12 @@ class EventTranslator:
 
         # Emit encrypted value events for thought signatures
         if thought_signatures and self._current_reasoning_message_id:
-            import base64
-            for sig in thought_signatures:
-                if sig is not None:
-                    encrypted_value = base64.b64encode(sig).decode("ascii") if isinstance(sig, (bytes, bytearray)) else str(sig)
-                    yield ReasoningEncryptedValueEvent(
-                        type=EventType.REASONING_ENCRYPTED_VALUE,
-                        subtype="message",
-                        entity_id=self._current_reasoning_message_id,
-                        encrypted_value=encrypted_value,
-                    )
-                    logger.debug("🧠 Emitted reasoning encrypted value (thought signature)")
+            async for event in self._emit_thought_signatures(
+                self._current_reasoning_message_id,
+                self._current_reasoning_emitted_signatures,
+                thought_signatures,
+            ):
+                yield event
 
     async def _close_reasoning_stream(self) -> AsyncGenerator[BaseEvent, None]:
         """Close any active reasoning stream.
@@ -923,12 +1086,29 @@ class EventTranslator:
             REASONING_MESSAGE_END and REASONING_END events if needed
         """
         if self._is_streaming_reasoning:
+            if (
+                self._reasoning_streamed_via_partial
+                and self._current_reasoning_text
+                and self._current_reasoning_message_id
+            ):
+                self._pending_partial_reasoning_segments.append(
+                    _ClosedReasoningSegment(
+                        text=self._current_reasoning_text,
+                        message_id=self._current_reasoning_message_id,
+                        emitted_signatures=set(self._current_reasoning_emitted_signatures),
+                    )
+                )
+                if self._current_reasoning_author is not None:
+                    self._pending_partial_reasoning_author = self._current_reasoning_author
             yield ReasoningMessageEndEvent(
                 type=EventType.REASONING_MESSAGE_END,
                 message_id=self._current_reasoning_message_id or "",
             )
             self._is_streaming_reasoning = False
             self._current_reasoning_text = ""
+            self._current_reasoning_emitted_signatures = set()
+            self._current_reasoning_author = None
+            self._reasoning_streamed_via_partial = False
             logger.debug("🧠 Closed reasoning message")
 
         if self._is_reasoning:
@@ -1015,6 +1195,8 @@ class EventTranslator:
                         if fc.name not in self.lro_emitted_ids_by_name:
                             self.lro_emitted_ids_by_name[fc.name] = []
                         self.lro_emitted_ids_by_name[fc.name].append(fc.id)
+                        async for event in self._close_reasoning_stream():
+                            yield event
                         yield ToolCallStartEvent(
                             type=EventType.TOOL_CALL_START,
                             tool_call_id=fc.id,
@@ -1373,6 +1555,8 @@ class EventTranslator:
             and not associated with predictive state tools)
         """
 
+        self._clear_pending_partial_reasoning()
+
         for func_response in function_response:
 
             tool_call_id = getattr(func_response, 'id', str(uuid.uuid4()))
@@ -1455,13 +1639,18 @@ class EventTranslator:
         )
     
     async def force_close_streaming_message(self) -> AsyncGenerator[BaseEvent, None]:
-        """Force close any open streaming message.
+        """Force close any open streaming reasoning or text message.
         
-        This should be called before ending a run to ensure proper message termination.
+        This should be called before starting tool calls or ending a run to
+        ensure proper message termination.
         
         Yields:
-            TEXT_MESSAGE_END event if there was an open streaming message
+            REASONING_MESSAGE_END / REASONING_END and/or TEXT_MESSAGE_END events
+            if there was an open stream
         """
+        async for event in self._close_reasoning_stream():
+            yield event
+
         if self._is_streaming and self._streaming_message_id:
             logger.warning(f"🚨 Force-closing unterminated streaming message: {self._streaming_message_id}")
 
@@ -1503,6 +1692,10 @@ class EventTranslator:
         self._is_streaming_reasoning = False
         self._current_reasoning_text = ""
         self._current_reasoning_message_id = None
+        self._current_reasoning_emitted_signatures.clear()
+        self._current_reasoning_author = None
+        self._reasoning_streamed_via_partial = False
+        self._clear_pending_partial_reasoning()
         # Reset streaming FC args state
         self._active_streaming_fc_id = None
         self._active_streaming_fc_name = None

@@ -1826,3 +1826,200 @@ class TestThoughtHandling:
         duplicate_content = [e for e in second_events if isinstance(e, ReasoningMessageContentEvent)]
         assert len(duplicate_content) == 0, \
             "Final aggregate must not re-emit ReasoningMessageContentEvent (duplicate)"
+
+    @pytest.mark.asyncio
+    async def test_reasoning_closes_before_tool_call_and_reopens_with_new_id(self, translator):
+        """Reasoning opened before a tool call must close before TOOL_CALL_START so
+        reasoning after the tool call opens a new message_id (issue #3796)."""
+        from google.adk.events import Event
+        from google.genai import types as t
+
+        def ev(parts, partial):
+            return Event(
+                author="agent",
+                partial=partial,
+                content=t.Content(role="model", parts=parts),
+            )
+
+        call = t.Part(function_call=t.FunctionCall(id="call-1", name="search", args={}))
+        result = t.Part(
+            function_response=t.FunctionResponse(id="call-1", name="search", response={"r": 1})
+        )
+        adk_events = [
+            ev([t.Part(text="plan A", thought=True)], True),
+            ev([t.Part(text="plan A", thought=True), call], False),
+            Event(author="agent", content=t.Content(role="user", parts=[result])),
+            ev([t.Part(text="plan B", thought=True)], True),
+            ev([t.Part(text="Answer")], True),
+        ]
+
+        out = []
+        for adk_event in adk_events:
+            async for ag_event in translator.translate(adk_event, "thread_1", "run_1"):
+                out.append(ag_event)
+
+        types_order = [e.type for e in out]
+        tool_idx = types_order.index(EventType.TOOL_CALL_START)
+        first_end_idx = types_order.index(EventType.REASONING_END)
+        assert first_end_idx < tool_idx, "First reasoning block must close before TOOL_CALL_START"
+
+        contents = [e for e in out if e.type == EventType.REASONING_MESSAGE_CONTENT]
+        assert [c.delta for c in contents] == ["plan A", "plan B"]
+        assert contents[0].message_id != contents[1].message_id
+
+    @pytest.mark.asyncio
+    async def test_reasoning_closes_before_lro_tool_call(self, translator):
+        """An open reasoning stream must also close before an LRO TOOL_CALL_START."""
+        from google.adk.events import Event
+        from google.genai import types as t
+
+        thought_ev = Event(
+            author="agent",
+            partial=True,
+            content=t.Content(role="model", parts=[t.Part(text="thinking", thought=True)]),
+        )
+        lro_ev = Event(
+            author="agent",
+            partial=False,
+            long_running_tool_ids={"lro-1"},
+            content=t.Content(
+                role="model",
+                parts=[t.Part(function_call=t.FunctionCall(id="lro-1", name="ask", args={"q": "ok"}))],
+            ),
+        )
+
+        out = []
+        async for e in translator.translate(thought_ev, "thread_1", "run_1"):
+            out.append(e)
+        async for e in translator.translate_lro_function_calls(lro_ev):
+            out.append(e)
+
+        types_order = [e.type for e in out]
+        assert types_order.index(EventType.REASONING_END) < types_order.index(EventType.TOOL_CALL_START)
+
+    @pytest.mark.asyncio
+    async def test_partial_thought_closed_before_streamed_tool_call_not_duplicated_by_aggregate(self):
+        """Partial thought closed by a streamed tool call must not be re-emitted
+        when the non-partial aggregate repeats it, while later thoughts still open
+        a new reasoning message."""
+        from google.adk.events import Event
+        from google.genai import types as t
+
+        translator = EventTranslator(streaming_function_call_arguments=True)
+        partial_fc = t.Part(
+            function_call=t.FunctionCall(id="fc-p1", name="search", will_continue=True)
+        )
+        end_fc = t.Part(function_call=t.FunctionCall(id="fc-p2", will_continue=False))
+        agg_fc = t.Part(function_call=t.FunctionCall(id="fc-final", name="search", args={}))
+        result = t.Part(
+            function_response=t.FunctionResponse(id="fc-final", name="search", response={"r": 1})
+        )
+
+        adk_events = [
+            Event(author="agent", partial=True, content=t.Content(role="model", parts=[t.Part(text="plan A", thought=True)])),
+            Event(author="agent", partial=True, content=t.Content(role="model", parts=[partial_fc])),
+            Event(author="agent", partial=True, content=t.Content(role="model", parts=[end_fc])),
+            Event(author="agent", partial=False, content=t.Content(role="model", parts=[t.Part(text="plan A", thought=True), agg_fc])),
+            Event(author="agent", content=t.Content(role="user", parts=[result])),
+            Event(author="agent", partial=True, content=t.Content(role="model", parts=[t.Part(text="plan B", thought=True)])),
+        ]
+
+        out = []
+        for adk_event in adk_events:
+            async for ag_event in translator.translate(adk_event, "thread_1", "run_1"):
+                out.append(ag_event)
+
+        types_order = [e.type for e in out]
+        assert types_order.index(EventType.REASONING_END) < types_order.index(EventType.TOOL_CALL_START)
+        contents = [e for e in out if e.type == EventType.REASONING_MESSAGE_CONTENT]
+        assert [c.delta for c in contents] == ["plan A", "plan B"]
+        assert contents[0].message_id != contents[1].message_id
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("second_author", ["first", "second"])
+    async def test_equal_thought_in_new_response(self, translator, second_author):
+        from google.genai import types as t
+
+        def response(author, partial, *parts):
+            return ADKEvent(author=author, partial=partial, content=t.Content(role="model", parts=parts))
+
+        thought = t.Part(text="A", thought=True)
+        events = [
+            response("first", True, thought),
+            response("first", False, thought, t.Part(text="one")),
+            response(second_author, False, t.Part(text="A", thought=True, thought_signature=b"new"),
+                     t.Part(text="two")),
+        ]
+        out = [e for event in events async for e in translator.translate(event, "thread", "run")]
+        chunks = [e for e in out if e.type == EventType.REASONING_MESSAGE_CONTENT]
+        assert [e.delta for e in chunks] == ["A", "A"]
+        assert chunks[0].message_id != chunks[1].message_id
+        signatures = [e for e in out if e.type == EventType.REASONING_ENCRYPTED_VALUE]
+        assert [e.entity_id for e in signatures] == [chunks[1].message_id]
+
+    @pytest.mark.asyncio
+    async def test_pending_partial_thought_expires_when_response_ends_without_thought(self, translator):
+        from google.genai import types as t
+
+        def response(author, partial, *parts):
+            return ADKEvent(author=author, partial=partial, content=t.Content(role="model", parts=parts))
+
+        events = [
+            response("first", True, t.Part(text="A", thought=True)),
+            response("first", True, t.Part(text="one")),
+            response("first", False, t.Part(text="one")),
+            response("first", False, t.Part(text="A", thought=True), t.Part(text="two")),
+        ]
+        out = [e for event in events async for e in translator.translate(event, "thread", "run")]
+        chunks = [e for e in out if e.type == EventType.REASONING_MESSAGE_CONTENT]
+        assert [e.delta for e in chunks] == ["A", "A"]
+        assert chunks[0].message_id != chunks[1].message_id
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("early_signature", [None, b"sig"])
+    async def test_aggregate_signature_delivered_once(self, translator, early_signature):
+        from google.genai import types as t
+
+        reply = t.Part(text="reply")
+        events = [
+            (True, [t.Part(text="A", thought=True, thought_signature=early_signature)]),
+            (True, [reply]),
+            (False, [t.Part(text="A", thought=True, thought_signature=b"sig"), reply]),
+        ]
+        out = []
+        for partial, parts in events:
+            event = ADKEvent(author="agent", partial=partial, content=t.Content(role="model", parts=parts))
+            out.extend([e async for e in translator.translate(event, "thread", "run")])
+
+        chunks = [e for e in out if e.type == EventType.REASONING_MESSAGE_CONTENT]
+        assert [e.delta for e in chunks] == ["A"]
+        signatures = [e for e in out if e.type == EventType.REASONING_ENCRYPTED_VALUE]
+        assert [(e.entity_id, e.encrypted_value) for e in signatures] == [(chunks[0].message_id, "c2ln")]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("second_tool", ["find", "add"])
+    async def test_aggregate_after_two_streamed_calls(self, second_tool):
+        from google.genai import types as t
+
+        translator = EventTranslator(streaming_function_call_arguments=True)
+        aggregate = []
+        out = []
+        for text, name in [("A", "find"), ("B", second_tool)]:
+            thought = t.Part(text=text, thought=True)
+            aggregate.extend([thought, t.Part(function_call=t.FunctionCall(id=text, name=name, args={}))])
+            for part in (
+                thought,
+                t.Part(function_call=t.FunctionCall(id=text + "-start", name=name, will_continue=True)),
+                t.Part(function_call=t.FunctionCall(id=text + "-end", will_continue=False)),
+            ):
+                event = ADKEvent(author="agent", partial=True, content=t.Content(role="model", parts=[part]))
+                out.extend([e async for e in translator.translate(event, "thread", "run")])
+
+        final = ADKEvent(author="agent", partial=False, content=t.Content(role="model", parts=aggregate))
+        out.extend([e async for e in translator.translate(final, "thread", "run")])
+        chunks = [e for e in out if e.type == EventType.REASONING_MESSAGE_CONTENT]
+        assert [e.delta for e in chunks] == ["A", "B"]
+        assert chunks[0].message_id != chunks[1].message_id
+        for kind in (EventType.REASONING_START, EventType.REASONING_MESSAGE_START,
+                     EventType.REASONING_MESSAGE_END, EventType.REASONING_END):
+            assert [e.message_id for e in out if e.type == kind] == [e.message_id for e in chunks]
