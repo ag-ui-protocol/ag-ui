@@ -8,8 +8,10 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { AIMessageChunk, HumanMessage } from "@langchain/core/messages";
+import { from, lastValueFrom, toArray } from "rxjs";
 import { LangGraphAgent } from "./agent";
-import { EventType } from "@ag-ui/client";
+import { EventType, verifyEvents } from "@ag-ui/client";
+import recordedReplies from "./__fixtures__/tool-call-replies.json";
 
 // The wire vocabulary. The two runtimes spell an assistant chunk differently
 // and a graph served by either one reaches this handler, so both spellings are
@@ -289,6 +291,213 @@ describe("messages-tuple stream mode", () => {
         type: EventType.TOOL_CALL_ARGS,
         toolCallId: "tc-1",
         delta: '{"query":',
+      });
+    });
+
+    describe("several calls and args in the opening chunk", () => {
+      /** Sends the chunks of one reply, each a list of tool_call_chunks. */
+      const reply = (chunks: object[][], finish = true) => {
+        const { agent, events } = createAgent();
+        const send = (chunk: object, id = "msg-1") =>
+          agent.handleSingleEvent([
+            { type: AI_CHUNK_TYPE, id, content: "", ...chunk },
+            {},
+          ]);
+        for (const tool_call_chunks of chunks) send({ tool_call_chunks });
+        if (finish) {
+          send({
+            tool_call_chunks: [],
+            response_metadata: { finish_reason: "tool_calls" },
+          });
+        }
+        return { agent, events, send };
+      };
+      const count = (events: any[], type: EventType) =>
+        events.filter((e) => e.type === type).map((e) => e.toolCallId);
+      const argsOf = (events: any[], toolCallId: string) =>
+        events
+          .filter(
+            (e) =>
+              e.type === EventType.TOOL_CALL_ARGS &&
+              e.toolCallId === toolCallId,
+          )
+          .map((e) => e.delta)
+          .join("");
+      const call = (index: number | undefined, args: string) => ({
+        id: `tc-${index ?? args.length}`,
+        name: "search",
+        args,
+        index,
+      });
+
+      it.each([
+        ["the whole call", ['{"query":"cats"}']],
+        ["the first piece of the call", ['{"query":', '"cats"}']],
+      ])("keeps args when the opening chunk carries %s", (_label, args) => {
+        const { events } = reply([
+          [call(0, args[0])],
+          ...args.slice(1).map((piece) => [{ args: piece, index: 0 }]),
+        ]);
+        expect(argsOf(events, "tc-0")).toBe('{"query":"cats"}');
+      });
+
+      it.each([
+        [
+          "one after the other",
+          [
+            [call(0, "")],
+            [{ args: '{"query":"cats"}', index: 0 }],
+            [call(1, "")],
+            [{ args: '{"query":"dogs"}', index: 1 }],
+          ],
+        ],
+        [
+          "with their args interleaved",
+          [
+            [call(0, "")],
+            [call(1, "")],
+            [{ args: '{"query":', index: 0 }],
+            [{ args: '{"query":', index: 1 }],
+            [{ args: '"cats"}', index: 0 }],
+            [{ args: '"dogs"}', index: 1 }],
+          ],
+        ],
+        [
+          "in one chunk",
+          [[call(0, '{"query":"cats"}'), call(1, '{"query":"dogs"}')]],
+        ],
+        [
+          "with args that name their call by id",
+          [
+            [call(0, "")],
+            [call(1, "")],
+            [{ id: "tc-0", args: '{"query":"cats"}' }],
+            [{ id: "tc-1", args: '{"query":"dogs"}' }],
+          ],
+        ],
+      ])("streams two calls %s and ends both", (_label, chunks) => {
+        const { events } = reply(chunks);
+        expect(count(events, EventType.TOOL_CALL_START)).toEqual([
+          "tc-0",
+          "tc-1",
+        ]);
+        expect(argsOf(events, "tc-0")).toBe('{"query":"cats"}');
+        expect(argsOf(events, "tc-1")).toBe('{"query":"dogs"}');
+        expect(count(events, EventType.TOOL_CALL_END)).toEqual([
+          "tc-0",
+          "tc-1",
+        ]);
+      });
+
+      // Replies recorded from live models through LangChain, cut down to the
+      // fields the handler reads. `calls` is what LangChain merged them into.
+      it.each(Object.entries(recordedReplies))(
+        "streams the recorded reply: %s",
+        async (_model, { calls, chunks }) => {
+          const { events, send } = reply([], false);
+          for (const chunk of chunks) send(chunk);
+
+          const started = events.filter(
+            (e) => e.type === EventType.TOOL_CALL_START,
+          );
+          expect(
+            started.map((e) => ({
+              name: e.toolCallName,
+              args: JSON.parse(argsOf(events, e.toolCallId)),
+            })),
+          ).toEqual(calls);
+
+          const ids = { threadId: "thread-1", runId: "run-1" };
+          const run = from([
+            { type: EventType.RUN_STARTED, ...ids },
+            ...events,
+            { type: EventType.RUN_FINISHED, ...ids },
+          ] as any[]).pipe(verifyEvents(false), toArray());
+          await expect(lastValueFrom(run)).resolves.toBeDefined();
+        },
+      );
+
+      it("ends the earlier call when the chunks have no index", () => {
+        const { events } = reply([
+          [{ id: "a", name: "search", args: "" }],
+          [{ args: '{"query":"cats"}' }],
+          [{ id: "b", name: "search", args: "" }],
+          [{ args: '{"query":"dogs"}' }],
+        ]);
+        expect(events.map((e) => [e.type, e.toolCallId])).toEqual([
+          [EventType.TOOL_CALL_START, "a"],
+          [EventType.TOOL_CALL_ARGS, "a"],
+          [EventType.TOOL_CALL_END, "a"],
+          [EventType.TOOL_CALL_START, "b"],
+          [EventType.TOOL_CALL_ARGS, "b"],
+          [EventType.TOOL_CALL_END, "b"],
+        ]);
+      });
+
+      it("starts a call once when every chunk repeats its id and name", () => {
+        const { events } = reply([
+          [call(0, '{"query":')],
+          [{ ...call(0, '"cats"}') }],
+        ]);
+        expect(count(events, EventType.TOOL_CALL_START)).toEqual(["tc-0"]);
+        expect(argsOf(events, "tc-0")).toBe('{"query":"cats"}');
+      });
+
+      it("ends the calls of a reply that fits in one chunk", () => {
+        const { events, send } = reply([], false);
+        send({
+          tool_call_chunks: [call(0, "{}"), call(1, "{}")],
+          response_metadata: { finish_reason: "STOP" },
+        });
+        expect(count(events, EventType.TOOL_CALL_END)).toEqual([
+          "tc-0",
+          "tc-1",
+        ]);
+      });
+
+      it("keeps two replies that stream at the same time apart", () => {
+        const { events, send } = reply([], false);
+        const finish = { response_metadata: { finish_reason: "tool_calls" } };
+        const [a, b] = ["tc-a", "tc-b"].map((id) => ({ ...call(0, ""), id }));
+        send({ tool_call_chunks: [a] }, "msg-a");
+        send({ tool_call_chunks: [b] }, "msg-b");
+        send(
+          { tool_call_chunks: [{ args: '{"query":"cats"}', index: 0 }] },
+          "msg-a",
+        );
+        send(finish, "msg-a");
+        expect(count(events, EventType.TOOL_CALL_END)).toEqual(["tc-a"]);
+        send(
+          { tool_call_chunks: [{ args: '{"query":"dogs"}', index: 0 }] },
+          "msg-b",
+        );
+        send(finish, "msg-b");
+        expect(argsOf(events, "tc-a")).toBe('{"query":"cats"}');
+        expect(argsOf(events, "tc-b")).toBe('{"query":"dogs"}');
+        expect(count(events, EventType.TOOL_CALL_END)).toEqual([
+          "tc-a",
+          "tc-b",
+        ]);
+      });
+
+      it("ends a call without a finish chunk once, when its result arrives", () => {
+        const { agent, events, send } = reply(
+          [[call(0, '{"query":"cats"}')]],
+          false,
+        );
+        send({ type: "tool", tool_call_id: "tc-0", content: "found" }, "msg-2");
+        expect(count(events, EventType.TOOL_CALL_END)).toEqual(["tc-0"]);
+        (agent as any).closeOpenSpans();
+        expect(count(events, EventType.TOOL_CALL_END)).toEqual(["tc-0"]);
+      });
+
+      it("ends every open call when the run is closed early", () => {
+        const { agent, events } = reply([[call(0, "")], [call(1, "")]], false);
+        (agent as any).closeOpenSpans();
+        expect(count(events, EventType.TOOL_CALL_END)).toEqual([
+          "tc-0",
+          "tc-1",
+        ]);
       });
     });
 
