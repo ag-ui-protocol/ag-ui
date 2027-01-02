@@ -125,9 +125,16 @@ func (o SubagentFinishedOutcome) MarshalJSON() ([]byte, error) {
 
 	if o.Type != SubagentFinishedOutcomeTypeSuspended {
 		o.InterruptIDs = nil
+		return json.Marshal(outcome(o))
 	}
-
-	return json.Marshal(outcome(o))
+	var interruptIDs *[]string
+	if o.InterruptIDs != nil {
+		interruptIDs = &o.InterruptIDs
+	}
+	return json.Marshal(struct {
+		outcome
+		InterruptIDs *[]string `json:"interruptIds,omitempty"`
+	}{outcome: outcome(o), InterruptIDs: interruptIDs})
 }
 
 // SubagentFinishedEvent indicates a subagent has finished

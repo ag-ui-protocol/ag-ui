@@ -664,7 +664,7 @@ func TestEventSequenceValidation(t *testing.T) {
 	t.Run("ValidSequence_ReasoningMessageLifecycle", func(t *testing.T) {
 		events := []Event{
 			NewReasoningStartEvent("reasoning-1"),
-			NewReasoningMessageStartEvent("reasoning-msg-1", "assistant"),
+			NewReasoningMessageStartEvent("reasoning-msg-1", "reasoning"),
 			NewReasoningMessageContentEvent("reasoning-msg-1", "Thinking..."),
 			NewReasoningMessageEndEvent("reasoning-msg-1"),
 			NewReasoningEncryptedValueEvent(ReasoningEncryptedValueSubtypeMessage, "reasoning-msg-1", "encrypted-reasoning"),
@@ -731,8 +731,8 @@ func TestEventSequenceValidation(t *testing.T) {
 
 	t.Run("InvalidSequence_DuplicateReasoningMessageStart", func(t *testing.T) {
 		events := []Event{
-			NewReasoningMessageStartEvent("reasoning-msg-1", "assistant"),
-			NewReasoningMessageStartEvent("reasoning-msg-1", "assistant"),
+			NewReasoningMessageStartEvent("reasoning-msg-1", "reasoning"),
+			NewReasoningMessageStartEvent("reasoning-msg-1", "reasoning"),
 		}
 
 		assert.Error(t, ValidateSequence(events))
@@ -782,7 +782,7 @@ func TestJSONSerialization(t *testing.T) {
 			NewTextMessageChunkEvent(strPtr("msg-1"), strPtr("assistant"), strPtr("Chunk")),
 			NewToolCallStartEvent("tool-1", "get_weather", WithParentMessageID("msg-1")),
 			NewReasoningStartEvent("reasoning-1"),
-			NewReasoningMessageStartEvent("reasoning-msg-1", "assistant"),
+			NewReasoningMessageStartEvent("reasoning-msg-1", "reasoning"),
 			NewReasoningMessageContentEvent("reasoning-msg-1", "Thinking..."),
 			NewReasoningMessageEndEvent("reasoning-msg-1"),
 			NewReasoningEncryptedValueEvent(ReasoningEncryptedValueSubtypeMessage, "reasoning-msg-1", "encrypted-reasoning"),
