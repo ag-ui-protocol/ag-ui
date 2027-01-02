@@ -363,7 +363,7 @@ agent = ADKAgent(
 
     # Timeout settings
     session_timeout_seconds=1200,     # Session inactivity timeout (default: 20 min)
-    execution_timeout_seconds=600,    # Max execution time (default: 10 min)
+    execution_timeout_seconds=600,    # Execution inactivity timeout (default: 10 min)
     tool_timeout_seconds=300          # Tool execution timeout (default: 5 min)
 )
 ```
@@ -371,8 +371,26 @@ agent = ADKAgent(
 ### Timeout Hierarchy
 
 1. **Tool Timeout**: Applied to individual tool executions
-2. **Execution Timeout**: Applied to entire agent execution
+2. **Execution Timeout**: Inactivity timeout for active runs (resets on each queued non-sentinel event; no separate total-duration limit is supported yet). Completed runs with finished producers still expire from `start_time` so pause slots release capacity on the existing schedule.
 3. **Session Timeout**: Applied to user session inactivity
+
+> **Migration note.** Previously, `execution_timeout_seconds` checked total run age during empty polls and capacity sweeps. Periodic events can now keep a run active indefinitely.
+>
+> If you need an overall time budget, apply one deadline to the entire loop, including event handling. Use `aclosing` so a timeout, exception, or early `break` closes the stream. This example works on Python 3.10 and later.
+>
+> ~~~python
+> import asyncio
+> from contextlib import aclosing
+>
+> async def consume():
+>     async with aclosing(agent.run(run_input)) as events:
+>         async for event in events:
+>             await handle_event(event)
+>
+> await asyncio.wait_for(consume(), timeout=600)
+> ~~~
+>
+> On Python 3.11+, you can instead wrap `await consume()` in `async with asyncio.timeout(600)`. With AnyIO, put `with anyio.fail_after(600)` around the loop inside `aclosing` so the stream closes outside the expired cancel scope. Closing an unfinished stream requests producer cancellation and waits for cleanup, which can finish after the deadline.
 
 ## Concurrent Execution Limits
 

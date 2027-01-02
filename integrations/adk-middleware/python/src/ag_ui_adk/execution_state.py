@@ -47,6 +47,7 @@ class ExecutionState:
         self.thread_id = thread_id
         self.event_queue = event_queue
         self.start_time = time.time()
+        self.last_activity_time: Optional[float] = None
         self.is_complete = False
         self.pending_tool_calls: Set[str] = set()  # Track outstanding tool call IDs for HITL
         self.long_running_tool_ids: Set[str] = (
@@ -54,18 +55,45 @@ class ExecutionState:
         )
         self.interrupts: List[Any] = interrupts if interrupts is not None else []
 
+        if isinstance(event_queue, asyncio.Queue):
+            orig_put_nowait = event_queue.put_nowait
+
+            def _tracked_put_nowait(item: Any) -> None:
+                orig_put_nowait(item)
+                if item is not None:
+                    self.touch()
+
+            event_queue.put_nowait = _tracked_put_nowait  # type: ignore[method-assign]
+
         logger.debug(f"Created execution state for thread {thread_id}")
 
+    def touch(self) -> None:
+        """Record recent event activity so active streaming runs do not go stale."""
+        self.last_activity_time = time.time()
+
     def is_stale(self, timeout_seconds: int) -> bool:
-        """Check if this execution has been running too long.
+        """Check if this execution has been idle too long.
+
+        Active runs measure from the most recent non-sentinel event recorded
+        via ``touch()`` (or queued via ``event_queue.put()``), falling back to
+        ``start_time`` before any event activity has been recorded. Completed
+        runs whose producer task has finished measure from ``start_time`` so
+        finished pause slots release capacity on the existing schedule.
 
         Args:
-            timeout_seconds: Maximum execution time in seconds
+            timeout_seconds: Maximum idle time in seconds
 
         Returns:
             True if execution has exceeded timeout
         """
-        return time.time() - self.start_time > timeout_seconds
+        if self.is_complete and self.task.done():
+            return time.time() - self.start_time > timeout_seconds
+        reference_time = (
+            self.last_activity_time
+            if self.last_activity_time is not None
+            else self.start_time
+        )
+        return time.time() - reference_time > timeout_seconds
 
     async def cancel(self):
         """Cancel the execution and clean up resources."""

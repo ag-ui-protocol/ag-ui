@@ -453,7 +453,7 @@ class ADKAgent:
             credential_service: Authentication credential storage
             run_config_factory: Function to create RunConfig per request
             use_in_memory_services: Use in-memory implementations for unspecified services
-            execution_timeout_seconds: Timeout for entire execution
+            execution_timeout_seconds: Inactivity timeout in seconds (resets on each streamed event)
             tool_timeout_seconds: Timeout for individual tool calls
             max_concurrent_executions: Maximum concurrent background executions
             session_timeout_seconds: Session inactivity timeout in seconds. None means
@@ -935,7 +935,7 @@ class ADKAgent:
             run_config_factory: Function to create RunConfig per request
             use_in_memory_services: Use in-memory implementations for unspecified services
             plugin_close_timeout: Timeout for plugin close methods
-            execution_timeout_seconds: Timeout for entire execution
+            execution_timeout_seconds: Inactivity timeout in seconds (resets on each streamed event)
             tool_timeout_seconds: Timeout for individual tool calls
             max_concurrent_executions: Maximum concurrent background executions
             session_timeout_seconds: Session timeout in seconds (None = never expire)
@@ -3466,7 +3466,7 @@ class ADKAgent:
                         execution.is_complete = True
                         logger.debug(f"Execution complete for thread {execution.thread_id} after {event_count} events")
                         break
-                
+
                     logger.debug(f"Streaming event #{event_count}: {type(event).__name__} (thread {execution.thread_id})")
                     yield event
                 
@@ -5271,7 +5271,14 @@ class ADKAgent:
                 stale_keys.append(exec_key)
 
         for exec_key in stale_keys:
-            execution = self._active_executions.pop(exec_key)
+            execution = self._active_executions.get(exec_key)
+            if execution is None:
+                continue
+            if execution.is_complete and not execution.task.done():
+                continue
+            if not execution.is_stale(self._execution_timeout):
+                continue
+            self._active_executions.pop(exec_key)
             await execution.cancel()
             thread_id, _uid, _app = exec_key
             logger.info(f"Cleaned up stale execution for thread {thread_id}")

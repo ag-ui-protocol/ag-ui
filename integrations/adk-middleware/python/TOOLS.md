@@ -109,7 +109,7 @@ adk_agent = ADKAgent(
     adk_agent=agent,
     user_id="user123",
     tool_timeout_seconds=60,       # Timeout configuration
-    execution_timeout_seconds=300  # Overall execution timeout
+    execution_timeout_seconds=300  # Execution inactivity timeout
 )
 
 # 4. Include tools in RunAgentInput
