@@ -99,6 +99,8 @@ export interface RunMetadata {
   currentTextMessageId?: string;
   // Tool calls a messages-tuple reply has started and not ended yet.
   openToolCalls?: OpenToolCall[];
+  // How many calls without an id each messages-tuple reply has started.
+  toolCallsWithoutId?: Record<string, number>;
 }
 
 export interface OpenToolCall {

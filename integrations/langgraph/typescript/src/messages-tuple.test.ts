@@ -323,6 +323,15 @@ describe("messages-tuple stream mode", () => {
           )
           .map((e) => e.delta)
           .join("");
+      const expectClientAccepts = async (events: any[]) => {
+        const ids = { threadId: "thread-1", runId: "run-1" };
+        const run = from([
+          { type: EventType.RUN_STARTED, ...ids },
+          ...events.filter((e) => e.type !== EventType.RAW),
+          { type: EventType.RUN_FINISHED, ...ids },
+        ] as any[]).pipe(verifyEvents(false), toArray());
+        await expect(lastValueFrom(run)).resolves.toBeDefined();
+      };
       const call = (index: number | undefined, args: string) => ({
         id: `tc-${index ?? args.length}`,
         name: "search",
@@ -407,13 +416,7 @@ describe("messages-tuple stream mode", () => {
             })),
           ).toEqual(calls);
 
-          const ids = { threadId: "thread-1", runId: "run-1" };
-          const run = from([
-            { type: EventType.RUN_STARTED, ...ids },
-            ...events,
-            { type: EventType.RUN_FINISHED, ...ids },
-          ] as any[]).pipe(verifyEvents(false), toArray());
-          await expect(lastValueFrom(run)).resolves.toBeDefined();
+          await expectClientAccepts(events);
         },
       );
 
@@ -498,6 +501,107 @@ describe("messages-tuple stream mode", () => {
           "tc-0",
           "tc-1",
         ]);
+      });
+
+      it("ends text that is open beside a call when the run is closed", async () => {
+        const { agent, events, send } = reply(
+          [[call(0, "{}")], [call(1, "{}")]],
+          false,
+        );
+        send({ type: "tool", tool_call_id: "tc-1", content: "found" }, "msg-2");
+        send({ content: "Hello", tool_call_chunks: [] }, "msg-3");
+        (agent as any).closeOpenSpans();
+        expect(count(events, EventType.TOOL_CALL_END)).toEqual([
+          "tc-1",
+          "tc-0",
+        ]);
+        await expectClientAccepts(events);
+      });
+
+      it.each([
+        ["with an index", [0, 1]],
+        ["without an index", [undefined, undefined]],
+      ])("tells calls without an id apart, %s", async (_label, indexes) => {
+        const { events } = reply([
+          [{ ...call(indexes[0], '{"query":"cats"}'), id: undefined }],
+          [{ ...call(indexes[1], '{"query":"dogs"}'), id: undefined }],
+        ]);
+        const ids = count(events, EventType.TOOL_CALL_START);
+        expect(ids.map((id) => argsOf(events, id))).toEqual([
+          '{"query":"cats"}',
+          '{"query":"dogs"}',
+        ]);
+        await expectClientAccepts(events);
+      });
+
+      describe("when events mode ends the calls", () => {
+        const modelEnd = (id: string) => ({
+          event: "on_chat_model_end",
+          metadata: {},
+          data: { output: { id } },
+        });
+        const modelStream = (id: string, tool_call_chunks: object[]) => ({
+          event: "on_chat_model_stream",
+          metadata: {},
+          data: {
+            chunk: { id, content: "", tool_call_chunks, response_metadata: {} },
+          },
+        });
+        const finish = { response_metadata: { finish_reason: "tool_calls" } };
+        const two = [[call(0, "{}"), call(1, "{}")]];
+
+        it.each([["msg-1"], ["another-id"]])(
+          "ends both once on on_chat_model_end for %s, with a finish chunk after it",
+          async (outputId) => {
+            const { agent, events, send } = reply(two, false);
+            agent.handleSingleEvent(modelEnd(outputId));
+            expect((agent as any).hasOpenSpans()).toBe(false);
+            send(finish);
+            (agent as any).closeOpenSpans();
+            expect(count(events, EventType.TOOL_CALL_END)).toEqual([
+              "tc-0",
+              "tc-1",
+            ]);
+            await expectClientAccepts(events);
+          },
+        );
+
+        it("leaves the calls of a reply that is still streaming", async () => {
+          const { agent, events, send } = reply([], false);
+          const [a, b] = ["tc-a", "tc-b"].map((id) => ({ ...call(0, ""), id }));
+          send({ tool_call_chunks: [a] }, "msg-a");
+          send({ tool_call_chunks: [b] }, "msg-b");
+          agent.handleSingleEvent(modelEnd("msg-a"));
+          expect(count(events, EventType.TOOL_CALL_END)).toEqual(["tc-a"]);
+          send({ tool_call_chunks: [{ args: "{}", index: 0 }] }, "msg-b");
+          send(finish, "msg-b");
+          expect(argsOf(events, "tc-b")).toBe("{}");
+          expect(count(events, EventType.TOOL_CALL_END)).toEqual([
+            "tc-a",
+            "tc-b",
+          ]);
+          await expectClientAccepts(events);
+        });
+
+        it.each([
+          ["the same reply", "msg-1", [{ args: "", index: 1 }]],
+          ["the next reply", "msg-2", [{ ...call(0, "{}"), id: "tc-2" }]],
+        ])(
+          "ends both once when on_chat_model_stream takes over in %s",
+          async (_label, id, chunks) => {
+            const { agent, events } = reply(two, false);
+            agent.handleSingleEvent(modelStream(id, chunks));
+            agent.handleSingleEvent(modelEnd(id));
+            expect((agent as any).hasOpenSpans()).toBe(false);
+            (agent as any).closeOpenSpans();
+            expect(
+              count(events, EventType.TOOL_CALL_END).filter(
+                (ended) => ended !== "tc-2",
+              ),
+            ).toEqual(["tc-0", "tc-1"]);
+            await expectClientAccepts(events);
+          },
+        );
       });
     });
 
