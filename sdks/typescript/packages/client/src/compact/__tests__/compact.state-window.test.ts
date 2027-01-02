@@ -10,6 +10,8 @@
  */
 import { compactEvents } from "../compact";
 import { BaseEvent, EventType, StateDeltaEvent, StateSnapshotEvent } from "@ag-ui/core";
+import { from } from "rxjs";
+import { AbstractAgent } from "../../agent/agent";
 
 const RUN_STARTED = {
   type: EventType.RUN_STARTED,
@@ -149,6 +151,73 @@ describe("compacting a state window with no snapshot in it", () => {
     // What could be applied is kept; the failure is announced.
     expect((compacted[1] as StateSnapshotEvent).snapshot).toEqual({ kept: true });
     expect(warnings.join("\n")).toMatch(/state patch/i);
+  });
+});
+
+describe("subagent attribution of compacted state", () => {
+  const subagentRunId = "researcher";
+  const snapshot = { type: EventType.STATE_SNAPSHOT, subagentRunId, snapshot: { count: 1 } };
+  const delta = {
+    type: EventType.STATE_DELTA,
+    subagentRunId,
+    delta: [{ op: "replace", path: "/count", value: 2 }],
+  };
+
+  it.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ])("replays the producer (lifecycle: %s, delta: %s)", async (lifecycle, withDelta) => {
+    const events: BaseEvent[] = [RUN_STARTED];
+    if (lifecycle)
+      events.push({ type: EventType.SUBAGENT_STARTED, subagentRunId, name: "Research" });
+    events.push(snapshot);
+    if (withDelta) events.push(delta);
+    if (lifecycle) events.push({ type: EventType.SUBAGENT_FINISHED, subagentRunId });
+    events.push(RUN_FINISHED);
+
+    class ReplayAgent extends AbstractAgent {
+      run() {
+        return from(compactEvents(events));
+      }
+    }
+
+    const seen: StateSnapshotEvent[] = [];
+    const agent = new ReplayAgent({ threadId: "t" });
+    await agent.runAgent(
+      { runId: "r" },
+      {
+        onStateSnapshotEvent: ({ event }) => {
+          seen.push(event);
+        },
+      },
+    );
+    expect(seen).toMatchObject([{ subagentRunId, snapshot: { count: withDelta ? 2 : 1 } }]);
+  });
+
+  it("ignores producers before the last snapshot", () => {
+    const compacted = compactEvents([
+      { type: EventType.STATE_SNAPSHOT, snapshot: {} },
+      snapshot,
+      delta,
+    ]);
+    expect(compacted).toMatchObject([{ subagentRunId, snapshot: { count: 2 } }]);
+  });
+
+  it.each([
+    [undefined, subagentRunId, subagentRunId],
+    [subagentRunId, undefined, subagentRunId],
+    [subagentRunId, "reviewer", subagentRunId],
+    [subagentRunId, subagentRunId, "reviewer"],
+  ])("leaves mixed producers unattributed (%s, %s, %s)", (first, second, third) => {
+    const compacted = compactEvents([
+      { ...snapshot, subagentRunId: first },
+      { ...delta, subagentRunId: second },
+      { ...delta, subagentRunId: third },
+    ]);
+    expect(compacted).toMatchObject([{ type: EventType.STATE_SNAPSHOT, snapshot: { count: 2 } }]);
+    expect(compacted[0]).not.toHaveProperty("subagentRunId");
   });
 });
 

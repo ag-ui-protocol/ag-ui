@@ -509,11 +509,15 @@ function flushState(
   // it always has: seeding `{}` is harmless because the snapshot replaces the
   // document wholesale before anything relative is applied to it.
   let state: Record<string, unknown> = {};
+  let subagentRunId = stateEvents[lastSnapshot].subagentRunId;
 
   for (const event of stateEvents.slice(lastSnapshot)) {
     if (event.type === EventType.STATE_SNAPSHOT) {
       state = structuredClone_(event.snapshot);
     } else {
+      if (event.subagentRunId !== subagentRunId) {
+        subagentRunId = undefined;
+      }
       // Uncaught, a single unappliable patch took down every consumer that
       // compacts a stream — `applyPatch` validates, so it THROWS rather than
       // answering falsy. Warned and skipped, matching the reducer in
@@ -534,6 +538,7 @@ function flushState(
   const compactedSnapshot: StateSnapshotEvent = {
     type: EventType.STATE_SNAPSHOT,
     snapshot: state,
+    ...(subagentRunId != null && { subagentRunId }),
     ...(collapsedMetadata !== undefined && { metadata: collapsedMetadata }),
   };
 
