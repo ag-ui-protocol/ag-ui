@@ -33,6 +33,7 @@ import { createSdkMcpServer, query } from "@anthropic-ai/claude-agent-sdk";
 import type {
   Query,
   HookCallback,
+  HookJSONOutput,
   Options,
   SDKResultMessage,
   SDKMessage,
@@ -630,9 +631,22 @@ export class ClaudeAgentAdapter extends AbstractAgent {
             "Recovery binding could not be persisted; deferred tool call was blocked.",
         },
       });
+      const isDeferral = (output: HookJSONOutput) =>
+        (
+          output as {
+            hookSpecificOutput?: { permissionDecision?: string };
+          }
+        ).hookSpecificOutput?.permissionDecision === "defer";
       const durableHook: HookCallback = async (...args) => {
         const output = await recovery.hook(...args);
-        if (recovery.checkpointDeferred(args[0].session_id, profile)) {
+        const childDeferred = !!args[0].agent_id && isDeferral(output);
+        if (
+          recovery.checkpointDeferred(
+            args[0].session_id,
+            profile,
+            childDeferred,
+          )
+        ) {
           try {
             await saveRecoveryBinding();
           } catch (error) {
@@ -656,13 +670,7 @@ export class ClaudeAgentAdapter extends AbstractAgent {
                   const output = await hook(hookInput, toolUseId, hookOptions);
                   if (
                     hookInput.hook_event_name === "PreToolUse" &&
-                    (
-                      output as {
-                        hookSpecificOutput?: {
-                          permissionDecision?: string;
-                        };
-                      }
-                    ).hookSpecificOutput?.permissionDecision === "defer"
+                    isDeferral(output)
                   ) {
                     try {
                       recovery.observeHostDeferral(
@@ -880,7 +888,9 @@ export class ClaudeAgentAdapter extends AbstractAgent {
         if (recovery.binding) {
           await saveBinding();
         }
-        recovery.assertSupported();
+        // A child deferred while the init save was pending can still get its
+        // result, so only the end of the turn decides.
+        if (message.type === "result") recovery.assertSupported();
         if (message.type === "result" && message.is_error)
           throw new Error(
             "SDK resume/run failed; check the original files, tools, credentials and execution configuration.",

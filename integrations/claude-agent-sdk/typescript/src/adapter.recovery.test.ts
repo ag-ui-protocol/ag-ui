@@ -2627,6 +2627,129 @@ it("bounds a direct native-history save with queryTimeoutMs and releases admissi
   expect(sdk.query).not.toHaveBeenCalled();
 });
 
+it.each([
+  { childResult: false, blocks: true, duringInit: false },
+  { childResult: true, blocks: false, duringInit: false },
+  { childResult: false, blocks: true, duringInit: true },
+  { childResult: true, blocks: false, duringInit: true },
+])(
+  "keeps a child deferral when a parent result with the same ID arrives first (child result=$childResult, during init save=$duringInit)",
+  async ({ childResult, blocks, duringInit }) => {
+    let deferChild!: () => Promise<void>;
+    let queued: Promise<void> | undefined;
+    let saved: SessionBinding | undefined;
+    let savedByHook: SessionBinding | undefined;
+    const child = {
+      id: "shared",
+      name: "Read",
+      input: { file_path: "/fixture" },
+    };
+    const result = (parent: string | null, agent_id?: string) => ({
+      type: "user",
+      parent_tool_use_id: parent,
+      ...(agent_id ? { agent_id } : {}),
+      message: {
+        content: [
+          { type: "tool_result", tool_use_id: child.id, content: "ok" },
+        ],
+      },
+    });
+    sdk.query.mockImplementation(({ options }) =>
+      (async function* () {
+        deferChild = async () => {
+          for (const matcher of options.hooks.PreToolUse)
+            for (const hook of matcher.hooks)
+              await hook(
+                {
+                  hook_event_name: "PreToolUse",
+                  session_id: "original-session",
+                  tool_use_id: child.id,
+                  tool_name: child.name,
+                  tool_input: child.input,
+                  agent_id: "child-agent",
+                },
+                child.id,
+                { signal: new AbortController().signal },
+              );
+        };
+        yield {
+          type: "system",
+          subtype: "init",
+          session_id: "original-session",
+        };
+        if (sdk.query.mock.calls.length === 1) {
+          // The SDK runs the child's hook while the parent's result is buffered.
+          await (queued ?? deferChild());
+          savedByHook = structuredClone(saved);
+          yield result(null);
+          yield {
+            type: "assistant",
+            uuid: "child-message",
+            parent_tool_use_id: "parent-agent",
+            agent_id: "child-agent",
+            message: {
+              id: "child-message",
+              content: [{ type: "tool_use", ...child }],
+            },
+          };
+          if (childResult) yield result("parent-agent", "child-agent");
+        }
+        yield {
+          type: "result",
+          subtype: "success",
+          stop_reason: "end_turn",
+          session_id: "original-session",
+          is_error: false,
+        };
+      })(),
+    );
+    const run = (runInput: RunAgentInput) =>
+      collect(
+        new ClaudeAgentAdapter({
+          sessionRecovery: {
+            profile: "test",
+            deferTools: ["Read"],
+            resolveProfile: async () => ({ cwd: "/original" }),
+            store: {
+              load: async () => structuredClone(saved),
+              save: async (_id: string, binding: SessionBinding) => {
+                if (duringInit && !saved) {
+                  // The hook's own save waits for this one, so the stream
+                  // awaits the hook after this write has finished.
+                  queued = deferChild();
+                  await new Promise<void>((resolve) => setImmediate(resolve));
+                }
+                saved = structuredClone(binding);
+              },
+            },
+          },
+        }),
+        runInput,
+      );
+
+    const first = await run(request());
+    expect(first.at(-1)?.type).toBe(blocks ? "RUN_ERROR" : "RUN_FINISHED");
+    // Saved before the child stops, so a crash cannot lose the deferral.
+    expect(savedByHook?.unsupportedPendingTools).toEqual([
+      { ...child, parentToolUseId: "", deferred: true },
+    ]);
+    expect(saved?.pending).toBeUndefined();
+    expect(saved?.unsupportedPendingTools).toEqual(
+      blocks
+        ? [{ ...child, parentToolUseId: "parent-agent", deferred: true }]
+        : undefined,
+    );
+
+    const next = await run({
+      ...request(),
+      runId: "next-run",
+      messages: [{ id: "next", role: "user", content: "next turn" }],
+    });
+    expect(next.at(-1)?.type).toBe(blocks ? "RUN_ERROR" : "RUN_FINISHED");
+    expect(sdk.query).toHaveBeenCalledTimes(blocks ? 1 : 2);
+  },
+);
+
 it("retains a saved child diagnostic when deferTools change on a fresh adapter", async () => {
   let saved: SessionBinding | undefined;
   const child = {
