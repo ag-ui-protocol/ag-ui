@@ -3763,8 +3763,39 @@ class LangGraphAgent:
             if _is_internal_model_call(event):
                 return
 
-            if response_metadata.get('finish_reason', None):
-                return
+            is_final_chunk = bool(response_metadata.get('finish_reason', None))
+            if is_final_chunk:
+                # Keep only the args of the open call. A call that opens here is
+                # not streamed: marking it as streamed would stop OnToolEnd from
+                # emitting it in full.
+                open_call = self.get_message_in_progress(self.active_run["id"]) or {}
+                open_id = open_call.get("tool_call_id")
+                open_index = open_call.get("tool_call_index")
+                final_args = []
+                for part in tool_call_chunks_list if open_id else []:
+                    index = part.get("index")
+                    if part.get("name") or not part.get("args"):
+                        continue
+                    if index is not None and open_index is not None and index != open_index:
+                        continue
+                    if part.get("id"):
+                        belongs = self._resolve_public_tool_call_id(part["id"]) == open_id
+                    elif index is not None:
+                        belongs = index == open_index
+                    else:
+                        # Without an id or index, only a lone fragment is unambiguous.
+                        belongs = len(tool_call_chunks_list) == 1
+                    if belongs:
+                        final_args.append(part["args"])
+                tool_call_chunks_list = [{"args": "".join(final_args)}] if final_args else []
+                final_reasoning = resolve_reasoning_content(chunk_raw)
+                if not (
+                    (tool_call_chunks_list and tool_call_chunks_list[0].get("args"))
+                    or resolve_message_content(_chunk_get(chunk_raw, "content", None))
+                    or (final_reasoning and final_reasoning["text"])
+                    or resolve_encrypted_reasoning_content(chunk_raw)
+                ):
+                    return
 
             current_stream = self.get_message_in_progress(self.active_run["id"])
             has_current_stream = bool(current_stream and current_stream.get("id"))
@@ -3880,10 +3911,38 @@ class LangGraphAgent:
             is_message_content_event = tool_call_data is None and message_content is not None
             is_message_end_event = has_current_stream and not current_stream.get("tool_call_id") and not is_message_content_event
 
+            # Text after the open call: finish the call first, then stream the
+            # text below as a message of its own.
+            if is_final_chunk and message_content and has_current_stream and current_stream.get("tool_call_id"):
+                if is_tool_call_args_event:
+                    yield self._dispatch_event(
+                        ToolCallArgsEvent(
+                            type=EventType.TOOL_CALL_ARGS,
+                            tool_call_id=current_stream["tool_call_id"],
+                            delta=tool_call_data["args"],
+                            raw_event=event,
+                        )
+                    )
+                yield self._dispatch_event(
+                    ToolCallEndEvent(
+                        type=EventType.TOOL_CALL_END,
+                        tool_call_id=current_stream["tool_call_id"],
+                        raw_event=event,
+                    )
+                )
+                self.clear_message_in_progress(self.active_run["id"])
+                current_stream = None
+                has_current_stream = False
+                is_tool_call_args_event = False
+                is_tool_call_end_event = False
+                is_message_content_event = True
+
             if reasoning_data:
                 for event_str in self.handle_reasoning_event(reasoning_data):
                     yield event_str
-                return
+                # No later chunk will close the reasoning or carry the text.
+                if not is_final_chunk:
+                    return
 
             # Handle redacted_thinking blocks (encrypted reasoning content)
             reasoning_process = self._get_reasoning_process()
@@ -3897,9 +3956,10 @@ class LangGraphAgent:
                         encrypted_value=encrypted_reasoning_data,
                     )
                 )
-                return
+                if not is_final_chunk:
+                    return
 
-            if reasoning_data is None and reasoning_process is not None:
+            if (reasoning_data is None or is_final_chunk) and reasoning_process is not None:
                 reasoning_message_id = reasoning_process["message_id"]
                 # Emit signature as encrypted value if accumulated during reasoning
                 if reasoning_process.get("signature"):
@@ -4036,7 +4096,12 @@ class LangGraphAgent:
                     )
                     self.set_message_in_progress(
                         self.active_run["id"],
-                        MessageInProgress(id=public_parent_id, tool_call_id=public_call_id, tool_call_name=tool_call_data["name"])
+                        MessageInProgress(
+                            id=public_parent_id,
+                            tool_call_id=public_call_id,
+                            tool_call_name=tool_call_data["name"],
+                            tool_call_index=tool_call_data.get("index"),
+                        )
                     )
                 return
 
