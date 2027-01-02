@@ -11,24 +11,22 @@ import type {
   ToolCallResultEvent,
 } from "@ag-ui/client";
 import { EventType, randomUUID } from "@ag-ui/client";
+import { Role, StreamResponse, TaskState } from "@a2a-js/sdk";
 import type {
   A2AMessage,
   A2APart,
-  A2ATextPart,
-  A2ADataPart,
-  A2AFilePart,
   A2AStreamEvent,
   ConvertAGUIMessagesOptions,
   ConvertedA2AMessages,
   ConvertA2AEventOptions,
 } from "./types";
 
-const ROLE_MAP: Record<string, "user" | "agent" | undefined> = {
-  user: "user",
-  assistant: "agent",
-  tool: "agent",
-  system: "user",
-  developer: "user",
+const ROLE_MAP: Record<string, Role | undefined> = {
+  user: Role.ROLE_USER,
+  assistant: Role.ROLE_AGENT,
+  tool: Role.ROLE_AGENT,
+  system: Role.ROLE_USER,
+  developer: Role.ROLE_USER,
 };
 
 const TOOL_RESULT_PART_TYPE = "tool-result";
@@ -59,10 +57,15 @@ const isBinaryContent = (
   content: InputContent | LegacyBinaryInputContent,
 ): content is LegacyBinaryInputContent => content.type === "binary";
 
-const isTextContent = (content: InputContent): content is Extract<InputContent, { type: "text" }> =>
+const isTextContent = (
+  content: InputContent,
+): content is Extract<InputContent, { type: "text" }> =>
   content.type === "text";
 
-type MediaContent = Extract<ContentPart, { type: "image" | "audio" | "video" | "document" }>;
+type MediaContent = Extract<
+  ContentPart,
+  { type: "image" | "audio" | "video" | "document" }
+>;
 
 const isMediaContent = (content: ContentPart): content is MediaContent =>
   content.type === "image" ||
@@ -70,18 +73,47 @@ const isMediaContent = (content: ContentPart): content is MediaContent =>
   content.type === "video" ||
   content.type === "document";
 
+type A2ARawBytes = Extract<
+  NonNullable<A2APart["content"]>,
+  { $case: "raw" }
+>["value"];
+
+const base64ToBytes = (value: string): A2ARawBytes => {
+  const nodeBuffer = (
+    globalThis as {
+      Buffer?: { from(input: string, encoding: string): Uint8Array };
+    }
+  ).Buffer;
+  if (!nodeBuffer) {
+    throw new Error(
+      "Inline binary/media A2A parts require globalThis.Buffer (Node.js >=20.19 or a Buffer polyfill) because @a2a-js/sdk serializes raw Part bytes using Buffer.",
+    );
+  }
+  return nodeBuffer.from(value, "base64") as A2ARawBytes;
+};
+
 /**
- * A 1.0 media part as an A2A file part: inline data as bytes, a URL as a URI.
+ * A 1.0 media part as an A2A v1.0 Part: inline data as raw bytes, a URL as a url.
  * A provider file handle only means something to that provider, so it has no
  * A2A form and is dropped with a warning.
  */
-const createMediaFilePart = (content: MediaContent): A2AFilePart | null => {
+const createMediaFilePart = (content: MediaContent): A2APart | null => {
   const { source } = content;
   if (source.type === "data") {
-    return { kind: "file", file: { bytes: source.value, mimeType: source.mimeType } };
+    return {
+      content: { $case: "raw", value: base64ToBytes(source.value) },
+      filename: "",
+      mediaType: source.mimeType ?? "",
+      metadata: undefined,
+    };
   }
   if (source.type === "url") {
-    return { kind: "file", file: { uri: source.value, mimeType: source.mimeType } };
+    return {
+      content: { $case: "url", value: source.value },
+      filename: "",
+      mediaType: source.mimeType ?? "",
+      metadata: undefined,
+    };
   }
   console.warn(
     `[convertAGUIMessagesToA2A] Dropping ${content.type} content: a provider file source${
@@ -91,31 +123,40 @@ const createMediaFilePart = (content: MediaContent): A2AFilePart | null => {
   return null;
 };
 
-const createTextPart = (text: string): A2ATextPart => ({
-  kind: "text",
-  text,
+const createTextPart = (text: string): A2APart => ({
+  content: { $case: "text", value: text },
+  filename: "",
+  mediaType: "text/plain",
+  metadata: undefined,
 });
 
-const createFilePart = (content: LegacyBinaryInputContent): A2AFilePart | null => {
+const createDataPart = (
+  data: unknown,
+  mediaType = "",
+  metadata?: Record<string, unknown>,
+): A2APart => ({
+  content: { $case: "data", value: data },
+  filename: "",
+  mediaType,
+  metadata,
+});
+
+const createFilePart = (content: LegacyBinaryInputContent): A2APart | null => {
   if (content.url) {
     return {
-      kind: "file",
-      file: {
-        uri: content.url,
-        mimeType: content.mimeType,
-        name: content.filename,
-      },
+      content: { $case: "url", value: content.url },
+      filename: content.filename ?? "",
+      mediaType: content.mimeType ?? "",
+      metadata: undefined,
     };
   }
 
   if (content.data) {
     return {
-      kind: "file",
-      file: {
-        bytes: content.data,
-        mimeType: content.mimeType,
-        name: content.filename,
-      },
+      content: { $case: "raw", value: base64ToBytes(content.data) },
+      filename: content.filename ?? "",
+      mediaType: content.mimeType ?? "",
+      metadata: undefined,
     };
   }
 
@@ -133,7 +174,11 @@ const extractSurfaceOperation = (
 
   for (const key of SURFACE_OPERATION_KEYS) {
     const value = record[key as SurfaceOperationKey];
-    if (value && typeof value === "object" && (value as { surfaceId?: unknown }).surfaceId) {
+    if (
+      value &&
+      typeof value === "object" &&
+      (value as { surfaceId?: unknown }).surfaceId
+    ) {
       const surfaceId = (value as { surfaceId?: unknown }).surfaceId;
       if (typeof surfaceId === "string" && surfaceId.length > 0) {
         return { surfaceId, operation: record };
@@ -147,7 +192,7 @@ const extractSurfaceOperation = (
 const safeJsonParse = (value: string): unknown => {
   try {
     return JSON.parse(value);
-  } catch (error) {
+  } catch {
     return value;
   }
 };
@@ -191,61 +236,46 @@ const messageContentToParts = (message: Message): A2APart[] => {
           );
         }
       } else {
-        parts.push({ kind: "data", data: chunk } as A2ADataPart);
+        parts.push(createDataPart(chunk));
       }
     }
   } else if (content && typeof content === "object") {
-    parts.push({
-      kind: "data",
-      data: content as Record<string, unknown>,
-    });
+    parts.push(createDataPart(content as Record<string, unknown>));
   }
 
-  if (message.role === "assistant" && "toolCalls" in message && message.toolCalls?.length) {
+  if (
+    message.role === "assistant" &&
+    "toolCalls" in message &&
+    message.toolCalls?.length
+  ) {
     for (const toolCall of message.toolCalls) {
-      parts.push({
-        kind: "data",
-        data: {
+      parts.push(
+        createDataPart({
           type: TOOL_CALL_PART_TYPE,
           id: toolCall.id,
           name: toolCall.function.name,
           arguments: safeJsonParse(toolCall.function.arguments),
           rawArguments: toolCall.function.arguments,
-        },
-      });
+        }),
+      );
     }
   }
 
   if (message.role === "tool") {
-    const payload = typeof message.content === "string" ? safeJsonParse(message.content) : message.content;
-    parts.push({
-      kind: "data",
-      data: {
+    const payload =
+      typeof message.content === "string"
+        ? safeJsonParse(message.content)
+        : message.content;
+    parts.push(
+      createDataPart({
         type: TOOL_RESULT_PART_TYPE,
         toolCallId: message.toolCallId,
         payload,
-      },
-    });
+      }),
+    );
   }
 
   return parts;
-};
-
-const messageContentToText = (message: Message): string => {
-  const { content } = message as { content?: Message["content"] };
-  if (typeof content === "string") {
-    return content;
-  }
-  if (Array.isArray(content)) {
-    return content
-      .filter((part): part is Extract<InputContent, { type: "text" }> => isTextContent(part))
-      .map((part) => part.text)
-      .join("\n");
-  }
-  if (content && typeof content === "object") {
-    return JSON.stringify(content);
-  }
-  return "";
 };
 
 export function convertAGUIMessagesToA2A(
@@ -269,30 +299,37 @@ export function convertAGUIMessagesToA2A(
       continue;
     }
 
-    const mappedRole = ROLE_MAP[message.role] ?? (message.role === "tool" ? "agent" : undefined);
+    const mappedRole =
+      ROLE_MAP[message.role] ??
+      (message.role === "tool" ? Role.ROLE_AGENT : undefined);
 
-    if (!mappedRole) {
+    if (mappedRole === undefined) {
       continue;
     }
 
     const parts = messageContentToParts(message);
 
-    if (parts.length === 0 && mappedRole !== "agent") {
+    if (parts.length === 0 && mappedRole !== Role.ROLE_AGENT) {
       continue;
     }
 
     const messageId = message.id ?? randomUUID();
 
     history.push({
-      kind: "message",
       messageId,
+      contextId: contextId ?? "",
+      taskId: "",
       role: mappedRole,
       parts,
-      contextId,
+      metadata: undefined,
+      extensions: [],
+      referenceTaskIds: [],
     });
   }
 
-  const latestUserMessage = [...history].reverse().find((msg) => msg.role === "user");
+  const latestUserMessage = [...history]
+    .reverse()
+    .find((msg) => msg.role === Role.ROLE_USER);
 
   return {
     contextId,
@@ -300,14 +337,6 @@ export function convertAGUIMessagesToA2A(
     latestUserMessage,
   };
 }
-
-const isA2AMessage = (event: A2AStreamEvent): event is A2AMessage => event.kind === "message";
-
-const isA2ATask = (event: A2AStreamEvent): event is import("@a2a-js/sdk").Task => event.kind === "task";
-
-const isA2AStatusUpdate = (
-  event: A2AStreamEvent,
-): event is import("@a2a-js/sdk").TaskStatusUpdateEvent => event.kind === "status-update";
 
 function resolveMappedMessageId(
   originalId: string,
@@ -346,15 +375,14 @@ function convertMessageToEvents(
   const role = options.role ?? "assistant";
   const events: BaseEvent[] = [];
 
-  const originalId = message.messageId ?? randomUUID();
+  const originalId = message.messageId || randomUUID();
   const mappedId = resolveMappedMessageId(originalId, options, aliasKey);
 
   const openToolCalls = new Set<string>();
 
   for (const part of message.parts ?? []) {
-    if (part.kind === "text") {
-      const textPart = part as A2ATextPart;
-      const partText = textPart.text ?? "";
+    if (part.content?.$case === "text") {
+      const partText = part.content.value ?? "";
       if (partText) {
         const previousText = options.getCurrentText?.(mappedId) ?? "";
 
@@ -378,14 +406,24 @@ function convertMessageToEvents(
       continue;
     }
 
-    if (part.kind === "data") {
-      const dataPart = part as A2ADataPart;
-      const payload = dataPart.data;
+    if (part.content?.$case === "data") {
+      const payload = part.content.value;
 
-      if (payload && typeof payload === "object" && (payload as any).type === TOOL_CALL_PART_TYPE) {
-        const toolCallId = (payload as any).id ?? randomUUID();
-        const toolCallName = (payload as any).name ?? "unknown_tool";
-        const args = (payload as any).arguments;
+      if (
+        payload &&
+        typeof payload === "object" &&
+        (payload as Record<string, unknown>).type === TOOL_CALL_PART_TYPE
+      ) {
+        const record = payload as Record<string, unknown>;
+        const toolCallId =
+          typeof record.id === "string" && record.id.length > 0
+            ? record.id
+            : randomUUID();
+        const toolCallName =
+          typeof record.name === "string" && record.name.length > 0
+            ? record.name
+            : "unknown_tool";
+        const args = record.arguments;
 
         const startEvent: ToolCallStartEvent = {
           type: EventType.TOOL_CALL_START,
@@ -411,14 +449,16 @@ function convertMessageToEvents(
       if (
         payload &&
         typeof payload === "object" &&
-        (payload as any).type === TOOL_RESULT_PART_TYPE &&
-        (payload as any).toolCallId
+        (payload as Record<string, unknown>).type === TOOL_RESULT_PART_TYPE &&
+        typeof (payload as Record<string, unknown>).toolCallId === "string" &&
+        ((payload as Record<string, unknown>).toolCallId as string).length > 0
       ) {
-        const toolCallId = (payload as any).toolCallId;
+        const record = payload as Record<string, unknown>;
+        const toolCallId = record.toolCallId as string;
         const toolResultEvent: ToolCallResultEvent = {
           type: EventType.TOOL_CALL_RESULT,
           toolCallId,
-          content: JSON.stringify((payload as any).payload ?? payload),
+          content: JSON.stringify(record.payload ?? payload),
           messageId: randomUUID(),
           role: "tool",
         };
@@ -472,7 +512,7 @@ function convertMessageToEvents(
       continue;
     }
 
-    // Ignore other part kinds for now.
+    // Ignore other part cases for now.
   }
 
   for (const toolCallId of openToolCalls) {
@@ -493,38 +533,47 @@ export function convertA2AEventToAGUIEvents(
   const events: BaseEvent[] = [];
   const source = options.source ?? "a2a";
 
-  if (isA2AMessage(event)) {
-    return convertMessageToEvents(event, options);
-  }
+  switch (event.payload?.$case) {
+    case "message":
+      return convertMessageToEvents(event.payload.value, options);
 
-  if (isA2AStatusUpdate(event)) {
-    const statusMessage = event.status?.message;
-    const statusState = event.status?.state;
-    const aliasKey = statusState && statusState !== "input-required" ? `${event.taskId}:status` : undefined;
+    case "statusUpdate": {
+      const statusUpdate = event.payload.value;
+      const statusMessage = statusUpdate.status?.message;
+      const statusState = statusUpdate.status?.state;
+      const aliasKey =
+        statusState !== undefined &&
+        statusState !== TaskState.TASK_STATE_UNSPECIFIED &&
+        statusState !== TaskState.TASK_STATE_INPUT_REQUIRED
+          ? `${statusUpdate.taskId}:status`
+          : undefined;
 
-    if (statusMessage && statusMessage.kind === "message") {
-      return convertMessageToEvents(statusMessage as A2AMessage, options, aliasKey);
+      if (statusMessage) {
+        return convertMessageToEvents(statusMessage, options, aliasKey);
+      }
+      return events;
     }
-    return events;
-  }
 
-  if (isA2ATask(event)) {
-    const rawEvent: RawEvent = {
-      type: EventType.RAW,
-      event,
-      source,
-    };
-    events.push(rawEvent);
-    return events;
-  }
+    case "task": {
+      const rawEvent: RawEvent = {
+        type: EventType.RAW,
+        event: StreamResponse.toJSON(event),
+        source,
+      };
+      events.push(rawEvent);
+      return events;
+    }
 
-  const fallbackEvent: RawEvent = {
-    type: EventType.RAW,
-    event,
-    source,
-  };
-  events.push(fallbackEvent);
-  return events;
+    default: {
+      const rawEvent: RawEvent = {
+        type: EventType.RAW,
+        event: event?.payload ? StreamResponse.toJSON(event) : event,
+        source,
+      };
+      events.push(rawEvent);
+      return events;
+    }
+  }
 }
 
 export const sendMessageToA2AAgentTool = {

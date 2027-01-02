@@ -39,7 +39,6 @@ import { HttpAgent } from "@ag-ui/client";
 import { A2ADojoAgent } from "./lib/a2a-run-guidance";
 import { AWSStrandsAgent } from "@ag-ui/aws-strands";
 import { A2AAgent } from "@ag-ui/a2a";
-import { A2AClient } from "@a2a-js/sdk/client";
 import { LangChainAgent } from "@ag-ui/langchain";
 import { Ag2Agent } from "@ag-ui/ag2";
 import { LangroidHttpAgent } from "@ag-ui/langroid";
@@ -570,11 +569,10 @@ export const agentsIntegrations = {
     ),
 
   "a2a-basic": async () => {
-    const a2aClient = new A2AClient(envVars.a2aUrl);
     return {
       vnext_chat: new A2AAgent({
         description: "Direct A2A agent",
-        a2aClient,
+        agentUrl: envVars.a2aUrl,
         debug: process.env.NODE_ENV !== "production",
       }),
     };

@@ -5,6 +5,7 @@ export default defineConfig({
     index: "src/index.ts",
   },
   format: ["cjs", "esm"],
+  checks: { legacyCjs: false },
   dts: true,
   exports: true,
   fixedExtension: false,

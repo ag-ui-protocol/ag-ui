@@ -8,31 +8,150 @@ import {
   RunErrorEvent,
   RunFinishedEvent,
   RunStartedEvent,
+  randomUUID,
+  structuredClone_,
 } from "@ag-ui/client";
 import { Observable } from "rxjs";
-import { A2AClient } from "@a2a-js/sdk/client";
+import {
+  Client,
+  ClientFactory,
+  ServiceParameters,
+  withA2AExtensions,
+  type RequestOptions,
+} from "@a2a-js/sdk/client";
+import { Extensions } from "@a2a-js/sdk";
+import {
+  UnsupportedOperationError,
+  isJsonRpcError,
+  isRestError,
+} from "@a2a-js/sdk/errors";
 import type {
-  MessageSendConfiguration,
-  MessageSendParams,
-  Message as A2AMessage,
-  Part as A2APart,
-} from "@a2a-js/sdk";
-import { convertAGUIMessagesToA2A, convertA2AEventToAGUIEvents } from "./utils";
-import type {
+  A2AClient,
   A2AAgentRunResultSummary,
-  ConvertedA2AMessages,
+  A2AMessage,
+  A2APart,
   A2AStreamEvent,
+  ConvertedA2AMessages,
+  SendMessageConfiguration,
+  SendMessageRequest,
   SurfaceTracker,
 } from "./types";
-import { randomUUID } from "@ag-ui/client";
+import { createA2AClientFactory } from "./client";
+import { convertAGUIMessagesToA2A, convertA2AEventToAGUIEvents } from "./utils";
 import type { AgentCapabilities } from "@ag-ui/core";
 
-export interface A2AAgentConfig extends AgentConfig {
-  a2aClient: A2AClient;
+export interface A2AAgentBaseConfig extends AgentConfig {
+  /** Optional HTTP headers forwarded on every A2A request (also copied on `clone()`). */
+  headers?: Record<string, string>;
+  /**
+   * Enable A2A v0.3 protocol compatibility when creating a client from `agentUrl`
+   * using the default factory (ignored when a custom `clientFactory` is provided).
+   * Defaults to `true` so v1.0 and v0.3 peers both work during migration.
+   */
+  legacyCompat?: boolean;
+  /** Optional custom Agent Card path when creating a client from `agentUrl`. */
+  cardPath?: string;
+  /**
+   * Optional custom `ClientFactory` used when creating a client from `agentUrl`.
+   * When supplied, it takes precedence over `legacyCompat` and `fetchHonorsManualRedirect`.
+   */
+  clientFactory?: ClientFactory;
+  /**
+   * Opt in on React Native / `whatwg-fetch` runtimes once a custom `fetch` that
+   * honors `redirect: "manual"` is configured.
+   */
+  fetchHonorsManualRedirect?: boolean;
+}
+
+export type A2AAgentConfig =
+  | (A2AAgentBaseConfig & { a2aClient: A2AClient; agentUrl?: never })
+  | (A2AAgentBaseConfig & { agentUrl: string; a2aClient?: never });
+
+interface ResolvedClientEntry {
+  client: A2AClient;
+  supportsStreaming?: boolean;
+}
+
+interface ClientHolder {
+  resolved?: ResolvedClientEntry;
+  clientPromise?: Promise<ResolvedClientEntry>;
+  agentUrl?: string;
+  cardPath?: string;
+  clientFactory?: ClientFactory;
+  legacyCompat: boolean;
+  fetchHonorsManualRedirect?: boolean;
 }
 
 const EXTENSION_URI = "https://a2ui.org/a2a-extension/a2ui/v0.8";
 const A2A_UI_MIME_TYPE = "application/json+a2ui";
+const DEFAULT_ACCEPTED_OUTPUT_MODES = ["text/plain", A2A_UI_MIME_TYPE];
+const JSONRPC_METHOD_NOT_FOUND = -32601;
+const JSONRPC_UNSUPPORTED_OPERATION = -32004;
+
+function inferStreamingSupport(client: A2AClient): boolean | undefined {
+  if (!(client instanceof Client)) {
+    return undefined;
+  }
+  const card = (
+    client as unknown as {
+      agentCard?: { capabilities?: { streaming?: boolean } };
+    }
+  ).agentCard;
+  if (!card || typeof card !== "object") {
+    return undefined;
+  }
+  return Boolean(card.capabilities?.streaming);
+}
+
+function isStreamingUnsupportedError(
+  error: unknown,
+  seen = new Set<unknown>(),
+): boolean {
+  if (!error || seen.has(error)) {
+    return false;
+  }
+  seen.add(error);
+
+  if (error instanceof UnsupportedOperationError) {
+    return true;
+  }
+  if (isJsonRpcError(error)) {
+    if (
+      error.envelopeCode === JSONRPC_UNSUPPORTED_OPERATION ||
+      error.envelopeCode === JSONRPC_METHOD_NOT_FOUND
+    ) {
+      return true;
+    }
+  }
+  if (isRestError(error)) {
+    if (
+      error.statusCode === 404 ||
+      error.statusCode === 405 ||
+      error.statusCode === 501
+    ) {
+      return true;
+    }
+  }
+  if (error instanceof Error) {
+    if (
+      /^HTTP error for \/v1\/message:stream! Status: (?:404|405|501)\b/.test(
+        error.message,
+      ) ||
+      /\b(streaming\b.*(unsupported|not supported|disabled)|operation is not supported|unsupported operation|method not found)\b/i.test(
+        error.message,
+      )
+    ) {
+      return true;
+    }
+    if (
+      "cause" in error &&
+      isStreamingUnsupportedError((error as { cause?: unknown }).cause, seen)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export class A2AAgent extends AbstractAgent {
   /**
@@ -45,40 +164,118 @@ export class A2AAgent extends AbstractAgent {
     return { identity: { type: "a2a" } };
   }
 
-  private readonly a2aClient: A2AClient;
+  public headers: Record<string, string>;
+  private readonly clientHolder: ClientHolder;
   private readonly messageIdMap = new Map<string, string>();
+  private readonly activeAbortControllers = new Set<AbortController>();
 
   constructor(config: A2AAgentConfig) {
-    const { a2aClient, ...rest } = config;
-    if (!a2aClient) {
-      throw new Error("A2AAgent requires a configured A2AClient instance.");
+    const {
+      a2aClient,
+      agentUrl,
+      headers,
+      legacyCompat = true,
+      cardPath,
+      clientFactory,
+      fetchHonorsManualRedirect,
+      ...rest
+    } = config as A2AAgentBaseConfig & {
+      a2aClient?: A2AClient;
+      agentUrl?: string;
+    };
+
+    if (!a2aClient && !agentUrl) {
+      throw new Error(
+        "A2AAgent requires either a configured a2aClient instance or an agentUrl.",
+      );
     }
 
     super(rest);
 
-    this.a2aClient = a2aClient;
-    this.initializeExtension(this.a2aClient);
+    this.headers = structuredClone_(headers ?? {});
+    this.clientHolder = {
+      resolved: a2aClient
+        ? {
+            client: a2aClient,
+            supportsStreaming: inferStreamingSupport(a2aClient),
+          }
+        : undefined,
+      agentUrl,
+      cardPath,
+      clientFactory,
+      legacyCompat,
+      fetchHonorsManualRedirect,
+    };
   }
 
   /**
-   * Keeps the base agent's state (thread, messages, subscribers) and the
-   * client, which the constructor already wrapped for the A2UI extension.
-   * Constructing a new agent here would wrap the shared client again on every
-   * clone, and runtimes clone once per request.
+   * Aborts any in-flight A2A requests started by this agent instance.
+   */
+  public override abortRun(): void {
+    for (const controller of [...this.activeAbortControllers]) {
+      this.activeAbortControllers.delete(controller);
+      controller.abort();
+    }
+    super.abortRun();
+  }
+
+  /**
+   * Keeps the base agent's state (thread, messages, subscribers) and shares the
+   * underlying A2A client holder, while isolating per-request headers,
+   * abort controllers, and message ID mappings on the clone.
    */
   clone(): A2AAgent {
     const cloned = super.clone() as A2AAgent;
     const fields = cloned as unknown as {
-      a2aClient: A2AClient;
+      clientHolder: ClientHolder;
+      headers: Record<string, string>;
       messageIdMap: Map<string, string>;
+      activeAbortControllers: Set<AbortController>;
     };
-    fields.a2aClient = this.a2aClient;
+    fields.clientHolder = this.clientHolder;
+    fields.headers = structuredClone_(this.headers ?? {});
     fields.messageIdMap = new Map();
+    fields.activeAbortControllers = new Set();
     return cloned;
   }
 
   run(input: RunAgentInput): Observable<BaseEvent> {
     return new Observable<BaseEvent>((subscriber) => {
+      const abortController = new AbortController();
+      this.activeAbortControllers.add(abortController);
+      let settled = false;
+      // Snapshot headers synchronously at subscription time so concurrent runs
+      // on the same agent instance cannot leak mutated credentials across calls.
+      const requestOptions = this.buildRequestOptions(
+        this.headers,
+        abortController.signal,
+      );
+
+      const handleAbort = () => {
+        this.activeAbortControllers.delete(abortController);
+        if (settled || subscriber.closed) {
+          return;
+        }
+        settled = true;
+        const reason = abortController.signal.reason;
+        const abortError =
+          reason instanceof Error
+            ? reason
+            : Object.assign(new Error("Request aborted"), {
+                name: "AbortError",
+              });
+        subscriber.next({
+          type: EventType.RUN_ERROR,
+          message: abortError.message || "Request aborted",
+          code: "abort",
+          rawEvent: abortError,
+        } as RunErrorEvent);
+        subscriber.complete();
+      };
+      abortController.signal.addEventListener("abort", handleAbort, {
+        once: true,
+      });
+
       const run = async () => {
         const runStarted: RunStartedEvent = {
           type: EventType.RUN_STARTED,
@@ -88,7 +285,12 @@ export class A2AAgent extends AbstractAgent {
         };
         subscriber.next(runStarted);
 
+        if (abortController.signal.aborted || subscriber.closed) {
+          return;
+        }
+
         if (!input.messages?.length) {
+          settled = true;
           const runFinished: RunFinishedEvent = {
             type: EventType.RUN_FINISHED,
             threadId: input.threadId,
@@ -103,31 +305,78 @@ export class A2AAgent extends AbstractAgent {
           const converted = this.prepareConversation(input);
 
           if (!converted.latestUserMessage) {
+            settled = true;
             const runFinished: RunFinishedEvent = {
               type: EventType.RUN_FINISHED,
               threadId: input.threadId,
               runId: input.runId,
-            } as unknown as RunFinishedEvent;
+            };
             subscriber.next(runFinished);
             subscriber.complete();
             return;
           }
 
-          const sendParams = await this.createSendParams(converted, input);
-
-          const surfaceTracker = this.createSurfaceTracker();
-
-          try {
-            await this.streamMessage(sendParams, subscriber, surfaceTracker);
-          } catch (error) {
-            await this.fallbackToBlocking(
-              sendParams,
-              subscriber,
-              error as Error,
-              surfaceTracker,
-            );
+          const { client, supportsStreaming } = await this.resolveClient();
+          if (abortController.signal.aborted || subscriber.closed) {
+            return;
           }
 
+          const sendParams = await this.createSendParams(
+            converted,
+            input,
+            client,
+          );
+          const surfaceTracker = this.createSurfaceTracker();
+
+          if (
+            supportsStreaming === false ||
+            typeof client.sendMessageStream !== "function"
+          ) {
+            await this.blockingMessage(
+              client,
+              sendParams,
+              requestOptions,
+              subscriber,
+              surfaceTracker,
+            );
+          } else {
+            let receivedStreamEvents = false;
+            try {
+              await this.streamMessage(
+                client,
+                sendParams,
+                requestOptions,
+                subscriber,
+                surfaceTracker,
+                () => {
+                  receivedStreamEvents = true;
+                },
+              );
+            } catch (error) {
+              if (
+                abortController.signal.aborted ||
+                subscriber.closed ||
+                receivedStreamEvents ||
+                !isStreamingUnsupportedError(error)
+              ) {
+                throw error;
+              }
+              await this.fallbackToBlocking(
+                client,
+                sendParams,
+                requestOptions,
+                subscriber,
+                error as Error,
+                surfaceTracker,
+              );
+            }
+          }
+
+          if (abortController.signal.aborted || subscriber.closed) {
+            return;
+          }
+
+          settled = true;
           const runFinished: RunFinishedEvent = {
             type: EventType.RUN_FINISHED,
             threadId: input.threadId,
@@ -136,19 +385,109 @@ export class A2AAgent extends AbstractAgent {
           subscriber.next(runFinished);
           subscriber.complete();
         } catch (error) {
+          if (abortController.signal.aborted || subscriber.closed) {
+            return;
+          }
+          settled = true;
           const runError: RunErrorEvent = {
             type: EventType.RUN_ERROR,
             message: (error as Error).message ?? "Unknown A2A error",
           };
           subscriber.next(runError);
           subscriber.error(error);
+        } finally {
+          abortController.signal.removeEventListener("abort", handleAbort);
+          this.activeAbortControllers.delete(abortController);
         }
       };
 
       run();
 
-      return () => {};
+      return () => {
+        abortController.signal.removeEventListener("abort", handleAbort);
+        this.activeAbortControllers.delete(abortController);
+        if (!settled) {
+          settled = true;
+          abortController.abort();
+        }
+      };
     });
+  }
+
+  private async resolveClient(): Promise<ResolvedClientEntry> {
+    if (this.clientHolder.resolved) {
+      return this.clientHolder.resolved;
+    }
+
+    if (!this.clientHolder.clientPromise) {
+      const agentUrl = this.clientHolder.agentUrl!;
+      const factory =
+        this.clientHolder.clientFactory ??
+        createA2AClientFactory({
+          legacyCompat: this.clientHolder.legacyCompat,
+          cardPath: this.clientHolder.cardPath,
+          fetchHonorsManualRedirect: this.clientHolder.fetchHonorsManualRedirect,
+        });
+
+      // Use createFromUrl() so card normalization runs exactly once (avoiding
+      // double-normalization of protobuf securitySchemes).
+      const pending = factory
+        .createFromUrl(agentUrl, this.clientHolder.cardPath)
+        .then((client) => {
+          const entry: ResolvedClientEntry = {
+            client,
+            supportsStreaming: inferStreamingSupport(client),
+          };
+          this.clientHolder.resolved = entry;
+          return entry;
+        })
+        .catch((error) => {
+          this.clientHolder.clientPromise = undefined;
+          throw error;
+        });
+
+      this.clientHolder.clientPromise = pending;
+    }
+
+    return this.clientHolder.clientPromise;
+  }
+
+  private buildRequestOptions(
+    headers: Record<string, string> | undefined,
+    signal: AbortSignal,
+  ): RequestOptions {
+    const baseHeaders: Record<string, string> = {};
+    const seenHeaderKeys = new Map<string, string>();
+    let extensions: Extensions = [];
+
+    for (const [key, value] of Object.entries(headers ?? {})) {
+      if (value === undefined) {
+        continue;
+      }
+      const lower = key.toLowerCase();
+      if (lower === "a2a-extensions" || lower === "x-a2a-extensions") {
+        for (const uri of Extensions.parseServiceParameter(value)) {
+          extensions = Extensions.createFrom(extensions, uri);
+        }
+      } else {
+        const previousKey = seenHeaderKeys.get(lower);
+        if (previousKey !== undefined && previousKey !== key) {
+          delete baseHeaders[previousKey];
+        }
+        seenHeaderKeys.set(lower, key);
+        baseHeaders[key] = value;
+      }
+    }
+
+    extensions = Extensions.createFrom(extensions, EXTENSION_URI);
+
+    return {
+      signal,
+      serviceParameters: ServiceParameters.createFrom(
+        baseHeaders,
+        withA2AExtensions(...extensions),
+      ),
+    };
   }
 
   private prepareConversation(input: RunAgentInput): ConvertedA2AMessages {
@@ -164,38 +503,59 @@ export class A2AAgent extends AbstractAgent {
   private async createSendParams(
     converted: ConvertedA2AMessages,
     input: RunAgentInput,
-  ): Promise<MessageSendParams> {
+    client: A2AClient,
+  ): Promise<SendMessageRequest> {
     const latest = converted.latestUserMessage as A2AMessage;
 
     const message: A2AMessage = {
       ...latest,
-      messageId: latest.messageId ?? randomUUID(),
-      contextId: converted.contextId ?? input.threadId,
+      messageId: latest.messageId || randomUUID(),
+      contextId: converted.contextId || input.threadId || "",
+      taskId: latest.taskId ?? "",
+      extensions: latest.extensions ?? [],
+      referenceTaskIds: latest.referenceTaskIds ?? [],
     };
 
-    const configuration: MessageSendConfiguration = {
-      acceptedOutputModes: ["text"],
-    } as MessageSendConfiguration;
+    const configuredOutputModes = client.config?.acceptedOutputModes;
+    const acceptedOutputModes =
+      configuredOutputModes && configuredOutputModes.length > 0
+        ? [...configuredOutputModes]
+        : [...DEFAULT_ACCEPTED_OUTPUT_MODES];
+
+    const configuration: SendMessageConfiguration = {
+      acceptedOutputModes,
+      taskPushNotificationConfig: undefined,
+      returnImmediately: false,
+    };
 
     return {
+      tenant: "",
       message,
       configuration,
-    } as MessageSendParams;
+      metadata: undefined,
+    };
   }
 
   private async streamMessage(
-    params: MessageSendParams,
-    subscriber: { next: (event: BaseEvent) => void },
+    client: A2AClient,
+    params: SendMessageRequest,
+    options: RequestOptions,
+    subscriber: { next: (event: BaseEvent) => void; closed?: boolean },
     surfaceTracker?: SurfaceTracker,
+    onChunkReceived?: () => void,
   ): Promise<A2AAgentRunResultSummary> {
     const aggregatedText = new Map<string, string>();
     const rawEvents: A2AStreamEvent[] = [];
     const tracker = surfaceTracker ?? this.createSurfaceTracker();
 
-    const stream = this.a2aClient.sendMessageStream(params);
+    const stream = client.sendMessageStream(params, options);
     for await (const chunk of stream) {
-      rawEvents.push(chunk as A2AStreamEvent);
-      const events = convertA2AEventToAGUIEvents(chunk as A2AStreamEvent, {
+      if (subscriber.closed) {
+        break;
+      }
+      onChunkReceived?.();
+      rawEvents.push(chunk);
+      const events = convertA2AEventToAGUIEvents(chunk, {
         role: "assistant",
         messageIdMap: this.messageIdMap,
         onTextDelta: ({ messageId, delta }) => {
@@ -220,51 +580,62 @@ export class A2AAgent extends AbstractAgent {
   }
 
   private async fallbackToBlocking(
-    params: MessageSendParams,
-    subscriber: { next: (event: BaseEvent) => void },
-    error: Error,
+    client: A2AClient,
+    params: SendMessageRequest,
+    options: RequestOptions,
+    subscriber: { next: (event: BaseEvent) => void; closed?: boolean },
+    _error: Error,
     surfaceTracker?: SurfaceTracker,
   ): Promise<A2AAgentRunResultSummary> {
-    const configuration: MessageSendConfiguration = {
-      ...params.configuration,
+    const configuration: SendMessageConfiguration = {
       acceptedOutputModes: params.configuration?.acceptedOutputModes ?? [
-        "text",
+        ...DEFAULT_ACCEPTED_OUTPUT_MODES,
       ],
-      blocking: true,
+      taskPushNotificationConfig:
+        params.configuration?.taskPushNotificationConfig,
+      historyLength: params.configuration?.historyLength,
+      returnImmediately: false,
     };
 
     return this.blockingMessage(
+      client,
       {
         ...params,
         configuration,
       },
+      options,
       subscriber,
       surfaceTracker,
     );
   }
 
   private async blockingMessage(
-    params: MessageSendParams,
-    subscriber: { next: (event: BaseEvent) => void },
+    client: A2AClient,
+    params: SendMessageRequest,
+    options: RequestOptions,
+    subscriber: { next: (event: BaseEvent) => void; closed?: boolean },
     surfaceTracker?: SurfaceTracker,
   ): Promise<A2AAgentRunResultSummary> {
-    const response = await this.a2aClient.sendMessage(params);
+    const result = await client.sendMessage(params, options);
 
-    if (this.a2aClient.isErrorResponse(response)) {
-      const errorMessage =
-        response.error?.message ?? "Unknown error from A2A agent";
-      console.error("A2A sendMessage error", response.error);
-      throw new Error(errorMessage);
+    if (subscriber.closed) {
+      return {
+        messages: [],
+        rawEvents: [],
+      };
     }
 
     const aggregatedText = new Map<string, string>();
     const rawEvents: A2AStreamEvent[] = [];
     const tracker = surfaceTracker ?? this.createSurfaceTracker();
 
-    const result = response.result as A2AStreamEvent;
-    rawEvents.push(result);
+    const streamEvent: A2AStreamEvent =
+      "messageId" in result
+        ? { payload: { $case: "message", value: result } }
+        : { payload: { $case: "task", value: result } };
+    rawEvents.push(streamEvent);
 
-    const events = convertA2AEventToAGUIEvents(result, {
+    const events = convertA2AEventToAGUIEvents(streamEvent, {
       role: "assistant",
       messageIdMap: this.messageIdMap,
       onTextDelta: ({ messageId, delta }) => {
@@ -286,98 +657,6 @@ export class A2AAgent extends AbstractAgent {
       messages: [],
       rawEvents,
     };
-  }
-
-  private initializeExtension(client: A2AClient) {
-    const addExtensionHeader = (headers: Headers) => {
-      const existingValue = headers.get("X-A2A-Extensions") ?? "";
-      const values = existingValue
-        .split(",")
-        .map((value) => value.trim())
-        .filter(Boolean);
-
-      if (!values.includes(EXTENSION_URI)) {
-        values.push(EXTENSION_URI);
-        headers.set("X-A2A-Extensions", values.join(", "));
-      }
-    };
-
-    const patchFetch = () => {
-      const originalFetch = globalThis.fetch;
-      if (!originalFetch) {
-        return () => {};
-      }
-
-      const extensionFetch: typeof fetch = async (input, init) => {
-        const headers = new Headers(init?.headers);
-        addExtensionHeader(headers);
-        const nextInit: RequestInit = {
-          ...init,
-          headers,
-        };
-        return originalFetch(input, nextInit);
-      };
-
-      globalThis.fetch = extensionFetch;
-
-      return () => {
-        globalThis.fetch = originalFetch;
-      };
-    };
-
-    const wrapPromise = async <T>(operation: () => Promise<T>): Promise<T> => {
-      const restore = patchFetch();
-      try {
-        return await operation();
-      } finally {
-        restore();
-      }
-    };
-
-    const wrapStream = <T>(
-      original:
-        | ((...args: any[]) => AsyncGenerator<T, void, undefined>)
-        | undefined,
-    ) => {
-      if (!original) {
-        return undefined;
-      }
-
-      return function wrapped(this: unknown, ...args: unknown[]) {
-        const restore = patchFetch();
-        const iterator = original.apply(this, args);
-
-        const wrappedIterator = (async function* () {
-          try {
-            for await (const value of iterator) {
-              yield value;
-            }
-          } finally {
-            restore();
-          }
-        })();
-
-        return wrappedIterator;
-      };
-    };
-
-    const originalSendMessage = client.sendMessage.bind(client);
-    client.sendMessage = (params) =>
-      wrapPromise(() => originalSendMessage(params));
-
-    const originalSendMessageStream = client.sendMessageStream?.bind(client);
-    const wrappedSendMessageStream = wrapStream(originalSendMessageStream);
-    if (wrappedSendMessageStream) {
-      client.sendMessageStream =
-        wrappedSendMessageStream as typeof client.sendMessageStream;
-    }
-
-    const originalResubscribeTask = client.resubscribeTask?.bind(client);
-    const wrappedResubscribeTask = wrapStream(originalResubscribeTask);
-    if (wrappedResubscribeTask) {
-      client.resubscribeTask =
-        wrappedResubscribeTask as typeof client.resubscribeTask;
-    }
   }
 
   private createSurfaceTracker(): SurfaceTracker {
@@ -417,11 +696,12 @@ export class A2AAgent extends AbstractAgent {
     const target = converted.latestUserMessage;
     const existingParts = Array.isArray(target.parts) ? [...target.parts] : [];
 
-    const actionPart = {
-      kind: "data",
-      data: a2uiAction as Record<string, unknown>,
-      mimeType: A2A_UI_MIME_TYPE,
-    } as A2APart;
+    const actionPart: A2APart = {
+      content: { $case: "data", value: a2uiAction as Record<string, unknown> },
+      filename: "",
+      mediaType: A2A_UI_MIME_TYPE,
+      metadata: { mimeType: A2A_UI_MIME_TYPE },
+    };
 
     existingParts.push(actionPart);
     target.parts = existingParts;

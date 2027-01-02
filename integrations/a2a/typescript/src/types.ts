@@ -1,25 +1,36 @@
 import type {
-  MessageSendConfiguration,
-  MessageSendParams,
+  AgentCard as A2AAgentCard,
+  Artifact as A2AArtifact,
   Message as A2AMessage,
   Part as A2APart,
-  TextPart as A2ATextPart,
-  DataPart as A2ADataPart,
-  FilePart as A2AFilePart,
+  Role as A2ARole,
+  SendMessageConfiguration,
+  SendMessageRequest,
+  SendMessageResult,
+  StreamResponse as A2AStreamResponse,
   Task as A2ATask,
-  TaskStatusUpdateEvent as A2ATaskStatusUpdateEvent,
   TaskArtifactUpdateEvent as A2ATaskArtifactUpdateEvent,
+  TaskState as A2ATaskState,
+  TaskStatusUpdateEvent as A2ATaskStatusUpdateEvent,
 } from "@a2a-js/sdk";
+import type { Client as A2AClient } from "@a2a-js/sdk/client";
 import type { Message as AGUIMessage } from "@ag-ui/client";
 
 export type {
+  A2AClient,
+  A2AAgentCard,
+  A2AArtifact,
   A2AMessage,
   A2APart,
-  A2ATextPart,
-  A2ADataPart,
-  A2AFilePart,
-  MessageSendParams,
-  MessageSendConfiguration,
+  A2ARole,
+  A2ATask,
+  A2ATaskState,
+  A2ATaskStatusUpdateEvent,
+  A2ATaskArtifactUpdateEvent,
+  A2AStreamResponse,
+  SendMessageRequest,
+  SendMessageConfiguration,
+  SendMessageResult,
   AGUIMessage as AGUIConversationMessage,
 };
 
@@ -28,11 +39,7 @@ export interface SurfaceTracker {
   add(surfaceId: string): void;
 }
 
-export type A2AStreamEvent =
-  | A2AMessage
-  | A2ATask
-  | A2ATaskStatusUpdateEvent
-  | A2ATaskArtifactUpdateEvent;
+export type A2AStreamEvent = A2AStreamResponse;
 
 export interface ConvertAGUIMessagesOptions {
   contextId?: string;
