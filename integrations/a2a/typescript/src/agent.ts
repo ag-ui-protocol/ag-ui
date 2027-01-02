@@ -134,6 +134,9 @@ function isStreamingUnsupportedError(
   }
   if (error instanceof Error) {
     if (
+      /^HTTP error for \/v1\/message:stream! Status: (?:404|405|501)\b/.test(
+        error.message,
+      ) ||
       /\b(streaming\b.*(unsupported|not supported|disabled)|operation is not supported|unsupported operation|method not found)\b/i.test(
         error.message,
       )
@@ -209,7 +212,7 @@ export class A2AAgent extends AbstractAgent {
    * Aborts any in-flight A2A requests started by this agent instance.
    */
   public override abortRun(): void {
-    for (const controller of this.activeAbortControllers) {
+    for (const controller of [...this.activeAbortControllers]) {
       controller.abort();
     }
     this.activeAbortControllers.clear();
@@ -240,12 +243,38 @@ export class A2AAgent extends AbstractAgent {
     return new Observable<BaseEvent>((subscriber) => {
       const abortController = new AbortController();
       this.activeAbortControllers.add(abortController);
+      let settled = false;
       // Snapshot headers synchronously at subscription time so concurrent runs
       // on the same agent instance cannot leak mutated credentials across calls.
       const requestOptions = this.buildRequestOptions(
         this.headers,
         abortController.signal,
       );
+
+      const handleAbort = () => {
+        this.activeAbortControllers.delete(abortController);
+        if (settled || subscriber.closed) {
+          return;
+        }
+        settled = true;
+        const reason = abortController.signal.reason;
+        const abortError =
+          reason instanceof Error
+            ? reason
+            : Object.assign(new Error("Request aborted"), {
+                name: "AbortError",
+              });
+        subscriber.next({
+          type: EventType.RUN_ERROR,
+          message: abortError.message || "Request aborted",
+          code: "abort",
+          rawEvent: abortError,
+        } as RunErrorEvent);
+        subscriber.complete();
+      };
+      abortController.signal.addEventListener("abort", handleAbort, {
+        once: true,
+      });
 
       const run = async () => {
         const runStarted: RunStartedEvent = {
@@ -256,7 +285,12 @@ export class A2AAgent extends AbstractAgent {
         };
         subscriber.next(runStarted);
 
+        if (abortController.signal.aborted || subscriber.closed) {
+          return;
+        }
+
         if (!input.messages?.length) {
+          settled = true;
           const runFinished: RunFinishedEvent = {
             type: EventType.RUN_FINISHED,
             threadId: input.threadId,
@@ -271,6 +305,7 @@ export class A2AAgent extends AbstractAgent {
           const converted = this.prepareConversation(input);
 
           if (!converted.latestUserMessage) {
+            settled = true;
             const runFinished: RunFinishedEvent = {
               type: EventType.RUN_FINISHED,
               threadId: input.threadId,
@@ -341,6 +376,7 @@ export class A2AAgent extends AbstractAgent {
             return;
           }
 
+          settled = true;
           const runFinished: RunFinishedEvent = {
             type: EventType.RUN_FINISHED,
             threadId: input.threadId,
@@ -352,6 +388,7 @@ export class A2AAgent extends AbstractAgent {
           if (abortController.signal.aborted || subscriber.closed) {
             return;
           }
+          settled = true;
           const runError: RunErrorEvent = {
             type: EventType.RUN_ERROR,
             message: (error as Error).message ?? "Unknown A2A error",
@@ -359,6 +396,7 @@ export class A2AAgent extends AbstractAgent {
           subscriber.next(runError);
           subscriber.error(error);
         } finally {
+          abortController.signal.removeEventListener("abort", handleAbort);
           this.activeAbortControllers.delete(abortController);
         }
       };
@@ -366,8 +404,12 @@ export class A2AAgent extends AbstractAgent {
       run();
 
       return () => {
+        abortController.signal.removeEventListener("abort", handleAbort);
         this.activeAbortControllers.delete(abortController);
-        abortController.abort();
+        if (!settled) {
+          settled = true;
+          abortController.abort();
+        }
       };
     });
   }

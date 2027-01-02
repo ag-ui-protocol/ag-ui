@@ -4,6 +4,7 @@ import {
   AbstractAgent,
   BaseEvent,
   EventType,
+  HttpAgent,
   ReasoningEncryptedValueEvent,
   RunAgentInput,
   Message,
@@ -1493,6 +1494,219 @@ describe("A2A v1.0 and v0.3 wire interoperability", () => {
       agent2.abortRun();
       expect(signals[1]?.aborted).toBe(true);
       sub2.unsubscribe();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("closes runAgent() cleanly when abortRun() fires during pending discovery without interrupting sibling clones", async () => {
+    let resolveCard!: () => void;
+    const cardGate = new Promise<void>((resolve) => {
+      resolveCard = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        await cardGate;
+        return Response.json({
+          name: "Delayed Dept",
+          description: "Slow discovery",
+          version: "1.0.0",
+          supportedInterfaces: [
+            {
+              url: "https://delayed-mw.example/rpc",
+              protocolBinding: "JSONRPC",
+              protocolVersion: "1.0",
+              tenant: "",
+            },
+          ],
+          capabilities: {},
+          defaultInputModes: ["text/plain"],
+          defaultOutputModes: ["text/plain"],
+          skills: [],
+        });
+      }),
+    );
+
+    try {
+      const base = new A2AMiddlewareAgent({
+        agentUrls: ["https://delayed-mw.example"],
+        orchestrationAgent: new StubOrchestrationAgent([
+          {
+            type: EventType.RUN_STARTED,
+            threadId: "t1",
+            runId: "r1",
+          } as BaseEvent,
+          {
+            type: EventType.RUN_FINISHED,
+            threadId: "t1",
+            runId: "r1",
+          } as BaseEvent,
+        ]),
+      });
+      const aborted = base.clone();
+      const sibling = base.clone();
+
+      const abortedEvents: BaseEvent[] = [];
+      const abortedRun = aborted.runAgent(undefined, {
+        onEvent: ({ event }) => void abortedEvents.push(event),
+      });
+      const siblingRun = sibling.runAgent();
+
+      await new Promise((r) => setTimeout(r, 10));
+      aborted.abortRun();
+      await abortedRun;
+      expect(aborted.isRunning).toBe(false);
+      expect(abortedEvents).toContainEqual(
+        expect.objectContaining({
+          type: EventType.RUN_ERROR,
+          code: "abort",
+        }),
+      );
+
+      resolveCard();
+      await siblingRun;
+      expect(sibling.isRunning).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("closes runAgent() cleanly when abortRun() fires during discovery that later rejects", async () => {
+    let rejectCard!: (reason?: unknown) => void;
+    const cardGate = new Promise<Response>((_resolve, reject) => {
+      rejectCard = reject;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => cardGate),
+    );
+
+    try {
+      const agent = new A2AMiddlewareAgent({
+        agentUrls: ["https://failing-discovery.example"],
+        orchestrationAgent: new StubOrchestrationAgent([]),
+      });
+
+      const events: BaseEvent[] = [];
+      const runPromise = agent.runAgent(undefined, {
+        onEvent: ({ event }) => void events.push(event),
+      });
+
+      await new Promise((r) => setTimeout(r, 10));
+      agent.abortRun();
+      await runPromise;
+      expect(agent.isRunning).toBe(false);
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: EventType.RUN_ERROR,
+          code: "abort",
+        }),
+      );
+
+      rejectCard(new Error("discovery failed after abort"));
+      await new Promise((r) => setTimeout(r, 10));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps a reusable HttpAgent orchestrator working on later runs and clones after abortRun()", async () => {
+    let callIndex = 0;
+    const observedSignals: AbortSignal[] = [];
+    const sse = (events: object[]) =>
+      new Response(
+        events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      );
+
+    const httpOrchestrator = new HttpAgent({
+      url: "https://orchestrator.example/run",
+      fetch: vi.fn((_url, init) => {
+        callIndex += 1;
+        const signal = init?.signal as AbortSignal | undefined;
+        if (signal) {
+          observedSignals.push(signal);
+        }
+        if (callIndex === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            signal?.addEventListener(
+              "abort",
+              () => reject(new DOMException("Aborted", "AbortError")),
+              { once: true },
+            );
+          });
+        }
+        return Promise.resolve(
+          sse([
+            { type: EventType.RUN_STARTED, threadId: "t1", runId: `r-${callIndex}` },
+            { type: EventType.RUN_FINISHED, threadId: "t1", runId: `r-${callIndex}` },
+          ]),
+        );
+      }),
+    });
+
+    const middleware = new A2AMiddlewareAgent({
+      agentUrls: [],
+      orchestrationAgent: httpOrchestrator,
+    });
+
+    const firstEvents: BaseEvent[] = [];
+    const firstRun = middleware.runAgent(undefined, {
+      onEvent: ({ event }) => void firstEvents.push(event),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(observedSignals[0]?.aborted).toBe(false);
+    middleware.abortRun();
+    await firstRun;
+    expect(observedSignals[0]?.aborted).toBe(true);
+    expect(firstEvents).toContainEqual(
+      expect.objectContaining({ type: EventType.RUN_ERROR, code: "abort" }),
+    );
+    expect(httpOrchestrator.abortController.signal.aborted).toBe(false);
+
+    // Subsequent run on the same instance succeeds with a fresh signal.
+    await middleware.runAgent();
+    expect(observedSignals[1]?.aborted).toBe(false);
+
+    // Subsequent run on a clone of the cancelled instance also succeeds.
+    const cloned = middleware.clone();
+    await cloned.runAgent();
+    expect(observedSignals[2]?.aborted).toBe(false);
+  });
+
+  it("does not block legacy 404 card fallback when fetch retains an unread response clone", async () => {
+    const unreadClones: Response[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url) => {
+        const href = String(url);
+        if (href.endsWith("/.well-known/agent-card.json")) {
+          const notFound = new Response("Not Found", { status: 404 });
+          unreadClones.push(notFound.clone());
+          return notFound;
+        }
+        return Response.json({
+          name: "Cloned Legacy Dept",
+          description: "Legacy path with unread clone",
+          url: "https://cloned-legacy.example/rpc",
+          version: "0.3.0",
+          capabilities: {},
+          defaultInputModes: ["text/plain"],
+          defaultOutputModes: ["text/plain"],
+          skills: [],
+        });
+      }),
+    );
+
+    try {
+      const agent = new A2AMiddlewareAgent({
+        agentUrls: ["https://cloned-legacy.example"],
+        orchestrationAgent: new StubOrchestrationAgent([]),
+      });
+      const cards = await agent.agentCards;
+      expect(unreadClones).toHaveLength(1);
+      expect(cards[0].name).toBe("Cloned Legacy Dept");
     } finally {
       vi.unstubAllGlobals();
     }

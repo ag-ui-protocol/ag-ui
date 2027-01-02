@@ -152,7 +152,7 @@ class LegacyFallbackAgentCardResolver implements AgentCardResolver {
       this.allowLegacyPathFallback &&
       path === undefined
     ) {
-      await response.body?.cancel().catch(() => {});
+      void response.body?.cancel().catch(() => {});
       finalUrl = buildAgentCardUrl(baseUrl, LEGACY_AGENT_CARD_PATH);
       response = await this.fetchImpl(finalUrl, { headers });
     }

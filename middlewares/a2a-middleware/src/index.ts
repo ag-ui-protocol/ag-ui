@@ -139,7 +139,7 @@ class LegacyFallbackAgentCardResolver implements AgentCardResolver {
       this.allowLegacyPathFallback &&
       path === undefined
     ) {
-      await response.body?.cancel().catch(() => {});
+      void response.body?.cancel().catch(() => {});
       finalUrl = buildAgentCardUrl(baseUrl, LEGACY_AGENT_CARD_PATH);
       response = await this.fetchImpl(finalUrl, { headers });
     }
@@ -296,15 +296,15 @@ export class A2AMiddlewareAgent extends AbstractAgent {
   }
 
   /**
-   * Aborts any in-flight delegated A2A calls and forwards cancellation to the
-   * orchestration agent.
+   * Aborts any in-flight runs and delegated A2A calls on this middleware
+   * instance without poisoning the reusable orchestration agent for future
+   * runs or clones.
    */
   public override abortRun(): void {
-    for (const controller of this.activeAbortControllers) {
+    for (const controller of [...this.activeAbortControllers]) {
       controller.abort();
     }
     this.activeAbortControllers.clear();
-    this.orchestrationAgent.abortRun();
     super.abortRun();
   }
 
@@ -352,6 +352,7 @@ export class A2AMiddlewareAgent extends AbstractAgent {
     }>,
     input: RunAgentInput,
     signal?: AbortSignal,
+    onSettled?: () => void,
   ): any {
     // The arguments and metadata of each delegated call, collected from this
     // stream's own events. Reading them back from `this.messages` instead needed a
@@ -389,9 +390,10 @@ export class A2AMiddlewareAgent extends AbstractAgent {
 
     // A failed delegation must emit a terminal event and close the stream.
     const failRun = (error: unknown) => {
-      if (observer.closed) return;
+      if (observer.closed || signal?.aborted) return;
       pendingA2ACalls.clear();
       this.finishTextMessages(observer, pendingTextMessages);
+      onSettled?.();
       observer.next({
         type: EventType.RUN_ERROR,
         message: error instanceof Error ? error.message : String(error),
@@ -448,7 +450,7 @@ export class A2AMiddlewareAgent extends AbstractAgent {
       )
       .subscribe({
         next: (event: BaseEvent) => {
-          if (observer.closed) return;
+          if (observer.closed || signal?.aborted) return;
 
           // Handle tool call start events for send_message_to_a2a_agent
           if (
@@ -640,7 +642,7 @@ export class A2AMiddlewareAgent extends AbstractAgent {
                     if (this.debug.enabled) {
                       console.debug("newMessage From a2a agent", newMessage);
                     }
-                    if (!observer.closed) {
+                    if (!observer.closed && !signal?.aborted) {
                       this.addMessage(newMessage);
                       this.orchestrationAgent.addMessage(newMessage);
                       const result: ToolCallResultEvent = {
@@ -677,14 +679,14 @@ export class A2AMiddlewareAgent extends AbstractAgent {
 
               Promise.all(callProms)
                 .then((delegations) => {
-                  if (observer.closed) return;
+                  if (observer.closed || signal?.aborted) return;
                   this.finishTextMessages(observer, pendingTextMessages);
                   observer.next({
                     type: EventType.RUN_FINISHED,
                     threadId: input.threadId,
                     runId: input.runId,
                   } as RunFinishedEvent);
-                  if (observer.closed) return;
+                  if (observer.closed || signal?.aborted) return;
 
                   // Keep calls with their results for orchestrators that
                   // resolve function names from the input, such as ADK 0.9.0.
@@ -745,10 +747,12 @@ export class A2AMiddlewareAgent extends AbstractAgent {
                     pendingA2ACalls,
                     pendingTextMessages,
                     signal,
+                    onSettled,
                   );
                 })
                 .catch(failRun);
             } else {
+              onSettled?.();
               observer.next(event);
               observer.complete();
               return;
@@ -758,6 +762,7 @@ export class A2AMiddlewareAgent extends AbstractAgent {
 
           // Handle run error events - emit immediately and exit
           if (event.type === EventType.RUN_ERROR) {
+            onSettled?.();
             observer.next(event);
             observer.error(event);
             return;
@@ -767,11 +772,13 @@ export class A2AMiddlewareAgent extends AbstractAgent {
           observer.next(event);
         },
         error: (error) => {
+          onSettled?.();
           observer.error(error);
         },
         complete: () => {
           // Only complete if run is actually finished and no pending calls
           if (pendingA2ACalls.size === 0) {
+            onSettled?.();
             observer.complete();
           }
         },
@@ -782,6 +789,32 @@ export class A2AMiddlewareAgent extends AbstractAgent {
     return new Observable<BaseEvent>((observer) => {
       const abortController = new AbortController();
       this.activeAbortControllers.add(abortController);
+      let settled = false;
+
+      const handleAbort = () => {
+        this.activeAbortControllers.delete(abortController);
+        if (settled || observer.closed) {
+          return;
+        }
+        settled = true;
+        const reason = abortController.signal.reason;
+        const abortError =
+          reason instanceof Error
+            ? reason
+            : Object.assign(new Error("Request aborted"), {
+                name: "AbortError",
+              });
+        observer.next({
+          type: EventType.RUN_ERROR,
+          message: abortError.message || "Request aborted",
+          code: "abort",
+          rawEvent: abortError,
+        } as RunErrorEvent);
+        observer.complete();
+      };
+      abortController.signal.addEventListener("abort", handleAbort, {
+        once: true,
+      });
 
       const run = async () => {
         try {
@@ -818,9 +851,13 @@ export class A2AMiddlewareAgent extends AbstractAgent {
             pendingA2ACalls,
             pendingTextMessages,
             abortController.signal,
+            () => {
+              settled = true;
+            },
           );
         } catch (error) {
           if (observer.closed || abortController.signal.aborted) return;
+          settled = true;
           observer.next({
             type: EventType.RUN_ERROR,
             message: error instanceof Error ? error.message : String(error),
@@ -831,8 +868,12 @@ export class A2AMiddlewareAgent extends AbstractAgent {
       run();
 
       return () => {
+        abortController.signal.removeEventListener("abort", handleAbort);
         this.activeAbortControllers.delete(abortController);
-        abortController.abort();
+        if (!settled) {
+          settled = true;
+          abortController.abort();
+        }
       };
     });
   }
@@ -910,15 +951,70 @@ export class A2AMiddlewareAgent extends AbstractAgent {
     pendingA2ACalls: Set<string>,
     pendingTextMessages: Set<string>,
     signal?: AbortSignal,
+    onSettled?: () => void,
   ): void {
-    const newRunStream = this.orchestrationAgent.run(input);
-    this.wrapStream(
-      newRunStream,
-      pendingA2ACalls,
-      pendingTextMessages,
-      observer,
-      input,
-      signal,
-    );
+    // Isolate per-run cancellation when orchestrating via HttpAgent so
+    // aborting one middleware run cancels its in-flight HTTP request without
+    // leaving orchestrationAgent.abortController aborted for later runs/clones.
+    const httpOrchestrator =
+      "abortController" in this.orchestrationAgent &&
+      (this.orchestrationAgent as { abortController?: unknown })
+        .abortController instanceof AbortController
+        ? (this.orchestrationAgent as AbstractAgent & {
+            abortController: AbortController;
+          })
+        : undefined;
+
+    let prevController: AbortController | undefined;
+    let perRunController: AbortController | undefined;
+    let forwardAbort: (() => void) | undefined;
+
+    if (httpOrchestrator && signal) {
+      prevController = httpOrchestrator.abortController;
+      perRunController = new AbortController();
+      if (prevController.signal.aborted) {
+        perRunController.abort(prevController.signal.reason);
+      } else if (signal.aborted) {
+        perRunController.abort(signal.reason);
+      } else {
+        forwardAbort = () => perRunController!.abort(signal.reason);
+        signal.addEventListener("abort", forwardAbort, { once: true });
+      }
+      httpOrchestrator.abortController = perRunController;
+    }
+
+    let subscription: { add?: (teardown: () => void) => void } | undefined;
+    try {
+      const newRunStream = this.orchestrationAgent.run(input);
+      subscription = this.wrapStream(
+        newRunStream,
+        pendingA2ACalls,
+        pendingTextMessages,
+        observer,
+        input,
+        signal,
+        onSettled,
+      );
+    } finally {
+      if (httpOrchestrator && prevController) {
+        httpOrchestrator.abortController = prevController;
+      }
+    }
+
+    if (perRunController && signal) {
+      const teardownOrchestration = () => {
+        if (forwardAbort) {
+          signal.removeEventListener("abort", forwardAbort);
+        }
+        if (signal.aborted && !perRunController!.signal.aborted) {
+          perRunController!.abort(signal.reason);
+        }
+      };
+      if (subscription && typeof subscription.add === "function") {
+        subscription.add(teardownOrchestration);
+      } else {
+        observer.add(teardownOrchestration);
+      }
+    }
   }
 }

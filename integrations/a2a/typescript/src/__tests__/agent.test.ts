@@ -1243,4 +1243,245 @@ describe("A2AAgent", () => {
       "A2A-Extensions": "https://a2ui.org/a2a-extension/a2ui/v0.8",
     });
   });
+
+  it("terminates runAgent() cleanly on abortRun() during discovery, streaming, and blocking without interrupting sibling clones", async () => {
+    let resolveDiscovery!: () => void;
+    const discoveryGate = new Promise<void>((resolve) => {
+      resolveDiscovery = resolve;
+    });
+
+    const discoveryFetch: typeof fetch = vi.fn(async (_input, init) => {
+      if (!init?.method || init.method === "GET") {
+        await discoveryGate;
+        return Response.json({
+          name: "Slow Discovery Agent",
+          description: "Delayed card",
+          version: "1.0.0",
+          supportedInterfaces: [
+            {
+              url: "https://slow-card.example/rpc",
+              protocolBinding: "JSONRPC",
+              protocolVersion: "1.0",
+              tenant: "",
+            },
+          ],
+          capabilities: { streaming: false },
+          defaultInputModes: ["text/plain"],
+          defaultOutputModes: ["text/plain"],
+          skills: [],
+        });
+      }
+      const body = JSON.parse(String(init.body));
+      return Response.json({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: {
+          message: {
+            messageId: "sibling-reply",
+            role: "ROLE_AGENT",
+            parts: [{ text: "Sibling succeeded" }],
+          },
+        },
+      });
+    });
+
+    const baseAgent = new A2AAgent({
+      agentUrl: "https://slow-card.example",
+      clientFactory: createA2AClientFactory({ fetchImpl: discoveryFetch }),
+      initialMessages: [
+        createMessage({ id: "u-1", role: "user", content: "Hello" }),
+      ],
+    });
+    const abortedClone = baseAgent.clone();
+    const siblingClone = baseAgent.clone();
+
+    const abortedEvents: any[] = [];
+    const abortedRun = abortedClone.runAgent(undefined, {
+      onEvent: ({ event }) => void abortedEvents.push(event),
+    });
+    const siblingRun = siblingClone.runAgent();
+
+    await new Promise((r) => setTimeout(r, 10));
+    abortedClone.abortRun();
+    await abortedRun;
+    expect(abortedClone.isRunning).toBe(false);
+    expect(abortedEvents).toContainEqual(
+      expect.objectContaining({ type: "RUN_ERROR", code: "abort" }),
+    );
+
+    resolveDiscovery();
+    const siblingResult = await siblingRun;
+    expect(siblingResult.newMessages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          role: "assistant",
+          content: "Sibling succeeded",
+        }),
+      ]),
+    );
+
+    const streamingClient = new FakeA2AClient({
+      stream: async function* (_params, options) {
+        await new Promise<void>((resolve) => {
+          options?.signal?.addEventListener("abort", () => resolve(), {
+            once: true,
+          });
+        });
+      },
+    });
+    const streamingAgent = new A2AAgent({
+      a2aClient: streamingClient as any,
+      initialMessages: [
+        createMessage({ id: "u-stream", role: "user", content: "Stream" }),
+      ],
+    });
+    const streamEvents: any[] = [];
+    const streamRun = streamingAgent.runAgent(undefined, {
+      onEvent: ({ event }) => void streamEvents.push(event),
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    streamingAgent.abortRun();
+    await streamRun;
+    expect(streamingAgent.isRunning).toBe(false);
+    expect(streamEvents).toContainEqual(
+      expect.objectContaining({ type: "RUN_ERROR", code: "abort" }),
+    );
+
+    const blockingClient = {
+      sendMessage: vi.fn(
+        (_params: SendMessageRequest, options?: RequestOptions) =>
+          new Promise<SendMessageResult>((_resolve, reject) => {
+            options?.signal?.addEventListener(
+              "abort",
+              () => reject(new DOMException("Aborted", "AbortError")),
+              { once: true },
+            );
+          }),
+      ),
+    };
+    const blockingAgent = new A2AAgent({
+      a2aClient: blockingClient as any,
+      initialMessages: [
+        createMessage({ id: "u-block", role: "user", content: "Block" }),
+      ],
+    });
+    const blockEvents: any[] = [];
+    const blockRun = blockingAgent.runAgent(undefined, {
+      onEvent: ({ event }) => void blockEvents.push(event),
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    blockingAgent.abortRun();
+    await blockRun;
+    expect(blockingAgent.isRunning).toBe(false);
+    expect(blockEvents).toContainEqual(
+      expect.objectContaining({ type: "RUN_ERROR", code: "abort" }),
+    );
+  });
+
+  it("does not block legacy 404 fallback when fetch retains an unread response clone", async () => {
+    const unreadClones: Response[] = [];
+    const customFetch: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (!init?.method || init.method === "GET") {
+        if (url.endsWith("/.well-known/agent-card.json")) {
+          const notFound = new Response("Not Found", { status: 404 });
+          unreadClones.push(notFound.clone());
+          return notFound;
+        }
+        return Response.json({
+          name: "Cloned 404 Agent",
+          description: "Legacy path with unread clone",
+          url: "https://cloned-404.example/rpc",
+          version: "0.3.0",
+          capabilities: { streaming: false },
+          defaultInputModes: ["text/plain"],
+          defaultOutputModes: ["text/plain"],
+          skills: [],
+        });
+      }
+      const body = JSON.parse(String(init.body));
+      return Response.json({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: {
+          kind: "message",
+          messageId: "cloned-404-reply",
+          role: "agent",
+          parts: [{ kind: "text", text: "Fallback completed" }],
+        },
+      });
+    });
+
+    const agent = new A2AAgent({
+      agentUrl: "https://cloned-404.example",
+      clientFactory: createA2AClientFactory({ fetchImpl: customFetch }),
+      initialMessages: [
+        createMessage({ id: "u-clone", role: "user", content: "Ping" }),
+      ],
+    });
+
+    const result = await agent.runAgent();
+    expect(unreadClones).toHaveLength(1);
+    expect(result.newMessages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          role: "assistant",
+          content: "Fallback completed",
+        }),
+      ]),
+    );
+  });
+
+  it("falls back to blocking when a v0.3 REST peer returns an empty 404 on /v1/message:stream", async () => {
+    const restPaths: string[] = [];
+    const customFetch: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (!init?.method || init.method === "GET") {
+        return Response.json({
+          name: "Legacy REST Agent",
+          description: "v0.3 HTTP+JSON without streaming",
+          url: "https://v03-rest.example",
+          preferredTransport: "HTTP+JSON",
+          version: "0.3.0",
+          capabilities: { streaming: true },
+          defaultInputModes: ["text/plain"],
+          defaultOutputModes: ["text/plain"],
+          skills: [],
+        });
+      }
+      restPaths.push(new URL(url).pathname);
+      if (url.endsWith("/v1/message:stream")) {
+        return new Response("", { status: 404, statusText: "Not Found" });
+      }
+      return Response.json(
+        {
+          msg: {
+            messageId: "v03-rest-reply",
+            role: "ROLE_AGENT",
+            content: [{ text: "v0.3 REST fallback ok" }],
+          },
+        },
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const agent = new A2AAgent({
+      agentUrl: "https://v03-rest.example",
+      clientFactory: createA2AClientFactory({ fetchImpl: customFetch }),
+      initialMessages: [
+        createMessage({ id: "u-v03-rest", role: "user", content: "Ping" }),
+      ],
+    });
+
+    const result = await agent.runAgent();
+    expect(restPaths).toEqual(["/v1/message:stream", "/v1/message:send"]);
+    expect(result.newMessages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          role: "assistant",
+          content: "v0.3 REST fallback ok",
+        }),
+      ]),
+    );
+  });
 });
