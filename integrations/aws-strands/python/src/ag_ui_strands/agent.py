@@ -2355,6 +2355,11 @@ def _serialize_tool_result_data(result_data: Any) -> str:
         raise _ForeignFault(exc, "Tool result is not JSON serializable") from exc
 
 
+def _tool_result_error(status: Any) -> "str | None":
+    """AG-UI's error flag for a Strands toolResult status."""
+    return "error" if status == "error" else None
+
+
 async def _forward_inner_agent_events(
     inner_event: Any,
     parent_tool_use: Dict[str, Any],
@@ -7165,6 +7170,7 @@ class StrandsAgent:
                                         role="tool",
                                         content=_bg_content,
                                         tool_call_id=_bg_id,
+                                        error=_tool_result_error(_bg_result.get("status")),
                                     )
                                 )
                                 yield MessagesSnapshotEvent(
@@ -7709,18 +7715,25 @@ class StrandsAgent:
                                         and behavior.skip_messages_snapshot
                                     )
                                 ):
+                                    tool_error = _tool_result_error(
+                                        tool_result.get("status")
+                                    )
                                     result_message = ToolMessage(
                                         id=tool_result_message_id,
                                         role="tool",
                                         content=tool_result_content,
                                         tool_call_id=result_tool_id,
+                                        error=tool_error,
                                     )
                                     if prior_result_index is None:
                                         snapshot_messages.append(result_message)
                                     else:
                                         snapshot_messages[prior_result_index] = (
                                             prior_result.model_copy(
-                                                update={"content": tool_result_content}
+                                                update={
+                                                    "content": tool_result_content,
+                                                    "error": tool_error,
+                                                }
                                             )
                                         )
                                     yield MessagesSnapshotEvent(

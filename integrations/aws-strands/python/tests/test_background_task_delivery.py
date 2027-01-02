@@ -24,7 +24,9 @@ from tests.scripted_model import ScriptedModel, collect, has_tool_result, run_in
 TASK_ID = "task-1"
 
 
-def _delivery(task_id: str = TASK_ID, text: str = "the report") -> list[dict]:
+def _delivery(
+    task_id: str = TASK_ID, text: str = "the report", status: str = "success"
+) -> list[dict]:
     return [
         {
             "role": "assistant",
@@ -44,7 +46,7 @@ def _delivery(task_id: str = TASK_ID, text: str = "the report") -> list[dict]:
                 {
                     "toolResult": {
                         "toolUseId": task_id,
-                        "status": "success",
+                        "status": status,
                         "content": [{"text": text}],
                     }
                 }
@@ -130,6 +132,9 @@ def dispatch(task: str) -> str:
 class _DeliverBeforeSecondCall:
     """Writes the delivery where the SDK does: ahead of the call that reads it."""
 
+    def __init__(self, status: str = "success") -> None:
+        self.status = status
+
     def register_hooks(self, registry, **_kwargs) -> None:
         registry.add_callback(BeforeModelCallEvent, self._deliver)
 
@@ -141,10 +146,10 @@ class _DeliverBeforeSecondCall:
             for block in message["content"]
         )
         if has_tool_result(messages) and not delivered:
-            messages.extend(_delivery())
+            messages.extend(_delivery(status=self.status))
 
 
-def _adapter() -> tuple[StrandsAgent, ScriptedModel]:
+def _adapter(status: str = "success") -> tuple[StrandsAgent, ScriptedModel]:
     def script(model, messages):
         if not has_tool_result(messages):
             return ("dispatch", {"task": "report"})
@@ -154,7 +159,7 @@ def _adapter() -> tuple[StrandsAgent, ScriptedModel]:
     adapter = StrandsAgent(
         agent=Agent(model=model, tools=[dispatch], callback_handler=None),
         name="background",
-        hooks=[_DeliverBeforeSecondCall()],
+        hooks=[_DeliverBeforeSecondCall(status)],
     )
     return adapter, model
 
@@ -214,6 +219,22 @@ async def test_the_snapshot_holds_the_delivery_between_the_turns_around_it():
     ]
     assert snapshot[4].tool_call_id == TASK_ID
     assert len({m.id for m in snapshot}) == len(snapshot)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "expected_error"), [("error", "error"), ("success", None)]
+)
+async def test_a_failed_delivery_marks_its_snapshot_tool_message(
+    status: str, expected_error: str | None
+) -> None:
+    adapter, _ = _adapter(status)
+
+    events = await collect(adapter, run_input())
+
+    snapshot = [e for e in events if e.type == EventType.MESSAGES_SNAPSHOT][-1].messages
+    delivered = next(m for m in snapshot if getattr(m, "tool_call_id", None) == TASK_ID)
+    assert delivered.error == expected_error
 
 
 @pytest.mark.asyncio
