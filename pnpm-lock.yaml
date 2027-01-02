@@ -111,9 +111,6 @@ importers:
 
   apps/dojo:
     dependencies:
-      '@a2a-js/sdk':
-        specifier: 1.3.0
-        version: 1.3.0(@grpc/grpc-js@1.14.5)(express@4.22.3)
       '@a2ui/web_core':
         specifier: 0.15.0
         version: 0.15.0
@@ -13972,13 +13969,6 @@ snapshots:
     optionalDependencies:
       '@grpc/grpc-js': 1.14.5
       express: 5.2.1
-
-  '@a2a-js/sdk@1.3.0(@grpc/grpc-js@1.14.5)(express@4.22.3)':
-    dependencies:
-      jose: 6.2.3
-    optionalDependencies:
-      '@grpc/grpc-js': 1.14.5
-      express: 4.22.3
 
   '@a2a-js/sdk@1.3.0(@grpc/grpc-js@1.14.5)(express@5.2.1)':
     dependencies:

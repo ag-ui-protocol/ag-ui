@@ -11,7 +11,7 @@ import type {
   ToolCallResultEvent,
 } from "@ag-ui/client";
 import { EventType, randomUUID } from "@ag-ui/client";
-import { Role, TaskState } from "@a2a-js/sdk";
+import { Role, StreamResponse, TaskState } from "@a2a-js/sdk";
 import type {
   A2AMessage,
   A2APart,
@@ -557,7 +557,7 @@ export function convertA2AEventToAGUIEvents(
     case "task": {
       const rawEvent: RawEvent = {
         type: EventType.RAW,
-        event,
+        event: StreamResponse.toJSON(event),
         source,
       };
       events.push(rawEvent);
@@ -565,12 +565,12 @@ export function convertA2AEventToAGUIEvents(
     }
 
     default: {
-      const fallbackEvent: RawEvent = {
+      const rawEvent: RawEvent = {
         type: EventType.RAW,
-        event,
+        event: event?.payload ? StreamResponse.toJSON(event) : event,
         source,
       };
-      events.push(fallbackEvent);
+      events.push(rawEvent);
       return events;
     }
   }

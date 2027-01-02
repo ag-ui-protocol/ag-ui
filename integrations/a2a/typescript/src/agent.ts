@@ -13,7 +13,6 @@ import {
 } from "@ag-ui/client";
 import { Observable } from "rxjs";
 import {
-  AgentCardResolver,
   Client,
   ClientFactory,
   ServiceParameters,
@@ -45,14 +44,23 @@ export interface A2AAgentBaseConfig extends AgentConfig {
   /** Optional HTTP headers forwarded on every A2A request (also copied on `clone()`). */
   headers?: Record<string, string>;
   /**
-   * Enable A2A v0.3 protocol compatibility when creating a client from `agentUrl`.
+   * Enable A2A v0.3 protocol compatibility when creating a client from `agentUrl`
+   * using the default factory (ignored when a custom `clientFactory` is provided).
    * Defaults to `true` so v1.0 and v0.3 peers both work during migration.
    */
   legacyCompat?: boolean;
   /** Optional custom Agent Card path when creating a client from `agentUrl`. */
   cardPath?: string;
-  /** Optional custom `ClientFactory` used when creating a client from `agentUrl`. */
+  /**
+   * Optional custom `ClientFactory` used when creating a client from `agentUrl`.
+   * When supplied, it takes precedence over `legacyCompat` and `fetchHonorsManualRedirect`.
+   */
   clientFactory?: ClientFactory;
+  /**
+   * Opt in on React Native / `whatwg-fetch` runtimes once a custom `fetch` that
+   * honors `redirect: "manual"` is configured.
+   */
+  fetchHonorsManualRedirect?: boolean;
 }
 
 export type A2AAgentConfig =
@@ -71,6 +79,7 @@ interface ClientHolder {
   cardPath?: string;
   clientFactory?: ClientFactory;
   legacyCompat: boolean;
+  fetchHonorsManualRedirect?: boolean;
 }
 
 const EXTENSION_URI = "https://a2ui.org/a2a-extension/a2ui/v0.8";
@@ -94,23 +103,49 @@ function inferStreamingSupport(client: A2AClient): boolean | undefined {
   return Boolean(card.capabilities?.streaming);
 }
 
-function isStreamingUnsupportedError(error: unknown): boolean {
+function isStreamingUnsupportedError(
+  error: unknown,
+  seen = new Set<unknown>(),
+): boolean {
+  if (!error || seen.has(error)) {
+    return false;
+  }
+  seen.add(error);
+
   if (error instanceof UnsupportedOperationError) {
     return true;
   }
   if (isJsonRpcError(error)) {
-    return (
+    if (
       error.envelopeCode === JSONRPC_UNSUPPORTED_OPERATION ||
       error.envelopeCode === JSONRPC_METHOD_NOT_FOUND
-    );
+    ) {
+      return true;
+    }
   }
   if (isRestError(error)) {
-    return error.statusCode === 405 || error.statusCode === 501;
+    if (
+      error.statusCode === 404 ||
+      error.statusCode === 405 ||
+      error.statusCode === 501
+    ) {
+      return true;
+    }
   }
   if (error instanceof Error) {
-    return /\b(streaming\b.*(unsupported|not supported|disabled)|unsupported operation|method not found)\b/i.test(
-      error.message,
-    );
+    if (
+      /\b(streaming\b.*(unsupported|not supported|disabled)|operation is not supported|unsupported operation|method not found)\b/i.test(
+        error.message,
+      )
+    ) {
+      return true;
+    }
+    if (
+      "cause" in error &&
+      isStreamingUnsupportedError((error as { cause?: unknown }).cause, seen)
+    ) {
+      return true;
+    }
   }
   return false;
 }
@@ -129,6 +164,7 @@ export class A2AAgent extends AbstractAgent {
   public headers: Record<string, string>;
   private readonly clientHolder: ClientHolder;
   private readonly messageIdMap = new Map<string, string>();
+  private readonly activeAbortControllers = new Set<AbortController>();
 
   constructor(config: A2AAgentConfig) {
     const {
@@ -138,6 +174,7 @@ export class A2AAgent extends AbstractAgent {
       legacyCompat = true,
       cardPath,
       clientFactory,
+      fetchHonorsManualRedirect,
       ...rest
     } = config as A2AAgentBaseConfig & {
       a2aClient?: A2AClient;
@@ -164,13 +201,25 @@ export class A2AAgent extends AbstractAgent {
       cardPath,
       clientFactory,
       legacyCompat,
+      fetchHonorsManualRedirect,
     };
   }
 
   /**
+   * Aborts any in-flight A2A requests started by this agent instance.
+   */
+  public override abortRun(): void {
+    for (const controller of this.activeAbortControllers) {
+      controller.abort();
+    }
+    this.activeAbortControllers.clear();
+    super.abortRun();
+  }
+
+  /**
    * Keeps the base agent's state (thread, messages, subscribers) and shares the
-   * underlying A2A client holder, while isolating per-request headers and
-   * message ID mappings on the clone.
+   * underlying A2A client holder, while isolating per-request headers,
+   * abort controllers, and message ID mappings on the clone.
    */
   clone(): A2AAgent {
     const cloned = super.clone() as A2AAgent;
@@ -178,16 +227,19 @@ export class A2AAgent extends AbstractAgent {
       clientHolder: ClientHolder;
       headers: Record<string, string>;
       messageIdMap: Map<string, string>;
+      activeAbortControllers: Set<AbortController>;
     };
     fields.clientHolder = this.clientHolder;
     fields.headers = structuredClone_(this.headers ?? {});
     fields.messageIdMap = new Map();
+    fields.activeAbortControllers = new Set();
     return cloned;
   }
 
   run(input: RunAgentInput): Observable<BaseEvent> {
     return new Observable<BaseEvent>((subscriber) => {
       const abortController = new AbortController();
+      this.activeAbortControllers.add(abortController);
       // Snapshot headers synchronously at subscription time so concurrent runs
       // on the same agent instance cannot leak mutated credentials across calls.
       const requestOptions = this.buildRequestOptions(
@@ -306,12 +358,15 @@ export class A2AAgent extends AbstractAgent {
           };
           subscriber.next(runError);
           subscriber.error(error);
+        } finally {
+          this.activeAbortControllers.delete(abortController);
         }
       };
 
       run();
 
       return () => {
+        this.activeAbortControllers.delete(abortController);
         abortController.abort();
       };
     });
@@ -329,16 +384,17 @@ export class A2AAgent extends AbstractAgent {
         createA2AClientFactory({
           legacyCompat: this.clientHolder.legacyCompat,
           cardPath: this.clientHolder.cardPath,
+          fetchHonorsManualRedirect: this.clientHolder.fetchHonorsManualRedirect,
         });
-      const resolver = factory.options.cardResolver ?? AgentCardResolver.default;
 
-      const pending = resolver
-        .resolve(agentUrl, this.clientHolder.cardPath)
-        .then(async (card) => {
-          const client = await factory.createFromAgentCard(card);
+      // Use createFromUrl() so card normalization runs exactly once (avoiding
+      // double-normalization of protobuf securitySchemes).
+      const pending = factory
+        .createFromUrl(agentUrl, this.clientHolder.cardPath)
+        .then((client) => {
           const entry: ResolvedClientEntry = {
             client,
-            supportsStreaming: Boolean(card.capabilities?.streaming),
+            supportsStreaming: inferStreamingSupport(client),
           };
           this.clientHolder.resolved = entry;
           return entry;
@@ -359,6 +415,7 @@ export class A2AAgent extends AbstractAgent {
     signal: AbortSignal,
   ): RequestOptions {
     const baseHeaders: Record<string, string> = {};
+    const seenHeaderKeys = new Map<string, string>();
     let extensions: Extensions = [];
 
     for (const [key, value] of Object.entries(headers ?? {})) {
@@ -371,6 +428,11 @@ export class A2AAgent extends AbstractAgent {
           extensions = Extensions.createFrom(extensions, uri);
         }
       } else {
+        const previousKey = seenHeaderKeys.get(lower);
+        if (previousKey !== undefined && previousKey !== key) {
+          delete baseHeaders[previousKey];
+        }
+        seenHeaderKeys.set(lower, key);
         baseHeaders[key] = value;
       }
     }

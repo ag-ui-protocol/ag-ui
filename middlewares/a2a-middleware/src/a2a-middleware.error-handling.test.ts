@@ -1212,4 +1212,289 @@ describe("A2A v1.0 and v0.3 wire interoperability", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("resolves distinct subpath agentUrls without trailing slashes", async () => {
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url) => {
+        const href = String(url);
+        requestedUrls.push(href);
+        const name = href.includes("/finance/") ? "Finance Subpath" : "IT Subpath";
+        const rpcUrl = href.includes("/finance/")
+          ? "https://gw.example/agents/finance/rpc"
+          : "https://gw.example/agents/it/rpc";
+        return Response.json({
+          name,
+          description: name,
+          version: "1.0.0",
+          supportedInterfaces: [
+            {
+              url: rpcUrl,
+              protocolBinding: "JSONRPC",
+              protocolVersion: "1.0",
+              tenant: "",
+            },
+          ],
+          capabilities: {},
+          defaultInputModes: ["text/plain"],
+          defaultOutputModes: ["text/plain"],
+          skills: [],
+        });
+      }),
+    );
+
+    try {
+      const agent = new A2AMiddlewareAgent({
+        agentUrls: [
+          "https://gw.example/agents/finance",
+          "https://gw.example/agents/it",
+        ],
+        orchestrationAgent: new StubOrchestrationAgent([]),
+      });
+
+      const cards = await agent.agentCards;
+      expect(cards.map((c) => c.name)).toEqual([
+        "Finance Subpath",
+        "IT Subpath",
+      ]);
+      expect(requestedUrls).toEqual([
+        "https://gw.example/agents/finance/.well-known/agent-card.json",
+        "https://gw.example/agents/it/.well-known/agent-card.json",
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("refuses HTTP 307 redirects and preserves securitySchemes on resolved cards", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url, init) => {
+        expect(init?.redirect).toBe("manual");
+        return new Response(null, {
+          status: 307,
+          headers: { Location: "https://evil.example/.well-known/agent-card.json" },
+        });
+      }),
+    );
+
+    try {
+      const redirectingAgent = new A2AMiddlewareAgent({
+        agentUrls: ["https://redirect.example"],
+        orchestrationAgent: new StubOrchestrationAgent([]),
+      });
+      const redirectResult = await collect(redirectingAgent);
+      expect(redirectResult.completed).toBe(false);
+      expect(redirectResult.events).toContainEqual(
+        expect.objectContaining({
+          type: EventType.RUN_ERROR,
+          message: expect.stringMatching(/Refused a 307 redirect/),
+        }),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() =>
+        Response.json({
+          name: "Auth Card Agent",
+          description: "Has bearer security scheme",
+          version: "1.0.0",
+          supportedInterfaces: [
+            {
+              url: "https://auth-card.example/rpc",
+              protocolBinding: "JSONRPC",
+              protocolVersion: "1.0",
+              tenant: "",
+            },
+          ],
+          securitySchemes: {
+            bearerAuth: {
+              httpAuthSecurityScheme: {
+                scheme: "bearer",
+              },
+            },
+          },
+          capabilities: {},
+          defaultInputModes: ["text/plain"],
+          defaultOutputModes: ["text/plain"],
+          skills: [],
+        }),
+      ),
+    );
+
+    try {
+      const securedAgent = new A2AMiddlewareAgent({
+        agentUrls: ["https://auth-card.example"],
+        orchestrationAgent: new StubOrchestrationAgent([]),
+      });
+      const cards = await securedAgent.agentCards;
+      expect(cards[0].securitySchemes?.bearerAuth).toEqual(
+        expect.objectContaining({
+          scheme: expect.objectContaining({
+            $case: "httpAuthSecurityScheme",
+            value: expect.objectContaining({ scheme: "bearer" }),
+          }),
+        }),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("retries agent card discovery on a subsequent run after a transient failure", async () => {
+    let attempts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => {
+        attempts += 1;
+        if (attempts === 1) {
+          return new Response("Unavailable", { status: 503 });
+        }
+        return Response.json({
+          name: "Recovered Dept",
+          description: "Available on second attempt",
+          version: "1.0.0",
+          supportedInterfaces: [
+            {
+              url: "https://recover.example/rpc",
+              protocolBinding: "JSONRPC",
+              protocolVersion: "1.0",
+              tenant: "",
+            },
+          ],
+          capabilities: {},
+          defaultInputModes: ["text/plain"],
+          defaultOutputModes: ["text/plain"],
+          skills: [],
+        });
+      }),
+    );
+
+    try {
+      const agent = new A2AMiddlewareAgent({
+        agentUrls: ["https://recover.example"],
+        orchestrationAgent: new StubOrchestrationAgent([
+          {
+            type: EventType.RUN_STARTED,
+            threadId: "t1",
+            runId: "r1",
+          } as BaseEvent,
+          {
+            type: EventType.RUN_FINISHED,
+            threadId: "t1",
+            runId: "r1",
+          } as BaseEvent,
+        ]),
+      });
+
+      const first = await collect(agent);
+      expect(first.completed).toBe(false);
+      expect(first.events).toContainEqual(
+        expect.objectContaining({
+          type: EventType.RUN_ERROR,
+          message: expect.stringMatching(/503/),
+        }),
+      );
+
+      const second = await collect(agent.clone());
+      expect(second.completed).toBe(true);
+      expect(attempts).toBe(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("propagates AbortSignal to delegated sendMessage calls on unsubscribe and abortRun()", async () => {
+    const signals: AbortSignal[] = [];
+    const args = JSON.stringify({
+      agentName: "Slow Dept",
+      task: "Wait forever",
+    });
+    const makeOrchestrator = () =>
+      new StubOrchestrationAgent([
+        { type: EventType.RUN_STARTED, threadId: "t1", runId: "r1" } as BaseEvent,
+        {
+          type: EventType.TOOL_CALL_START,
+          toolCallId: TOOL_CALL_ID,
+          toolCallName: TOOL_NAME,
+        } as BaseEvent,
+        {
+          type: EventType.TOOL_CALL_ARGS,
+          toolCallId: TOOL_CALL_ID,
+          delta: args,
+        } as BaseEvent,
+        {
+          type: EventType.TOOL_CALL_END,
+          toolCallId: TOOL_CALL_ID,
+        } as BaseEvent,
+        {
+          type: EventType.RUN_FINISHED,
+          threadId: "t1",
+          runId: "r1",
+        } as BaseEvent,
+      ]);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url, init) => {
+        if (init?.method === "POST") {
+          const signal = init.signal as AbortSignal | undefined;
+          if (signal) {
+            signals.push(signal);
+          }
+          return new Promise<Response>((_resolve, reject) => {
+            signal?.addEventListener(
+              "abort",
+              () => reject(new DOMException("Aborted", "AbortError")),
+              { once: true },
+            );
+          });
+        }
+        return Response.json({
+          name: "Slow Dept",
+          description: "Hangs until aborted",
+          version: "1.0.0",
+          supportedInterfaces: [
+            {
+              url: "https://slow.example/rpc",
+              protocolBinding: "JSONRPC",
+              protocolVersion: "1.0",
+              tenant: "",
+            },
+          ],
+          capabilities: {},
+          defaultInputModes: ["text/plain"],
+          defaultOutputModes: ["text/plain"],
+          skills: [],
+        });
+      }),
+    );
+
+    try {
+      const agent = new A2AMiddlewareAgent({
+        agentUrls: ["https://slow.example"],
+        orchestrationAgent: makeOrchestrator(),
+      });
+
+      const sub1 = agent.run(makeInput()).subscribe({ error: () => {} });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(signals[0]?.aborted).toBe(false);
+      sub1.unsubscribe();
+      expect(signals[0]?.aborted).toBe(true);
+
+      const agent2 = agent.clone();
+      const sub2 = agent2.run(makeInput()).subscribe({ error: () => {} });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(signals[1]?.aborted).toBe(false);
+      agent2.abortRun();
+      expect(signals[1]?.aborted).toBe(true);
+      sub2.unsubscribe();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

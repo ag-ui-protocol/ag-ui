@@ -8,7 +8,7 @@
   },
   "license": "MIT",
   "engines": {
-    "node": ">=20.19"
+    "node": "^20.19.0 || >=22.12.0"
   },
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
@@ -47,7 +47,7 @@
   },
   "peerDependencies": {
     "@ag-ui/core": ">=1.0.0",
-    "@ag-ui/client": ">=1.0.0"
+    "@ag-ui/client": ">=1.0.7"
   },
   "devDependencies": {
     "@ag-ui/core": "workspace:*",

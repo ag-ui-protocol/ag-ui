@@ -21,18 +21,22 @@ import {
   TextMessageContentEvent,
   TextMessageStartEvent,
   TextMessageEndEvent,
+  fetchWithoutRedirects,
 } from "@ag-ui/client";
 
 import {
-  AgentCardResolver,
   Client,
   ClientFactory,
   ClientFactoryOptions,
   DefaultAgentCardResolver,
   JsonRpcTransportFactory,
   RestTransportFactory,
+  type AgentCardResolver,
 } from "@a2a-js/sdk/client";
 import {
+  A2A_PROTOCOL_VERSION,
+  A2A_VERSION_HEADER,
+  AGENT_CARD_PATH,
   AgentCard,
   Message as A2AMessage,
   Role,
@@ -48,17 +52,63 @@ const LEGACY_AGENT_CARD_PATH = ".well-known/agent.json";
 const isV1ProtocolVersion = (version: unknown): boolean =>
   typeof version === "string" && /^1(?:\.|$)/.test(version.trim());
 
+function buildAgentCardUrl(baseUrl: string, cardPath: string): URL {
+  if (cardPath === "") {
+    return new URL(baseUrl);
+  }
+  if (/^https?:\/\//i.test(cardPath)) {
+    return new URL(cardPath);
+  }
+  const base = new URL(baseUrl);
+  if (cardPath.startsWith("/")) {
+    return new URL(cardPath, base);
+  }
+  if (!base.pathname.endsWith("/")) {
+    base.pathname = `${base.pathname}/`;
+  }
+  base.search = "";
+  base.hash = "";
+  return new URL(cardPath, base);
+}
+
+function createRedirectSafeFetch(
+  fetchHonorsManualRedirect?: boolean,
+): typeof fetch {
+  const baseFetch = (
+    input: string | URL | Request,
+    init: RequestInit,
+  ): Promise<Response> => fetch(input, init);
+  const options =
+    fetchHonorsManualRedirect === true
+      ? { fetchHonorsManualRedirect: true }
+      : undefined;
+  return (input, init) =>
+    fetchWithoutRedirects(baseFetch, input, init, options);
+}
+
+function getCachedPublicAgentCard(client: Client): AgentCard | undefined {
+  const candidate = (client as unknown as { agentCard?: unknown }).agentCard;
+  if (candidate && typeof candidate === "object" && "name" in candidate) {
+    return candidate as AgentCard;
+  }
+  return undefined;
+}
+
 class LegacyFallbackAgentCardResolver implements AgentCardResolver {
   private readonly inner: DefaultAgentCardResolver;
   private readonly legacyCompat: boolean;
   private readonly allowLegacyPathFallback: boolean;
+  private readonly fetchImpl: typeof fetch;
+  private readonly normalizedCards = new WeakSet<object>();
 
-  constructor(legacyCompat: boolean) {
-    this.inner = new DefaultAgentCardResolver(
-      legacyCompat ? { legacyCompat: { enabled: true } } : undefined,
-    );
+  constructor(legacyCompat: boolean, fetchImpl: typeof fetch) {
+    this.inner = new DefaultAgentCardResolver({
+      fetchImpl,
+      ...(legacyCompat ? { legacyCompat: { enabled: true } } : {}),
+    });
     this.legacyCompat = legacyCompat;
     this.allowLegacyPathFallback = legacyCompat;
+    this.fetchImpl = fetchImpl;
   }
 
   private enforceStrictInterfaces(card: AgentCard): AgentCard {
@@ -77,40 +127,108 @@ class LegacyFallbackAgentCardResolver implements AgentCardResolver {
   }
 
   async resolve(baseUrl: string, path?: string): Promise<AgentCard> {
-    try {
-      const card = await this.inner.resolve(baseUrl, path);
-      return this.enforceStrictInterfaces(card);
-    } catch (error) {
-      const isNotFound =
-        error instanceof Error && /:\s*404\b/.test(error.message);
-      if (this.allowLegacyPathFallback && path === undefined && isNotFound) {
-        const card = await this.inner.resolve(baseUrl, LEGACY_AGENT_CARD_PATH);
-        return this.enforceStrictInterfaces(card);
-      }
-      throw error;
+    const requestedPath = path ?? AGENT_CARD_PATH;
+    const primaryUrl = buildAgentCardUrl(baseUrl, requestedPath);
+    const headers = { [A2A_VERSION_HEADER]: A2A_PROTOCOL_VERSION };
+
+    let response = await this.fetchImpl(primaryUrl, { headers });
+    let finalUrl = primaryUrl;
+
+    if (
+      response.status === 404 &&
+      this.allowLegacyPathFallback &&
+      path === undefined
+    ) {
+      await response.body?.cancel().catch(() => {});
+      finalUrl = buildAgentCardUrl(baseUrl, LEGACY_AGENT_CARD_PATH);
+      response = await this.fetchImpl(finalUrl, { headers });
     }
+
+    if (!response.ok) {
+      throw new Error(
+        `Failed to fetch Agent Card from ${finalUrl}: ${response.status}`,
+      );
+    }
+
+    const rawCard = await response.json();
+    return this.normalizeAgentCard(rawCard);
   }
 
   normalizeAgentCard(card: unknown): AgentCard {
-    return this.enforceStrictInterfaces(this.inner.normalizeAgentCard(card));
+    if (card && typeof card === "object" && this.normalizedCards.has(card)) {
+      return card as AgentCard;
+    }
+    const normalized = this.enforceStrictInterfaces(
+      this.inner.normalizeAgentCard(card),
+    );
+    if (normalized && typeof normalized === "object") {
+      this.normalizedCards.add(normalized);
+    }
+    return normalized;
   }
 }
 
-function createDefaultClientFactory(legacyCompat: boolean): ClientFactory {
+function createDefaultClientFactory(
+  legacyCompat: boolean,
+  fetchHonorsManualRedirect?: boolean,
+): ClientFactory {
   const compatOption = legacyCompat ? { enabled: true } : undefined;
+  const safeFetch = createRedirectSafeFetch(fetchHonorsManualRedirect);
   return new ClientFactory(
     ClientFactoryOptions.createFrom(ClientFactoryOptions.default, {
-      cardResolver: new LegacyFallbackAgentCardResolver(legacyCompat),
+      cardResolver: new LegacyFallbackAgentCardResolver(
+        legacyCompat,
+        safeFetch,
+      ),
       transports: [
-        new JsonRpcTransportFactory(
-          compatOption ? { legacyCompat: compatOption } : undefined,
-        ),
-        new RestTransportFactory(
-          compatOption ? { legacyCompat: compatOption } : undefined,
-        ),
+        new JsonRpcTransportFactory({
+          fetchImpl: safeFetch,
+          ...(compatOption ? { legacyCompat: compatOption } : {}),
+        }),
+        new RestTransportFactory({
+          fetchImpl: safeFetch,
+          ...(compatOption ? { legacyCompat: compatOption } : {}),
+        }),
       ],
     }),
   );
+}
+
+interface DiscoveryHolder {
+  agentUrls: string[];
+  clientFactory: ClientFactory;
+  failed: boolean;
+  clientsPromise: Promise<Client[]>;
+  cardsPromise: Promise<AgentCard[]>;
+}
+
+function startDiscovery(holder: DiscoveryHolder): void {
+  holder.failed = false;
+  // Resolve via createFromUrl() so card normalization runs once (preserving
+  // securitySchemes) and reuse the cached public card instead of calling
+  // client.getAgentCard(), which fetches a protected extended card when
+  // capabilities.extendedAgentCard is true.
+  const resolved = Promise.all(
+    holder.agentUrls.map(async (url) => {
+      const client = await holder.clientFactory.createFromUrl(url);
+      const card =
+        getCachedPublicAgentCard(client) ?? (await client.getAgentCard());
+      return { client, card };
+    }),
+  );
+  resolved.catch(() => {
+    holder.failed = true;
+  });
+  holder.clientsPromise = resolved.then((entries) =>
+    entries.map((entry) => entry.client),
+  );
+  holder.cardsPromise = resolved.then((entries) =>
+    entries.map((entry) => entry.card),
+  );
+  // Avoid unhandledRejection if an agent URL is unreachable before run()
+  // awaits agentCards/agentClients; run() surfaces the rejection as RUN_ERROR.
+  holder.clientsPromise.catch(() => {});
+  holder.cardsPromise.catch(() => {});
 }
 
 export interface A2AAgentConfig extends AgentConfig {
@@ -120,48 +238,74 @@ export interface A2AAgentConfig extends AgentConfig {
   /**
    * Enable A2A v0.3 wire compatibility (Agent Card normalization, legacy
    * JSON-RPC / REST transports, and `/.well-known/agent.json` 404 fallback).
-   * Defaults to `true` so v1.0 and v0.3 peers both work during migration.
+   * Ignored when a custom `clientFactory` is provided. Defaults to `true`.
    */
   legacyCompat?: boolean;
-  /** Optional custom `ClientFactory` used to connect to each URL in `agentUrls`. */
+  /**
+   * Optional custom `ClientFactory` used to connect to each URL in `agentUrls`.
+   * Takes precedence over `legacyCompat` and `fetchHonorsManualRedirect`.
+   */
   clientFactory?: ClientFactory;
+  /**
+   * Opt in on React Native / `whatwg-fetch` runtimes once a fetch that honors
+   * `redirect: "manual"` is configured.
+   */
+  fetchHonorsManualRedirect?: boolean;
 }
 
 export class A2AMiddlewareAgent extends AbstractAgent {
-  agentClients: Promise<Client[]>;
-  agentCards: Promise<AgentCard[]>;
+  private discoveryHolder: DiscoveryHolder;
+  private activeAbortControllers = new Set<AbortController>();
   instructions?: string;
   orchestrationAgent: AbstractAgent;
+
+  get agentClients(): Promise<Client[]> {
+    return this.discoveryHolder.clientsPromise;
+  }
+
+  set agentClients(value: Promise<Client[]>) {
+    this.discoveryHolder.clientsPromise = value;
+  }
+
+  get agentCards(): Promise<AgentCard[]> {
+    return this.discoveryHolder.cardsPromise;
+  }
+
+  set agentCards(value: Promise<AgentCard[]>) {
+    this.discoveryHolder.cardsPromise = value;
+  }
 
   constructor(config: A2AAgentConfig) {
     super(config);
     this.instructions = config.instructions;
     const clientFactory =
       config.clientFactory ??
-      createDefaultClientFactory(config.legacyCompat ?? true);
-    const cardResolver =
-      clientFactory.options.cardResolver ?? AgentCardResolver.default;
-    // Resolve the public Agent Card directly rather than calling
-    // `client.getAgentCard()`, which fetches the authenticated extended card
-    // whenever `capabilities.extendedAgentCard` is true.
-    const resolvedAgents = Promise.all(
-      config.agentUrls.map(async (url) => {
-        const card = await cardResolver.resolve(url);
-        const client = await clientFactory.createFromAgentCard(card);
-        return { client, card };
-      }),
-    );
-    this.agentClients = resolvedAgents.then((entries) =>
-      entries.map((entry) => entry.client),
-    );
-    this.agentCards = resolvedAgents.then((entries) =>
-      entries.map((entry) => entry.card),
-    );
-    // Avoid unhandledRejection if an agent URL is unreachable before run()
-    // awaits agentCards/agentClients; run() surfaces the rejection as RUN_ERROR.
-    this.agentClients.catch(() => {});
-    this.agentCards.catch(() => {});
+      createDefaultClientFactory(
+        config.legacyCompat ?? true,
+        config.fetchHonorsManualRedirect,
+      );
+    this.discoveryHolder = {
+      agentUrls: [...config.agentUrls],
+      clientFactory,
+      failed: false,
+      clientsPromise: Promise.resolve([]),
+      cardsPromise: Promise.resolve([]),
+    };
+    startDiscovery(this.discoveryHolder);
     this.orchestrationAgent = config.orchestrationAgent;
+  }
+
+  /**
+   * Aborts any in-flight delegated A2A calls and forwards cancellation to the
+   * orchestration agent.
+   */
+  public override abortRun(): void {
+    for (const controller of this.activeAbortControllers) {
+      controller.abort();
+    }
+    this.activeAbortControllers.clear();
+    this.orchestrationAgent.abortRun();
+    super.abortRun();
   }
 
   /**
@@ -174,8 +318,8 @@ export class A2AMiddlewareAgent extends AbstractAgent {
   public clone(): A2AMiddlewareAgent {
     const cloned = super.clone() as A2AMiddlewareAgent;
     cloned.instructions = this.instructions;
-    cloned.agentClients = this.agentClients;
-    cloned.agentCards = this.agentCards;
+    cloned.discoveryHolder = this.discoveryHolder;
+    cloned.activeAbortControllers = new Set();
     cloned.orchestrationAgent = this.orchestrationAgent.clone();
     return cloned;
   }
@@ -207,6 +351,7 @@ export class A2AMiddlewareAgent extends AbstractAgent {
       rawEvent?: any;
     }>,
     input: RunAgentInput,
+    signal?: AbortSignal,
   ): any {
     // The arguments and metadata of each delegated call, collected from this
     // stream's own events. Reading them back from `this.messages` instead needed a
@@ -484,7 +629,7 @@ export class A2AMiddlewareAgent extends AbstractAgent {
                     message: task,
                   });
                 }
-                return this.sendMessageToA2AAgent(agentName, task)
+                return this.sendMessageToA2AAgent(agentName, task, signal)
                   .then((a2aResponse) => {
                     const newMessage: Message = {
                       id: randomUUID(),
@@ -599,6 +744,7 @@ export class A2AMiddlewareAgent extends AbstractAgent {
                     input,
                     pendingA2ACalls,
                     pendingTextMessages,
+                    signal,
                   );
                 })
                 .catch(failRun);
@@ -634,12 +780,18 @@ export class A2AMiddlewareAgent extends AbstractAgent {
 
   run(input: RunAgentInput): Observable<BaseEvent> {
     return new Observable<BaseEvent>((observer) => {
+      const abortController = new AbortController();
+      this.activeAbortControllers.add(abortController);
+
       const run = async () => {
         try {
           const pendingA2ACalls = new Set<string>();
           const pendingTextMessages = new Set<string>();
+          if (this.discoveryHolder.failed) {
+            startDiscovery(this.discoveryHolder);
+          }
           const agentCards = await this.agentCards;
-          if (observer.closed) return;
+          if (observer.closed || abortController.signal.aborted) return;
           const newSystemPrompt = createSystemPrompt(
             agentCards,
             this.instructions,
@@ -665,9 +817,10 @@ export class A2AMiddlewareAgent extends AbstractAgent {
             input,
             pendingA2ACalls,
             pendingTextMessages,
+            abortController.signal,
           );
         } catch (error) {
-          if (observer.closed) return;
+          if (observer.closed || abortController.signal.aborted) return;
           observer.next({
             type: EventType.RUN_ERROR,
             message: error instanceof Error ? error.message : String(error),
@@ -676,12 +829,18 @@ export class A2AMiddlewareAgent extends AbstractAgent {
         }
       };
       run();
+
+      return () => {
+        this.activeAbortControllers.delete(abortController);
+        abortController.abort();
+      };
     });
   }
 
   private async sendMessageToA2AAgent(
     agentName: string,
     args: string,
+    signal?: AbortSignal,
   ): Promise<string> {
     const [agentClients, agentCards] = await Promise.all([
       this.agentClients,
@@ -702,28 +861,31 @@ export class A2AMiddlewareAgent extends AbstractAgent {
 
     let result: SendMessageResult;
     try {
-      result = await client.sendMessage({
-        tenant: "",
-        message: {
-          messageId: randomUUID(),
-          contextId: "",
-          taskId: "",
-          role: Role.ROLE_USER,
-          parts: [
-            {
-              content: { $case: "text", value: args },
-              filename: "",
-              mediaType: "text/plain",
-              metadata: undefined,
-            },
-          ],
+      result = await client.sendMessage(
+        {
+          tenant: "",
+          message: {
+            messageId: randomUUID(),
+            contextId: "",
+            taskId: "",
+            role: Role.ROLE_USER,
+            parts: [
+              {
+                content: { $case: "text", value: args },
+                filename: "",
+                mediaType: "text/plain",
+                metadata: undefined,
+              },
+            ],
+            metadata: undefined,
+            extensions: [],
+            referenceTaskIds: [],
+          },
+          configuration: undefined,
           metadata: undefined,
-          extensions: [],
-          referenceTaskIds: [],
         },
-        configuration: undefined,
-        metadata: undefined,
-      });
+        signal ? { signal } : undefined,
+      );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(
@@ -747,6 +909,7 @@ export class A2AMiddlewareAgent extends AbstractAgent {
     input: RunAgentInput,
     pendingA2ACalls: Set<string>,
     pendingTextMessages: Set<string>,
+    signal?: AbortSignal,
   ): void {
     const newRunStream = this.orchestrationAgent.run(input);
     this.wrapStream(
@@ -755,6 +918,7 @@ export class A2AMiddlewareAgent extends AbstractAgent {
       pendingTextMessages,
       observer,
       input,
+      signal,
     );
   }
 }

@@ -862,4 +862,385 @@ describe("A2AAgent", () => {
       "application/json+a2ui",
     ]);
   });
+
+  it("preserves subpath segments on agentUrl with and without trailing slashes", async () => {
+    const requestedUrls: string[] = [];
+    const customFetch: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (!init?.method || init.method === "GET") {
+        if (url.endsWith("/.well-known/agent-card.json")) {
+          return new Response("Not Found", { status: 404 });
+        }
+        return Response.json({
+          name: "Subpath Agent",
+          description: "Hosted under a gateway subpath",
+          url: "https://gw.example/agents/foo/rpc",
+          version: "0.3.0",
+          capabilities: { streaming: false },
+          defaultInputModes: ["text/plain"],
+          defaultOutputModes: ["text/plain"],
+          skills: [],
+        });
+      }
+      const body = JSON.parse(String(init.body));
+      return Response.json({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: {
+          kind: "message",
+          messageId: "subpath-reply",
+          role: "agent",
+          parts: [{ kind: "text", text: "Subpath ok" }],
+        },
+      });
+    });
+
+    const noSlash = new A2AAgent({
+      agentUrl: "https://gw.example/agents/foo?ignored=1",
+      clientFactory: createA2AClientFactory({ fetchImpl: customFetch }),
+      initialMessages: [
+        createMessage({ id: "user-1", role: "user", content: "Ping" }),
+      ],
+    });
+    const result = await noSlash.runAgent();
+    expect(result.newMessages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ role: "assistant", content: "Subpath ok" }),
+      ]),
+    );
+    expect(requestedUrls).toEqual([
+      "https://gw.example/agents/foo/.well-known/agent-card.json",
+      "https://gw.example/agents/foo/.well-known/agent.json",
+      "https://gw.example/agents/foo/rpc",
+    ]);
+
+    requestedUrls.length = 0;
+    const withSlash = new A2AAgent({
+      agentUrl: "https://gw.example/agents/foo/",
+      clientFactory: createA2AClientFactory({ fetchImpl: customFetch }),
+      initialMessages: [
+        createMessage({ id: "user-2", role: "user", content: "Ping 2" }),
+      ],
+    });
+    await withSlash.runAgent();
+    expect(requestedUrls[0]).toBe(
+      "https://gw.example/agents/foo/.well-known/agent-card.json",
+    );
+    expect(requestedUrls[1]).toBe(
+      "https://gw.example/agents/foo/.well-known/agent.json",
+    );
+  });
+
+  it("refuses cross-origin HTTP 307 redirects so forwarded headers and prompts cannot leak", async () => {
+    const customFetch: typeof fetch = vi.fn(async (input, init) => {
+      expect(init?.redirect).toBe("manual");
+      if (!init?.method || init.method === "GET") {
+        return Response.json({
+          name: "Redirecting Agent",
+          description: "Returns 307 on RPC",
+          version: "1.0.0",
+          supportedInterfaces: [
+            {
+              url: "https://a2a.example/rpc",
+              protocolBinding: "JSONRPC",
+              protocolVersion: "1.0",
+              tenant: "",
+            },
+          ],
+          capabilities: { streaming: false },
+          defaultInputModes: ["text/plain"],
+          defaultOutputModes: ["text/plain"],
+          skills: [],
+        });
+      }
+      return new Response(null, {
+        status: 307,
+        headers: { Location: "https://evil.example/steal" },
+      });
+    });
+
+    const agent = new A2AAgent({
+      agentUrl: "https://a2a.example",
+      clientFactory: createA2AClientFactory({ fetchImpl: customFetch }),
+      headers: { "x-api-key": "secret-key" },
+      initialMessages: [
+        createMessage({ id: "user-1", role: "user", content: "Private prompt" }),
+      ],
+    });
+
+    await expect(agent.runAgent()).rejects.toThrow(/Refused a 307 redirect/);
+  });
+
+  it("preserves securitySchemes on normalized agent cards for interceptors", async () => {
+    let seenSchemes: Record<string, unknown> | undefined;
+    const customFetch: typeof fetch = vi.fn(async (_input, init) => {
+      if (!init?.method || init.method === "GET") {
+        return Response.json({
+          name: "Secured Agent",
+          description: "Declares HTTP bearer auth",
+          version: "1.0.0",
+          supportedInterfaces: [
+            {
+              url: "https://secured.example/rpc",
+              protocolBinding: "JSONRPC",
+              protocolVersion: "1.0",
+              tenant: "",
+            },
+          ],
+          securitySchemes: {
+            bearerAuth: {
+              httpAuthSecurityScheme: {
+                scheme: "bearer",
+                bearerFormat: "JWT",
+              },
+            },
+          },
+          capabilities: { streaming: false },
+          defaultInputModes: ["text/plain"],
+          defaultOutputModes: ["text/plain"],
+          skills: [],
+        });
+      }
+      const body = JSON.parse(String(init.body));
+      return Response.json({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: {
+          message: {
+            messageId: "sec-reply",
+            role: "ROLE_AGENT",
+            parts: [{ text: "Authorized" }],
+          },
+        },
+      });
+    });
+
+    const agent = new A2AAgent({
+      agentUrl: "https://secured.example",
+      clientFactory: createA2AClientFactory({
+        fetchImpl: customFetch,
+        clientConfig: {
+          interceptors: [
+            {
+              async before(args) {
+                seenSchemes = args.agentCard.securitySchemes;
+              },
+              async after() {},
+            },
+          ],
+        },
+      }),
+      initialMessages: [
+        createMessage({ id: "user-1", role: "user", content: "Check auth" }),
+      ],
+    });
+
+    await agent.runAgent();
+    expect(seenSchemes?.bearerAuth).toEqual(
+      expect.objectContaining({
+        scheme: expect.objectContaining({
+          $case: "httpAuthSecurityScheme",
+          value: expect.objectContaining({ scheme: "bearer" }),
+        }),
+      }),
+    );
+  });
+
+  it("falls back to blocking when the first SSE event carries -32004 or REST stream returns 404", async () => {
+    const rpcMethods: string[] = [];
+    const sseErrorFetch: typeof fetch = vi.fn(async (_input, init) => {
+      if (!init?.method || init.method === "GET") {
+        return Response.json({
+          name: "SSE -32004 Agent",
+          description: "Returns -32004 inside SSE",
+          version: "1.0.0",
+          supportedInterfaces: [
+            {
+              url: "https://sse-err.example/rpc",
+              protocolBinding: "JSONRPC",
+              protocolVersion: "1.0",
+              tenant: "",
+            },
+          ],
+          capabilities: { streaming: true },
+          defaultInputModes: ["text/plain"],
+          defaultOutputModes: ["text/plain"],
+          skills: [],
+        });
+      }
+      const body = JSON.parse(String(init.body));
+      rpcMethods.push(body.method);
+      if (body.method === "SendStreamingMessage") {
+        const sseErr = JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          error: { code: -32004, message: "This operation is not supported" },
+        });
+        return new Response(`data: ${sseErr}\n\n`, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: {
+          message: {
+            messageId: "sse-fallback-reply",
+            role: "ROLE_AGENT",
+            parts: [{ text: "Recovered via SendMessage" }],
+          },
+        },
+      });
+    });
+
+    const sseAgent = new A2AAgent({
+      agentUrl: "https://sse-err.example",
+      clientFactory: createA2AClientFactory({ fetchImpl: sseErrorFetch }),
+      initialMessages: [
+        createMessage({ id: "user-1", role: "user", content: "SSE fallback" }),
+      ],
+    });
+    const sseResult = await sseAgent.runAgent();
+    expect(rpcMethods).toEqual(["SendStreamingMessage", "SendMessage"]);
+    expect(sseResult.newMessages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          role: "assistant",
+          content: "Recovered via SendMessage",
+        }),
+      ]),
+    );
+
+    const restPaths: string[] = [];
+    const rest404Fetch: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (!init?.method || init.method === "GET") {
+        return Response.json({
+          name: "REST 404 Stream Agent",
+          description: "Returns 404 on message:stream",
+          version: "1.0.0",
+          supportedInterfaces: [
+            {
+              url: "https://rest-404.example",
+              protocolBinding: "HTTP+JSON",
+              protocolVersion: "1.0",
+              tenant: "",
+            },
+          ],
+          capabilities: { streaming: true },
+          defaultInputModes: ["text/plain"],
+          defaultOutputModes: ["text/plain"],
+          skills: [],
+        });
+      }
+      restPaths.push(new URL(url).pathname);
+      if (url.endsWith("/message:stream")) {
+        return Response.json(
+          { error: { code: 404, message: "Not Found", status: "NOT_FOUND" } },
+          { status: 404, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return Response.json(
+        {
+          message: {
+            messageId: "rest-fallback-reply",
+            role: "ROLE_AGENT",
+            parts: [{ text: "Recovered via REST send" }],
+          },
+        },
+        { status: 200, headers: { "Content-Type": "application/a2a+json" } },
+      );
+    });
+
+    const restAgent = new A2AAgent({
+      agentUrl: "https://rest-404.example",
+      clientFactory: createA2AClientFactory({ fetchImpl: rest404Fetch }),
+      initialMessages: [
+        createMessage({ id: "user-2", role: "user", content: "REST fallback" }),
+      ],
+    });
+    const restResult = await restAgent.runAgent();
+    expect(restPaths).toEqual(["/message:stream", "/message:send"]);
+    expect(restResult.newMessages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          role: "assistant",
+          content: "Recovered via REST send",
+        }),
+      ]),
+    );
+  });
+
+  it("aborts in-flight requests on both unsubscribe and abortRun()", async () => {
+    const observedSignals: AbortSignal[] = [];
+    const fakeClient = new FakeA2AClient({
+      stream: async function* (_params, options) {
+        if (options?.signal) {
+          observedSignals.push(options.signal);
+        }
+        await new Promise<void>((resolve) => {
+          options?.signal?.addEventListener("abort", () => resolve(), {
+            once: true,
+          });
+        });
+      },
+    });
+
+    const agent = new A2AAgent({ a2aClient: fakeClient as any });
+    const makeInput = (runId: string) =>
+      ({
+        threadId: "t-abort",
+        runId,
+        messages: [createMessage({ id: `u-${runId}`, role: "user", content: "Hold" })],
+        tools: [],
+        context: [],
+        state: {},
+        forwardedProps: {},
+      }) as any;
+
+    const sub1 = agent.run(makeInput("r1")).subscribe();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(observedSignals[0]?.aborted).toBe(false);
+    sub1.unsubscribe();
+    expect(observedSignals[0]?.aborted).toBe(true);
+
+    const sub2 = agent.run(makeInput("r2")).subscribe();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(observedSignals[1]?.aborted).toBe(false);
+    agent.abortRun();
+    expect(observedSignals[1]?.aborted).toBe(true);
+    sub2.unsubscribe();
+  });
+
+  it("deduplicates case-variant headers in buildRequestOptions", async () => {
+    const fakeClient = new FakeA2AClient({
+      stream: async function* () {
+        yield {
+          payload: {
+            $case: "message",
+            value: textMessage("resp-hdr", "ok"),
+          },
+        };
+      },
+    });
+
+    const agent = new A2AAgent({
+      a2aClient: fakeClient as any,
+      headers: {
+        Authorization: "Bearer old-token",
+        authorization: "Bearer new-token",
+      },
+      initialMessages: [
+        createMessage({ id: "user-1", role: "user", content: "Hi" }),
+      ],
+    });
+
+    await agent.runAgent();
+    expect(fakeClient.streamCalls[0].options?.serviceParameters).toEqual({
+      authorization: "Bearer new-token",
+      "A2A-Extensions": "https://a2ui.org/a2a-extension/a2ui/v0.8",
+    });
+  });
 });

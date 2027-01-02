@@ -13,7 +13,8 @@ Set `legacyCompat: false` if you only want strict v1.0 peers (non-v1.x interface
 
 ## Runtime requirements
 
-- **Node.js `>=20.19`** (required by `@a2a-js/sdk@^1.3.0`, including CommonJS `require()` interop with ESM-only `jose`).
+- **Node.js `^20.19.0 || >=22.12.0`** (required by `@a2a-js/sdk@^1.3.0`, including CommonJS `require()` interop with ESM-only `jose`).
+- **`@ag-ui/client >= 1.0.7`** (uses `fetchWithoutRedirects` by default so forwarded headers and prompts are never re-sent across HTTP redirects; configure the agent's final URL).
 - Inline binary/media parts (`source.type === "data"`) rely on `globalThis.Buffer`, which `@a2a-js/sdk` uses to serialize raw `Part` bytes; browser or edge runtimes sending inline media must provide a `Buffer` polyfill.
 
 ## Features
@@ -21,7 +22,7 @@ Set `legacyCompat: false` if you only want strict v1.0 peers (non-v1.x interface
 - Message conversion helpers between AG-UI 1.0 and A2A v1.0 formats (user, assistant, tool, media/file, and data payloads).
 - `A2AAgent` implementation that streams or performs blocking requests against A2A endpoints without mutating `globalThis.fetch`.
 - Per-request `headers` forwarding (`agent.headers`, preserved per `clone()`), plus automatic `A2A-Extensions` / `X-A2A-Extensions` negotiation for the A2UI extension.
-- Automatic fallback from streaming to blocking requests when an agent fails before streaming any chunks.
+- Automatic fallback from streaming to blocking requests when an agent fails before streaming any chunks with a streaming-unsupported error (`UnsupportedOperationError`, JSON-RPC `-32004`/`-32601`, REST `404`/`405`/`501`, including wrapped `error.cause`). Non-compatibility errors (e.g. `401`, `500`, `-32000`, or non-SSE responses) fail directly without retrying.
 - Event conversion utilities that surface A2A `StreamResponse` messages, task status updates, and tasks/artifacts as AG-UI events.
 - `createA2AClientFactory()` helper preconfigured for A2A v1.0 + v0.3 compatibility.
 - Helper tool schema (`send_message_to_a2a_agent`) for orchestration scenarios.
@@ -83,9 +84,10 @@ console.log(newMessages);
 | `agentUrl`      | Base URL of the remote A2A agent. Mutually exclusive with `a2aClient`; resolved lazily via `ClientFactory`.          |
 | `a2aClient`     | Pre-configured `@a2a-js/sdk/client` `Client` instance. Mutually exclusive with `agentUrl`.                           |
 | `headers`       | Optional per-agent / per-clone HTTP headers forwarded on every A2A request (e.g. `Authorization`).                   |
-| `legacyCompat`  | Enable v0.3 peer compatibility when using `agentUrl` (default: `true`).                                              |
+| `legacyCompat`  | Enable v0.3 peer compatibility when using `agentUrl` with the default factory (default: `true`; ignored if `clientFactory` is provided). |
 | `cardPath`      | Optional custom Agent Card path when using `agentUrl` (default: `.well-known/agent-card.json` with `.well-known/agent.json` fallback in compat mode). |
-| `clientFactory` | Optional custom `@a2a-js/sdk/client` `ClientFactory` used when resolving `agentUrl`.                                 |
+| `clientFactory` | Optional custom `@a2a-js/sdk/client` `ClientFactory` used when resolving `agentUrl` (takes precedence over `legacyCompat` and `fetchHonorsManualRedirect`). |
+| `fetchHonorsManualRedirect` | Opt in on React Native / `whatwg-fetch` runtimes once a redirect-safe `fetch` is provided. |
 
 ## Authentication & headers
 

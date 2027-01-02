@@ -535,7 +535,7 @@ describe("convertA2AEventToAGUIEvents", () => {
     expect(messageIdMap.has("task-1:status")).toBe(true);
   });
 
-  it("maps task and artifactUpdate stream responses to RAW events", () => {
+  it("maps task and artifactUpdate stream responses to standard v1.0 JSON RAW events", () => {
     const taskEvent: A2AStreamEvent = {
       payload: {
         $case: "task",
@@ -561,7 +561,74 @@ describe("convertA2AEventToAGUIEvents", () => {
       expect.objectContaining({
         type: EventType.RAW,
         source: "a2a",
-        event: taskEvent,
+        event: {
+          task: {
+            id: "task-1",
+            contextId: "ctx-1",
+            status: { state: "TASK_STATE_COMPLETED" },
+          },
+        },
+      }),
+    ]);
+
+    const rawBytes = (
+      globalThis as unknown as {
+        Buffer: { from(input: string, encoding: string): Uint8Array };
+      }
+    ).Buffer.from("aGVsbG8=", "base64");
+    const artifactEvent: A2AStreamEvent = {
+      payload: {
+        $case: "artifactUpdate",
+        value: {
+          taskId: "task-1",
+          contextId: "ctx-1",
+          append: false,
+          lastChunk: true,
+          metadata: undefined,
+          artifact: {
+            artifactId: "art-1",
+            name: "preview.png",
+            description: "",
+            metadata: undefined,
+            extensions: [],
+            parts: [
+              {
+                content: { $case: "raw", value: rawBytes as any },
+                filename: "preview.png",
+                mediaType: "image/png",
+                metadata: undefined,
+              },
+            ],
+          },
+        },
+      },
+    };
+
+    const artifactEvents = convertA2AEventToAGUIEvents(artifactEvent, {
+      messageIdMap: new Map(),
+    });
+    expect(artifactEvents).toEqual([
+      expect.objectContaining({
+        type: EventType.RAW,
+        source: "a2a",
+        event: {
+          artifactUpdate: {
+            taskId: "task-1",
+            contextId: "ctx-1",
+            lastChunk: true,
+            artifact: {
+              artifactId: "art-1",
+              name: "preview.png",
+              parts: [
+                {
+                  raw: "aGVsbG8=",
+                  filename: "preview.png",
+                  mediaType: "image/png",
+                },
+              ],
+            },
+          },
+        },
       }),
     ]);
   });

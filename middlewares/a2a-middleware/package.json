@@ -4,7 +4,7 @@
   "version": "0.0.7",
   "license": "MIT",
   "engines": {
-    "node": ">=20.19"
+    "node": "^20.19.0 || >=22.12.0"
   },
   "repository": {
     "type": "git",
@@ -35,7 +35,7 @@
     "zod": "^3.25.18"
   },
   "peerDependencies": {
-    "@ag-ui/client": ">=1.0.0",
+    "@ag-ui/client": ">=1.0.7",
     "rxjs": "7.8.1"
   },
   "devDependencies": {
