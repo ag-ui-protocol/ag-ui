@@ -187,4 +187,28 @@ describe("a clone's in-flight runs", () => {
     expect(sourceEntry.tornDown).toBe(true);
     await sourceRun;
   });
+
+  it("starts idle when the source is cloned mid-run", async () => {
+    const source = new HangingAgent();
+    const sourceRun = source.runAgent({ runId: "clone-source-3" });
+    await waitForOpen(source);
+
+    const cloned = source.clone();
+    expect(source.isRunning).toBe(true);
+    expect(cloned.isRunning).toBe(false);
+
+    // The clone still reports a run of its own.
+    const clonedRun = cloned.runAgent({ runId: "clone-copy-3" });
+    await waitForOpen(cloned);
+    expect(cloned.isRunning).toBe(true);
+
+    await cloned.detachActiveRun();
+    await clonedRun;
+    expect(cloned.isRunning).toBe(false);
+    expect(source.isRunning).toBe(true);
+
+    await source.detachActiveRun();
+    await sourceRun;
+    expect(source.isRunning).toBe(false);
+  });
 });

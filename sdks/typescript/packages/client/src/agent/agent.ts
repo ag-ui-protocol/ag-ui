@@ -855,7 +855,8 @@ export abstract class AbstractAgent {
     cloned._debug = this._debug;
     cloned._debugLogger = this._debugLogger;
     cloned._maxEnforcedEntries = this._maxEnforcedEntries;
-    cloned.isRunning = this.isRunning;
+    // The source's active run stays with the source, so the clone starts idle.
+    cloned.isRunning = false;
     cloned.subscribers = [...this.subscribers];
     cloned.middlewares = [...this.middlewares];
     cloned.pendingInterrupts = structuredClone_(this.pendingInterrupts);
