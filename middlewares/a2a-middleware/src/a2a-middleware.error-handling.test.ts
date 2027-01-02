@@ -736,3 +736,480 @@ describe("A2AMiddlewareAgent.clone", () => {
     expect((runError as any)?.message).toMatch(/missing-agent/);
   });
 });
+
+describe("A2A v1.0 and v0.3 wire interoperability", () => {
+  it("delegates to a native A2A v1.0 peer over JSON-RPC", async () => {
+    const args = JSON.stringify({
+      agentName: "Finance V1",
+      task: "Check Q4 budget",
+    });
+    const orchestrationAgent = new StubOrchestrationAgent([
+      { type: EventType.RUN_STARTED, threadId: "t1", runId: "r1" } as BaseEvent,
+      {
+        type: EventType.TOOL_CALL_START,
+        toolCallId: TOOL_CALL_ID,
+        toolCallName: TOOL_NAME,
+      } as BaseEvent,
+      {
+        type: EventType.TOOL_CALL_ARGS,
+        toolCallId: TOOL_CALL_ID,
+        delta: args,
+      } as BaseEvent,
+      {
+        type: EventType.TOOL_CALL_END,
+        toolCallId: TOOL_CALL_ID,
+      } as BaseEvent,
+      {
+        type: EventType.RUN_FINISHED,
+        threadId: "t1",
+        runId: "r1",
+      } as BaseEvent,
+    ]);
+    const finish = new StubOrchestrationAgent([
+      { type: EventType.RUN_STARTED, threadId: "t1", runId: "r1" } as BaseEvent,
+      {
+        type: EventType.RUN_FINISHED,
+        threadId: "t1",
+        runId: "r1",
+      } as BaseEvent,
+    ]);
+    const continuation = vi.fn((input: RunAgentInput) => finish.run(input));
+    const firstRun = orchestrationAgent.run.bind(orchestrationAgent);
+    vi.spyOn(orchestrationAgent, "run")
+      .mockImplementationOnce(firstRun)
+      .mockImplementation(continuation);
+
+    const card = {
+      name: "Finance V1",
+      description: "v1.0 Finance agent",
+      version: "1.0.0",
+      supportedInterfaces: [
+        {
+          url: "https://finance-v1.example/rpc",
+          protocolBinding: "JSONRPC",
+          protocolVersion: "1.0",
+          tenant: "",
+        },
+      ],
+      capabilities: {},
+      defaultInputModes: ["text"],
+      defaultOutputModes: ["text"],
+      skills: [],
+    };
+    const recordedPost: Array<{
+      headers: Record<string, string>;
+      body: any;
+    }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url, init) => {
+        if (init?.method === "POST") {
+          const body = JSON.parse(String(init.body));
+          recordedPost.push({
+            headers: Object.fromEntries(new Headers(init.headers).entries()),
+            body,
+          });
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              message: {
+                messageId: "v1-reply-1",
+                role: "ROLE_AGENT",
+                parts: [{ text: "Q4 budget approved" }],
+              },
+            },
+          });
+        }
+        return Response.json(card);
+      }),
+    );
+
+    try {
+      const agent = new A2AMiddlewareAgent({
+        agentUrls: ["https://finance-v1.example"],
+        orchestrationAgent,
+      });
+      const result = await collect(agent);
+
+      expect(result.completed).toBe(true);
+      expect(recordedPost).toHaveLength(1);
+      expect(recordedPost[0].headers["a2a-version"]).toBe("1.0");
+      expect(recordedPost[0].body.method).toBe("SendMessage");
+      expect(recordedPost[0].body.params.message.role).toBe("ROLE_USER");
+      expect(recordedPost[0].body.params.message.parts).toEqual([
+        expect.objectContaining({ text: "Check Q4 budget" }),
+      ]);
+      expect(result.events).toContainEqual(
+        expect.objectContaining({
+          type: EventType.TOOL_CALL_RESULT,
+          toolCallId: TOOL_CALL_ID,
+          content: "Q4 budget approved",
+        }),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("serializes v1.0 Task responses as JSON for the orchestrator", async () => {
+    const args = JSON.stringify({
+      agentName: "Task Agent",
+      task: "Run report",
+    });
+    const orchestrationAgent = new StubOrchestrationAgent([
+      { type: EventType.RUN_STARTED, threadId: "t1", runId: "r1" } as BaseEvent,
+      {
+        type: EventType.TOOL_CALL_START,
+        toolCallId: TOOL_CALL_ID,
+        toolCallName: TOOL_NAME,
+      } as BaseEvent,
+      {
+        type: EventType.TOOL_CALL_ARGS,
+        toolCallId: TOOL_CALL_ID,
+        delta: args,
+      } as BaseEvent,
+      {
+        type: EventType.TOOL_CALL_END,
+        toolCallId: TOOL_CALL_ID,
+      } as BaseEvent,
+      {
+        type: EventType.RUN_FINISHED,
+        threadId: "t1",
+        runId: "r1",
+      } as BaseEvent,
+    ]);
+    const finish = new StubOrchestrationAgent([
+      { type: EventType.RUN_STARTED, threadId: "t1", runId: "r1" } as BaseEvent,
+      {
+        type: EventType.RUN_FINISHED,
+        threadId: "t1",
+        runId: "r1",
+      } as BaseEvent,
+    ]);
+    const firstRun = orchestrationAgent.run.bind(orchestrationAgent);
+    vi.spyOn(orchestrationAgent, "run")
+      .mockImplementationOnce(firstRun)
+      .mockImplementation((input) => finish.run(input));
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url, init) => {
+        if (init?.method === "POST") {
+          const body = JSON.parse(String(init.body));
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              task: {
+                id: "task-99",
+                contextId: "ctx-1",
+                status: { state: "TASK_STATE_COMPLETED" },
+                artifacts: [
+                  {
+                    artifactId: "art-1",
+                    parts: [{ text: "Report ready" }],
+                  },
+                ],
+              },
+            },
+          });
+        }
+        return Response.json({
+          name: "Task Agent",
+          description: "Returns a Task",
+          version: "1.0.0",
+          supportedInterfaces: [
+            {
+              url: "https://task.example/rpc",
+              protocolBinding: "JSONRPC",
+              protocolVersion: "1.0",
+              tenant: "",
+            },
+          ],
+          capabilities: {},
+          defaultInputModes: ["text"],
+          defaultOutputModes: ["text"],
+          skills: [],
+        });
+      }),
+    );
+
+    try {
+      const agent = new A2AMiddlewareAgent({
+        agentUrls: ["https://task.example"],
+        orchestrationAgent,
+      });
+      const result = await collect(agent);
+
+      expect(result.completed).toBe(true);
+      const toolResult = result.events.find(
+        (e) => e.type === EventType.TOOL_CALL_RESULT,
+      ) as any;
+      expect(toolResult).toBeDefined();
+      const parsed = JSON.parse(toolResult.content);
+      expect(parsed.id).toBe("task-99");
+      expect(parsed.status.state).toBe("TASK_STATE_COMPLETED");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("falls back to /.well-known/agent.json when /.well-known/agent-card.json returns 404", async () => {
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url) => {
+        const href = String(url);
+        requestedUrls.push(href);
+        if (href.endsWith("/.well-known/agent-card.json")) {
+          return new Response("Not Found", { status: 404 });
+        }
+        return Response.json({
+          name: "Legacy Agent",
+          description: "Pre-v0.3 path",
+          url: "https://legacy.example/rpc",
+          version: "0.3.0",
+          capabilities: {},
+          defaultInputModes: ["text"],
+          defaultOutputModes: ["text"],
+          skills: [],
+        });
+      }),
+    );
+
+    try {
+      const agent = new A2AMiddlewareAgent({
+        agentUrls: ["https://legacy.example"],
+        orchestrationAgent: new StubOrchestrationAgent([
+          {
+            type: EventType.RUN_STARTED,
+            threadId: "t1",
+            runId: "r1",
+          } as BaseEvent,
+          {
+            type: EventType.RUN_FINISHED,
+            threadId: "t1",
+            runId: "r1",
+          } as BaseEvent,
+        ]),
+      });
+
+      const cards = await agent.agentCards;
+      expect(cards).toHaveLength(1);
+      expect(cards[0].name).toBe("Legacy Agent");
+      expect(requestedUrls).toEqual([
+        "https://legacy.example/.well-known/agent-card.json",
+        "https://legacy.example/.well-known/agent.json",
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("surfaces a RUN_ERROR when agent card discovery fails", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Response("Internal Error", { status: 500 })),
+    );
+
+    try {
+      const agent = new A2AMiddlewareAgent({
+        agentUrls: ["https://broken.example"],
+        orchestrationAgent: new StubOrchestrationAgent([]),
+      });
+
+      const result = await collect(agent);
+      expect(result.completed).toBe(false);
+      expect(result.events).toContainEqual(
+        expect.objectContaining({
+          type: EventType.RUN_ERROR,
+          message: expect.stringMatching(/500/),
+        }),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("uses the public agent card without fetching a protected extended agent card", async () => {
+    const fetchMock = vi.fn((url, init) => {
+      if (init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        if (body.method === "GetExtendedAgentCard") {
+          return new Response("Unauthorized", { status: 401 });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            message: {
+              messageId: "public-reply",
+              role: "ROLE_AGENT",
+              parts: [{ text: "Public reply ok" }],
+            },
+          },
+        });
+      }
+      return Response.json({
+        name: "Extended Card Agent",
+        description: "Has protected extended card",
+        version: "1.0.0",
+        supportedInterfaces: [
+          {
+            url: "https://extended.example/rpc",
+            protocolBinding: "JSONRPC",
+            protocolVersion: "1.0",
+            tenant: "",
+          },
+        ],
+        capabilities: { extendedAgentCard: true },
+        defaultInputModes: ["text/plain"],
+        defaultOutputModes: ["text/plain"],
+        skills: [],
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      const agent = new A2AMiddlewareAgent({
+        agentUrls: ["https://extended.example"],
+        orchestrationAgent: new StubOrchestrationAgent([
+          {
+            type: EventType.RUN_STARTED,
+            threadId: "t1",
+            runId: "r1",
+          } as BaseEvent,
+          {
+            type: EventType.RUN_FINISHED,
+            threadId: "t1",
+            runId: "r1",
+          } as BaseEvent,
+        ]),
+      });
+
+      const cards = await agent.agentCards;
+      expect(cards).toHaveLength(1);
+      expect(cards[0].name).toBe("Extended Card Agent");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("filters out non-v1 interfaces on hybrid cards when legacyCompat is false", async () => {
+    const requestedUrls: string[] = [];
+    const args = JSON.stringify({
+      agentName: "Hybrid Dept",
+      task: "Run strict v1",
+    });
+    const orchestrationAgent = new StubOrchestrationAgent([
+      { type: EventType.RUN_STARTED, threadId: "t1", runId: "r1" } as BaseEvent,
+      {
+        type: EventType.TOOL_CALL_START,
+        toolCallId: TOOL_CALL_ID,
+        toolCallName: TOOL_NAME,
+      } as BaseEvent,
+      {
+        type: EventType.TOOL_CALL_ARGS,
+        toolCallId: TOOL_CALL_ID,
+        delta: args,
+      } as BaseEvent,
+      {
+        type: EventType.TOOL_CALL_END,
+        toolCallId: TOOL_CALL_ID,
+      } as BaseEvent,
+      {
+        type: EventType.RUN_FINISHED,
+        threadId: "t1",
+        runId: "r1",
+      } as BaseEvent,
+    ]);
+    const finish = new StubOrchestrationAgent([
+      { type: EventType.RUN_STARTED, threadId: "t1", runId: "r1" } as BaseEvent,
+      {
+        type: EventType.RUN_FINISHED,
+        threadId: "t1",
+        runId: "r1",
+      } as BaseEvent,
+    ]);
+    const firstRun = orchestrationAgent.run.bind(orchestrationAgent);
+    vi.spyOn(orchestrationAgent, "run")
+      .mockImplementationOnce(firstRun)
+      .mockImplementation((input) => finish.run(input));
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url, init) => {
+        const href = String(url);
+        requestedUrls.push(href);
+        if (init?.method === "POST") {
+          return Response.json(
+            {
+              message: {
+                messageId: "strict-rest-reply",
+                role: "ROLE_AGENT",
+                parts: [{ text: "Strict v1 REST ok" }],
+              },
+            },
+            {
+              status: 200,
+              headers: { "Content-Type": "application/a2a+json" },
+            },
+          );
+        }
+        return Response.json({
+          name: "Hybrid Dept",
+          description: "0.3 JSONRPC first, 1.0 REST second",
+          version: "1.0.0",
+          supportedInterfaces: [
+            {
+              url: "https://hybrid-mw.example/legacy-rpc",
+              protocolBinding: "JSONRPC",
+              protocolVersion: "0.3",
+              tenant: "",
+            },
+            {
+              url: "https://hybrid-mw.example/v1-rest",
+              protocolBinding: "HTTP+JSON",
+              protocolVersion: "1.0",
+              tenant: "",
+            },
+          ],
+          capabilities: {},
+          defaultInputModes: ["text/plain"],
+          defaultOutputModes: ["text/plain"],
+          skills: [],
+        });
+      }),
+    );
+
+    try {
+      const agent = new A2AMiddlewareAgent({
+        agentUrls: ["https://hybrid-mw.example"],
+        legacyCompat: false,
+        orchestrationAgent,
+      });
+
+      const result = await collect(agent);
+      expect(result.completed).toBe(true);
+      expect(requestedUrls).not.toContain(
+        "https://hybrid-mw.example/legacy-rpc",
+      );
+      expect(
+        requestedUrls.some((href) =>
+          href.startsWith("https://hybrid-mw.example/v1-rest"),
+        ),
+      ).toBe(true);
+      expect(result.events).toContainEqual(
+        expect.objectContaining({
+          type: EventType.TOOL_CALL_RESULT,
+          toolCallId: TOOL_CALL_ID,
+          content: "Strict v1 REST ok",
+        }),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});

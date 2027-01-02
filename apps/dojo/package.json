@@ -35,7 +35,7 @@
     "test:managed-agents-fake": "tsx --tsconfig e2e/tsconfig.event-trace.json --test e2e/managed-agents-fake.test.ts"
   },
   "dependencies": {
-    "@a2a-js/sdk": "0.2.5",
+    "@a2a-js/sdk": "1.3.0",
     "@a2ui/web_core": "0.15.0",
     "@ag-ui/a2a": "workspace:*",
     "@ag-ui/a2a-middleware": "workspace:*",

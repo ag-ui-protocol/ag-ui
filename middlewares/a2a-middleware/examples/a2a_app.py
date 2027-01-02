@@ -41,10 +41,9 @@ def serve(
         name=name,
         description=description,
         version="1.0.0",
-        # One endpoint, both protocol versions: the A2A middleware's
-        # @a2a-js/sdk 0.2 client speaks 0.3, which the JSON-RPC route accepts
-        # with enable_v0_3_compat, and listing it makes the card carry the
-        # legacy `url` field that client reads.
+        # One endpoint, both protocol versions: @ag-ui/a2a-middleware speaks
+        # A2A v1.0 by default via @a2a-js/sdk 1.x while keeping v0.3 enabled
+        # here for older clients and Dojo readiness checks.
         supported_interfaces=[
             AgentInterface(url=url, protocol_binding="JSONRPC", protocol_version="1.0"),
             AgentInterface(url=url, protocol_binding="JSONRPC", protocol_version="0.3"),

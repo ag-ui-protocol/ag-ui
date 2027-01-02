@@ -23,24 +23,112 @@ import {
   TextMessageEndEvent,
 } from "@ag-ui/client";
 
-import { A2AClient } from "@a2a-js/sdk/client";
+import {
+  AgentCardResolver,
+  Client,
+  ClientFactory,
+  ClientFactoryOptions,
+  DefaultAgentCardResolver,
+  JsonRpcTransportFactory,
+  RestTransportFactory,
+} from "@a2a-js/sdk/client";
 import {
   AgentCard,
-  SendMessageResponse,
-  SendMessageSuccessResponse,
+  Message as A2AMessage,
+  Role,
+  Task,
+  type SendMessageResult,
 } from "@a2a-js/sdk";
 import { Observable, Subscriber, takeUntil, tap } from "rxjs";
 import { createSystemPrompt, sendMessageToA2AAgentTool } from "./utils";
 import { randomUUID } from "@ag-ui/client";
 
+const LEGACY_AGENT_CARD_PATH = ".well-known/agent.json";
+
+const isV1ProtocolVersion = (version: unknown): boolean =>
+  typeof version === "string" && /^1(?:\.|$)/.test(version.trim());
+
+class LegacyFallbackAgentCardResolver implements AgentCardResolver {
+  private readonly inner: DefaultAgentCardResolver;
+  private readonly legacyCompat: boolean;
+  private readonly allowLegacyPathFallback: boolean;
+
+  constructor(legacyCompat: boolean) {
+    this.inner = new DefaultAgentCardResolver(
+      legacyCompat ? { legacyCompat: { enabled: true } } : undefined,
+    );
+    this.legacyCompat = legacyCompat;
+    this.allowLegacyPathFallback = legacyCompat;
+  }
+
+  private enforceStrictInterfaces(card: AgentCard): AgentCard {
+    if (this.legacyCompat) {
+      return card;
+    }
+    const supportedInterfaces = Array.isArray(card.supportedInterfaces)
+      ? card.supportedInterfaces.filter((iface) =>
+          isV1ProtocolVersion(iface?.protocolVersion),
+        )
+      : [];
+    return {
+      ...card,
+      supportedInterfaces,
+    };
+  }
+
+  async resolve(baseUrl: string, path?: string): Promise<AgentCard> {
+    try {
+      const card = await this.inner.resolve(baseUrl, path);
+      return this.enforceStrictInterfaces(card);
+    } catch (error) {
+      const isNotFound =
+        error instanceof Error && /:\s*404\b/.test(error.message);
+      if (this.allowLegacyPathFallback && path === undefined && isNotFound) {
+        const card = await this.inner.resolve(baseUrl, LEGACY_AGENT_CARD_PATH);
+        return this.enforceStrictInterfaces(card);
+      }
+      throw error;
+    }
+  }
+
+  normalizeAgentCard(card: unknown): AgentCard {
+    return this.enforceStrictInterfaces(this.inner.normalizeAgentCard(card));
+  }
+}
+
+function createDefaultClientFactory(legacyCompat: boolean): ClientFactory {
+  const compatOption = legacyCompat ? { enabled: true } : undefined;
+  return new ClientFactory(
+    ClientFactoryOptions.createFrom(ClientFactoryOptions.default, {
+      cardResolver: new LegacyFallbackAgentCardResolver(legacyCompat),
+      transports: [
+        new JsonRpcTransportFactory(
+          compatOption ? { legacyCompat: compatOption } : undefined,
+        ),
+        new RestTransportFactory(
+          compatOption ? { legacyCompat: compatOption } : undefined,
+        ),
+      ],
+    }),
+  );
+}
+
 export interface A2AAgentConfig extends AgentConfig {
   agentUrls: string[];
   instructions?: string;
   orchestrationAgent: AbstractAgent;
+  /**
+   * Enable A2A v0.3 wire compatibility (Agent Card normalization, legacy
+   * JSON-RPC / REST transports, and `/.well-known/agent.json` 404 fallback).
+   * Defaults to `true` so v1.0 and v0.3 peers both work during migration.
+   */
+  legacyCompat?: boolean;
+  /** Optional custom `ClientFactory` used to connect to each URL in `agentUrls`. */
+  clientFactory?: ClientFactory;
 }
 
 export class A2AMiddlewareAgent extends AbstractAgent {
-  agentClients: A2AClient[];
+  agentClients: Promise<Client[]>;
   agentCards: Promise<AgentCard[]>;
   instructions?: string;
   orchestrationAgent: AbstractAgent;
@@ -48,10 +136,31 @@ export class A2AMiddlewareAgent extends AbstractAgent {
   constructor(config: A2AAgentConfig) {
     super(config);
     this.instructions = config.instructions;
-    this.agentClients = config.agentUrls.map((url) => new A2AClient(url));
-    this.agentCards = Promise.all(
-      this.agentClients.map((client) => client.getAgentCard()),
+    const clientFactory =
+      config.clientFactory ??
+      createDefaultClientFactory(config.legacyCompat ?? true);
+    const cardResolver =
+      clientFactory.options.cardResolver ?? AgentCardResolver.default;
+    // Resolve the public Agent Card directly rather than calling
+    // `client.getAgentCard()`, which fetches the authenticated extended card
+    // whenever `capabilities.extendedAgentCard` is true.
+    const resolvedAgents = Promise.all(
+      config.agentUrls.map(async (url) => {
+        const card = await cardResolver.resolve(url);
+        const client = await clientFactory.createFromAgentCard(card);
+        return { client, card };
+      }),
     );
+    this.agentClients = resolvedAgents.then((entries) =>
+      entries.map((entry) => entry.client),
+    );
+    this.agentCards = resolvedAgents.then((entries) =>
+      entries.map((entry) => entry.card),
+    );
+    // Avoid unhandledRejection if an agent URL is unreachable before run()
+    // awaits agentCards/agentClients; run() surfaces the rejection as RUN_ERROR.
+    this.agentClients.catch(() => {});
+    this.agentCards.catch(() => {});
     this.orchestrationAgent = config.orchestrationAgent;
   }
 
@@ -526,36 +635,45 @@ export class A2AMiddlewareAgent extends AbstractAgent {
   run(input: RunAgentInput): Observable<BaseEvent> {
     return new Observable<BaseEvent>((observer) => {
       const run = async () => {
-        let pendingA2ACalls = new Set<string>();
-        const pendingTextMessages = new Set<string>();
-        const agentCards = await this.agentCards;
-        if (observer.closed) return;
-        const newSystemPrompt = createSystemPrompt(
-          agentCards,
-          this.instructions,
-        );
+        try {
+          const pendingA2ACalls = new Set<string>();
+          const pendingTextMessages = new Set<string>();
+          const agentCards = await this.agentCards;
+          if (observer.closed) return;
+          const newSystemPrompt = createSystemPrompt(
+            agentCards,
+            this.instructions,
+          );
 
-        const messages = input.messages;
-        if (messages.length && messages[0].role === "system") {
-          // remove the first message if it is a system message
-          messages.shift();
+          const messages = input.messages;
+          if (messages.length && messages[0].role === "system") {
+            // remove the first message if it is a system message
+            messages.shift();
+          }
+
+          messages.unshift({
+            role: "system",
+            content: newSystemPrompt,
+            id: randomUUID(),
+          });
+
+          input.tools = [...(input.tools || []), sendMessageToA2AAgentTool];
+
+          // Start the orchestration agent run
+          this.triggerNewRun(
+            observer,
+            input,
+            pendingA2ACalls,
+            pendingTextMessages,
+          );
+        } catch (error) {
+          if (observer.closed) return;
+          observer.next({
+            type: EventType.RUN_ERROR,
+            message: error instanceof Error ? error.message : String(error),
+          } as RunErrorEvent);
+          observer.error(error);
         }
-
-        messages.unshift({
-          role: "system",
-          content: newSystemPrompt,
-          id: randomUUID(),
-        });
-
-        input.tools = [...(input.tools || []), sendMessageToA2AAgentTool];
-
-        // Start the orchestration agent run
-        this.triggerNewRun(
-          observer,
-          input,
-          pendingA2ACalls,
-          pendingTextMessages,
-        );
       };
       run();
     });
@@ -565,10 +683,13 @@ export class A2AMiddlewareAgent extends AbstractAgent {
     agentName: string,
     args: string,
   ): Promise<string> {
-    const agentCards = await this.agentCards;
+    const [agentClients, agentCards] = await Promise.all([
+      this.agentClients,
+      this.agentCards,
+    ]);
 
     const agents = agentCards.map((card, index) => {
-      return { client: this.agentClients[index], card };
+      return { client: agentClients[index], card };
     });
 
     const agent = agents.find((agent) => agent.card.name === agentName);
@@ -579,35 +700,46 @@ export class A2AMiddlewareAgent extends AbstractAgent {
 
     const { client } = agent;
 
-    const sendResponse: SendMessageResponse = await client.sendMessage({
-      message: {
-        kind: "message",
-        messageId: Date.now().toString(),
-        role: "agent",
-        parts: [{ text: args, kind: "text" }],
-      },
-    });
-
-    if ("error" in sendResponse) {
+    let result: SendMessageResult;
+    try {
+      result = await client.sendMessage({
+        tenant: "",
+        message: {
+          messageId: randomUUID(),
+          contextId: "",
+          taskId: "",
+          role: Role.ROLE_USER,
+          parts: [
+            {
+              content: { $case: "text", value: args },
+              filename: "",
+              mediaType: "text/plain",
+              metadata: undefined,
+            },
+          ],
+          metadata: undefined,
+          extensions: [],
+          referenceTaskIds: [],
+        },
+        configuration: undefined,
+        metadata: undefined,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
       throw new Error(
-        `Error sending message to agent "${agentName}": ${sendResponse.error.message}`,
+        `Error sending message to agent "${agentName}": ${message}`,
       );
     }
 
-    const result = (sendResponse as SendMessageSuccessResponse).result;
-    let responseContent = "";
-
-    if (
-      result.kind === "message" &&
-      result.parts.length > 0 &&
-      result.parts[0].kind === "text"
-    ) {
-      responseContent = result.parts[0].text;
-    } else {
-      responseContent = JSON.stringify(result);
+    if ("messageId" in result) {
+      const firstPart = result.parts[0];
+      if (firstPart?.content?.$case === "text") {
+        return firstPart.content.value;
+      }
+      return JSON.stringify(A2AMessage.toJSON(result));
     }
 
-    return responseContent;
+    return JSON.stringify(Task.toJSON(result));
   }
 
   private triggerNewRun(
